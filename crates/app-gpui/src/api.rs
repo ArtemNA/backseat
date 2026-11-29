@@ -648,6 +648,7 @@ fn status(core: &Arc<Core>) -> Value {
                     "me": p.me,
                     "streaming": if p.me { live_now } else { p.streaming },
                     "watching": watched.contains(&p.id),
+                    "away": p.away && !p.me,
                     "in_voice": in_voice,
                     "speaking": v.speaking.contains(&p.id),
                     "mic_muted": in_voice && if p.me { v.mic_muted || v.deafened } else { v.muted.contains(&p.id) },

@@ -27,6 +27,8 @@ const VOICE: &str = "c/";
 const PUNCH: &str = "p/";
 /// The chat link between two members (`crate::chat`).
 const CHAT: &str = "t/";
+/// "away 1": I am connected here but have another room open; "away 0": this one is open.
+const AWAY: &str = "a/";
 /// A viewer to the streamer: "my connection with you is new (on a punched hole), make yours
 /// again". Not passed to the host's own messages.
 const RESTART: &str = "restart";
@@ -122,6 +124,10 @@ struct State {
     voice_state: (bool, bool),
     /// The others' microphone off and sound off.
     voice_states: HashMap<PeerId, (bool, bool)>,
+    /// We have another room open (told to the others, `set_away`).
+    away: bool,
+    /// Others who said they have another room open.
+    away_peers: std::collections::HashSet<PeerId>,
 }
 
 /// Peer ids in a direct session (no server, beta): the one who invited and the invited.
@@ -800,6 +806,32 @@ impl Session {
         self.chat.get().cloned()
     }
 
+    /// Tells the others whether we have another room open (this one kept in the background):
+    /// they show us as "in another room". Only on a change.
+    pub fn set_away(&self, away: bool) {
+        let others = {
+            let mut st = self.state.lock().unwrap();
+            if st.away == away {
+                return;
+            }
+            st.away = away;
+            st.peers.iter().map(|p| p.id).filter(|id| *id != self.id).collect::<Vec<_>>()
+        };
+        for id in others {
+            self.tell_away(id);
+        }
+    }
+
+    fn tell_away(&self, id: PeerId) {
+        let away = self.state.lock().unwrap().away;
+        self.client.to_peer(id).send(&format!("{AWAY}away"), if away { "1" } else { "0" });
+    }
+
+    /// Members who have another room open.
+    pub fn away_peers(&self) -> std::collections::HashSet<PeerId> {
+        self.state.lock().unwrap().away_peers.clone()
+    }
+
     /// Joins the room's voice chat: everyone else in it connects with us.
     pub fn join_voice(&self, cfg: VoiceConfig) -> Result<Arc<Voice>, String> {
         // STREAMER_DEBUG_VOICE_JOIN_UNLOCKED: no lock (the spoiled variant for a double join).
@@ -962,6 +994,9 @@ impl Session {
                 if let Some(c) = self.chat() {
                     c.hello(id);
                 }
+                if self.state.lock().unwrap().away {
+                    self.tell_away(id);
+                }
             }
             ServerMsg::PeerUpdated { peer } => {
                 let stopped = !peer.streaming;
@@ -984,6 +1019,7 @@ impl Session {
                 if let Some(c) = self.chat() {
                     c.remove(id);
                 }
+                self.state.lock().unwrap().away_peers.remove(&id);
             }
             ServerMsg::SubscribeRequest { viewer, quality } => self.add_viewer(viewer, quality),
             ServerMsg::UnsubscribeRequest { viewer } => self.drop_viewer(viewer),
@@ -1021,6 +1057,15 @@ impl Session {
                     if let Some(c) = self.chat() {
                         c.on_message(from, k, &payload);
                     }
+                } else if kind.strip_prefix(AWAY) == Some("away") {
+                    let peers = {
+                        let mut st = self.state.lock().unwrap();
+                        let changed = if payload == "1" { st.away_peers.insert(from) } else { st.away_peers.remove(&from) };
+                        changed.then(|| st.peers.clone())
+                    };
+                    if let Some(peers) = peers {
+                        let _ = self.events.send(Event::Peers(peers));
+                    }
                 } else if let Some(k) = kind.strip_prefix(TO_VIEWER) {
                     let w = self.state.lock().unwrap().watches.get(&from).cloned();
                     if let Some(w) = w {
@@ -1053,6 +1098,15 @@ impl Session {
                 }
                 for id in gone_viewers {
                     self.drop_viewer(id);
+                }
+                // Away or not, told again (one sent while the connection was down is lost), and
+                // who left meanwhile is off the list.
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.away_peers.retain(|id| peers.iter().any(|p| p.id == *id));
+                }
+                for id in peers.iter().map(|p| p.id).filter(|id| *id != self.id) {
+                    self.tell_away(id);
                 }
                 // Chat: links with who left meanwhile go; the others hear "hi" again (a link
                 // that broke meanwhile is made anew by its keepalive).

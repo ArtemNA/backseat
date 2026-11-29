@@ -38,12 +38,16 @@ good connection) and the picture as sharp as your upload allows.
   headset needed), voice activity or push-to-talk, a volume for each person, mute anyone
   just for yourself, see the delay to each person, your microphone and speakers in the
   settings. The voice goes directly between you, as the video does.
-- **Works behind a provider's shared address (CGNAT) too.** When two computers cannot reach
-  each other directly, Backseat punches a hole through the NAT by itself, in a few seconds,
-  with no relay server: the video and voice still go straight between you.
+- **Works behind a strict NAT too** (symmetric NAT, a provider's shared address, CGNAT).
+  When two computers cannot reach each other directly, Backseat punches a hole through the
+  NAT by itself, in a few seconds, with no relay server: the video and voice still go
+  straight between you. This works when only one of you is behind such a NAT; when **both**
+  are (often both on mobile internet), it may not connect (not tested).
 - **Rooms keep going in the background.** Switch to another room while you watch, stream
   or talk: your stream, the video you watch and the voice go on, and are there as they
-  were when you come back. Such a room has a green dot on the left.
+  were when you come back. Such a room has a green dot on the left. Every room in your
+  list stays connected, so switching is instant; there the others see you as
+  *In another room*.
 - **Sharp and smooth.** 720p, 1080p or 1440p at 30 or 60 fps, 2 to 50 Mbit/s, encoded on
   your graphics card (NVIDIA, AMD or Intel) in AV1, H.265 or H.264.
 - **Each viewer chooses.** Viewers can ask for less than you stream (for a slow
@@ -145,6 +149,8 @@ Good to know before you use it:
   long their voice takes to reach you.
 - **Upload limit:** in the go-live dialog, enter your upload speed; Backseat warns when
   one more viewer would not fit.
+- **Still no connection with someone?** Try another network on one side (a phone's hotspot,
+  say) or restart your router; strict NATs on both sides are the usual reason.
 - **Logs** for bug reports: *Settings → General → Open the log folder*
   (`%LOCALAPPDATA%\Backseat\logs`). Send the newest files with a description. If
   Backseat closed by itself, `%LOCALAPPDATA%\Backseat\crashes` has a dump of it; it holds

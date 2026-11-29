@@ -182,10 +182,11 @@ No token needed. Use it to check that the address is right.
 | `room.members[]` | Everyone in the room, you included (`me: true`). |
 | `members[].streaming` | They are live; you can watch them. |
 | `members[].watching` | You are watching them. |
+| `members[].away` | Connected here with another room open (the app shows *In another room*). |
 | `members[].in_voice`, `speaking`, `mic_muted`, `deafened` | Voice chat state. `speaking` is true while their sound is above the speaking threshold. |
 | `members[].voice_link` | Our voice connection with them, while we are both in voice (else null): `connecting`, `punching` (no direct connection, a hole is being punched in the NAT), `punched` (connected through that hole) or `direct`. |
 | `members[].volume` | How loud they are for you, percent (100: as they speak); `null` for you, for those not in voice, and for everyone while your voice is in another room. |
-| `background_rooms` | Codes of rooms kept connected in the background (you switched away while watching, streaming or in voice there). |
+| `background_rooms` | Codes of rooms in the background with something going on there (you switched away while watching, streaming or in voice there). Every saved room stays connected; only these are listed. |
 | `voice.joined`, `voice.room` | You are in voice, and in which room's (it may be a background room). |
 | `voice.mic_muted`, `voice.deafened` | Your microphone and sound switches; `mic_muted` is true while deafened too (the microphone sends nothing then). They are kept between voice joins, so they are valid outside voice too. |
 | `voice.push_to_talk`, `voice.talking` | Push-to-talk is on; your microphone is sending right now. |
@@ -210,16 +211,18 @@ Member lists come from the open room only; for a background room you only get it
 ```
 
 `label` is what the app shows (the title, else the code). `open`: it is the open room.
-`background`: kept connected in the background. `temporary`: a room with an end time.
-You are online only in the open room and in background rooms.
+`background`: in the background with something going on there (voice, a stream, a watch).
+`temporary`: a room with an end time. Every saved room stays connected (since 0.2.28): in
+the ones you have not opened, the others see you as *In another room*. A room you left
+(Leave) stays offline until you open it again.
 
 Rooms are added in the app itself (Join / invite link). The API opens saved rooms only.
 
 ### POST /api/v1/rooms/{code}/open
 
 Opens a saved room, as a click on it in the app does. The room you were in stays connected in
-the background if you watch, stream or talk there; otherwise it closes. A failed join
-leaves you where you were and answers `409` with the reason.
+the background (what goes on there, voice or a stream, goes on). A failed join leaves you
+where you were and answers `409` with the reason.
 
 ```
 POST /api/v1/rooms/K7M2Q9XR4TBA/open

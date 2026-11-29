@@ -88,7 +88,11 @@ fn main() {
             let g = got.lock().unwrap();
             let mut counts: Vec<String> = g.iter().map(|(id, c)| format!("{id}:{c}")).collect();
             counts.sort();
-            println!("chat: t {} links [{}] got [{}]", el.as_secs(), states.join(" "), counts.join(" "));
+            let mut away: Vec<u64> = s.away_peers().into_iter().collect();
+            away.sort();
+            let away: Vec<String> = away.iter().map(|x| x.to_string()).collect();
+            let peers: Vec<String> = s.peers().iter().filter(|p| p.id != s.id).map(|p| format!("{}={}", p.id, p.name)).collect();
+            println!("chat: t {} links [{}] got [{}] away [{}] peers [{}]", el.as_secs(), states.join(" "), counts.join(" "), away.join(" "), peers.join(" "));
         }
     }
     s.leave_and_wait(Duration::from_secs(2));

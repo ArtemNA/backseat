@@ -151,12 +151,26 @@ pub(crate) fn set_setting(key: &str, value: serde_json::Value) {
 impl Shell {
     fn new(core: Arc<Core>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = core::state_load();
-        let rooms: Vec<Room> = state.get("rooms").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(Room::from_json).collect()).unwrap_or_default();
+        let mut rooms: Vec<Room> = state.get("rooms").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(Room::from_json).collect()).unwrap_or_default();
+        // 0.2.27 and before saved a room joined "some other way" with no server, beside the
+        // same room with its server (two of it on the rail): that copy goes.
+        // STREAMER_DEBUG_KEEP_ROOM_COPIES: they stay (the spoiled variant).
+        let copies = |r: &Room, all: &[Room]| std::env::var_os("STREAMER_DEBUG_KEEP_ROOM_COPIES").is_none() && r.server.is_empty() && all.iter().any(|x| x.room == r.room && !x.server.is_empty());
+        let before = rooms.len();
+        let all = rooms.clone();
+        rooms.retain(|r| !copies(r, &all));
+        if rooms.len() != before {
+            eprintln!("rooms: {} copies with no server dropped", before - rooms.len());
+            let mut st = state.clone();
+            st.insert("rooms".into(), serde_json::Value::Array(rooms.iter().map(Room::to_json).collect()));
+            let _ = core::state_save(&serde_json::Value::Object(st).to_string());
+        }
         let last = state.get("lastRoom").and_then(Room::from_json);
         let snap = core::snapshot(&core);
         let join = join::Join::new(window, cx);
         let mut shell = Shell { core, snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, voice_menu: None, link_tip: None, volumes_for: vec![], ended: vec![] };
         voice_ui::apply_settings(&shell.core);
+        shell.keep_rooms();
         // Streams start with the sound as it was last left (muted stays muted after a restart).
         {
             let st = settings();
@@ -317,8 +331,20 @@ impl Shell {
         // Joined some other way (tests): remember what we are in.
         if self.snap.connected && !self.joining && !self.join.busy && self.current.as_ref().is_none_or(|c| c.room != self.snap.room) && !self.ended.contains(&self.snap.room) {
             let me = self.snap.peers.iter().find(|p| p.me).map(|p| p.name.clone()).unwrap_or_default();
-            let server = std::env::var("STREAMER_APP_AUTOJOIN").ok().and_then(|j| j.split(';').next().map(String::from)).unwrap_or_default();
-            let r = Room { server, room: self.snap.room.clone(), name: me, title: self.snap.title.clone() };
+            // A saved room with this code is that room (its server is not in the snapshot): a
+            // new entry with no server put it on the rail twice. STREAMER_DEBUG_ROOM_COPY:
+            // the old way (the spoiled variant).
+            let saved = self.rooms.iter().find(|x| x.room == self.snap.room && x.name == me).cloned().filter(|_| std::env::var_os("STREAMER_DEBUG_ROOM_COPY").is_none());
+            let r = match saved {
+                Some(mut x) => {
+                    x.title = self.snap.title.clone().or(x.title);
+                    x
+                }
+                None => {
+                    let server = std::env::var("STREAMER_APP_AUTOJOIN").ok().and_then(|j| j.split(';').next().map(String::from)).unwrap_or_default();
+                    Room { server, room: self.snap.room.clone(), name: me, title: self.snap.title.clone() }
+                }
+            };
             self.remember(&r);
             self.current = Some(r);
         }
@@ -504,6 +530,8 @@ impl Shell {
             "notice.temp_invalid"
         } else if e.ends_with(temp::OFF) {
             "notice.temp_off"
+        } else if e == core::BUSY {
+            return t("notice.server_slow").to_string();
         } else {
             return e.to_string();
         };
@@ -533,6 +561,7 @@ impl Shell {
         let mut state = core::state_load();
         state.insert("rooms".into(), serde_json::Value::Array(self.rooms.iter().map(Room::to_json).collect()));
         let _ = core::state_save(&serde_json::Value::Object(state).to_string());
+        self.keep_rooms();
     }
 
     /// The new name for a room; in the open room it takes effect by joining again.
@@ -550,9 +579,11 @@ impl Shell {
         let mut state = core::state_load();
         state.insert("rooms".into(), serde_json::Value::Array(self.rooms.iter().map(Room::to_json).collect()));
         let _ = core::state_save(&serde_json::Value::Object(state).to_string());
+        self.keep_rooms();
         if self.current.as_ref().is_some_and(|c| c.same(r)) && self.snap.connected {
             self.current = None;
-            core::leave(&self.core);
+            // Not the user's Leave: the room comes back at once under its new name.
+            core::leave_for_good(&self.core, Duration::from_millis(300));
             self.snap = core::snapshot(&self.core);
             self.open_room(next, cx);
         }
@@ -625,6 +656,13 @@ impl Shell {
         if let Err(e) = core::state_save(&serde_json::Value::Object(state).to_string()) {
             eprintln!("state: {e}");
         }
+        self.keep_rooms();
+    }
+
+    /// Tells the core the saved rooms: each one not open stays connected in the background.
+    fn keep_rooms(&self) {
+        let rooms = self.rooms.iter().filter(|r| !r.server.is_empty() || core::built_in().is_some()).map(|r| core::KeptRoom { server: r.server.clone(), room: r.room.clone(), name: r.name.clone(), title: r.title.clone() }).collect();
+        core::keep_rooms(&self.core, rooms);
     }
 
     /// Tests only (STREAMER_APP_TEST_GPUI): what the window shows, when it changes.
@@ -633,7 +671,7 @@ impl Shell {
             return;
         }
         let rail: Vec<String> = self.rooms.iter().map(|r| format!("{}={}", r.initials(), r.room)).collect();
-        let peers: Vec<String> = self.snap.peers.iter().map(|p| format!("{}{}{}", p.name, if p.streaming { "(live)" } else { "" }, if p.me { "(me)" } else { "" })).collect();
+        let peers: Vec<String> = self.snap.peers.iter().map(|p| format!("{}{}{}{}", p.name, if p.streaming { "(live)" } else { "" }, if p.me { "(me)" } else { "" }, if p.away && !p.me { "(away)" } else { "" })).collect();
         let line = format!(
             "rail [{}]; current {}; connected {}; room {}; peers {}; visible {}; join {}; error {}; form error {}",
             rail.join(", "),
@@ -743,14 +781,27 @@ impl Shell {
             )
             .child({
                 let person = |p: &backseat_core::PeerView| {
+                    // Connected here with another room open: dimmed, "in another room" under the name.
+                    let away = p.away && !p.me;
                     row()
+                        .when(away, |d| d.opacity(0.55))
                         .child(avatar(&p.name))
-                        .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(rgb(if p.me { color::BRIGHT } else { color::TEXT })).child(if p.me { format!("{} ({})", p.name, t("room.you")) } else { p.name.clone() }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(div().overflow_hidden().whitespace_nowrap().text_color(rgb(if p.me { color::BRIGHT } else { color::TEXT })).child(if p.me { format!("{} ({})", p.name, t("room.you")) } else { p.name.clone() }))
+                                .when(away, |d| d.child(div().id(SharedString::from(format!("away-{}", p.id))).truncate().text_xs().text_color(rgb(color::MUTED)).child(t("room.away")))),
+                        )
                         .when(p.streaming, |d| d.child(div().px_1p5().rounded_sm().bg(rgb(color::LIVE)).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child("LIVE")))
                 };
                 let section = |t: String| div().px_4().pt_4().pb_1().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::MUTED)).child(t);
                 let live: Vec<_> = self.snap.peers.iter().filter(|p| p.streaming).collect();
-                let rest: Vec<_> = self.snap.peers.iter().filter(|p| !p.streaming).collect();
+                // Those in another room last.
+                let mut rest: Vec<_> = self.snap.peers.iter().filter(|p| !p.streaming).collect();
+                rest.sort_by_key(|p| p.away && !p.me);
                 let v = &self.snap.voice;
                 let in_voice: Vec<_> = self.snap.peers.iter().filter(|p| v.members.contains(&p.id)).collect();
                 let shell = cx.entity().downgrade();

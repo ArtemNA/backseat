@@ -2,6 +2,13 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.2.28
+
+- **Switching rooms is instant.** Every room in your list stays connected in the background, not only the one you watch, stream or talk in, so opening another room and coming back no longer joins again: the people, the streams and the stats are there at once. Before, going back to a room you only looked at took a few seconds, and the window showed the old room meanwhile.
+- **"In another room".** In a room you have not opened (and are not in voice, live or watching there), the others see you dimmed at the end of the list, with *In another room* under your name. Both of you need this version for it. A room you leave with *Leave* stays offline, also after a restart, until you open it again.
+- **A room no longer shows twice on the left.** Sometimes a room was saved a second time with no server, and clicking that copy said the server address was empty. The copy goes by itself when you update.
+- The readme says plainly that a strict NAT (symmetric NAT, CGNAT) works when one of you is behind it, and that with both behind one it may not connect (not tested).
+
 ## 0.2.27
 
 - **Connecting where it never worked: through a hole punched in the NAT.** When two people cannot connect directly (one behind a provider's shared address, CGNAT, the other behind an ordinary home router), Backseat punches a hole through the NAT by itself and connects voice and streams through it, with no relay server in between: the sound and video still go straight from one computer to the other. Both sides find out their kind of NAT in about a second, so with such a pair the hole is punched at once: voice connects in a few seconds, a stream starts in a few seconds. Behind other NATs nothing changes.
