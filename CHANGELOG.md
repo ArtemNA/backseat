@@ -2,6 +2,11 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.2.27-beta.4
+
+- **The connection to the server no longer breaks every few minutes.** It dropped with "The specified data could not be decrypted" every 10-40 minutes, now and then every few (it came back within two seconds, so mostly you did not notice). Backseat read from it with a 1 ms timeout, which Windows does not handle well; it now reads without one.
+- When both sides are on one network, punching through the NAT can no longer connect a side to itself.
+
 ## 0.2.27-beta.3
 
 - **A direct connection (no server) also punches through the NAT.** The invite and the answer now carry each side's NAT kind; when one side is behind a provider's shared address (CGNAT) and the other behind an ordinary router, Backseat punches a hole from the moment each of you pastes the other's text, waiting up to 5 minutes for the other side. If the usual connection does not come up, the connection's own messages go through that hole too, signed with a key made from both texts, so nobody who has not seen your texts can add or change them. Both of you need this version for it; with an older one a direct connection works as before.
