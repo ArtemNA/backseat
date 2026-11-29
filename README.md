@@ -35,9 +35,12 @@ good connection) and the picture as sharp as your upload allows.
 - **Rooms by invite.** Create a room, send the invite link or code. Only people with the
   invite get in. Your rooms stay in the list on the left.
 - **Voice chat** in every room: echo cancelling and noise suppression (speakers work, no
-  headset needed), voice activity or push-to-talk, a volume for each person, your
-  microphone and speakers in the settings. The voice goes directly between you, as the
-  video does.
+  headset needed), voice activity or push-to-talk, a volume for each person, mute anyone
+  just for yourself, see the delay to each person, your microphone and speakers in the
+  settings. The voice goes directly between you, as the video does.
+- **Works behind a provider's shared address (CGNAT) too.** When two computers cannot reach
+  each other directly, Backseat punches a hole through the NAT by itself, in a few seconds,
+  with no relay server: the video and voice still go straight between you.
 - **Rooms keep going in the background.** Switch to another room while you watch, stream
   or talk: your stream, the video you watch and the voice go on, and are there as they
   were when you come back. Such a room has a green dot on the left.
@@ -111,9 +114,11 @@ Good to know before you use it:
 - **One use.** An invite works only once, and only while the app that made it stays open.
 - **The texts contain your network addresses.** Send them only to the person you want to
   connect with.
-- **Some networks will not work**, mostly mobile internet and some providers' shared
-  addresses (CGNAT). The same goes for rooms, since the video always goes directly
-  between the two computers.
+- **Behind a provider's shared address (CGNAT)** it works when the other side is behind an
+  ordinary home router: Backseat punches a hole through the NAT (both of you need 0.2.27
+  or newer), waiting up to 5 minutes for the other to paste. When **both** sides are behind
+  such addresses (often both on mobile internet), it may not connect. The same goes for
+  rooms, since the video always goes directly between the two computers.
 - **Nothing is saved:** a direct connection does not appear in the rooms list.
 
 ## Requirements
@@ -130,15 +135,21 @@ Good to know before you use it:
   time; *Settings → Watching* sets the most you want to receive (handy on slow internet:
   a 50 Mbit/s stream then comes to you at your limit right away).
 - **Keys:** double click or F11 for fullscreen, Esc to leave it, F3 for the quality badge,
-  Shift+F3 for the stats, the mouse wheel on the video for volume. They work anywhere in
-  the window.
+  Shift+F3 for the stats. They work anywhere in the window. In full screen the mouse wheel
+  over the picture zooms in (up to 4x) and you drag the zoomed picture with the left
+  button; the volume is on the video's panel.
 - **Voice:** *Settings → Voice* has the microphone, the speakers, voice activity or a
   push-to-talk key, and the threshold above which you are heard (with a live meter).
-  Click a person in voice to set their volume.
+  Click a person in voice to set their volume, mute them just for you, and see about how
+  long their voice takes to reach you.
 - **Upload limit:** in the go-live dialog, enter your upload speed; Backseat warns when
   one more viewer would not fit.
 - **Logs** for bug reports: *Settings → General → Open the log folder*
-  (`%LOCALAPPDATA%\Backseat\logs`). Send the newest files with a description.
+  (`%LOCALAPPDATA%\Backseat\logs`). Send the newest files with a description. If
+  Backseat closed by itself, `%LOCALAPPDATA%\Backseat\crashes` has a dump of it; it holds
+  the app's memory, so send it only to someone you trust.
+- **Betas:** *Settings → Updates → Get beta versions* brings new things sooner (they may
+  have bugs).
 
 ## Run a signaling server
 

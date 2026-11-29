@@ -2,6 +2,20 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.2.27
+
+- **Connecting where it never worked: through a hole punched in the NAT.** When two people cannot connect directly (one behind a provider's shared address, CGNAT, the other behind an ordinary home router), Backseat punches a hole through the NAT by itself and connects voice and streams through it, with no relay server in between: the sound and video still go straight from one computer to the other. Both sides find out their kind of NAT in about a second, so with such a pair the hole is punched at once: voice connects in a few seconds, a stream starts in a few seconds. Behind other NATs nothing changes.
+- **A direct connection (no server) punches too.** The invite and the answer carry each side's kind of NAT, and each side punches from the moment it pastes the other's text, waiting up to 5 minutes for the other. If the usual connection does not come up, its own messages go through the hole as well, signed with a key made from both texts, so nobody who has not seen your texts can add or change them. Both of you need this version for it.
+- **You see how each connection stands.** By a person in voice, on a stream's tile and in your viewers list: a quiet spinner while connecting, a yellow lightning bolt while punching, a small grey link while the connection goes through a punched hole. Hover them for a word on what they mean.
+- **Mute a person for yourself.** Click someone in voice: *Mute for me* turns their sound off for you only; their volume stays as you set it, and Backseat remembers it by their name. A crossed speaker shows by their name.
+- **The delay to each person in voice.** The same menu shows about how long their voice takes to reach your ears, and its parts: their side (microphone, noise suppression, encoder), the network, what waits on your side, and your output. With someone on an older version their side is not known, and the menu says "at least".
+- **Voice delay no longer grows in long sessions.** Sound that comes faster than it is played (two clocks that differ a little) is trimmed in pauses down to a small cushion, so a voice is not seconds late after an hour.
+- **The connection to the server no longer breaks every few minutes.** It dropped with "The specified data could not be decrypted" every 10-40 minutes (it came back within two seconds, so mostly you did not notice).
+- **The video window.** The mouse wheel no longer changes the volume. In full screen it zooms, now from the stream's full picture with a sharper filter, and you can drag the zoomed picture with the left button.
+- **Beta versions, if you want them.** *Settings → Updates → Get beta versions*. Off (the default) you get stable versions only; turning it off later does not go back by itself, you update when a stable version newer than yours comes out.
+- **Crash records.** If Backseat closes by itself, the log says where, and a dump goes to `%LOCALAPPDATA%\Backseat\crashes` (the last 3 are kept). The dump holds the app's memory, so send it only to someone you trust.
+- **Measurements for sound that hiccups.** Once a minute the log says how late packets came for each voice and stream, how long your own sound took inside Backseat before leaving your computer, and, while you stream, each viewer's round trip and your upload. Send your log (and your friend's) after a session where the sound hiccuped.
+
 ## 0.2.27-beta.5
 
 - **Mute a person for yourself.** Right-click (or click) someone in voice: *Mute for me* turns their sound off for you only; their volume stays as you set it, and Backseat remembers it by their name. A crossed speaker shows by their name.
