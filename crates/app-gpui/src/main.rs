@@ -754,6 +754,7 @@ impl Shell {
                 let v = &self.snap.voice;
                 let in_voice: Vec<_> = self.snap.peers.iter().filter(|p| v.members.contains(&p.id)).collect();
                 let shell = cx.entity().downgrade();
+                let app_core = self.core.clone();
                 let voice_person = |p: &backseat_core::PeerView| {
                     use gpui_kit::component::{Icon, Sizable as _};
                     let (id, name, me) = (p.id, p.name.clone(), p.me);
@@ -781,6 +782,8 @@ impl Shell {
                         // How our connection with them stands: being made, punched through the
                         // NAT, or up through a punched hole (quiet grey, always there while so).
                         .children(side_link_badge(id, voice_link(v, id), shell.clone()))
+                        // Muted for us only (their sound off here): a crossed speaker.
+                        .when(!me && core::peer_muted(&app_core, id), |d| d.child(div().id(SharedString::from(format!("muted-here-{id}"))).text_color(rgb(color::MUTED)).child(Icon::default().path("icons/volume-x.svg").small())))
                         .when(muted, |d| d.child(div().text_color(rgb(color::LIVE)).child(Icon::default().path("icons/mic-off.svg").small())))
                         .when(deaf, |d| d.child(div().text_color(rgb(color::LIVE)).child(Icon::default().path("icons/headphone-off.svg").small())))
                 };

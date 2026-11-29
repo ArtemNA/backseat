@@ -360,8 +360,13 @@ impl Drop for DirectNat {
 }
 
 /// Probes a second on the easy side once its first round is out, while it waits for the other
-/// side (a minute's worth stays in its router's table: some 3,000 entries).
-const TRICKLE_PER_SEC: u64 = 50;
+/// side. 50 a second kept ~3,000 unanswered entries in a cheap router's table for 5 minutes
+/// (~15,000 probes in all); 20 keep ~1,200 (~8,700 in all), and a side that starts late waits
+/// ~12 s on average for a hit instead of ~5 (each probe hits one of the hard side's 256 ports
+/// with odds of 256 / 64,512).
+const TRICKLE_PER_SEC: u64 = 20;
+
+
 
 /// How long one side punches for the other to paste its text and start.
 pub const DIRECT_WINDOW: Duration = Duration::from_secs(300);

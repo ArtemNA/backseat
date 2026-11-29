@@ -159,6 +159,23 @@ pub(crate) fn save_volume(name: &str, percent: f32) {
     set_setting("voiceVolumes", serde_json::Value::Object(m));
 }
 
+/// Members muted here, by name (kept like the volumes).
+pub(crate) fn muted_names() -> Vec<String> {
+    match settings().get("voiceMuted") {
+        Some(serde_json::Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
+        _ => vec![],
+    }
+}
+
+pub(crate) fn save_muted(name: &str, on: bool) {
+    let mut m = muted_names();
+    m.retain(|n| n != name);
+    if on {
+        m.push(name.to_string());
+    }
+    set_setting("voiceMuted", serde_json::Value::Array(m.into_iter().map(serde_json::Value::String).collect()));
+}
+
 pub struct VoiceMenu {
     pub(crate) id: u64,
     name: String,
@@ -176,6 +193,7 @@ impl Shell {
             return;
         }
         let saved = volumes();
+        let muted = muted_names();
         for id in &members {
             if *id == self.snap.me {
                 continue;
@@ -183,6 +201,9 @@ impl Shell {
             if let Some(p) = self.snap.peers.iter().find(|p| p.id == *id) {
                 let v = saved.get(&p.name).and_then(|v| v.as_f64()).unwrap_or(100.0);
                 core::set_peer_volume(&self.core, *id, v / 100.0);
+                if muted.contains(&p.name) {
+                    core::set_peer_muted(&self.core, *id, true);
+                }
             }
         }
         self.volumes_for = members;
@@ -242,8 +263,47 @@ impl Shell {
                         .flex_col()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::BRIGHT)).child(name.clone()))
+                        // Mouth to ear with them, renewed every 2 s ("?" for a part not known
+                        // yet: their side comes from them, an older version tells nothing).
+                        .children(core::peer_latency(&self.core, id).map(|l| {
+                            let ms = |v: Option<f64>| v.map(|v| format!("{v:.0}")).unwrap_or_else(|| "?".into());
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(div().text_xs().text_color(rgb(color::TEXT)).child(tf("voice.latency", &[("n", &format!("{:.0}", l.total()))])))
+                                .child(div().text_xs().text_color(rgb(color::MUTED)).child(tf("voice.latency_parts", &[("a", &ms(l.theirs)), ("b", &ms(l.network)), ("c", &format!("{:.0}", l.buffer)), ("d", &format!("{:.0}", l.output))])))
+                        }))
                         .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::MUTED)).child(tf("voice.volume", &[("n", &format!("{:.0}", m.percent))])))
                         .child(div().cursor_pointer().child(Slider::new(&m.slider)))
+                        .child({
+                            // Their sound off for us only; the volume above stays.
+                            let on = core::peer_muted(&self.core, id);
+                            let n = name.clone();
+                            div()
+                                .id("voice-mute")
+                                .self_start()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(rgb(if on { color::LIVE } else { color::MUTED }))
+                                .hover(|s| s.bg(rgb(0x35373c)))
+                                .child({
+                                    use gpui_kit::component::Sizable as _;
+                                    gpui_kit::component::Icon::default().path(if on { "icons/volume-x.svg" } else { "icons/volume-2.svg" }).small()
+                                })
+                                .child(t(if on { "voice.unmute_member" } else { "voice.mute_member" }))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let on = !core::peer_muted(&this.core, id);
+                                    core::set_peer_muted(&this.core, id, on);
+                                    save_muted(&n, on);
+                                    cx.notify();
+                                }))
+                        })
                         .when((m.percent - 100.0).abs() >= 0.5, |d| {
                             d.child(
                                 div()

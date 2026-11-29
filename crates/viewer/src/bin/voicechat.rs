@@ -155,8 +155,27 @@ fn main() {
     println!("voice: in room {room} as {name} (id {})", session.id);
     let t0 = Instant::now();
     let mut last_links = std::collections::HashMap::new();
+    // A watchdog for this loop: the step it is in, told when it stands still for 5 s.
+    let step = std::sync::Arc::new(std::sync::Mutex::new(("start", Instant::now())));
+    {
+        let step = step.clone();
+        std::thread::spawn(move || {
+            let mut told = "";
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let (name, since) = *step.lock().unwrap();
+                if since.elapsed() > Duration::from_secs(5) && told != name {
+                    eprintln!("watchdog: the loop stands in \"{name}\" for {} s", since.elapsed().as_secs());
+                    told = name;
+                }
+            }
+        });
+    }
+    let at = |name: &'static str| *step.lock().unwrap() = (name, Instant::now());
     loop {
+        at("sleep");
         std::thread::sleep(Duration::from_secs(1));
+        at("peers");
         let s = t0.elapsed().as_secs();
         if leave_after > 0 && s >= leave_after {
             session.leave_voice();
@@ -175,7 +194,9 @@ fn main() {
                 watching = true;
             }
         }
+        at("out level");
         let out = std::mem::replace(&mut *out_max.lock().unwrap(), -100.0);
+        at("output latency");
         if s % 5 == 0 {
             if let Ok(p) = media::playback::get() {
                 eprintln!("shared output latency {} ms", p.render_latency().mseconds());
@@ -189,11 +210,13 @@ fn main() {
                 }
             }
         }
+        at("links");
         for (id, l) in voice.links() {
             if last_links.insert(id, l) != Some(l) {
                 eprintln!("link: {id} {l:?}");
             }
         }
+        at("levels");
         let mut line = format!("t {s:>3} mic {:>6.1} max {:>6.1} raw {:>6.1} out {out:>6.1}", voice.mic_db(), voice.mic_max_db(), voice.raw_max_db());
         let mut levels = voice.peer_db();
         levels.sort_by_key(|(id, _)| *id);
@@ -201,7 +224,28 @@ fn main() {
             let n = peers.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_else(|| id.to_string());
             line += &format!(" | {n} {db:>6.1}");
         }
+        at("print");
         println!("{line}");
+        at("latency");
+        // Every other second: mouth to ear with each member, in parts (`peer_latency`).
+        if s % 2 == 0 {
+            for p in &peers {
+                if let Some(l) = voice.peer_latency(p.id) {
+                    let ms = |v: Option<f64>| v.map(|v| format!("{v:.0}")).unwrap_or_else(|| "?".into());
+                    println!("lat {} total {:.0} theirs {} network {} buffer {:.0} output {:.0}", p.name, l.total(), ms(l.theirs), ms(l.network), l.buffer, l.output);
+                }
+            }
+        }
+        // Tests only: STREAMER_DEBUG_MUTE_PEERS="<from s>-<to s>": every member muted for us in
+        // that span (as the member's menu does), their volume left as it is.
+        if let Some((a, b)) = std::env::var("STREAMER_DEBUG_MUTE_PEERS").ok().and_then(|v| v.split_once('-').map(|(a, b)| (a.parse::<u64>().ok(), b.parse::<u64>().ok()))).and_then(|(a, b)| Some((a?, b?))) {
+            if s == a || s == b {
+                for p in &peers {
+                    voice.set_peer_muted(p.id, s == a);
+                }
+                eprintln!("test: members {} at {s} s", if s == a { "muted" } else { "unmuted" });
+            }
+        }
         if seconds > 0 && s >= seconds {
             break;
         }

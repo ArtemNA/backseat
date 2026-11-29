@@ -211,6 +211,59 @@ struct Peer {
     recv: Arc<Mutex<Option<(Vec<gst::Element>, gst::Pad)>>>,
     level: Arc<Level>,
     link: Arc<dyn Outbox>,
+    /// How long our sound took to leave for them (capture to the network), the most since
+    /// the last report: f64 ms as bits.
+    send_ms: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// Mouth to ear with one member, in parts (ms), for the member's menu. Their part is what
+/// they tell us (capture, noise suppression, encoder, their queues); None until told (an
+/// older version tells nothing).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PeerLatency {
+    pub theirs: Option<f64>,
+    /// Half the round trip of our connection with them.
+    pub network: Option<f64>,
+    /// Our jitter buffer (as set) and what waits before our mixer now.
+    pub buffer: f64,
+    /// Our mixer's room and our output's latency.
+    pub output: f64,
+}
+
+impl PeerLatency {
+    pub fn total(&self) -> f64 {
+        self.theirs.unwrap_or(0.0) + self.network.unwrap_or(0.0) + self.buffer + self.output
+    }
+}
+
+/// What a member's menu shows, per member: (their part, half the round trip, what waits
+/// before our mixer).
+#[derive(Clone, Copy, Debug, Default)]
+struct LatNow {
+    theirs: Option<f64>,
+    network: Option<f64>,
+    wait: f64,
+}
+
+/// How often our part of the delay is told and the parts renewed.
+const LAT_EVERY: Duration = Duration::from_secs(2);
+
+/// The round trip (ms) of `webrtc`'s sound, from its RTCP reports; None before one came.
+fn round_trip_ms(webrtc: &gst::Element) -> Option<f64> {
+    let promise = gst::Promise::new();
+    webrtc.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
+    if promise.wait() != gst::PromiseResult::Replied {
+        return None;
+    }
+    let reply = promise.get_reply()?;
+    reply
+        .iter()
+        .filter_map(|(_, v)| v.get::<gst::Structure>().ok())
+        .filter(|s| s.has_field("round-trip-time"))
+        .filter_map(|s| s.get::<f64>("round-trip-time").ok())
+        .filter(|r| *r > 0.0)
+        .map(|r| r * 1000.0)
+        .reduce(f64::max)
 }
 
 /// The "hi" payload of a fresh join into voice: whoever has a connection with the sender
@@ -262,6 +315,12 @@ pub struct Voice {
     transmit: AtomicBool,
     /// Loudness per peer (1: as received), kept for a peer whose sound comes later.
     volumes: Arc<Mutex<HashMap<PeerId, f64>>>,
+    /// Peers muted here (their sound off for us only; their volume kept).
+    muted_peers: Arc<Mutex<std::collections::HashSet<PeerId>>>,
+    /// Mouth-to-ear parts per peer, renewed every `LAT_EVERY` (`report_latency`).
+    lat: Mutex<HashMap<PeerId, LatNow>>,
+    /// Our output's latency (ms), renewed with `lat`.
+    out_ms: std::sync::atomic::AtomicU64,
     /// Voice activity threshold (`Gate`): below it for a while, silence goes out.
     gate: Arc<Gate>,
     /// This voice itself, for the threads that reconnect a peer.
@@ -592,8 +651,17 @@ impl Voice {
                 f(e);
             }
         })));
-        let v = Arc::new(Self { puncher: Mutex::default(), pinned: Arc::default(), pipeline, mixer, mic_pipe, mic: send.to_vec(), mute, tee, room_stop, cfg, peers: Mutex::default(), mic_level, raw_level, stopped: AtomicBool::new(false), deafened: Arc::default(), mic_muted: AtomicBool::new(false), transmit: AtomicBool::new(true), volumes: Arc::default(), gate, me: Mutex::default(), on_mic_error });
+        let v = Arc::new(Self { puncher: Mutex::default(), pinned: Arc::default(), pipeline, mixer, mic_pipe, mic: send.to_vec(), mute, tee, room_stop, cfg, peers: Mutex::default(), mic_level, raw_level, stopped: AtomicBool::new(false), deafened: Arc::default(), mic_muted: AtomicBool::new(false), transmit: AtomicBool::new(true), volumes: Arc::default(), muted_peers: Arc::default(), lat: Mutex::default(), out_ms: Default::default(), gate, me: Mutex::default(), on_mic_error });
         *v.me.lock().unwrap() = Arc::downgrade(&v);
+        let me = Arc::downgrade(&v);
+        let _ = std::thread::Builder::new().name("voice-latency".into()).spawn(move || loop {
+            std::thread::sleep(LAT_EVERY);
+            let Some(v) = me.upgrade() else { return };
+            if v.stopped.load(Ordering::SeqCst) {
+                return;
+            }
+            v.report_latency();
+        });
         Ok(v)
     }
 
@@ -870,6 +938,7 @@ impl Voice {
         // shared output that latency is everyone's: a watched stream's sound came 170 ms later
         // while anyone was in voice (output latency 210 ms against 40). Set on each one.
         crate::diag::watch_jitterbuffers(&webrtc, format!("voice {id}"));
+        crate::diag::watch_sockets(&webrtc, format!("voice {id}"), VOICE_PT as u8, 48_000);
         if let Some(rtpbin) = webrtc.downcast_ref::<gst::Bin>().and_then(|b| b.by_name("rtpbin")) {
             let ms = self.cfg.latency_ms;
             rtpbin.connect("new-jitterbuffer", false, move |v| {
@@ -931,14 +1000,15 @@ impl Voice {
         }
         let level = Arc::new(Level::default());
         let recv: Arc<Mutex<Option<(Vec<gst::Element>, gst::Pad)>>> = Arc::default();
-        let (pw, mixer, r, lv, vols, deaf) = (self.pipeline.downgrade(), self.mixer.clone(), recv.clone(), level.clone(), self.volumes.clone(), self.deafened.clone());
+        let (pw, mixer, r, lv, vols, deaf, muted) = (self.pipeline.downgrade(), self.mixer.clone(), recv.clone(), level.clone(), self.volumes.clone(), self.deafened.clone(), self.muted_peers.clone());
         webrtc.connect_pad_added(move |_, pad| {
             if pad.direction() != gst::PadDirection::Src {
                 return;
             }
             let Some(p) = pw.upgrade() else { return };
             let volume = vols.lock().unwrap().get(&id).copied().unwrap_or(1.0);
-            match receive(&p, &mixer, pad, id, &lv, volume, deaf.load(Ordering::SeqCst)) {
+            let off = deaf.load(Ordering::SeqCst) || muted.lock().unwrap().contains(&id);
+            match receive(&p, &mixer, pad, id, &lv, volume, off) {
                 Ok(chain) => *r.lock().unwrap() = Some(chain),
                 Err(e) => eprintln!("voice: cannot play {id}: {e}"),
             }
@@ -985,13 +1055,25 @@ impl Voice {
             e.sync_state_with_parent().map_err(|e| e.to_string())?;
         }
         crate::diag::watch_send(&pay, format!("voice to {id}"));
+        // Our part of the delay, told to them (`report_latency`).
+        let send_ms: Arc<std::sync::atomic::AtomicU64> = Arc::default();
+        {
+            let (sm, el) = (send_ms.clone(), pay.downgrade());
+            pay.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let (Some(now), Some(pts)) = (el.upgrade().and_then(|e| e.current_running_time()), info.buffer().and_then(|b| b.pts())) {
+                    let ms = (now.nseconds() as f64 - pts.nseconds() as f64) / 1e6;
+                    let _ = sm.try_update(Ordering::Relaxed, Ordering::Relaxed, |b| (ms > f64::from_bits(b)).then_some(ms.to_bits()));
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
         let tee_pad = self.tee.request_pad_simple("src_%u").unwrap();
         // Spoiled variant for the gate: nothing is sent.
         if std::env::var_os("STREAMER_DEBUG_VOICE_NO_SEND").is_none() {
             tee_pad.link(&queue.static_pad("sink").unwrap()).map_err(|e| format!("voice {id}: {e:?}"))?;
         }
         let early = ice.pinned.is_none().then(|| webrtc.clone());
-        peers.insert(id, Peer { webrtc, up, offerer, handled: Arc::default(), missed: Arc::default(), hole: ice.pinned, send: vec![queue, pay], tee_pad, recv, level, link });
+        peers.insert(id, Peer { webrtc, up, offerer, handled: Arc::default(), missed: Arc::default(), hole: ice.pinned, send: vec![queue, pay], tee_pad, recv, level, link, send_ms });
         eprintln!("voice: connecting with {id} ({})", if offerer { "offering" } else { "answering" });
         // Not on a punched hole: punch at once beside the direct try, if the NAT kinds say so.
         if let (Some(w), Some(v)) = (early, self.me.lock().unwrap().upgrade()) {
@@ -1003,6 +1085,7 @@ impl Voice {
     /// Closes the connection to `id`.
     pub fn remove_peer(&self, id: PeerId) {
         let Some(p) = self.peers.lock().unwrap().remove(&id) else { return };
+        self.lat.lock().unwrap().remove(&id);
         let tee = &self.tee;
         // Unlink the tee pad between buffers.
         if let Some(peer) = p.tee_pad.peer() {
@@ -1060,6 +1143,14 @@ impl Voice {
                 }
             }
             "ice" => crate::host::add_ice(&webrtc, payload),
+            // Their part of the delay to us (`report_latency`).
+            "lat" => {
+                if let Ok(ms) = payload.trim().parse::<f64>() {
+                    if ms.is_finite() && (0.0..10_000.0).contains(&ms) {
+                        self.lat.lock().unwrap().entry(id).or_default().theirs = Some(ms);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1109,9 +1200,7 @@ impl Voice {
     pub fn set_deafened(&self, on: bool) {
         self.deafened.store(on, Ordering::SeqCst);
         for id in self.peer_ids() {
-            if let Some(v) = self.pipeline.by_name(&format!("vvol-{id}")) {
-                v.set_property("mute", on);
-            }
+            self.apply_peer_mute(id);
         }
     }
 
@@ -1126,6 +1215,85 @@ impl Voice {
 
     pub fn peer_volume(&self, id: PeerId) -> f64 {
         self.volumes.lock().unwrap().get(&id).copied().unwrap_or(1.0)
+    }
+
+    /// Every `LAT_EVERY`: tells each peer our part of the delay to them, and renews ours to
+    /// them (half the round trip, what waits before our mixer) and our output's latency.
+    fn report_latency(&self) {
+        let peers: Vec<(PeerId, gst::Element, Arc<dyn Outbox>, Arc<std::sync::atomic::AtomicU64>)> =
+            self.peers.lock().unwrap().iter().map(|(id, p)| (*id, p.webrtc.clone(), p.link.clone(), p.send_ms.clone())).collect();
+        for (id, webrtc, link, send_ms) in peers {
+            let sent = f64::from_bits(send_ms.swap(0, Ordering::Relaxed));
+            // STREAMER_DEBUG_NO_LAT: not told (the spoiled variant: as an older version).
+            if sent > 0.0 && std::env::var_os("STREAMER_DEBUG_NO_LAT").is_none() {
+                link.send("lat", &format!("{sent:.0}"));
+            }
+            let rtt = round_trip_ms(&webrtc);
+            // What waits before our mixer, the mean of a few looks: it swings between near
+            // nothing and the mixer's next helping (measured 80..220 ms one look to the next).
+            let wait = match self.pipeline.by_name(&format!("vwait-{id}")) {
+                Some(q) => {
+                    let mut sum = 0.0;
+                    for _ in 0..8 {
+                        sum += q.property::<u64>("current-level-time") as f64 / 1e6;
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    sum / 8.0
+                }
+                None => 0.0,
+            };
+            let mut l = self.lat.lock().unwrap();
+            let e = l.entry(id).or_default();
+            e.network = rtt.map(|r| r / 2.0);
+            e.wait = wait;
+        }
+        if let Ok(p) = crate::playback::get() {
+            self.out_ms.store(p.render_latency().mseconds(), Ordering::Relaxed);
+        }
+    }
+
+    /// Mouth to ear with `id` now, in parts (None: not in voice with them).
+    pub fn peer_latency(&self, id: PeerId) -> Option<PeerLatency> {
+        if !self.peers.lock().unwrap().contains_key(&id) {
+            return None;
+        }
+        let l = self.lat.lock().unwrap().get(&id).copied().unwrap_or_default();
+        Some(PeerLatency {
+            theirs: l.theirs,
+            network: l.network,
+            buffer: self.cfg.latency_ms as f64 + l.wait,
+            // The mixer's room for a late piece (30 ms) and the output device.
+            output: 30.0 + self.out_ms.load(Ordering::Relaxed) as f64,
+        })
+    }
+
+    /// One member's sound off (for us only) or on again; their volume stays as it was.
+    /// STREAMER_DEBUG_PEER_MUTE_NOOP: nothing happens (the spoiled variant of its gate).
+    pub fn set_peer_muted(&self, id: PeerId, on: bool) {
+        if std::env::var_os("STREAMER_DEBUG_PEER_MUTE_NOOP").is_some() {
+            return;
+        }
+        {
+            let mut m = self.muted_peers.lock().unwrap();
+            if on {
+                m.insert(id);
+            } else {
+                m.remove(&id);
+            }
+        }
+        self.apply_peer_mute(id);
+    }
+
+    pub fn peer_muted(&self, id: PeerId) -> bool {
+        self.muted_peers.lock().unwrap().contains(&id)
+    }
+
+    /// A peer's volume element muted while we are deafened or they are muted here.
+    fn apply_peer_mute(&self, id: PeerId) {
+        let off = self.deafened.load(Ordering::SeqCst) || self.peer_muted(id);
+        if let Some(v) = self.pipeline.by_name(&format!("vvol-{id}")) {
+            v.set_property("mute", off);
+        }
     }
 
     /// dBFS of our microphone (after the echo canceller) over the last 100 ms.

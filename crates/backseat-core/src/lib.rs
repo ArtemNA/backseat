@@ -471,6 +471,23 @@ pub fn peer_volume(app: &App, id: u64) -> f64 {
     voice_session(app).and_then(|s| s.voice()).map(|v| v.peer_volume(id)).unwrap_or(1.0)
 }
 
+/// One member's sound off for us only (their volume kept), or on again.
+pub fn set_peer_muted(app: &App, id: u64, on: bool) {
+    eprintln!("voice: {id} {} here", if on { "muted" } else { "unmuted" });
+    if let Some(v) = voice_session(app).and_then(|s| s.voice()) {
+        v.set_peer_muted(id, on);
+    }
+}
+
+/// Mouth to ear with a member in voice, in parts; None when not in voice with them.
+pub fn peer_latency(app: &App, id: u64) -> Option<media::voice::PeerLatency> {
+    voice_session(app).and_then(|s| s.voice()).and_then(|v| v.peer_latency(id))
+}
+
+pub fn peer_muted(app: &App, id: u64) -> bool {
+    voice_session(app).and_then(|s| s.voice()).is_some_and(|v| v.peer_muted(id))
+}
+
 /// Microphones (`input`) or speakers to pick from. Listing them takes ~0.7 s each (measured),
 /// so the lists are kept: made in the background at start, renewed in the background each
 /// time they are asked for; only the very first ask waits.
