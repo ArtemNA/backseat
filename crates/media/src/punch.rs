@@ -257,6 +257,11 @@ fn punch_easy_hard(sock: &UdpSocket, ip: Ipv4Addr, until: Instant, rng: &mut Rng
 }
 
 /// `punch_easy_hard`, given up when `go()` says no.
+/// `to` is `sock`'s own port on an address of this computer.
+fn is_own(sock: &UdpSocket, to: SocketAddr) -> bool {
+    sock.local_addr().is_ok_and(|me| me.port() == to.port()) && (to.ip().is_loopback() || UdpSocket::bind((to.ip(), 0)).is_ok())
+}
+
 fn punch_easy_hard_while(sock: &UdpSocket, ip: Ipv4Addr, until: Instant, rng: &mut Rng, go: &dyn Fn() -> bool) -> Option<Pinned> {
     let mut buf = [0u8; 64];
     let mut next = Instant::now();
@@ -266,6 +271,11 @@ fn punch_easy_hard_while(sock: &UdpSocket, ip: Ipv4Addr, until: Instant, rng: &m
         let mut burst = 0;
         while sent < MAX_PROBES && Instant::now() >= next && burst < 10 {
             let to = SocketAddr::new(ip.into(), 1024 + (rng.next() % (65536 - 1024)) as u16);
+            // Not our own port: with both sides on one address (tests; one network) a probe
+            // to it came back to us and read as the other side's (we punched to ourselves).
+            if is_own(sock, to) {
+                continue;
+            }
             let _ = sock.send_to(PROBE, to);
             filter.sent(to);
             next += Duration::from_millis(2);
@@ -445,6 +455,11 @@ fn punch_easy_trickle(sock: &UdpSocket, ip: Ipv4Addr, until: Instant, rng: &mut 
     while Instant::now() < until && go() {
         if Instant::now() >= next {
             let to = SocketAddr::new(ip.into(), 1024 + (rng.next() % (65536 - 1024)) as u16);
+            // Not our own port: with both sides on one address (tests; one network) a probe
+            // to it came back to us and read as the other side's (we punched to ourselves).
+            if is_own(sock, to) {
+                continue;
+            }
             let _ = sock.send_to(PROBE, to);
             filter.sent(to);
             next = Instant::now() + every;
