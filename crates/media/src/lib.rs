@@ -2,6 +2,7 @@
 //! signaling link, clock sync for latency measurement, and platform specifics.
 
 pub mod catchup;
+pub mod chat;
 pub mod clock;
 pub mod config;
 pub mod crash;

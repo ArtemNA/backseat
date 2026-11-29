@@ -1098,6 +1098,8 @@ fn do_connect_unless(app: &Arc<App>, server: &str, room: &str, name: &str, title
         step_away(app);
     }
     let (s, events) = Session::join_resuming(server, room, name, title, saved_places().remove(&key))?;
+    // The chat links with the members (no chat to show yet: the links only, kept up).
+    s.start_chat(IceConfig::default());
     // Tests only: STREAMER_DEBUG_REJOIN_SLOW_JOIN=ms makes a rejoin's join take that much
     // longer, so a Leave can land while it runs.
     if let (Some(_), Some(ms)) = (cancel, std::env::var("STREAMER_DEBUG_REJOIN_SLOW_JOIN").ok().and_then(|v| v.parse().ok())) {

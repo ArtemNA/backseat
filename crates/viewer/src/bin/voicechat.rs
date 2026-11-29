@@ -102,6 +102,8 @@ fn main() {
         eprintln!("cannot join: {e}");
         std::process::exit(1);
     });
+    // Tests only: STREAMER_TEST_CHAT: the chat links run beside voice, as in the app.
+    let _chat = std::env::var_os("STREAMER_TEST_CHAT").and_then(|_| session.start_chat(cfg.ice.clone()));
     let mut watching = false;
     if voice_after > 0 {
         let t = Instant::now();

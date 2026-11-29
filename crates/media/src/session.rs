@@ -25,6 +25,8 @@ const TO_VIEWER: &str = "s/";
 const VOICE: &str = "c/";
 /// Hole punching between two members (`crate::punch`).
 const PUNCH: &str = "p/";
+/// The chat link between two members (`crate::chat`).
+const CHAT: &str = "t/";
 /// A viewer to the streamer: "my connection with you is new (on a punched hole), make yours
 /// again". Not passed to the host's own messages.
 const RESTART: &str = "restart";
@@ -143,6 +145,8 @@ pub struct Session {
     pub puncher: Arc<crate::punch::Puncher>,
     /// Ourselves, for work started where only `&self` is at hand.
     me: std::sync::OnceLock<std::sync::Weak<Session>>,
+    /// The chat links with the other members, once started (`start_chat`).
+    chat: std::sync::OnceLock<Arc<crate::chat::ChatLinks>>,
 }
 
 impl Session {
@@ -200,6 +204,7 @@ impl Session {
             events: tx,
             voice_join: Mutex::new(()),
             me: Default::default(),
+            chat: Default::default(),
         });
         let _ = s.me.set(Arc::downgrade(&s));
         let _ = s.events.send(Event::Peers(peers));
@@ -288,6 +293,9 @@ impl Session {
     /// Leaves and waits up to `wait` until the server is told: for an app about to exit.
     /// Closes the room's connection with no Leave (see `ServerClient::close_keeping_place`).
     pub fn close_keeping_place(&self) {
+        if let Some(c) = self.chat() {
+            c.stop();
+        }
         self.client.close_keeping_place();
     }
 
@@ -761,8 +769,35 @@ impl Session {
             self.stop_streaming();
         }
         self.leave_voice();
+        if let Some(c) = self.chat() {
+            c.stop();
+        }
         // On purpose: the server drops us now instead of keeping our place for a reconnect.
         self.client.send(ClientMsg::Leave);
+    }
+
+    /// Starts the chat links with every other member (and with each who comes later). Not
+    /// in a direct session (a later step). Once; later calls return the same links.
+    pub fn start_chat(&self, ice: crate::config::IceConfig) -> Option<Arc<crate::chat::ChatLinks>> {
+        if self.direct {
+            return None;
+        }
+        let mut new = false;
+        let chat = self.chat.get_or_init(|| {
+            new = true;
+            let client = self.client.clone();
+            crate::chat::ChatLinks::new(self.id, ice, self.puncher.clone(), move |to| Arc::new(Tagged { inner: client.to_peer(to), tag: CHAT }) as Arc<dyn Outbox>)
+        });
+        if new {
+            for id in self.peers().iter().map(|p| p.id) {
+                chat.hello(id);
+            }
+        }
+        Some(chat.clone())
+    }
+
+    pub fn chat(&self) -> Option<Arc<crate::chat::ChatLinks>> {
+        self.chat.get().cloned()
     }
 
     /// Joins the room's voice chat: everyone else in it connects with us.
@@ -924,6 +959,9 @@ impl Session {
                 if self.voice().is_some() {
                     self.voice_link(id).send("hi", "");
                 }
+                if let Some(c) = self.chat() {
+                    c.hello(id);
+                }
             }
             ServerMsg::PeerUpdated { peer } => {
                 let stopped = !peer.streaming;
@@ -943,6 +981,9 @@ impl Session {
                 self.end_watch(id, "the streamer left", false);
                 self.drop_viewer(id);
                 self.voice_gone(id);
+                if let Some(c) = self.chat() {
+                    c.remove(id);
+                }
             }
             ServerMsg::SubscribeRequest { viewer, quality } => self.add_viewer(viewer, quality),
             ServerMsg::UnsubscribeRequest { viewer } => self.drop_viewer(viewer),
@@ -976,6 +1017,10 @@ impl Session {
                     self.on_voice(from, k, &payload);
                 } else if let Some(k) = kind.strip_prefix(PUNCH) {
                     self.puncher.on_message(from, k, &payload);
+                } else if let Some(k) = kind.strip_prefix(CHAT) {
+                    if let Some(c) = self.chat() {
+                        c.on_message(from, k, &payload);
+                    }
                 } else if let Some(k) = kind.strip_prefix(TO_VIEWER) {
                     let w = self.state.lock().unwrap().watches.get(&from).cloned();
                     if let Some(w) = w {
@@ -1008,6 +1053,19 @@ impl Session {
                 }
                 for id in gone_viewers {
                     self.drop_viewer(id);
+                }
+                // Chat: links with who left meanwhile go; the others hear "hi" again (a link
+                // that broke meanwhile is made anew by its keepalive).
+                if let Some(c) = self.chat() {
+                    let here: Vec<PeerId> = peers.iter().map(|p| p.id).collect();
+                    for (id, _) in c.states() {
+                        if !here.contains(&id) {
+                            c.remove(id);
+                        }
+                    }
+                    for id in here {
+                        c.hello(id);
+                    }
                 }
                 // Voice: who left meanwhile is gone; the others hear "hi" again, so whoever
                 // joined meanwhile (their "hi" to us was lost) connects with us now, and whoever

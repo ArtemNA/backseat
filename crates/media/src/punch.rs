@@ -49,7 +49,7 @@ const SOCKETS: usize = if cfg!(windows) { 256 } else { 128 };
 /// watching each other's streams punch two holes, not one). Between `me` and `from`, the
 /// streamer is one of them.
 fn slot_ok(slot: &str, me: PeerId, from: PeerId) -> bool {
-    slot == "voice" || slot == watch_slot(me) || slot == watch_slot(from)
+    slot == "voice" || slot == "chat" || slot == watch_slot(me) || slot == watch_slot(from)
 }
 
 /// The slot for watching the stream of `streamer`.
@@ -57,9 +57,13 @@ pub fn watch_slot(streamer: PeerId) -> String {
     format!("w{streamer}")
 }
 
-/// What a slot is for: "voice" or "watch" (its hook in `Puncher::on_info`).
+/// What a slot is for: "voice", "chat" or "watch" (its hook in `Puncher::on_info`).
 fn slot_class(slot: &str) -> &'static str {
-    if slot == "voice" { "voice" } else { "watch" }
+    match slot {
+        "voice" => "voice",
+        "chat" => "chat",
+        _ => "watch",
+    }
 }
 /// How long a punch may take before it is given up.
 const PUNCH_FOR: Duration = Duration::from_secs(15);
@@ -570,7 +574,7 @@ impl Puncher {
         Arc::new(Self { me, send, heard: Mutex::default(), heard_cv: std::sync::Condvar::new(), failed: Mutex::default(), running: Mutex::default(), early_running: Mutex::default(), join_after: Mutex::default(), probing: Mutex::default(), on_info: Mutex::default() })
     }
 
-    /// `f(peer, slot)` when a peer's "info" comes for a slot of `class` ("voice" or "watch")
+    /// `f(peer, slot)` when a peer's "info" comes for a slot of `class` ("voice", "chat" or "watch")
     /// while we are not punching with it for that slot.
     pub fn on_info(&self, class: &'static str, f: impl Fn(PeerId, &str) + std::marker::Send + Sync + 'static) {
         self.on_info.lock().unwrap().insert(class, Arc::new(f));
