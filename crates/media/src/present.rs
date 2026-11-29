@@ -249,6 +249,9 @@ struct WinState {
     dragging: bool,
     /// Fullscreen only: the wheel over the picture zooms in (to 4x) and out.
     zoom: crate::scaler::Zoom,
+    /// The zoomed picture is being dragged: where the button went down (client pixels) and
+    /// the zoom then.
+    pan: Option<((i32, i32), crate::scaler::Zoom)>,
 }
 
 /// Sets mute and/or volume (0..1) when given and returns both as they now are.
@@ -391,9 +394,9 @@ unsafe fn controls_mouse(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> bool {
         let mut map = WINDOWS.lock().unwrap();
         let Some(st) = map.get_mut(&(hwnd.0 as isize)) else { return false };
         let showing = st.controls_until.is_some_and(|t| t > std::time::Instant::now());
-        // Fullscreen, the wheel zooms: it does not bring the panel up (a next notch near the
-        // bottom then set the volume instead, second review 2026-11-22).
-        if msg == WM_MOUSEMOVE || (msg == WM_MOUSEWHEEL && st.fullscreen.is_none()) {
+        // The wheel does not bring the panel up: it only zooms (fullscreen), and a notch near
+        // the bottom set the volume once the panel showed (second review 2026-11-22).
+        if msg == WM_MOUSEMOVE || (msg == WM_MOUSEWHEEL && st.fullscreen.is_none() && wheel_volume()) {
             st.controls_until = Some(std::time::Instant::now() + CONTROLS_FOR);
         }
         // Taken before the button-up clears it: cleared first, the button-up never saw a drag
@@ -408,23 +411,36 @@ unsafe fn controls_mouse(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> bool {
         (st.audio.clone(), showing, dragging)
     };
     let (size, scale) = client_and_scale(hwnd);
-    // Fullscreen, the wheel over the picture zooms (to the point under the cursor); over the
-    // controls' panel it sets the volume, as everywhere outside fullscreen. The wheel's point
-    // comes in screen pixels. STREAMER_DEBUG_NO_ZOOM: the volume everywhere (the old way).
-    if msg == WM_MOUSEWHEEL && std::env::var_os("STREAMER_DEBUG_NO_ZOOM").is_none() {
-        let mut p = windows::Win32::Foundation::POINT { x, y };
-        let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut p);
-        let over_panel = showing && crate::controls::hit(size, scale, p.x, p.y) != crate::controls::Hit::Outside;
-        let mut map = WINDOWS.lock().unwrap();
-        if let Some(st) = map.get_mut(&(hwnd.0 as isize)) {
-            // Only with the cursor over the picture (the wheel can come to the focused window
-            // from a cursor on another monitor).
-            let inside = p.x >= 0 && p.y >= 0 && (p.x as u32) < size.0 && (p.y as u32) < size.1;
-            if st.fullscreen.is_some() && !over_panel && inside {
-                let notches = ((w.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
-                st.zoom = st.zoom.wheel(notches, (p.x as f32 / size.0 as f32, p.y as f32 / size.1 as f32));
-                return true;
+    // Fullscreen, the wheel over the picture zooms (to the point under the cursor). It sets the
+    // volume nowhere: it did outside fullscreen and over the panel, and turned the sound by
+    // accident (user's request 2026-11-28). The wheel's point comes in screen pixels.
+    // STREAMER_DEBUG_NO_ZOOM: no zoom; STREAMER_DEBUG_WHEEL_VOLUME: the volume where it was
+    // (the old way, the spoiled variant).
+    if msg == WM_MOUSEWHEEL {
+        if std::env::var_os("STREAMER_DEBUG_NO_ZOOM").is_none() {
+            let mut p = windows::Win32::Foundation::POINT { x, y };
+            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut p);
+            let over_panel = showing && crate::controls::hit(size, scale, p.x, p.y) != crate::controls::Hit::Outside;
+            let mut map = WINDOWS.lock().unwrap();
+            if let Some(st) = map.get_mut(&(hwnd.0 as isize)) {
+                // Only with the cursor over the picture (the wheel can come to the focused window
+                // from a cursor on another monitor).
+                let inside = p.x >= 0 && p.y >= 0 && (p.x as u32) < size.0 && (p.y as u32) < size.1;
+                if st.fullscreen.is_some() && !over_panel && inside {
+                    let notches = ((w.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+                    st.zoom = st.zoom.wheel(notches, (p.x as f32 / size.0 as f32, p.y as f32 / size.1 as f32));
+                    // Mid-drag, the drag goes on from here at the new zoom.
+                    if st.pan.is_some() {
+                        st.pan = Some(((p.x, p.y), st.zoom));
+                    }
+                    zoom_log(st.zoom);
+                    return true;
+                }
             }
+        }
+        // Taken here, not passed on to the main window behind.
+        if !wheel_volume() {
+            return true;
         }
     }
     let Some(audio) = audio else { return false };
@@ -474,6 +490,86 @@ fn zoom_of(hwnd: HWND) -> Option<crate::scaler::Zoom> {
     let map = WINDOWS.lock().unwrap();
     let st = map.get(&(hwnd.0 as isize))?;
     (st.fullscreen.is_some() && st.zoom.active()).then_some(st.zoom)
+}
+
+/// STREAMER_DEBUG_WHEEL_VOLUME: the wheel sets the volume outside fullscreen and over the panel
+/// (the old way, the spoiled variant for the wheel gate).
+fn wheel_volume() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STREAMER_DEBUG_WHEEL_VOLUME").is_some())
+}
+
+fn zoom_timing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STREAMER_DEBUG_ZOOM_TIMING").is_some())
+}
+
+/// STREAMER_DEBUG_ZOOM_TIMING also logs each new zoom (the gates check where it went).
+fn zoom_log(z: crate::scaler::Zoom) {
+    if zoom_timing() {
+        eprintln!("zoom: {:.3}x at {:.4},{:.4}", z.z, z.l, z.t);
+    }
+}
+
+/// The button down over the zoomed picture: a drag begins (the mouse is held by the window
+/// until the button comes up). Without moving it is still a click: the focus and a double
+/// click do what they did. STREAMER_DEBUG_NO_PAN: no drag (the spoiled variant).
+unsafe fn pan_down(hwnd: HWND, l: LPARAM) {
+    if std::env::var_os("STREAMER_DEBUG_NO_PAN").is_some() {
+        return;
+    }
+    let (x, y) = ((l.0 & 0xFFFF) as i16 as i32, ((l.0 >> 16) & 0xFFFF) as i16 as i32);
+    let started = {
+        let mut map = WINDOWS.lock().unwrap();
+        match map.get_mut(&(hwnd.0 as isize)) {
+            Some(st) if st.fullscreen.is_some() && st.zoom.active() => {
+                st.pan = Some(((x, y), st.zoom));
+                true
+            }
+            _ => false,
+        }
+    };
+    if started {
+        windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
+    }
+}
+
+/// A move or the button up during a drag of the zoomed picture. True when it was one.
+unsafe fn pan_mouse(hwnd: HWND, msg: u32, l: LPARAM) -> bool {
+    let (x, y) = ((l.0 & 0xFFFF) as i16 as i32, ((l.0 >> 16) & 0xFFFF) as i16 as i32);
+    let size = client_size(hwnd);
+    let (release, moved) = {
+        let mut map = WINDOWS.lock().unwrap();
+        let Some(st) = map.get_mut(&(hwnd.0 as isize)) else { return false };
+        let Some(((x0, y0), from)) = st.pan else { return false };
+        // Out of fullscreen meanwhile (Esc with the button held): the drag is over.
+        if msg == WM_LBUTTONUP || st.fullscreen.is_none() || size.0 == 0 || size.1 == 0 {
+            st.pan = None;
+            (true, None)
+        } else {
+            st.zoom = crate::scaler::Zoom::dragged(from, ((x - x0) as f32 / size.0 as f32, (y - y0) as f32 / size.1 as f32));
+            (false, Some(st.zoom))
+        }
+    };
+    if let Some(z) = moved {
+        zoom_log(z);
+    }
+    if release {
+        // Sends WM_CAPTURECHANGED: never under the state lock.
+        let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+    }
+    true
+}
+
+/// The four-way arrow over the zoomed picture: it can be dragged. True when it set it.
+unsafe fn pan_cursor(hwnd: HWND) -> bool {
+    if zoom_of(hwnd).is_none() || std::env::var_os("STREAMER_DEBUG_NO_PAN").is_some() {
+        return false;
+    }
+    if let Ok(c) = LoadCursorW(None, IDC_SIZEALL) {
+        SetCursor(Some(c));
+    }
+    true
 }
 
 /// The badge's line and dot while the badge is on and there is something to show.
@@ -736,29 +832,112 @@ impl Stall {
     }
 }
 
-/// The zoomed part of `src` (a frame of `from` pixels) over all of `back`.
-unsafe fn draw_zoomed(pdevice: &ID3D11Device, scaler: &mut Option<crate::scaler::Scaler>, back: &ID3D11Texture2D, size: (u32, u32), src: &ID3D11Texture2D, from: (u32, u32), z: crate::scaler::Zoom) {
+/// While zoomed, the stream's own frames, not ones fitted to the window: the view is cut from
+/// the full resolution. STREAMER_DEBUG_ZOOM_OLD: fitted frames and a linear enlargement (the
+/// old way, the spoiled variant for the sharpness gate).
+fn zoom_old() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STREAMER_DEBUG_ZOOM_OLD").is_some())
+}
+
+/// The zoomed view of `src` (a frame of `from` pixels holding video of `aspect`) over all of
+/// `back`: high-quality cubic (linear the old way).
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_zoomed(pdevice: &ID3D11Device, pcontext: &ID3D11DeviceContext, scaler: &mut Option<crate::scaler::Scaler>, back: &ID3D11Texture2D, size: (u32, u32), src: &ID3D11Texture2D, from: (u32, u32), z: crate::scaler::Zoom, aspect: Option<f32>) {
     if scaler.is_none() {
         *scaler = crate::scaler::Scaler::new(pdevice).map_err(|e| eprintln!("scaler: {e}")).ok();
     }
     if let Some(s) = scaler.as_mut() {
+        use windows::Win32::Graphics::Direct2D::{D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR};
+        // Probe: STREAMER_DEBUG_ZOOM_FILTER=<D2D1_INTERPOLATION_MODE number> another filter.
+        static FILTER: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+        let mode = match *FILTER.get_or_init(|| std::env::var("STREAMER_DEBUG_ZOOM_FILTER").ok().and_then(|v| v.parse().ok())) {
+            Some(m) => windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE(m),
+            None if zoom_old() => D2D1_INTERPOLATION_MODE_LINEAR,
+            None => D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+        };
+        let aspect = aspect.unwrap_or(from.0 as f32 / from.1.max(1) as f32);
         let t = std::time::Instant::now();
-        if let Err(e) = s.draw_crop(back, size, src, z.crop(from.0 as f32, from.1 as f32)) {
+        let gpu = if zoom_timing() { GPU_TIMER.with(|g| g.borrow_mut().get_or_insert_with(|| GpuTimer::new(pdevice)).begin(pcontext)) } else { false };
+        if let Err(e) = s.draw_zoom(back, size, src, from, aspect, z, mode) {
             eprintln!("scaler: {e}");
         }
         // STREAMER_DEBUG_ZOOM_TIMING: each 120 zoomed frames, the median and longest time this
-        // takes on the CPU (the D2D wrappers made per frame, the draw call).
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *ON.get_or_init(|| std::env::var_os("STREAMER_DEBUG_ZOOM_TIMING").is_some()) {
+        // takes on the CPU (the D2D wrappers made per frame, the draw call), and on the GPU
+        // (timestamps around it, every few frames).
+        if zoom_timing() {
+            if gpu {
+                GPU_TIMER.with(|g| g.borrow_mut().as_mut().map(|g| g.end(pcontext)));
+            }
             static ACC: Mutex<Vec<u64>> = Mutex::new(Vec::new());
             let mut a = ACC.lock().unwrap();
             a.push(t.elapsed().as_micros() as u64);
             if a.len() >= 120 {
                 a.sort_unstable();
-                eprintln!("zoom timing: median {} us, max {} us over {}", a[a.len() / 2], a[a.len() - 1], a.len());
+                let mut g = GPU_TIMER.with(|g| g.borrow_mut().as_mut().map(|g| std::mem::take(&mut g.done)).unwrap_or_default());
+                g.sort_unstable();
+                let gs = if g.is_empty() { "none".to_string() } else { format!("median {} us, max {} us over {}", g[g.len() / 2], g[g.len() - 1], g.len()) };
+                eprintln!("zoom timing: {}x{} from {}x{}, cpu median {} us, max {} us over {}; gpu {gs}", size.0, size.1, from.0, from.1, a[a.len() / 2], a[a.len() - 1], a.len());
                 a.clear();
             }
         }
+    }
+}
+
+thread_local! {
+    static GPU_TIMER: std::cell::RefCell<Option<GpuTimer>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Tests only (STREAMER_DEBUG_ZOOM_TIMING): the GPU time of the zoom's draw, from timestamp
+/// queries, read back frames later without waiting.
+struct GpuTimer {
+    queries: Option<(ID3D11Query, ID3D11Query, ID3D11Query)>,
+    pending: bool,
+    done: Vec<u64>,
+}
+
+impl GpuTimer {
+    unsafe fn new(device: &ID3D11Device) -> Self {
+        let make = |q| {
+            let mut out = None;
+            device.CreateQuery(&D3D11_QUERY_DESC { Query: q, MiscFlags: 0 }, Some(&mut out)).ok().and(out)
+        };
+        let queries = match (make(D3D11_QUERY_TIMESTAMP_DISJOINT), make(D3D11_QUERY_TIMESTAMP), make(D3D11_QUERY_TIMESTAMP)) {
+            (Some(d), Some(a), Some(b)) => Some((d, a, b)),
+            _ => None,
+        };
+        Self { queries, pending: false, done: Vec::new() }
+    }
+
+    /// The query's data when ready (S_OK), without flushing.
+    unsafe fn data<T: Default>(context: &ID3D11DeviceContext, q: &ID3D11Query) -> Option<T> {
+        let mut v = T::default();
+        let hr = (Interface::vtable(context).GetData)(Interface::as_raw(context), q.as_raw(), &mut v as *mut T as *mut c_void, std::mem::size_of::<T>() as u32, D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32);
+        (hr.0 == 0).then_some(v)
+    }
+
+    /// Reads the last measure if ready; true when a new one begins now.
+    unsafe fn begin(&mut self, context: &ID3D11DeviceContext) -> bool {
+        let Some((d, a, b)) = &self.queries else { return false };
+        if self.pending {
+            let Some(dj) = Self::data::<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>(context, d) else { return false };
+            if let (Some(t0), Some(t1)) = (Self::data::<u64>(context, a), Self::data::<u64>(context, b)) {
+                if !dj.Disjoint.as_bool() && dj.Frequency > 0 && t1 >= t0 {
+                    self.done.push((t1 - t0) * 1_000_000 / dj.Frequency);
+                }
+            }
+            self.pending = false;
+        }
+        context.Begin(d);
+        context.End(a);
+        true
+    }
+
+    unsafe fn end(&mut self, context: &ID3D11DeviceContext) {
+        let Some((d, _, b)) = &self.queries else { return };
+        context.End(b);
+        context.End(d);
+        self.pending = true;
     }
 }
 
@@ -771,6 +950,16 @@ fn video_aspect(fit: &Option<gst::Element>) -> Option<f32> {
     let s = caps.structure(0)?;
     let (w, h) = (s.get::<i32>("width").ok()?, s.get::<i32>("height").ok()?);
     (w > 0 && h > 0).then(|| w as f32 / h as f32)
+}
+
+/// The decoded video's size, from the fitting element's input (see `video_aspect`).
+fn video_size(fit: &gst::Element) -> Option<(u32, u32)> {
+    use gst::prelude::{ElementExt, PadExt};
+    let convert = fit.static_pad("sink")?.peer()?.parent_element()?;
+    let caps = convert.static_pad("sink")?.current_caps()?;
+    let s = caps.structure(0)?;
+    let (w, h) = (s.get::<i32>("width").ok()?, s.get::<i32>("height").ok()?);
+    (w > 0 && h > 0).then_some((w as u32, h as u32))
 }
 
 /// A flip-model swapchain for the window, `size` pixels, and its frame-latency handle.
@@ -868,9 +1057,11 @@ unsafe fn fullscreen_old(hwnd: HWND, mode: usize) {
         let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(hwnd));
         st.fullscreen = Some((place, style));
         st.zoom = Default::default();
+        st.pan = None;
     } else if st.fs_from_embedded {
         st.fullscreen = None;
         st.zoom = Default::default();
+        st.pan = None;
         st.fs_from_embedded = false;
         drop(map);
         apply_place(hwnd);
@@ -944,7 +1135,14 @@ unsafe fn fullscreen(hwnd: HWND, mode: usize) {
         if monitor_after {
             let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
         }
-        let r = mi.rcMonitor;
+        let mut r = mi.rcMonitor;
+        // Tests only: STREAMER_DEBUG_FS_SIZE=<w>x<h> "fullscreen" of that size at the monitor's
+        // corner (a smaller monitor than the test machine's: the zoom gate's frames larger
+        // than the screen).
+        if let Some((w, h)) = std::env::var("STREAMER_DEBUG_FS_SIZE").ok().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse::<i32>().ok()?, h.parse::<i32>().ok()?)))) {
+            r.right = r.left + w;
+            r.bottom = r.top + h;
+        }
         SetWindowLongW(hwnd, GWL_STYLE, (style & !(WS_OVERLAPPEDWINDOW.0 as i32)) | WS_POPUP.0 as i32);
         let _ = SetWindowPos(hwnd, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
         let _ = SetForegroundWindow(hwnd);
@@ -952,6 +1150,7 @@ unsafe fn fullscreen(hwnd: HWND, mode: usize) {
         if let Some(st) = WINDOWS.lock().unwrap().get_mut(&(hwnd.0 as isize)) {
             st.fullscreen = Some((place, style));
             st.zoom = Default::default();
+        st.pan = None;
         }
     } else {
         let (from_embedded, saved) = {
@@ -1020,6 +1219,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESUL
                             st.popped = false;
                             st.fullscreen = None;
                             st.zoom = Default::default();
+        st.pan = None;
                             st.fs_from_embedded = false;
                             true
                         }
@@ -1069,17 +1269,22 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESUL
             WM_CAPTURECHANGED => {
                 if let Some(st) = WINDOWS.lock().unwrap().get_mut(&(hwnd.0 as isize)) {
                     st.dragging = false;
+                    st.pan = None;
                 }
                 LRESULT(0)
             }
-            // The hand over the panel's buttons and volume bar, as over the app's own buttons.
-            WM_SETCURSOR if (l.0 & 0xFFFF) as u32 == HTCLIENT && controls_cursor(hwnd) => LRESULT(1),
+            // The hand over the panel's buttons and volume bar, as over the app's own buttons;
+            // over the zoomed picture, the arrows of a drag.
+            WM_SETCURSOR if (l.0 & 0xFFFF) as u32 == HTCLIENT && (controls_cursor(hwnd) || pan_cursor(hwnd)) => LRESULT(1),
             WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_LBUTTONUP if controls_mouse(hwnd, msg, w, l) => LRESULT(0),
+            WM_MOUSEMOVE | WM_LBUTTONUP if pan_mouse(hwnd, msg, l) => LRESULT(0),
             WM_MOUSEMOVE | WM_LBUTTONUP => DefWindowProcW(hwnd, msg, w, l),
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if controls_mouse(hwnd, msg, w, l) => LRESULT(0),
             WM_LBUTTONDOWN => {
                 // Inside the main window, a click gives the video the keys (F11, Esc, F3).
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(hwnd));
+                // Zoomed in: the picture can be dragged.
+                pan_down(hwnd, l);
                 LRESULT(0)
             }
             WM_TOPMOST => {
@@ -1359,6 +1564,7 @@ unsafe fn run(
             controls_until: None,
             dragging: false,
             zoom: Default::default(),
+            pan: None,
         },
     );
 
@@ -1394,6 +1600,7 @@ unsafe fn run(
     // variant.
     let no_fit = std::env::var_os("STREAMER_DEBUG_NO_FIT").is_some();
     let mut applied = (0u32, 0u32);
+    let mut zoomed_fit = false;
     let mut pending = ((0u32, 0u32), std::time::Instant::now());
     let mut overlay: Option<crate::overlay::Overlay> = None;
     let mut badge: Option<crate::badge::Badge> = None;
@@ -1444,9 +1651,15 @@ unsafe fn run(
         if let (Some(f), false) = (&fit, no_fit) {
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            let want = ((rc.right - rc.left).max(0) as u32, (rc.bottom - rc.top).max(0) as u32);
+            let client = ((rc.right - rc.left).max(0) as u32, (rc.bottom - rc.top).max(0) as u32);
+            // Zoomed in: the stream's own size (the view is cut from it, `draw_zoomed`), at once
+            // both ways. Else the window's.
+            let full = if zoom_old() || zoom_of(hwnd).is_none() { None } else { video_size(f) };
+            let want = full.unwrap_or(client);
+            let zoom_switch = full.is_some() != zoomed_fit;
+            zoomed_fit = full.is_some();
             if want.0 > 0 && want.1 > 0 && want != applied {
-                let now = std::env::var_os("STREAMER_DEBUG_FS_WAIT").is_none() && FIT_NOW.swap(false, Ordering::SeqCst);
+                let now = std::env::var_os("STREAMER_DEBUG_FS_WAIT").is_none() && (FIT_NOW.swap(false, Ordering::SeqCst) || zoom_switch);
                 if want != pending.0 && !now {
                     pending = (want, std::time::Instant::now());
                 } else if now || applied == (0, 0) || pending.1.elapsed() > std::time::Duration::from_millis(120) {
@@ -1532,7 +1745,7 @@ unsafe fn run(
                     if free {
                         let back: ID3D11Texture2D = sc.GetBuffer(0).unwrap();
                         match zoom_of(hwnd) {
-                            Some(z) => draw_zoomed(&pdevice, &mut scaler, &back, size, prev, last_size, z),
+                            Some(z) => draw_zoomed(&pdevice, &pcontext, &mut scaler, &back, size, prev, last_size, z, video_aspect(&fit)),
                             None => blit(&pdevice, &pcontext, &mut scaler, &back, size, prev, last_size, video_aspect(&fit)),
                         }
                         if let (Some((version, text)), Some(o)) = (overlay_of(hwnd), overlay.as_mut()) {
@@ -1671,7 +1884,7 @@ unsafe fn run(
         }
         let _ = sh.km_present.ReleaseSync(0);
         if let (Some(z), Some(t)) = (zoom, &last) {
-            draw_zoomed(&pdevice, &mut scaler, &back, size, t, frame, z);
+            draw_zoomed(&pdevice, &pcontext, &mut scaler, &back, size, t, frame, z, video_aspect(&fit));
         } else if frame != size {
             if let Some(t) = &last {
                 blit(&pdevice, &pcontext, &mut scaler, &back, size, t, frame, video_aspect(&fit));

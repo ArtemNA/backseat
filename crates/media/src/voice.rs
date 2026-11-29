@@ -211,9 +211,9 @@ struct Peer {
     recv: Arc<Mutex<Option<(Vec<gst::Element>, gst::Pad)>>>,
     level: Arc<Level>,
     link: Arc<dyn Outbox>,
-    /// How long our sound took to leave for them (capture to the network), the most since
-    /// the last report: f64 ms as bits.
-    send_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// How long our sound took from the encoder's input to the network for them since the
+    /// last report: (sum of ms, pieces).
+    send_ms: Arc<Mutex<(f64, u32)>>,
 }
 
 /// Mouth to ear with one member, in parts (ms), for the member's menu. Their part is what
@@ -224,9 +224,13 @@ pub struct PeerLatency {
     pub theirs: Option<f64>,
     /// Half the round trip of our connection with them.
     pub network: Option<f64>,
-    /// Our jitter buffer (as set) and what waits before our mixer now.
+    /// What waits before our mixer now. (The jitter buffer's setting is not added: it lets
+    /// pieces that come in order through at once, and holds only for a missing one; the wait
+    /// before the mixer shows what was held. With it the menu read ~50 ms above a measure of
+    /// mouth to mixer, 2026-11-29.)
     pub buffer: f64,
-    /// Our mixer's room and our output's latency.
+    /// From our mixer's input to the speakers: its room for a late piece, the rest of the
+    /// output's wait and the device's buffer.
     pub output: f64,
 }
 
@@ -240,22 +244,29 @@ impl PeerLatency {
 /// before our mixer).
 #[derive(Clone, Copy, Debug, Default)]
 struct LatNow {
-    theirs: Option<f64>,
+    /// Their part and when it came (older than `LAT_STALE`: not shown).
+    theirs: Option<(f64, Instant)>,
     network: Option<f64>,
     wait: f64,
 }
 
 /// How often our part of the delay is told and the parts renewed.
 const LAT_EVERY: Duration = Duration::from_secs(2);
+/// Their part older than this is not shown (they stopped telling: no sound goes out, say).
+const LAT_STALE: Duration = Duration::from_secs(7);
 
-/// The round trip (ms) of `webrtc`'s sound, from its RTCP reports; None before one came.
+/// The round trip (ms) of `webrtc`'s sound, from its RTCP reports; None before one came, or
+/// when the stats do not come within 300 ms (a connection being torn down: the reports for
+/// the other peers go on).
 fn round_trip_ms(webrtc: &gst::Element) -> Option<f64> {
-    let promise = gst::Promise::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let promise = gst::Promise::with_change_func(move |reply| {
+        if let Ok(Some(r)) = reply {
+            let _ = tx.send(r.to_owned());
+        }
+    });
     webrtc.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
-    if promise.wait() != gst::PromiseResult::Replied {
-        return None;
-    }
-    let reply = promise.get_reply()?;
+    let reply = rx.recv_timeout(Duration::from_millis(300)).ok()?;
     reply
         .iter()
         .filter_map(|(_, v)| v.get::<gst::Structure>().ok())
@@ -319,6 +330,9 @@ pub struct Voice {
     muted_peers: Arc<Mutex<std::collections::HashSet<PeerId>>>,
     /// Mouth-to-ear parts per peer, renewed every `LAT_EVERY` (`report_latency`).
     lat: Mutex<HashMap<PeerId, LatNow>>,
+    /// Capture to the encoder (`mic_ms` in `new`), and its last mean.
+    mic_ms: Arc<Mutex<(f64, u32)>>,
+    mic_mean: Mutex<Option<f64>>,
     /// Our output's latency (ms), renewed with `lat`.
     out_ms: std::sync::atomic::AtomicU64,
     /// Voice activity threshold (`Gate`): below it for a while, silence goes out.
@@ -590,10 +604,22 @@ impl Voice {
         send_src.set_property_from_str("leaky-type", "downstream");
         send_src.set_max_bytes((RATE * 2 / 5) as u64); // 200 ms
         let feed = send_src.clone();
+        // Capture to here (device, echo canceller, noise suppression), for our part of the delay
+        // told to others: (sum of ms, pieces) since the last report.
+        let mic_ms: Arc<Mutex<(f64, u32)>> = Arc::default();
+        let (mm, mpw) = (mic_ms.clone(), mic_pipe.downgrade());
         handoff.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
                 .new_sample(move |sink| {
                     if let Some(mut b) = sink.pull_sample().ok().and_then(|s| s.buffer_owned()) {
+                        if let (Some(pts), Some(now)) = (b.pts(), mpw.upgrade().and_then(|p| p.current_running_time())) {
+                            let ms = (now.nseconds() as f64 - pts.nseconds() as f64) / 1e6;
+                            if (0.0..2000.0).contains(&ms) {
+                                let mut m = mm.lock().unwrap();
+                                m.0 += ms;
+                                m.1 += 1;
+                            }
+                        }
                         {
                             let b = b.make_mut();
                             b.set_pts(gst::ClockTime::NONE);
@@ -651,7 +677,7 @@ impl Voice {
                 f(e);
             }
         })));
-        let v = Arc::new(Self { puncher: Mutex::default(), pinned: Arc::default(), pipeline, mixer, mic_pipe, mic: send.to_vec(), mute, tee, room_stop, cfg, peers: Mutex::default(), mic_level, raw_level, stopped: AtomicBool::new(false), deafened: Arc::default(), mic_muted: AtomicBool::new(false), transmit: AtomicBool::new(true), volumes: Arc::default(), muted_peers: Arc::default(), lat: Mutex::default(), out_ms: Default::default(), gate, me: Mutex::default(), on_mic_error });
+        let v = Arc::new(Self { puncher: Mutex::default(), pinned: Arc::default(), pipeline, mixer, mic_pipe, mic: send.to_vec(), mute, tee, room_stop, cfg, peers: Mutex::default(), mic_level, raw_level, stopped: AtomicBool::new(false), deafened: Arc::default(), mic_muted: AtomicBool::new(false), transmit: AtomicBool::new(true), volumes: Arc::default(), muted_peers: Arc::default(), lat: Mutex::default(), mic_ms, mic_mean: Mutex::default(), out_ms: Default::default(), gate, me: Mutex::default(), on_mic_error });
         *v.me.lock().unwrap() = Arc::downgrade(&v);
         let me = Arc::downgrade(&v);
         let _ = std::thread::Builder::new().name("voice-latency".into()).spawn(move || loop {
@@ -1056,13 +1082,17 @@ impl Voice {
         }
         crate::diag::watch_send(&pay, format!("voice to {id}"));
         // Our part of the delay, told to them (`report_latency`).
-        let send_ms: Arc<std::sync::atomic::AtomicU64> = Arc::default();
+        let send_ms: Arc<Mutex<(f64, u32)>> = Arc::default();
         {
             let (sm, el) = (send_ms.clone(), pay.downgrade());
             pay.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                 if let (Some(now), Some(pts)) = (el.upgrade().and_then(|e| e.current_running_time()), info.buffer().and_then(|b| b.pts())) {
                     let ms = (now.nseconds() as f64 - pts.nseconds() as f64) / 1e6;
-                    let _ = sm.try_update(Ordering::Relaxed, Ordering::Relaxed, |b| (ms > f64::from_bits(b)).then_some(ms.to_bits()));
+                    if (0.0..2000.0).contains(&ms) {
+                        let mut s = sm.lock().unwrap();
+                        s.0 += ms;
+                        s.1 += 1;
+                    }
                 }
                 gst::PadProbeReturn::Ok
             });
@@ -1074,6 +1104,8 @@ impl Voice {
         }
         let early = ice.pinned.is_none().then(|| webrtc.clone());
         peers.insert(id, Peer { webrtc, up, offerer, handled: Arc::default(), missed: Arc::default(), hole: ice.pinned, send: vec![queue, pay], tee_pad, recv, level, link, send_ms });
+        // A connection made again starts with no delay parts of the last one.
+        self.lat.lock().unwrap().remove(&id);
         eprintln!("voice: connecting with {id} ({})", if offerer { "offering" } else { "answering" });
         // Not on a punched hole: punch at once beside the direct try, if the NAT kinds say so.
         if let (Some(w), Some(v)) = (early, self.me.lock().unwrap().upgrade()) {
@@ -1147,7 +1179,7 @@ impl Voice {
             "lat" => {
                 if let Ok(ms) = payload.trim().parse::<f64>() {
                     if ms.is_finite() && (0.0..10_000.0).contains(&ms) {
-                        self.lat.lock().unwrap().entry(id).or_default().theirs = Some(ms);
+                        self.lat.lock().unwrap().entry(id).or_default().theirs = Some((ms, Instant::now()));
                     }
                 }
             }
@@ -1220,35 +1252,49 @@ impl Voice {
     /// Every `LAT_EVERY`: tells each peer our part of the delay to them, and renews ours to
     /// them (half the round trip, what waits before our mixer) and our output's latency.
     fn report_latency(&self) {
-        let peers: Vec<(PeerId, gst::Element, Arc<dyn Outbox>, Arc<std::sync::atomic::AtomicU64>)> =
+        let peers: Vec<(PeerId, gst::Element, Arc<dyn Outbox>, Arc<Mutex<(f64, u32)>>)> =
             self.peers.lock().unwrap().iter().map(|(id, p)| (*id, p.webrtc.clone(), p.link.clone(), p.send_ms.clone())).collect();
+        // Capture to the encoder, the mean since the last report (kept when no sound went).
+        let mic = std::mem::take(&mut *self.mic_ms.lock().unwrap());
+        if mic.1 > 0 {
+            *self.mic_mean.lock().unwrap() = Some(mic.0 / mic.1 as f64);
+        }
+        let mic = (*self.mic_mean.lock().unwrap()).unwrap_or(0.0);
+        // What waits before our mixer per peer, the mean of a few looks (it swings between
+        // near nothing and the mixer's next helping: 80..220 ms one look to the next), capped
+        // as the drain caps it (a jump in the timestamps alone reads as seconds).
+        let queues: Vec<(PeerId, Option<gst::Element>)> = peers.iter().map(|(id, ..)| (*id, self.pipeline.by_name(&format!("vwait-{id}")))).collect();
+        let mut waits: HashMap<PeerId, f64> = HashMap::new();
+        for _ in 0..8 {
+            for (id, q) in &queues {
+                if let Some(q) = q {
+                    let ms = (q.property::<u64>("current-level-time") as f64 / 1e6).min(q.property::<u32>("current-level-buffers") as f64 * 20.0);
+                    *waits.entry(*id).or_default() += ms / 8.0;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
         for (id, webrtc, link, send_ms) in peers {
-            let sent = f64::from_bits(send_ms.swap(0, Ordering::Relaxed));
+            let s = std::mem::take(&mut *send_ms.lock().unwrap());
+            let sent = if s.1 > 0 { mic + s.0 / s.1 as f64 } else { 0.0 };
             // STREAMER_DEBUG_NO_LAT: not told (the spoiled variant: as an older version).
             if sent > 0.0 && std::env::var_os("STREAMER_DEBUG_NO_LAT").is_none() {
                 link.send("lat", &format!("{sent:.0}"));
             }
             let rtt = round_trip_ms(&webrtc);
-            // What waits before our mixer, the mean of a few looks: it swings between near
-            // nothing and the mixer's next helping (measured 80..220 ms one look to the next).
-            let wait = match self.pipeline.by_name(&format!("vwait-{id}")) {
-                Some(q) => {
-                    let mut sum = 0.0;
-                    for _ in 0..8 {
-                        sum += q.property::<u64>("current-level-time") as f64 / 1e6;
-                        std::thread::sleep(Duration::from_millis(25));
-                    }
-                    sum / 8.0
-                }
-                None => 0.0,
-            };
+            let wait = waits.get(&id).copied().unwrap_or(0.0);
+            // Not for a peer that left meanwhile.
+            if !self.peers.lock().unwrap().contains_key(&id) {
+                continue;
+            }
             let mut l = self.lat.lock().unwrap();
             let e = l.entry(id).or_default();
             e.network = rtt.map(|r| r / 2.0);
             e.wait = wait;
         }
         if let Ok(p) = crate::playback::get() {
-            self.out_ms.store(p.render_latency().mseconds(), Ordering::Relaxed);
+            // The wait before the speakers (the mixer's room included) and their own buffer.
+            self.out_ms.store((p.render_latency() + p.device_buffer()).mseconds(), Ordering::Relaxed);
         }
     }
 
@@ -1259,11 +1305,11 @@ impl Voice {
         }
         let l = self.lat.lock().unwrap().get(&id).copied().unwrap_or_default();
         Some(PeerLatency {
-            theirs: l.theirs,
+            theirs: l.theirs.filter(|(_, at)| at.elapsed() < LAT_STALE).map(|(ms, _)| ms),
             network: l.network,
-            buffer: self.cfg.latency_ms as f64 + l.wait,
-            // The mixer's room for a late piece (30 ms) and the output device.
-            output: 30.0 + self.out_ms.load(Ordering::Relaxed) as f64,
+            buffer: l.wait,
+            // The mixer's room and what follows it to the speakers (`report_latency`).
+            output: self.out_ms.load(Ordering::Relaxed) as f64,
         })
     }
 

@@ -159,12 +159,17 @@ pub(crate) fn save_volume(name: &str, percent: f32) {
     set_setting("voiceVolumes", serde_json::Value::Object(m));
 }
 
-/// Members muted here, by name (kept like the volumes).
+/// Members muted here, by name (kept like the volumes). Read from the settings once, then
+/// kept here (asked on every refresh tick).
+static MUTED: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+
 pub(crate) fn muted_names() -> Vec<String> {
-    match settings().get("voiceMuted") {
+    let mut m = MUTED.lock().unwrap();
+    m.get_or_insert_with(|| match settings().get("voiceMuted") {
         Some(serde_json::Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
         _ => vec![],
-    }
+    })
+    .clone()
 }
 
 pub(crate) fn save_muted(name: &str, on: bool) {
@@ -173,7 +178,16 @@ pub(crate) fn save_muted(name: &str, on: bool) {
     if on {
         m.push(name.to_string());
     }
+    *MUTED.lock().unwrap() = Some(m.clone());
     set_setting("voiceMuted", serde_json::Value::Array(m.into_iter().map(serde_json::Value::String).collect()));
+}
+
+/// Whether member `id` (named `name`) is muted for us: in voice, as the voice has it; out of
+/// voice, as saved (applied when we join).
+pub(crate) fn muted_here(core: &core::App, joined: bool, id: u64, name: &str) -> bool {
+    // In voice too the saved name counts: while the voice is being made, its mutes are not
+    // set yet (a click there saves, and the voice follows the saved names).
+    (joined && core::peer_muted(core, id)) || muted_names().iter().any(|n| n == name)
 }
 
 pub struct VoiceMenu {
@@ -189,11 +203,27 @@ impl Shell {
     /// Gives each member in voice the volume saved for their name (when the members change).
     pub fn apply_volumes(&mut self) {
         let members: Vec<u64> = self.snap.voice.members.clone();
+        // Mutes on every call: a member known by name only later, or our voice made again
+        // with the same members, would else be heard.
+        // Only while we are in voice (the members of a room's voice show without us in it):
+        // each member muted or not as saved (a change made from another room is followed).
+        if self.snap.voice.joined {
+            let muted = muted_names();
+            for id in &members {
+                if *id == self.snap.me {
+                    continue;
+                }
+                let Some(p) = self.snap.peers.iter().find(|p| p.id == *id) else { continue };
+                let want = muted.contains(&p.name);
+                if core::peer_muted(&self.core, *id) != want {
+                    core::set_peer_muted(&self.core, *id, want);
+                }
+            }
+        }
         if members == self.volumes_for {
             return;
         }
         let saved = volumes();
-        let muted = muted_names();
         for id in &members {
             if *id == self.snap.me {
                 continue;
@@ -201,9 +231,6 @@ impl Shell {
             if let Some(p) = self.snap.peers.iter().find(|p| p.id == *id) {
                 let v = saved.get(&p.name).and_then(|v| v.as_f64()).unwrap_or(100.0);
                 core::set_peer_volume(&self.core, *id, v / 100.0);
-                if muted.contains(&p.name) {
-                    core::set_peer_muted(&self.core, *id, true);
-                }
             }
         }
         self.volumes_for = members;
@@ -270,14 +297,16 @@ impl Shell {
                             div()
                                 .flex()
                                 .flex_col()
-                                .child(div().text_xs().text_color(rgb(color::TEXT)).child(tf("voice.latency", &[("n", &format!("{:.0}", l.total()))])))
+                                // A part not known (an older version, no report yet): at least.
+                                .child(div().text_xs().text_color(rgb(color::TEXT)).child(tf(if l.theirs.is_some() && l.network.is_some() { "voice.latency" } else { "voice.latency_min" }, &[("n", &format!("{:.0}", l.total()))])))
                                 .child(div().text_xs().text_color(rgb(color::MUTED)).child(tf("voice.latency_parts", &[("a", &ms(l.theirs)), ("b", &ms(l.network)), ("c", &format!("{:.0}", l.buffer)), ("d", &format!("{:.0}", l.output))])))
                         }))
                         .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::MUTED)).child(tf("voice.volume", &[("n", &format!("{:.0}", m.percent))])))
                         .child(div().cursor_pointer().child(Slider::new(&m.slider)))
                         .child({
                             // Their sound off for us only; the volume above stays.
-                            let on = core::peer_muted(&self.core, id);
+                            let joined = self.snap.voice.joined;
+                            let on = muted_here(&self.core, joined, id, &name);
                             let n = name.clone();
                             div()
                                 .id("voice-mute")
@@ -298,8 +327,11 @@ impl Shell {
                                 })
                                 .child(t(if on { "voice.unmute_member" } else { "voice.mute_member" }))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let on = !core::peer_muted(&this.core, id);
-                                    core::set_peer_muted(&this.core, id, on);
+                                    let joined = this.snap.voice.joined;
+                                    let on = !muted_here(&this.core, joined, id, &n);
+                                    if joined {
+                                        core::set_peer_muted(&this.core, id, on);
+                                    }
                                     save_muted(&n, on);
                                     cx.notify();
                                 }))

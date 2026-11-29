@@ -366,8 +366,6 @@ impl Drop for DirectNat {
 /// with odds of 256 / 64,512).
 const TRICKLE_PER_SEC: u64 = 20;
 
-
-
 /// How long one side punches for the other to paste its text and start.
 pub const DIRECT_WINDOW: Duration = Duration::from_secs(300);
 

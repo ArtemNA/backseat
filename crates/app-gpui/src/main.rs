@@ -783,7 +783,7 @@ impl Shell {
                         // NAT, or up through a punched hole (quiet grey, always there while so).
                         .children(side_link_badge(id, voice_link(v, id), shell.clone()))
                         // Muted for us only (their sound off here): a crossed speaker.
-                        .when(!me && core::peer_muted(&app_core, id), |d| d.child(div().id(SharedString::from(format!("muted-here-{id}"))).text_color(rgb(color::MUTED)).child(Icon::default().path("icons/volume-x.svg").small())))
+                        .when(!me && voice_ui::muted_here(&app_core, v.joined, id, &p.name), |d| d.child(div().id(SharedString::from(format!("muted-here-{id}"))).text_color(rgb(color::MUTED)).child(Icon::default().path("icons/volume-x.svg").small())))
                         .when(muted, |d| d.child(div().text_color(rgb(color::LIVE)).child(Icon::default().path("icons/mic-off.svg").small())))
                         .when(deaf, |d| d.child(div().text_color(rgb(color::LIVE)).child(Icon::default().path("icons/headphone-off.svg").small())))
                 };

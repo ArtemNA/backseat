@@ -473,8 +473,8 @@ pub fn peer_volume(app: &App, id: u64) -> f64 {
 
 /// One member's sound off for us only (their volume kept), or on again.
 pub fn set_peer_muted(app: &App, id: u64, on: bool) {
-    eprintln!("voice: {id} {} here", if on { "muted" } else { "unmuted" });
     if let Some(v) = voice_session(app).and_then(|s| s.voice()) {
+        eprintln!("voice: {id} {} here", if on { "muted" } else { "unmuted" });
         v.set_peer_muted(id, on);
     }
 }

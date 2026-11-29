@@ -433,6 +433,16 @@ impl Playback {
             .unwrap_or(gst::ClockTime::ZERO)
     }
 
+    /// The speakers' own buffer (their sink's buffer-time; 0 for a sink without one, as in
+    /// tests): after `render_latency`, before the sound is heard.
+    pub fn device_buffer(&self) -> gst::ClockTime {
+        self.pipeline
+            .by_name("pout")
+            .filter(|s| s.has_property("buffer-time"))
+            .map(|s| gst::ClockTime::from_useconds(s.property::<i64>("buffer-time").max(0) as u64))
+            .unwrap_or(gst::ClockTime::ZERO)
+    }
+
     /// The mixer before the echo probe and the speakers.
     pub fn mixer(&self) -> &gst::Element {
         &self.mixer

@@ -2,6 +2,14 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.2.27-beta.5
+
+- **Mute a person for yourself.** Right-click (or click) someone in voice: *Mute for me* turns their sound off for you only; their volume stays as you set it, and Backseat remembers it by their name. A crossed speaker shows by their name.
+- **The delay to each person in voice.** The same menu shows about how long their voice takes to reach your ears, and its parts: their side (microphone, noise suppression and encoder, which their Backseat tells yours), the network, what waits on your side, and your output. With someone on an older version their side is not known, and the menu says "at least".
+- **The video window.** The mouse wheel no longer changes the volume. In full screen it zooms, now from the stream's full picture with a sharper filter (a stream larger than your screen looks crisper zoomed in), and you can drag the zoomed picture with the left button.
+- When a NAT hole is punched for a direct connection while the other side is late, Backseat sends fewer probes (20 a second instead of 50), so a cheap router has less to keep track of; a side that pastes its text late may wait a few seconds longer.
+- The log says, for each voice, how late its packets were at the network socket and how long ours took to reach it, to tell whose side delays a voice.
+
 ## 0.2.27-beta.4
 
 - **The connection to the server no longer breaks every few minutes.** It dropped with "The specified data could not be decrypted" every 10-40 minutes, now and then every few (it came back within two seconds, so mostly you did not notice). Backseat read from it with a 1 ms timeout, which Windows does not handle well; it now reads without one.

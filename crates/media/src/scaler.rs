@@ -56,9 +56,15 @@ impl Scaler {
         r
     }
 
-    /// The part `crop` (in `src`'s pixels) of `src` over the whole of `back` (`size` pixels):
-    /// the fullscreen zoom.
-    pub unsafe fn draw_crop(&mut self, back: &ID3D11Texture2D, size: (u32, u32), src: &ID3D11Texture2D, crop: D2D_RECT_F) -> Result<()> {
+    /// The zoomed view `z` over the whole of `back` (`size` pixels, the window). The zoom is in
+    /// the window's shares; the video sits in the window at `fit(aspect, size)`. `src` (`from`
+    /// pixels) holds the video at `fit(aspect, from)`: the stream's own frame (no borders) while
+    /// zoomed, or a frame fitted to the window (borders) for a moment around the switch. The
+    /// view is cut to the video's part, mapped into `src` and drawn with `mode`; the rest
+    /// (borders) is black. (Cut from the fitted frame and enlarged linearly, the zoom was a
+    /// blurred enlargement of an already scaled picture.)
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn draw_zoom(&mut self, back: &ID3D11Texture2D, size: (u32, u32), src: &ID3D11Texture2D, from: (u32, u32), aspect: f32, z: Zoom, mode: D2D1_INTERPOLATION_MODE) -> Result<()> {
         let pf = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE };
         let target = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: pf,
@@ -70,14 +76,42 @@ impl Scaler {
         let source = D2D1_BITMAP_PROPERTIES1 { pixelFormat: pf, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_NONE, colorContext: std::mem::ManuallyDrop::new(None) };
         let out = self.dc.CreateBitmapFromDxgiSurface(&back.cast::<IDXGISurface>()?, Some(&target))?;
         let input = self.dc.CreateBitmapFromDxgiSurface(&src.cast::<IDXGISurface>()?, Some(&source))?;
-        let to = D2D_RECT_F { left: 0.0, top: 0.0, right: size.0 as f32, bottom: size.1 as f32 };
         self.dc.SetTarget(&out);
         self.dc.BeginDraw();
-        self.dc.DrawBitmap(&input, Some(&to), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, Some(&crop), None);
+        self.dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }));
+        if let Some((to, from_rect)) = zoom_rects(size, from, aspect, z) {
+            // The high-quality cubic differs from the plain one only by its pre-downscale: when
+            // enlarging, the same picture for three times the CPU time (210-240 against 70-90 us
+            // a frame, measured 2026-11-29), so only when shrinking.
+            let enlarging = to.bottom - to.top >= from_rect.bottom - from_rect.top && to.right - to.left >= from_rect.right - from_rect.left;
+            let mode = if mode == D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC && enlarging { D2D1_INTERPOLATION_MODE_CUBIC } else { mode };
+            self.dc.DrawBitmap(&input, Some(&to), 1.0, mode, Some(&from_rect), None);
+        }
         let r = self.dc.EndDraw(None, None);
         self.dc.SetTarget(None);
         r
     }
+}
+
+/// For `Scaler::draw_zoom`: where in the window (`size`) the visible part of the video goes,
+/// and where that part is in a source frame of `from` pixels. None: the view shows only borders.
+pub fn zoom_rects(size: (u32, u32), from: (u32, u32), aspect: f32, z: Zoom) -> Option<(D2D_RECT_F, D2D_RECT_F)> {
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    let view = z.crop(w, h);
+    let vw = fit(aspect, w, h);
+    // The view's part that shows video, in window pixels.
+    let i = D2D_RECT_F { left: view.left.max(vw.left), top: view.top.max(vw.top), right: view.right.min(vw.right), bottom: view.bottom.min(vw.bottom) };
+    if i.right - i.left < 0.01 || i.bottom - i.top < 0.01 {
+        return None;
+    }
+    // Onto the window: the view fills it.
+    let (sx, sy) = (w / (view.right - view.left), h / (view.bottom - view.top));
+    let to = D2D_RECT_F { left: (i.left - view.left) * sx, top: (i.top - view.top) * sy, right: (i.right - view.left) * sx, bottom: (i.bottom - view.top) * sy };
+    // Into the source: the same shares of its video part.
+    let vs = fit(aspect, from.0 as f32, from.1 as f32);
+    let (kx, ky) = ((vs.right - vs.left) / (vw.right - vw.left), (vs.bottom - vs.top) / (vw.bottom - vw.top));
+    let src = D2D_RECT_F { left: vs.left + (i.left - vw.left) * kx, top: vs.top + (i.top - vw.top) * ky, right: vs.left + (i.right - vw.left) * kx, bottom: vs.top + (i.bottom - vw.top) * ky };
+    Some((to, src))
 }
 
 /// The fullscreen zoom: how much (1 = none) and the view's top left corner, as shares of the
@@ -106,6 +140,14 @@ impl Zoom {
         let (px, py) = (self.l + at.0 / self.z, self.t + at.1 / self.z);
         let span = 1.0 / z;
         Self { z, l: (px - at.0 * span).clamp(0.0, 1.0 - span), t: (py - at.1 * span).clamp(0.0, 1.0 - span) }
+    }
+
+    /// The picture dragged by `by` (shares of the window; positive: right, down) from `from`, a
+    /// view taken when the drag began: the point under the cursor moves with it, the view
+    /// stays inside the frame.
+    pub fn dragged(from: Self, by: (f32, f32)) -> Self {
+        let span = 1.0 / from.z;
+        Self { z: from.z, l: (from.l - by.0 * span).clamp(0.0, 1.0 - span), t: (from.t - by.1 * span).clamp(0.0, 1.0 - span) }
     }
 
     pub fn active(&self) -> bool {
@@ -142,5 +184,35 @@ mod tests {
         }
         assert_eq!(z, Zoom { z: 1.0, l: 0.0, t: 0.0 });
         assert!(!z.active());
+    }
+
+    #[test]
+    fn drag_moves_the_picture_with_the_cursor_and_stops_at_the_edges() {
+        let z = Zoom { z: 4.0, l: 0.5, t: 0.5 };
+        // A quarter of the window down at 4x: the view goes up by a sixteenth of the frame.
+        let d = Zoom::dragged(z, (0.0, 0.25));
+        assert!((d.t - (0.5 - 0.0625)).abs() < 1e-5 && d.l == 0.5 && d.z == 4.0, "{d:?}");
+        // Far beyond the frame: at its edges.
+        assert_eq!(Zoom::dragged(z, (10.0, -10.0)), Zoom { z: 4.0, l: 0.0, t: 0.75 });
+    }
+
+    #[test]
+    fn zoom_maps_the_view_into_the_frame_of_any_size() {
+        let z = Zoom { z: 4.0, l: 0.25, t: 0.5 };
+        // 16:9 video on a 16:9 window, from the stream's 1920x1080: the view's share of it.
+        let (to, src) = zoom_rects((2560, 1440), (1920, 1080), 16.0 / 9.0, z).unwrap();
+        assert!((to.left, to.top, to.right, to.bottom) == (0.0, 0.0, 2560.0, 1440.0), "{to:?}");
+        assert!((src.left - 480.0).abs() < 1e-2 && (src.top - 540.0).abs() < 1e-2 && (src.right - 960.0).abs() < 1e-2 && (src.bottom - 810.0).abs() < 1e-2, "{src:?}");
+        // The same 16:9 video on 3440x1440 (borders of 440 each side), from a fitted frame and
+        // from the stream's own: the same part of the video.
+        let z = Zoom { z: 4.0, l: 0.0, t: 0.0 };
+        let (to_a, a) = zoom_rects((3440, 1440), (3440, 1440), 16.0 / 9.0, z).unwrap();
+        let (to_b, b) = zoom_rects((3440, 1440), (1920, 1080), 16.0 / 9.0, z).unwrap();
+        // The view is 860 wide: 440 of border (black), 420 of video.
+        assert!((to_a.left - 1760.0).abs() < 1e-2 && to_a == to_b, "{to_a:?}");
+        assert!((a.left - 440.0).abs() < 1e-2 && (a.right - 860.0).abs() < 1e-2, "{a:?}");
+        assert!(b.left.abs() < 1e-2 && (b.right - 420.0 * 0.75).abs() < 1e-2 && (b.bottom - 270.0).abs() < 1e-2, "{b:?}");
+        // Only border in view: nothing drawn.
+        assert!(zoom_rects((3440, 1440), (1920, 1080), 16.0 / 9.0, Zoom { z: 8.0, l: 0.0, t: 0.0 }).is_none());
     }
 }

@@ -172,6 +172,7 @@ fn main() {
         });
     }
     let at = |name: &'static str| *step.lock().unwrap() = (name, Instant::now());
+    let mut mute_done = false;
     loop {
         at("sleep");
         std::thread::sleep(Duration::from_secs(1));
@@ -239,11 +240,14 @@ fn main() {
         // Tests only: STREAMER_DEBUG_MUTE_PEERS="<from s>-<to s>": every member muted for us in
         // that span (as the member's menu does), their volume left as it is.
         if let Some((a, b)) = std::env::var("STREAMER_DEBUG_MUTE_PEERS").ok().and_then(|v| v.split_once('-').map(|(a, b)| (a.parse::<u64>().ok(), b.parse::<u64>().ok()))).and_then(|(a, b)| Some((a?, b?))) {
-            if s == a || s == b {
+            // By the second reached (a pass of this loop may take over a second).
+            let want = s >= a && s < b;
+            if want != mute_done {
+                mute_done = want;
                 for p in &peers {
-                    voice.set_peer_muted(p.id, s == a);
+                    voice.set_peer_muted(p.id, want);
                 }
-                eprintln!("test: members {} at {s} s", if s == a { "muted" } else { "unmuted" });
+                eprintln!("test: members {} at {s} s", if want { "muted" } else { "unmuted" });
             }
         }
         if seconds > 0 && s >= seconds {
