@@ -683,7 +683,7 @@ impl Viewer {
                     let Ok(Some(reply)) = reply else { return };
                     let Ok(answer) = reply.get::<WebRTCSessionDescription>("answer") else { return };
                     w.emit_by_name::<()>("set-local-description", &[&answer, &None::<gst::Promise>]);
-                    l.send("answer", &answer.sdp().as_text().unwrap());
+                    l.send("answer", &crate::ice::sdp_out(answer.sdp().as_text().unwrap()));
                 });
                 webrtc.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &promise]);
             }

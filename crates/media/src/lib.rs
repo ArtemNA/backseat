@@ -4,6 +4,7 @@
 pub mod catchup;
 pub mod clock;
 pub mod config;
+pub mod crash;
 pub mod host;
 pub mod ice;
 pub mod instance;
@@ -26,6 +27,7 @@ pub mod mictest;
 pub mod denoise;
 pub mod diag;
 pub mod punch;
+pub mod udplink;
 pub mod audio_apps;
 
 #[cfg(windows)]

@@ -4,7 +4,7 @@ members = ["crates/protocol", "crates/server", "crates/media", "crates/deep_filt
 exclude = ["probes"]
 
 [workspace.package]
-version = "0.2.27-beta.2"
+version = "0.2.27-beta.3"
 edition = "2021"
 publish = false
 
@@ -15,3 +15,8 @@ gst-webrtc = { package = "gstreamer-webrtc", version = "0.25", features = ["v1_1
 gst-sdp = { package = "gstreamer-sdp", version = "0.25" }
 gst-rtp = { package = "gstreamer-rtp", version = "0.25" }
 media = { path = "crates/media" }
+
+# Line numbers in the PDB (the exe stays the same size): a crash record's "app.exe+0x..."
+# and a minidump then read as file and line, not only a function.
+[profile.release]
+debug = "line-tables-only"

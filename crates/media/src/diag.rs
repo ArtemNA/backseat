@@ -5,7 +5,9 @@
 //!   buffers flagged as a discontinuity. The first break of each minute at once, then a
 //!   summary per minute when there were any.
 //! - `watch_jitterbuffers`: once a minute, what each jitter buffer of a webrtcbin did (lost,
-//!   late, duplicates, average jitter) when any of those changed.
+//!   late, duplicates, average jitter) when any of those changed; and how late its packets
+//!   came over the network (`Delay`): a queue filling on the way (a router's buffer behind
+//!   an upload that is too small) shows as packets late by tens to hundreds of ms, none lost.
 use gst::prelude::*;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -123,6 +125,10 @@ pub fn watch_jitterbuffers(webrtc: &gst::Element, label: String) {
     let Some(rtpbin) = webrtc.downcast_ref::<gst::Bin>().and_then(|b| b.by_name("rtpbin")) else { return };
     rtpbin.connect("new-jitterbuffer", false, move |v| {
         let jb = v[1].get::<gst::Element>().unwrap();
+        let delay: Arc<Mutex<Delay>> = Arc::default();
+        if let (Some(sink), Ok(rtpbin), Ok(session)) = (jb.static_pad("sink"), v[0].get::<gst::Element>(), v[2].get::<u32>()) {
+            watch_delay(&sink, delay.clone(), rtpbin.downgrade(), session);
+        }
         let (weak, label) = (jb.downgrade(), label.clone());
         let _ = std::thread::Builder::new().name("diag-jb".into()).spawn(move || {
             let read = |jb: &gst::Element| {
@@ -148,9 +154,197 @@ pub fn watch_jitterbuffers(webrtc: &gst::Element, label: String) {
                     );
                 }
                 last = now;
+                let (rate, (packets, max, over)) = {
+                    let mut d = delay.lock().unwrap();
+                    (d.rate(), d.take())
+                };
+                if packets > 0 {
+                    // Video's numbers include a big frame's own spread (all its packets carry
+                    // one timestamp): a queue on the way is read from the sound's.
+                    let kind = if rate == 90_000 { "video" } else { "sound" };
+                    eprintln!(
+                        "diag delay {label} {kind} {}: last minute {packets} packets, late on the way by up to {max:.0} ms; over 50 ms {}, over 150 ms {}, over 300 ms {}",
+                        jb.name(),
+                        over[0],
+                        over[1],
+                        over[2]
+                    );
+                }
             }
         });
         None
+    });
+}
+
+/// How late RTP packets come, from their send time (RTP timestamp) to their arrival: each
+/// packet's transit time less the fastest one seen in the last two minutes (the path with
+/// empty queues; two minutes so that two clocks that run apart a little do not count). Fed
+/// per packet, read once a minute.
+#[derive(Default, Debug)]
+pub struct Delay {
+    rate: u32,
+    last_ts: Option<u32>,
+    ext_ts: i64,
+    /// Fastest transit (ms) this minute and the minute before.
+    floor: Option<f64>,
+    floor_before: Option<f64>,
+    pub packets: u64,
+    pub max_ms: f64,
+    /// Packets later than 50, 150 and 300 ms.
+    pub over: [u64; 3],
+}
+
+impl Delay {
+    /// One packet: its RTP timestamp at clock `rate`, arriving `arrival_ms` after any fixed
+    /// start. STREAMER_DEBUG_DELAY_BLIND: nothing is late (a test's spoiled run).
+    pub fn feed(&mut self, rate: u32, ts: u32, arrival_ms: f64) {
+        static BLIND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if rate == 0 {
+            return;
+        }
+        // The first rate stays: packets of another clock on the same pad (another payload
+        // type) are not mixed in.
+        if self.rate == 0 {
+            self.rate = rate;
+        } else if rate != self.rate {
+            return;
+        }
+        // Extended timestamp (it wraps): steps of at most half the range either way. A step
+        // of more than 10 s is the sender starting over (a new source): the floors start over.
+        match self.last_ts {
+            Some(last) => {
+                let step = ts.wrapping_sub(last) as i32 as i64;
+                if step.unsigned_abs() > rate as u64 * 10 {
+                    self.floor = None;
+                    self.floor_before = None;
+                }
+                self.ext_ts += step;
+            }
+            None => self.ext_ts = ts as i64,
+        }
+        self.last_ts = Some(ts);
+        let transit = arrival_ms - self.ext_ts as f64 * 1000.0 / rate as f64;
+        let floor = self.floor.map_or(transit, |f| f.min(transit));
+        self.floor = Some(floor);
+        let base = self.floor_before.map_or(floor, |f| f.min(floor));
+        let blind = *BLIND.get_or_init(|| std::env::var_os("STREAMER_DEBUG_DELAY_BLIND").is_some());
+        let late = if blind { 0.0 } else { transit - base };
+        self.packets += 1;
+        self.max_ms = self.max_ms.max(late);
+        for (i, limit) in [50.0, 150.0, 300.0].into_iter().enumerate() {
+            if late > limit {
+                self.over[i] += 1;
+            }
+        }
+    }
+
+    /// The clock rate of what was fed (90000: video; else sound).
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    /// This minute's numbers; the next minute starts (its floor keeps this one's; a minute
+    /// with no packets keeps the one before).
+    pub fn take(&mut self) -> (u64, f64, [u64; 3]) {
+        let out = (self.packets, self.max_ms, self.over);
+        if let Some(f) = self.floor.take() {
+            self.floor_before = Some(f);
+        }
+        self.packets = 0;
+        self.max_ms = 0.0;
+        self.over = [0; 3];
+        out
+    }
+}
+
+/// Feeds `delay` with each RTP packet entering `pad` (before the jitter buffer's wait). The
+/// caps there carry no clock rate (rtpbin asks webrtcbin for it by payload type): it is asked
+/// of `rtpbin` the same way, once per payload type, for RTP session `session`.
+fn watch_delay(pad: &gst::Pad, delay: Arc<Mutex<Delay>>, rtpbin: gst::glib::WeakRef<gst::Element>, session: u32) {
+    let start = Instant::now();
+    // Per payload type: its rate once known, else how many asks failed (asked again a few
+    // times: webrtcbin may know it only a little later).
+    let rates: Mutex<std::collections::HashMap<u8, Result<u32, u32>>> = Mutex::default();
+    let rate_of = move |pt: u8| -> u32 {
+        let tries = match rates.lock().unwrap().get(&pt) {
+            Some(Ok(r)) => return *r,
+            Some(Err(n)) if *n >= 50 => return 0,
+            Some(Err(n)) => *n,
+            None => 0,
+        };
+        let rate = rtpbin
+            .upgrade()
+            .and_then(|b| b.emit_by_name::<Option<gst::Caps>>("request-pt-map", &[&session, &(pt as u32)]))
+            .and_then(|c| c.structure(0).and_then(|s| s.get::<i32>("clock-rate").ok()))
+            .unwrap_or(0)
+            .max(0) as u32;
+        rates.lock().unwrap().insert(pt, if rate > 0 { Ok(rate) } else { Err(tries + 1) });
+        rate
+    };
+    pad.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST, move |_, info| {
+        let arrival = start.elapsed().as_secs_f64() * 1000.0;
+        // Rates first, outside the lock (asking may call into webrtcbin).
+        let mut packets: Vec<(u32, u32)> = Vec::new();
+        let mut one = |b: &gst::BufferRef| {
+            if let Ok(rtp) = gst_rtp::RTPBuffer::from_buffer_readable(b) {
+                packets.push((rate_of(rtp.payload_type()), rtp.timestamp()));
+            }
+        };
+        match &info.data {
+            Some(gst::PadProbeData::Buffer(b)) => one(b),
+            Some(gst::PadProbeData::BufferList(l)) => l.iter().for_each(|b| one(b)),
+            _ => {}
+        }
+        let mut d = delay.lock().unwrap();
+        for (rate, ts) in packets {
+            d.feed(rate, ts, arrival);
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
+/// On the sending side, once a minute: how long RTP packets leaving `pay` (a payloader, just
+/// before webrtcbin and the network) took since their timestamp (the capture, in the
+/// pipeline's running time): the encoder, queues and a busy computer. With the receiver's
+/// "diag delay" for the same minute: what the receiver saw late beyond this came from the
+/// network. `label` names it in the log.
+pub fn watch_send(pay: &gst::Element, label: String) {
+    if off() {
+        return;
+    }
+    let Some(pad) = pay.static_pad("src") else { return };
+    // (packets, max ms, over 50 ms, over 150 ms)
+    let stats: Arc<Mutex<(u64, f64, u64, u64)>> = Arc::default();
+    let (st, el) = (stats.clone(), pay.downgrade());
+    pad.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST, move |_, info| {
+        let Some(now) = el.upgrade().and_then(|e| e.current_running_time()) else { return gst::PadProbeReturn::Ok };
+        let one = |b: &gst::BufferRef| {
+            if let Some(pts) = b.pts() {
+                let ms = now.nseconds() as f64 / 1e6 - pts.nseconds() as f64 / 1e6;
+                let mut s = st.lock().unwrap();
+                s.0 += 1;
+                s.1 = s.1.max(ms);
+                s.2 += u64::from(ms > 50.0);
+                s.3 += u64::from(ms > 150.0);
+            }
+        };
+        match &info.data {
+            Some(gst::PadProbeData::Buffer(b)) => one(b),
+            Some(gst::PadProbeData::BufferList(l)) => l.iter().for_each(|b| one(b)),
+            _ => {}
+        }
+        gst::PadProbeReturn::Ok
+    });
+    let weak = pay.downgrade();
+    let _ = std::thread::Builder::new().name("diag-send".into()).spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(60));
+        if weak.upgrade().is_none() {
+            return;
+        }
+        let (n, max, over50, over150) = std::mem::take(&mut *stats.lock().unwrap());
+        if n > 0 {
+            eprintln!("diag send {label}: last minute {n} packets, from capture to the network up to {max:.0} ms; over 50 ms {over50}, over 150 ms {over150}");
+        }
     });
 }
 
@@ -180,6 +374,40 @@ mod tests {
     use super::*;
 
     const MS: u64 = 1_000_000;
+
+    /// Packets every 20 ms (48 kHz) on time, then 10 held 200 ms by a queue on the way and let
+    /// out together: they come up to 200 ms late, the rest on time; the timestamp's wrap is no
+    /// jump. Spoiled: STREAMER_DEBUG_DELAY_BLIND.
+    #[test]
+    fn a_queue_on_the_way_is_seen() {
+        let mut d = Delay::default();
+        let start = u32::MAX - 48_000; // wraps a second in
+        for i in 0..200u32 {
+            let ts = start.wrapping_add(i * 960);
+            let sent = i as f64 * 20.0;
+            // Packets 100..110 wait in a queue and come together 230 ms after packet 100 was
+            // sent (200 ms later than the usual 30): 200, 180, 160 ... ms late.
+            let arrival = if (100..110).contains(&i) { 100.0 * 20.0 + 230.0 + (i - 100) as f64 * 0.1 } else { sent + 30.0 };
+            d.feed(48_000, ts, arrival);
+        }
+        let (packets, max, over) = d.take();
+        assert_eq!(packets, 200);
+        assert!((max - 200.0).abs() < 1.0, "the queue's 200 ms: {max}");
+        assert_eq!(over, [8, 3, 0], "late over 50 / 150 / 300 ms");
+        // Steady packets next minute: nothing late.
+        for i in 200..400u32 {
+            d.feed(48_000, start.wrapping_add(i * 960), i as f64 * 20.0 + 30.0);
+        }
+        let (_, max, over) = d.take();
+        assert!(max < 1.0 && over == [0, 0, 0], "{max} {over:?}");
+        // The sender starts over: its timestamps jump back an hour. Not an hour late.
+        let back = start.wrapping_add(400 * 960).wrapping_sub(48_000 * 3600);
+        for i in 0..100u32 {
+            d.feed(48_000, back.wrapping_add(i * 960), (400 + i) as f64 * 20.0 + 30.0);
+        }
+        let (_, max, _) = d.take();
+        assert!(max < 1.0, "a new source counted as late: {max} ms");
+    }
 
     /// Continuous 10 ms buffers: no breaks; a 10 ms hole and a 15 ms step back are seen with
     /// their size. Spoiled: STREAMER_DEBUG_DIAG_BLIND.

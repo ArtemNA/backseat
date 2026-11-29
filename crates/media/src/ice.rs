@@ -88,3 +88,19 @@ pub fn watch(webrtc: &gst::Element, label: String, has_turn: bool, on_failed: im
     });
     up
 }
+
+/// An SDP as sent to the other side. Tests only: STREAMER_DEBUG_ICE_NO_CANDIDATES: without
+/// its candidates (gathered before the description was made, they go inside it, not only
+/// one by one), so the connection fails as between two NATs that block each other.
+pub fn sdp_out(sdp: String) -> String {
+    if std::env::var_os("STREAMER_DEBUG_ICE_NO_CANDIDATES").is_none() {
+        return sdp;
+    }
+    let mut out: String = sdp.split_inclusive(10 as char).filter(|l| !l.starts_with("a=candidate") && !l.starts_with("a=end-of-candidates")).collect();
+    // STREAMER_DEBUG_ICE_BOGUS_CANDIDATE: one unreachable candidate instead, so ICE checks it,
+    // fails and says so (Failed), as a real failed try does.
+    if std::env::var_os("STREAMER_DEBUG_ICE_BOGUS_CANDIDATE").is_some() {
+        out.push_str("a=candidate:1 1 UDP 2122260223 192.0.2.1 9 typ host\r\n");
+    }
+    out
+}

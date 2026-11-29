@@ -2,6 +2,13 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.2.27-beta.3
+
+- **A direct connection (no server) also punches through the NAT.** The invite and the answer now carry each side's NAT kind; when one side is behind a provider's shared address (CGNAT) and the other behind an ordinary router, Backseat punches a hole from the moment each of you pastes the other's text, waiting up to 5 minutes for the other side. If the usual connection does not come up, the connection's own messages go through that hole too, signed with a key made from both texts, so nobody who has not seen your texts can add or change them. Both of you need this version for it; with an older one a direct connection works as before.
+- **Crash records.** If Backseat closes by itself, the log now says where (the error, the module and the thread), and a dump (one to a few MB) goes to `%LOCALAPPDATA%\Backseat\crashes` (the last 3 are kept). The dump holds the app's memory, so send it only to someone you trust.
+- **Measurements for short sound drops.** Once a minute the log says how late packets came for each voice and for a stream's sound and video, counted from when the other side recorded them (a router's queue behind a small upload shows as packets late by tens to hundreds of ms, none lost); how long your own voice and stream sound took inside Backseat before leaving your computer (a computer busy with a game shows there); and, while you stream, each viewer's round trip and your stream's upload. Send your log (and your friend's) after a session where the sound hiccuped.
+- The tip of the connection icon by a person in voice no longer hides under the video.
+
 ## 0.2.27-beta.2
 
 - **Connecting through a punched hole is much faster.** At the start of each connection both sides find out what kind of NAT they are behind (about a second); when one keeps its ports and the other changes them (a provider's shared address), the hole is punched at once instead of after the direct try gives up. Voice with such a friend now connects in a few seconds instead of about 12; a stream starts in a few seconds instead of about 25. Behind other NATs nothing changes: the direct try goes first, as before, and if a NAT becomes easier later, the direct way is used again.

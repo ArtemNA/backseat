@@ -779,13 +779,16 @@ fn snapshot_with(app: &App, take: bool) -> Snapshot {
         link,
         reconnecting: s.reconnecting(),
         background: background_rooms(app),
-        direct: s.direct.then(|| if app.direct.lock().unwrap().as_ref().is_some_and(|(c, _)| c.is_open()) { "connected" } else { "waiting" }),
+        // "connected", "punching" (no direct way: a hole is being punched, waiting for the
+        // other side), "failed" (no hole either) or "waiting".
+        direct: s.direct.then(|| app.direct.lock().unwrap().as_ref().map(|(c, _)| c.status()).unwrap_or("waiting")),
         voice: voice_view(app),
     }
 }
 
 /// Makes a session of a direct connection the open one.
 fn install_direct(app: &Arc<App>, control: Arc<media::direct::Control>, name: &str, other: &str, inviter: bool) -> Result<(), String> {
+    let c = control.clone();
     let (s, events) = Session::direct(control, name, other, inviter)?;
     *app.session.lock().unwrap() = Some(s.clone());
     let mine = Arc::downgrade(&s);
@@ -803,7 +806,8 @@ fn install_direct(app: &Arc<App>, control: Arc<media::direct::Control>, name: &s
                 Event::Lost if !is_open_session(&a, &mine) => break,
                 Event::Lost => {
                     // The other person left or the connection broke: stop cleanly.
-                    a.notify("direct_ended".into());
+                    // Never connected: no direct way, and no hole through the NATs either.
+                    a.notify(if c.punch_failed() && !c.was_open() { "direct_punch_failed" } else { "direct_ended" }.into());
                     leave_for_good(&a, std::time::Duration::from_millis(100));
                     break;
                 }
@@ -1874,11 +1878,14 @@ pub fn start(on_message: impl Fn(&Arc<App>, String) + Send + Sync + 'static) -> 
             }
         }
     };
-    if let Some(p) = media::logfile::start() {
+    let log = media::logfile::start();
+    if let Some(p) = &log {
         eprintln!("log file: {}", p.display());
     }
     media::init();
     media::logfile::gst_warnings();
+    // After GStreamer: its start-up must not replace our crash filter.
+    media::crash::install(log.as_deref(), "backseat");
     let app = Arc::new(App::default());
     // STREAMER_DEBUG_NO_TRAY: closing quits (the spoiled variant for the tray gate).
     app.close_to_tray.store(std::env::var_os("STREAMER_DEBUG_NO_TRAY").is_none(), std::sync::atomic::Ordering::SeqCst);

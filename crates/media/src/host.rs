@@ -1992,7 +1992,7 @@ impl Host {
                 let Ok(Some(reply)) = reply else { return };
                 let Ok(offer) = reply.get::<WebRTCSessionDescription>("offer") else { return };
                 w2.emit_by_name::<()>("set-local-description", &[&offer, &None::<gst::Promise>]);
-                l.send("offer", &offer.sdp().as_text().unwrap());
+                l.send("offer", &crate::ice::sdp_out(offer.sdp().as_text().unwrap()));
             });
             w.emit_by_name::<()>("create-offer", &[&None::<gst::Structure>, &promise]);
             None
@@ -2050,7 +2050,9 @@ impl Host {
             }
         });
         if self.cfg().audio {
-            self.feed(&mut branch, "atee", make_pay("rtpopuspay", AUDIO_PT));
+            let pay = make_pay("rtpopuspay", AUDIO_PT);
+            crate::diag::watch_send(&pay, format!("stream sound to viewer {id}"));
+            self.feed(&mut branch, "atee", pay);
         }
         Ok(branch)
     }

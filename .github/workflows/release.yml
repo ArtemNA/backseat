@@ -104,6 +104,7 @@ jobs:
           path: |
             dist/backseat-setup-${{ steps.version.outputs.version }}.exe
             dist/SHA256SUMS.txt
+            dist/backseat-symbols-${{ steps.version.outputs.version }}.zip
           if-no-files-found: error
 
       - name: Publish the release
@@ -122,7 +123,8 @@ jobs:
             }
             $notes = ($lines -join "`n").Trim()
           }
-          $ghArgs = @($env:GITHUB_REF_NAME, "dist/backseat-setup-$env:VERSION.exe", 'dist/SHA256SUMS.txt',
+          # The symbols go with it: a user's crash record can be read only with this build's.
+          $ghArgs = @($env:GITHUB_REF_NAME, "dist/backseat-setup-$env:VERSION.exe", 'dist/SHA256SUMS.txt', "dist/backseat-symbols-$env:VERSION.zip",
                     '--title', "Backseat $env:VERSION", '--verify-tag')
           # A version with a "-" (0.2.27-beta.1) is a beta: a pre-release, which GitHub's
           # "latest" (what the app checks without betas) leaves out.

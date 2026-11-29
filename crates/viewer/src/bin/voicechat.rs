@@ -6,11 +6,14 @@ use media::session::Session;
 use media::voice::VoiceConfig;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: voicechat --server ws://HOST:PORT/ws [--room NAME] [--name NAME] [--tone HZ] [--silent] [--stun stun://HOST:PORT|none] [--seconds 0] [--leave-after 0]";
+const USAGE: &str = "usage: voicechat --server ws://HOST:PORT/ws [--room NAME] [--name NAME] [--tone HZ] [--silent] [--stun stun://HOST:PORT|none] [--seconds 0] [--leave-after 0] [--direct invite|answer DIR [--accept-delay SECS]]";
 
 fn main() {
     media::init();
     let (mut server, mut room, mut name) = (None::<String>, "default".to_string(), "voice".to_string());
+    // A direct session (no server): the two texts go through files in DIR (a messenger
+    // stands in); the inviter takes the answer `accept_delay` seconds after it comes.
+    let (mut direct, mut direct_dir, mut accept_delay) = (None::<String>, None::<String>, 0u64);
     let mut cfg = VoiceConfig::default();
     let (mut seconds, mut leave_after) = (0u64, 0u64);
     // Also watch this streamer (no window, sound to the shared output).
@@ -65,6 +68,12 @@ fn main() {
         };
         match key {
             "--server" => server = Some(val),
+            "--direct" => {
+                direct = Some(val);
+                direct_dir = argv.get(i + 2).cloned();
+                i += 1;
+            }
+            "--accept-delay" => accept_delay = val.parse().unwrap_or(0),
             "--room" => room = val,
             "--name" => name = val,
             "--tone" => cfg.test_tone = val.parse().ok(),
@@ -81,11 +90,15 @@ fn main() {
         }
         i += 2;
     }
-    let Some(server) = server else {
-        eprintln!("{USAGE}");
-        std::process::exit(2);
+    let joined = match (direct.as_deref(), direct_dir.as_deref(), server.as_deref()) {
+        (Some(role), Some(dir), _) => direct_session(role, std::path::Path::new(dir), &name, &cfg.ice, accept_delay),
+        (None, _, Some(server)) => Session::join(server, &room, &name),
+        _ => {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
     };
-    let (session, _events) = Session::join(&server, &room, &name).unwrap_or_else(|e| {
+    let (session, _events) = joined.unwrap_or_else(|e| {
         eprintln!("cannot join: {e}");
         std::process::exit(1);
     });
@@ -194,4 +207,41 @@ fn main() {
         }
     }
     session.leave_and_wait(Duration::from_secs(1));
+}
+
+/// A direct session through text files in `dir`: "invite" writes invite.txt and takes
+/// answer.txt; "answer" takes invite.txt and writes answer.txt.
+fn direct_session(role: &str, dir: &std::path::Path, name: &str, ice: &IceConfig, accept_delay: u64) -> Result<(std::sync::Arc<Session>, std::sync::mpsc::Receiver<media::session::Event>), String> {
+    let wait_for = |file: &str| -> String {
+        let p = dir.join(file);
+        loop {
+            if let Ok(t) = std::fs::read_to_string(&p) {
+                if !t.trim().is_empty() {
+                    return t;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let control = media::direct::Control::new(ice)?;
+    if role == "invite" {
+        let text = control.invite(name, Duration::from_secs(8))?;
+        std::fs::write(dir.join("invite.txt.tmp"), &text).map_err(|e| e.to_string())?;
+        std::fs::rename(dir.join("invite.txt.tmp"), dir.join("invite.txt")).map_err(|e| e.to_string())?;
+        let answer = wait_for("answer.txt");
+        if accept_delay > 0 {
+            eprintln!("direct: taking the answer {accept_delay} s late");
+            std::thread::sleep(Duration::from_secs(accept_delay));
+        }
+        let other = control.accept(&answer)?;
+        println!("direct: connected as inviter with {other}");
+        Session::direct(control, name, &other, true)
+    } else {
+        let invite = wait_for("invite.txt");
+        let (answer, other) = control.answer(&invite, name, Duration::from_secs(8))?;
+        std::fs::write(dir.join("answer.txt.tmp"), &answer).map_err(|e| e.to_string())?;
+        std::fs::rename(dir.join("answer.txt.tmp"), dir.join("answer.txt")).map_err(|e| e.to_string())?;
+        println!("direct: answered {other}");
+        Session::direct(control, name, &other, false)
+    }
 }

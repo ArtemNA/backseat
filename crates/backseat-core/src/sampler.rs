@@ -108,6 +108,12 @@ struct Inner {
     /// Per viewer of our stream: bytes sent at the last sample.
     sent: HashMap<u64, (u64, Instant)>,
     marker: Marker,
+    /// For the log, once a minute: each viewer's round trip (lowest, highest) and our upload
+    /// (highest), since `minute`. A round trip far above its lowest while the upload is high
+    /// is our upload's queue filling (a router's buffer), which delays voice too.
+    rtt: HashMap<u64, (f64, f64)>,
+    upload_max: f64,
+    minute: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -438,6 +444,25 @@ fn sample(inner: &Mutex<Inner>) {
             i.sent.retain(|k, _| qs.iter().any(|q| q.id == *k));
             total
         };
+        for v in &viewers {
+            if v.rtt_ms > 0.0 {
+                let e = i.rtt.entry(v.id).or_insert((f64::MAX, 0.0));
+                e.0 = e.0.min(v.rtt_ms);
+                e.1 = e.1.max(v.rtt_ms);
+            }
+        }
+        i.upload_max = i.upload_max.max(upload_mbit);
+        let minute = *i.minute.get_or_insert(now);
+        if now.duration_since(minute) >= Duration::from_secs(60) {
+            let names: HashMap<u64, String> = viewers.iter().map(|v| (v.id, v.name.clone())).collect();
+            let mut rows: Vec<_> = i.rtt.drain().collect();
+            rows.sort_by_key(|(id, _)| *id);
+            for (id, (lo, hi)) in rows {
+                eprintln!("diag rtt viewer {id} ({}): last minute {lo:.0}..{hi:.0} ms; our upload up to {:.1} Mbit/s", names.get(&id).map(String::as_str).unwrap_or("?"), i.upload_max);
+            }
+            i.upload_max = 0.0;
+            i.minute = Some(now);
+        }
         let since = *i.live_since.get_or_insert(now);
         h.housekeeping();
         if std::env::var_os("STREAMER_APP_DEBUG_STATS").is_some() {
@@ -462,6 +487,9 @@ fn sample(inner: &Mutex<Inner>) {
     let mut i = inner.lock().unwrap();
     if live.is_none() {
         i.live_since = None;
+        i.minute = None;
+        i.rtt.clear();
+        i.upload_max = 0.0;
     }
     i.watches = watches;
     i.live = live;

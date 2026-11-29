@@ -109,6 +109,10 @@ struct Shell {
     room_menu: Option<(Room, Point<Pixels>)>,
     /// A voice member's volume (right click on them).
     voice_menu: Option<voice_ui::VoiceMenu>,
+    /// The tip of a voice member's connection icon under the pointer: its text and where the
+    /// pointer is (drawn to the pointer's left, inside the side panel: a tooltip's usual place,
+    /// to the right, is under the video window there).
+    link_tip: Option<(u64, &'static str, Point<Pixels>)>,
     /// The voice members the saved volumes were last given to.
     volumes_for: Vec<u64>,
     /// A newer release found by the update check.
@@ -151,7 +155,7 @@ impl Shell {
         let last = state.get("lastRoom").and_then(Room::from_json);
         let snap = core::snapshot(&core);
         let join = join::Join::new(window, cx);
-        let mut shell = Shell { core, snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, voice_menu: None, volumes_for: vec![], ended: vec![] };
+        let mut shell = Shell { core, snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, voice_menu: None, link_tip: None, volumes_for: vec![], ended: vec![] };
         voice_ui::apply_settings(&shell.core);
         // Streams start with the sound as it was last left (muted stays muted after a restart).
         {
@@ -260,6 +264,7 @@ impl Shell {
             let (kind, rest) = n.split_once(':').unwrap_or((n.as_str(), ""));
             self.error = Some(match kind {
                 "direct_ended" => t("notice.direct_ended").to_string(),
+                "direct_punch_failed" => t("direct.punch_failed").to_string(),
                 "lost" => t("notice.lost").to_string(),
                 "live_ended" => t("notice.live_ended").to_string(),
                 "temp_ended" => {
@@ -748,6 +753,7 @@ impl Shell {
                 let rest: Vec<_> = self.snap.peers.iter().filter(|p| !p.streaming).collect();
                 let v = &self.snap.voice;
                 let in_voice: Vec<_> = self.snap.peers.iter().filter(|p| v.members.contains(&p.id)).collect();
+                let shell = cx.entity().downgrade();
                 let voice_person = |p: &backseat_core::PeerView| {
                     use gpui_kit::component::{Icon, Sizable as _};
                     let (id, name, me) = (p.id, p.name.clone(), p.me);
@@ -774,7 +780,7 @@ impl Shell {
                         .child(div().flex_1().min_w_0().truncate().text_color(rgb(if v.speaking.contains(&p.id) { color::BRIGHT } else { color::TEXT })).child(p.name.clone()))
                         // How our connection with them stands: being made, punched through the
                         // NAT, or up through a punched hole (quiet grey, always there while so).
-                        .children(link_badge(format!("voice-link-{id}"), voice_link(v, id)))
+                        .children(side_link_badge(id, voice_link(v, id), shell.clone()))
                         .when(muted, |d| d.child(div().text_color(rgb(color::LIVE)).child(Icon::default().path("icons/mic-off.svg").small())))
                         .when(deaf, |d| d.child(div().text_color(rgb(color::LIVE)).child(Icon::default().path("icons/headphone-off.svg").small())))
                 };
@@ -1061,22 +1067,59 @@ fn voice_link(v: &backseat_core::VoiceView, id: u64) -> &'static str {
     }
 }
 
-/// A small icon for how a connection stands ("connecting", "punching", "punched"), with a
-/// tooltip; nothing when it is up the usual way. Quiet grey while it stays punched.
-pub(crate) fn link_badge(id: String, link: &str) -> Option<Stateful<Div>> {
-    use gpui_kit::component::{Icon, Sizable as _};
-    let (icon, colour, tip) = match link {
+/// The icon, its colour and its tip's text key for how a connection stands; None when it is up
+/// the usual way.
+fn link_look(link: &str) -> Option<(&'static str, u32, &'static str)> {
+    Some(match link {
         "punching" => ("icons/zap.svg", color::PUNCHING, "voice.link_punching"),
         "connecting" => ("icons/loader-circle.svg", color::MUTED, "voice.link_connecting"),
         "punched" => ("icons/link-2.svg", color::QUIET, "voice.link_punched"),
         _ => return None,
-    };
+    })
+}
+
+/// A small icon for how a connection stands ("connecting", "punching", "punched"), with a
+/// tooltip; nothing when it is up the usual way. Quiet grey while it stays punched.
+pub(crate) fn link_badge(id: String, link: &str) -> Option<Stateful<Div>> {
+    use gpui_kit::component::{Icon, Sizable as _};
+    let (icon, colour, tip) = link_look(link)?;
     Some(
         div()
             .id(SharedString::from(id))
             .flex_none()
             .text_color(rgb(colour))
             .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(t(tip)).build(window, cx))
+            .child(Icon::default().path(icon).xsmall()),
+    )
+}
+
+/// `link_badge` for the side panel: its tip drawn by the shell to the pointer's left
+/// (`Shell::link_tip`), not as a tooltip, which would open to the right, under the video.
+fn side_link_badge(who: u64, link: &str, shell: WeakEntity<Shell>) -> Option<Stateful<Div>> {
+    use gpui_kit::component::{Icon, Sizable as _};
+    let (icon, colour, tip) = link_look(link)?;
+    Some(
+        div()
+            .id(SharedString::from(format!("voice-link-{who}")))
+            .flex_none()
+            .text_color(rgb(colour))
+            .on_mouse_move({
+                let shell = shell.clone();
+                move |e: &MouseMoveEvent, _, app| {
+                    let _ = shell.update(app, |this, cx| {
+                        this.link_tip = Some((who, tip, e.position));
+                        cx.notify();
+                    });
+                }
+            })
+            .on_hover(move |hovered: &bool, _, app| {
+                let _ = shell.update(app, |this, cx| {
+                    if !*hovered && this.link_tip.is_some_and(|(w, _, _)| w == who) {
+                        this.link_tip = None;
+                        cx.notify();
+                    }
+                });
+            })
             .child(Icon::default().path(icon).xsmall()),
     )
 }
@@ -1106,6 +1149,32 @@ impl Render for Shell {
         let dialog = self.render_dialog(cx);
         let menu = self.render_room_menu(cx);
         let voice_menu = self.render_voice_menu(cx);
+        // A tip whose icon is gone (the member left, or the connection is up the usual way
+        // now, or another room): no pointer leaves it, so it goes here.
+        if let Some((who, tip, _)) = self.link_tip {
+            let v = &self.snap.voice;
+            let shown = self.snap.connected && !self.join_shown() && v.members.contains(&who) && link_look(voice_link(v, who)).is_some_and(|(_, _, t)| t == tip);
+            if !shown {
+                self.link_tip = None;
+            }
+        }
+        let link_tip = self.link_tip.map(|(_, tip, at)| {
+            let right = (window.viewport_size().width - at.x - px(10.)).max(px(0.));
+            div()
+                .absolute()
+                .top(at.y + px(18.))
+                .right(right)
+                .max_w(px(220.))
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(0x111214))
+                .border_1()
+                .border_color(rgb(color::LINE))
+                .text_xs()
+                .text_color(rgb(color::TEXT))
+                .child(t(tip))
+        });
         if self.join_shown() {
             return div().size_full().relative().font_family("Segoe UI").text_size(px(14.)).text_color(rgb(color::TEXT)).child(self.render_join(window, cx)).children(dialog).into_any_element();
         }
@@ -1130,6 +1199,7 @@ impl Render for Shell {
             )
             .children(menu)
             .children(voice_menu)
+            .children(link_tip)
             .children(dialog)
             .into_any_element()
     }

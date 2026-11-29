@@ -659,7 +659,8 @@ impl Shell {
                             .disabled(making || st.accepted)
                             .label(if st.accepted { t("direct.connecting") } else { busy_label("direct.connect") })
                             .on_click(cx.listener(|s, _, w, cx| s.accept_answer(w, cx))),
-                    );
+                    )
+                    .children(self.direct_link_note());
             }
             (Role::Answer, _, false) => {
                 col = col
@@ -669,13 +670,23 @@ impl Shell {
                     .child(Button::new("make-answer").cursor_pointer().primary().disabled(making).label(busy_label("direct.make_answer")).on_click(cx.listener(|s, _, w, cx| s.make_answer(w, cx))));
             }
             (Role::Answer, _, true) => {
-                col = col.child(outgoing(t("direct.send_answer"), &st.answer_code, cx)).child(small(t("direct.wait")));
+                col = col.child(outgoing(t("direct.send_answer"), &st.answer_code, cx)).child(small(t("direct.wait"))).children(self.direct_link_note());
             }
         }
         col
     }
 
     /// What the direct form says, in short, for tests ("direct form after the end: ...").
+    /// While no direct way exists: a hole is being punched (up to 5 minutes, waiting for the
+    /// friend), or it did not work either.
+    fn direct_link_note(&self) -> Option<Div> {
+        match self.snap.direct {
+            Some("punching") => Some(div().text_xs().text_color(rgb(0xf0b232)).child(t("direct.punching"))),
+            Some("failed") => Some(div().text_xs().text_color(rgb(0xffb4b4)).child(t("direct.punch_failed"))),
+            _ => None,
+        }
+    }
+
     pub fn direct_form_text(&self) -> String {
         let st = &self.join.step;
         match (self.join.role, st.invite.is_some(), st.answer.is_some()) {

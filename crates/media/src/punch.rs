@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -186,6 +187,12 @@ fn parse_info(s: &str) -> Option<Kind> {
 const PROBE: &[u8] = b"BSP1-probe";
 const OK: &[u8] = b"BSP1-ok";
 
+/// A frame of a control link over the hole (`crate::udplink`): the other side has its hole
+/// and went on (its answers may all have been lost).
+fn link_frame(b: &[u8]) -> bool {
+    b.starts_with(b"BSL1")
+}
+
 /// What a socket lets in. Behind a real NAT that filters by port (most home routers), only
 /// packets from addresses it sent to; tests (STREAMER_DEBUG_PUNCH_LOCAL) play that filter
 /// here, or the hard side's probes would come straight in and hide how it really goes: the
@@ -231,7 +238,7 @@ fn punch_easy_easy(sock: &UdpSocket, peer: SocketAddr, until: Instant) -> Option
             next += Duration::from_millis(50);
         }
         match sock.recv_from(&mut buf) {
-            Ok((n, from)) if from == peer && filter.lets_in(from) && (&buf[..n] == PROBE || &buf[..n] == OK) => {
+            Ok((n, from)) if from == peer && filter.lets_in(from) && (&buf[..n] == PROBE || &buf[..n] == OK || link_frame(&buf[..n])) => {
                 confirm(sock, peer);
                 return Some(Pinned { port: sock.local_addr().ok()?.port(), peer });
             }
@@ -246,11 +253,16 @@ fn punch_easy_easy(sock: &UdpSocket, peer: SocketAddr, until: Instant) -> Option
 /// what it missed, up to 10 at once) until the hard side's probe or answer comes in through
 /// one of them.
 fn punch_easy_hard(sock: &UdpSocket, ip: Ipv4Addr, until: Instant, rng: &mut Rng) -> Option<Pinned> {
+    punch_easy_hard_while(sock, ip, until, rng, &|| true)
+}
+
+/// `punch_easy_hard`, given up when `go()` says no.
+fn punch_easy_hard_while(sock: &UdpSocket, ip: Ipv4Addr, until: Instant, rng: &mut Rng, go: &dyn Fn() -> bool) -> Option<Pinned> {
     let mut buf = [0u8; 64];
     let mut next = Instant::now();
     let mut filter = Filter::new();
     let mut sent = 0u64;
-    while Instant::now() < until {
+    while Instant::now() < until && go() {
         let mut burst = 0;
         while sent < MAX_PROBES && Instant::now() >= next && burst < 10 {
             let to = SocketAddr::new(ip.into(), 1024 + (rng.next() % (65536 - 1024)) as u16);
@@ -266,7 +278,7 @@ fn punch_easy_hard(sock: &UdpSocket, ip: Ipv4Addr, until: Instant, rng: &mut Rng
         match sock.recv_from(&mut buf) {
             // STREAMER_DEBUG_PUNCH_EASY_NO_OK: the hard side's answer is not taken (the spoiled
             // variant: as in the first beta).
-            Ok((n, from)) if from.ip() == std::net::IpAddr::V4(ip) && filter.lets_in(from) && (&buf[..n] == PROBE || (&buf[..n] == OK && std::env::var_os("STREAMER_DEBUG_PUNCH_EASY_NO_OK").is_none())) => {
+            Ok((n, from)) if from.ip() == std::net::IpAddr::V4(ip) && filter.lets_in(from) && (&buf[..n] == PROBE || ((&buf[..n] == OK || link_frame(&buf[..n])) && std::env::var_os("STREAMER_DEBUG_PUNCH_EASY_NO_OK").is_none())) => {
                 eprintln!("punch: in after {sent} probes");
                 confirm(sock, from);
                 return Some(Pinned { port: sock.local_addr().ok()?.port(), peer: from });
@@ -283,10 +295,16 @@ fn punch_easy_hard(sock: &UdpSocket, ip: Ipv4Addr, until: Instant, rng: &mut Rng
 /// Hard side: sends from each of its sockets to the easy side every 200 ms until one gets a
 /// probe or an answer back; that socket's port is the hole.
 fn punch_hard(socks: &[UdpSocket], peer: SocketAddr, until: Instant) -> Option<Pinned> {
+    let i = punch_hard_while(socks, peer, until, Duration::from_millis(200), &|| true)?;
+    Some(Pinned { port: socks[i].local_addr().ok()?.port(), peer })
+}
+
+/// `punch_hard` sending every `every`, given up when `go()` says no; the hole's socket index.
+fn punch_hard_while(socks: &[UdpSocket], peer: SocketAddr, until: Instant, every: Duration, go: &dyn Fn() -> bool) -> Option<usize> {
     let mut buf = [0u8; 64];
-    let mut round = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
-    while Instant::now() < until {
-        if round.elapsed() >= Duration::from_millis(200) {
+    let mut round = Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now);
+    while Instant::now() < until && go() {
+        if round.elapsed() >= every {
             round = Instant::now();
             for s in socks {
                 let _ = s.send_to(PROBE, peer);
@@ -296,16 +314,148 @@ fn punch_hard(socks: &[UdpSocket], peer: SocketAddr, until: Instant) -> Option<P
         for (i, s) in socks.iter().enumerate() {
             if let Ok((n, from)) = s.recv_from(&mut buf) {
                 any = true;
-                if from == peer && (&buf[..n] == PROBE || &buf[..n] == OK) {
+                if from == peer && (&buf[..n] == PROBE || &buf[..n] == OK || link_frame(&buf[..n])) {
                     eprintln!("punch: in on socket {i} of {}", socks.len());
                     confirm(s, peer);
-                    return Some(Pinned { port: s.local_addr().ok()?.port(), peer });
+                    return Some(i);
                 }
             }
         }
         if !any {
-            // 256 sockets a round: not more often than this (CPU).
-            std::thread::sleep(Duration::from_millis(3));
+            // 256 sockets a round: not more often than this (CPU); a slow round (a direct
+            // connection waiting minutes) more seldom still.
+            std::thread::sleep(Duration::from_millis(if every >= Duration::from_secs(1) { 50 } else { 3 }));
+        }
+    }
+    None
+}
+
+/// Direct connections (no server, two texts swapped by hand): our NAT kind for our text,
+/// found once (STUN, about a second), and for an easy NAT the socket it was found on (kept:
+/// its address is what our text names). The two sides paste each other's text at different
+/// times, minutes apart maybe: each punches from its paste on for up to a window, waiting for
+/// the other (the hard side sends once a second; the easy side sends one round of `MAX_PROBES`,
+/// then `TRICKLE_PER_SEC` a second, so its router keeps ways open for a late start).
+pub struct DirectNat {
+    kind: Kind,
+    sock: Option<UdpSocket>,
+    /// Stops the keepalive of the easy side's socket (`find`).
+    keep: Arc<AtomicBool>,
+}
+
+impl Drop for DirectNat {
+    fn drop(&mut self) {
+        self.keep.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Probes a second on the easy side once its first round is out, while it waits for the other
+/// side (a minute's worth stays in its router's table: some 3,000 entries).
+const TRICKLE_PER_SEC: u64 = 50;
+
+/// How long one side punches for the other to paste its text and start.
+pub const DIRECT_WINDOW: Duration = Duration::from_secs(300);
+
+impl DirectNat {
+    /// None: no answer from the STUN servers (no punching then).
+    pub fn find() -> Option<Self> {
+        let sock = bind().ok()?;
+        let kind = kind_of(&sock, &mut Rng::new())?;
+        eprintln!("punch: direct: our NAT is {}", kind_name(kind));
+        let keep = Arc::new(AtomicBool::new(true));
+        // The easy side's address is in our text; the other side may start minutes later. A
+        // router forgets an idle mapping in 30-120 s and may give another port then: a STUN
+        // query every 15 s keeps it (and says if it moved).
+        if let (Kind::Easy(named), None, Ok(clone)) = (kind, local_test(), sock.try_clone()) {
+            let k = keep.clone();
+            std::thread::spawn(move || {
+                let mut rng = Rng::new();
+                let mut last = Instant::now();
+                while k.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if last.elapsed() < Duration::from_secs(15) || !k.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    last = Instant::now();
+                    match stun(&clone, STUN_SERVERS[0], &mut rng) {
+                        Some(a) if a != named => eprintln!("punch: direct: our mapped address moved from {named} to {a}; the other side will not find us"),
+                        _ => {}
+                    }
+                }
+            });
+        }
+        let sock = matches!(kind, Kind::Easy(_)).then_some(sock);
+        Some(Self { kind, sock, keep })
+    }
+
+    /// What our connection text carries.
+    pub fn text(&self) -> String {
+        info_text(self.kind)
+    }
+
+    /// Whether `theirs` (the other side's text) and ours make a pair worth punching for: one
+    /// NAT keeps ports, the other changes them (a direct connection between those almost
+    /// never comes up); else the direct try alone.
+    pub fn worth(&self, theirs: &str) -> bool {
+        matches!((self.kind, parse_info(theirs)), (Kind::Easy(_), Some(Kind::Hard(_))) | (Kind::Hard(_), Some(Kind::Easy(_))))
+    }
+
+    /// Punches to the other side named by `theirs` for up to `window`, while `go()`: the
+    /// hole's socket (nonblocking) and the other side's address there.
+    pub fn punch(self, theirs: &str, window: Duration, go: impl Fn() -> bool) -> Option<(UdpSocket, SocketAddr)> {
+        self.keep.store(false, Ordering::SeqCst);
+        let theirs = parse_info(theirs)?;
+        let until = Instant::now() + window;
+        eprintln!("punch: direct: {} to {}, up to {} s", kind_name(self.kind), kind_name(theirs), window.as_secs());
+        let sock = self.sock.as_ref().and_then(|s| s.try_clone().ok());
+        match (self.kind, theirs, sock) {
+            (Kind::Easy(_), Kind::Hard(ip), Some(sock)) => {
+                let mut rng = Rng::new();
+                // A first round as in a room (the other side may be punching already), then a
+                // trickle while it may still start: each probe leaves a way in for that port
+                // in our router for a minute or two, and the hard side, once it starts, sends
+                // from all its ports once a second, so a trickled probe soon meets one.
+                let first = (Instant::now() + Duration::from_secs(20)).min(until);
+                if let Some(p) = punch_easy_hard_while(&sock, ip, first, &mut rng, &go) {
+                    eprintln!("punch: direct: through, local port {}", p.port);
+                    return Some((sock, p.peer));
+                }
+                let peer = punch_easy_trickle(&sock, ip, until, &mut rng, &go)?;
+                eprintln!("punch: direct: through (trickle), local port {}", sock.local_addr().ok()?.port());
+                Some((sock, peer))
+            }
+            (Kind::Hard(_), Kind::Easy(peer), _) => {
+                let mut socks: Vec<UdpSocket> = (0..SOCKETS).filter_map(|_| bind().ok()).collect();
+                let i = punch_hard_while(&socks, peer, until, Duration::from_secs(1), &go)?;
+                eprintln!("punch: direct: through on socket {i}");
+                Some((socks.swap_remove(i), peer))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Easy side waiting for the hard side to start: `TRICKLE_PER_SEC` probes a second to random
+/// ports of `ip` until its probe or answer comes in through one of them.
+fn punch_easy_trickle(sock: &UdpSocket, ip: Ipv4Addr, until: Instant, rng: &mut Rng, go: &dyn Fn() -> bool) -> Option<SocketAddr> {
+    let mut buf = [0u8; 2048];
+    let mut filter = Filter::new();
+    let mut next = Instant::now();
+    let every = Duration::from_millis(1000 / TRICKLE_PER_SEC);
+    while Instant::now() < until && go() {
+        if Instant::now() >= next {
+            let to = SocketAddr::new(ip.into(), 1024 + (rng.next() % (65536 - 1024)) as u16);
+            let _ = sock.send_to(PROBE, to);
+            filter.sent(to);
+            next = Instant::now() + every;
+        }
+        match sock.recv_from(&mut buf) {
+            Ok((n, from)) if from.ip() == std::net::IpAddr::V4(ip) && filter.lets_in(from) && (&buf[..n] == PROBE || &buf[..n] == OK || link_frame(&buf[..n])) => {
+                confirm(sock, from);
+                return Some(from);
+            }
+            Ok(_) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(5)),
         }
     }
     None

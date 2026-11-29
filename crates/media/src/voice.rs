@@ -923,7 +923,7 @@ impl Voice {
                     let Ok(Some(reply)) = reply else { return };
                     let Ok(offer) = reply.get::<WebRTCSessionDescription>("offer") else { return };
                     w2.emit_by_name::<()>("set-local-description", &[&offer, &None::<gst::Promise>]);
-                    l.send("offer", &offer.sdp().as_text().unwrap());
+                    l.send("offer", &crate::ice::sdp_out(offer.sdp().as_text().unwrap()));
                 });
                 w.emit_by_name::<()>("create-offer", &[&None::<gst::Structure>, &promise]);
                 None
@@ -984,6 +984,7 @@ impl Voice {
         for e in [&webrtc, &pay, &queue] {
             e.sync_state_with_parent().map_err(|e| e.to_string())?;
         }
+        crate::diag::watch_send(&pay, format!("voice to {id}"));
         let tee_pad = self.tee.request_pad_simple("src_%u").unwrap();
         // Spoiled variant for the gate: nothing is sent.
         if std::env::var_os("STREAMER_DEBUG_VOICE_NO_SEND").is_none() {
@@ -1048,7 +1049,7 @@ impl Voice {
                     let Ok(Some(reply)) = reply else { return };
                     let Ok(answer) = reply.get::<WebRTCSessionDescription>("answer") else { return };
                     w.emit_by_name::<()>("set-local-description", &[&answer, &None::<gst::Promise>]);
-                    link.send("answer", &answer.sdp().as_text().unwrap());
+                    link.send("answer", &crate::ice::sdp_out(answer.sdp().as_text().unwrap()));
                 });
                 webrtc.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &promise]);
             }

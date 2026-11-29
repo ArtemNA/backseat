@@ -39,7 +39,7 @@ pub fn redact(line: &str) -> String {
 }
 
 /// "HH:MM:SS.mmm" UTC.
-fn stamp() -> String {
+pub(crate) fn stamp() -> String {
     let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let s = d.as_secs();
     format!("{:02}:{:02}:{:02}.{:03}", s / 3600 % 24, s / 60 % 60, s % 60, d.subsec_millis())
@@ -94,7 +94,8 @@ pub fn start() -> Option<PathBuf> {
     std::fs::create_dir_all(&dir).ok()?;
     rotate(&dir);
     let path = dir.join(format!("backseat-{}.log", file_stamp()));
-    let mut file = std::fs::File::create(&path).ok()?;
+    // Appending: a crash record (`crash`) writes to the end through its own handle.
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok()?;
     let (mut r, mut w) = (HANDLE::default(), HANDLE::default());
     unsafe { CreatePipe(&mut r, &mut w, None, 64 * 1024) }.ok()?;
     unsafe {

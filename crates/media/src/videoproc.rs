@@ -1069,6 +1069,8 @@ fn child_main() -> i32 {
     };
     crate::init();
     crate::logfile::gst_warnings();
+    // Its stderr is the app's log, which outlives this process.
+    crate::crash::install(None, "video");
     let out = Arc::new(Mutex::new(std::io::BufWriter::new(link_out)));
     let mut input = std::io::BufReader::new(std::io::stdin().lock());
     let mut video: Option<ChildVideo> = None;
