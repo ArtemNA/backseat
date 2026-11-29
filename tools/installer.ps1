@@ -39,5 +39,5 @@ if (Test-Path $pdb) {
   Compress-Archive -Path "$sym\*" -DestinationPath $zip -Force
   'symbols {0}: {1:N1} MB' -f $zip, ((Get-Item $zip).Length / 1MB)
 } else {
-  Write-Warning "no $pdb: this build's crash records cannot be read"
+  Write-Warning "no ${pdb}: this build's crash records cannot be read"
 }
