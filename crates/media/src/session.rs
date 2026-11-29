@@ -547,9 +547,13 @@ impl Session {
             host.on_probing(Arc::new(move |viewer| puncher.probing(viewer, &slot)));
         }
         host.on_viewer_failed(Arc::new(move |viewer, w, was_up| {
-            if let Some(s) = me.upgrade() {
-                s.viewer_failed(viewer, w, was_up);
-            }
+            // Off webrtcbin's thread (the session taken here may be the last reference).
+            let me = me.clone();
+            std::thread::spawn(move || {
+                if let Some(s) = me.upgrade() {
+                    s.viewer_failed(viewer, w, was_up);
+                }
+            });
         }));
         let (s, h) = (Arc::downgrade(self), Arc::downgrade(&host));
         host.on_source_lost(Box::new(move |reason| {
@@ -637,9 +641,13 @@ impl Session {
         {
             let (me, weak_w) = (Arc::downgrade(self), Arc::downgrade(&w));
             w.viewer.on_failed(Arc::new(move |conn, was_up| {
-                if let (Some(s), Some(w)) = (me.upgrade(), weak_w.upgrade()) {
-                    s.watch_failed(w, conn, was_up);
-                }
+                // Off webrtcbin's thread (what is taken here may be the last reference).
+                let (me, weak_w) = (me.clone(), weak_w.clone());
+                std::thread::spawn(move || {
+                    if let (Some(s), Some(w)) = (me.upgrade(), weak_w.upgrade()) {
+                        s.watch_failed(w, conn, was_up);
+                    }
+                });
             }));
         }
         self.client.send(ClientMsg::Subscribe { streamer, quality });

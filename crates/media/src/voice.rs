@@ -193,6 +193,8 @@ struct Peer {
     webrtc: gst::Element,
     /// The connection is (or was) up.
     up: Arc<AtomicBool>,
+    /// The connection is up right now (`ice::live`), for the UI.
+    live: Arc<AtomicBool>,
     /// We made the offer (and start the connection over when it fails).
     offerer: bool,
     /// Its failure is being (or was) handled: punched or started over once, whether its own
@@ -988,10 +990,16 @@ impl Voice {
         // A failed connection: see `failed` (punching, starting over).
         let me = self.me.lock().unwrap().clone();
         let this = webrtc.downgrade();
+        let live = crate::ice::live(&webrtc);
         let up = crate::ice::watch(&webrtc, format!("voice {id}"), self.cfg.ice.turn.is_some(), move |was_up| {
-            if let (Some(v), Some(w)) = (me.upgrade(), this.upgrade()) {
-                v.failed(id, w, offerer, was_up);
-            }
+            // On a thread of its own: this runs on webrtcbin's, and the voice taken here may
+            // be the last reference (stopping it there would wait on that very thread).
+            let (me, this) = (me.clone(), this.clone());
+            std::thread::spawn(move || {
+                if let (Some(v), Some(w)) = (me.upgrade(), this.upgrade()) {
+                    v.failed(id, w, offerer, was_up);
+                }
+            });
         });
         let l = link.clone();
         // Tests only: STREAMER_DEBUG_ICE_NO_CANDIDATES: our candidates are not sent, so a
@@ -1103,7 +1111,7 @@ impl Voice {
             tee_pad.link(&queue.static_pad("sink").unwrap()).map_err(|e| format!("voice {id}: {e:?}"))?;
         }
         let early = ice.pinned.is_none().then(|| webrtc.clone());
-        peers.insert(id, Peer { webrtc, up, offerer, handled: Arc::default(), missed: Arc::default(), hole: ice.pinned, send: vec![queue, pay], tee_pad, recv, level, link, send_ms });
+        peers.insert(id, Peer { webrtc, up, live, offerer, handled: Arc::default(), missed: Arc::default(), hole: ice.pinned, send: vec![queue, pay], tee_pad, recv, level, link, send_ms });
         // A connection made again starts with no delay parts of the last one.
         self.lat.lock().unwrap().remove(&id);
         eprintln!("voice: connecting with {id} ({})", if offerer { "offering" } else { "answering" });
@@ -1365,15 +1373,16 @@ impl Voice {
     /// How the connection with each peer stands, for the UI. STREAMER_DEBUG_LINK_NO_HOLE
     /// (tests only, the spoiled variant): a punched hole is not told.
     pub fn links(&self) -> Vec<(PeerId, Link)> {
-        use gst_webrtc::WebRTCICEConnectionState as State;
         let puncher = self.puncher.lock().unwrap().clone();
         let no_hole = std::env::var_os("STREAMER_DEBUG_LINK_NO_HOLE").is_some();
-        // The elements' state is read outside the lock (a property read may wait on them).
-        let peers: Vec<(PeerId, gst::Element, bool)> = self.peers.lock().unwrap().iter().map(|(id, p)| (*id, p.webrtc.clone(), p.hole.is_some())).collect();
+        // From a flag set on ICE state changes, not a property of its webrtcbin: the UI asks
+        // 6-7 times a second, and a property read waits on webrtcbin's lock (a slow or stuck
+        // operation would hold up the whole window).
+        let peers: Vec<(PeerId, bool, bool)> = self.peers.lock().unwrap().iter().map(|(id, p)| (*id, p.live.load(Ordering::SeqCst), p.hole.is_some())).collect();
         peers
             .iter()
-            .map(|(id, webrtc, hole)| {
-                let up = matches!(webrtc.property::<State>("ice-connection-state"), State::Connected | State::Completed);
+            .map(|(id, up, hole)| {
+                let up = *up;
                 let link = if up {
                     if *hole && !no_hole { Link::Punched } else { Link::Direct }
                 } else if puncher.as_ref().is_some_and(|x| x.probing(*id, "voice")) {

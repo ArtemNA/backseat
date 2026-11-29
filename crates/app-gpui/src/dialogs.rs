@@ -1246,8 +1246,9 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(Checkbox::new("set-betas").cursor_pointer().label(t("set.betas")).checked(core::update_betas()).on_click(cx.listener(|_, v: &bool, _, cx| {
+                        .child(Checkbox::new("set-betas").cursor_pointer().label(t("set.betas")).checked(betas_setting()).on_click(cx.listener(|_, v: &bool, _, cx| {
                             set_setting("betas", serde_json::Value::Bool(*v));
+                            *BETAS.lock().unwrap() = Some(*v);
                             cx.notify();
                         })))
                         .child(small(t("set.betas_hint"))),
@@ -1473,4 +1474,12 @@ pub fn test_dialogs(window: &mut Window, cx: &mut Context<Shell>) {
         }
     })
     .detach();
+}
+
+/// "Get beta versions", read from the state file once (the dialog draws many times a second
+/// while a level meter moves), then kept here.
+static BETAS: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
+fn betas_setting() -> bool {
+    *BETAS.lock().unwrap().get_or_insert_with(core::update_betas)
 }

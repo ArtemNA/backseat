@@ -791,7 +791,7 @@ impl Shell {
                     .id("people")
                     .flex_1()
                     .overflow_y_scroll()
-                    .when(self.snap.connected && self.snap.direct.is_none(), |d| {
+                    .when(self.snap.connected, |d| {
                         use gpui_kit::component::{Icon, Sizable as _};
                         d.child(section(tf("voice.section", &[("n", &in_voice.len())]).to_string()))
                             .children(in_voice.iter().map(|p| voice_person(p)))

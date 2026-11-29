@@ -256,12 +256,52 @@ fn punch_easy_hard(sock: &UdpSocket, ip: Ipv4Addr, until: Instant, rng: &mut Rng
     punch_easy_hard_while(sock, ip, until, rng, &|| true)
 }
 
-/// `punch_easy_hard`, given up when `go()` says no.
+/// Hard-side punches running at once, at most.
+const HARD_AT_ONCE: usize = 2;
+static HARD_RUNNING: Mutex<usize> = Mutex::new(0);
+static HARD_FREED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// A turn among the hard-side punches (`HARD_AT_ONCE`), given back when dropped.
+struct HardTurn;
+
+impl HardTurn {
+    /// A turn, waited for until `by` at the latest (`None` then).
+    fn take(by: Instant) -> Option<Self> {
+        let mut n = HARD_RUNNING.lock().unwrap();
+        while *n >= HARD_AT_ONCE {
+            let left = by.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
+            n = HARD_FREED.wait_timeout(n, left).unwrap().0;
+        }
+        *n += 1;
+        Some(HardTurn)
+    }
+}
+
+impl Drop for HardTurn {
+    fn drop(&mut self) {
+        *HARD_RUNNING.lock().unwrap() -= 1;
+        // All: one woken waiter may be just giving up at its deadline.
+        HARD_FREED.notify_all();
+    }
+}
+
+/// An address for the log with its last part hidden (logs are sent in bug reports).
+pub(crate) fn masked(a: SocketAddr) -> String {
+    match a.ip() {
+        std::net::IpAddr::V4(ip) => {
+            let o = ip.octets();
+            format!("{}.{}.x.x:{}", o[0], o[1], a.port())
+        }
+        std::net::IpAddr::V6(ip) => format!("{:x}:{:x}:…:{}", ip.segments()[0], ip.segments()[1], a.port()),
+    }
+}
+
 /// `to` is `sock`'s own port on an address of this computer.
 fn is_own(sock: &UdpSocket, to: SocketAddr) -> bool {
     sock.local_addr().is_ok_and(|me| me.port() == to.port()) && (to.ip().is_loopback() || UdpSocket::bind((to.ip(), 0)).is_ok())
 }
 
+/// `punch_easy_hard`, given up when `go()` says no.
 fn punch_easy_hard_while(sock: &UdpSocket, ip: Ipv4Addr, until: Instant, rng: &mut Rng, go: &dyn Fn() -> bool) -> Option<Pinned> {
     let mut buf = [0u8; 64];
     let mut next = Instant::now();
@@ -391,7 +431,7 @@ impl DirectNat {
                     }
                     last = Instant::now();
                     match stun(&clone, STUN_SERVERS[0], &mut rng) {
-                        Some(a) if a != named => eprintln!("punch: direct: our mapped address moved from {named} to {a}; the other side will not find us"),
+                        Some(a) if a != named => eprintln!("punch: direct: our mapped address moved from {} to {}; the other side will not find us", masked(named), masked(a)),
                         _ => {}
                     }
                 }
@@ -770,6 +810,17 @@ impl Puncher {
             (Kind::Easy(_), Kind::Easy(a)) => punch_easy_easy(&first, a, until),
             (Kind::Easy(_), Kind::Hard(ip)) => punch_easy_hard(&first, ip, until, &mut rng),
             (Kind::Hard(_), Kind::Easy(a)) => {
+                // At most `HARD_AT_ONCE` hard-side punches at a time (voice and streams with
+                // several people would else open some 256 sockets each at once, and a
+                // provider's NAT may cap the mappings one subscriber holds); the others
+                // wait their turn (most punches take about a second). The other side punches
+                // until its own window ends, about when ours does: with under a second of it
+                // left there is no point, and the punch counts as not tried (the one after a
+                // failed direct try may still follow).
+                let Some(_turn) = HardTurn::take(until - Duration::from_secs(1)) else {
+                    eprintln!("punch: {slot} with {peer}: no turn among the hard-side punches in time; skipped");
+                    return (None, false);
+                };
                 let mut socks = vec![first];
                 socks.extend((1..SOCKETS).filter_map(|_| bind().ok()));
                 if socks.len() < SOCKETS {

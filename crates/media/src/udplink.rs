@@ -198,7 +198,7 @@ impl UdpLink {
                             }
                             // STREAMER_DEBUG_LINK_NO_FOLLOW: not (the spoiled variant of its test).
                             if from != peer && first && std::env::var_os("STREAMER_DEBUG_LINK_NO_FOLLOW").is_none() {
-                                eprintln!("udplink: the other side is on {from}, not {peer}; following it");
+                                eprintln!("udplink: the other side is on {}, not {}; following it", crate::punch::masked(from), crate::punch::masked(peer));
                                 *l.peer.lock().unwrap() = from;
                             }
                             if l.peer() == from {

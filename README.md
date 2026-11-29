@@ -99,7 +99,8 @@ For two people, with no server at all. You swap two texts once, through any mess
 2. Your friend: *Direct (beta)* → **I have an invite**, pastes it, presses
    *Make the answer* and sends that text back.
 3. You paste the answer and press *Connect*. Done: either of you can now go live and the
-   other can watch, both at once too.
+   other can watch, both at once too, and talk: *Join voice* in the side panel, as in a
+   room (both of you need 0.2.27 or newer for voice here).
 
 Instead of each long text, Backseat also shows a **short code** like `K7Q2-9XMB` that
 works for 5 minutes; send whichever is easier, the other side pastes it the same way.

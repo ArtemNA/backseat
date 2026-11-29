@@ -655,10 +655,11 @@ fn status(core: &Arc<Core>) -> Value {
                     // Our voice connection with them (we in voice, they not us): "connecting",
                     // "punching", "punched" (through a hole punched in the NAT) or "direct".
                     "voice_link": (!p.me && in_voice && v.joined).then(|| {
-                        if v.connecting.contains(&p.id) {
-                            "connecting"
-                        } else if v.punching.contains(&p.id) {
+                        // In the order the member list shows it.
+                        if v.punching.contains(&p.id) {
                             "punching"
+                        } else if v.connecting.contains(&p.id) {
+                            "connecting"
                         } else if v.punched.contains(&p.id) {
                             "punched"
                         } else {

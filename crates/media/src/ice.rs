@@ -89,6 +89,20 @@ pub fn watch(webrtc: &gst::Element, label: String, has_turn: bool, on_failed: im
     up
 }
 
+/// Whether the connection is up right now: set on Connected or Completed, cleared on
+/// Disconnected, Failed or Closed (unlike `watch`'s flag, which stays set once it connected).
+/// For indicators read often: no property read of `webrtc` (it waits on webrtcbin's lock).
+pub fn live(webrtc: &gst::Element) -> Arc<AtomicBool> {
+    let live = Arc::new(AtomicBool::new(false));
+    let l = live.clone();
+    webrtc.connect_notify(Some("ice-connection-state"), move |w, _| match w.property::<State>("ice-connection-state") {
+        State::Connected | State::Completed => l.store(true, Ordering::SeqCst),
+        State::Disconnected | State::Failed | State::Closed => l.store(false, Ordering::SeqCst),
+        _ => {}
+    });
+    live
+}
+
 /// An SDP as sent to the other side. Tests only: STREAMER_DEBUG_ICE_NO_CANDIDATES: without
 /// its candidates (gathered before the description was made, they go inside it, not only
 /// one by one), so the connection fails as between two NATs that block each other.

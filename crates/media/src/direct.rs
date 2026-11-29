@@ -340,6 +340,8 @@ impl Control {
             }
             let via = c.via.load(Ordering::SeqCst);
             if via != VIA_LINK && c.channel_usable() {
+                // The channel carries on; the closed link (and its socket) goes.
+                *c.link.lock().unwrap() = None;
                 return;
             }
             let heard = c.link.lock().unwrap().as_ref().is_some_and(|l| l.heard());
