@@ -90,12 +90,40 @@ fn connect(url: &str, join: &ClientMsg) -> Result<(Ws, Welcomed), String> {
             _ => continue,
         }
     };
-    // Outgoing messages wait for the read timeout. A long timeout delays our pings one
-    // way only, which skews the clock estimate (10 ms gave 0 ms "latency" in stage 2).
+    // From here the socket does not block: a read with nothing to read says so at once
+    // (`pump` waits 1 ms then). It had a 1 ms read timeout instead, and on Windows a receive
+    // cut short by its timeout leaves the connection "in an indeterminate state" (Microsoft,
+    // SO_RCVTIMEO): it also reported ERROR_IO_PENDING, and the TLS session broke with
+    // "The specified data could not be decrypted" every 10-40 minutes, for everyone
+    // (2026-11-28 logs). STREAMER_DEBUG_SIGNALING_READ_TIMEOUT: the old way.
     if let Some(s) = tcp(ws.get_mut()) {
-        s.set_read_timeout(Some(Duration::from_millis(1))).ok();
+        if read_timeouts() {
+            // A long timeout delays our pings one way only, which skews the clock estimate
+            // (10 ms gave 0 ms "latency" in stage 2).
+            s.set_read_timeout(Some(Duration::from_millis(1))).ok();
+        } else {
+            s.set_read_timeout(None).ok();
+            s.set_write_timeout(None).ok();
+            s.set_nonblocking(true).ok();
+        }
     }
     Ok((ws, w))
+}
+
+/// The old way: reads wait 1 ms for data (a socket read timeout) instead of a socket that
+/// does not block. Tests only (the spoiled variant).
+fn read_timeouts() -> bool {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OLD.get_or_init(|| std::env::var_os("STREAMER_DEBUG_SIGNALING_READ_TIMEOUT").is_some())
+}
+
+/// A send that could not go out at once on a socket that does not block is queued (it goes
+/// with the next flush): not a failure.
+fn queued(r: Result<(), tungstenite::Error>) -> Result<(), tungstenite::Error> {
+    match r {
+        Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+        r => r,
+    }
 }
 
 /// Why `pump` returned.
@@ -163,13 +191,13 @@ fn pump(ws: &mut Ws, out_rx: &mpsc::Receiver<ClientMsg>, in_tx: &mpsc::Sender<Se
         // Proves to the server that we are here; see ClientMsg::Alive.
         if alive.elapsed() >= Duration::from_secs(1) && std::env::var_os("STREAMER_DEBUG_NO_ALIVE").is_none() {
             alive = Instant::now();
-            if let Err(e) = ws.send(Message::Text(ClientMsg::Alive.to_json().into())) {
+            if let Err(e) = queued(ws.send(Message::Text(ClientMsg::Alive.to_json().into()))) {
                 eprintln!("signaling: send failed: {e}");
                 return End::Broken;
             }
             // Answered by the server or the proxy before it: either way the link carries.
             if client_ping {
-                if let Err(e) = ws.send(Message::Ping(Vec::new().into())) {
+                if let Err(e) = queued(ws.send(Message::Ping(Vec::new().into()))) {
                     eprintln!("signaling: send failed: {e}");
                     return End::Broken;
                 }
@@ -179,7 +207,7 @@ fn pump(ws: &mut Ws, out_rx: &mpsc::Receiver<ClientMsg>, in_tx: &mpsc::Sender<Se
             match out_rx.try_recv() {
                 Ok(m) => {
                     let leave = m == ClientMsg::Leave;
-                    if let Err(e) = ws.send(Message::Text(m.to_json().into())) {
+                    if let Err(e) = queued(ws.send(Message::Text(m.to_json().into()))) {
                         eprintln!("signaling: send failed: {e}");
                         return if leave { End::Left } else { End::Broken };
                     }
@@ -228,8 +256,11 @@ fn pump(ws: &mut Ws, out_rx: &mpsc::Receiver<ClientMsg>, in_tx: &mpsc::Sender<Se
             Err(tungstenite::Error::Io(e))
                 if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) || e.raw_os_error() == Some(997) =>
             {
-                // Flushes a queued pong, if the read produced one.
+                // Flushes a queued pong (or a send that waited), if any.
                 let _ = ws.flush();
+                if !read_timeouts() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
             }
             Err(e) => {
                 eprintln!("signaling: connection lost: {e}");
@@ -299,7 +330,16 @@ impl ServerClient {
             .name("signaling".into())
             .spawn(move || loop {
                 match pump(&mut ws, &out_rx, &in_tx, &mut break_at, &keep, &mut stall) {
-                    End::Left | End::Gone => return,
+                    End::Left | End::Gone => {
+                        // What is still queued (our Leave, the close) goes out before the
+                        // socket does: it does not block, so the last sends may have waited.
+                        if let Some(s) = tcp(ws.get_mut()) {
+                            let _ = s.set_nonblocking(false);
+                            let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
+                        }
+                        let _ = ws.flush();
+                        return;
+                    }
                     End::Broken => {}
                 }
                 // A server older than 0.1.6 gives no token: nothing to resume.
