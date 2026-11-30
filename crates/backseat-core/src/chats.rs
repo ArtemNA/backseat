@@ -32,6 +32,8 @@ struct State {
     names: HashMap<String, String>,
     /// Our uploads: by file, each member's (bytes sent, size).
     uploads: HashMap<String, HashMap<u64, (u64, u64)>>,
+    /// File limits now (bytes a second: all uploads together, each download; 0: none).
+    caps: (u64, u64),
 }
 
 fn state() -> &'static Mutex<State> {
@@ -120,6 +122,8 @@ pub fn attach(s: &Arc<Session>, name: &str) {
         }
     });
     engine.attach_files(Arc::new(FileLink(Arc::downgrade(&links))), downloads(&room));
+    let caps = state().lock().unwrap().caps;
+    engine.set_file_caps(caps.0, caps.1);
     state().lock().unwrap().rooms.insert(room, RoomChat { session: Arc::downgrade(s), engine });
     start_ticker();
     GEN.fetch_add(1, Ordering::SeqCst);
@@ -346,4 +350,73 @@ pub fn chat_uploads(room: &str, file_id: &str) -> Vec<(String, u64, u64)> {
 /// Shows a file in Explorer (selected), never opens it.
 pub fn reveal(path: &std::path::Path) -> Result<(), String> {
     std::process::Command::new("explorer.exe").arg(format!("/select,{}", path.display())).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+/// File limits while streaming, watching or in voice, so files never crowd out the sound and
+/// the picture: `up` for all uploads together, `down` for each download (bytes a second, 0:
+/// none). The app works them out once a second (`file_caps`).
+pub fn set_caps(up: u64, down: u64) {
+    let engines: Vec<Arc<Engine>> = {
+        let mut st = state().lock().unwrap();
+        if st.caps == (up, down) {
+            return;
+        }
+        st.caps = (up, down);
+        st.rooms.values().map(|r| r.engine.clone()).collect()
+    };
+    eprintln!("chat: file limits now {} up, {} down", if up > 0 { format!("{} KB/s", up / 1024) } else { "none".into() }, if down > 0 { format!("{} KB/s", down / 1024) } else { "none".into() });
+    for e in engines {
+        e.set_file_caps(up, down);
+    }
+    GEN.fetch_add(1, Ordering::SeqCst);
+}
+
+/// The limits for the state the app is in: streaming (`live_up_mbit`: what the stream sends)
+/// or in voice holds uploads to a quarter of the upload left over (the settings' upload limit
+/// less the stream; at least 256 KB/s), or to 1 MB/s with no limit set; watching or in voice
+/// holds each download to 2 MB/s. `full`: no limits (the setting).
+pub fn file_caps(live_up_mbit: Option<f64>, watching: bool, voice: bool, upload_limit_mbit: f64, full: bool) -> (u64, u64) {
+    const MB: u64 = 1024 * 1024;
+    if full {
+        return (0, 0);
+    }
+    let up = if live_up_mbit.is_some() || voice {
+        if upload_limit_mbit > 0.0 {
+            let spare = (upload_limit_mbit - live_up_mbit.unwrap_or(0.0) - 0.1).max(0.0);
+            ((spare * 125_000.0 * 0.25) as u64).max(256 * 1024)
+        } else {
+            MB
+        }
+    } else {
+        0
+    };
+    let down = if watching || voice { 2 * MB } else { 0 };
+    (up, down)
+}
+
+pub fn chat_force(room: &str, file_id: &str) {
+    if let Some((e, _)) = engine(room) {
+        e.force_file(file_id);
+    }
+}
+
+pub fn chat_upload_limited(room: &str, file_id: &str) -> bool {
+    engine(room).is_some_and(|(e, _)| e.upload_limited(file_id))
+}
+
+#[cfg(test)]
+mod caps_tests {
+    use super::file_caps;
+
+    #[test]
+    fn limits_follow_what_the_app_does() {
+        let mb = 1024 * 1024;
+        assert_eq!(file_caps(None, false, false, 0.0, false), (0, 0), "nothing going on");
+        assert_eq!(file_caps(Some(8.0), false, false, 0.0, false), (mb, 0), "live, no upload limit known");
+        // 40 Mbit/s upload, 8 for the stream: a quarter of 31.9 Mbit/s, about 1 MB/s.
+        assert_eq!(file_caps(Some(8.0), false, false, 40.0, false).0, 996_875);
+        assert_eq!(file_caps(Some(15.0), false, false, 16.0, false).0, 256 * 1024, "at least 256 KB/s");
+        assert_eq!(file_caps(None, true, false, 0.0, false), (0, 2 * mb), "watching");
+        assert_eq!(file_caps(None, false, true, 0.0, false), (mb, 2 * mb), "in voice: both");
+        assert_eq!(file_caps(Some(8.0), true, true, 40.0, true), (0, 0), "full speed set");
+    }
 }

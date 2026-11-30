@@ -48,6 +48,7 @@ fn main() {
     let mut ice = IceConfig::default();
     let (mut seconds, mut leave_after) = (30u64, 0u64);
     let (mut db, mut key, mut script, mut downloads) = (None::<String>, None::<String>, String::new(), None::<String>);
+    let mut caps: Vec<u64> = vec![];
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < argv.len() {
@@ -63,6 +64,8 @@ fn main() {
             "--key" => key = Some(val),
             "--script" => script = val,
             "--downloads" => downloads = Some(val),
+            // File limits as the app sets them while live or in voice: "UP DOWN" bytes a second.
+            "--caps" => caps = val.split([',', ' ']).filter_map(|x| x.parse().ok()).collect(),
             _ => {
                 eprintln!("{USAGE}");
                 std::process::exit(2);
@@ -112,7 +115,7 @@ fn main() {
                         chat::FileState::Done { path } => println!("chatfile {} done {}", &file_id[..8], path.display()),
                         chat::FileState::Failed { why } => println!("chatfile {} failed {why}", &file_id[..8]),
                         chat::FileState::Waiting { received } => println!("chatfile {} waiting {received}", &file_id[..8]),
-                        chat::FileState::Downloading { received, size, bps } => println!("chatfile {} at {received} of {size} ({} MB/s)", &file_id[..8], bps / 1_000_000),
+                        chat::FileState::Downloading { received, size, bps, limited } => println!("chatfile {} at {received} of {size} ({} KB/s{})", &file_id[..8], bps / 1024, if limited { ", limited" } else { "" }),
                         chat::FileState::Remote => {}
                     },
                     chat::Event::Upload { file_id, peer, sent, size } => {
@@ -144,6 +147,9 @@ fn main() {
                     }
                 }
                 e.attach_files(Arc::new(L(Arc::downgrade(&chat))), d.into());
+                if caps.len() == 2 {
+                    e.set_file_caps(caps[0], caps[1]);
+                }
                 let w = Arc::downgrade(&e);
                 chat.on_data(move |peer, data| {
                     if let Some(e) = w.upgrade() {

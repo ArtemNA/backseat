@@ -239,6 +239,7 @@ impl Shell {
                 }
             }
             "cancel" => chats::chat_cancel(&room, &file_id),
+            "full" => chats::chat_force(&room, &file_id),
             "show" => {
                 if let FileState::Done { path } = chats::chat_file_state(&room, &file_id) {
                     let _ = chats::reveal(&path);
@@ -566,14 +567,25 @@ impl Shell {
         let (line, actions, progress): (String, Vec<Stateful<Div>>, Option<Div>) = match &state {
             FileState::Done { .. } if m.mine => {
                 let ups = chats::chat_uploads(&self.chat.room, &f.file_id);
-                let line = if ups.is_empty() { t("chat.shared").to_string() } else { ups.iter().map(|(n, s, z)| if s >= z { tf("chat.got_it", &[("name", n)]).to_string() } else { tf("chat.uploading", &[("name", n), ("pct", &(s * 100 / (*z).max(1)))]).to_string() }).collect::<Vec<_>>().join(", ") };
-                (line, vec![btn(t("chat.show_folder"), "show", false)], None)
+                let mut line = if ups.is_empty() { t("chat.shared").to_string() } else { ups.iter().map(|(n, s, z)| if s >= z { tf("chat.got_it", &[("name", n)]).to_string() } else { tf("chat.uploading", &[("name", n), ("pct", &(s * 100 / (*z).max(1)))]).to_string() }).collect::<Vec<_>>().join(", ") };
+                let mut acts = vec![btn(t("chat.show_folder"), "show", false)];
+                if chats::chat_upload_limited(&self.chat.room, &f.file_id) {
+                    line = format!("{line} · {}", t("chat.limited"));
+                    acts.insert(0, btn(t("chat.full_speed"), "full", false));
+                }
+                (line, acts, None)
             }
             FileState::Done { .. } => (t("chat.downloaded").to_string(), vec![btn(t("chat.show_folder"), "show", false)], None),
             FileState::Remote if m.mine => (t("chat.not_here").to_string(), vec![], None),
             FileState::Remote => (String::new(), vec![btn(t("chat.download"), "get", true)], None),
             FileState::Waiting { received } => (tf("chat.waiting", &[("name", &m.name)]).to_string(), vec![btn(t("chat.cancel"), "cancel", false)], Some(bar(*received, f.size))),
-            FileState::Downloading { received, size, bps } => (format!("{} / {} · {}/s", size_text(*received), size_text(*size), size_text(*bps)), vec![btn(t("chat.cancel"), "cancel", false)], Some(bar(*received, *size))),
+            FileState::Downloading { received, size, bps, limited } => {
+                let mut acts = vec![btn(t("chat.cancel"), "cancel", false)];
+                if *limited {
+                    acts.insert(0, btn(t("chat.full_speed"), "full", false));
+                }
+                (format!("{} / {} · {}/s{}", size_text(*received), size_text(*size), size_text(*bps), if *limited { format!(" · {}", t("chat.limited")) } else { String::new() }), acts, Some(bar(*received, *size)))
+            }
             FileState::Failed { why } => (tf("chat.file_failed", &[("why", why)]).to_string(), vec![btn(t("chat.retry"), "get", true)], None),
         };
         let picture = match &state {

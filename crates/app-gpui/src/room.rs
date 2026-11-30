@@ -591,7 +591,7 @@ impl Shell {
     }
 }
 
-fn settings_upload_limit() -> f64 {
+pub(crate) fn settings_upload_limit() -> f64 {
     let v = crate::state_value("uploadLimit");
     v.as_ref().and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).unwrap_or(0.0).max(0.0)
 }

@@ -283,6 +283,10 @@ impl Shell {
 
     fn tick(&mut self, cx: &mut Context<Self>) {
         self.snap = core::snapshot(&self.core);
+        // Files never crowd out the sound and the picture: limits while live, watching or in voice.
+        let full = settings().get("chat.files_full").and_then(|v| v.as_bool()).unwrap_or(false);
+        let (up, down) = core::chats::file_caps(self.snap.live.as_ref().map(|l| l.upload_mbit), !self.snap.watches.is_empty(), self.snap.voice.joined, room::settings_upload_limit(), full);
+        core::chats::set_caps(up, down);
         if let Some(n) = self.snap.notice.clone() {
             let (kind, rest) = n.split_once(':').unwrap_or((n.as_str(), ""));
             self.error = Some(match kind {

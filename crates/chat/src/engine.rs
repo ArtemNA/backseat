@@ -45,13 +45,20 @@ enum Frame {
     Ids { conv: String, day: i64, ids: Vec<String> },
     Get { ids: Vec<String> },
     /// A file from byte `offset`, its pieces marked `xfer`.
-    Fget { file: String, xfer: u64, offset: u64 },
+    /// `rate`: the most bytes a second the asker takes now (0: no limit).
+    Fget { file: String, xfer: u64, offset: u64, #[serde(default)] rate: u64 },
+    /// The asker's limit for transfer `xfer` changed.
+    Frate { xfer: u64, rate: u64 },
     Fstop { xfer: u64 },
     Ferr { xfer: u64, why: String },
 }
 
-pub(crate) fn frame_fget(file: &str, xfer: u64, offset: u64) -> String {
-    frame(&Frame::Fget { file: file.into(), xfer, offset })
+pub(crate) fn frame_fget(file: &str, xfer: u64, offset: u64, rate: u64) -> String {
+    frame(&Frame::Fget { file: file.into(), xfer, offset, rate })
+}
+
+pub(crate) fn frame_frate(xfer: u64, rate: u64) -> String {
+    frame(&Frame::Frate { xfer, rate })
 }
 
 pub(crate) fn frame_fstop(xfer: u64) -> String {
@@ -64,7 +71,8 @@ pub(crate) fn frame_ferr(xfer: u64, why: &str) -> String {
 
 /// What `handle` leaves to do once the engine's lock is let go.
 enum Later {
-    Fget(PeerId, String, String, u64, u64),
+    Fget(PeerId, String, String, u64, u64, u64),
+    Frate(PeerId, u64, u64),
     Fstop(PeerId, u64),
     Ferr(PeerId, u64, String),
     PeerBack(String),
@@ -388,7 +396,8 @@ impl Engine {
         self.flush(out, events);
         for l in later {
             match l {
-                Later::Fget(p, key, file, xfer, offset) => self.on_fget(p, &key, &file, xfer, offset),
+                Later::Fget(p, key, file, xfer, offset, rate) => self.on_fget(p, &key, &file, xfer, offset, rate),
+                Later::Frate(p, xfer, rate) => self.on_frate(p, xfer, rate),
                 Later::Fstop(p, xfer) => self.on_fstop(p, xfer),
                 Later::Ferr(p, xfer, why) => self.on_ferr(p, xfer, &why),
                 Later::PeerBack(key) => self.files_peer_back(&key),
@@ -511,7 +520,8 @@ impl Engine {
                     }
                 }
             }
-            Frame::Fget { file, xfer, offset } => later.push(Later::Fget(peer, key, file, xfer, offset)),
+            Frame::Fget { file, xfer, offset, rate } => later.push(Later::Fget(peer, key, file, xfer, offset, rate)),
+            Frame::Frate { xfer, rate } => later.push(Later::Frate(peer, xfer, rate)),
             Frame::Fstop { xfer } => later.push(Later::Fstop(peer, xfer)),
             Frame::Ferr { xfer, why } => later.push(Later::Ferr(peer, xfer, why)),
             Frame::Hello { .. } | Frame::Proof { .. } => {}

@@ -12,7 +12,7 @@ use crate::engine::{Engine, Event, PeerId, SendError};
 use crate::model::{random_hex, FileRef, Message};
 use crate::store::LocalFile;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,6 +25,11 @@ pub trait DataLink: Send + Sync {
     fn send_data(&self, peer: PeerId, data: Vec<u8>) -> bool;
     /// Bytes waiting to go out to `peer`; None when there is no open channel.
     fn buffered(&self, peer: PeerId) -> Option<u64>;
+}
+
+/// Tests only: STREAMER_DEBUG_CHAT_NO_CAPS: the limits are ignored (the spoiled variant).
+fn no_caps() -> bool {
+    std::env::var_os("STREAMER_DEBUG_CHAT_NO_CAPS").is_some()
 }
 
 /// A piece's file bytes.
@@ -43,7 +48,8 @@ pub enum FileState {
     Remote,
     /// Asked for, waiting for its owner (offline, or not answering yet); `received` so far.
     Waiting { received: u64 },
-    Downloading { received: u64, size: u64, bps: u64 },
+    /// `limited`: held to a lower speed while streaming, watching or in voice.
+    Downloading { received: u64, size: u64, bps: u64, limited: bool },
     /// On this computer: downloaded, or ours.
     Done { path: PathBuf },
     Failed { why: String },
@@ -63,11 +69,18 @@ pub(crate) struct Down {
     told: Instant,
     /// For the speed: when and at which byte this request started.
     since: (Instant, u64),
+    /// The limit we asked its sender for (bytes a second, 0: none).
+    asked: u64,
 }
 
 struct Up {
     peer: PeerId,
+    file_id: String,
     stop: Arc<AtomicBool>,
+    /// The asker's limit (bytes a second, 0: none).
+    recv: Arc<AtomicU64>,
+    /// Held under a limit now (ours or theirs).
+    limited: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -78,6 +91,13 @@ pub struct Files {
     rate: Arc<AtomicU64>,
     downs: Mutex<HashMap<String, Down>>,
     ups: Mutex<HashMap<u64, Up>>,
+    /// While streaming or in voice: all our uploads together, and each download, at most this
+    /// many bytes a second (0: no limit). Set by the app (`set_file_caps`).
+    caps: Arc<Mutex<(u64, u64)>>,
+    /// Files sent or taken at full speed anyway (the user asked).
+    forced: Arc<Mutex<HashSet<String>>>,
+    /// Uploads running now (our limit is shared among them).
+    ups_live: Arc<AtomicU64>,
 }
 
 /// A file name from someone else, made safe to create in a folder: no folders in it, no
@@ -176,6 +196,58 @@ impl Engine {
         self.files.rate.store(bytes_per_sec, Ordering::SeqCst);
     }
 
+    /// Limits while streaming, watching or in voice (bytes a second, 0: none): `up` for all our
+    /// uploads together, `down` for each download (asked of its sender).
+    pub fn set_file_caps(&self, up: u64, down: u64) {
+        let changed = {
+            let mut c = self.files.caps.lock().unwrap();
+            let changed = c.1 != down;
+            *c = (up, down);
+            changed
+        };
+        if changed {
+            self.retell_down_caps();
+        }
+    }
+
+    /// The limit to ask of a download's sender now.
+    fn down_cap(&self, file_id: &str) -> u64 {
+        if no_caps() || self.files.forced.lock().unwrap().contains(file_id) {
+            0
+        } else {
+            self.files.caps.lock().unwrap().1
+        }
+    }
+
+    fn retell_down_caps(&self) {
+        let mut tell = vec![];
+        {
+            let mut downs = self.files.downs.lock().unwrap();
+            for (id, d) in downs.iter_mut() {
+                let want = if self.files.forced.lock().unwrap().contains(id) { 0 } else { self.files.caps.lock().unwrap().1 };
+                if let (Some(p), true) = (d.peer, d.asked != want) {
+                    d.asked = want;
+                    tell.push((p, d.xfer, want));
+                }
+            }
+        }
+        for (p, xfer, rate) in tell {
+            (self.send)(p, &crate::engine::frame_frate(xfer, rate));
+        }
+    }
+
+    /// A file sent and taken at full speed, limits or not (the user's "full speed").
+    pub fn force_file(&self, file_id: &str) {
+        self.files.forced.lock().unwrap().insert(file_id.to_string());
+        self.retell_down_caps();
+        self.tell_file(file_id);
+    }
+
+    /// Whether our upload of a file is held under a limit now.
+    pub fn upload_limited(&self, file_id: &str) -> bool {
+        self.files.ups.lock().unwrap().values().any(|u| u.file_id == file_id && u.limited.load(Ordering::SeqCst))
+    }
+
     /// Shares files (with `text`, which may be empty) in chat `conv`: each is hashed here
     /// (this takes a moment for a big one), kept where it is, and its reference sent.
     pub fn share(&self, conv: &str, text: &str, paths: &[PathBuf]) -> Result<Message, SendError> {
@@ -253,7 +325,7 @@ impl Engine {
         let mut out = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part).map_err(|e| e.to_string())?;
         out.set_len(received).map_err(|e| e.to_string())?;
         out.seek(SeekFrom::Start(received)).map_err(|e| e.to_string())?;
-        let d = Down { file, conv: msg.conv, peer: None, xfer: 0, part, out: Some(std::io::BufWriter::with_capacity(1 << 20, out)), received, hasher, state: FileState::Waiting { received }, told: Instant::now(), since: (Instant::now(), received) };
+        let d = Down { file, conv: msg.conv, peer: None, xfer: 0, part, out: Some(std::io::BufWriter::with_capacity(1 << 20, out)), received, hasher, state: FileState::Waiting { received }, told: Instant::now(), since: (Instant::now(), received), asked: 0 };
         self.files.downs.lock().unwrap().insert(file_id.to_string(), d);
         self.request(file_id);
         Ok(())
@@ -275,13 +347,15 @@ impl Engine {
             d.xfer = new_xfer();
             d.peer = Some(peer);
             d.since = (Instant::now(), d.received);
-            d.state = FileState::Downloading { received: d.received, size: d.file.size, bps: 0 };
+            d.asked = if self.files.forced.lock().unwrap().contains(file_id) { 0 } else { self.files.caps.lock().unwrap().1 };
+            d.state = FileState::Downloading { received: d.received, size: d.file.size, bps: 0, limited: d.asked > 0 };
             // Tests only: STREAMER_DEBUG_CHAT_NO_RESUME: asked from the start again (the spoiled
             // variant: the pieces then never fit what is here).
             (d.xfer, if std::env::var_os("STREAMER_DEBUG_CHAT_NO_RESUME").is_some() { 0 } else { d.received })
         };
-        eprintln!("chat: asking for file {} from byte {offset}", &file_id[..8.min(file_id.len())]);
-        (self.send)(peer, &crate::engine::frame_fget(file_id, xfer, offset));
+        let rate = self.down_cap(file_id);
+        eprintln!("chat: asking for file {} from byte {offset}{}", &file_id[..8.min(file_id.len())], if rate > 0 { format!(", at most {} KB/s", rate / 1024) } else { String::new() });
+        (self.send)(peer, &crate::engine::frame_fget(file_id, xfer, offset, rate));
         self.tell_file(file_id);
     }
 
@@ -303,7 +377,13 @@ impl Engine {
     }
 
     /// A member asked us for a file.
-    pub(crate) fn on_fget(&self, peer: PeerId, key: &str, file_id: &str, xfer: u64, offset: u64) {
+    pub(crate) fn on_frate(&self, peer: PeerId, xfer: u64, rate: u64) {
+        if let Some(u) = self.files.ups.lock().unwrap().get(&xfer).filter(|u| u.peer == peer) {
+            u.recv.store(rate, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn on_fget(&self, peer: PeerId, key: &str, file_id: &str, xfer: u64, offset: u64, rate: u64) {
         let local = self.inner.lock().unwrap().store.local(file_id).ok().flatten();
         let why = match &local {
             None => Some("not here"),
@@ -318,13 +398,31 @@ impl Engine {
             return;
         };
         let stop = Arc::new(AtomicBool::new(false));
-        self.files.ups.lock().unwrap().insert(xfer, Up { peer, stop: stop.clone() });
-        let (rate, events, file_id) = (self.files.rate.clone(), self.events.clone(), file_id.to_string());
+        let (recv, limited) = (Arc::new(AtomicU64::new(rate)), Arc::new(AtomicBool::new(false)));
+        self.files.ups.lock().unwrap().insert(xfer, Up { peer, file_id: file_id.to_string(), stop: stop.clone(), recv: recv.clone(), limited: limited.clone() });
+        let (base, events, file_id) = (self.files.rate.clone(), self.events.clone(), file_id.to_string());
+        // What this upload may send now: the asker's limit, ours (shared by our limited uploads,
+        // none for a file sent at full speed), and the test rate, whichever is least.
+        let (caps, forced, fid) = (self.files.caps.clone(), self.files.forced.clone(), file_id.clone());
+        let rate_now = move |active: u64| -> (u64, bool) {
+            let own = if no_caps() || forced.lock().unwrap().contains(&fid) { 0 } else { caps.lock().unwrap().0 / active.max(1) };
+            let r = recv.load(Ordering::SeqCst);
+            let b = base.load(Ordering::SeqCst);
+            let limited = own > 0 || r > 0;
+            ([own, r, b].into_iter().filter(|x| *x > 0).min().unwrap_or(0), limited)
+        };
+        let ups_live = self.files.ups_live.clone();
         eprintln!("chat: sending file {} to {peer} from byte {offset}", &file_id[..8.min(file_id.len())]);
         std::thread::Builder::new()
             .name("chat-upload".into())
             .spawn(move || {
-                let sent = upload(&*link, peer, xfer, &l.path, offset, l.size, &rate, &stop, &|sent| events(Event::Upload { file_id: file_id.clone(), peer, sent, size: l.size }));
+                ups_live.fetch_add(1, Ordering::SeqCst);
+                let sent = upload(&*link, peer, xfer, &l.path, offset, l.size, &|| {
+                    let (r, lim) = rate_now(ups_live.load(Ordering::SeqCst));
+                    limited.store(lim, Ordering::SeqCst);
+                    r
+                }, &stop, &|sent| events(Event::Upload { file_id: file_id.clone(), peer, sent, size: l.size }));
+                ups_live.fetch_sub(1, Ordering::SeqCst);
                 eprintln!("chat: file {} to {peer}: {} of {} bytes sent", &file_id[..8.min(file_id.len())], sent, l.size);
             })
             .ok();
@@ -376,7 +474,7 @@ impl Engine {
                 d.hasher.update(body);
                 d.received += body.len() as u64;
                 let el = d.since.0.elapsed().as_secs_f64().max(0.001);
-                d.state = FileState::Downloading { received: d.received, size: d.file.size, bps: ((d.received - d.since.1) as f64 / el) as u64 };
+                d.state = FileState::Downloading { received: d.received, size: d.file.size, bps: ((d.received - d.since.1) as f64 / el) as u64, limited: d.asked > 0 };
                 if d.received == d.file.size {
                     done = Some(id.clone());
                 } else if d.told.elapsed() >= TELL_EVERY {
@@ -462,7 +560,7 @@ impl Engine {
 /// Sends a file's bytes from `offset` until done, stopped, or the channel goes; the bytes
 /// sent (the offset reached).
 #[allow(clippy::too_many_arguments)]
-fn upload(link: &dyn DataLink, peer: PeerId, xfer: u64, path: &Path, offset: u64, size: u64, rate: &AtomicU64, stop: &AtomicBool, progress: &dyn Fn(u64)) -> u64 {
+fn upload(link: &dyn DataLink, peer: PeerId, xfer: u64, path: &Path, offset: u64, size: u64, rate: &dyn Fn() -> u64, stop: &AtomicBool, progress: &dyn Fn(u64)) -> u64 {
     let Ok(mut f) = std::fs::File::open(path) else { return offset };
     if f.seek(SeekFrom::Start(offset)).is_err() {
         return offset;
@@ -471,8 +569,11 @@ fn upload(link: &dyn DataLink, peer: PeerId, xfer: u64, path: &Path, offset: u64
     // hash must catch it).
     let flip = std::env::var_os("STREAMER_DEBUG_CHAT_FLIP_BYTE").is_some();
     let mut buf = vec![0u8; CHUNK];
-    let (mut sent, t0) = (offset, Instant::now());
+    let mut sent = offset;
     let mut told = Instant::now();
+    // The pace: a bucket of bytes that fills at the rate (at most 100 ms of it at once), so a
+    // limit that changes takes effect at once.
+    let (mut tokens, mut filled) = (0f64, Instant::now());
     while sent < size && !stop.load(Ordering::SeqCst) {
         match link.buffered(peer) {
             None => break,
@@ -482,14 +583,16 @@ fn upload(link: &dyn DataLink, peer: PeerId, xfer: u64, path: &Path, offset: u64
             }
             _ => {}
         }
-        let r = rate.load(Ordering::SeqCst);
+        let r = rate();
         if r > 0 {
-            let due = Duration::from_secs_f64((sent - offset) as f64 / r as f64);
-            let el = t0.elapsed();
-            if el < due {
-                std::thread::sleep((due - el).min(Duration::from_millis(20)));
+            let now = Instant::now();
+            tokens = (tokens + r as f64 * now.duration_since(filled).as_secs_f64()).min(r as f64 * 0.1 + CHUNK as f64);
+            filled = now;
+            if tokens < CHUNK as f64 {
+                std::thread::sleep(Duration::from_secs_f64(((CHUNK as f64 - tokens) / r as f64).min(0.02)));
                 continue;
             }
+            tokens -= CHUNK as f64;
         }
         let want = (size - sent).min(CHUNK as u64) as usize;
         let n = match f.read(&mut buf[..want]) {
@@ -694,6 +797,43 @@ mod tests {
         p.e[1].download(&mc.files[0].file_id).unwrap();
         assert!(p.pump(|| matches!(p.e[1].file_state(&mc.files[0].file_id), FileState::Failed { .. }), || {}));
         let _ = &p.events;
+    }
+
+    /// Downloads one shared file of `size`; seconds it took.
+    fn timed(p: &Pair, size: usize, before: impl Fn(&str)) -> f64 {
+        let src = p.file(size);
+        let m = p.e[0].share(&room_conv("r"), "", &[src]).unwrap();
+        let id = m.files[0].file_id.clone();
+        let n = p.e[1].history(&room_conv("r"), None, 100).len() + 1;
+        assert!(p.pump(|| p.e[1].history(&room_conv("r"), None, 100).len() >= n, || {}));
+        before(&id);
+        let t = Instant::now();
+        p.e[1].download(&id).unwrap();
+        assert!(p.pump(|| done(&p.e[1], &id).is_some(), || {}), "{:?}", p.e[1].file_state(&id));
+        t.elapsed().as_secs_f64()
+    }
+
+    #[test]
+    fn limits_hold_and_full_speed_lifts_them() {
+        let p = Pair::new();
+        p.link();
+        assert!(p.pump(|| p.e[1].peers().len() == 1, || {}));
+        let mb = 1024 * 1024;
+        let free = timed(&p, mb, |_| {});
+        // The sender's limit (streaming): 2 MB/s for 1 MB, about 0.5 s.
+        p.e[0].set_file_caps(2 * mb as u64, 0);
+        let up = timed(&p, mb, |_| {});
+        // The taker's limit (watching): 1 MB/s, about 1 s.
+        p.e[0].set_file_caps(0, 0);
+        p.e[1].set_file_caps(0, mb as u64);
+        let down = timed(&p, mb, |_| {});
+        // Full speed asked on the taker's side: no limit.
+        let forced = timed(&p, mb, |id| p.e[1].force_file(id));
+        eprintln!("1 MB: free {free:.2} s, sender limit {up:.2} s, taker limit {down:.2} s, full speed {forced:.2} s");
+        assert!(free < 0.3, "free {free}");
+        assert!((0.35..0.8).contains(&up), "sender limit {up}");
+        assert!((0.8..1.4).contains(&down), "taker limit {down}");
+        assert!(forced < 0.3, "full speed {forced}");
     }
 
     #[test]

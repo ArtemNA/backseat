@@ -1065,6 +1065,10 @@ impl Shell {
                     s.set_tray(*v);
                     cx.notify();
                 })))
+                .child(Checkbox::new("set-files-full").cursor_pointer().label(t("set.files_full")).checked(settings().get("chat.files_full").and_then(|v| v.as_bool()).unwrap_or(false)).on_click(cx.listener(|_, v: &bool, _, cx| {
+                    set_setting("chat.files_full", serde_json::Value::Bool(*v));
+                    cx.notify();
+                })))
                 .child(Checkbox::new("set-autostart").cursor_pointer().label(t("set.autostart")).checked(crate::autostart::wanted()).on_click(cx.listener(|_, v: &bool, _, cx| {
                     set_setting("autostart", serde_json::Value::Bool(*v));
                     crate::autostart::sync();

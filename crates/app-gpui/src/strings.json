@@ -306,7 +306,10 @@
   "chat.got_it": "{name} has it",
   "chat.downloaded": "downloaded",
   "chat.not_here": "no longer on this computer",
-  "chat.file_failed": "not downloaded: {why}"
+  "chat.file_failed": "not downloaded: {why}",
+  "chat.limited": "slower while you stream, watch or talk",
+  "chat.full_speed": "Full speed",
+  "set.files_full": "Files at full speed while streaming, watching or in voice (may make the sound and the picture stutter)"
  },
  "uk": {
   "card.apply": "Застосувати",
@@ -614,7 +617,10 @@
   "chat.got_it": "{name}: отримано",
   "chat.downloaded": "завантажено",
   "chat.not_here": "на цьому комп’ютері його вже немає",
-  "chat.file_failed": "не завантажено: {why}"
+  "chat.file_failed": "не завантажено: {why}",
+  "chat.limited": "повільніше, поки стрімиш, дивишся чи в голосі",
+  "chat.full_speed": "На повній швидкості",
+  "set.files_full": "Файли на повній швидкості під час стріму, перегляду чи голосу (звук і картинка можуть смикатися)"
  },
  "ru": {
   "card.apply": "Применить",
@@ -922,6 +928,9 @@
   "chat.got_it": "{name}: получено",
   "chat.downloaded": "скачано",
   "chat.not_here": "на этом компьютере его уже нет",
-  "chat.file_failed": "не скачано: {why}"
+  "chat.file_failed": "не скачано: {why}",
+  "chat.limited": "медленнее, пока стримишь, смотришь или в голосе",
+  "chat.full_speed": "На полной скорости",
+  "set.files_full": "Файлы на полной скорости во время стрима, просмотра или голоса (звук и картинка могут дёргаться)"
  }
 }
