@@ -3,7 +3,9 @@
 //! the last (so the speakers see one even run of sound, whatever the network did to the
 //! timestamps; after running dry, from now), and the wait is kept
 //! small: when it stays over its target for a while (a network hold released at once, the
-//! sender's clock running fast) or grows past `HIGH_MS`, the surplus goes in one cut, joined over 5 ms, not to click.
+//! sender's clock running fast) or grows past `HIGH_MS`, the surplus is played out a little
+//! faster (5-10 %, the pitch kept: `shorten`); only over `HARD_MS` (a long drop's backlog) is it
+//! cut, in one go, joined over 5 ms, not to click.
 //!
 //! Why: with the stream's own timestamps, each hold on the way (a Wi-Fi link retransmitting,
 //! 80-310 ms) reset the jitter buffer, which then pulled the time back in small steps over the
@@ -23,8 +25,12 @@ use gst::prelude::*;
 /// a clean link keeps about `TARGET_MS`, not whatever piled up once.
 pub const TARGET_MS: u64 = 20;
 pub const HIGH_MS: u64 = 200;
-const SLACK_MS: u64 = 20;
+/// Small: the surplus goes by playing a little faster, which is not heard.
+const SLACK_MS: u64 = 5;
 const WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+/// Over this (a backlog after a long drop) the surplus is cut at once; under it, it is played a
+/// little faster instead (`shorten`), with nothing cut out.
+pub const HARD_MS: u64 = 600;
 /// Run dry by more than this (now past where the last piece ended): the next piece starts at
 /// now, not right after the last one.
 const RESTART_MS: u64 = 20;
@@ -32,6 +38,49 @@ const RESTART_MS: u64 = 20;
 pub const LEAD_MS: u64 = 10;
 /// The queue's name in the viewer's pipeline.
 const NAME: &str = "swait";
+
+/// Plays a piece `remove` frames shorter, the pitch kept: the piece's sound is joined to itself
+/// `remove` frames later, at the place in it where the two match best, over `2 * remove`
+/// frames (one step of WSOLA). `data` is interleaved S16 with `channels`; returns the shorter
+/// piece, or None when the piece is too short to take that much from.
+pub fn shorten(data: &[u8], channels: usize, remove: usize) -> Option<Vec<u8>> {
+    let frames = data.len() / 2 / channels;
+    let overlap = 2 * remove;
+    if remove == 0 || frames < remove + 2 * overlap + 8 {
+        return None;
+    }
+    let at = |f: usize, c: usize| i16::from_le_bytes([data[(f * channels + c) * 2], data[(f * channels + c) * 2 + 1]]) as i32;
+    // Where the sound now and `remove` frames later look most alike (least difference over the
+    // overlap, all channels), away from the piece's ends.
+    let (lo, hi) = (overlap, frames - remove - overlap);
+    let mut best = (i64::MAX, lo);
+    for k in (lo..=hi).step_by(2) {
+        let mut d = 0i64;
+        for i in 0..overlap {
+            for c in 0..channels {
+                d += (at(k + i, c) - at(k + remove + i, c)).unsigned_abs() as i64;
+            }
+            if d >= best.0 {
+                break;
+            }
+        }
+        if d < best.0 {
+            best = (d, k);
+        }
+    }
+    let k = best.1;
+    let mut out = Vec::with_capacity((frames - remove) * channels * 2);
+    out.extend_from_slice(&data[..k * channels * 2]);
+    for i in 0..overlap {
+        let w = (i as f32 + 0.5) / overlap as f32;
+        for c in 0..channels {
+            let v = at(k + i, c) as f32 * (1.0 - w) + at(k + remove + i, c) as f32 * w;
+            out.extend_from_slice(&(v.round().clamp(-32768.0, 32767.0) as i16).to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&data[(k + remove + overlap) * channels * 2..]);
+    Some(out)
+}
 
 /// What to cut, from the wait in front of the speakers.
 #[derive(Debug)]
@@ -123,6 +172,7 @@ pub fn wait_queue(pipeline: &gst::Pipeline) -> gst::Element {
     let (pw, qw) = (pipeline.downgrade(), q.downgrade());
     let policy = Mutex::new(Policy::new(target, high));
     let no_cut = std::env::var_os("STREAMER_DEBUG_STREAM_NO_CUT").is_some();
+    let cut_only = std::env::var_os("STREAMER_DEBUG_STREAM_CUT_ONLY").is_some();
     // The last frame let through (per channel) and whether the next one fades in from it.
     let join: Mutex<(Vec<i16>, bool)> = Mutex::new((Vec::new(), false));
     // Where the last piece let through ended, in running time: the next one starts there, so
@@ -132,7 +182,7 @@ pub fn wait_queue(pipeline: &gst::Pipeline) -> gst::Element {
     // Over the minute: least and most wait, cuts and the sound they took (ms).
     // ... and how far the stamps ran ahead of the clock at most (ms): the sound's delay past the
     // queue, which must not grow either.
-    let minute = Arc::new(Mutex::new((u64::MAX, 0u64, 0u32, 0u64, false, 0i64)));
+    let minute = Arc::new(Mutex::new((u64::MAX, 0u64, 0u32, 0u64, false, 0i64, 0u64)));
     let m2 = minute.clone();
     out.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
         let Some(p) = pw.upgrade() else { return gst::PadProbeReturn::Ok };
@@ -152,23 +202,48 @@ pub fn wait_queue(pipeline: &gst::Pipeline) -> gst::Element {
             let mut m = m2.lock().unwrap();
             m.0 = m.0.min(level);
             m.1 = m.1.max(level);
-            if cut {
+            // Cuts only (playing faster is counted where it is done).
+            let hard = cut && (level > HARD_MS || cut_only);
+            if hard {
                 if !m.4 {
                     m.2 += 1;
                 }
                 m.3 += piece;
             }
-            m.4 = cut;
+            m.4 = hard;
         }
         let caps = pad.current_caps();
         let st = caps.as_ref().and_then(|c| c.structure(0));
         let channels = st.and_then(|s| s.get::<i32>("channels").ok()).unwrap_or(2).max(1) as usize;
+        let rate = st.and_then(|s| s.get::<i32>("rate").ok()).unwrap_or(48_000).max(1) as u64;
         // The join is written for 16-bit samples; any other format goes through as it is.
         let s16 = st.and_then(|s| s.get::<&str>("format").ok()) == Some("S16LE");
         let mut j = join.lock().unwrap();
-        if cut {
+        // Under HARD_MS the surplus is played out a little faster (5 %, 10 % for a bigger one)
+        // instead of cut: nothing goes missing. STREAMER_DEBUG_STREAM_CUT_ONLY: cuts as before.
+        let faster = cut && s16 && level <= HARD_MS && !cut_only;
+        if cut && !faster {
             j.1 = true;
             return gst::PadProbeReturn::Drop;
+        }
+        if faster {
+            let frames = b.size() as u64 / 2 / channels as u64;
+            let remove = (frames * if level > TARGET_MS + 100 { 10 } else { 5 } / 100) as usize;
+            let shorter = b.map_readable().ok().and_then(|m| shorten(m.as_slice(), channels, remove));
+            if let Some(v) = shorter {
+                let (pts, flags) = (b.pts(), b.flags());
+                let mut nb = gst::Buffer::from_mut_slice(v);
+                {
+                    let nb = nb.get_mut().unwrap();
+                    nb.set_pts(pts);
+                    nb.set_flags(flags);
+                    nb.set_duration(gst::ClockTime::from_nseconds((frames - remove as u64) * 1_000_000_000 / rate));
+                }
+                *b = nb;
+                let mut m = m2.lock().unwrap();
+                // Microseconds: 24 frames are half a millisecond.
+                m.6 += remove as u64 * 1_000_000 / rate;
+            }
         }
         let b = b.make_mut();
         if let (true, Ok(mut map)) = (s16, b.map_writable()) {
@@ -235,15 +310,16 @@ pub fn wait_queue(pipeline: &gst::Pipeline) -> gst::Element {
             let mut m = minute.lock().unwrap();
             if m.0 != u64::MAX {
                 eprintln!(
-                    "viewer: stream sound waited {}..{} ms before the speakers over the last {period} s, {} cuts ({} ms of sound), stamps ahead of the clock by up to {} ms",
+                    "viewer: stream sound waited {}..{} ms before the speakers over the last {period} s, {} cuts ({} ms of sound), {} ms caught up by playing faster, stamps ahead of the clock by up to {} ms",
                     if m.0 == u64::MAX { 0 } else { m.0 },
                     m.1,
                     m.2,
                     m.3,
+                    m.6 / 1000,
                     m.5
                 );
             }
-            *m = (u64::MAX, 0, 0, 0, m.4, 0);
+            *m = (u64::MAX, 0, 0, 0, m.4, 0, 0);
         }
     });
     eprintln!("viewer: stream sound waits before the speakers (keeps {target} ms, cuts over {high} ms)");
@@ -254,6 +330,30 @@ pub fn wait_queue(pipeline: &gst::Pipeline) -> gst::Element {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    fn sine(frames: usize, channels: usize) -> Vec<u8> {
+        (0..frames)
+            .flat_map(|f| (0..channels).map(move |_| ((f as f32 * 2.0 * std::f32::consts::PI * 997.0 / 48_000.0).sin() * 12_000.0) as i16))
+            .flat_map(|v| v.to_le_bytes())
+            .collect()
+    }
+
+    fn samples(b: &[u8]) -> Vec<i32> {
+        b.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as i32).collect()
+    }
+
+    /// 5 % off a 10 ms stereo piece: 24 frames shorter, and no step in it bigger than the
+    /// sine's own (a join at a matching place, not a click).
+    #[test]
+    fn shorten_keeps_the_wave_smooth() {
+        let d = sine(480, 2);
+        let out = shorten(&d, 2, 24).unwrap();
+        assert_eq!(out.len(), (480 - 24) * 2 * 2);
+        let step = |v: &[i32]| v.chunks_exact(2).map(|f| f[0]).collect::<Vec<_>>().windows(2).map(|w| (w[1] - w[0]).abs()).max().unwrap();
+        let (a, b) = (step(&samples(&d)), step(&samples(&out)));
+        assert!(b as f32 <= a as f32 * 1.2, "steps {a} -> {b}");
+        assert!(shorten(&d[..40 * 4], 2, 24).is_none(), "too short to take from");
+    }
 
     /// Over HIGH: cut down to TARGET in one go.
     #[test]
@@ -280,9 +380,9 @@ mod tests {
         assert!(!p.cut(22, t + Duration::from_secs(5)), "done");
         let mut q = Policy::new(20, 200);
         for i in 0..50 {
-            let level = if i == 25 { 25 } else { 90 };
+            let level = if i == 25 { 22 } else { 90 };
             assert!(!q.cut(level, t + Duration::from_millis(i * 100)));
         }
-        assert!(!q.cut(90, t + Duration::from_secs(5)), "it dipped to 25 in the window: under SLACK, kept");
+        assert!(!q.cut(90, t + Duration::from_secs(5)), "it dipped to 22 in the window: under SLACK, kept");
     }
 }
