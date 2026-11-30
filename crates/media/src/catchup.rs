@@ -18,6 +18,14 @@ pub const LAG_HOLD: Duration = Duration::from_millis(300);
 /// between the machines (tens of ppm) stays far below the limit.
 const BASELINE_WINDOW: Duration = Duration::from_secs(300);
 const BUCKET: Duration = Duration::from_secs(10);
+/// A lag that fell by more than this over `LAG_HOLD` is draining by itself.
+const DRAINING: Duration = Duration::from_millis(50);
+
+fn ignore_drain() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("STREAMER_DEBUG_CATCHUP_IGNORE_DRAIN").is_some())
+}
+
 /// Pause bounds on the host, whatever the viewer asks.
 /// The host pauses for this many times the reported lag.
 const PAUSE_FACTOR: u32 = 2;
@@ -36,6 +44,8 @@ struct WatchState {
     /// Smallest transit per bucket, newest last: (bucket start, transit ns).
     buckets: VecDeque<(Instant, i128)>,
     over_since: Option<Instant>,
+    /// The lag when it went over: a lag falling fast since is a backlog draining by itself.
+    lag_at_over: Duration,
     /// No new request before this: the previous pause and the wait for a keyframe.
     quiet_until: Option<Instant>,
 }
@@ -43,7 +53,7 @@ struct WatchState {
 impl Default for LagWatch {
     fn default() -> Self {
         Self {
-            state: Mutex::new(WatchState { buckets: VecDeque::new(), over_since: None, quiet_until: None }),
+            state: Mutex::new(WatchState { buckets: VecDeque::new(), over_since: None, lag_at_over: Duration::ZERO, quiet_until: None }),
             requests: AtomicU64::new(0),
             max_lag_us: AtomicU64::new(0),
         }
@@ -69,8 +79,21 @@ impl LagWatch {
             s.over_since = None;
             return None;
         }
-        let since = *s.over_since.get_or_insert(now);
+        if s.over_since.is_none() {
+            s.over_since = Some(now);
+            s.lag_at_over = lag;
+        }
+        let since = s.over_since.unwrap();
         if now.duration_since(since) < LAG_HOLD || s.quiet_until.is_some_and(|q| now < q) {
+            return None;
+        }
+        // Falling by more than DRAINING over the hold: a backlog that drains by itself (a hold
+        // on the way released faster than the stream, as a Wi-Fi link does). A pause would only
+        // freeze the picture longer; look again over the next hold. STREAMER_DEBUG_CATCHUP_
+        // IGNORE_DRAIN: ask anyway (the old way).
+        if lag + DRAINING < s.lag_at_over && !ignore_drain() {
+            s.over_since = Some(now);
+            s.lag_at_over = lag;
             return None;
         }
         // Wait out the pause only. Waiting for the keyframe too (up to 2 s) let a link three
@@ -179,6 +202,26 @@ mod tests {
         // for the host's pause (twice the lag, ~0.56 s) and the hold: the next ~0.86 s later.
         assert!((280..=290).contains(&asked[0].0), "{asked:?}");
         assert!((362..=372).contains(&asked[1].0), "{asked:?}");
+    }
+
+    /// A hold of 1 s released through a link twice the stream's rate: the backlog drains by
+    /// itself within 1 s; a pause would only add to the freeze (2026-11-30, J.md).
+    #[test]
+    fn backlog_that_drains_by_itself_never_asks() {
+        let w = LagWatch::default();
+        let t0 = Instant::now();
+        // 10 s steady, one packet every 10 ms.
+        for i in 0..1000u64 {
+            assert_eq!(w.packet(t0 + Duration::from_millis(i * 10), 0), None);
+        }
+        // Then 1 s held: packets sent every 10 ms come every 5 ms from the end of the hold.
+        let held_from = t0 + Duration::from_millis(10_000);
+        for j in 0..400u64 {
+            let sent = 10_000 + j as i128 * 10;
+            let arrival = held_from + Duration::from_millis(1000 + j * 5);
+            let arrival_ms = (arrival - t0).as_millis() as i128;
+            assert_eq!(w.packet(arrival, (arrival_ms - sent).max(0) * MS), None, "packet {j}");
+        }
     }
 
     #[test]
