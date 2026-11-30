@@ -666,3 +666,20 @@ mod adapter_tests {
         eprintln!("virtual adapter addresses: {a:?} in {:?}", t.elapsed());
     }
 }
+
+/// The user's Downloads folder (where they moved it, if they did).
+#[cfg(windows)]
+pub fn downloads_dir() -> Option<std::path::PathBuf> {
+    use windows::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+        s.map(Into::into)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn downloads_dir() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(std::env::var_os("HOME")?).join("Downloads"))
+}

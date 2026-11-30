@@ -30,6 +30,8 @@ struct State {
     viewing: Option<(String, String)>,
     /// The last name seen for each key.
     names: HashMap<String, String>,
+    /// Our uploads: by file, each member's (bytes sent, size).
+    uploads: HashMap<String, HashMap<u64, (u64, u64)>>,
 }
 
 fn state() -> &'static Mutex<State> {
@@ -80,7 +82,9 @@ pub fn attach(s: &Arc<Session>, name: &str) {
     let weak_links = Arc::downgrade(&links);
     let my = id.public();
     let ev_room = room.clone();
-    let engine = Arc::new(Engine::new(
+    let engine = Arc::new_cyclic(|weak: &Weak<Engine>| {
+        let weak = weak.clone();
+        Engine::new(
         id.clone(),
         name,
         chat::room_conv(&room),
@@ -90,8 +94,9 @@ pub fn attach(s: &Arc<Session>, name: &str) {
                 l.send_text(to, f);
             }
         },
-        move |e| on_event(&ev_room, &my, e),
-    ));
+        move |e| on_event(&ev_room, &my, &weak, e),
+    )
+    });
     let w = Arc::downgrade(&engine);
     links.on_link(move |peer, open| {
         if let Some(e) = w.upgrade() {
@@ -108,9 +113,35 @@ pub fn attach(s: &Arc<Session>, name: &str) {
             e.on_frame(peer, &t);
         }
     });
+    let w = Arc::downgrade(&engine);
+    links.on_data(move |peer, d| {
+        if let Some(e) = w.upgrade() {
+            e.on_data(peer, &d);
+        }
+    });
+    engine.attach_files(Arc::new(FileLink(Arc::downgrade(&links))), downloads(&room));
     state().lock().unwrap().rooms.insert(room, RoomChat { session: Arc::downgrade(s), engine });
     start_ticker();
     GEN.fetch_add(1, Ordering::SeqCst);
+}
+
+/// A room's links as what carries file pieces.
+struct FileLink(Weak<media::chat::ChatLinks>);
+
+impl chat::DataLink for FileLink {
+    fn send_data(&self, peer: u64, data: Vec<u8>) -> bool {
+        self.0.upgrade().is_some_and(|l| l.send_data(peer, data))
+    }
+    fn buffered(&self, peer: u64) -> Option<u64> {
+        self.0.upgrade()?.buffered(peer)
+    }
+}
+
+/// Where a room's downloads go: Downloads\Backseat\<room> (STREAMER_CHAT_DOWNLOADS instead of
+/// Downloads\Backseat: tests).
+pub fn downloads(room: &str) -> std::path::PathBuf {
+    let base = std::env::var_os("STREAMER_CHAT_DOWNLOADS").map(std::path::PathBuf::from).or_else(|| media::platform::downloads_dir().map(|d| d.join("Backseat"))).or_else(|| dir().map(|d| d.join("Downloads"))).unwrap_or_else(|| ".".into());
+    base.join(chat::files::safe_name(room))
 }
 
 /// Prunes and resyncs every engine now and then.
@@ -131,10 +162,24 @@ fn start_ticker() {
         .ok();
 }
 
-fn on_event(room: &str, my: &str, e: Event) {
+fn on_event(room: &str, my: &str, engine: &Weak<Engine>, e: Event) {
     let mut st = state().lock().unwrap();
     match e {
         Event::Message { msg, .. } => {
+            // Pictures up to 5 MB from others come by themselves (shown in the chat).
+            let auto: Vec<String> = msg.files.iter().filter(|f| std::env::var_os("STREAMER_DEBUG_CHAT_NO_AUTO").is_none() && msg.author != my && f.mime.starts_with("image/") && f.size <= chat::files::AUTO_IMAGE).map(|f| f.file_id.clone()).collect();
+            if !auto.is_empty() {
+                let w = engine.clone();
+                std::thread::spawn(move || {
+                    if let Some(e) = w.upgrade() {
+                        for id in auto {
+                            if let Err(err) = e.download(&id) {
+                                eprintln!("chat: picture not downloaded: {err}");
+                            }
+                        }
+                    }
+                });
+            }
             st.names.insert(msg.author.clone(), msg.name.clone());
             let here = st.viewing.as_ref().is_some_and(|(r, c)| r == room && *c == msg.conv);
             if msg.author != my && !here {
@@ -144,7 +189,10 @@ fn on_event(room: &str, my: &str, e: Event) {
         Event::Peer { key, name, .. } => {
             st.names.insert(key, name);
         }
-        Event::Delivered { .. } | Event::PeerGone { .. } => {}
+        Event::Upload { file_id, peer, sent, size } => {
+            st.uploads.entry(file_id).or_default().insert(peer, (sent, size));
+        }
+        Event::Delivered { .. } | Event::PeerGone { .. } | Event::File { .. } => {}
     }
     drop(st);
     GEN.fetch_add(1, Ordering::SeqCst);
@@ -182,6 +230,7 @@ pub struct MsgView {
     pub ts: i64,
     pub text: String,
     pub embeds: Vec<Embed>,
+    pub files: Vec<chat::FileRef>,
     /// For our own messages: how many have it.
     pub delivered: usize,
 }
@@ -225,7 +274,7 @@ pub fn chat_messages(room: &str, conv: &str, limit: usize) -> Vec<MsgView> {
         .into_iter()
         .map(|m| {
             let mine = m.author == me;
-            MsgView { delivered: if mine { e.delivered(&m.id) } else { 0 }, id: m.id, mine, author: m.author, name: m.name, ts: m.ts, text: m.text, embeds: m.embeds }
+            MsgView { delivered: if mine { e.delivered(&m.id) } else { 0 }, id: m.id, mine, author: m.author, name: m.name, ts: m.ts, text: m.text, embeds: m.embeds, files: m.files }
         })
         .collect()
 }
@@ -260,4 +309,41 @@ pub fn chat_send(room: &str, conv: &str, text: &str, previews: bool) -> Result<(
     }
     let embeds = if previews { chat::markup::links(text).into_iter().take(chat::model::MAX_EMBEDS).filter_map(|u| crate::preview::fetch(&u)).collect() } else { vec![] };
     e.send_with(conv, text, None, embeds).map(|_| ()).map_err(|e| format!("{e:?}"))
+}
+
+/// Shares files in a room's chat `conv` (with `text`, which may be empty). Blocks while they
+/// are hashed (a second or so a gigabyte).
+pub fn chat_share(room: &str, conv: &str, text: &str, paths: &[std::path::PathBuf]) -> Result<(), String> {
+    let (e, alive) = engine(room).ok_or("no chat in this room")?;
+    if !alive {
+        return Err("offline".into());
+    }
+    e.share(conv, text, paths).map(|_| ()).map_err(|e| format!("{e:?}"))
+}
+
+pub fn chat_file_state(room: &str, file_id: &str) -> chat::FileState {
+    engine(room).map(|(e, _)| e.file_state(file_id)).unwrap_or(chat::FileState::Remote)
+}
+
+pub fn chat_download(room: &str, file_id: &str) -> Result<(), String> {
+    let (e, _) = engine(room).ok_or("no chat in this room")?;
+    e.download(file_id)
+}
+
+pub fn chat_cancel(room: &str, file_id: &str) {
+    if let Some((e, _)) = engine(room) {
+        e.cancel_download(file_id);
+    }
+}
+
+/// Our upload of a file: each member's (name, bytes sent, size).
+pub fn chat_uploads(room: &str, file_id: &str) -> Vec<(String, u64, u64)> {
+    let peers = chat_peers(room);
+    let st = state().lock().unwrap();
+    st.uploads.get(file_id).map(|m| m.iter().map(|(p, (s, z))| (peers.iter().find(|x| x.0 == *p).map(|x| x.2.clone()).unwrap_or_else(|| "?".into()), *s, *z)).collect()).unwrap_or_default()
+}
+
+/// Shows a file in Explorer (selected), never opens it.
+pub fn reveal(path: &std::path::Path) -> Result<(), String> {
+    std::process::Command::new("explorer.exe").arg(format!("/select,{}", path.display())).spawn().map(|_| ()).map_err(|e| e.to_string())
 }

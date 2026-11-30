@@ -293,7 +293,20 @@
   "chat.copy_text": "Copy text",
   "chat.code": "code",
   "chat.delivered": "delivered to {n}",
-  "chat.sent": "sent"
+  "chat.sent": "sent",
+  "chat.attach": "Share files",
+  "chat.preparing": "Preparing {n} file(s)…",
+  "chat.download": "Download",
+  "chat.cancel": "Cancel",
+  "chat.retry": "Try again",
+  "chat.show_folder": "Show in folder",
+  "chat.waiting": "Waiting for {name} to be online",
+  "chat.shared": "shared from this computer",
+  "chat.uploading": "{name} {pct}%",
+  "chat.got_it": "{name} has it",
+  "chat.downloaded": "downloaded",
+  "chat.not_here": "no longer on this computer",
+  "chat.file_failed": "not downloaded: {why}"
  },
  "uk": {
   "card.apply": "Застосувати",
@@ -588,7 +601,20 @@
   "chat.copy_text": "Копіювати текст",
   "chat.code": "код",
   "chat.delivered": "доставлено {n}",
-  "chat.sent": "надіслано"
+  "chat.sent": "надіслано",
+  "chat.attach": "Поділитися файлами",
+  "chat.preparing": "Готую файли: {n}…",
+  "chat.download": "Завантажити",
+  "chat.cancel": "Скасувати",
+  "chat.retry": "Ще раз",
+  "chat.show_folder": "Показати в теці",
+  "chat.waiting": "Чекаю, доки {name} буде онлайн",
+  "chat.shared": "надано з цього комп’ютера",
+  "chat.uploading": "{name} {pct}%",
+  "chat.got_it": "{name}: отримано",
+  "chat.downloaded": "завантажено",
+  "chat.not_here": "на цьому комп’ютері його вже немає",
+  "chat.file_failed": "не завантажено: {why}"
  },
  "ru": {
   "card.apply": "Применить",
@@ -883,6 +909,19 @@
   "chat.copy_text": "Копировать текст",
   "chat.code": "код",
   "chat.delivered": "доставлено {n}",
-  "chat.sent": "отправлено"
+  "chat.sent": "отправлено",
+  "chat.attach": "Поделиться файлами",
+  "chat.preparing": "Готовлю файлы: {n}…",
+  "chat.download": "Скачать",
+  "chat.cancel": "Отменить",
+  "chat.retry": "Ещё раз",
+  "chat.show_folder": "Показать в папке",
+  "chat.waiting": "Жду, пока {name} будет онлайн",
+  "chat.shared": "отдано с этого компьютера",
+  "chat.uploading": "{name} {pct}%",
+  "chat.got_it": "{name}: получено",
+  "chat.downloaded": "скачано",
+  "chat.not_here": "на этом компьютере его уже нет",
+  "chat.file_failed": "не скачано: {why}"
  }
 }

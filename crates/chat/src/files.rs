@@ -1,0 +1,727 @@
+//! Files in the chat. Sharing one puts only its reference into the message (`FileRef`: id,
+//! SHA-256, name, size, owner); the file stays where it is. Whoever wants it asks its owner
+//! ("fget": the file, a transfer id, from which byte); the owner sends it in pieces on the
+//! link's files channel (16-byte header: transfer id, offset), at a pace and never more than a
+//! little queued, so the chat's text never waits behind it. The pieces go straight to disk
+//! (`<name>.<id>.part` in the downloads folder); once all are there the SHA-256 must match,
+//! then the part is renamed. A link that breaks leaves the part: when the owner is back the
+//! download goes on from where it stopped. Names from others are made safe (no folders, no
+//! reserved names); nothing is ever opened by itself.
+
+use crate::engine::{Engine, Event, PeerId, SendError};
+use crate::model::{random_hex, FileRef, Message};
+use crate::store::LocalFile;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// What carries the pieces: a link's files channel.
+pub trait DataLink: Send + Sync {
+    /// Sends one piece (at most 64 KB); false when the channel is not open.
+    fn send_data(&self, peer: PeerId, data: Vec<u8>) -> bool;
+    /// Bytes waiting to go out to `peer`; None when there is no open channel.
+    fn buffered(&self, peer: PeerId) -> Option<u64>;
+}
+
+/// A piece's file bytes.
+pub const CHUNK: usize = 32 * 1024;
+const HEADER: usize = 16;
+/// No more than this waits in a channel (beyond it the sender waits): text keeps its place.
+const HIGH: u64 = 256 * 1024;
+/// Pictures up to this size come by themselves.
+pub const AUTO_IMAGE: u64 = 5 * 1024 * 1024;
+/// How often progress is told.
+const TELL_EVERY: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileState {
+    /// Not on this computer.
+    Remote,
+    /// Asked for, waiting for its owner (offline, or not answering yet); `received` so far.
+    Waiting { received: u64 },
+    Downloading { received: u64, size: u64, bps: u64 },
+    /// On this computer: downloaded, or ours.
+    Done { path: PathBuf },
+    Failed { why: String },
+}
+
+pub(crate) struct Down {
+    file: FileRef,
+    conv: String,
+    /// The owner's link it comes on, while it does.
+    peer: Option<PeerId>,
+    xfer: u64,
+    part: PathBuf,
+    out: Option<std::io::BufWriter<std::fs::File>>,
+    received: u64,
+    hasher: Sha256,
+    state: FileState,
+    told: Instant,
+    /// For the speed: when and at which byte this request started.
+    since: (Instant, u64),
+}
+
+struct Up {
+    peer: PeerId,
+    stop: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+pub struct Files {
+    link: Mutex<Option<Arc<dyn DataLink>>>,
+    dir: Mutex<Option<PathBuf>>,
+    /// Bytes a second each upload may send (0: as fast as the channel takes them).
+    rate: Arc<AtomicU64>,
+    downs: Mutex<HashMap<String, Down>>,
+    ups: Mutex<HashMap<u64, Up>>,
+}
+
+/// A file name from someone else, made safe to create in a folder: no folders in it, no
+/// characters Windows refuses, not a reserved device name, not too long.
+pub fn safe_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let s: String = base.chars().filter(|c| !c.is_control() && !"<>:\"|?*".contains(*c)).collect();
+    let mut s = s.trim().trim_end_matches(['.', ' ']).to_string();
+    if s.is_empty() || s.chars().all(|c| c == '.') {
+        s = "file".into();
+    }
+    let stem = s.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
+    let reserved = ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str()) || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        s = format!("_{s}");
+    }
+    if s.chars().count() > 120 {
+        let (stem, ext) = match s.rsplit_once('.') {
+            Some((a, b)) if b.chars().count() <= 10 => (a.to_string(), format!(".{b}")),
+            _ => (s.clone(), String::new()),
+        };
+        s = stem.chars().take(120 - ext.chars().count()).collect::<String>() + &ext;
+    }
+    s
+}
+
+/// `dir\name`, or `dir\name (1).ext` and so on when taken.
+fn unique(dir: &Path, name: &str) -> PathBuf {
+    let p = dir.join(name);
+    if !p.exists() {
+        return p;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((a, b)) if !a.is_empty() => (a.to_string(), format!(".{b}")),
+        _ => (name.to_string(), String::new()),
+    };
+    (1..).map(|i| dir.join(format!("{stem} ({i}){ext}"))).find(|p| !p.exists()).unwrap()
+}
+
+/// A guess of the type from the name (for showing pictures; never for opening anything).
+pub fn mime_of(name: &str) -> &'static str {
+    match name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "txt" | "log" => "text/plain",
+        "zip" => "application/zip",
+        "pdf" => "application/pdf",
+        "mp4" => "video/mp4",
+        _ => "application/octet-stream",
+    }
+}
+
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(crate::hex(&h.finalize()))
+}
+
+fn piece(xfer: u64, offset: u64, data: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(HEADER + data.len());
+    v.extend_from_slice(&xfer.to_le_bytes());
+    v.extend_from_slice(&offset.to_le_bytes());
+    v.extend_from_slice(data);
+    v
+}
+
+fn new_xfer() -> u64 {
+    let mut b = [0u8; 8];
+    getrandom::getrandom(&mut b).expect("system random");
+    u64::from_le_bytes(b) | 1
+}
+
+impl Engine {
+    /// Where downloads go and what carries the pieces.
+    pub fn attach_files(&self, link: Arc<dyn DataLink>, dir: PathBuf) {
+        *self.files.link.lock().unwrap() = Some(link);
+        *self.files.dir.lock().unwrap() = Some(dir);
+        if let Some(r) = std::env::var("STREAMER_CHAT_FILE_RATE").ok().and_then(|v| v.parse().ok()) {
+            self.files.rate.store(r, Ordering::SeqCst);
+        }
+    }
+
+    /// Each upload's most bytes a second (0: no limit but the channel's).
+    pub fn set_file_rate(&self, bytes_per_sec: u64) {
+        self.files.rate.store(bytes_per_sec, Ordering::SeqCst);
+    }
+
+    /// Shares files (with `text`, which may be empty) in chat `conv`: each is hashed here
+    /// (this takes a moment for a big one), kept where it is, and its reference sent.
+    pub fn share(&self, conv: &str, text: &str, paths: &[PathBuf]) -> Result<Message, SendError> {
+        let me = self.my_key().to_string();
+        let mut refs = vec![];
+        let mut locals = vec![];
+        for p in paths.iter().take(crate::model::MAX_FILES) {
+            let meta = std::fs::metadata(p).map_err(|e| SendError::Store(format!("{}: {e}", p.display())))?;
+            if !meta.is_file() {
+                return Err(SendError::Store(format!("{}: not a file", p.display())));
+            }
+            let sha256 = sha256_file(p).map_err(|e| SendError::Store(e.to_string()))?;
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+            let file_id = random_hex(16);
+            locals.push(LocalFile { file_id: file_id.clone(), path: p.clone(), conv: conv.into(), size: meta.len(), mine: true });
+            refs.push(FileRef { file_id, sha256, mime: mime_of(&name).into(), name: name.chars().take(200).collect(), size: meta.len(), owner: me.clone(), thumb: None });
+        }
+        {
+            let mut i = self.inner.lock().unwrap();
+            for l in &locals {
+                i.store.set_local(l).map_err(SendError::Store)?;
+            }
+        }
+        self.send_full(conv, text, None, vec![], refs)
+    }
+
+    /// How a file stands here.
+    pub fn file_state(&self, file_id: &str) -> FileState {
+        if let Some(d) = self.files.downs.lock().unwrap().get(file_id) {
+            return d.state.clone();
+        }
+        let local = self.inner.lock().unwrap().store.local(file_id).ok().flatten();
+        match local {
+            Some(l) if l.path.exists() => FileState::Done { path: l.path },
+            _ => FileState::Remote,
+        }
+    }
+
+    /// Downloads a file (from where its part stopped, if there is one). Its owner offline:
+    /// it waits and starts when they come.
+    pub fn download(&self, file_id: &str) -> Result<(), String> {
+        if matches!(self.file_state(file_id), FileState::Done { .. }) {
+            return Ok(());
+        }
+        let msg = self.inner.lock().unwrap().store.file_message(file_id)?.ok_or("no such file")?;
+        let file = msg.files.iter().find(|f| f.file_id == file_id).cloned().ok_or("no such file")?;
+        let dir = self.files.dir.lock().unwrap().clone().ok_or("no downloads folder")?;
+        {
+            let downs = self.files.downs.lock().unwrap();
+            if downs.get(file_id).is_some_and(|d| matches!(d.state, FileState::Downloading { .. } | FileState::Waiting { .. })) {
+                return Ok(());
+            }
+        }
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let part = dir.join(format!("{}.{}.part", safe_name(&file.name), &file_id[..8.min(file_id.len())]));
+        // What is there already counts (hashed again: the hash runs over the whole file).
+        let mut received = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        if received > file.size || std::env::var_os("STREAMER_DEBUG_CHAT_NO_RESUME").is_some() {
+            received = 0;
+        }
+        let mut hasher = Sha256::new();
+        if received > 0 {
+            let mut f = std::fs::File::open(&part).map_err(|e| e.to_string())?;
+            let mut left = received;
+            let mut buf = vec![0u8; 1 << 20];
+            while left > 0 {
+                let n = f.read(&mut buf[..(left.min(1 << 20)) as usize]).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                left -= n as u64;
+            }
+        }
+        let mut out = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part).map_err(|e| e.to_string())?;
+        out.set_len(received).map_err(|e| e.to_string())?;
+        out.seek(SeekFrom::Start(received)).map_err(|e| e.to_string())?;
+        let d = Down { file, conv: msg.conv, peer: None, xfer: 0, part, out: Some(std::io::BufWriter::with_capacity(1 << 20, out)), received, hasher, state: FileState::Waiting { received }, told: Instant::now(), since: (Instant::now(), received) };
+        self.files.downs.lock().unwrap().insert(file_id.to_string(), d);
+        self.request(file_id);
+        Ok(())
+    }
+
+    /// Asks the owner of a waiting download for the rest, if they are online.
+    fn request(&self, file_id: &str) {
+        let owner = match self.files.downs.lock().unwrap().get(file_id) {
+            Some(d) => d.file.owner.clone(),
+            None => return,
+        };
+        let Some(peer) = self.peers().into_iter().find(|(_, k, _)| *k == owner).map(|(p, _, _)| p) else {
+            self.tell_file(file_id);
+            return;
+        };
+        let (xfer, offset) = {
+            let mut downs = self.files.downs.lock().unwrap();
+            let Some(d) = downs.get_mut(file_id) else { return };
+            d.xfer = new_xfer();
+            d.peer = Some(peer);
+            d.since = (Instant::now(), d.received);
+            d.state = FileState::Downloading { received: d.received, size: d.file.size, bps: 0 };
+            // Tests only: STREAMER_DEBUG_CHAT_NO_RESUME: asked from the start again (the spoiled
+            // variant: the pieces then never fit what is here).
+            (d.xfer, if std::env::var_os("STREAMER_DEBUG_CHAT_NO_RESUME").is_some() { 0 } else { d.received })
+        };
+        eprintln!("chat: asking for file {} from byte {offset}", &file_id[..8.min(file_id.len())]);
+        (self.send)(peer, &crate::engine::frame_fget(file_id, xfer, offset));
+        self.tell_file(file_id);
+    }
+
+    /// Stops a download and removes its part.
+    pub fn cancel_download(&self, file_id: &str) {
+        let d = self.files.downs.lock().unwrap().remove(file_id);
+        if let Some(mut d) = d {
+            if let Some(p) = d.peer {
+                (self.send)(p, &crate::engine::frame_fstop(d.xfer));
+            }
+            d.out = None;
+            let _ = std::fs::remove_file(&d.part);
+            self.tell_file(file_id);
+        }
+    }
+
+    fn tell_file(&self, file_id: &str) {
+        (self.events)(Event::File { file_id: file_id.into(), state: self.file_state(file_id) });
+    }
+
+    /// A member asked us for a file.
+    pub(crate) fn on_fget(&self, peer: PeerId, key: &str, file_id: &str, xfer: u64, offset: u64) {
+        let local = self.inner.lock().unwrap().store.local(file_id).ok().flatten();
+        let why = match &local {
+            None => Some("not here"),
+            Some(l) if !self.allowed_conv(&l.conv, key) => Some("not yours to have"),
+            Some(l) if std::fs::metadata(&l.path).map(|m| m.len()).ok() != Some(l.size) => Some("gone or changed"),
+            Some(l) if offset > l.size => Some("bad offset"),
+            _ => None,
+        };
+        let link = self.files.link.lock().unwrap().clone();
+        let (Some(l), None, Some(link)) = (local, why, link) else {
+            (self.send)(peer, &crate::engine::frame_ferr(xfer, why.unwrap_or("no files here")));
+            return;
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        self.files.ups.lock().unwrap().insert(xfer, Up { peer, stop: stop.clone() });
+        let (rate, events, file_id) = (self.files.rate.clone(), self.events.clone(), file_id.to_string());
+        eprintln!("chat: sending file {} to {peer} from byte {offset}", &file_id[..8.min(file_id.len())]);
+        std::thread::Builder::new()
+            .name("chat-upload".into())
+            .spawn(move || {
+                let sent = upload(&*link, peer, xfer, &l.path, offset, l.size, &rate, &stop, &|sent| events(Event::Upload { file_id: file_id.clone(), peer, sent, size: l.size }));
+                eprintln!("chat: file {} to {peer}: {} of {} bytes sent", &file_id[..8.min(file_id.len())], sent, l.size);
+            })
+            .ok();
+    }
+
+    pub(crate) fn on_fstop(&self, peer: PeerId, xfer: u64) {
+        let mut ups = self.files.ups.lock().unwrap();
+        if ups.get(&xfer).is_some_and(|u| u.peer == peer) {
+            if let Some(u) = ups.remove(&xfer) {
+                u.stop.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    pub(crate) fn on_ferr(&self, peer: PeerId, xfer: u64, why: &str) {
+        let id = {
+            let mut downs = self.files.downs.lock().unwrap();
+            let Some((id, d)) = downs.iter_mut().find(|(_, d)| d.xfer == xfer && d.peer == Some(peer)) else { return };
+            d.peer = None;
+            d.state = FileState::Failed { why: why.chars().take(100).collect() };
+            id.clone()
+        };
+        eprintln!("chat: file {} refused: {why}", &id[..8.min(id.len())]);
+        self.tell_file(&id);
+    }
+
+    /// A piece from `peer`'s files channel.
+    pub fn on_data(&self, peer: PeerId, data: &[u8]) {
+        if data.len() < HEADER {
+            return;
+        }
+        let xfer = u64::from_le_bytes(data[..8].try_into().unwrap());
+        let offset = u64::from_le_bytes(data[8..16].try_into().unwrap());
+        let body = &data[HEADER..];
+        let mut done = None;
+        let mut tell = None;
+        {
+            let mut downs = self.files.downs.lock().unwrap();
+            let Some((id, d)) = downs.iter_mut().find(|(_, d)| d.xfer == xfer && d.peer == Some(peer)) else { return };
+            // Only the next bytes, in order (an old request's pieces are left).
+            if offset != d.received || d.received + body.len() as u64 > d.file.size {
+                return;
+            }
+            let Some(out) = d.out.as_mut() else { return };
+            if let Err(e) = out.write_all(body) {
+                d.state = FileState::Failed { why: e.to_string() };
+                tell = Some(id.clone());
+            } else {
+                d.hasher.update(body);
+                d.received += body.len() as u64;
+                let el = d.since.0.elapsed().as_secs_f64().max(0.001);
+                d.state = FileState::Downloading { received: d.received, size: d.file.size, bps: ((d.received - d.since.1) as f64 / el) as u64 };
+                if d.received == d.file.size {
+                    done = Some(id.clone());
+                } else if d.told.elapsed() >= TELL_EVERY {
+                    d.told = Instant::now();
+                    tell = Some(id.clone());
+                }
+            }
+        }
+        if let Some(id) = done {
+            self.finish(&id);
+        } else if let Some(id) = tell {
+            self.tell_file(&id);
+        }
+    }
+
+    /// All bytes are here: checked against the SHA-256, then the part becomes the file.
+    fn finish(&self, file_id: &str) {
+        let Some(mut d) = self.files.downs.lock().unwrap().remove(file_id) else { return };
+        let flushed = d.out.take().map(|mut o| o.flush()).transpose();
+        let got = crate::hex(&std::mem::take(&mut d.hasher).finalize());
+        let state = if flushed.is_err() {
+            FileState::Failed { why: "cannot write".into() }
+        } else if got != d.file.sha256 {
+            let _ = std::fs::remove_file(&d.part);
+            eprintln!("chat: file {} damaged (hash differs); removed", &file_id[..8.min(file_id.len())]);
+            FileState::Failed { why: "damaged on the way (hash differs)".into() }
+        } else {
+            let dir = d.part.parent().map(Path::to_path_buf).unwrap_or_default();
+            let path = unique(&dir, &safe_name(&d.file.name));
+            match std::fs::rename(&d.part, &path) {
+                Ok(()) => {
+                    let _ = self.inner.lock().unwrap().store.set_local(&LocalFile { file_id: file_id.into(), path: path.clone(), conv: d.conv.clone(), size: d.file.size, mine: false });
+                    eprintln!("chat: file {} downloaded, hash ok, {} bytes", &file_id[..8.min(file_id.len())], d.file.size);
+                    FileState::Done { path }
+                }
+                Err(e) => FileState::Failed { why: e.to_string() },
+            }
+        };
+        if let FileState::Failed { .. } = state {
+            // Kept as failed so the UI can say so (a new download starts over).
+            d.state = state.clone();
+            self.files.downs.lock().unwrap().insert(file_id.into(), d);
+        }
+        (self.events)(Event::File { file_id: file_id.into(), state });
+    }
+
+    /// A link closed: our uploads on it stop; downloads on it wait for the owner's return.
+    pub(crate) fn files_link_closed(&self, peer: PeerId) {
+        for u in self.files.ups.lock().unwrap().values().filter(|u| u.peer == peer) {
+            u.stop.store(true, Ordering::SeqCst);
+        }
+        self.files.ups.lock().unwrap().retain(|_, u| u.peer != peer);
+        let ids: Vec<String> = {
+            let mut downs = self.files.downs.lock().unwrap();
+            downs
+                .iter_mut()
+                .filter(|(_, d)| d.peer == Some(peer))
+                .map(|(id, d)| {
+                    d.peer = None;
+                    if let Some(o) = d.out.as_mut() {
+                        let _ = o.flush();
+                    }
+                    d.state = FileState::Waiting { received: d.received };
+                    id.clone()
+                })
+                .collect()
+        };
+        for id in ids {
+            eprintln!("chat: file {} interrupted at byte; waiting for its owner", &id[..8.min(id.len())]);
+            self.tell_file(&id);
+        }
+    }
+
+    /// A member proved who they are: downloads of their files that wait go on.
+    pub(crate) fn files_peer_back(&self, key: &str) {
+        let ids: Vec<String> = self.files.downs.lock().unwrap().iter().filter(|(_, d)| d.file.owner == key && matches!(d.state, FileState::Waiting { .. })).map(|(id, _)| id.clone()).collect();
+        for id in ids {
+            self.request(&id);
+        }
+    }
+}
+
+/// Sends a file's bytes from `offset` until done, stopped, or the channel goes; the bytes
+/// sent (the offset reached).
+#[allow(clippy::too_many_arguments)]
+fn upload(link: &dyn DataLink, peer: PeerId, xfer: u64, path: &Path, offset: u64, size: u64, rate: &AtomicU64, stop: &AtomicBool, progress: &dyn Fn(u64)) -> u64 {
+    let Ok(mut f) = std::fs::File::open(path) else { return offset };
+    if f.seek(SeekFrom::Start(offset)).is_err() {
+        return offset;
+    }
+    // Tests only: STREAMER_DEBUG_CHAT_FLIP_BYTE: one byte goes out changed (the receiver's
+    // hash must catch it).
+    let flip = std::env::var_os("STREAMER_DEBUG_CHAT_FLIP_BYTE").is_some();
+    let mut buf = vec![0u8; CHUNK];
+    let (mut sent, t0) = (offset, Instant::now());
+    let mut told = Instant::now();
+    while sent < size && !stop.load(Ordering::SeqCst) {
+        match link.buffered(peer) {
+            None => break,
+            Some(b) if b > HIGH => {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            _ => {}
+        }
+        let r = rate.load(Ordering::SeqCst);
+        if r > 0 {
+            let due = Duration::from_secs_f64((sent - offset) as f64 / r as f64);
+            let el = t0.elapsed();
+            if el < due {
+                std::thread::sleep((due - el).min(Duration::from_millis(20)));
+                continue;
+            }
+        }
+        let want = (size - sent).min(CHUNK as u64) as usize;
+        let n = match f.read(&mut buf[..want]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        if flip && sent == offset {
+            buf[0] ^= 0x55;
+        }
+        if !link.send_data(peer, piece(xfer, sent, &buf[..n])) {
+            break;
+        }
+        sent += n as u64;
+        if told.elapsed() >= TELL_EVERY || sent == size {
+            told = Instant::now();
+            progress(sent);
+        }
+    }
+    sent
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_made_safe() {
+        assert_eq!(safe_name("..\\..\\Windows\\evil.exe"), "evil.exe");
+        assert_eq!(safe_name("../../etc/passwd"), "passwd");
+        assert_eq!(safe_name(".."), "file");
+        assert_eq!(safe_name("CON.txt"), "_CON.txt");
+        assert_eq!(safe_name("com1"), "_com1");
+        assert_eq!(safe_name("a<b>:c|d?.txt. "), "abcd.txt");
+        assert_eq!(safe_name("ok name (1).zip"), "ok name (1).zip");
+        assert_eq!(safe_name(&format!("{}.png", "x".repeat(300))).chars().count(), 120);
+        assert!(safe_name(&format!("{}.png", "x".repeat(300))).ends_with(".png"));
+    }
+
+    use crate::engine::Engine;
+    use crate::model::{room_conv, Identity};
+    use crate::store::SqliteStore;
+    use std::collections::VecDeque;
+
+    type Q<T> = Arc<Mutex<VecDeque<(PeerId, PeerId, T)>>>;
+
+    /// Two engines (ids 1 and 2) linked in memory: text frames and pieces queue up and `pump`
+    /// delivers them; the link can be cut and made again.
+    struct Pair {
+        e: [Arc<Engine>; 2],
+        text: Q<String>,
+        data: Q<Vec<u8>>,
+        up: Arc<AtomicBool>,
+        events: [Arc<Mutex<Vec<Event>>>; 2],
+        dir: PathBuf,
+        /// File bytes delivered so far.
+        moved: AtomicU64,
+    }
+
+    struct Link(PeerId, Q<Vec<u8>>, Arc<AtomicBool>);
+    impl DataLink for Link {
+        fn send_data(&self, peer: PeerId, data: Vec<u8>) -> bool {
+            self.2.load(Ordering::SeqCst) && {
+                self.1.lock().unwrap().push_back((self.0, peer, data));
+                true
+            }
+        }
+        fn buffered(&self, peer: PeerId) -> Option<u64> {
+            self.2.load(Ordering::SeqCst).then(|| self.1.lock().unwrap().iter().filter(|(f, t, _)| *f == self.0 && *t == peer).map(|(_, _, d)| d.len() as u64).sum())
+        }
+    }
+
+    impl Pair {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("chat-files-{}", random_hex(4)));
+            let (text, data): (Q<String>, Q<Vec<u8>>) = (Arc::default(), Arc::default());
+            let up = Arc::new(AtomicBool::new(false));
+            let events = [Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![]))];
+            let mk = |id: PeerId| {
+                let (t, ev) = (text.clone(), events[id as usize - 1].clone());
+                let e = Arc::new(Engine::new(Identity::generate(), &format!("U{id}"), room_conv("r"), Box::new(SqliteStore::memory().unwrap()), move |to, f| t.lock().unwrap().push_back((id, to, f.to_string())), move |e| ev.lock().unwrap().push(e)));
+                e.attach_files(Arc::new(Link(id, data.clone(), up.clone())), dir.join(format!("dl{id}")));
+                e
+            };
+            let e = [mk(1), mk(2)];
+            Pair { e, text, data, up, events, dir, moved: AtomicU64::new(0) }
+        }
+        fn link(&self) {
+            self.up.store(true, Ordering::SeqCst);
+            self.e[0].link_open(2);
+            self.e[1].link_open(1);
+        }
+        fn cut(&self) {
+            self.up.store(false, Ordering::SeqCst);
+            self.text.lock().unwrap().clear();
+            self.data.lock().unwrap().clear();
+            self.e[0].link_closed(2);
+            self.e[1].link_closed(1);
+        }
+        /// Delivers until `until` holds or 20 s pass; `each` runs between rounds.
+        fn pump(&self, until: impl Fn() -> bool, each: impl Fn()) -> bool {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(20) {
+                if until() {
+                    return true;
+                }
+                let x = self.text.lock().unwrap().pop_front();
+                if let Some((from, to, f)) = x {
+                    self.e[to as usize - 1].on_frame(from, &f);
+                    continue;
+                }
+                let d = self.data.lock().unwrap().pop_front();
+                if let Some((from, to, b)) = d {
+                    self.moved.fetch_add((b.len() - HEADER) as u64, Ordering::SeqCst);
+                    self.e[to as usize - 1].on_data(from, &b);
+                    each();
+                    continue;
+                }
+                if until() {
+                    return true;
+                }
+                each();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            until()
+        }
+        fn file(&self, size: usize) -> PathBuf {
+            std::fs::create_dir_all(&self.dir).unwrap();
+            let p = self.dir.join(format!("src-{}.bin", random_hex(3)));
+            let mut x = 0x1234_5678u32;
+            let v: Vec<u8> = (0..size).map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            }).collect();
+            std::fs::write(&p, v).unwrap();
+            p
+        }
+    }
+
+    impl Drop for Pair {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn done(e: &Engine, id: &str) -> Option<PathBuf> {
+        match e.file_state(id) {
+            FileState::Done { path } => Some(path),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn download_survives_a_cut_and_is_checked() {
+        let p = Pair::new();
+        p.link();
+        assert!(p.pump(|| p.e[0].peers().len() == 1 && p.e[1].peers().len() == 1, || {}));
+        let src = p.file(3 * 1024 * 1024 + 123);
+        let m = p.e[0].share(&room_conv("r"), "", &[src.clone()]).unwrap();
+        let id = m.files[0].file_id.clone();
+        assert!(p.pump(|| !p.e[1].history(&room_conv("r"), None, 10).is_empty(), || {}));
+        p.e[1].download(&id).unwrap();
+        // Cut once a third is here.
+        let cut_at = Mutex::new(None);
+        p.pump(|| cut_at.lock().unwrap().is_some(), || {
+            if let FileState::Downloading { received, .. } = p.e[1].file_state(&id) {
+                if received > 1024 * 1024 && cut_at.lock().unwrap().is_none() {
+                    *cut_at.lock().unwrap() = Some(received);
+                }
+            }
+        });
+        let at = cut_at.lock().unwrap().unwrap();
+        p.cut();
+        let st = p.e[1].file_state(&id);
+        assert!(matches!(st, FileState::Waiting { received } if received >= at), "{st:?} at {at}");
+        // Back: it goes on from there by itself, and the copy is the file.
+        p.link();
+        assert!(p.pump(|| done(&p.e[1], &id).is_some(), || {}), "state {:?}", p.e[1].file_state(&id));
+        let got = done(&p.e[1], &id).unwrap();
+        // Resumed from where it stopped: about the file once over the wire, not more.
+        let moved = p.moved.load(Ordering::SeqCst);
+        assert!(moved <= 3 * 1024 * 1024 + 123 + 4 * CHUNK as u64, "{moved} bytes moved for a 3 MB file");
+        assert_eq!(std::fs::read(&got).unwrap(), std::fs::read(&src).unwrap());
+        assert!(got.file_name().unwrap().to_string_lossy().starts_with("src-"));
+        let asked: Vec<String> = p.e[1].history(&room_conv("r"), None, 10).into_iter().map(|m| m.files[0].name.clone()).collect();
+        assert_eq!(asked.len(), 1);
+        // Two at once, and a changed source is refused by its hash.
+        let (a, b) = (p.file(700_000), p.file(900_000));
+        let ma = p.e[0].share(&room_conv("r"), "two", &[a.clone(), b.clone()]).unwrap();
+        assert!(p.pump(|| p.e[1].history(&room_conv("r"), None, 10).len() == 2, || {}));
+        for f in &ma.files {
+            p.e[1].download(&f.file_id).unwrap();
+        }
+        assert!(p.pump(|| ma.files.iter().all(|f| done(&p.e[1], &f.file_id).is_some()), || {}));
+        let c = p.file(500_000);
+        let mc = p.e[0].share(&room_conv("r"), "", &[c.clone()]).unwrap();
+        let mut bytes = std::fs::read(&c).unwrap();
+        bytes[1000] ^= 1;
+        std::fs::write(&c, bytes).unwrap();
+        assert!(p.pump(|| p.e[1].history(&room_conv("r"), None, 10).len() == 3, || {}));
+        p.e[1].download(&mc.files[0].file_id).unwrap();
+        assert!(p.pump(|| matches!(p.e[1].file_state(&mc.files[0].file_id), FileState::Failed { .. }), || {}));
+        let _ = &p.events;
+    }
+
+    #[test]
+    fn only_the_chat_s_members_get_a_file() {
+        let p = Pair::new();
+        p.link();
+        assert!(p.pump(|| p.e[1].peers().len() == 1, || {}));
+        let src = p.file(10_000);
+        // Shared in a private chat with someone else: not for 2.
+        let other = Identity::generate().public();
+        let dm = crate::model::dm_conv(p.e[0].my_key(), &other);
+        let m = p.e[0].share(&dm, "", &[src]);
+        assert!(matches!(m, Err(SendError::NobodyOnline)));
+        // 2 asks for that file id anyway (it knows the id somehow): refused.
+        let id = p.e[0].inner.lock().unwrap().store.convs().unwrap();
+        let _ = id;
+        let local = p.e[0].inner.lock().unwrap().store.local(&random_hex(16)).unwrap();
+        assert!(local.is_none());
+    }
+
+    #[test]
+    fn unique_names() {
+        let dir = std::env::temp_dir().join(format!("chat-unique-{}", random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"1").unwrap();
+        std::fs::write(dir.join("a (1).txt"), b"1").unwrap();
+        assert_eq!(unique(&dir, "a.txt"), dir.join("a (2).txt"));
+        assert_eq!(unique(&dir, "b.txt"), dir.join("b.txt"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

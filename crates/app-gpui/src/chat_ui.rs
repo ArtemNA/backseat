@@ -7,6 +7,7 @@ use crate::i18n::{t, tf};
 use crate::{color, settings, Shell};
 use backseat_core::chats::{self, ChatConv, MsgView};
 use chat::markup::{self, Block, Span};
+use chat::FileState;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _};
@@ -49,6 +50,10 @@ pub struct ChatPanel {
     reported: String,
     /// The box's placeholder as set last.
     placeholder: String,
+    /// Files' states here, read with the messages.
+    files: HashMap<String, FileState>,
+    /// Files being hashed before they are shared.
+    preparing: usize,
     _sub: Subscription,
 }
 
@@ -61,7 +66,7 @@ impl ChatPanel {
             }
         });
         let open = settings().get("chat.open").and_then(|v| v.as_bool()).unwrap_or(true);
-        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, reported: String::new(), placeholder: String::new(), _sub }
+        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), preparing: 0, _sub }
     }
 
     /// The chat on screen.
@@ -131,6 +136,7 @@ impl Shell {
         if msgs.last().map(|m| &m.id) != p.msgs.last().map(|m| &m.id) && (near_bottom || msgs.last().is_some_and(|m| m.mine)) {
             p.stick = true;
         }
+        p.files = msgs.iter().flat_map(|m| m.files.iter()).map(|f| (f.file_id.clone(), chats::chat_file_state(&room, &f.file_id))).collect();
         p.msgs = msgs;
     }
 
@@ -181,6 +187,66 @@ impl Shell {
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    /// Shares files (the paperclip, or dropped on the chat), with what is in the box as their
+    /// text. Big files take a moment to hash: off the UI thread.
+    pub fn share_files(&mut self, paths: Vec<std::path::PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let paths: Vec<_> = paths.into_iter().filter(|p| p.is_file()).collect();
+        if paths.is_empty() {
+            return;
+        }
+        let text = self.chat.input.read(cx).value().trim_end_matches(['\n', '\r']).to_string();
+        self.chat.input.update(cx, |i, cx| i.set_value("", window, cx));
+        let (room, conv) = (self.chat.room.clone(), self.chat.current());
+        self.chat.preparing += paths.len();
+        self.chat.error = None;
+        let n = paths.len();
+        let task = cx.background_executor().spawn(async move { chats::chat_share(&room, &conv, &text, &paths) });
+        cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+            let r = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.chat.preparing = s.chat.preparing.saturating_sub(n);
+                if let Err(e) = r {
+                    eprintln!("chat: files not shared: {e}");
+                    s.chat.error = Some(if e.contains("NobodyOnline") || e == "offline" { t("chat.nobody").to_string() } else { tf("chat.failed", &[("e", &e)]).to_string() });
+                }
+                s.chat.seen = u64::MAX;
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn pick_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some(t("chat.attach")) });
+        cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = this.update_in(cx, |s, window, cx| s.share_files(paths, window, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn file_do(&mut self, file_id: String, what: &'static str, cx: &mut Context<Self>) {
+        let room = self.chat.room.clone();
+        match what {
+            "get" => {
+                if let Err(e) = chats::chat_download(&room, &file_id) {
+                    self.chat.error = Some(tf("chat.failed", &[("e", &e)]).to_string());
+                }
+            }
+            "cancel" => chats::chat_cancel(&room, &file_id),
+            "show" => {
+                if let FileState::Done { path } = chats::chat_file_state(&room, &file_id) {
+                    let _ = chats::reveal(&path);
+                }
+            }
+            _ => {}
+        }
+        self.chat.seen = u64::MAX;
         cx.notify();
     }
 
@@ -291,6 +357,10 @@ impl Shell {
             .child(tab_row)
             .child(div().id("chat-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&p.scroll).child(list).vertical_scrollbar(&p.scroll))
             .when_some(notice, |d, n| d.child(div().mx_3().mb_1().px_3().py_1p5().rounded_md().bg(rgb(0x3a3220)).text_xs().text_color(rgb(0xf0d48a)).child(n)))
+            .when(p.preparing > 0, |d| d.child(div().mx_3().mb_1().text_xs().text_color(rgb(color::MUTED)).child(tf("chat.preparing", &[("n", &p.preparing)]))))
+            // A file dropped anywhere on the chat is shared there.
+            .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(rgb(0x2f3a5a)))
+            .on_drop(cx.listener(|s, paths: &ExternalPaths, window, cx| s.share_files(paths.paths().to_vec(), window, cx)))
             .child(
                 div()
                     .flex_none()
@@ -302,6 +372,7 @@ impl Shell {
                     .items_end()
                     .gap_1()
                     .pr_1()
+                    .child(crate::icon_button("chat-attach", "icons/paperclip.svg", t("chat.attach"), color::BRIGHT).mb_1().ml_1().on_click(cx.listener(|s, _, w, cx| s.pick_files(w, cx))))
                     .child(div().flex_1().min_w_0().child(Textarea::new(&p.input).appearance(false)))
                     .child(crate::icon_button("chat-send", "icons/send.svg", t("chat.send"), color::BRIGHT).mb_1().when(p.sending, |d| d.opacity(0.5)).on_click(cx.listener(|s, _, w, cx| s.send_chat(w, cx)))),
             )
@@ -322,6 +393,9 @@ impl Shell {
         }
         for (ei, e) in m.embeds.iter().enumerate() {
             body = body.child(self.embed(&m.id, ei, e));
+        }
+        for f in &m.files {
+            body = body.child(self.file_card(m, f, cx));
         }
         let copy_key = format!("msg:{}", m.id);
         let copied = self.was_copied(&copy_key);
@@ -467,6 +541,80 @@ impl Shell {
             .child(div().id(SharedString::from(format!("code-{id}-{bi}"))).overflow_x_scroll().px_3().pb_2().pt_0p5().font_family("Consolas").text_size(px(13.)).text_color(rgb(0xdbdee1)).children(lines.into_iter().map(|l| div().whitespace_nowrap().child(l))))
     }
 
+    /// A file in a message: a picture shows once it is here; every file has its card (name,
+    /// size, how it stands, what can be done: download, cancel, show in its folder).
+    fn file_card(&self, m: &MsgView, f: &chat::FileRef, cx: &mut Context<Self>) -> AnyElement {
+        let state = self.chat.files.get(&f.file_id).cloned().unwrap_or(FileState::Remote);
+        let id = f.file_id.clone();
+        let btn = |label: SharedString, what: &'static str, primary: bool| {
+            let id = id.clone();
+            div()
+                .id(SharedString::from(format!("file-{what}-{id}")))
+                .flex_none()
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .cursor_pointer()
+                .text_xs()
+                .when(primary, |d| d.bg(rgb(color::ACCENT)).text_color(rgb(color::BRIGHT)))
+                .when(!primary, |d| d.bg(rgb(0x404249)).text_color(rgb(color::TEXT)))
+                .hover(|s| s.opacity(0.85))
+                .child(label)
+                .on_click(cx.listener(move |s, _, _, cx| s.file_do(id.clone(), what, cx)))
+        };
+        let bar = |done: u64, size: u64| div().h(px(4.)).w_full().rounded_full().bg(rgb(CODE_BG)).child(div().h(px(4.)).rounded_full().bg(rgb(color::ACCENT)).w(relative((done as f32 / size.max(1) as f32).min(1.0))));
+        let (line, actions, progress): (String, Vec<Stateful<Div>>, Option<Div>) = match &state {
+            FileState::Done { .. } if m.mine => {
+                let ups = chats::chat_uploads(&self.chat.room, &f.file_id);
+                let line = if ups.is_empty() { t("chat.shared").to_string() } else { ups.iter().map(|(n, s, z)| if s >= z { tf("chat.got_it", &[("name", n)]).to_string() } else { tf("chat.uploading", &[("name", n), ("pct", &(s * 100 / (*z).max(1)))]).to_string() }).collect::<Vec<_>>().join(", ") };
+                (line, vec![btn(t("chat.show_folder"), "show", false)], None)
+            }
+            FileState::Done { .. } => (t("chat.downloaded").to_string(), vec![btn(t("chat.show_folder"), "show", false)], None),
+            FileState::Remote if m.mine => (t("chat.not_here").to_string(), vec![], None),
+            FileState::Remote => (String::new(), vec![btn(t("chat.download"), "get", true)], None),
+            FileState::Waiting { received } => (tf("chat.waiting", &[("name", &m.name)]).to_string(), vec![btn(t("chat.cancel"), "cancel", false)], Some(bar(*received, f.size))),
+            FileState::Downloading { received, size, bps } => (format!("{} / {} · {}/s", size_text(*received), size_text(*size), size_text(*bps)), vec![btn(t("chat.cancel"), "cancel", false)], Some(bar(*received, *size))),
+            FileState::Failed { why } => (tf("chat.file_failed", &[("why", why)]).to_string(), vec![btn(t("chat.retry"), "get", true)], None),
+        };
+        let picture = match &state {
+            FileState::Done { path } if f.mime.starts_with("image/") => Some(path.clone()),
+            _ => None,
+        };
+        let icon = if f.mime.starts_with("image/") { "icons/image.svg" } else { "icons/file.svg" };
+        div()
+            .mt_1()
+            .max_w(px(320.))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .when_some(picture, |d, p| {
+                let sid = id.clone();
+                d.child(div().id(SharedString::from(format!("file-img-{sid}"))).rounded_md().overflow_hidden().cursor_pointer().max_h(px(240.)).child(img(p).max_w(px(320.)).max_h(px(240.)).object_fit(ObjectFit::Contain)).on_click(cx.listener(move |s, _, _, cx| s.file_do(sid.clone(), "show", cx))))
+            })
+            .child(
+                div()
+                    .rounded_md()
+                    .bg(rgb(color::SIDE))
+                    .border_1()
+                    .border_color(rgb(color::LINE))
+                    .p_2p5()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Icon::default().path(icon).text_color(rgb(color::MUTED)))
+                            .child(div().flex_1().min_w_0().flex().flex_col().child(div().truncate().text_color(rgb(LINK)).child(f.name.clone())).child(div().text_xs().text_color(rgb(color::QUIET)).child(if line.is_empty() { size_text(f.size) } else { format!("{} · {line}", size_text(f.size)) })))
+                            .children(actions),
+                    )
+                    .children(progress),
+            )
+            .into_any_element()
+    }
+
     fn embed(&self, id: &str, ei: usize, e: &chat::Embed) -> AnyElement {
         let youtube = e.site == "YouTube";
         let url = e.url.clone();
@@ -525,7 +673,18 @@ impl Shell {
             return;
         }
         let p = &self.chat;
-        let msgs: Vec<String> = p.msgs.iter().map(|m| format!("{}:{}{}", m.name, m.text.replace('\n', "\\n"), if m.embeds.is_empty() { String::new() } else { format!(" [embed {}]", m.embeds.iter().map(|e| format!("{}|{}|thumb {}", e.site, e.title, e.thumb.as_ref().map_or(0, |t| t.len()))).collect::<Vec<_>>().join(",")) })).collect();
+        let file = |f: &chat::FileRef| {
+            let st = match p.files.get(&f.file_id) {
+                Some(FileState::Done { .. }) => "done".to_string(),
+                Some(FileState::Downloading { received, size, .. }) => format!("at {}%", received * 100 / (*size).max(1)),
+                Some(FileState::Waiting { .. }) => "waiting".into(),
+                Some(FileState::Failed { why }) => format!("failed {why}"),
+                _ => "remote".into(),
+            };
+            let ups: Vec<String> = chats::chat_uploads(&p.room, &f.file_id).iter().map(|(n, s, z)| format!("{n} {}%", s * 100 / (*z).max(1))).collect();
+            format!(" [file {} {st}{}]", f.name, if ups.is_empty() { String::new() } else { format!(" up {}", ups.join(",")) })
+        };
+        let msgs: Vec<String> = p.msgs.iter().map(|m| format!("{}:{}{}{}", m.name, m.text.replace('\n', "\\n"), if m.embeds.is_empty() { String::new() } else { format!(" [embed {}]", m.embeds.iter().map(|e| format!("{}|{}|thumb {}", e.site, e.title, e.thumb.as_ref().map_or(0, |t| t.len()))).collect::<Vec<_>>().join(",")) }, m.files.iter().map(&file).collect::<String>())).collect();
         let convs: Vec<String> = p.convs.iter().map(|c| format!("{}{}:{}", if c.key.is_some() { "@" } else { "#" }, c.name, c.unread)).collect();
         let unread: u32 = chats::chat_unread_rooms().values().sum();
         let line = format!("open {}; conv {}; convs [{}]; peers {}; unread {unread}; msgs [{}]", p.open, if p.conv.is_some() { "dm" } else { "room" }, convs.join(" "), p.peers.len(), msgs.join(" | "));
@@ -595,6 +754,14 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                     }
                 }
                 "room" => s.open_conv(None, window, cx),
+                "share" => s.share_files(arg.split('|').map(std::path::PathBuf::from).collect(), window, cx),
+                "getfile" => {
+                    let id = s.chat.msgs.iter().flat_map(|m| m.files.iter()).find(|f| f.name == arg).map(|f| f.file_id.clone());
+                    match id {
+                        Some(id) => s.file_do(id, "get", cx),
+                        None => eprintln!("test: chat no file {arg}"),
+                    }
+                }
                 "copycode" => {
                     let found = s.chat.msgs.iter().rev().find_map(|m| {
                         markup::parse(&m.text).into_iter().enumerate().find_map(|(bi, b)| match b {
@@ -613,4 +780,19 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
         }
     })
     .detach();
+}
+
+/// "1.2 MB", "340 KB", "12 B".
+fn size_text(b: u64) -> String {
+    const K: f64 = 1024.0;
+    let f = b as f64;
+    if f >= K * K * K {
+        format!("{:.1} GB", f / K / K / K)
+    } else if f >= K * K {
+        format!("{:.1} MB", f / K / K)
+    } else if f >= K {
+        format!("{:.0} KB", f / K)
+    } else {
+        format!("{b} B")
+    }
 }

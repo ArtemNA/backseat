@@ -36,6 +36,22 @@ pub trait ChatStore: Send {
     fn acks(&self, id: &str) -> Result<usize, String>;
     /// Every chat that holds messages, with its last message's time, newest first.
     fn convs(&self) -> Result<Vec<(String, i64)>, String>;
+    /// The message a file was shared with.
+    fn file_message(&self, file_id: &str) -> Result<Option<Message>, String>;
+    /// Where a file is on this computer (ours, shared; or downloaded here). Not synced.
+    fn set_local(&mut self, f: &LocalFile) -> Result<(), String>;
+    fn local(&self, file_id: &str) -> Result<Option<LocalFile>, String>;
+}
+
+/// A file on this computer that a message refers to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalFile {
+    pub file_id: String,
+    pub path: std::path::PathBuf,
+    pub conv: String,
+    pub size: u64,
+    /// Shared from here (else downloaded here).
+    pub mine: bool,
 }
 
 pub fn day_hash(ids: &[String]) -> String {
@@ -77,7 +93,9 @@ impl SqliteStore {
             "PRAGMA journal_mode=WAL;
              CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, conv TEXT NOT NULL, ts INTEGER NOT NULL, day INTEGER NOT NULL, json TEXT NOT NULL);
              CREATE INDEX IF NOT EXISTS messages_conv ON messages (conv, day, ts);
-             CREATE TABLE IF NOT EXISTS acks (id TEXT NOT NULL, by_key TEXT NOT NULL, PRIMARY KEY (id, by_key));",
+             CREATE TABLE IF NOT EXISTS acks (id TEXT NOT NULL, by_key TEXT NOT NULL, PRIMARY KEY (id, by_key));
+             CREATE TABLE IF NOT EXISTS files (file_id TEXT PRIMARY KEY, msg_id TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS local_files (file_id TEXT PRIMARY KEY, path TEXT NOT NULL, conv TEXT NOT NULL, size INTEGER NOT NULL, mine INTEGER NOT NULL);",
         )
         .map_err(e)?;
         Ok(Self { db })
@@ -92,6 +110,12 @@ impl ChatStore for SqliteStore {
     fn add(&mut self, m: &Message) -> Result<bool, String> {
         let json = serde_json::to_string(m).map_err(|x| x.to_string())?;
         let n = self.db.execute("INSERT OR IGNORE INTO messages (id, conv, ts, day, json) VALUES (?1, ?2, ?3, ?4, ?5)", params![m.id, m.conv, m.ts, m.day(), json]).map_err(e)?;
+        if n == 1 {
+            for f in &m.files {
+                // The first message with a file id keeps it (another cannot take it over).
+                self.db.execute("INSERT OR IGNORE INTO files (file_id, msg_id) VALUES (?1, ?2)", params![f.file_id, m.id]).map_err(e)?;
+            }
+        }
         Ok(n == 1)
     }
 
@@ -137,6 +161,8 @@ impl ChatStore for SqliteStore {
     fn prune(&mut self, before_ts: i64) -> Result<usize, String> {
         let tx = self.db.transaction().map_err(e)?;
         tx.execute("DELETE FROM acks WHERE id IN (SELECT id FROM messages WHERE ts < ?1)", params![before_ts]).map_err(e)?;
+        tx.execute("DELETE FROM local_files WHERE file_id IN (SELECT file_id FROM files WHERE msg_id IN (SELECT id FROM messages WHERE ts < ?1))", params![before_ts]).map_err(e)?;
+        tx.execute("DELETE FROM files WHERE msg_id IN (SELECT id FROM messages WHERE ts < ?1)", params![before_ts]).map_err(e)?;
         let n = tx.execute("DELETE FROM messages WHERE ts < ?1", params![before_ts]).map_err(e)?;
         tx.commit().map_err(e)?;
         Ok(n)
@@ -149,6 +175,23 @@ impl ChatStore for SqliteStore {
 
     fn acks(&self, id: &str) -> Result<usize, String> {
         self.db.query_row("SELECT COUNT(*) FROM acks WHERE id = ?1", params![id], |r| r.get::<_, i64>(0)).map(|n| n as usize).map_err(e)
+    }
+
+    fn file_message(&self, file_id: &str) -> Result<Option<Message>, String> {
+        let j = self.db.query_row("SELECT m.json FROM files f JOIN messages m ON m.id = f.msg_id WHERE f.file_id = ?1", params![file_id], |r| r.get::<_, String>(0)).optional().map_err(e)?;
+        Ok(j.and_then(parse))
+    }
+
+    fn set_local(&mut self, f: &LocalFile) -> Result<(), String> {
+        self.db.execute("INSERT OR REPLACE INTO local_files (file_id, path, conv, size, mine) VALUES (?1, ?2, ?3, ?4, ?5)", params![f.file_id, f.path.to_string_lossy(), f.conv, f.size as i64, f.mine]).map_err(e)?;
+        Ok(())
+    }
+
+    fn local(&self, file_id: &str) -> Result<Option<LocalFile>, String> {
+        self.db
+            .query_row("SELECT path, conv, size, mine FROM local_files WHERE file_id = ?1", params![file_id], |r| Ok(LocalFile { file_id: file_id.into(), path: r.get::<_, String>(0)?.into(), conv: r.get(1)?, size: r.get::<_, i64>(2)? as u64, mine: r.get(3)? }))
+            .optional()
+            .map_err(e)
     }
 
     fn convs(&self) -> Result<Vec<(String, i64)>, String> {

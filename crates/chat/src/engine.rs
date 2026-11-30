@@ -15,7 +15,8 @@ use crate::store::{ChatStore, DaySum};
 use crate::{DAY_MS, KEEP_DAYS};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+pub use crate::files::FileState;
 
 pub type PeerId = u64;
 
@@ -43,6 +44,30 @@ enum Frame {
     Want { conv: String, day: i64 },
     Ids { conv: String, day: i64, ids: Vec<String> },
     Get { ids: Vec<String> },
+    /// A file from byte `offset`, its pieces marked `xfer`.
+    Fget { file: String, xfer: u64, offset: u64 },
+    Fstop { xfer: u64 },
+    Ferr { xfer: u64, why: String },
+}
+
+pub(crate) fn frame_fget(file: &str, xfer: u64, offset: u64) -> String {
+    frame(&Frame::Fget { file: file.into(), xfer, offset })
+}
+
+pub(crate) fn frame_fstop(xfer: u64) -> String {
+    frame(&Frame::Fstop { xfer })
+}
+
+pub(crate) fn frame_ferr(xfer: u64, why: &str) -> String {
+    frame(&Frame::Ferr { xfer, why: why.into() })
+}
+
+/// What `handle` leaves to do once the engine's lock is let go.
+enum Later {
+    Fget(PeerId, String, String, u64, u64),
+    Fstop(PeerId, u64),
+    Ferr(PeerId, u64, String),
+    PeerBack(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,6 +79,10 @@ pub enum Event {
     /// A member proved who they are.
     Peer { peer: PeerId, key: String, name: String },
     PeerGone { peer: PeerId },
+    /// A file's state here changed (a download's progress, done, failed).
+    File { file_id: String, state: FileState },
+    /// How far our upload of a file to `peer` got.
+    Upload { file_id: String, peer: PeerId, sent: u64, size: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,15 +109,15 @@ struct Peer {
     rate: (i64, u32),
 }
 
-struct Inner {
-    store: Box<dyn ChatStore>,
+pub(crate) struct Inner {
+    pub(crate) store: Box<dyn ChatStore>,
     peers: HashMap<PeerId, Peer>,
     last_prune: i64,
     last_resync: i64,
 }
 
 type Send = Box<dyn Fn(PeerId, &str) + std::marker::Send + Sync>;
-type Events = Box<dyn Fn(Event) + std::marker::Send + Sync>;
+type Events = Arc<dyn Fn(Event) + std::marker::Send + Sync>;
 type Now = Box<dyn Fn() -> i64 + std::marker::Send + Sync>;
 
 pub struct Engine {
@@ -96,10 +125,11 @@ pub struct Engine {
     my_key: String,
     name: Mutex<String>,
     room: String,
-    inner: Mutex<Inner>,
-    send: Send,
-    events: Events,
+    pub(crate) inner: Mutex<Inner>,
+    pub(crate) send: Send,
+    pub(crate) events: Events,
     now: Now,
+    pub(crate) files: crate::files::Files,
     /// Tests only: STREAMER_DEBUG_CHAT_NO_SYNC: nothing is caught up on.
     no_sync: bool,
     /// Tests only: STREAMER_DEBUG_CHAT_LEAK_DM: private messages go to everyone and are taken
@@ -144,7 +174,8 @@ impl Engine {
             room,
             inner: Mutex::new(Inner { store, peers: HashMap::new(), last_prune: i64::MIN, last_resync: 0 }),
             send: Box::new(send),
-            events: Box::new(events),
+            events: Arc::new(events),
+            files: Default::default(),
             now: Box::new(now),
             no_sync: std::env::var_os("STREAMER_DEBUG_CHAT_NO_SYNC").is_some(),
             leak_dm: std::env::var_os("STREAMER_DEBUG_CHAT_LEAK_DM").is_some(),
@@ -241,6 +272,7 @@ impl Engine {
     /// The link with `peer` closed (they left, or it is made anew).
     pub fn link_closed(&self, peer: PeerId) {
         let gone = self.inner.lock().unwrap().peers.remove(&peer).is_some_and(|p| p.proven);
+        self.files_link_closed(peer);
         if gone {
             (self.events)(Event::PeerGone { peer });
         }
@@ -262,6 +294,10 @@ impl Engine {
         for e in events {
             (self.events)(e);
         }
+    }
+
+    pub(crate) fn allowed_conv(&self, conv: &str, key: &str) -> bool {
+        self.allowed(conv, key)
     }
 
     /// May the link with a member whose key is `key` carry chat `conv`?
@@ -287,7 +323,12 @@ impl Engine {
 
     /// `send` with link previews (`Embed`, made by the caller).
     pub fn send_with(&self, conv: &str, text: &str, reply_to: Option<String>, embeds: Vec<crate::model::Embed>) -> Result<Message, SendError> {
-        if text.trim().is_empty() {
+        self.send_full(conv, text, reply_to, embeds, vec![])
+    }
+
+    /// `send_with` and file references (`share` makes them).
+    pub(crate) fn send_full(&self, conv: &str, text: &str, reply_to: Option<String>, embeds: Vec<crate::model::Embed>, files: Vec<crate::model::FileRef>) -> Result<Message, SendError> {
+        if text.trim().is_empty() && files.is_empty() {
             return Err(SendError::Empty);
         }
         if text.len() > MAX_TEXT {
@@ -302,7 +343,10 @@ impl Engine {
             }
         };
         let now = (self.now)();
-        let msg = self.me.write_with(conv, &self.name.lock().unwrap(), now, text, reply_to, embeds);
+        let mut msg = self.me.write_with(conv, &self.name.lock().unwrap(), now, text, reply_to, embeds);
+        if !files.is_empty() {
+            msg = self.me.write_files(msg, files);
+        }
         if msg.verify().is_err() {
             return Err(SendError::TooBig);
         }
@@ -335,16 +379,25 @@ impl Engine {
         }
         let Ok(f) = serde_json::from_str::<Frame>(text) else { return };
         let now = (self.now)();
-        let (mut out, mut events) = (vec![], vec![]);
+        let (mut out, mut events, mut later) = (vec![], vec![], vec![]);
         {
             let mut i = self.inner.lock().unwrap();
             self.ensure_peer(&mut i, peer, &mut out);
-            self.handle(&mut i, peer, f, now, &mut out, &mut events);
+            self.handle(&mut i, peer, f, now, &mut out, &mut events, &mut later);
         }
         self.flush(out, events);
+        for l in later {
+            match l {
+                Later::Fget(p, key, file, xfer, offset) => self.on_fget(p, &key, &file, xfer, offset),
+                Later::Fstop(p, xfer) => self.on_fstop(p, xfer),
+                Later::Ferr(p, xfer, why) => self.on_ferr(p, xfer, &why),
+                Later::PeerBack(key) => self.files_peer_back(&key),
+            }
+        }
     }
 
-    fn handle(&self, i: &mut Inner, peer: PeerId, f: Frame, now: i64, out: &mut Vec<(PeerId, String)>, events: &mut Vec<Event>) {
+    #[allow(clippy::too_many_arguments)]
+    fn handle(&self, i: &mut Inner, peer: PeerId, f: Frame, now: i64, out: &mut Vec<(PeerId, String)>, events: &mut Vec<Event>, later: &mut Vec<Later>) {
         let p = i.peers.get_mut(&peer).expect("ensured");
         if let Frame::Hello { key, name, nonce } = f {
             if key.len() != 64 || nonce.len() > 64 || key == self.my_key {
@@ -367,6 +420,7 @@ impl Engine {
             }
             p.proven = true;
             events.push(Event::Peer { peer, key: key.clone(), name: p.name.clone() });
+            later.push(Later::PeerBack(key.clone()));
             self.haves(i, peer, &key, now, false, out);
             return;
         }
@@ -457,6 +511,9 @@ impl Engine {
                     }
                 }
             }
+            Frame::Fget { file, xfer, offset } => later.push(Later::Fget(peer, key, file, xfer, offset)),
+            Frame::Fstop { xfer } => later.push(Later::Fstop(peer, xfer)),
+            Frame::Ferr { xfer, why } => later.push(Later::Ferr(peer, xfer, why)),
             Frame::Hello { .. } | Frame::Proof { .. } => {}
         }
     }

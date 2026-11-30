@@ -70,6 +70,11 @@ impl Link {
 type OnText = Arc<dyn Fn(PeerId, String) + Send + Sync>;
 /// A link opened (true: its chat channel) or closed (false).
 type OnLink = Arc<dyn Fn(PeerId, bool) + Send + Sync>;
+/// Binary data on a link's files channel.
+type OnData = Arc<dyn Fn(PeerId, Vec<u8>) + Send + Sync>;
+/// A data channel message's most bytes (128 KB and more are dropped without a word: zond
+/// 2026-11-28).
+pub const MAX_DATA: usize = 64 * 1024;
 
 pub struct ChatLinks {
     me: PeerId,
@@ -82,6 +87,7 @@ pub struct ChatLinks {
     pinned: Mutex<HashMap<PeerId, (Pinned, Instant)>>,
     on_text: Arc<Mutex<Option<OnText>>>,
     on_link: Arc<Mutex<Option<OnLink>>>,
+    on_data: Arc<Mutex<Option<OnData>>>,
     stopped: AtomicBool,
     me_weak: std::sync::OnceLock<Weak<ChatLinks>>,
 }
@@ -108,7 +114,7 @@ fn no_reconnect() -> bool {
 impl ChatLinks {
     pub fn new(me: PeerId, ice: IceConfig, puncher: Arc<Puncher>, out: impl Fn(PeerId) -> Arc<dyn Outbox> + Send + Sync + 'static) -> Arc<Self> {
         let _ = epoch();
-        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), stopped: AtomicBool::new(false), me_weak: Default::default() });
+        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), on_data: Arc::default(), stopped: AtomicBool::new(false), me_weak: Default::default() });
         let _ = c.me_weak.set(Arc::downgrade(&c));
         // The other side started punching for our link (its failure came first): join in.
         let weak = Arc::downgrade(&c);
@@ -138,6 +144,34 @@ impl ChatLinks {
     /// Application text from members (not keepalives).
     pub fn on_text(&self, f: impl Fn(PeerId, String) + Send + Sync + 'static) {
         *self.on_text.lock().unwrap() = Some(Arc::new(f));
+    }
+
+    /// Binary data from members' files channels.
+    pub fn on_data(&self, f: impl Fn(PeerId, Vec<u8>) + Send + Sync + 'static) {
+        *self.on_data.lock().unwrap() = Some(Arc::new(f));
+    }
+
+    fn files_channel(&self, id: PeerId) -> Option<WebRTCDataChannel> {
+        let links = self.links.lock().unwrap();
+        let l = links.get(&id)?;
+        let ch = l.files.lock().unwrap().clone()?;
+        (ch.ready_state() == WebRTCDataChannelState::Open).then_some(ch)
+    }
+
+    /// Sends `data` (at most `MAX_DATA` bytes) on the files channel with `id`; false when it is
+    /// not open.
+    pub fn send_data(&self, id: PeerId, data: Vec<u8>) -> bool {
+        if data.len() > MAX_DATA {
+            return false;
+        }
+        let Some(ch) = self.files_channel(id) else { return false };
+        ch.emit_by_name::<()>("send-data", &[&Some(gst::glib::Bytes::from_owned(data))]);
+        true
+    }
+
+    /// How many bytes wait to go out on the files channel with `id`; None when it is not open.
+    pub fn buffered(&self, id: PeerId) -> Option<u64> {
+        self.files_channel(id).map(|ch| ch.property::<u64>("buffered-amount"))
     }
 
     /// Links opening (their chat channel) and closing.
@@ -362,7 +396,7 @@ impl ChatLinks {
                 }
             });
         }
-        let hooks = Hooks { id, chat: link.chat.clone(), files: link.files.clone(), heard: link.heard.clone(), was_open: link.was_open.clone(), on_text: self.on_text.clone(), on_link: self.on_link.clone() };
+        let hooks = Hooks { id, chat: link.chat.clone(), files: link.files.clone(), heard: link.heard.clone(), was_open: link.was_open.clone(), on_text: self.on_text.clone(), on_link: self.on_link.clone(), on_data: self.on_data.clone() };
         {
             let h = hooks.clone();
             webrtc.connect("on-data-channel", false, move |v| {
@@ -509,6 +543,7 @@ struct Hooks {
     was_open: Arc<AtomicBool>,
     on_text: Arc<Mutex<Option<OnText>>>,
     on_link: Arc<Mutex<Option<OnLink>>>,
+    on_data: Arc<Mutex<Option<OnData>>>,
 }
 
 impl Hooks {
@@ -548,7 +583,20 @@ impl Hooks {
                     self.opened();
                 }
             }
-            Some("files") => *self.files.lock().unwrap() = Some(ch),
+            Some("files") => {
+                let (heard, on_data, id) = (self.heard.clone(), self.on_data.clone(), self.id);
+                ch.connect("on-message-data", false, move |v| {
+                    // Data counts as hearing the other side too (a big download keeps it busy).
+                    *heard.lock().unwrap() = Instant::now();
+                    if let Ok(Some(b)) = v[1].get::<Option<gst::glib::Bytes>>() {
+                        if let Some(f) = on_data.lock().unwrap().clone() {
+                            f(id, b.to_vec());
+                        }
+                    }
+                    None
+                });
+                *self.files.lock().unwrap() = Some(ch);
+            }
             _ => {}
         }
     }

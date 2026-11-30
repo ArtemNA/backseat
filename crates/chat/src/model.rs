@@ -113,6 +113,10 @@ impl Message {
         if self.text.len() > MAX_TEXT || self.name.chars().count() > MAX_NAME || self.files.len() > MAX_FILES || self.nonce.len() > 64 || self.embeds.len() > MAX_EMBEDS || !self.embeds.iter().all(Embed::in_bounds) {
             return Err("too big");
         }
+        // A file's owner is who shares it (nobody passes another's files off as theirs).
+        if self.files.iter().any(|f| f.owner != self.author || f.file_id.len() != 32 || f.size > (1 << 50)) {
+            return Err("bad file");
+        }
         let body = self.body();
         if Self::id_of(&body) != self.id {
             return Err("id does not match");
@@ -198,6 +202,15 @@ impl Identity {
     pub fn write_with(&self, conv: &str, name: &str, ts: i64, text: &str, reply_to: Option<String>, embeds: Vec<Embed>) -> Message {
         let mut m = self.write(conv, name, ts, text, reply_to, vec![]);
         m.embeds = embeds;
+        let body = m.body();
+        m.id = Message::id_of(&body);
+        m.sig = self.sign(&body);
+        m
+    }
+
+    /// `m` with files, signed again.
+    pub fn write_files(&self, mut m: Message, files: Vec<FileRef>) -> Message {
+        m.files = files;
         let body = m.body();
         m.id = Message::id_of(&body);
         m.sig = self.sign(&body);

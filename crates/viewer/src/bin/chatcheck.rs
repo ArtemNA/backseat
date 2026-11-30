@@ -13,9 +13,11 @@ use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: chatcheck --server ws://HOST:PORT/ws [--room NAME] [--name NAME] [--stun stun://HOST:PORT|none] [--seconds 30] [--leave-after 0] [--db PATH --key PATH [--script \"T:room:TEXT;T:dm:NAME:TEXT\"]]";
 
-/// One scripted send: at `at` s, to the room (`to` None) or privately to the member named.
+/// One scripted step at `at` s: a text to the room (`to` None) or privately to the member
+/// named; `kind` "share" (text: a file's path) or "getall" (download every file seen).
 struct Step {
     at: u64,
+    kind: &'static str,
     to: Option<String>,
     text: String,
     done: bool,
@@ -27,10 +29,12 @@ fn parse_script(s: &str) -> Vec<Step> {
             let mut p = x.splitn(3, ':');
             let at = p.next()?.trim().parse().ok()?;
             match p.next()? {
-                "room" => Some(Step { at, to: None, text: p.next()?.into(), done: false }),
+                "room" => Some(Step { at, kind: "text", to: None, text: p.next()?.into(), done: false }),
+                "share" => Some(Step { at, kind: "share", to: None, text: p.next()?.into(), done: false }),
+                "getall" => Some(Step { at, kind: "getall", to: None, text: String::new(), done: false }),
                 "dm" => {
                     let (name, text) = p.next()?.split_once(':')?;
-                    Some(Step { at, to: Some(name.into()), text: text.into(), done: false })
+                    Some(Step { at, kind: "text", to: Some(name.into()), text: text.into(), done: false })
                 }
                 _ => None,
             }
@@ -43,7 +47,7 @@ fn main() {
     let (mut server, mut room, mut name) = (None::<String>, "default".to_string(), "chat".to_string());
     let mut ice = IceConfig::default();
     let (mut seconds, mut leave_after) = (30u64, 0u64);
-    let (mut db, mut key, mut script) = (None::<String>, None::<String>, String::new());
+    let (mut db, mut key, mut script, mut downloads) = (None::<String>, None::<String>, String::new(), None::<String>);
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < argv.len() {
@@ -58,6 +62,7 @@ fn main() {
             "--db" => db = Some(val),
             "--key" => key = Some(val),
             "--script" => script = val,
+            "--downloads" => downloads = Some(val),
             _ => {
                 eprintln!("{USAGE}");
                 std::process::exit(2);
@@ -103,6 +108,18 @@ fn main() {
                     chat::Event::Delivered { id, count } => println!("chatdelivered {id} {count}"),
                     chat::Event::Peer { peer, name, .. } => println!("chatpeer {peer} {name}"),
                     chat::Event::PeerGone { peer } => println!("chatpeergone {peer}"),
+                    chat::Event::File { file_id, state } => match state {
+                        chat::FileState::Done { path } => println!("chatfile {} done {}", &file_id[..8], path.display()),
+                        chat::FileState::Failed { why } => println!("chatfile {} failed {why}", &file_id[..8]),
+                        chat::FileState::Waiting { received } => println!("chatfile {} waiting {received}", &file_id[..8]),
+                        chat::FileState::Downloading { received, size, bps } => println!("chatfile {} at {received} of {size} ({} MB/s)", &file_id[..8], bps / 1_000_000),
+                        chat::FileState::Remote => {}
+                    },
+                    chat::Event::Upload { file_id, peer, sent, size } => {
+                        if sent == size {
+                            println!("chatupload {} to {peer} done {size}", &file_id[..8]);
+                        }
+                    }
                 },
             ));
             println!("chatcheck: chat as {}", &e.my_key()[..12]);
@@ -116,6 +133,24 @@ fn main() {
                     }
                 }
             });
+            if let Some(d) = &downloads {
+                struct L(Weak<media::chat::ChatLinks>);
+                impl chat::DataLink for L {
+                    fn send_data(&self, peer: u64, data: Vec<u8>) -> bool {
+                        self.0.upgrade().is_some_and(|l| l.send_data(peer, data))
+                    }
+                    fn buffered(&self, peer: u64) -> Option<u64> {
+                        self.0.upgrade()?.buffered(peer)
+                    }
+                }
+                e.attach_files(Arc::new(L(Arc::downgrade(&chat))), d.into());
+                let w = Arc::downgrade(&e);
+                chat.on_data(move |peer, data| {
+                    if let Some(e) = w.upgrade() {
+                        e.on_data(peer, &data);
+                    }
+                });
+            }
             Some(e)
         }
         _ => None,
@@ -141,6 +176,26 @@ fn main() {
             e.tick();
             for st in steps.iter_mut().filter(|st| !st.done && el.as_secs() >= st.at) {
                 st.done = true;
+                if st.kind == "share" {
+                    // Hashing a big file takes a while: off this loop.
+                    let (e2, path) = (e.clone(), st.text.clone());
+                    std::thread::spawn(move || match e2.share(e2.room(), "", &[path.clone().into()]) {
+                        Ok(m) => println!("chatshared {} {} {path}", &m.files[0].file_id[..8], m.files[0].size),
+                        Err(err) => println!("chatshared err:{err:?} {path}"),
+                    });
+                    continue;
+                }
+                if st.kind == "getall" {
+                    for m in e.history(e.room(), None, 1000) {
+                        for f in m.files {
+                            match e.download(&f.file_id) {
+                                Ok(()) => println!("chatget {} {}", &f.file_id[..8], f.name),
+                                Err(err) => println!("chatget err {err}"),
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let conv = match &st.to {
                     None => e.room().to_string(),
                     Some(who) => match e.peers().into_iter().find(|(_, _, n)| n == who) {
