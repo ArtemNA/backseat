@@ -2,6 +2,14 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.2.29-beta.1
+
+- **A stream's sound no longer wheezes when the network holds packets.** On Wi-Fi, packets sometimes come in a burst after a pause of 0.1-0.3 s. The sound then broke up into bits for a moment (half of each syllable, then silence). Now the pause is one short gap and the sound goes on clean. In our test, a hold of 84-308 ms gave 1-8 breaks before; now it gives none.
+- **The stream's sound delay does not grow.** When the sender's clock runs a little fast, the extra is played out a few percent faster (the pitch stays the same) instead of piling up or being cut out. Only after a long drop (over 0.6 s behind) is the rest cut in one go. The cost: on a clean connection the stream's sound comes about 25 ms later than before.
+- **Wi-Fi asks Windows for low latency.** While you stream, watch or talk in voice, Backseat turns on Windows' media streaming mode on a connected Wi-Fi adapter: fewer background scans that hold packets for a moment. It goes off when you stop. It is not tested on Wi-Fi yet; the log says whether Windows took it.
+- **A short hold on the way no longer pauses the video.** When the delay is already falling by itself, the stream does not stop to catch up, so the picture does not freeze longer than the hold itself.
+- **More in the log for sound that hiccups.** Each hold on the way, the speakers' format, sound output breaks a minute, the network adapter and Wi-Fi link, and every program's sound sessions.
+
 ## 0.2.28
 
 - **Switching rooms is instant.** Every room in your list stays connected in the background, not only the one you watch, stream or talk in, so opening another room and coming back no longer joins again: the people, the streams and the stats are there at once. Before, going back to a room you only looked at took a few seconds, and the window showed the old room meanwhile.
