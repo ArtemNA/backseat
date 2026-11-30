@@ -1270,7 +1270,7 @@ impl Render for Shell {
                     .child(self.rail(cx))
                     .child(self.side(cx))
                     .child(if self.snap.connected && !self.joining { self.render_room(cx) } else { self.main().into_any_element() })
-                    .when(self.snap.connected && !self.joining && self.snap.direct.is_none() && self.chat.open && core::chats::enabled(), |d| d.child(self.render_chat(window, cx))),
+                    .when(self.snap.connected && !self.joining && self.chat.open && core::chats::enabled(), |d| d.child(self.render_chat(window, cx))),
             )
             .children(menu)
             .children(voice_menu)

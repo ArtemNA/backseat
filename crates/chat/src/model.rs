@@ -154,6 +154,11 @@ pub fn dm_keys(conv: &str) -> Option<(&str, &str)> {
     (a.len() == 64 && b.len() == 64).then_some((a, b))
 }
 
+/// 16 random hex digits.
+pub fn random_id() -> String {
+    random_hex(8)
+}
+
 pub(crate) fn random_hex(n: usize) -> String {
     let mut b = vec![0u8; n];
     getrandom::getrandom(&mut b).expect("system random");

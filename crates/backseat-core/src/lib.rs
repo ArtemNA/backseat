@@ -1046,6 +1046,7 @@ fn snapshot_with(app: &App, take: bool) -> Snapshot {
 fn install_direct(app: &Arc<App>, control: Arc<media::direct::Control>, name: &str, other: &str, inviter: bool) -> Result<(), String> {
     let c = control.clone();
     let (s, events) = Session::direct(control, name, other, inviter)?;
+    chats::attach(&s, name);
     *app.session.lock().unwrap() = Some(s.clone());
     let mine = Arc::downgrade(&s);
     app.sampler.attach(s);

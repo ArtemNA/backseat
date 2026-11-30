@@ -118,7 +118,15 @@ impl Shell {
             p.stick = true;
             p.images.clear();
         }
-        let visible = p.open && self.snap.connected && self.snap.direct.is_none();
+        let visible = p.open && self.snap.connected;
+        // A direct connection: its chat is the private one with the other person.
+        if self.snap.direct.is_some() && p.conv.is_none() {
+            if let Some(dm) = p.peers.first().and_then(|(_, k, _)| chats::chat_dm(k)) {
+                p.conv = Some(dm);
+                p.stick = true;
+                p.seen = u64::MAX;
+            }
+        }
         chats::chat_viewing(visible.then(|| (room.clone(), p.current())));
         if gen == p.seen && !room_changed {
             return;
@@ -294,7 +302,8 @@ impl Shell {
             let label = if c.key.is_some() { c.name.clone() } else { format!("# {}", t("chat.room")) };
             tabs.push(((c.conv != room_conv).then(|| c.conv.clone()), label, c.unread, c.online || c.key.is_none()));
         }
-        if tabs.is_empty() {
+        // (A direct connection has no room chat: only the private one.)
+        if tabs.is_empty() && self.snap.direct.is_none() {
             tabs.push((None, format!("# {}", t("chat.room")), 0, true));
         }
         for (_, key, name) in &p.peers {

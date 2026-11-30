@@ -782,10 +782,12 @@ impl Session {
         self.client.send(ClientMsg::Leave);
     }
 
-    /// Starts the chat links with every other member (and with each who comes later). Not
-    /// in a direct session (a later step). Once; later calls return the same links.
+    /// Starts the chat links with every other member (and with each who comes later); in a
+    /// direct session, with the other person (its messages go over the direct connection).
+    /// Once; later calls return the same links. STREAMER_DEBUG_NO_DIRECT_CHAT: none in a direct
+    /// session, as before (the spoiled variant).
     pub fn start_chat(&self, ice: crate::config::IceConfig) -> Option<Arc<crate::chat::ChatLinks>> {
-        if self.direct {
+        if self.direct && std::env::var_os("STREAMER_DEBUG_NO_DIRECT_CHAT").is_some() {
             return None;
         }
         let mut new = false;

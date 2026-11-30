@@ -81,6 +81,10 @@ pub fn attach(s: &Arc<Session>, name: &str) {
     };
     let Some(links) = s.start_chat(media::config::IceConfig::default()) else { return };
     let room = s.room.clone();
+    // A direct connection has no room: its chat is the private one with the other person
+    // (kept by both keys, so it is there again with the same person next time). Its own
+    // "room" chat is one of its own, never shown.
+    let room_conv = if s.direct { chat::room_conv(&format!("direct-{}", chat::model::random_id())) } else { chat::room_conv(&room) };
     let weak_links = Arc::downgrade(&links);
     let my = id.public();
     let ev_room = room.clone();
@@ -89,7 +93,7 @@ pub fn attach(s: &Arc<Session>, name: &str) {
         Engine::new(
         id.clone(),
         name,
-        chat::room_conv(&room),
+        room_conv,
         Box::new(store),
         move |to, f| {
             if let Some(l) = weak_links.upgrade() {
@@ -248,7 +252,9 @@ pub fn chat_convs(room: &str) -> Vec<ChatConv> {
     let st = state().lock().unwrap();
     let unread = |c: &str| st.unread.get(&(room.to_string(), c.to_string())).copied().unwrap_or(0);
     let room_conv = e.room().to_string();
-    let mut out = vec![ChatConv { conv: room_conv.clone(), name: String::new(), key: None, unread: unread(&room_conv), online: !peers.is_empty() }];
+    // A direct connection: only the private chat with the other person (and those before).
+    let direct = room_conv.starts_with("room:direct-");
+    let mut out = if direct { vec![] } else { vec![ChatConv { conv: room_conv.clone(), name: String::new(), key: None, unread: unread(&room_conv), online: !peers.is_empty() }] };
     let mut seen = std::collections::HashSet::new();
     for c in e.history_convs() {
         if let Some((a, b)) = chat::dm_keys(&c) {
