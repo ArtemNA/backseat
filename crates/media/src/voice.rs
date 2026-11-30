@@ -572,13 +572,15 @@ impl Voice {
         if let (Some(_), Ok(mode)) = (cfg.test_tone, std::env::var("STREAMER_DEBUG_VOICE_TONE_PULSE")) {
             let (n, noise) = (std::sync::atomic::AtomicU64::new(0), mode == "noise");
             let seed = std::sync::atomic::AtomicU32::new(12345);
+            // "short": 1.8 s of tone and a 0.2 s pause.
+            let (period, on) = if mode == "short" { (200, 180) } else { (150, 100) };
             inp[3].static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                 // 480 samples a buffer: 150 buffers = 1.5 s, the last 50 a pause.
                 let k = n.fetch_add(1, Ordering::Relaxed);
-                if k % 150 == 0 {
+                if k % period == 0 {
                     eprintln!("voice test: tone starts at {} ns", gst::SystemClock::obtain().time().nseconds());
                 }
-                if k % 150 >= 100 {
+                if k % period >= on {
                     if let Some(b) = info.buffer_mut() {
                         if let Ok(mut m) = b.make_mut().map_writable() {
                             for c in m.as_mut_slice().chunks_exact_mut(2) {
@@ -1074,7 +1076,40 @@ impl Voice {
         let pay = make("rtpopuspay")?;
         pay.set_property("pt", VOICE_PT);
         self.pipeline.add_many([&webrtc, &queue, &pay]).map_err(|e| e.to_string())?;
-        gst::Element::link_many([&queue, &pay, &webrtc]).map_err(|e| e.to_string())?;
+        // Tests only: STREAMER_DEBUG_VOICE_SEND_HOLD="SECS MS[;SECS MS...]": that many seconds
+        // after the first packet, packets to a peer are held MS ms and then go at once, in order
+        // (a Wi-Fi upload that retransmits).
+        let hold_q = std::env::var("STREAMER_DEBUG_VOICE_SEND_HOLD").ok().map(|spec| {
+            let mut plan: Vec<(f64, u64)> = spec.split(';').filter_map(|x| {
+                let mut p = x.split_whitespace();
+                Some((p.next()?.parse().ok()?, p.next()?.parse().ok()?))
+            }).collect();
+            plan.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let q = gst::ElementFactory::make("queue").property("max-size-buffers", 0u32).property("max-size-bytes", 0u32).property("max-size-time", 5_000_000_000u64).build().unwrap();
+            let state = Mutex::new((None::<Instant>, plan.into_iter().collect::<std::collections::VecDeque<_>>()));
+            q.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                let mut st = state.lock().unwrap();
+                let t0 = *st.0.get_or_insert_with(Instant::now);
+                if let Some(&(at, ms)) = st.1.front() {
+                    if t0.elapsed().as_secs_f64() >= at {
+                        st.1.pop_front();
+                        drop(st);
+                        eprintln!("voice test: holding packets {ms} ms");
+                        std::thread::sleep(Duration::from_millis(ms));
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+            q
+        });
+        match &hold_q {
+            Some(h) => {
+                self.pipeline.add(h).map_err(|e| e.to_string())?;
+                gst::Element::link_many([&queue, &pay, h, &webrtc]).map_err(|e| e.to_string())?;
+                h.sync_state_with_parent().map_err(|e| e.to_string())?;
+            }
+            None => gst::Element::link_many([&queue, &pay, &webrtc]).map_err(|e| e.to_string())?,
+        }
         // The format up front: webrtcbin offers only once it knows what the pad carries, and
         // waiting for the first sound lost the offer now and then (a microphone that is slow
         // to open, the echo bot's delay): the two sides never connected.
@@ -1084,7 +1119,8 @@ impl Voice {
             .field("clock-rate", 48000i32)
             .field("payload", VOICE_PT as i32)
             .build();
-        if let Some(t) = pay.static_pad("src").and_then(|p| p.peer()).and_then(|p| p.property::<Option<gst_webrtc::WebRTCRTPTransceiver>>("transceiver")) {
+        let into_webrtc = hold_q.as_ref().and_then(|h| h.static_pad("src")).or_else(|| pay.static_pad("src"));
+        if let Some(t) = into_webrtc.and_then(|p| p.peer()).and_then(|p| p.property::<Option<gst_webrtc::WebRTCRTPTransceiver>>("transceiver")) {
             t.set_property("codec-preferences", &rtp_caps);
         }
         for e in [&webrtc, &pay, &queue] {
@@ -1443,6 +1479,9 @@ fn mean_square_s16(b: &[u8]) -> f64 {
 /// dropped three pieces a second with nothing to catch up: a crackle.)
 struct Drain {
     draining: bool,
+    /// Holds seen on the way (sound that stopped coming for a while, then came at once), with
+    /// when: the cushion follows them (`target`).
+    holds: std::collections::VecDeque<(Instant, u64)>,
     /// The last sample of the last piece let through.
     last: i16,
     /// The quietest piece of each of the last six half seconds: the pauses' noise floor.
@@ -1459,6 +1498,12 @@ impl Drain {
     const HIGH_MS: u64 = 150;
     const LOW_MS: u64 = 100;
     const FORCE_MS: u64 = 300;
+    /// The cushion grows up to this for a network that holds sound back often (a Wi-Fi
+    /// upload: holds of 150-370 ms several times a minute, 2026-11-30), and comes back to
+    /// `LOW_MS` once such holds stop for `WINDOW`.
+    const CAP_MS: u64 = 300;
+    /// Sound that stopped coming for longer than this was held on the way (pieces are 20 ms).
+    const HOLD_MS: u64 = 60;
     /// A pause is quieter than this (mean square of S16, about -45 dBFS)...
     const QUIET: f64 = 3.2e-5;
     /// ...or than twice the pauses' noise floor, up to about -35 dBFS (a noisy microphone,
@@ -1466,7 +1511,36 @@ impl Drain {
     const QUIET_MAX: f64 = 3.2e-4;
 
     fn new() -> Self {
-        Self { draining: false, last: 0, floors: [f64::MAX; 6], block: (0, 0), fade: false }
+        Self { draining: false, holds: Default::default(), last: 0, floors: [f64::MAX; 6], block: (0, 0), fade: false }
+    }
+
+    /// How long holds are remembered. STREAMER_DEBUG_VOICE_HOLD_WINDOW_SECS: another (tests).
+    fn window() -> Duration {
+        static W: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+        *W.get_or_init(|| Duration::from_secs(std::env::var("STREAMER_DEBUG_VOICE_HOLD_WINDOW_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(120)))
+    }
+
+    /// Sound came after `gap_ms` with none: a hold on the way, when long enough.
+    fn note_gap(&mut self, gap_ms: u64) {
+        if gap_ms > Self::HOLD_MS {
+            self.holds.push_back((Instant::now(), gap_ms));
+        }
+    }
+
+    /// The cushion to keep: the second longest hold of the last `window` (one odd hold does not
+    /// raise it; two do) and 20 ms, between `LOW_MS` and `CAP_MS`. STREAMER_DEBUG_VOICE_FIXED_CUSHION:
+    /// always `LOW_MS` (the old way, the spoiled variant).
+    fn target(&mut self) -> u64 {
+        while self.holds.front().is_some_and(|(t, _)| t.elapsed() > Self::window()) {
+            self.holds.pop_front();
+        }
+        static FIXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *FIXED.get_or_init(|| std::env::var_os("STREAMER_DEBUG_VOICE_FIXED_CUSHION").is_some()) {
+            return Self::LOW_MS;
+        }
+        let mut v: Vec<u64> = self.holds.iter().map(|h| h.1).collect();
+        v.sort_unstable_by(|a, b| b.cmp(a));
+        v.get(1).map_or(Self::LOW_MS, |h| (h + 20).clamp(Self::LOW_MS, Self::CAP_MS))
     }
 
     /// Whether a piece this loud counts as a pause. STREAMER_DEBUG_VOICE_DRAIN_ANY: every piece
@@ -1486,13 +1560,15 @@ impl Drain {
         let (b, n) = self.block;
         self.floors[b] = if n == 0 { ms2 } else { self.floors[b].min(ms2) };
         self.block = if n + 1 >= 25 { ((b + 1) % 6, 0) } else { (b, n + 1) };
-        if level_ms > Self::HIGH_MS {
+        let low = self.target();
+        let (high, force) = (low + (Self::HIGH_MS - Self::LOW_MS), Self::FORCE_MS.max(low + 200));
+        if level_ms > high {
             self.draining = true;
-        } else if level_ms < Self::LOW_MS {
+        } else if level_ms < low {
             self.draining = false;
         }
         let quiet = self.quiet(ms2);
-        let forced = level_ms > Self::FORCE_MS;
+        let forced = level_ms > force;
         let drop = self.draining && (quiet || forced);
         // STREAMER_DEBUG_VOICE_NO_FADE: no crossfade after a drop (spoiled: a splice clicks).
         static NO_FADE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1548,7 +1624,21 @@ fn receive(pipeline: &gst::Pipeline, mixer: &gst::Element, pad: &gst::Pad, id: P
         // (least wait, most wait, since, quiet pieces dropped, loud pieces dropped)
         let wait = Mutex::new((u64::MAX, 0u64, Instant::now(), 0u64, 0u64));
         // STREAMER_DEBUG_VOICE_NO_DRAIN: nothing dropped (the spoiled variant: the wait grows).
-        let drain = std::env::var_os("STREAMER_DEBUG_VOICE_NO_DRAIN").is_none().then(|| Mutex::new(Drain::new()));
+        let drain = std::env::var_os("STREAMER_DEBUG_VOICE_NO_DRAIN").is_none().then(|| Arc::new(Mutex::new(Drain::new())));
+        // Holds on the way: sound arriving at the queue after a while with none.
+        if let Some(d) = drain.clone() {
+            let last_in: Mutex<Option<Instant>> = Mutex::new(None);
+            wait_q.static_pad("sink").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                let now = Instant::now();
+                if let Some(prev) = last_in.lock().unwrap().replace(now) {
+                    d.lock().unwrap().note_gap(now.duration_since(prev).as_millis() as u64);
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
+        // What the mixer missed: sound that went into it later than the last piece ended (the
+        // queue ran dry), its gaps and their sum, logged with the wait.
+        let missing: Mutex<(Option<gst::ClockTime>, u64, u64)> = Mutex::new((None, 0, 0));
         // Tests only: STREAMER_DEBUG_VOICE_ONSETS: logs when a sound starts after a pause on its
         // way into the mixer (system clock), to measure mouth-to-mixer delay against the
         // sender's "tone starts" lines.
@@ -1566,6 +1656,7 @@ fn receive(pipeline: &gst::Pipeline, mixer: &gst::Element, pad: &gst::Pad, id: P
                         .map(|q| (q.property::<u64>("current-level-time") / 1_000_000).min(q.property::<u32>("current-level-buffers") as u64 * piece))
                         .unwrap_or(0);
                     let ms2 = b.map_readable().map(|m| mean_square_s16(m.as_slice())).unwrap_or(1.0);
+                    let cushion = drain.as_ref().map(|d| d.lock().unwrap().target()).unwrap_or(Drain::LOW_MS);
                     let (dropped, quiet, fade) = match drain.as_ref() {
                         Some(d) => {
                             let mut d = d.lock().unwrap();
@@ -1590,12 +1681,32 @@ fn receive(pipeline: &gst::Pipeline, mixer: &gst::Element, pad: &gst::Pad, id: P
                             }
                         }
                         if w.2.elapsed() >= period {
-                            eprintln!("voice {id}: waited {}..{} ms before the mixer over the last {} s, {} pieces dropped to catch up ({} of them not quiet)", w.0, w.1, period.as_secs(), w.3 + w.4, w.4);
+                            let (n, gone) = {
+                                let mut m = missing.lock().unwrap();
+                                let r = (m.1, m.2);
+                                m.1 = 0;
+                                m.2 = 0;
+                                r
+                            };
+                            eprintln!("voice {id}: waited {}..{} ms before the mixer over the last {} s, {} pieces dropped to catch up ({} of them not quiet); {gone} ms of sound missing in {n} gaps; cushion {cushion} ms", w.0, w.1, period.as_secs(), w.3 + w.4, w.4);
                             *w = (u64::MAX, 0, Instant::now(), 0, 0);
                         }
                     }
                     if dropped {
                         return gst::PadProbeReturn::Drop;
+                    }
+                    {
+                        let mut m = missing.lock().unwrap();
+                        if let Some(end) = m.0 {
+                            let late = now.saturating_sub(end).mseconds();
+                            if late > 10 {
+                                m.1 += 1;
+                                m.2 += late;
+                            }
+                        }
+                        // Pieces can go in back to back: the sound supplied ends after the last
+                        // end, not after this piece alone.
+                        m.0 = Some(m.0.map_or(now, |e| e.max(now)) + b.duration().unwrap_or(gst::ClockTime::from_mseconds(20)));
                     }
                     if let Some(was_loud) = &onsets {
                         let loud = ms2 > 1e-3;
