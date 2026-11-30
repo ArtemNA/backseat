@@ -1194,7 +1194,13 @@ fn add_audio(
         c.extend(tail);
         c
     } else {
-        let mut c = vec![depay.clone(), decoder.clone(), make("audioconvert")?, volume];
+        let mut c = vec![depay.clone(), decoder.clone(), make("audioconvert")?];
+        // Waits before the speakers, stamped as it leaves (crate::playout), when played in
+        // time (with `audio_sync`, as on Windows) and not only measured.
+        if audio_sync && !debug_level && crate::playout::on() {
+            c.push(crate::playout::wait_queue(pipeline));
+        }
+        c.push(volume);
         // Tests only: STREAMER_DEBUG_STREAM_SINK_RATE=44100 resamples to that rate first, as
         // for speakers that run at it (the resampler's own timestamp tolerance then applies);
         // a shared-mode device takes only its own rate, so a second resampler goes back to it.
@@ -1212,6 +1218,37 @@ fn add_audio(
     }
     if let Some(s) = &own_sink {
         crate::diag::watch_output_format(s, "viewer: stream sound");
+        // Tests only: STREAMER_DEBUG_STREAM_LEAD_SECS=<n>: every n s, how far the timestamps of
+        // what reaches the speakers ran ahead of the pipeline's clock at most and at least (the
+        // sink plays a buffer at its timestamp plus the pipeline's latency): with the old path
+        // and with crate::playout alike, to compare the delay after the network.
+        if let Some(n) = std::env::var("STREAMER_DEBUG_STREAM_LEAD_SECS").ok().and_then(|v| v.parse::<u64>().ok()) {
+            let acc = Arc::new(Mutex::new((i64::MIN, i64::MAX)));
+            let (a2, pw) = (acc.clone(), pipeline.downgrade());
+            s.static_pad("sink").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                let (Some(p), Some(b)) = (pw.upgrade(), info.buffer()) else { return gst::PadProbeReturn::Ok };
+                if let (Some(c), Some(base), Some(pts)) = (p.clock(), p.base_time(), b.pts()) {
+                    if let Some(now) = c.time().checked_sub(base) {
+                        let lead = (pts.nseconds() as i64 - now.nseconds() as i64) / 1_000_000;
+                        let mut a = a2.lock().unwrap();
+                        *a = (a.0.max(lead), a.1.min(lead));
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+            let (sw, pl) = (s.downgrade(), pipeline.downgrade());
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(n));
+                if sw.upgrade().is_none() {
+                    return;
+                }
+                let lat = pl.upgrade().and_then(|p| p.latency()).map(|l| l.mseconds()).unwrap_or(0);
+                let a = std::mem::replace(&mut *acc.lock().unwrap(), (i64::MIN, i64::MAX));
+                if a.0 != i64::MIN {
+                    eprintln!("viewer: test: at the speakers, stamps ahead of the clock {}..{} ms, pipeline latency {lat} ms", a.1, a.0);
+                }
+            });
+        }
     }
     if let (Some(s), true) = (&own_sink, std::env::var_os("STREAMER_DEBUG_AUDIO_SINK_PROBE").is_some()) {
         debug_sink_probe(pipeline, &decoder, s);

@@ -1038,6 +1038,16 @@ impl Host {
             .map_err(|e| format!("video pipeline: {e}"))?
             .downcast::<gst::Pipeline>()
             .unwrap();
+        // Tests only: STREAMER_DEBUG_HOST_CLOCK_PPM=<n>: the pipeline's clock runs n parts per
+        // million fast (negative: slow), so live test sources make that much more (less) sound
+        // a second than the viewer's speakers play, as two computers' clocks do.
+        if let Some(ppm) = std::env::var("STREAMER_DEBUG_HOST_CLOCK_PPM").ok().and_then(|v| v.parse::<i64>().ok()).filter(|p| *p != 0) {
+            let c: gst::Clock = gst::glib::Object::new::<gst::SystemClock>().upcast();
+            let now = c.internal_time();
+            c.set_calibration(now, now, (1_000_000 + ppm) as u64, 1_000_000);
+            pipeline.use_clock(Some(&c));
+            eprintln!("host: test: the pipeline's clock runs {ppm} ppm off");
+        }
 
         if cfg.audio {
             let mk = |f: &str| gst::ElementFactory::make(f).build().map_err(|e| format!("{f}: {e}"));

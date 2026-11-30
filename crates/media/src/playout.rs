@@ -1,0 +1,288 @@
+//! A watched stream's sound on its way to the speakers, after the network: it waits in a queue
+//! that the speakers empty at their own pace, is stamped as it leaves, each piece right after
+//! the last (so the speakers see one even run of sound, whatever the network did to the
+//! timestamps; after running dry, from now), and the wait is kept
+//! small: when it stays over its target for a while (a network hold released at once, the
+//! sender's clock running fast) or grows past `HIGH_MS`, the surplus goes in one cut, joined over 5 ms, not to click.
+//!
+//! Why: with the stream's own timestamps, each hold on the way (a Wi-Fi link retransmitting,
+//! 80-310 ms) reset the jitter buffer, which then pulled the time back in small steps over the
+//! next second; the speakers took those as overlaps, and a resampler in front of them (speakers
+//! not at 48 kHz) as ~31 ms breaks, each one a cut: 4-8 cuts in half a second, the "wheeze".
+//! Here a hold is one gap (the queue runs dry) and at most one cut later. Never one 10 ms piece
+//! at a time while the wait is high: that is the wheeze again (KNOWLEDGE/av-glitches.md).
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gst::prelude::*;
+
+/// The wait kept in hand: what is left after a cut. Over `HIGH_MS` (a backlog after a hold or a
+/// drop), straight down to it. And when the wait never got under `TARGET_MS + SLACK_MS` for a
+/// whole `WINDOW` (the pile after a hold, a sender's clock running fast), the surplus goes too:
+/// a clean link keeps about `TARGET_MS`, not whatever piled up once.
+pub const TARGET_MS: u64 = 20;
+pub const HIGH_MS: u64 = 200;
+const SLACK_MS: u64 = 20;
+const WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+/// Run dry by more than this (now past where the last piece ended): the next piece starts at
+/// now, not right after the last one.
+const RESTART_MS: u64 = 20;
+/// How far ahead of its time a piece may go to the speakers (they need a little in hand).
+pub const LEAD_MS: u64 = 10;
+/// The queue's name in the viewer's pipeline.
+const NAME: &str = "swait";
+
+/// What to cut, from the wait in front of the speakers.
+#[derive(Debug)]
+pub struct Policy {
+    target: u64,
+    high: u64,
+    /// Cutting until the wait is down to this.
+    cutting_to: Option<u64>,
+    /// The least wait since `since` (the first piece, then each window's end).
+    least: u64,
+    since: Option<std::time::Instant>,
+}
+
+impl Policy {
+    pub fn new(target: u64, high: u64) -> Self {
+        Self { target, high, cutting_to: None, least: u64::MAX, since: None }
+    }
+
+    /// Whether to drop the piece now leaving, with `level_ms` waiting behind it, at `now`. A
+    /// cut takes every piece until the wait is down to its mark, in one go (the queue gives them
+    /// back to back while they are dropped: one cut, not many).
+    pub fn cut(&mut self, level_ms: u64, now: std::time::Instant) -> bool {
+        if let Some(to) = self.cutting_to {
+            if level_ms > to {
+                return true;
+            }
+            self.cutting_to = None;
+            self.least = u64::MAX;
+            self.since = Some(now);
+            return false;
+        }
+        if level_ms > self.high {
+            self.cutting_to = Some(self.target);
+            return true;
+        }
+        self.least = self.least.min(level_ms);
+        let since = *self.since.get_or_insert(now);
+        if now.duration_since(since) >= WINDOW {
+            let surplus = self.least.saturating_sub(self.target);
+            self.least = u64::MAX;
+            self.since = Some(now);
+            if surplus >= SLACK_MS {
+                self.cutting_to = Some(level_ms.saturating_sub(surplus));
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// The wait kept and the most it may reach, from STREAMER_STREAM_PLAYOUT="TARGET HIGH" (ms;
+/// tests and tuning), else the defaults.
+fn levels() -> (u64, u64) {
+    std::env::var("STREAMER_STREAM_PLAYOUT")
+        .ok()
+        .and_then(|v| {
+            let mut it = v.split_whitespace().filter_map(|x| x.parse::<u64>().ok());
+            let (a, b) = (it.next()?, it.next()?);
+            (a < b).then_some((a, b))
+        })
+        .unwrap_or((TARGET_MS, HIGH_MS))
+}
+
+/// Whether the stream's sound goes through the wait (off: STREAMER_DEBUG_STREAM_NO_PLAYOUT,
+/// the old way, for A/B and the spoiled run of the gates).
+pub fn on() -> bool {
+    std::env::var_os("STREAMER_DEBUG_STREAM_NO_PLAYOUT").is_none()
+}
+
+/// The queue the stream's sound waits in before the speakers; `pipeline` gives the clock it is
+/// stamped by. Put it after the decoder (S16 interleaved), before the volume.
+pub fn wait_queue(pipeline: &gst::Pipeline) -> gst::Element {
+    let q = gst::ElementFactory::make("queue")
+        .name(NAME)
+        .property("max-size-time", 2_000_000_000u64)
+        .property("max-size-buffers", 0u32)
+        .property("max-size-bytes", 0u32)
+        .build()
+        .unwrap();
+    let (target, high) = levels();
+    // Tests: STREAMER_DEBUG_STREAM_LEAD_MS, another lead; "off": no pacing (the spoiled variant).
+    let lead = std::env::var("STREAMER_DEBUG_STREAM_LEAD_MS").ok();
+    let lead_ms = match lead.as_deref() {
+        Some("off") => u64::MAX / 4_000_000,
+        Some(v) => v.parse().unwrap_or(LEAD_MS),
+        None => LEAD_MS,
+    };
+    let out = q.static_pad("src").unwrap();
+    let (pw, qw) = (pipeline.downgrade(), q.downgrade());
+    let policy = Mutex::new(Policy::new(target, high));
+    let no_cut = std::env::var_os("STREAMER_DEBUG_STREAM_NO_CUT").is_some();
+    // The last frame let through (per channel) and whether the next one fades in from it.
+    let join: Mutex<(Vec<i16>, bool)> = Mutex::new((Vec::new(), false));
+    // Where the last piece let through ended, in running time: the next one starts there, so
+    // the speakers (and a resampler before them) see one even run of sound; only after the
+    // queue ran dry (now past that end) does it start at now, one gap.
+    let end: Mutex<Option<gst::ClockTime>> = Mutex::new(None);
+    // Over the minute: least and most wait, cuts and the sound they took (ms).
+    // ... and how far the stamps ran ahead of the clock at most (ms): the sound's delay past the
+    // queue, which must not grow either.
+    let minute = Arc::new(Mutex::new((u64::MAX, 0u64, 0u32, 0u64, false, 0i64)));
+    let m2 = minute.clone();
+    out.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+        let Some(p) = pw.upgrade() else { return gst::PadProbeReturn::Ok };
+        let (Some(clock), Some(base)) = (p.clock(), p.base_time()) else { return gst::PadProbeReturn::Ok };
+        let Some(gst::PadProbeData::Buffer(ref mut b)) = info.data else { return gst::PadProbeReturn::Ok };
+        let Some(now) = clock.time().checked_sub(base) else { return gst::PadProbeReturn::Ok };
+        let piece = b.duration().map(|d| d.mseconds()).unwrap_or(10).max(1);
+        // The wait: the queue's span, but no more than its pieces hold (its timestamps jump
+        // with the network's holds).
+        let level = qw
+            .upgrade()
+            .map(|q| (q.property::<u64>("current-level-time") / 1_000_000).min(q.property::<u32>("current-level-buffers") as u64 * piece))
+            .unwrap_or(0);
+        // STREAMER_DEBUG_STREAM_NO_CUT: nothing is cut (the spoiled variant: the wait grows).
+        let cut = !no_cut && policy.lock().unwrap().cut(level, std::time::Instant::now());
+        {
+            let mut m = m2.lock().unwrap();
+            m.0 = m.0.min(level);
+            m.1 = m.1.max(level);
+            if cut {
+                if !m.4 {
+                    m.2 += 1;
+                }
+                m.3 += piece;
+            }
+            m.4 = cut;
+        }
+        let caps = pad.current_caps();
+        let st = caps.as_ref().and_then(|c| c.structure(0));
+        let channels = st.and_then(|s| s.get::<i32>("channels").ok()).unwrap_or(2).max(1) as usize;
+        // The join is written for 16-bit samples; any other format goes through as it is.
+        let s16 = st.and_then(|s| s.get::<&str>("format").ok()) == Some("S16LE");
+        let mut j = join.lock().unwrap();
+        if cut {
+            j.1 = true;
+            return gst::PadProbeReturn::Drop;
+        }
+        let b = b.make_mut();
+        if let (true, Ok(mut map)) = (s16, b.map_writable()) {
+            let s = map.as_mut_slice();
+            let frames = s.len() / 2 / channels;
+            // Joined over 5 ms (240 frames at 48 kHz) from the last frame before the cut.
+            if std::mem::take(&mut j.1) && j.0.len() == channels {
+                let n = frames.min(240);
+                for f in 0..n {
+                    for c in 0..channels {
+                        let i = (f * channels + c) * 2;
+                        let x = i16::from_le_bytes([s[i], s[i + 1]]) as f32;
+                        let from = j.0[c] as f32;
+                        let v = from + (x - from) * f as f32 / n as f32;
+                        s[i..i + 2].copy_from_slice(&(v as i16).to_le_bytes());
+                    }
+                }
+            }
+            if frames > 0 {
+                let at = (frames - 1) * channels * 2;
+                j.0 = (0..channels).map(|c| i16::from_le_bytes([s[at + c * 2], s[at + c * 2 + 1]])).collect();
+            }
+        }
+        let dur = b.duration().unwrap_or(gst::ClockTime::from_mseconds(piece));
+        let mut e = end.lock().unwrap();
+        let (pts, restart) = match *e {
+            Some(at) if now <= at + gst::ClockTime::from_mseconds(RESTART_MS) => (at, false),
+            _ => (now, true),
+        };
+        *e = Some(pts + dur);
+        // A break only where the run starts again (the speakers and a resampler realign at once
+        // there, not a second later); the network's own breaks are gone with its timestamps.
+        if restart {
+            b.set_flags(gst::BufferFlags::DISCONT);
+        } else {
+            b.unset_flags(gst::BufferFlags::DISCONT);
+        }
+        {
+            let mut m = m2.lock().unwrap();
+            m.5 = m.5.max((pts.nseconds() as i64 - now.nseconds() as i64) / 1_000_000);
+        }
+        b.set_pts(pts);
+        b.set_dts(gst::ClockTime::NONE);
+        drop(e);
+        drop(j);
+        // Not ahead of its time by more than LEAD_MS: the speakers' own buffer (a few hundred
+        // ms on Windows) would otherwise take the surplus and hold it out of the queue's sight,
+        // a delay that grew with a fast sender (425 ms in a minute at 1 %, 2026-11-30).
+        if pts > now + gst::ClockTime::from_mseconds(lead_ms) {
+            let at = base + pts - gst::ClockTime::from_mseconds(lead_ms);
+            let _ = clock.new_single_shot_id(at).wait();
+        }
+        gst::PadProbeReturn::Ok
+    });
+    let weak = q.downgrade();
+    let _ = std::thread::Builder::new().name("stream-wait".into()).spawn(move || {
+        // Tests: STREAMER_DEBUG_STREAM_WAIT_SECS, another period than a minute.
+        let period = std::env::var("STREAMER_DEBUG_STREAM_WAIT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60u64);
+        loop {
+            std::thread::sleep(Duration::from_secs(period));
+            if weak.upgrade().is_none() {
+                return;
+            }
+            let mut m = minute.lock().unwrap();
+            if m.0 != u64::MAX {
+                eprintln!(
+                    "viewer: stream sound waited {}..{} ms before the speakers over the last {period} s, {} cuts ({} ms of sound), stamps ahead of the clock by up to {} ms",
+                    if m.0 == u64::MAX { 0 } else { m.0 },
+                    m.1,
+                    m.2,
+                    m.3,
+                    m.5
+                );
+            }
+            *m = (u64::MAX, 0, 0, 0, m.4, 0);
+        }
+    });
+    eprintln!("viewer: stream sound waits before the speakers (keeps {target} ms, cuts over {high} ms)");
+    q
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Over HIGH: cut down to TARGET in one go.
+    #[test]
+    fn backlog_cut_to_target() {
+        let t = Instant::now();
+        let mut p = Policy::new(20, 200);
+        assert!(!p.cut(150, t), "under HIGH: nothing yet");
+        assert!(p.cut(250, t), "over HIGH: cut");
+        assert!(p.cut(100, t), "still cutting");
+        assert!(!p.cut(20, t), "at TARGET: stops");
+    }
+
+    /// A wait that stayed over TARGET + SLACK for a whole window: its surplus goes at once; a
+    /// wait that dipped near TARGET in the window: nothing goes.
+    #[test]
+    fn standing_surplus_trimmed_after_a_window() {
+        let t = Instant::now();
+        let mut p = Policy::new(20, 200);
+        for i in 0..50 {
+            assert!(!p.cut(70 + (i % 3), t + Duration::from_millis(i * 100)), "within the window: nothing");
+        }
+        assert!(p.cut(72, t + Duration::from_secs(5)), "after the window: the surplus (50 ms) goes");
+        assert!(p.cut(40, t + Duration::from_secs(5)), "until 50 ms less than when it began");
+        assert!(!p.cut(22, t + Duration::from_secs(5)), "done");
+        let mut q = Policy::new(20, 200);
+        for i in 0..50 {
+            let level = if i == 25 { 25 } else { 90 };
+            assert!(!q.cut(level, t + Duration::from_millis(i * 100)));
+        }
+        assert!(!q.cut(90, t + Duration::from_secs(5)), "it dipped to 25 in the window: under SLACK, kept");
+    }
+}
