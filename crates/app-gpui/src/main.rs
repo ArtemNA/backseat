@@ -4,6 +4,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod chat_ui;
 mod dialogs;
 mod i18n;
 mod join;
@@ -123,6 +124,8 @@ struct Shell {
     update_hidden: bool,
     /// Temporary rooms that ended while this app ran: never put back on the rail.
     ended: Vec<String>,
+    /// The room's chat column.
+    chat: chat_ui::ChatPanel,
 }
 
 /// One value of the state file.
@@ -168,7 +171,8 @@ impl Shell {
         let last = state.get("lastRoom").and_then(Room::from_json);
         let snap = core::snapshot(&core);
         let join = join::Join::new(window, cx);
-        let mut shell = Shell { core, snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, voice_menu: None, link_tip: None, volumes_for: vec![], ended: vec![] };
+        let chat = chat_ui::ChatPanel::new(window, cx);
+        let mut shell = Shell { core, snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, voice_menu: None, link_tip: None, volumes_for: vec![], ended: vec![], chat };
         voice_ui::apply_settings(&shell.core);
         shell.keep_rooms();
         // Streams start with the sound as it was last left (muted stays muted after a restart).
@@ -239,6 +243,10 @@ impl Shell {
                 if !s.snap.connected {
                     return;
                 }
+                // A chat message (or delivery) shows within a moment, not at the next second.
+                if core::chats::chat_gen() != s.chat_seen() {
+                    cx.notify();
+                }
                 let v = core::voice_view(&s.core);
                 if v != s.snap.voice {
                     s.snap.voice = v;
@@ -262,6 +270,7 @@ impl Shell {
         join::test_form(window, cx);
         room::test_click_watch(window, cx);
         room::test_quality(window, cx);
+        chat_ui::test_chat(window, cx);
         dialogs::test_dialogs(window, cx);
         dialogs::test_peek_change(window, cx);
         testing::test_form_more(window, cx);
@@ -350,6 +359,7 @@ impl Shell {
         }
         self.report();
         self.report_room();
+        self.report_chat();
         cx.notify();
     }
 
@@ -692,15 +702,19 @@ impl Shell {
 
     fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.current.clone();
+        let unread = core::chats::chat_unread_rooms();
         // Many rooms scroll; their buttons keep their size (flex_none) instead of squeezing.
         div().id("rail").w(px(72.)).h_full().flex_none().bg(rgb(color::RAIL)).overflow_y_scroll().flex().flex_col().items_center().gap_2().py_3().children(self.rooms.iter().enumerate().map(|(i, r)| {
             let on = current.as_ref().is_some_and(|c| c.same(r));
             // Still connected in the background (watching or streaming there): a green dot.
             let kept = !on && self.snap.background.iter().any(|b| *b == r.room);
+            // Unread chat messages there (not in the room on screen while its chat shows).
+            let unread = unread.get(&r.room).copied().unwrap_or(0);
             let room = r.clone();
             div()
                 .id(("room", i))
                 .relative()
+                .when(unread > 0, |d| d.child(div().absolute().right(px(-4.)).bottom(px(-4.)).min_w(px(18.)).h(px(18.)).px_1().rounded_full().border_2().border_color(rgb(color::RAIL)).bg(rgb(color::LIVE)).flex().items_center().justify_center().text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child(unread.min(99).to_string())))
                 .when(kept, |d| d.child(div().absolute().right(px(-2.)).bottom(px(-2.)).size(px(16.)).rounded_full().bg(rgb(color::RAIL)).flex().items_center().justify_center().child(div().size(px(10.)).rounded_full().bg(rgb(color::GREEN)))))
                 .size_12()
                 .flex_none()
@@ -1200,6 +1214,8 @@ impl Render for Shell {
         }
         self.sync_videos_hidden(cx);
         self.sync_tiles(window, cx);
+        self.sync_chat();
+        self.chat_images();
         let dialog = self.render_dialog(cx);
         let menu = self.render_room_menu(cx);
         let voice_menu = self.render_voice_menu(cx);
@@ -1249,7 +1265,8 @@ impl Render for Shell {
                     .min_h_0()
                     .child(self.rail(cx))
                     .child(self.side(cx))
-                    .child(if self.snap.connected && !self.joining { self.render_room(cx) } else { self.main().into_any_element() }),
+                    .child(if self.snap.connected && !self.joining { self.render_room(cx) } else { self.main().into_any_element() })
+                    .when(self.snap.connected && !self.joining && self.snap.direct.is_none() && self.chat.open && core::chats::enabled(), |d| d.child(self.render_chat(window, cx))),
             )
             .children(menu)
             .children(voice_menu)
@@ -1261,7 +1278,7 @@ impl Render for Shell {
 
 // Icons (lucide): gpui-kit's default set for its components, plus the few this app uses that
 // the default set leaves out. Only these are in the exe, not the whole catalog.
-gpui_kit::assets::icon_assets!(ExtraIcons, [UserPlus, LogOut, Volume2, VolumeX, SquareArrowOutUpRight, PictureInPicture, Maximize, Plus, Settings, Monitor, Mic, MicOff, Headphones, HeadphoneOff, PhoneOff, Zap, Link2]);
+gpui_kit::assets::icon_assets!(ExtraIcons, [UserPlus, LogOut, Volume2, VolumeX, SquareArrowOutUpRight, PictureInPicture, Maximize, Plus, Settings, Monitor, Mic, MicOff, Headphones, HeadphoneOff, PhoneOff, Zap, Link2, MessageSquare, Send, AtSign, Play]);
 
 struct AppAssets;
 

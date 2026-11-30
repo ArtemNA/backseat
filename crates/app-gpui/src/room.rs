@@ -350,7 +350,12 @@ impl Shell {
 
     fn room_header(&self, live: &Option<LiveStats>, cx: &mut Context<Self>) -> impl IntoElement {
         let row = div().h_12().flex_none().px_4().flex().items_center().gap_3().border_b_1().border_color(rgb(color::LINE));
-        match live {
+        // The chat column, when hidden: a button to show it (with what is unread there).
+        let chat_btn = (!self.chat.open && core::chats::enabled()).then(|| {
+            let unread = core::chats::chat_unread_rooms().get(&self.snap.room).copied().unwrap_or(0);
+            div().flex().items_center().gap_1().child(crate::icon_button("chat-open", "icons/message-square.svg", t("chat.show"), color::BRIGHT).on_click(cx.listener(|s, _, _, cx| s.toggle_chat(cx)))).when(unread > 0, |d| d.child(div().px_1p5().rounded_full().bg(rgb(color::LIVE)).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child(unread.min(99).to_string())))
+        });
+        let row = match live {
             Some(l) => row
                 .child(div().px_1p5().rounded_sm().bg(rgb(color::LIVE)).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child("LIVE"))
                 .child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child(t("live.title")))
@@ -360,8 +365,9 @@ impl Shell {
                     core::end_live(&s.core);
                     s.tick(cx);
                 }))),
-            None => row.child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child(t("room.streams"))),
-        }
+            None => row.child(div().flex_1().font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child(t("room.streams"))),
+        };
+        row.children(chat_btn)
     }
 
     /// Watched streams side by side: one, two in a row, or a 2×2 grid.

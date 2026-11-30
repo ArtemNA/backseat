@@ -4,6 +4,8 @@
 //! Video goes to each viewer's own native window, never through the UI (decision D4).
 
 pub mod api;
+pub mod chats;
+mod preview;
 pub mod sampler;
 pub mod update;
 
@@ -226,7 +228,7 @@ fn join_background(app: &Arc<App>, r: KeptRoom, after: std::time::Duration) {
                     // Still wanted (not removed, renamed or the app quitting meanwhile): kept.
                     let kept = is_kept(&a, &key) && !present(&a);
                     if kept {
-                        start_chat(&s);
+                        chats::attach(&s, &r.name);
                         save_place(&key, s.resume());
                         a.background.lock().unwrap().push((key.clone(), s.clone()));
                     }
@@ -1283,14 +1285,6 @@ pub fn connect(app: &Arc<App>, server: &str, room: &str, name: &str, title: Opti
     do_connect(app, server, room, name, title).inspect_err(|e| eprintln!("connect failed: {e}"))
 }
 
-/// The chat links with the members. Off until the chat ships (0.3.0): STREAMER_CHAT_LINKS
-/// turns them on (the chat work and its gates).
-fn start_chat(s: &Session) {
-    if std::env::var_os("STREAMER_CHAT_LINKS").is_some() {
-        s.start_chat(IceConfig::default());
-    }
-}
-
 /// A join refused because this room's server is still being tried in the background.
 pub const BUSY: &str = "busy: this room's server is not answering yet";
 
@@ -1366,7 +1360,7 @@ fn do_connect_unless(app: &Arc<App>, server: &str, room: &str, name: &str, title
     }
     let (s, events) = Session::join_resuming(server, room, name, title, saved_places().remove(&key))?;
     eprintln!("rooms: joined {room} in {} ms", t_join.elapsed().as_millis());
-    start_chat(&s);
+    chats::attach(&s, name);
     // Tests only: STREAMER_DEBUG_REJOIN_SLOW_JOIN=ms makes a rejoin's join take that much
     // longer, so a Leave can land while it runs.
     if let (Some(_), Some(ms)) = (cancel, std::env::var("STREAMER_DEBUG_REJOIN_SLOW_JOIN").ok().and_then(|v| v.parse().ok())) {

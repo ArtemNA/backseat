@@ -13,6 +13,30 @@ pub const MAX_TEXT: usize = 16 * 1024;
 pub const MAX_NAME: usize = 64;
 /// Most files on one message.
 pub const MAX_FILES: usize = 10;
+/// Most link previews on one message, and a preview's picture's most bytes (base64).
+pub const MAX_EMBEDS: usize = 2;
+pub const MAX_THUMB: usize = 40_000;
+
+/// A link's preview (a video's title and picture), made by the sender when it sent the
+/// message: the others never fetch anything from the site.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Embed {
+    pub url: String,
+    /// "YouTube", or the site's name.
+    pub site: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// A small picture (JPEG or PNG, base64).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb: Option<String>,
+}
+
+impl Embed {
+    fn in_bounds(&self) -> bool {
+        self.url.len() <= 2048 && self.site.chars().count() <= 64 && self.title.chars().count() <= 300 && self.description.chars().count() <= 400 && self.thumb.as_ref().is_none_or(|t| t.len() <= MAX_THUMB)
+    }
+}
 
 /// A file attached to a message: only where to get it. The bytes stay with its owner (and
 /// whoever downloaded it) and go peer to peer on request; never into the message store.
@@ -49,6 +73,8 @@ pub struct Message {
     pub reply_to: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<FileRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub embeds: Vec<Embed>,
     /// The author's ed25519 signature over the content (base64).
     pub sig: String,
 }
@@ -64,13 +90,14 @@ struct Body<'a> {
     text: &'a str,
     reply_to: &'a Option<String>,
     files: &'a [FileRef],
+    embeds: &'a [Embed],
 }
 
 const SIGN_CONTEXT: &[u8] = b"backseat-chat-msg-v1\n";
 
 impl Message {
     fn body(&self) -> Vec<u8> {
-        let b = Body { conv: &self.conv, author: &self.author, name: &self.name, ts: self.ts, nonce: &self.nonce, text: &self.text, reply_to: &self.reply_to, files: &self.files };
+        let b = Body { conv: &self.conv, author: &self.author, name: &self.name, ts: self.ts, nonce: &self.nonce, text: &self.text, reply_to: &self.reply_to, files: &self.files, embeds: &self.embeds };
         let mut v = SIGN_CONTEXT.to_vec();
         v.extend(serde_json::to_vec(&b).unwrap_or_default());
         v
@@ -83,7 +110,7 @@ impl Message {
     /// Checks the message is what its author signed, its id matches, and its fields are in
     /// bounds. Says what is wrong otherwise.
     pub fn verify(&self) -> Result<(), &'static str> {
-        if self.text.len() > MAX_TEXT || self.name.chars().count() > MAX_NAME || self.files.len() > MAX_FILES || self.nonce.len() > 64 {
+        if self.text.len() > MAX_TEXT || self.name.chars().count() > MAX_NAME || self.files.len() > MAX_FILES || self.nonce.len() > 64 || self.embeds.len() > MAX_EMBEDS || !self.embeds.iter().all(Embed::in_bounds) {
             return Err("too big");
         }
         let body = self.body();
@@ -131,6 +158,7 @@ pub(crate) fn random_hex(n: usize) -> String {
 
 /// This install's chat key: who its user is to the others. Kept in a file of its own, never
 /// sent or logged (only its public half is).
+#[derive(Clone)]
 pub struct Identity {
     key: SigningKey,
 }
@@ -166,9 +194,19 @@ impl Identity {
         base64::engine::general_purpose::STANDARD.encode(self.key.sign(data).to_bytes())
     }
 
+    /// A new signed message with link previews.
+    pub fn write_with(&self, conv: &str, name: &str, ts: i64, text: &str, reply_to: Option<String>, embeds: Vec<Embed>) -> Message {
+        let mut m = self.write(conv, name, ts, text, reply_to, vec![]);
+        m.embeds = embeds;
+        let body = m.body();
+        m.id = Message::id_of(&body);
+        m.sig = self.sign(&body);
+        m
+    }
+
     /// A new signed message.
     pub fn write(&self, conv: &str, name: &str, ts: i64, text: &str, reply_to: Option<String>, files: Vec<FileRef>) -> Message {
-        let mut m = Message { id: String::new(), conv: conv.into(), author: self.public(), name: name.chars().take(MAX_NAME).collect(), ts, nonce: random_hex(8), text: text.into(), reply_to, files, sig: String::new() };
+        let mut m = Message { id: String::new(), conv: conv.into(), author: self.public(), name: name.chars().take(MAX_NAME).collect(), ts, nonce: random_hex(8), text: text.into(), reply_to, files, embeds: vec![], sig: String::new() };
         let body = m.body();
         m.id = Message::id_of(&body);
         m.sig = self.sign(&body);

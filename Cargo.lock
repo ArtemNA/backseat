@@ -225,6 +225,7 @@ version = "0.2.29-beta.1"
 dependencies = [
  "backseat-core",
  "base64 0.22.1",
+ "chat",
  "gpui-kit",
  "image",
  "media",
@@ -674,6 +675,8 @@ dependencies = [
 name = "backseat-core"
 version = "0.2.29-beta.1"
 dependencies = [
+ "base64 0.22.1",
+ "chat",
  "gstreamer",
  "media",
  "protocol",

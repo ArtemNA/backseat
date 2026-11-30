@@ -5,11 +5,12 @@
 //! out, so the links (media::chat) and a test harness drive it the same way.
 
 pub mod engine;
+pub mod markup;
 pub mod model;
 pub mod store;
 
 pub use engine::{Engine, Event, SendError};
-pub use model::{dm_conv, room_conv, FileRef, Identity, Message};
+pub use model::{dm_conv, dm_keys, room_conv, Embed, FileRef, Identity, Message};
 pub use store::{ChatStore, DaySum, SqliteStore};
 
 /// Messages are kept this long; older ones are pruned (here and by every member).

@@ -282,6 +282,11 @@ impl Engine {
 
     /// Sends a new message to chat `conv` (the room's, or a private one with a member).
     pub fn send(&self, conv: &str, text: &str, reply_to: Option<String>) -> Result<Message, SendError> {
+        self.send_with(conv, text, reply_to, vec![])
+    }
+
+    /// `send` with link previews (`Embed`, made by the caller).
+    pub fn send_with(&self, conv: &str, text: &str, reply_to: Option<String>, embeds: Vec<crate::model::Embed>) -> Result<Message, SendError> {
         if text.trim().is_empty() {
             return Err(SendError::Empty);
         }
@@ -297,7 +302,10 @@ impl Engine {
             }
         };
         let now = (self.now)();
-        let msg = self.me.write(conv, &self.name.lock().unwrap(), now, text, reply_to, vec![]);
+        let msg = self.me.write_with(conv, &self.name.lock().unwrap(), now, text, reply_to, embeds);
+        if msg.verify().is_err() {
+            return Err(SendError::TooBig);
+        }
         let f = frame(&Frame::Msg { m: msg.clone(), live: true });
         if f.len() > MAX_FRAME {
             return Err(SendError::TooBig);
