@@ -2,6 +2,15 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.2.29
+
+- **A stream's sound no longer wheezes when the network holds packets.** On Wi-Fi, packets sometimes come in a burst after a pause of 0.1-0.3 s; the sound then broke up into bits for a moment. Now such a pause is one short gap and the sound goes on clean (in our test: 1-8 breaks per hold before, none now).
+- **The stream's sound delay does not grow.** When the sender's clock runs a little fast, the extra is played a few percent faster (the pitch stays the same) instead of piling up or being cut out. The cost: on a clean connection the stream's sound comes about 25 ms later than before.
+- **Voice no longer drops out when the other side's network holds packets.** Backseat keeps a small reserve of each voice that grows to the holds it has seen lately (up to 0.3 s), so the next hold plays from it. When the holds stop, the reserve shrinks back within about 2 minutes. The cost: while a friend's network keeps holding packets, their voice reaches you up to 0.2 s later.
+- **Wi-Fi asks Windows for low latency** (media streaming mode: fewer background scans) while you stream, watch or talk in voice, and goes back when you stop.
+- **A short hold on the way no longer pauses the video** when the delay is already falling by itself.
+- **More in the log for sound that hiccups:** holds on the way, the speakers' format, output breaks, how much of each voice went missing, the network adapter and Wi-Fi link.
+
 ## 0.2.29-beta.2
 
 - **Voice no longer drops out when the other side's network holds packets.** On Wi-Fi, a friend's voice sometimes stops for 0.1-0.4 s and then comes all at once. Backseat now keeps a small reserve of their voice that grows to the holds it has seen lately (up to 0.3 s), so the next hold plays from it instead of dropping out. In our test, after the first few holds no sound went missing (before: 0.3 s missing each round). When the holds stop, the reserve shrinks back within about 2 minutes, in the pauses of speech.
