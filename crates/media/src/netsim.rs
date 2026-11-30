@@ -2,7 +2,8 @@
 //! drops a share of the host's RTP packets and can squeeze everything from the host through
 //! a slow link with a deep buffer, like a weak mobile connection. STUN, DTLS and RTCP are
 //! never dropped, so the session stays up while media suffers. ICE candidates are rewritten
-//! so both peers only see the relay.
+//! so both peers only see the relay. It can also hold traffic for a while and then release it
+//! at once, in order (STREAMER_DEBUG_NET_HOLD), as a Wi-Fi link that retransmits does.
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -23,7 +24,7 @@ pub struct Impairment {
 
 impl Impairment {
     pub fn active(&self) -> bool {
-        self.loss_pct > 0.0 || self.cap_kbit > 0 || self.delay_ms > 0 || blackout().is_some()
+        self.loss_pct > 0.0 || self.cap_kbit > 0 || self.delay_ms > 0 || blackout().is_some() || !holds().is_empty()
     }
 }
 
@@ -47,7 +48,49 @@ pub struct LossRelay {
     pub overflow: AtomicU64,
     /// Largest queueing delay seen, in microseconds.
     pub max_queue_us: AtomicU64,
+    /// When the relay started: holds and blackouts count from here.
+    started: Instant,
+    /// Packets kept back by a hold, host to viewer and viewer to host.
+    held_h2v: Mutex<VecDeque<Vec<u8>>>,
+    held_v2h: Mutex<VecDeque<Vec<u8>>>,
 }
+
+/// A hold: from `start` for `len`, every packet one way (or both) waits; at its end they all go
+/// at once, in the order they came.
+#[derive(Debug, Clone, Copy)]
+struct Hold {
+    start: Duration,
+    len: Duration,
+    both: bool,
+}
+
+/// Test only: STREAMER_DEBUG_NET_HOLD="START MS [both][;START MS [both]...]" holds every packet
+/// from the host (with "both", to it too: RTP, RTCP, STUN, DTLS) from START s after the relay
+/// starts, for MS ms, then releases them back to back in order, as a Wi-Fi link does after a
+/// retransmission. Each hold is logged (GStreamer category "netsim", same clock as GST_DEBUG).
+fn holds() -> Vec<Hold> {
+    let Ok(v) = std::env::var("STREAMER_DEBUG_NET_HOLD") else { return Vec::new() };
+    let mut out: Vec<Hold> = v
+        .split(';')
+        .filter_map(|w| {
+            let mut it = w.split_whitespace();
+            let start = it.next()?.parse::<f64>().ok()?;
+            let ms = it.next()?.parse::<f64>().ok()?;
+            let both = it.next().is_some_and(|d| d.eq_ignore_ascii_case("both"));
+            Some(Hold { start: Duration::from_secs_f64(start), len: Duration::from_secs_f64(ms / 1000.0), both })
+        })
+        .collect();
+    out.sort_by_key(|h| h.start);
+    out
+}
+
+fn held_now(started: Instant, holds: &[Hold], from_viewer: bool) -> bool {
+    let t = started.elapsed();
+    holds.iter().any(|h| (!from_viewer || h.both) && (h.start..h.start + h.len).contains(&t))
+}
+
+static CAT: std::sync::LazyLock<gst::DebugCategory> =
+    std::sync::LazyLock::new(|| gst::DebugCategory::new("netsim", gst::DebugColorFlags::empty(), Some("Test network relay")));
 
 /// Test only: STREAMER_DEBUG_NET_BLACKOUT="START SECS[;START SECS...]" drops every packet both
 /// ways (RTP, RTCP, STUN, DTLS) from START s after the relay starts, for SECS s: a network
@@ -92,6 +135,9 @@ impl LossRelay {
             forwarded: AtomicU64::new(0),
             overflow: AtomicU64::new(0),
             max_queue_us: AtomicU64::new(0),
+            started: Instant::now(),
+            held_h2v: Mutex::new(VecDeque::new()),
+            held_v2h: Mutex::new(VecDeque::new()),
         });
         let a = r.clone();
         std::thread::spawn(move || a.pump_from_host());
@@ -101,7 +147,48 @@ impl LossRelay {
             let c = r.clone();
             std::thread::spawn(move || c.deliver_queued());
         }
+        let hs = holds();
+        if !hs.is_empty() {
+            let d = r.clone();
+            std::thread::spawn(move || d.release_holds(hs));
+        }
         r
+    }
+
+    /// At the end of each hold, everything kept back goes at once, in order. A packet that
+    /// comes after the end and finds others still held sends them first (`pump_*`).
+    fn release_holds(&self, holds: Vec<Hold>) {
+        for h in holds {
+            let end = self.started + h.start + h.len;
+            gst::warning!(CAT, "hold start {} ms{}", h.len.as_millis(), if h.both { " both ways" } else { "" });
+            let now = Instant::now();
+            if end > now {
+                std::thread::sleep(end - now);
+            }
+            let (a, b) = (self.flush_h2v(), self.flush_v2h());
+            gst::warning!(CAT, "hold end {} ms: released {a} packets to the viewer, {b} to the host", h.len.as_millis());
+        }
+    }
+
+    fn flush_h2v(&self) -> usize {
+        let mut q = self.held_h2v.lock().unwrap();
+        let n = q.len();
+        for b in q.drain(..) {
+            self.to_viewer(&b);
+        }
+        n
+    }
+
+    fn flush_v2h(&self) -> usize {
+        let mut q = self.held_v2h.lock().unwrap();
+        let n = q.len();
+        let to = *self.host_addr.lock().unwrap();
+        for b in q.drain(..) {
+            if let Some(to) = to {
+                let _ = self.host_side.send_to(&b, to);
+            }
+        }
+        n
     }
 
     fn to_viewer(&self, b: &[u8]) {
@@ -153,14 +240,27 @@ impl LossRelay {
         let spare_marker = std::env::var_os("STREAMER_DEBUG_LOSS_SPARE_MARKER").is_some();
         // Experiment knob: log every dropped packet (pt, seq, marker, rtp time) to a file.
         let mut log = std::env::var_os("STREAMER_DEBUG_LOSS_LOG").and_then(|p| std::fs::File::create(p).ok());
-        let started = Instant::now();
+        let started = self.started;
         let shaped = self.imp.cap_kbit > 0 || self.imp.delay_ms > 0;
         let mut link_free = Instant::now();
         let dark = blackout();
+        let hs = holds();
         loop {
             let Ok(n) = self.host_side.recv(&mut buf) else { continue };
             if blacked_out(started, &dark) {
                 continue;
+            }
+            if !hs.is_empty() {
+                let mut q = self.held_h2v.lock().unwrap();
+                if held_now(started, &hs, false) {
+                    q.push_back(buf[..n].to_vec());
+                    continue;
+                }
+                // Behind the ones a hold kept back, never ahead of them.
+                if !q.is_empty() {
+                    drop(q);
+                    self.flush_h2v();
+                }
             }
             let marker = n > 1 && buf[1] & 0x80 != 0;
             if is_rtp(&buf[..n]) && !(spare_marker && marker) {
@@ -199,11 +299,22 @@ impl LossRelay {
 
     fn pump_from_viewer(&self) {
         let mut buf = vec![0u8; 2048];
-        let (started, dark) = (Instant::now(), blackout());
+        let (started, dark, hs) = (self.started, blackout(), holds());
         loop {
             let Ok(n) = self.viewer_side.recv(&mut buf) else { continue };
             if blacked_out(started, &dark) {
                 continue;
+            }
+            if hs.iter().any(|h| h.both) {
+                let mut q = self.held_v2h.lock().unwrap();
+                if held_now(started, &hs, true) {
+                    q.push_back(buf[..n].to_vec());
+                    continue;
+                }
+                if !q.is_empty() {
+                    drop(q);
+                    self.flush_v2h();
+                }
             }
             if let Some(to) = *self.host_addr.lock().unwrap() {
                 let _ = self.host_side.send_to(&buf[..n], to);

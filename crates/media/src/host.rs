@@ -2017,6 +2017,7 @@ impl Host {
         // A viewer starts on the quality it subscribed with, and may change it later.
         let tee = self.layer_tee(start)?;
         let video_queue = branch_queue();
+        crate::diag::watch_queue_drops(&video_queue, format!("viewer {id} video"));
         self.pipeline.add_many([&video_queue, &video_pay]).unwrap();
         gst::Element::link_many([&video_queue, &video_pay, &webrtc]).unwrap();
         let video_in = video_queue.static_pad("sink").unwrap();
@@ -2067,6 +2068,9 @@ impl Host {
     /// Links tee -> leaky queue -> payloader -> the branch's webrtcbin.
     fn feed(&self, branch: &mut Branch, tee: &str, pay: gst::Element) {
         let queue = branch_queue();
+        // Leaky: a full queue drops its oldest buffer, silently but for this (0.2.24's half
+        // sound was lost in such a queue).
+        crate::diag::watch_queue_drops(&queue, format!("viewer branch from {tee}"));
         self.pipeline.add_many([&queue, &pay]).unwrap();
         gst::Element::link_many([&queue, &pay, &branch.webrtc]).unwrap();
         let tee = self.pipeline.by_name(tee).unwrap();
@@ -2103,6 +2107,7 @@ impl Host {
             },
             crate::catchup::MSG => {
                 if let Ok(ms) = payload.trim().parse::<u64>() {
+                    eprintln!("host: viewer {id} asked to catch up (lag {ms} ms): its video pauses");
                     gate.request(std::time::Duration::from_millis(ms));
                 }
             }

@@ -151,6 +151,7 @@ pub fn gst_warnings() {
     }
     gst::log::remove_default_log_function();
     gst::log::set_default_threshold(gst::DebugLevel::Warning);
+    HOOKED.store(true, std::sync::atomic::Ordering::Relaxed);
     let all = std::env::var_os("STREAMER_LOG_ALL").is_some();
     gst::log::add_log_function(move |cat, level, _file, _func, _line, obj, msg| {
         if level > gst::DebugLevel::Warning {
@@ -158,6 +159,12 @@ pub fn gst_warnings() {
         }
         let what = obj.map(|o| o.to_string()).unwrap_or_default();
         let text = msg.get().map(|m| m.to_string()).unwrap_or_default();
+        // Counted before any limit: the sound output's breaks, told once a minute by the viewer.
+        if text.starts_with("Unexpected discontinuity in audio timestamps") {
+            OUT_RESYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if text.starts_with("encountered timestamp discontinuity") {
+            RESAMPLE_BREAKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if !all && known_harmless(cat.name(), &text) {
             let n = HIDDEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             // A count now and then, so the log still says they happened.
@@ -174,6 +181,17 @@ pub fn gst_warnings() {
 }
 
 static HIDDEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OUT_RESYNCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RESAMPLE_BREAKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Since the last call, in the whole process: how often a sound output resynced on a jump in
+/// its timestamps, and how often a resampler before one broke its timing (each a cut).
+/// Counted only where our GStreamer warning hook runs (the app), else None.
+pub fn take_output_breaks() -> Option<(u64, u64)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    HOOKED.load(Relaxed).then(|| (OUT_RESYNCS.swap(0, Relaxed), RESAMPLE_BREAKS.swap(0, Relaxed)))
+}
 
 /// At most 10 lines a minute of one warning (its category and first 40 characters with the
 /// numbers left out: a drift or skew value changes every time); the rest are counted and the

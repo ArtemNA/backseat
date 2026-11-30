@@ -293,6 +293,7 @@ fn sink_for_inner(silent: bool, device: &Option<String>) -> Result<gst::Element,
         return Ok(gst::ElementFactory::make("fakesink").name("pout").property("sync", true).build().unwrap());
     }
     let s = gst::ElementFactory::make(crate::platform::audio_sink()).name("pout").build().map_err(|e| e.to_string())?;
+    crate::diag::watch_output_format(&s, "playback");
     if s.has_property("low-latency") {
         s.set_property("low-latency", true);
     }

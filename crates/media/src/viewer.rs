@@ -219,6 +219,9 @@ impl Viewer {
             Arc::new(move |d| {
                 if log {
                     eprintln!("catchup {:>8.3} s: ask, lag {} ms", t0.elapsed().as_secs_f64(), d.as_millis());
+                } else {
+                    // Always: a picture pause the user sees is ours when this comes with it.
+                    eprintln!("viewer: catch-up: asked the streamer to pause my video, lag {} ms", d.as_millis());
                 }
                 if !off {
                     link.send(crate::catchup::MSG, &d.as_millis().to_string());
@@ -1116,6 +1119,16 @@ fn add_audio(
     if sink.has_property("low-latency") {
         sink.set_property("low-latency", true);
     }
+    // Tests only: STREAMER_DEBUG_SINK_SESSION_MUTE mutes the device session, not the samples:
+    // the sink still times and aligns every buffer as when heard (a muted volume element sends
+    // gap buffers, which the sink never resyncs on), and nothing is heard.
+    if std::env::var_os("STREAMER_DEBUG_SINK_SESSION_MUTE").is_some() && sink.has_property("mute") {
+        sink.set_property("mute", true);
+        if sink.has_property("volume") {
+            sink.set_property("volume", 0.0f64);
+        }
+        eprintln!("viewer: test: speakers session muted {} at volume {}", sink.property::<bool>("mute"), sink.property::<f64>("volume"));
+    }
     // Speakers unplugged: the stream goes on without its sound instead of stopping.
     if sink.has_property("continue-on-error") {
         sink.set_property("continue-on-error", true);
@@ -1181,11 +1194,24 @@ fn add_audio(
         c.extend(tail);
         c
     } else {
-        vec![depay.clone(), decoder.clone(), make("audioconvert")?, volume, make("audioresample")?, sink]
+        let mut c = vec![depay.clone(), decoder.clone(), make("audioconvert")?, volume];
+        // Tests only: STREAMER_DEBUG_STREAM_SINK_RATE=44100 resamples to that rate first, as
+        // for speakers that run at it (the resampler's own timestamp tolerance then applies);
+        // a shared-mode device takes only its own rate, so a second resampler goes back to it.
+        if let Some(rate) = std::env::var("STREAMER_DEBUG_STREAM_SINK_RATE").ok().and_then(|r| r.parse::<i32>().ok()) {
+            let caps = make("capsfilter")?;
+            caps.set_property("caps", gst::Caps::builder("audio/x-raw").field("rate", rate).build());
+            c.extend([make("audioresample")?, caps]);
+        }
+        c.extend([make("audioresample")?, sink]);
+        c
     };
     link_branch(pipeline, pad, &chain)?;
     if let (Some(s), true) = (&own_sink, follow) {
         crate::playback::follow_new(s, &set_to);
+    }
+    if let Some(s) = &own_sink {
+        crate::diag::watch_output_format(s, "viewer: stream sound");
     }
     if let (Some(s), true) = (&own_sink, std::env::var_os("STREAMER_DEBUG_AUDIO_SINK_PROBE").is_some()) {
         debug_sink_probe(pipeline, &decoder, s);
@@ -1303,6 +1329,8 @@ fn watch_sound(depay: &gst::Element, decoder: &gst::Element, sink: Option<gst::E
     let _ = std::thread::Builder::new().name("sound-watch".into()).spawn(move || {
         let mut last = (packets.load(Ordering::Relaxed), decoded.load(Ordering::Relaxed), stats(), frames.load(Ordering::Relaxed));
         let (mut quiet, mut told, mut first, mut ticks) = (0u32, false, true, 0u64);
+        // Over the minute: what the own output played and dropped (buffers).
+        let (mut played_min, mut dropped_min) = (0u64, 0u64);
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
             if dw.upgrade().is_none() {
@@ -1334,11 +1362,17 @@ fn watch_sound(depay: &gst::Element, decoder: &gst::Element, sink: Option<gst::E
                 eprintln!("viewer: sound back");
             }
             last = now;
+            played_min += r.unwrap_or(0);
+            dropped_min += dr;
             ticks += 1;
             if ticks % 60 == 0 {
                 let (sum, n) = std::mem::take(&mut *level.lock().unwrap());
                 let db = if n > 0 && sum > 0.0 { format!("{:.0} dB", 10.0 * (sum / n as f64).log10()) } else if n > 0 { "silent".into() } else { "nothing decoded".into() };
-                eprintln!("viewer: sound over the last minute: {db}, audio packets in {p}/s, decoded {d}/s");
+                let out = if r.is_some() { format!("; the speakers played {played_min} buffers, dropped {dropped_min}") } else { String::new() };
+                let breaks = crate::logfile::take_output_breaks().map(|(a, b)| format!("; sound output breaks (all outputs): resyncs {a}, resampler {b}")).unwrap_or_default();
+                eprintln!("viewer: sound over the last minute: {db}, audio packets in {p}/s, decoded {d}/s{out}{breaks}");
+                (played_min, dropped_min) = (0, 0);
+                crate::diag::net_minute();
             }
         }
     });

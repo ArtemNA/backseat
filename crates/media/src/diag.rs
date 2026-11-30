@@ -136,8 +136,22 @@ pub fn watch_jitterbuffers(webrtc: &gst::Element, label: String) {
                 let g = |k: &str| s.get::<u64>(k).unwrap_or(0);
                 (g("num-pushed"), g("num-lost"), g("num-late"), g("num-duplicates"), g("avg-jitter"))
             };
+            // Its settings once, after the connection has set them (the handlers that set them
+            // may run after this one): what it really waits, not what was asked of webrtcbin.
+            std::thread::sleep(Duration::from_secs(3));
             let mut last = match weak.upgrade() {
-                Some(jb) => read(&jb),
+                Some(jb) => {
+                    eprintln!(
+                        "diag jb {label} {}: latency {} ms, mode {}, do-lost {}, drop-on-latency {}, retransmission {}",
+                        jb.name(),
+                        jb.property::<u32>("latency"),
+                        enum_nick(&jb.property_value("mode")),
+                        jb.property::<bool>("do-lost"),
+                        jb.property::<bool>("drop-on-latency"),
+                        jb.property::<bool>("do-retransmission")
+                    );
+                    read(&jb)
+                }
                 None => return,
             };
             loop {
@@ -154,10 +168,14 @@ pub fn watch_jitterbuffers(webrtc: &gst::Element, label: String) {
                     );
                 }
                 last = now;
-                let (rate, (packets, max, over)) = {
+                let (rate, (packets, max, over), (holds, more)) = {
                     let mut d = delay.lock().unwrap();
-                    (d.rate(), d.take())
+                    (d.rate(), d.take(), d.take_holds())
                 };
+                if !holds.is_empty() {
+                    let list: Vec<String> = holds.iter().map(|h| format!("{} {:.0} ms ({} packets)", utc_hms(h.0), h.1, h.2)).collect();
+                    eprintln!("diag holds {label} {}: {}{}", jb.name(), list.join(", "), if more > 0 { format!(", and {more} more") } else { String::new() });
+                }
                 if packets > 0 {
                     // Video's numbers include a big frame's own spread (all its packets carry
                     // one timestamp): a queue on the way is read from the sound's.
@@ -192,6 +210,30 @@ pub struct Delay {
     pub max_ms: f64,
     /// Packets later than 50, 150 and 300 ms.
     pub over: [u64; 3],
+    /// Sound only: the hold going on (its start, the latest so far, packets), packets on time
+    /// since, and the holds of this minute (at most `MAX_HOLDS`, the rest counted).
+    hold: Option<(std::time::SystemTime, f64, u32)>,
+    calm: u32,
+    holds: Vec<(std::time::SystemTime, f64, u32)>,
+    holds_more: u32,
+}
+
+/// A hold starts with a packet later than this and ends after 3 packets in a row under
+/// `HOLD_END_MS`; at most `MAX_HOLDS` a minute are listed.
+const HOLD_START_MS: f64 = 40.0;
+const HOLD_END_MS: f64 = 20.0;
+const MAX_HOLDS: usize = 20;
+
+/// "HH:MM:SS.mmm" UTC, as the log's own times.
+pub fn utc_hms(t: std::time::SystemTime) -> String {
+    let ms = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let day = ms % 86_400_000;
+    format!("{:02}:{:02}:{:02}.{:03}", day / 3_600_000, day / 60_000 % 60, day / 1000 % 60, day % 1000)
+}
+
+/// An enum property's short name ("slave"), or its number.
+fn enum_nick(v: &gst::glib::Value) -> String {
+    gst::glib::EnumValue::from_value(v).map(|(_, e)| e.nick().to_string()).unwrap_or_else(|| format!("{v:?}"))
 }
 
 impl Delay {
@@ -231,11 +273,41 @@ impl Delay {
         let late = if blind { 0.0 } else { transit - base };
         self.packets += 1;
         self.max_ms = self.max_ms.max(late);
+        // Each hold on the way as an event (sound only: a video frame's packets share one
+        // timestamp, so a big frame looks late by its own length).
+        if self.rate != 90_000 {
+            match &mut self.hold {
+                None if late > HOLD_START_MS => {
+                    self.hold = Some((std::time::SystemTime::now(), late, 1));
+                    self.calm = 0;
+                }
+                Some(h) => {
+                    h.1 = h.1.max(late);
+                    h.2 += 1;
+                    self.calm = if late < HOLD_END_MS { self.calm + 1 } else { 0 };
+                    if self.calm >= 3 {
+                        let h = self.hold.take().unwrap();
+                        if self.holds.len() < MAX_HOLDS {
+                            self.holds.push(h);
+                        } else {
+                            self.holds_more += 1;
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
         for (i, limit) in [50.0, 150.0, 300.0].into_iter().enumerate() {
             if late > limit {
                 self.over[i] += 1;
             }
         }
+    }
+
+    /// This minute's finished holds (start, latest ms, packets) and how many more were left
+    /// out; the next minute starts.
+    pub fn take_holds(&mut self) -> (Vec<(std::time::SystemTime, f64, u32)>, u32) {
+        (std::mem::take(&mut self.holds), std::mem::take(&mut self.holds_more))
     }
 
     /// The clock rate of what was fed (90000: video; else sound).
@@ -338,6 +410,7 @@ pub fn watch_send(pay: &gst::Element, label: String) {
     let weak = pay.downgrade();
     let _ = std::thread::Builder::new().name("diag-send".into()).spawn(move || loop {
         std::thread::sleep(Duration::from_secs(60));
+            net_minute();
         if weak.upgrade().is_none() {
             return;
         }
@@ -431,6 +504,46 @@ pub fn watch_sockets(webrtc: &gst::Element, label: String, pt: u8, rate: u32) {
 }
 
 /// Counts what a leaky queue throws away (its "overrun"), logged once a minute when any.
+/// Once, when `sink` has its format: the rate, channels and sample format it takes. A rate
+/// other than the stream's 48 kHz means a resampler before it (its own timestamp tolerance,
+/// ~31 ms at 48 kHz in, applies to every break in the stream's timing).
+pub fn watch_output_format(sink: &gst::Element, label: &'static str) {
+    let Some(pad) = sink.static_pad("sink") else { return };
+    let told = std::sync::atomic::AtomicBool::new(false);
+    pad.connect_notify(Some("caps"), move |pad, _| {
+        let Some(caps) = pad.current_caps() else { return };
+        let Some(s) = caps.structure(0) else { return };
+        if told.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        eprintln!(
+            "{label}: the speakers take {} Hz, {} channels, {}",
+            s.get::<i32>("rate").unwrap_or(0),
+            s.get::<i32>("channels").unwrap_or(0),
+            s.get::<&str>("format").unwrap_or("?")
+        );
+    });
+}
+
+/// At most once a minute, whoever calls it (the viewer's and the sender's minute logs): the
+/// network adapters in use, when they changed, and the Wi-Fi link's state if one is up (no
+/// network names). A hold on the way that comes with a weak or slow Wi-Fi link shows here.
+pub fn net_minute() {
+    static LAST: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+    let mut g = LAST.lock().unwrap();
+    if g.as_ref().is_some_and(|(t, _)| t.elapsed() < Duration::from_secs(55)) {
+        return;
+    }
+    let adapters = crate::platform::adapters_report();
+    if g.as_ref().is_none_or(|(_, a)| *a != adapters) {
+        eprintln!("net: adapters up: {adapters}");
+    }
+    if let Some(w) = crate::platform::wifi_report() {
+        eprintln!("net: {w}");
+    }
+    *g = Some((Instant::now(), adapters));
+}
+
 pub fn watch_queue_drops(queue: &gst::Element, name: String) {
     let n = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let n2 = n.clone();

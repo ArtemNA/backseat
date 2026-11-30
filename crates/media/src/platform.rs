@@ -376,6 +376,132 @@ pub fn virtual_adapter_addresses() -> Vec<std::net::IpAddr> {
     Vec::new()
 }
 
+/// The network adapters that are up, for the log: kind and link speed only (no names or
+/// addresses; virtual and tunnel adapters left out). "Ethernet 1000 Mbit/s, Wi-Fi 866 Mbit/s".
+#[cfg(windows)]
+pub fn adapters_report() -> String {
+    use windows::Win32::NetworkManagement::IpHelper::*;
+    use windows::Win32::Networking::WinSock::AF_UNSPEC;
+    const KEYS: &[&str] = &["hyper-v", "vethernet", "virtualbox", "vmware", "docker", "wsl"];
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_UNICAST;
+    let mut size = 64 * 1024u32;
+    let mut buf = vec![0u64; size as usize / 8];
+    let mut r = unsafe { GetAdaptersAddresses(AF_UNSPEC.0 as u32, flags, None, Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH), &mut size) };
+    if r == 111 {
+        buf.resize(size as usize / 8 + 1, 0);
+        r = unsafe { GetAdaptersAddresses(AF_UNSPEC.0 as u32, flags, None, Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH), &mut size) };
+    }
+    if r != 0 {
+        return format!("unknown (error {r})");
+    }
+    let mut out = Vec::new();
+    let mut p = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    while !p.is_null() {
+        let a = unsafe { &*p };
+        p = a.Next;
+        // 1: up. 24: loopback, 131: tunnel.
+        if a.OperStatus.0 != 1 || a.IfType == 24 || a.IfType == 131 {
+            continue;
+        }
+        let text = unsafe { format!("{} {}", a.Description.to_string().unwrap_or_default(), a.FriendlyName.to_string().unwrap_or_default()) }.to_lowercase();
+        if KEYS.iter().any(|k| text.contains(k)) {
+            continue;
+        }
+        let kind = match a.IfType {
+            6 => "Ethernet".to_string(),
+            71 => "Wi-Fi".to_string(),
+            243 | 244 => "mobile".to_string(),
+            t => format!("type {t}"),
+        };
+        out.push(format!("{kind} {} Mbit/s", a.TransmitLinkSpeed / 1_000_000));
+    }
+    if out.is_empty() { "none".into() } else { out.join(", ") }
+}
+
+#[cfg(not(windows))]
+pub fn adapters_report() -> String {
+    "unknown".into()
+}
+
+/// A connected Wi-Fi link's state, for the log: band by channel, standard, signal quality and
+/// link rates; no network name or address. None without a connected Wi-Fi adapter. wlanapi.dll
+/// is loaded when asked (it is missing on some Windows editions), and only read: nothing about
+/// the link is changed.
+#[cfg(windows)]
+pub fn wifi_report() -> Option<String> {
+    use windows::core::{GUID, PCSTR, w};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::NetworkManagement::WiFi::*;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    type Open = unsafe extern "system" fn(u32, *const core::ffi::c_void, *mut u32, *mut HANDLE) -> u32;
+    type Enum = unsafe extern "system" fn(HANDLE, *const core::ffi::c_void, *mut *mut WLAN_INTERFACE_INFO_LIST) -> u32;
+    type Query = unsafe extern "system" fn(HANDLE, *const GUID, WLAN_INTF_OPCODE, *const core::ffi::c_void, *mut u32, *mut *mut core::ffi::c_void, *mut WLAN_OPCODE_VALUE_TYPE) -> u32;
+    type Free = unsafe extern "system" fn(*const core::ffi::c_void);
+    type Close = unsafe extern "system" fn(HANDLE, *const core::ffi::c_void) -> u32;
+    unsafe {
+        // Loaded once for the process (each load would add to its reference count).
+        static LIB: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let lib = windows::Win32::Foundation::HMODULE((*LIB.get_or_init(|| LoadLibraryW(w!("wlanapi.dll")).ok().map(|m| m.0 as usize)))? as *mut core::ffi::c_void);
+        let f = |n: &[u8]| GetProcAddress(lib, PCSTR(n.as_ptr()));
+        let open: Open = std::mem::transmute(f(b"WlanOpenHandle\0")?);
+        let enum_: Enum = std::mem::transmute(f(b"WlanEnumInterfaces\0")?);
+        let query: Query = std::mem::transmute(f(b"WlanQueryInterface\0")?);
+        let free: Free = std::mem::transmute(f(b"WlanFreeMemory\0")?);
+        let close: Close = std::mem::transmute(f(b"WlanCloseHandle\0")?);
+        let (mut ver, mut h) = (0u32, HANDLE::default());
+        if open(2, std::ptr::null(), &mut ver, &mut h) != 0 {
+            return None;
+        }
+        let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+        let mut out = Vec::new();
+        if enum_(h, std::ptr::null(), &mut list) == 0 && !list.is_null() {
+            let n = (*list).dwNumberOfItems as usize;
+            let items = std::slice::from_raw_parts((*list).InterfaceInfo.as_ptr(), n);
+            for it in items.iter().filter(|i| i.isState == wlan_interface_state_connected) {
+                let (mut size, mut data) = (0u32, std::ptr::null_mut());
+                if query(h, &it.InterfaceGuid, wlan_intf_opcode_current_connection, std::ptr::null(), &mut size, &mut data, std::ptr::null_mut()) != 0 || data.is_null() {
+                    continue;
+                }
+                let a = &(*(data as *const WLAN_CONNECTION_ATTRIBUTES)).wlanAssociationAttributes;
+                let (q, rx, tx, phy) = (a.wlanSignalQuality, a.ulRxRate / 1000, a.ulTxRate / 1000, a.dot11PhyType.0);
+                free(data);
+                let (mut size, mut data) = (0u32, std::ptr::null_mut());
+                let channel = if query(h, &it.InterfaceGuid, wlan_intf_opcode_channel_number, std::ptr::null(), &mut size, &mut data, std::ptr::null_mut()) == 0 && !data.is_null() {
+                    let c = *(data as *const u32);
+                    free(data);
+                    Some(c)
+                } else {
+                    None
+                };
+                let standard = match phy {
+                    4 => "802.11a",
+                    5 => "802.11b",
+                    6 => "802.11g",
+                    7 => "802.11n",
+                    8 => "802.11ac",
+                    10 => "802.11ax",
+                    11 => "802.11be",
+                    _ => "802.11",
+                };
+                let band = match channel {
+                    Some(c) if c <= 14 => format!("2.4 GHz channel {c}"),
+                    Some(c) => format!("5/6 GHz channel {c}"),
+                    None => "band ?".into(),
+                };
+                out.push(format!("Wi-Fi {band}, {standard}, signal {q}%, link {rx} Mbit/s down, {tx} Mbit/s up"));
+            }
+            free(list as *const _);
+        }
+        close(h, std::ptr::null());
+        (!out.is_empty()).then(|| out.join("; "))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn wifi_report() -> Option<String> {
+    None
+}
+
 #[cfg(all(test, windows))]
 mod adapter_tests {
     #[test]
