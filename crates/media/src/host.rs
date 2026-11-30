@@ -32,6 +32,8 @@ pub struct HostStats {
 
 pub struct Host {
     pub pipeline: gst::Pipeline,
+    /// Wi-Fi's low-latency mode while streaming (`platform::WifiGuard`).
+    _wifi: crate::platform::WifiGuard,
     /// Statistics of the layer at the host's own quality.
     pub stats: Arc<HostStats>,
     pub encoder: String,
@@ -1098,6 +1100,7 @@ impl Host {
         let ceiling = Quality::new(cfg.mode, cfg.kbit);
         Ok(Self {
             pipeline,
+            _wifi: crate::platform::WifiGuard::hold(),
             stats: Arc::new(HostStats::default()),
             encoder: encoder.to_string(),
             kind,

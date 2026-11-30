@@ -541,6 +541,7 @@ pub fn net_minute() {
     if let Some(w) = crate::platform::wifi_report() {
         eprintln!("net: {w}");
     }
+    crate::platform::wifi_refresh();
     *g = Some((Instant::now(), adapters));
 }
 

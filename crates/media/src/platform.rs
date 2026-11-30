@@ -502,6 +502,161 @@ pub fn wifi_report() -> Option<String> {
     None
 }
 
+/// While held (a stream, a watch, voice), connected Wi-Fi adapters are asked for Windows'
+/// media streaming mode: the driver's low-latency hint (fewer background scans off the channel,
+/// which held packets ~130 ms both ways every ~5 min on a viewer's Wi-Fi, 2026-11-29). As
+/// Sunshine does: set on our own WLAN handle, so it ends when the last holder goes and the
+/// handle closes (Windows undoes it then, also if the app crashes). Set again once a minute
+/// (`wifi_refresh`): Windows drops it when the adapter reconnects. Nothing happens without a
+/// connected Wi-Fi adapter. STREAMER_NO_WIFI_STREAMING_MODE: never.
+pub struct WifiGuard(());
+
+impl WifiGuard {
+    pub fn hold() -> Self {
+        let mut g = WIFI.lock().unwrap();
+        g.0 += 1;
+        if g.0 == 1 {
+            g.1 = wifi_streaming_open();
+        }
+        WifiGuard(())
+    }
+}
+
+impl Drop for WifiGuard {
+    fn drop(&mut self) {
+        let mut g = WIFI.lock().unwrap();
+        g.0 = g.0.saturating_sub(1);
+        if g.0 == 0 {
+            if let Some(h) = g.1.take() {
+                wifi_streaming_close(h);
+            }
+        }
+    }
+}
+
+/// Holders, and the WLAN handle the mode is set on (as a number).
+static WIFI: std::sync::Mutex<(u32, Option<usize>)> = std::sync::Mutex::new((0, None));
+
+/// Sets the mode again on our handle while anyone holds it (after a reconnect Windows dropped
+/// it). Called from the minute logs.
+pub fn wifi_refresh() {
+    let g = WIFI.lock().unwrap();
+    if let Some(h) = g.1 {
+        wifi_streaming_set(h, false);
+    }
+}
+
+#[cfg(windows)]
+mod wlan {
+    use windows::core::{GUID, PCSTR, w};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::NetworkManagement::WiFi::*;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    pub type Open = unsafe extern "system" fn(u32, *const core::ffi::c_void, *mut u32, *mut HANDLE) -> u32;
+    pub type Enum = unsafe extern "system" fn(HANDLE, *const core::ffi::c_void, *mut *mut WLAN_INTERFACE_INFO_LIST) -> u32;
+    pub type Set = unsafe extern "system" fn(HANDLE, *const GUID, WLAN_INTF_OPCODE, u32, *const core::ffi::c_void, *const core::ffi::c_void) -> u32;
+    pub type Free = unsafe extern "system" fn(*const core::ffi::c_void);
+    pub type Close = unsafe extern "system" fn(HANDLE, *const core::ffi::c_void) -> u32;
+    pub struct Api {
+        pub open: Open,
+        pub enum_: Enum,
+        pub set: Set,
+        pub free: Free,
+        pub close: Close,
+    }
+    /// wlanapi.dll's functions, loaded once (it is missing on some Windows editions).
+    pub fn api() -> Option<&'static Api> {
+        static API: std::sync::OnceLock<Option<Api>> = std::sync::OnceLock::new();
+        API.get_or_init(|| unsafe {
+            let lib = LoadLibraryW(w!("wlanapi.dll")).ok()?;
+            let f = |n: &[u8]| GetProcAddress(lib, PCSTR(n.as_ptr()));
+            Some(Api {
+                open: std::mem::transmute(f(b"WlanOpenHandle\0")?),
+                enum_: std::mem::transmute(f(b"WlanEnumInterfaces\0")?),
+                set: std::mem::transmute(f(b"WlanSetInterface\0")?),
+                free: std::mem::transmute(f(b"WlanFreeMemory\0")?),
+                close: std::mem::transmute(f(b"WlanCloseHandle\0")?),
+            })
+        })
+        .as_ref()
+    }
+    /// Connected interfaces' ids.
+    pub fn connected(a: &Api, h: HANDLE) -> Vec<GUID> {
+        let mut out = Vec::new();
+        unsafe {
+            let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+            if (a.enum_)(h, std::ptr::null(), &mut list) == 0 && !list.is_null() {
+                let n = (*list).dwNumberOfItems as usize;
+                for it in std::slice::from_raw_parts((*list).InterfaceInfo.as_ptr(), n) {
+                    if it.isState == wlan_interface_state_connected {
+                        out.push(it.InterfaceGuid);
+                    }
+                }
+                (a.free)(list as *const _);
+            }
+        }
+        out
+    }
+}
+
+/// Opens our WLAN handle and sets the mode on connected adapters; None when there is nothing
+/// to do (switched off, no wlanapi, no connected Wi-Fi: then no handle is kept).
+#[cfg(windows)]
+fn wifi_streaming_open() -> Option<usize> {
+    if std::env::var_os("STREAMER_NO_WIFI_STREAMING_MODE").is_some() {
+        return None;
+    }
+    let a = wlan::api()?;
+    let (mut ver, mut h) = (0u32, windows::Win32::Foundation::HANDLE::default());
+    if unsafe { (a.open)(2, std::ptr::null(), &mut ver, &mut h) } != 0 {
+        return None;
+    }
+    if wlan::connected(a, h).is_empty() {
+        unsafe { (a.close)(h, std::ptr::null()) };
+        return None;
+    }
+    let n = h.0 as usize;
+    wifi_streaming_set(n, true);
+    Some(n)
+}
+
+#[cfg(windows)]
+fn wifi_streaming_set(h: usize, log: bool) {
+    use windows::Win32::NetworkManagement::WiFi::wlan_intf_opcode_media_streaming_mode;
+    let Some(a) = wlan::api() else { return };
+    let h = windows::Win32::Foundation::HANDLE(h as *mut core::ffi::c_void);
+    let on: u32 = 1;
+    for id in wlan::connected(a, h) {
+        let r = unsafe { (a.set)(h, &id, wlan_intf_opcode_media_streaming_mode, 4, &on as *const u32 as *const _, std::ptr::null()) };
+        if log {
+            if r == 0 {
+                eprintln!("net: Wi-Fi media streaming mode on (low latency, fewer background scans)");
+            } else {
+                eprintln!("net: Wi-Fi media streaming mode refused (error {r})");
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wifi_streaming_close(h: usize) {
+    if let Some(a) = wlan::api() {
+        unsafe { (a.close)(windows::Win32::Foundation::HANDLE(h as *mut core::ffi::c_void), std::ptr::null()) };
+        eprintln!("net: Wi-Fi media streaming mode off (handle closed)");
+    }
+}
+
+#[cfg(not(windows))]
+fn wifi_streaming_open() -> Option<usize> {
+    None
+}
+
+#[cfg(not(windows))]
+fn wifi_streaming_set(_: usize, _: bool) {}
+
+#[cfg(not(windows))]
+fn wifi_streaming_close(_: usize) {}
+
 #[cfg(all(test, windows))]
 mod adapter_tests {
     #[test]

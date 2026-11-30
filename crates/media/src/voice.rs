@@ -298,6 +298,8 @@ pub enum Link {
 }
 
 pub struct Voice {
+    /// Wi-Fi's low-latency mode while in voice (`platform::WifiGuard`).
+    _wifi: crate::platform::WifiGuard,
     /// Punches a hole when a peer's direct connection fails, and the holes got so far
     /// (`crate::punch`).
     puncher: Mutex<Option<Arc<crate::punch::Puncher>>>,
@@ -679,7 +681,7 @@ impl Voice {
                 f(e);
             }
         })));
-        let v = Arc::new(Self { puncher: Mutex::default(), pinned: Arc::default(), pipeline, mixer, mic_pipe, mic: send.to_vec(), mute, tee, room_stop, cfg, peers: Mutex::default(), mic_level, raw_level, stopped: AtomicBool::new(false), deafened: Arc::default(), mic_muted: AtomicBool::new(false), transmit: AtomicBool::new(true), volumes: Arc::default(), muted_peers: Arc::default(), lat: Mutex::default(), mic_ms, mic_mean: Mutex::default(), out_ms: Default::default(), gate, me: Mutex::default(), on_mic_error });
+        let v = Arc::new(Self { _wifi: crate::platform::WifiGuard::hold(), puncher: Mutex::default(), pinned: Arc::default(), pipeline, mixer, mic_pipe, mic: send.to_vec(), mute, tee, room_stop, cfg, peers: Mutex::default(), mic_level, raw_level, stopped: AtomicBool::new(false), deafened: Arc::default(), mic_muted: AtomicBool::new(false), transmit: AtomicBool::new(true), volumes: Arc::default(), muted_peers: Arc::default(), lat: Mutex::default(), mic_ms, mic_mean: Mutex::default(), out_ms: Default::default(), gate, me: Mutex::default(), on_mic_error });
         *v.me.lock().unwrap() = Arc::downgrade(&v);
         let me = Arc::downgrade(&v);
         let _ = std::thread::Builder::new().name("voice-latency".into()).spawn(move || loop {

@@ -58,6 +58,8 @@ pub enum Link {
 
 pub struct Viewer {
     pub pipeline: gst::Pipeline,
+    /// Wi-Fi's low-latency mode while watching (`platform::WifiGuard`).
+    _wifi: crate::platform::WifiGuard,
     /// The connection with the streamer: replaced by `rebuild` (on a punched hole) while no
     /// media has come through it yet; the window, decoder and sound stay.
     webrtc: Mutex<gst::Element>,
@@ -371,6 +373,7 @@ impl Viewer {
 
         Ok(Self {
             pipeline,
+            _wifi: crate::platform::WifiGuard::hold(),
             webrtc: Mutex::new(webrtc),
             setup,
             hole: Mutex::default(),
