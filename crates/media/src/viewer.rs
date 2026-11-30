@@ -612,7 +612,10 @@ impl Viewer {
 
     /// Turns this stream's sound off or on, now and for an audio branch made later.
     pub fn set_muted(&self, on: bool) {
-        self.audio.muted.store(on, Ordering::SeqCst);
+        // Logged only when it changes (whether a viewer heard the stream at all).
+        if self.audio.muted.swap(on, Ordering::SeqCst) != on {
+            eprintln!("viewer: stream sound {} (app)", if on { "muted" } else { "on" });
+        }
         sound_changed(on, self.audio.volume.load(Ordering::SeqCst));
         match self.pipeline.by_name(AUDIO_VOLUME) {
             Some(v) => v.set_property("mute", on || std::env::var_os("STREAMER_DEBUG_AUDIO_SINK_PROBE").is_some()),

@@ -661,7 +661,12 @@ fn system_sound(exclude: &[String]) -> Result<gst::Element, String> {
                     }
                 }
             }
-            watch.log_levels(live, &now);
+            // With the levels, every sound session Windows has (a program heard but not in a
+            // capture, a muted one, one on another device): where a silent stream's sound went.
+            if watch.log_levels(live, &now) && !is_fake {
+                let roots: Vec<u32> = now.iter().map(|a| a.pid).collect();
+                eprintln!("host: sound sessions: {}", crate::audio_apps::sessions_report(&roots));
+            }
             for a in &now {
                 if bin.by_name(&format!("app{}", a.pid)).is_none() && watch.may_add(a.pid) {
                     eprintln!("host: system sound adds {}", a.exe);
@@ -941,19 +946,20 @@ impl CaptureWatch {
 
     /// Once a minute while live: each program's capture level over the minute and the loudest
     /// its meter showed, and the mix's level.
-    fn log_levels(&mut self, live: bool, now: &[crate::audio_apps::AudioApp]) {
+    /// True when it logged (once a minute).
+    fn log_levels(&mut self, live: bool, now: &[crate::audio_apps::AudioApp]) -> bool {
         if !live {
             self.minute.clear();
             self.mix_minute = (0.0, 0);
             self.last_log = None;
-            return;
+            return false;
         }
         let Some(t) = self.last_log else {
             self.last_log = Some(std::time::Instant::now());
-            return;
+            return false;
         };
         if t.elapsed() < std::time::Duration::from_secs(60) {
-            return;
+            return false;
         }
         self.last_log = Some(std::time::Instant::now());
         let db = |sum: f64, n: u64| if n == 0 { "nothing".to_string() } else if sum > 0.0 { format!("{:.0}", 10.0 * (sum / n as f64).log10()) } else { "silent".into() };
@@ -968,6 +974,7 @@ impl CaptureWatch {
         eprintln!("host: system sound over the last minute, dB: mix {}; {}", db(self.mix_minute.0, self.mix_minute.1), rows.join(", "));
         self.minute.clear();
         self.mix_minute = (0.0, 0);
+        true
     }
 }
 

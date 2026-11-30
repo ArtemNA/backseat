@@ -147,6 +147,100 @@ pub fn audio_apps() -> Vec<AudioApp> {
     out
 }
 
+/// Every program's sound sessions on the active output devices, for the log, one entry per
+/// program: whether a capture of `captured` (process roots) takes it in, how many sessions it
+/// has, the devices where one is active (by number, `*` the default device), its loudest meter
+/// now, and any mute or lowered volume in the Windows mixer. Device names are left out (they
+/// can carry a person's name); idle system sounds too.
+#[cfg(windows)]
+pub fn sessions_report(captured: &[u32]) -> String {
+    use windows::core::Interface;
+    use windows::Win32::Media::Audio::*;
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
+    struct Row {
+        name: String,
+        taken: &'static str,
+        sessions: u32,
+        active: Vec<String>,
+        peak: f32,
+        muted: bool,
+        vol: f32,
+    }
+    let parents = parents();
+    let mut rows: Vec<Row> = Vec::new();
+    let mut default_no = None;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(e) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return "no device enumerator".into() };
+        let default = e.GetDefaultAudioEndpoint(eRender, eConsole).ok().and_then(|d| d.GetId().ok()).and_then(|p| p.to_string().ok());
+        let Ok(devices) = e.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else { return "no devices".into() };
+        for i in 0..devices.GetCount().unwrap_or(0) {
+            let Ok(dev) = devices.Item(i) else { continue };
+            let is_default = default.is_some() && dev.GetId().ok().and_then(|p| p.to_string().ok()) == default;
+            if is_default {
+                default_no = Some(i);
+            }
+            let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+            let Ok(sessions) = mgr.GetSessionEnumerator() else { continue };
+            for j in 0..sessions.GetCount().unwrap_or(0) {
+                let Ok(ctl) = sessions.GetSession(j) else { continue };
+                let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else { continue };
+                let system = ctl2.IsSystemSoundsSession() == windows::Win32::Foundation::S_OK;
+                let pid = ctl2.GetProcessId().unwrap_or(0);
+                let active = ctl.GetState().is_ok_and(|s| s == AudioSessionStateActive);
+                if system && !active {
+                    continue;
+                }
+                let peak = ctl.cast::<windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation>().ok().and_then(|m| m.GetPeakValue().ok()).unwrap_or(0.0);
+                let (muted, vol) = match ctl.cast::<ISimpleAudioVolume>() {
+                    Ok(v) => (v.GetMute().is_ok_and(|m| m.as_bool()), v.GetMasterVolume().unwrap_or(1.0)),
+                    Err(_) => (false, 1.0),
+                };
+                let name = if system {
+                    "system sounds".to_string()
+                } else {
+                    let exe = exe_name(pid);
+                    if exe.is_empty() { format!("pid {pid}") } else { exe }
+                };
+                let taken = if system || pid == 0 { "" } else if captured.iter().any(|r| under(&parents, pid, *r)) { " captured" } else { " NOT captured" };
+                let k = match rows.iter().position(|r| r.name == name && r.taken == taken) {
+                    Some(k) => k,
+                    None => {
+                        rows.push(Row { name, taken, sessions: 0, active: Vec::new(), peak: 0.0, muted: false, vol: 1.0 });
+                        rows.len() - 1
+                    }
+                };
+                let r = &mut rows[k];
+                r.sessions += 1;
+                if active {
+                    r.active.push(format!("dev{i}{}", if is_default { "*" } else { "" }));
+                }
+                r.peak = r.peak.max(peak);
+                r.muted |= muted;
+                r.vol = r.vol.min(vol);
+            }
+        }
+    }
+    let mut out = match default_no {
+        Some(d) => format!("default dev{d}"),
+        None => "no default device".to_string(),
+    };
+    for r in rows {
+        out.push_str(&format!(
+            "; {}{}: {} session{}, {}, meter {:.0} dB{}{}",
+            r.name,
+            r.taken,
+            r.sessions,
+            if r.sessions == 1 { "" } else { "s" },
+            if r.active.is_empty() { "none active".to_string() } else { format!("active on {}", r.active.join(" ")) },
+            20.0 * (r.peak as f64).max(1e-9).log10(),
+            if r.muted { ", muted" } else { "" },
+            if r.vol < 0.995 { format!(", volume {:.0}%", r.vol * 100.0) } else { String::new() },
+        ));
+    }
+    out
+}
+
 /// What "all sound" captures, one program each: every program with sound but Backseat (and
 /// its children), the routers, and programs whose parent is already in the list (a program's
 /// capture takes in its children). STREAMER_DEBUG_CAPTURE_ROUTERS keeps the routers (the
