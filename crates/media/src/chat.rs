@@ -68,6 +68,8 @@ impl Link {
 }
 
 type OnText = Arc<dyn Fn(PeerId, String) + Send + Sync>;
+/// A link opened (true: its chat channel) or closed (false).
+type OnLink = Arc<dyn Fn(PeerId, bool) + Send + Sync>;
 
 pub struct ChatLinks {
     me: PeerId,
@@ -79,6 +81,7 @@ pub struct ChatLinks {
     /// Holes punched for a member's next link, with when.
     pinned: Mutex<HashMap<PeerId, (Pinned, Instant)>>,
     on_text: Arc<Mutex<Option<OnText>>>,
+    on_link: Arc<Mutex<Option<OnLink>>>,
     stopped: AtomicBool,
     me_weak: std::sync::OnceLock<Weak<ChatLinks>>,
 }
@@ -105,7 +108,7 @@ fn no_reconnect() -> bool {
 impl ChatLinks {
     pub fn new(me: PeerId, ice: IceConfig, puncher: Arc<Puncher>, out: impl Fn(PeerId) -> Arc<dyn Outbox> + Send + Sync + 'static) -> Arc<Self> {
         let _ = epoch();
-        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), stopped: AtomicBool::new(false), me_weak: Default::default() });
+        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), stopped: AtomicBool::new(false), me_weak: Default::default() });
         let _ = c.me_weak.set(Arc::downgrade(&c));
         // The other side started punching for our link (its failure came first): join in.
         let weak = Arc::downgrade(&c);
@@ -135,6 +138,19 @@ impl ChatLinks {
     /// Application text from members (not keepalives).
     pub fn on_text(&self, f: impl Fn(PeerId, String) + Send + Sync + 'static) {
         *self.on_text.lock().unwrap() = Some(Arc::new(f));
+    }
+
+    /// Links opening (their chat channel) and closing.
+    pub fn on_link(&self, f: impl Fn(PeerId, bool) + Send + Sync + 'static) {
+        *self.on_link.lock().unwrap() = Some(Arc::new(f));
+    }
+
+    fn closed(&self, id: PeerId, l: &Link) {
+        if l.was_open.load(Ordering::SeqCst) {
+            if let Some(f) = self.on_link.lock().unwrap().clone() {
+                f(id, false);
+            }
+        }
     }
 
     fn out(&self, id: PeerId) -> Arc<dyn Outbox> {
@@ -346,7 +362,7 @@ impl ChatLinks {
                 }
             });
         }
-        let hooks = Hooks { id, chat: link.chat.clone(), files: link.files.clone(), heard: link.heard.clone(), was_open: link.was_open.clone(), on_text: self.on_text.clone() };
+        let hooks = Hooks { id, chat: link.chat.clone(), files: link.files.clone(), heard: link.heard.clone(), was_open: link.was_open.clone(), on_text: self.on_text.clone(), on_link: self.on_link.clone() };
         {
             let h = hooks.clone();
             webrtc.connect("on-data-channel", false, move |v| {
@@ -456,6 +472,7 @@ impl ChatLinks {
         let l = self.links.lock().unwrap().remove(&id);
         if let Some(l) = l {
             l.stop();
+            self.closed(id, &l);
             eprintln!("chat: link with {id} closed");
         }
     }
@@ -469,6 +486,7 @@ impl ChatLinks {
         for (id, l) in links {
             self.out(id).send("bye", "");
             l.stop();
+            self.closed(id, &l);
         }
     }
 }
@@ -490,9 +508,20 @@ struct Hooks {
     heard: Arc<Mutex<Instant>>,
     was_open: Arc<AtomicBool>,
     on_text: Arc<Mutex<Option<OnText>>>,
+    on_link: Arc<Mutex<Option<OnLink>>>,
 }
 
 impl Hooks {
+    fn opened(&self) {
+        *self.heard.lock().unwrap() = Instant::now();
+        if !self.was_open.swap(true, Ordering::SeqCst) {
+            eprintln!("chat: link with {} open", self.id);
+            if let Some(f) = self.on_link.lock().unwrap().clone() {
+                f(self.id, true);
+            }
+        }
+    }
+
     fn attach(&self, ch: WebRTCDataChannel) {
         match ch.label().as_deref() {
             Some("chat") => {
@@ -508,19 +537,16 @@ impl Hooks {
                     }
                     None
                 });
-                let (heard, was_open, id) = (self.heard.clone(), self.was_open.clone(), self.id);
+                // The channel first, so the opened hook can already send on it.
+                *self.chat.lock().unwrap() = Some(ch.clone());
+                let h = self.clone();
                 ch.connect("on-open", false, move |_| {
-                    *heard.lock().unwrap() = Instant::now();
-                    was_open.store(true, Ordering::SeqCst);
-                    eprintln!("chat: link with {id} open");
+                    h.opened();
                     None
                 });
                 if ch.ready_state() == WebRTCDataChannelState::Open {
-                    *self.heard.lock().unwrap() = Instant::now();
-                    self.was_open.store(true, Ordering::SeqCst);
-                    eprintln!("chat: link with {} open", self.id);
+                    self.opened();
                 }
-                *self.chat.lock().unwrap() = Some(ch);
             }
             Some("files") => *self.files.lock().unwrap() = Some(ch),
             _ => {}

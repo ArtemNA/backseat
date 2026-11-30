@@ -1,0 +1,16 @@
+[package]
+name = "chat"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# The room chat's messages: signed records, their store (behind a trait; SQLite is one), and
+# the sync between members. No GStreamer: the links that carry it are in media::chat.
+[dependencies]
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+ed25519-dalek = "3.0.0"
+getrandom = "0.2"

@@ -9,3 +9,4 @@ gst.workspace = true
 gst-app.workspace = true
 media.workspace = true
 protocol = { path = "../protocol" }
+chat = { path = "../chat" }

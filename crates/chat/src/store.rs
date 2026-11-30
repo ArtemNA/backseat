@@ -1,0 +1,209 @@
+//! Where messages are kept. The engine and the UI see only `ChatStore`; SQLite is one
+//! implementation (another, a real database or a server, would be another implementation,
+//! with nothing else changed). A message is stored whole, as it was signed.
+
+use crate::model::Message;
+use crate::hex;
+use rusqlite::{params, Connection, OptionalExtension};
+use sha2::{Digest, Sha256};
+
+/// One day of a chat, to compare with another member's: how many messages and a hash of
+/// their ids.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DaySum {
+    pub day: i64,
+    pub count: u32,
+    pub hash: String,
+}
+
+pub trait ChatStore: Send {
+    /// Keeps `m` (already verified); false when it was there.
+    fn add(&mut self, m: &Message) -> Result<bool, String>;
+    /// A chat's messages before `before` (ms; None: up to now), the last `limit` of them,
+    /// oldest first.
+    fn list(&self, conv: &str, before: Option<i64>, limit: usize) -> Result<Vec<Message>, String>;
+    /// The days from `since_day` on that hold messages of `conv`.
+    fn days(&self, conv: &str, since_day: i64) -> Result<Vec<DaySum>, String>;
+    /// The ids of a chat's messages on one day.
+    fn ids_on(&self, conv: &str, day: i64) -> Result<Vec<String>, String>;
+    /// The messages with these ids that are here.
+    fn get(&self, ids: &[String]) -> Result<Vec<Message>, String>;
+    /// Removes messages older than `before_ts` (ms); how many went.
+    fn prune(&mut self, before_ts: i64) -> Result<usize, String>;
+    /// `by` (a key) has message `id`.
+    fn ack(&mut self, id: &str, by: &str) -> Result<(), String>;
+    /// How many others have message `id`.
+    fn acks(&self, id: &str) -> Result<usize, String>;
+    /// Every chat that holds messages, with its last message's time, newest first.
+    fn convs(&self) -> Result<Vec<(String, i64)>, String>;
+}
+
+pub fn day_hash(ids: &[String]) -> String {
+    let mut v: Vec<&String> = ids.iter().collect();
+    v.sort();
+    let mut h = Sha256::new();
+    for id in v {
+        h.update(id.as_bytes());
+        h.update(b"\n");
+    }
+    hex(&h.finalize()[..16])
+}
+
+pub struct SqliteStore {
+    db: Connection,
+}
+
+fn e(err: rusqlite::Error) -> String {
+    err.to_string()
+}
+
+impl SqliteStore {
+    pub fn open(path: &std::path::Path) -> Result<Self, String> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|x| x.to_string())?;
+        }
+        Self::with(Connection::open(path).map_err(e)?)
+    }
+
+    pub fn memory() -> Result<Self, String> {
+        Self::with(Connection::open_in_memory().map_err(e)?)
+    }
+
+    fn with(db: Connection) -> Result<Self, String> {
+        // Several rooms' engines (and a second app instance) may write at once: wait for
+        // each other instead of failing.
+        db.busy_timeout(std::time::Duration::from_secs(5)).map_err(e)?;
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, conv TEXT NOT NULL, ts INTEGER NOT NULL, day INTEGER NOT NULL, json TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS messages_conv ON messages (conv, day, ts);
+             CREATE TABLE IF NOT EXISTS acks (id TEXT NOT NULL, by_key TEXT NOT NULL, PRIMARY KEY (id, by_key));",
+        )
+        .map_err(e)?;
+        Ok(Self { db })
+    }
+}
+
+fn parse(json: String) -> Option<Message> {
+    serde_json::from_str(&json).ok()
+}
+
+impl ChatStore for SqliteStore {
+    fn add(&mut self, m: &Message) -> Result<bool, String> {
+        let json = serde_json::to_string(m).map_err(|x| x.to_string())?;
+        let n = self.db.execute("INSERT OR IGNORE INTO messages (id, conv, ts, day, json) VALUES (?1, ?2, ?3, ?4, ?5)", params![m.id, m.conv, m.ts, m.day(), json]).map_err(e)?;
+        Ok(n == 1)
+    }
+
+    fn list(&self, conv: &str, before: Option<i64>, limit: usize) -> Result<Vec<Message>, String> {
+        let mut st = self.db.prepare("SELECT json FROM messages WHERE conv = ?1 AND ts < ?2 ORDER BY ts DESC, id DESC LIMIT ?3").map_err(e)?;
+        let rows = st.query_map(params![conv, before.unwrap_or(i64::MAX), limit as i64], |r| r.get::<_, String>(0)).map_err(e)?;
+        let mut v: Vec<Message> = rows.filter_map(|r| r.ok()).filter_map(parse).collect();
+        v.reverse();
+        Ok(v)
+    }
+
+    fn days(&self, conv: &str, since_day: i64) -> Result<Vec<DaySum>, String> {
+        let mut st = self.db.prepare("SELECT day, id FROM messages WHERE conv = ?1 AND day >= ?2 ORDER BY day").map_err(e)?;
+        let rows = st.query_map(params![conv, since_day], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).map_err(e)?;
+        let mut out: Vec<(i64, Vec<String>)> = vec![];
+        for r in rows {
+            let (day, id) = r.map_err(e)?;
+            match out.last_mut() {
+                Some((d, ids)) if *d == day => ids.push(id),
+                _ => out.push((day, vec![id])),
+            }
+        }
+        Ok(out.into_iter().map(|(day, ids)| DaySum { day, count: ids.len() as u32, hash: day_hash(&ids) }).collect())
+    }
+
+    fn ids_on(&self, conv: &str, day: i64) -> Result<Vec<String>, String> {
+        let mut st = self.db.prepare("SELECT id FROM messages WHERE conv = ?1 AND day = ?2").map_err(e)?;
+        let rows = st.query_map(params![conv, day], |r| r.get::<_, String>(0)).map_err(e)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    fn get(&self, ids: &[String]) -> Result<Vec<Message>, String> {
+        let mut st = self.db.prepare("SELECT json FROM messages WHERE id = ?1").map_err(e)?;
+        let mut v = vec![];
+        for id in ids {
+            if let Some(j) = st.query_row(params![id], |r| r.get::<_, String>(0)).optional().map_err(e)? {
+                v.extend(parse(j));
+            }
+        }
+        Ok(v)
+    }
+
+    fn prune(&mut self, before_ts: i64) -> Result<usize, String> {
+        let tx = self.db.transaction().map_err(e)?;
+        tx.execute("DELETE FROM acks WHERE id IN (SELECT id FROM messages WHERE ts < ?1)", params![before_ts]).map_err(e)?;
+        let n = tx.execute("DELETE FROM messages WHERE ts < ?1", params![before_ts]).map_err(e)?;
+        tx.commit().map_err(e)?;
+        Ok(n)
+    }
+
+    fn ack(&mut self, id: &str, by: &str) -> Result<(), String> {
+        self.db.execute("INSERT OR IGNORE INTO acks (id, by_key) VALUES (?1, ?2)", params![id, by]).map_err(e)?;
+        Ok(())
+    }
+
+    fn acks(&self, id: &str) -> Result<usize, String> {
+        self.db.query_row("SELECT COUNT(*) FROM acks WHERE id = ?1", params![id], |r| r.get::<_, i64>(0)).map(|n| n as usize).map_err(e)
+    }
+
+    fn convs(&self) -> Result<Vec<(String, i64)>, String> {
+        let mut st = self.db.prepare("SELECT conv, MAX(ts) AS last FROM messages GROUP BY conv ORDER BY last DESC").map_err(e)?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).map_err(e)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Identity;
+    use crate::DAY_MS;
+
+    #[test]
+    fn add_list_days_prune() {
+        let mut s = SqliteStore::memory().unwrap();
+        let a = Identity::generate();
+        let day0 = 20_000 * DAY_MS;
+        let m1 = a.write("room:x", "A", day0 + 10, "one", None, vec![]);
+        let m2 = a.write("room:x", "A", day0 + 20, "two", None, vec![]);
+        let m3 = a.write("room:x", "A", day0 + DAY_MS + 5, "three", None, vec![]);
+        let other = a.write("room:y", "A", day0 + 30, "elsewhere", None, vec![]);
+        for m in [&m1, &m2, &m3, &other] {
+            assert!(s.add(m).unwrap());
+        }
+        assert!(!s.add(&m1).unwrap(), "twice is once");
+        let l = s.list("room:x", None, 10).unwrap();
+        assert_eq!(l.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["one", "two", "three"]);
+        assert_eq!(s.list("room:x", None, 2).unwrap()[0].text, "two", "the last two, oldest first");
+        let d = s.days("room:x", 0).unwrap();
+        assert_eq!(d.len(), 2);
+        assert_eq!((d[0].count, d[1].count), (2, 1));
+        assert_eq!(d[0].hash, day_hash(&[m2.id.clone(), m1.id.clone()]), "order does not matter");
+        assert_eq!(s.ids_on("room:x", 20_000).unwrap().len(), 2);
+        assert_eq!(s.get(&[m3.id.clone(), "nope".into()]).unwrap(), vec![m3.clone()]);
+        s.ack(&m1.id, "k1").unwrap();
+        s.ack(&m1.id, "k1").unwrap();
+        s.ack(&m1.id, "k2").unwrap();
+        assert_eq!(s.acks(&m1.id).unwrap(), 2);
+        assert_eq!(s.prune(day0 + DAY_MS).unwrap(), 3);
+        assert_eq!(s.list("room:x", None, 10).unwrap(), vec![m3]);
+        assert_eq!(s.acks(&m1.id).unwrap(), 0);
+    }
+
+    #[test]
+    fn kept_across_reopen() {
+        let p = std::env::temp_dir().join(format!("chat-store-{}.db", crate::model::random_hex(4)));
+        let a = Identity::generate();
+        let m = a.write("room:x", "A", 5, "kept", None, vec![]);
+        SqliteStore::open(&p).unwrap().add(&m).unwrap();
+        assert_eq!(SqliteStore::open(&p).unwrap().get(&[m.id.clone()]).unwrap(), vec![m]);
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{ext}", p.display()));
+        }
+    }
+}

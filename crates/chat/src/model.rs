@@ -1,0 +1,231 @@
+//! A chat message as it goes over the links and into the store: signed by its author's key,
+//! its id taken from its content (so nobody can send another text under an existing id).
+
+use crate::{hex, unhex};
+use base64::Engine as _;
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// A text's most bytes (UTF-8).
+pub const MAX_TEXT: usize = 16 * 1024;
+/// A display name's most characters.
+pub const MAX_NAME: usize = 64;
+/// Most files on one message.
+pub const MAX_FILES: usize = 10;
+
+/// A file attached to a message: only where to get it. The bytes stay with its owner (and
+/// whoever downloaded it) and go peer to peer on request; never into the message store.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct FileRef {
+    pub file_id: String,
+    pub sha256: String,
+    pub name: String,
+    pub size: u64,
+    pub mime: String,
+    /// The owner's key (hex).
+    pub owner: String,
+    /// A small preview (an image's thumbnail, base64), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Message {
+    /// 32 hex digits from the signed content's hash.
+    pub id: String,
+    /// "room:<code>" or "dm:<key>:<key>" (`room_conv`, `dm_conv`).
+    pub conv: String,
+    /// The author's public key (64 hex digits): who they are, for good.
+    pub author: String,
+    /// The author's name when they wrote it.
+    pub name: String,
+    /// Milliseconds since 1970, UTC, by the author's clock.
+    pub ts: i64,
+    /// Random, so two equal texts at the same moment are two messages.
+    pub nonce: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileRef>,
+    /// The author's ed25519 signature over the content (base64).
+    pub sig: String,
+}
+
+/// What is signed: every field but the id and the signature, in this order.
+#[derive(Serialize)]
+struct Body<'a> {
+    conv: &'a str,
+    author: &'a str,
+    name: &'a str,
+    ts: i64,
+    nonce: &'a str,
+    text: &'a str,
+    reply_to: &'a Option<String>,
+    files: &'a [FileRef],
+}
+
+const SIGN_CONTEXT: &[u8] = b"backseat-chat-msg-v1\n";
+
+impl Message {
+    fn body(&self) -> Vec<u8> {
+        let b = Body { conv: &self.conv, author: &self.author, name: &self.name, ts: self.ts, nonce: &self.nonce, text: &self.text, reply_to: &self.reply_to, files: &self.files };
+        let mut v = SIGN_CONTEXT.to_vec();
+        v.extend(serde_json::to_vec(&b).unwrap_or_default());
+        v
+    }
+
+    fn id_of(body: &[u8]) -> String {
+        hex(&Sha256::digest(body)[..16])
+    }
+
+    /// Checks the message is what its author signed, its id matches, and its fields are in
+    /// bounds. Says what is wrong otherwise.
+    pub fn verify(&self) -> Result<(), &'static str> {
+        if self.text.len() > MAX_TEXT || self.name.chars().count() > MAX_NAME || self.files.len() > MAX_FILES || self.nonce.len() > 64 {
+            return Err("too big");
+        }
+        let body = self.body();
+        if Self::id_of(&body) != self.id {
+            return Err("id does not match");
+        }
+        let key: [u8; 32] = unhex(&self.author).and_then(|k| k.try_into().ok()).ok_or("bad author key")?;
+        let key = VerifyingKey::from_bytes(&key).map_err(|_| "bad author key")?;
+        let sig: [u8; 64] = base64::engine::general_purpose::STANDARD.decode(&self.sig).ok().and_then(|s| s.try_into().ok()).ok_or("bad signature")?;
+        key.verify_strict(&body, &ed25519_dalek::Signature::from_bytes(&sig)).map_err(|_| "bad signature")
+    }
+
+    /// The UTC day number (days since 1970) the message falls on.
+    pub fn day(&self) -> i64 {
+        self.ts.div_euclid(crate::DAY_MS)
+    }
+}
+
+/// "room:<code>": a room's shared chat.
+pub fn room_conv(code: &str) -> String {
+    format!("room:{code}")
+}
+
+/// "dm:<a>:<b>": the private chat of two keys, the same for both (lower key first).
+pub fn dm_conv(a: &str, b: &str) -> String {
+    if a < b {
+        format!("dm:{a}:{b}")
+    } else {
+        format!("dm:{b}:{a}")
+    }
+}
+
+/// The two keys of a private chat.
+pub fn dm_keys(conv: &str) -> Option<(&str, &str)> {
+    let rest = conv.strip_prefix("dm:")?;
+    let (a, b) = rest.split_once(':')?;
+    (a.len() == 64 && b.len() == 64).then_some((a, b))
+}
+
+pub(crate) fn random_hex(n: usize) -> String {
+    let mut b = vec![0u8; n];
+    getrandom::getrandom(&mut b).expect("system random");
+    hex(&b)
+}
+
+/// This install's chat key: who its user is to the others. Kept in a file of its own, never
+/// sent or logged (only its public half is).
+pub struct Identity {
+    key: SigningKey,
+}
+
+impl Identity {
+    pub fn generate() -> Self {
+        let mut b = [0u8; 32];
+        getrandom::getrandom(&mut b).expect("system random");
+        Self { key: SigningKey::from_bytes(&b) }
+    }
+
+    /// The key in `path` (64 hex digits), made and saved there the first time.
+    pub fn load_or_create(path: &std::path::Path) -> std::io::Result<Self> {
+        if let Ok(s) = std::fs::read_to_string(path) {
+            if let Some(b) = unhex(s.trim()).and_then(|b| <[u8; 32]>::try_from(b).ok()) {
+                return Ok(Self { key: SigningKey::from_bytes(&b) });
+            }
+        }
+        let id = Self::generate();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, hex(&id.key.to_bytes()))?;
+        Ok(id)
+    }
+
+    /// The public key, hex.
+    pub fn public(&self) -> String {
+        hex(self.key.verifying_key().as_bytes())
+    }
+
+    pub fn sign(&self, data: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(self.key.sign(data).to_bytes())
+    }
+
+    /// A new signed message.
+    pub fn write(&self, conv: &str, name: &str, ts: i64, text: &str, reply_to: Option<String>, files: Vec<FileRef>) -> Message {
+        let mut m = Message { id: String::new(), conv: conv.into(), author: self.public(), name: name.chars().take(MAX_NAME).collect(), ts, nonce: random_hex(8), text: text.into(), reply_to, files, sig: String::new() };
+        let body = m.body();
+        m.id = Message::id_of(&body);
+        m.sig = self.sign(&body);
+        m
+    }
+}
+
+/// Checks `sig` (base64) is `key`'s (hex) signature over `data`.
+pub fn verify_sig(key: &str, data: &[u8], sig: &str) -> bool {
+    let Some(key) = unhex(key).and_then(|k| <[u8; 32]>::try_from(k).ok()).and_then(|k| VerifyingKey::from_bytes(&k).ok()) else { return false };
+    let Some(sig) = base64::engine::general_purpose::STANDARD.decode(sig).ok().and_then(|s| <[u8; 64]>::try_from(s).ok()) else { return false };
+    key.verify_strict(data, &ed25519_dalek::Signature::from_bytes(&sig)).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_message_verifies_and_tampering_does_not() {
+        let id = Identity::generate();
+        let m = id.write("room:abc", "Ann", 1_000, "hello", None, vec![]);
+        assert_eq!(m.verify(), Ok(()));
+        let mut t = m.clone();
+        t.text = "hell0".into();
+        assert!(t.verify().is_err(), "changed text");
+        let mut t = m.clone();
+        t.conv = "room:other".into();
+        assert!(t.verify().is_err(), "moved to another chat");
+        // Someone else signs the changed text under the old id: the id no longer matches.
+        let other = Identity::generate();
+        let mut t = other.write("room:abc", "Ann", 1_000, "evil", None, vec![]);
+        t.id = m.id.clone();
+        assert_eq!(t.verify(), Err("id does not match"));
+        // Claiming to be Ann's key with another key's signature.
+        let mut t = m.clone();
+        t.sig = other.sign(&m.body());
+        assert_eq!(t.verify(), Err("bad signature"));
+    }
+
+    #[test]
+    fn dm_conv_is_the_same_both_ways() {
+        let (a, b) = (Identity::generate().public(), Identity::generate().public());
+        assert_eq!(dm_conv(&a, &b), dm_conv(&b, &a));
+        let c = dm_conv(&a, &b);
+        let (x, y) = dm_keys(&c).unwrap();
+        assert!([x, y].contains(&a.as_str()) && [x, y].contains(&b.as_str()));
+        assert!(dm_keys("room:x").is_none());
+    }
+
+    #[test]
+    fn identity_is_kept() {
+        let dir = std::env::temp_dir().join(format!("chat-id-{}", random_hex(4)));
+        let p = dir.join("key");
+        let a = Identity::load_or_create(&p).unwrap().public();
+        let b = Identity::load_or_create(&p).unwrap().public();
+        assert_eq!(a, b);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

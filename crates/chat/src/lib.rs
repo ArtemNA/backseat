@@ -1,0 +1,33 @@
+//! The room chat's messages: signed records (`model`), where they are kept (`store`: the
+//! `ChatStore` trait, SQLite one implementation of it), and the exchange with the other
+//! members over the chat links (`engine`: delivery, acks, catching up on what one missed).
+//! Nothing here knows the transport: the engine gets text frames in and hands text frames
+//! out, so the links (media::chat) and a test harness drive it the same way.
+
+pub mod engine;
+pub mod model;
+pub mod store;
+
+pub use engine::{Engine, Event, SendError};
+pub use model::{dm_conv, room_conv, FileRef, Identity, Message};
+pub use store::{ChatStore, DaySum, SqliteStore};
+
+/// Messages are kept this long; older ones are pruned (here and by every member).
+pub const KEEP_DAYS: i64 = 30;
+pub const DAY_MS: i64 = 86_400_000;
+
+/// Milliseconds since 1970 (UTC).
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+pub(crate) fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
