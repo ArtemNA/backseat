@@ -2,6 +2,12 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.2.29-beta.2
+
+- **Voice no longer drops out when the other side's network holds packets.** On Wi-Fi, a friend's voice sometimes stops for 0.1-0.4 s and then comes all at once. Backseat now keeps a small reserve of their voice that grows to the holds it has seen lately (up to 0.3 s), so the next hold plays from it instead of dropping out. In our test, after the first few holds no sound went missing (before: 0.3 s missing each round). When the holds stop, the reserve shrinks back within about 2 minutes, in the pauses of speech.
+- The cost: while a friend's network keeps holding packets, their voice reaches you up to 0.2 s later.
+- The log says once a minute how much of each voice went missing and how big the reserve is.
+
 ## 0.2.29-beta.1
 
 - **A stream's sound no longer wheezes when the network holds packets.** On Wi-Fi, packets sometimes come in a burst after a pause of 0.1-0.3 s. The sound then broke up into bits for a moment (half of each syllable, then silence). Now the pause is one short gap and the sound goes on clean. In our test, a hold of 84-308 ms gave 1-8 breaks before; now it gives none.
