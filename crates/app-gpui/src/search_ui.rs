@@ -8,7 +8,6 @@ use crate::{avatar, color, Room, Shell};
 use backseat_core::chats::{self, Found};
 use chat::{Search, HAS_CODE, HAS_FILE, HAS_IMAGE, HAS_LINK};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -231,11 +230,9 @@ impl Shell {
                     .child(period("search-day", "search.day", 1))
                     .child(period("search-week", "search.week", 2)),
             )
-            .child(
+            .child(crate::scroll_y(
                 div()
                     .id("search-results")
-                    .flex_1()
-                    .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&s.scroll)
                     .child(
@@ -246,9 +243,9 @@ impl Shell {
                             .gap_1p5()
                             .children(results)
                             .when(s.found.is_empty(), |d| d.child(div().px_4().py_6().text_center().text_sm().text_color(rgb(color::muted())).child(t(if any { "search.none" } else { "search.hint" })))),
-                    )
-                    .vertical_scrollbar(&s.scroll),
-            )
+                    ),
+                &s.scroll,
+            ).flex_1().min_h_0())
     }
 
     /// Tests: a filter turned on or off by name, as its chip's click does.

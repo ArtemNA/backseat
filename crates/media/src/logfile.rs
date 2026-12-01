@@ -18,6 +18,31 @@ pub fn dir() -> PathBuf {
         .join("logs")
 }
 
+/// The newest log files and crash records in one `.tar.gz` at `out`, to send to someone on
+/// purpose (Settings, developer mode): `logs/` (the newest 3) and `crashes/` (the newest 5).
+/// Its size. STREAMER_DEBUG_LOGS_EMPTY: nothing in it (the gate's spoiled variant).
+pub fn bundle(out: &std::path::Path) -> std::io::Result<u64> {
+    fn add<W: std::io::Write>(tar: &mut tar::Builder<W>, dir: PathBuf, prefix: &str, newest: usize) -> std::io::Result<()> {
+        let mut files: Vec<std::fs::DirEntry> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.path().is_file()).collect();
+        files.sort_by_key(|e| std::cmp::Reverse(e.metadata().and_then(|m| m.modified()).ok()));
+        for e in files.into_iter().take(newest) {
+            tar.append_path_with_name(e.path(), format!("{prefix}/{}", e.file_name().to_string_lossy()))?;
+        }
+        Ok(())
+    }
+    if let Some(d) = out.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let gz = flate2::write::GzEncoder::new(std::fs::File::create(out)?, flate2::Compression::default());
+    let mut tar = tar::Builder::new(gz);
+    if std::env::var_os("STREAMER_DEBUG_LOGS_EMPTY").is_none() {
+        add(&mut tar, dir(), "logs", 3)?;
+        add(&mut tar, crate::crash::dir(), "crashes", 5)?;
+    }
+    tar.into_inner()?.finish()?;
+    Ok(std::fs::metadata(out)?.len())
+}
+
 /// Masks the user and password in every `scheme://user:pass@host`.
 pub fn redact(line: &str) -> String {
     let mut out = String::with_capacity(line.len());

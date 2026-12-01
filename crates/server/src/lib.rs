@@ -145,6 +145,9 @@ pub struct Server {
     cfg: Config,
     /// Signs and checks temporary rooms' codes; None: such rooms are refused.
     temp: Option<TempKey>,
+    /// Owner-only rooms (STREAMER_OWNER_ROOMS, for a public server): only signed codes and
+    /// these rooms open; None: any room opens (the default, for one's own server).
+    owner_only: Option<std::collections::HashSet<String>>,
     rooms: Mutex<Rooms>,
     next_id: AtomicU64,
     next_conn: AtomicU64,
@@ -161,7 +164,12 @@ impl Server {
 
     /// Like `new`, also taking temporary rooms signed with `temp`.
     pub fn with_temp(cfg: Config, temp: Option<TempKey>) -> Arc<Self> {
-        Arc::new(Self { cfg, temp, rooms: Mutex::default(), next_id: AtomicU64::new(1), next_conn: AtomicU64::new(1), connections: AtomicUsize::new(0), bytes_in: AtomicU64::new(0) })
+        Self::with_rooms(cfg, temp, None)
+    }
+
+    /// Like `with_temp`; `owner_only`: only signed codes and the rooms listed open.
+    pub fn with_rooms(cfg: Config, temp: Option<TempKey>, owner_only: Option<std::collections::HashSet<String>>) -> Arc<Self> {
+        Arc::new(Self { cfg, temp, owner_only, rooms: Mutex::default(), next_id: AtomicU64::new(1), next_conn: AtomicU64::new(1), connections: AtomicUsize::new(0), bytes_in: AtomicU64::new(0) })
     }
 
     pub fn router(self: &Arc<Self>) -> Router {
@@ -251,13 +259,20 @@ impl Server {
     }
 
     /// For a temporary room's code: its end time, or why it cannot be joined. None for any
-    /// other room.
+    /// other room, and for a lasting signed one. With owner-only rooms on, any other room
+    /// must be on the list.
     fn temp_ends(&self, room: &str) -> Result<Option<u64>, String> {
         if !protocol::temp::looks_temp(room) {
+            if self.owner_only.as_ref().is_some_and(|allow| !allow.contains(room)) {
+                return Err(protocol::temp::OWNER_ONLY.into());
+            }
             return Ok(None);
         }
         let key = self.temp.as_ref().ok_or(protocol::temp::OFF)?;
         let ends = key.check(room).ok_or(protocol::temp::INVALID)?;
+        if protocol::temp::is_forever(ends) {
+            return Ok(None);
+        }
         if protocol::temp::now() >= ends {
             return Err(protocol::temp::ENDED.into());
         }
@@ -360,14 +375,28 @@ impl Server {
 /// The page behind an invite link (`/j/K7Q2-9XMB-4TQ1`). Messengers make https links
 /// clickable but not `backseat://` ones, so the link comes here and the page hands the
 /// code to the app. Self-contained: no scripts or styles from anywhere else.
-async fn invite_page(headers: axum::http::HeaderMap, axum::extract::Path(code): axum::extract::Path<String>) -> axum::response::Response {
+/// A room's invite (`/j/CODE`, optionally `?title=...`: the room's name, carried on to the
+/// app as a temporary room's is, for a room nobody is in yet to show its name).
+async fn invite_page(
+    headers: axum::http::HeaderMap,
+    State(server): State<Arc<Server>>,
+    axum::extract::Path(code): axum::extract::Path<String>,
+    axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
+) -> axum::response::Response {
     use axum::response::IntoResponse;
     let clean = clean_code(&code);
-    if clean.len() != 12 {
+    // A room's 12 characters, or a lasting room made by the owner (signed, no end).
+    let lasting = server.temp.as_ref().and_then(|k| k.check(&clean)).is_some_and(protocol::temp::is_forever);
+    if clean.len() != 12 && !lasting {
         return (axum::http::StatusCode::NOT_FOUND, "no such invite").into_response();
     }
-    let href = with_server(clean.clone(), &headers);
-    page(&href, &clean, None, None)
+    let title = q.get("title").map(|t| t.trim().chars().take(MAX_TITLE_LEN).collect::<String>()).filter(|t| !t.is_empty());
+    let href = match &title {
+        Some(t) => format!("{clean}?title={}", percent_encode(t)),
+        None => clean.clone(),
+    };
+    let href = with_server(href, &headers);
+    page(&href, &clean, None, title.as_deref())
 }
 
 /// The app's link with this server's own address in it (`...?server=wss://host/ws`), so the
@@ -466,6 +495,10 @@ main{max-width:420px;margin:16px;background:#313338;border-radius:12px;padding:2
 h1{margin:0 0 6px;font-size:22px;color:#f2f3f5}
 a.btn{display:inline-block;margin:18px 0 10px;padding:11px 22px;border-radius:8px;background:#3b6fd8;color:#fff;font-weight:600;text-decoration:none}
 code{display:inline-block;margin-top:6px;padding:6px 10px;border-radius:6px;background:#1e1f22;color:#f2f3f5;font-size:18px;letter-spacing:.06em}
+.link{display:flex;gap:6px;margin-top:8px}
+.link input{flex:1;min-width:0;padding:8px 10px;border:0;border-radius:6px;background:#1e1f22;color:#f2f3f5;font:13px ui-monospace,Consolas,monospace}
+.link button{padding:8px 12px;border:0;border-radius:6px;background:#4e5058;color:#fff;font-weight:600;cursor:pointer}
+small{display:block;margin-top:12px;color:#949ba4}
 p{margin:6px 0;color:#b5bac1}
 </style></head>
 <body><main>
@@ -473,18 +506,22 @@ p{margin:6px 0;color:#b5bac1}
 <p id="lead">You are invited to a room.</p>
 <p id="until"></p>
 <a class="btn" id="open" href="backseat://join/{HREF}">Open in Backseat</a>
-<p id="manual">No app or nothing happens? In Backseat press “+”, choose “I have an invite” and enter:</p>
-<code id="code">{SHOWN}</code>
+<p id="manual">No app or nothing happens? In Backseat press “+”, choose “I have an invite” and paste this link:</p>
+<div class="link" id="linkrow"><input id="link" readonly><button id="copy" type="button">Copy</button></div>
+<small id="codeline"><span id="codenote">The code alone works only if your app already uses this server:</span> <code id="code">{SHOWN}</code></small>
 </main>
 <script>
 var ENDS={ENDS},ENDED={ENDED};
-var L={en:["You are invited to a room.","Open in Backseat","No app or nothing happens? In Backseat press “+”, choose “I have an invite” and enter:","A temporary room, open until ","This temporary room has ended."],
-uk:["Вас запрошують у кімнату.","Відкрити в Backseat","Немає застосунку або нічого не сталося? У Backseat натисніть «+», виберіть «Маю запрошення» і введіть:","Тимчасова кімната, відкрита до ","Ця тимчасова кімната завершилася."],
-ru:["Вас приглашают в комнату.","Открыть в Backseat","Нет приложения или ничего не произошло? В Backseat нажмите «+», выберите «Есть приглашение» и введите:","Временная комната, открыта до ","Эта временная комната завершилась."]};
+var L={en:["You are invited to a room.","Open in Backseat","No app or nothing happens? In Backseat press “+”, choose “I have an invite” and paste this link:","A temporary room, open until ","This temporary room has ended.","Copy","Copied","The code alone works only if your app already uses this server:"],
+uk:["Вас запрошують у кімнату.","Відкрити в Backseat","Немає застосунку або нічого не сталося? У Backseat натисніть «+», виберіть «Маю запрошення» і вставте це посилання:","Тимчасова кімната, відкрита до ","Ця тимчасова кімната завершилася.","Копіювати","Скопійовано","Сам код підійде, лише якщо ваш застосунок уже на цьому сервері:"],
+ru:["Вас приглашают в комнату.","Открыть в Backseat","Нет приложения или ничего не произошло? В Backseat нажмите «+», выберите «Есть приглашение» и вставьте эту ссылку:","Временная комната, открыта до ","Эта временная комната завершилась.","Копировать","Скопировано","Сам код подойдёт, только если ваше приложение уже на этом сервере:"]};
 var lang=(navigator.language||"").slice(0,2),l=L[lang]||L.en,$=function(i){return document.getElementById(i)};
-$("lead").textContent=l[0];$("open").textContent=l[1];$("manual").textContent=l[2];
+$("lead").textContent=l[0];$("open").textContent=l[1];$("manual").textContent=l[2];$("copy").textContent=l[5];$("codenote").textContent=l[7];
+// The page's own address: it names this server, so an app set to another (or none) still finds the room.
+$("link").value=location.href;
+$("copy").onclick=function(){var t=$("link");t.select();var ok=function(){$("copy").textContent=l[6]};if(navigator.clipboard){navigator.clipboard.writeText(t.value).then(ok,function(){document.execCommand("copy");ok()})}else{document.execCommand("copy");ok()}};
 if(ENDS){$("until").textContent=l[3]+new Date(ENDS*1000).toLocaleString(navigator.language||undefined,{dateStyle:"medium",timeStyle:"short"});}
-if(ENDED){$("lead").textContent=l[4];["until","open","manual","code"].forEach(function(i){$(i).style.display="none"});}
+if(ENDED){$("lead").textContent=l[4];["until","open","manual","linkrow","codeline"].forEach(function(i){$(i).style.display="none"});}
 else setTimeout(function(){location.href="backseat://join/{HREF}"},300);
 </script>
 </body></html>

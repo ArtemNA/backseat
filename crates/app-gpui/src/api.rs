@@ -618,7 +618,7 @@ fn rooms(core: &Arc<Core>) -> Vec<Value> {
                 "my_name": r.name,
                 "open": open,
                 "background": snap.background.contains(&r.room),
-                "temporary": protocol::temp::looks_temp(&r.room),
+                "temporary": protocol::temp::ends(&r.room).is_some(),
             })
         })
         .collect()

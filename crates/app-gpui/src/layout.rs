@@ -8,7 +8,6 @@ use crate::i18n::{t, tf, tu};
 use crate::{avatar, color, icon_button, row, set_setting, settings, side_link_badge, voice_avatar, voice_link, Room, Shell};
 use backseat_core::{self as core, chats, PeerView};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -32,6 +31,8 @@ pub struct Layout {
     pub stage_h: f32,
     /// The stage folded into one line.
     pub stage_folded: bool,
+    /// The chat folded into one line under the streams (they take the height).
+    pub chat_folded: bool,
     /// A drag of the stage's edge: (pointer y at its start, height then).
     drag: Option<(f32, f32)>,
     /// The window's width at the last draw (px).
@@ -52,6 +53,7 @@ impl Default for Layout {
             studio: false,
             stage_h: s.get("layout.stage").and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(380.).max(STAGE_MIN),
             stage_folded: s.get("layout.folded").and_then(|v| v.as_bool()).unwrap_or(false),
+            chat_folded: s.get("layout.chat_folded").and_then(|v| v.as_bool()).unwrap_or(false),
             drag: None,
             width: 1280.,
             tab: 0,
@@ -59,6 +61,49 @@ impl Default for Layout {
             people_medium: false,
         }
     }
+}
+
+/// Where we stream, sit in voice and watch: marks on the rail, lines over our bar. Read once
+/// a tick (`refresh_activity`), not at each draw: reading the sessions takes their locks.
+#[derive(Clone, Default)]
+pub struct Activity {
+    pub live: Option<String>,
+    pub voice: Option<String>,
+    pub watching: Vec<String>,
+}
+
+impl Activity {
+    /// A room's mark on the rail: what, its colour, its icon. Live first, then voice, then
+    /// watching.
+    pub fn mark(&self, room: &str) -> Option<(&'static str, u32, &'static str)> {
+        if self.live.as_deref() == Some(room) {
+            Some(("live", color::live(), "icons/monitor.svg"))
+        } else if self.voice.as_deref() == Some(room) {
+            Some(("voice", color::green(), "icons/headphones.svg"))
+        } else if self.watching.iter().any(|w| w == room) {
+            Some(("watch", color::accent(), "icons/play.svg"))
+        } else {
+            None
+        }
+    }
+}
+
+/// A small text button under the stage (fold the streams, the chat).
+fn fold_button(id: &'static str, label: String, _cx: &mut Context<Shell>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_2p5()
+        .py_1()
+        .rounded_md()
+        .cursor_pointer()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .bg(rgb(color::input()))
+        .border_1()
+        .border_color(rgb(color::line()))
+        .text_color(rgb(color::text()))
+        .hover(|s| s.bg(rgb(color::hover())).text_color(rgb(color::bright())))
+        .child(label)
 }
 
 fn section(text: String) -> Div {
@@ -112,6 +157,81 @@ impl Shell {
         }
     }
 
+    pub fn activity(&self) -> Activity {
+        self.act.clone()
+    }
+
+    /// Reads where we stream, sit in voice and watch (each tick). Our stream's room from its
+    /// session alone: its settings would wait on the stream's own lock (a stream starting).
+    /// STREAMER_DEBUG_NO_MARKS: nothing (the marks gate's spoiled variant).
+    pub fn refresh_activity(&mut self) {
+        if std::env::var_os("STREAMER_DEBUG_NO_MARKS").is_some() {
+            self.act = Activity::default();
+            return;
+        }
+        let v = &self.snap.voice;
+        self.act = Activity {
+            live: core::live_session(&self.core).map(|s| s.room.clone()),
+            voice: v.elsewhere.clone().or_else(|| (v.joined && self.snap.connected).then(|| self.snap.room.clone())),
+            watching: core::watching_rooms(&self.core),
+        };
+    }
+
+    /// Over our bar, where the room on screen does not show it: "Live in …", "Watching in …";
+    /// a click opens that room.
+    /// The lines' texts with their room codes (tests).
+    pub fn activity_texts(&self) -> Vec<String> {
+        self.activity_rows().into_iter().map(|(id, text, _, code)| format!("{id}:{code}:{text}")).collect()
+    }
+
+    fn activity_rows(&self) -> Vec<(&'static str, String, u32, String)> {
+        let act = self.activity();
+        let here = (!self.chat.home && self.snap.connected).then(|| self.snap.room.clone());
+        let label = |code: &str| self.rooms.iter().find(|r| r.room == code).map(Room::label).unwrap_or_else(|| code.to_string());
+        let mut lines: Vec<(&'static str, String, u32, String)> = vec![];
+        if let Some(r) = act.live.filter(|r| Some(r) != here.as_ref()) {
+            lines.push(("act-live", tf("lay.live_in", &[("room", &label(&r))]).to_string(), color::live(), r));
+        }
+        for r in act.watching.into_iter().filter(|r| Some(r) != here.as_ref()) {
+            lines.push(("act-watch", tf("lay.watching_in", &[("room", &label(&r))]).to_string(), color::accent(), r));
+        }
+        lines
+    }
+
+    fn activity_lines(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let lines = self.activity_rows();
+        if lines.is_empty() {
+            return None;
+        }
+        Some(div().flex_none().py_1().bg(rgb(color::bar())).border_b_1().border_color(rgb(color::line())).children(lines.into_iter().enumerate().map(|(i, (id, text, c, code))| {
+            div()
+                .id((id, i))
+                .mx_2()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .flex()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(color::hover())))
+                .child(div().size_2().flex_none().rounded_full().bg(rgb(c)))
+                .child(div().flex_1().min_w_0().truncate().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::text())).child(text))
+                .on_click(cx.listener(move |s, _, _, cx| s.open_room_code(&code, cx)))
+        })))
+    }
+
+    /// Opens a saved room by its code (from Home, a line over our bar, a private chat's
+    /// "online in").
+    pub fn open_room_code(&mut self, code: &str, cx: &mut Context<Self>) {
+        if let Some(r) = self.rooms.iter().find(|r| r.room == code).cloned() {
+            self.chat.home = false;
+            self.chat.conv = None;
+            self.open_room(r, cx);
+            cx.notify();
+        }
+    }
+
     fn set_people(&mut self, on: bool, cx: &mut Context<Self>) {
         // The people show where the search's results were.
         self.search.open = false;
@@ -124,9 +244,22 @@ impl Shell {
         cx.notify();
     }
 
-    fn fold_stage(&mut self, on: bool, cx: &mut Context<Self>) {
+    /// One of the two folds at a time: folding the streams unfolds the chat, and back.
+    pub fn fold_stage(&mut self, on: bool, cx: &mut Context<Self>) {
         self.layout.stage_folded = on;
         set_setting("layout.folded", serde_json::Value::Bool(on));
+        if on && self.layout.chat_folded {
+            self.fold_chat(false, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn fold_chat(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.layout.chat_folded = on;
+        set_setting("layout.chat_folded", serde_json::Value::Bool(on));
+        if on && self.layout.stage_folded {
+            self.fold_stage(false, cx);
+        }
         cx.notify();
     }
 
@@ -143,7 +276,11 @@ impl Shell {
     }
 
     /// A person's private chat, from the people column or a voice member.
+    /// STREAMER_DEBUG_WRITE_NOOP: nothing (the voice menu gate's spoiled variant).
     pub fn message_person(&mut self, peer: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if std::env::var_os("STREAMER_DEBUG_WRITE_NOOP").is_some() {
+            return;
+        }
         let key = chats::chat_peers(&self.snap.room).into_iter().find(|(id, _, _)| *id == peer).map(|(_, k, _)| k);
         if let Some(dm) = key.and_then(|k| chats::chat_dm(&k)) {
             self.open_conv(Some(dm), window, cx);
@@ -270,8 +407,10 @@ impl Shell {
                             })
                     }),
             )
+            .children(self.activity_lines(cx))
             .when(self.snap.connected && (self.snap.voice.joined || self.snap.voice.elsewhere.is_some()), |d| d.child(self.voice_bar(cx)))
-            .child(self.user_bar(&me, live, cx))
+            // Live anywhere (a room in the background too): its buttons, not "Go live".
+            .child(self.user_bar(&me, self.act.live.is_some(), cx))
     }
 
     /// Our name, live or not, the settings, and "Go live".
@@ -288,6 +427,7 @@ impl Shell {
                     let tip = crate::room::live_for(l.since_secs);
                     div().id("live-time").truncate().text_xs().text_color(rgb(0xff9aa0)).child(format!("● {}", crate::room::clock(l.since_secs))).tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx)).into_any_element()
                 }
+                None if live => div().truncate().text_xs().text_color(rgb(0xff9aa0)).child("● LIVE").into_any_element(),
                 None => div().truncate().text_xs().text_color(rgb(color::muted())).child(t("room.not_live")).into_any_element(),
             }))
             .child(icon_button("settings-btn", "icons/settings.svg", t("set.open"), color::bright()).on_click(cx.listener(|s, _, w, cx| s.open_settings(crate::dialogs::SetTab::General, w, cx))))
@@ -298,7 +438,7 @@ impl Shell {
             .when(live, |d| {
                 d.child(Button::new("change-live").cursor_pointer().small().icon(Icon::default().path("icons/sliders-horizontal.svg")).tooltip(t("live.change")).on_click(cx.listener(|s, _, w, cx| s.open_golive(true, w, cx))))
                     .child(Button::new("end-live").cursor_pointer().danger().small().icon(Icon::default().path("icons/monitor-off.svg")).tooltip(t("live.end")).on_click(cx.listener(|s, _, _, cx| {
-                        core::end_live(&s.core);
+                        core::end_live_anywhere(&s.core);
                         s.tick(cx);
                     })))
             })
@@ -342,7 +482,10 @@ impl Shell {
                     }))
                     .when(self.chat.dms.is_empty(), |d| d.child(div().px_4().py_3().text_sm().text_color(rgb(color::quiet())).child(t("lay.no_dms")))),
             )
-            .child(self.user_bar(&me, self.snap.live.is_some(), cx))
+            .children(self.activity_lines(cx))
+            // Voice, wherever it is, shows on Home too (as Discord's "Voice Connected").
+            .when(self.snap.voice.joined || self.snap.voice.elsewhere.is_some(), |d| d.child(self.voice_bar(cx)))
+            .child(self.user_bar(&me, self.act.live.is_some(), cx))
     }
 
     /// Home's middle: the private chat on screen.
@@ -360,10 +503,22 @@ impl Shell {
             .border_b_1()
             .border_color(rgb(color::line()))
             .when_some(d.clone(), |h, d| {
-                h.child(avatar(&d.name).size_6().text_xs()).child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(d.name.clone())).child(div().text_xs().text_color(rgb(if d.via.is_some() { color::green() } else { color::quiet() })).child(match &d.via {
-                    Some(r) => tf("lay.online_in", &[("room", &label(r))]).to_string(),
-                    None => t("lay.offline").to_string(),
-                }))
+                // "Online in <room>": a room of ours (shared with them); a click opens it.
+                let via = d.via.clone();
+                h.child(avatar(&d.name).size_6().text_xs()).child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(d.name.clone())).child(
+                    div()
+                        .id("dm-online-in")
+                        .text_xs()
+                        .text_color(rgb(if via.is_some() { color::green() } else { color::quiet() }))
+                        .when(via.is_some(), |x| x.cursor_pointer().hover(|s| s.underline()))
+                        .child(match &via {
+                            Some(r) => tf("lay.online_in", &[("room", &label(r))]).to_string(),
+                            None => t("lay.offline").to_string(),
+                        })
+                        .when_some(via.clone(), |x, code| {
+                            x.on_click(cx.listener(move |s, _, _, cx| s.open_room_code(&code, cx)))
+                        }),
+                )
             })
             .child(div().flex_1())
             .child(self.search_box());
@@ -503,7 +658,7 @@ impl Shell {
                         s.tick(cx);
                     })))
             });
-            let body = div().id("below").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.room.below).child(div().px_4().py_4().flex().flex_col().gap_4().children(buttons).when_some(line, |d, (text, bg, fg)| d.child(div().p_3().rounded_md().bg(rgb(bg)).text_color(rgb(fg)).child(text))).child(self.live_panel(&l))).vertical_scrollbar(&self.room.below);
+            let body = crate::scroll_y(div().id("below").overflow_y_scroll().track_scroll(&self.room.below).child(div().px_4().py_4().flex().flex_col().gap_4().children(buttons).when_some(line, |d, (text, bg, fg)| d.child(div().p_3().rounded_md().bg(rgb(bg)).text_color(rgb(fg)).child(text))).child(self.live_panel(&l))), &self.room.below).flex_1().min_h_0();
             return div().flex_1().h_full().min_w_0().bg(rgb(color::main())).flex().flex_col().child(header).child(body).into_any_element();
         }
         // The stage's height: as dragged, but the chat keeps at least CHAT_MIN.
@@ -511,7 +666,11 @@ impl Shell {
         let stage_h = self.layout.stage_h.clamp(STAGE_MIN, (avail - CHAT_MIN).max(STAGE_MIN));
         let stage_h = if narrow { stage_h.min(MINI_H) } else { stage_h };
         let folded = self.layout.stage_folded;
+        // The chat folded: the streams take the height (not in a narrow window).
+        // STREAMER_DEBUG_NO_CHAT_FOLD: never (the width gate's spoiled variant).
+        let chat_folded = self.layout.chat_folded && !watched.is_empty() && !narrow && !folded && std::env::var_os("STREAMER_DEBUG_NO_CHAT_FOLD").is_none();
         let names = watched.iter().map(|p| p.name.clone()).collect::<Vec<_>>().join(", ");
+        let fps = watched.first().and_then(|p| self.snap.watches.iter().find(|w| w.streamer == p.id)).map(|w| w.shown_fps);
         let stage = (!watched.is_empty()).then(|| {
             if folded {
                 div()
@@ -519,7 +678,7 @@ impl Shell {
                     .flex_none()
                     .mx_4()
                     .mt_3()
-                    .h(px(44.))
+                    .h(px(52.))
                     .px_3()
                     .rounded_lg()
                     .bg(rgb(color::code()))
@@ -528,36 +687,86 @@ impl Shell {
                     .gap_2()
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(color::hover())))
-                    .child(div().size_2().rounded_full().bg(rgb(color::live())))
-                    .child(div().flex_1().truncate().child(tf("lay.watching_who", &[("who", &names)])))
-                    .child(div().text_xs().text_color(rgb(color::muted())).child(t("lay.unfold")))
+                    .child(div().size_2().flex_none().rounded_full().bg(rgb(color::live())))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().truncate().text_color(rgb(color::bright())).child(match fps {
+                                Some(f) => format!("{} · {f:.0} fps", tf("lay.watching_who", &[("who", &names)])),
+                                None => tf("lay.watching_who", &[("who", &names)]).to_string(),
+                            }))
+                            .child(div().truncate().text_xs().text_color(rgb(color::muted())).child(t("lay.stage_folded"))),
+                    )
+                    .child(div().text_color(rgb(color::muted())).child("▼"))
                     .on_click(cx.listener(|s, _, _, cx| s.fold_stage(false, cx)))
                     .into_any_element()
             } else {
                 div()
-                    .flex_none()
+                    .when(chat_folded, |d| d.flex_1().min_h_0())
+                    .when(!chat_folded, |d| d.flex_none())
                     .flex()
                     .flex_col()
-                    .child(div().h(px(stage_h)).flex().flex_col().child(self.stage(&watched, cx)))
+                    .child(div().when(chat_folded, |d| d.flex_1().min_h_0()).when(!chat_folded, |d| d.h(px(stage_h))).flex().flex_col().child(self.stage(&watched, cx)))
                     .child(
                         div()
                             .id("stage-edge")
-                            .h(px(14.))
+                            .h(px(34.))
                             .mx_4()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .cursor(CursorStyle::ResizeRow)
+                            .when(!chat_folded, |d| d.cursor(CursorStyle::ResizeRow))
                             .child(div().flex_1())
                             .child(div().w(px(44.)).h(px(4.)).rounded_full().bg(rgb(color::strong())))
-                            .child(div().flex_1().flex().justify_end().child(div().id("stage-fold").cursor_pointer().text_xs().text_color(rgb(color::quiet())).hover(|s| s.text_color(rgb(color::bright()))).child(t("lay.fold")).on_click(cx.listener(|s, _, _, cx| s.fold_stage(true, cx)))))
-                            .on_mouse_down(MouseButton::Left, cx.listener(move |s, e: &MouseDownEvent, _, _| s.layout.drag = Some((f32::from(e.position.y), stage_h)))),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .justify_end()
+                                    .gap_1()
+                                    .child(fold_button("stage-fold", format!("▲ {}", t("lay.fold_streams")), cx).on_click(cx.listener(|s, _, _, cx| s.fold_stage(true, cx))))
+                                    .when(!narrow, |d| {
+                                        let label = if chat_folded { format!("▲ {}", t("lay.unfold_chat")) } else { format!("▼ {}", t("lay.fold_chat")) };
+                                        d.child(fold_button("chat-fold", label, cx).on_click(cx.listener(move |s, _, _, cx| s.fold_chat(!chat_folded, cx))))
+                                    }),
+                            )
+                            // The edge drags the height (not while the chat is folded: the
+                            // streams take it all then).
+                            .when(!chat_folded, |d| d.on_mouse_down(MouseButton::Left, cx.listener(move |s, e: &MouseDownEvent, _, _| s.layout.drag = Some((f32::from(e.position.y), stage_h))))),
                     )
                     .into_any_element()
             }
         });
         let also = self.also_live(&others, cx);
-        let chat = self.chat_body(window, cx);
+        let chat = if chat_folded {
+            // One line at the bottom: what is new there; a click unfolds it.
+            let unread = chats::chat_unread_rooms().get(&self.snap.room).copied().unwrap_or(0);
+            div()
+                .id("chat-folded")
+                .flex_none()
+                .mx_4()
+                .mb_4()
+                .h(px(44.))
+                .px_3()
+                .rounded_lg()
+                .bg(rgb(color::input()))
+                .flex()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(color::hover())))
+                .child(div().text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD).child(format!("# {}", t("chat.room"))))
+                .when(unread > 0, |d| d.child(badge(unread)))
+                .child(div().flex_1().truncate().text_xs().text_color(rgb(color::muted())).child(t("lay.chat_folded")))
+                .child(div().text_color(rgb(color::muted())).child("▲"))
+                .on_click(cx.listener(|s, _, _, cx| s.fold_chat(false, cx)))
+                .into_any_element()
+        } else {
+            self.chat_body(window, cx)
+        };
         let overflow = self.room.overflow.clone();
         let center = self.room.center.clone();
         div()
@@ -609,7 +818,7 @@ impl Shell {
     /// "Also live": who else streams, a click to watch.
     fn also_live(&self, others: &[PeerView], cx: &mut Context<Self>) -> Option<impl IntoElement> {
         (!others.is_empty()).then(|| {
-            div().flex_none().mx_4().mt_2().flex().flex_wrap().items_center().gap_2().text_sm().text_color(rgb(color::muted())).child(t("room.also_live")).children(others.iter().map(|p| {
+            div().flex_none().mx_4().mt_2().mb_2().pb_2().border_b_1().border_color(rgb(color::line())).flex().flex_wrap().items_center().gap_2().text_sm().text_color(rgb(color::muted())).child(t("room.also_live")).children(others.iter().map(|p| {
                 let id = p.id;
                 div()
                     .id(SharedString::from(format!("watch-{id}")))

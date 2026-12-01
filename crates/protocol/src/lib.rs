@@ -127,6 +127,16 @@ pub mod temp {
     pub const ENDED: &str = "temporary room ended";
     pub const INVALID: &str = "invalid temporary room link";
     pub const OFF: &str = "temporary rooms are off on this server";
+    /// The server opens only rooms its owner made (signed codes, and the rooms it lists).
+    pub const OWNER_ONLY: &str = "this server opens only rooms made by its owner";
+
+    /// A signed code's end that never comes (all its bits set: the year 3058): a lasting room
+    /// made by the server's owner (`maketemp --forever`).
+    pub const FOREVER: u64 = (1 << END_BITS) - 1;
+
+    pub fn is_forever(ends: u64) -> bool {
+        ends == FOREVER
+    }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Parts {
@@ -168,9 +178,10 @@ pub mod temp {
         b
     }
 
-    /// When a temporary room ends (unix seconds), or None for any other room.
+    /// When a temporary room ends (unix seconds), or None for any other room (a lasting
+    /// signed one too).
     pub fn ends(room: &str) -> Option<u64> {
-        decode(room).map(|p| p.ends)
+        decode(room).map(|p| p.ends).filter(|e| !is_forever(*e))
     }
 
     pub fn now() -> u64 {

@@ -4,6 +4,8 @@
 use crate::i18n::{t, tf};
 use crate::{color, set_setting, settings, Shell};
 use backseat_core as core;
+use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -290,16 +292,37 @@ impl Shell {
                         .flex_col()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(name.clone()))
-                        // Mouth to ear with them, renewed every 2 s ("?" for a part not known
-                        // yet: their side comes from them, an older version tells nothing).
+                        // Mouth to ear with them, renewed every 2 s, in a box of its own: the
+                        // whole first, then its parts ("?" for one not known yet: their side
+                        // comes from them, an older version tells nothing).
                         .children(core::peer_latency(&self.core, id).map(|l| {
-                            let ms = |v: Option<f64>| v.map(|v| format!("{v:.0}")).unwrap_or_else(|| "?".into());
+                            let ms = |v: Option<f64>| v.map(|v| format!("{v:.0} {}", t("unit.ms"))).unwrap_or_else(|| "?".into());
+                            let known = l.theirs.is_some() && l.network.is_some();
+                            let row = |label: SharedString, value: String, strong: bool| {
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .gap_2()
+                                    .text_xs()
+                                    .child(div().text_color(rgb(if strong { color::text() } else { color::muted() })).child(label))
+                                    .child(div().when(strong, |d| d.font_weight(FontWeight::BOLD)).text_color(rgb(if strong { color::bright() } else { color::text() })).child(value))
+                            };
                             div()
+                                .id("voice-latency")
+                                .mt_1()
+                                .p_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(color::line()))
+                                .bg(rgb(color::side()))
                                 .flex()
                                 .flex_col()
-                                // A part not known (an older version, no report yet): at least.
-                                .child(div().text_xs().text_color(rgb(color::text())).child(tf(if l.theirs.is_some() && l.network.is_some() { "voice.latency" } else { "voice.latency_min" }, &[("n", &format!("{:.0}", l.total()))])))
-                                .child(div().text_xs().text_color(rgb(color::muted())).child(tf("voice.latency_parts", &[("a", &ms(l.theirs)), ("b", &ms(l.network)), ("c", &format!("{:.0}", l.buffer)), ("d", &format!("{:.0}", l.output))])))
+                                .gap_1()
+                                .child(row(t("lat.total"), format!("{} {:.0} {}", if known { "≈" } else { "≥" }, l.total(), t("unit.ms")), true))
+                                .child(row(t("lat.theirs"), ms(l.theirs), false))
+                                .child(row(t("lat.network"), ms(l.network), false))
+                                .child(row(t("lat.buffer"), ms(Some(l.buffer)), false))
+                                .child(row(t("lat.output"), ms(Some(l.output)), false))
                         }))
                         .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::muted())).child(tf("voice.volume", &[("n", &format!("{:.0}", m.percent))])))
                         .child(div().cursor_pointer().child(Slider::new(&m.slider)))
@@ -359,7 +382,20 @@ impl Shell {
                                         cx.notify();
                                     })),
                             )
-                        }),
+                        })
+                        // A private message to them (Home, their chat).
+                        .child(
+                            gpui_kit::component::button::Button::new("voice-write")
+                                .cursor_pointer()
+                                .primary()
+                                .small()
+                                .w_full()
+                                .label(t("voice.write"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.voice_menu = None;
+                                    this.message_person(id, window, cx);
+                                })),
+                        ),
                 )
                 .into_any_element(),
         )

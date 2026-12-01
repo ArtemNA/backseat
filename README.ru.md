@@ -17,6 +17,11 @@
   <a href="../../releases/latest"><b>Скачать для Windows</b></a>
 </p>
 
+<p align="center">
+  <b>Попробуй сейчас:</b> <a href="https://streamer-signaling.onrender.com/j/TWTG-M4VC-THR7?title=Backseat%20testing">Backseat testing</a> — публичная комната на нашем публичном тестовом сервере, открытая для всех.<br>
+  Хочешь свою комнату или сервер? <a href="../../issues">Попроси</a>.
+</p>
+
 ![Просмотр стрима друга](.github/readme/watching.png)
 
 ## Что это

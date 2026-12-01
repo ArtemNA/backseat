@@ -10,7 +10,6 @@ use backseat_core::{self as core, GoLive, Sources};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{Disableable as _, IndexPath, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -95,6 +94,8 @@ struct Pref {
     section: Option<&'static str>,
     key: &'static str,
     values: Vec<&'static str>,
+    /// The lines as shown (in the language of when the settings opened).
+    labels: Vec<SharedString>,
     picker: Entity<SelectState<Vec<SharedString>>>,
 }
 
@@ -112,6 +113,8 @@ pub enum SetTab {
 
 pub struct SettingsState {
     pub tab: SetTab,
+    /// "Send the logs" asked: the warning and whom to, under the developer section.
+    pub send_logs: bool,
     server: Entity<InputState>,
     prefs: Vec<Pref>,
     pub status: String,
@@ -249,6 +252,11 @@ fn follow_new_source(g: &mut GoLiveState) {
     if g.editing && other && !g.res_hand && pref("stream", "res").is_empty() {
         g.res_picked = false;
     }
+}
+
+/// Developer mode: the logs and the remote control show in the settings.
+pub fn dev_mode() -> bool {
+    settings().get("dev").and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
 fn small(t: impl Into<SharedString>) -> Div {
@@ -719,7 +727,7 @@ impl Shell {
             .overflow_hidden()
             .child(div().px_6().pt_5().pb_3().flex().flex_col().gap_1().child(div().text_size(px(18.)).font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(t(if g.editing { "live.change_title" } else { "golive.title" }))).child(small(tf("golive.sub", &[("room", &room), ("n", &peers.saturating_sub(1))]))))
             .child(
-                div().id("golive-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&g.scroll).child(
+                crate::scroll_y(div().id("golive-scroll").overflow_y_scroll().track_scroll(&g.scroll).child(
                     div()
                         .px_6()
                         .pb_4()
@@ -757,7 +765,7 @@ impl Shell {
                                 .child(small(t("up.limit_hint")))
                                 .when(over, |d| d.child(banner(tf("up.over", &[("need", &num(need)), ("limit", &num(limit))]), true))),
                         ),
-                ).vertical_scrollbar(&g.scroll),
+                ), &g.scroll).flex_1().min_h_0(),
             )
             // Above the buttons, not at the end of the scrolled list: a failed Apply showed
             // its reason out of sight, so the dialog only seemed not to close.
@@ -857,12 +865,16 @@ impl Shell {
             let row = items.iter().position(|(v, _)| *v == now).unwrap_or(0);
             let labels: Vec<SharedString> = items.iter().map(|(_, l)| SharedString::from(l.clone())).collect();
             let values: Vec<&'static str> = items.iter().map(|(v, _)| *v).collect();
-            let picker = cx.new(|cx| SelectState::new(labels, Some(IndexPath::new(row)), window, cx));
+            let picker = cx.new(|cx| SelectState::new(labels.clone(), Some(IndexPath::new(row)), window, cx));
             let vals = values.clone();
-            subs.push(cx.subscribe_in(&picker, window, move |this: &mut Shell, p, e: &SelectEvent<Vec<SharedString>>, _, cx| {
+            subs.push(cx.subscribe_in(&picker, window, move |this: &mut Shell, p, e: &SelectEvent<Vec<SharedString>>, window, cx| {
                 let SelectEvent::Confirm(_) = e;
                 let row = p.read(cx).selected_index(cx).map_or(0, |i| i.row);
                 set_pref(section, key, vals.get(row).copied().unwrap_or(""));
+                if section.is_none() && key == "lang" {
+                    this.relabel_settings(window, cx);
+                    return;
+                }
                 // A theme shows at once: our colours are read at each draw, the components'
                 // are set here.
                 if section.is_none() && key == "theme" {
@@ -875,15 +887,113 @@ impl Shell {
                 }
                 cx.notify();
             }));
-            prefs.push(Pref { section, key, values, picker });
+            prefs.push(Pref { section, key, values, labels, picker });
         }
         let update = self.update.clone().or_else(|| self.dialogs.settings.as_ref().and_then(|s| s.update.clone()));
         let (threshold, sub) = self.threshold_slider(window, cx);
         subs.push(sub);
-        self.dialogs.settings = Some(SettingsState { tab, server, prefs, status: String::new(), update, scroll: ScrollHandle::new(), _subs: subs, threshold, sounding: core::sounding_programs(), token_shown: false });
+        self.dialogs.settings = Some(SettingsState { tab, server, prefs, status: String::new(), update, scroll: ScrollHandle::new(), _subs: subs, threshold, sounding: core::sounding_programs(), token_shown: false, send_logs: false });
         self.dialogs.open = Some(Open::Settings);
         eprintln!("settings: opened in {} ms", started.elapsed().as_millis());
         cx.notify();
+    }
+
+    /// Another language picked: the settings again, on the same tab, so every list's lines
+    /// are in it (they were made when the settings opened). STREAMER_DEBUG_NO_RELABEL: kept
+    /// (the spoiled variant: lists in the old language until opened again).
+    fn relabel_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::env::var_os("STREAMER_DEBUG_NO_RELABEL").is_none() {
+            if let Some(tab) = self.dialogs.settings.as_ref().map(|s| s.tab) {
+                self.open_settings(tab, window, cx);
+            }
+        }
+        if std::env::var_os("STREAMER_APP_TEST_GPUI").is_some() {
+            if let Some(p) = self.dialogs.settings.as_ref().and_then(|s| s.prefs.iter().find(|p| p.section == Some("stream") && p.key == "res")) {
+                eprintln!("test: settings list stream.res first line {}", p.labels.first().map(|l| l.to_string()).unwrap_or_default());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Developer mode's part of the settings: open the logs' folder; send the logs and crash
+    /// records to someone, privately, after a warning (they hold personal things).
+    fn dev_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let asked = self.dialogs.settings.as_ref().is_some_and(|s| s.send_logs);
+        let online: Vec<core::chats::DmItem> = core::chats::chat_dms().into_iter().filter(|d| d.via.is_some()).collect();
+        div()
+            .ml_6()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(Button::new("set-logs").cursor_pointer().label(t("set.open_logs")).on_click(cx.listener(|s, _, _, cx| {
+                        if let Err(e) = core::open_logs() {
+                            s.error = Some(e);
+                        }
+                        cx.notify();
+                    })))
+                    .when(core::chats::enabled(), |d| {
+                        d.child(Button::new("set-send-logs").cursor_pointer().label(t("set.send_logs")).on_click(cx.listener(|s, _, _, cx| {
+                            if let Some(st) = s.dialogs.settings.as_mut() {
+                                st.send_logs = !st.send_logs;
+                            }
+                            cx.notify();
+                        })))
+                    }),
+            )
+            .child(small(t("set.logs_hint")))
+            .when(asked, |d| {
+                d.child(
+                    div()
+                        .id("send-logs")
+                        .w_full()
+                        .p_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(0x7a5c1e))
+                        .bg(rgb(0x3a3220))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(div().text_xs().text_color(rgb(0xf0d48a)).child(t("set.send_logs_warn")))
+                        .child(div().flex().flex_wrap().gap_2().children(online.iter().enumerate().map(|(i, p)| {
+                            let conv = p.conv.clone();
+                            Button::new(("send-logs-to", i)).cursor_pointer().small().label(tf("set.send_logs_to", &[("name", &p.name)])).on_click(cx.listener(move |s, _, w, cx| s.send_logs_to(conv.clone(), w, cx)))
+                        })))
+                        .when(online.is_empty(), |d| d.child(small(t("set.send_logs_none")))),
+                )
+            })
+    }
+
+    /// The logs and crash records, packed, to a private chat (it opens; the file is shared
+    /// there as any other).
+    pub fn send_logs_to(&mut self, conv: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_dialog(cx);
+        self.open_conv(Some(conv), window, cx);
+        let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Backseat").join("reports");
+        let out = dir.join(format!("backseat-logs-{}.tar.gz", chat::now_ms()));
+        let task = cx.background_executor().spawn({
+            let out = out.clone();
+            async move { media::logfile::bundle(&out) }
+        });
+        cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
+            let r = task.await;
+            let _ = this.update_in(cx, |s, window, cx| match r {
+                Ok(n) => {
+                    eprintln!("logs: packed {n} bytes for a private chat");
+                    s.share_files(vec![out], window, cx);
+                }
+                Err(e) => {
+                    s.chat.error = Some(e.to_string());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Picks a value in one of the settings' lists the way a click does (tests).
@@ -893,6 +1003,9 @@ impl Shell {
         let Some(row) = p.values.iter().position(|v| *v == value) else { return false };
         p.picker.update(cx, |s, cx| s.set_selected_index(Some(IndexPath::new(row)), window, cx));
         set_pref(section, key, value);
+        if section.is_none() && key == "lang" {
+            self.relabel_settings(window, cx);
+        }
         if section == Some("voice") {
             crate::voice_ui::apply_settings(&self.core);
         }
@@ -1069,11 +1182,13 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap_4()
-                .child(field(tu("set.server"), div().rounded_md().bg(rgb(color::rail())).child(Input::new(&st.server).disabled(core::built_in().is_some())).into_any_element()))
-                .child(small(match core::built_in() {
-                    Some(u) => tf("set.server_fixed", &[("url", &u)]),
-                    None => t("set.server_hint"),
-                }))
+                // The server: in developer mode (or a build with none built in, which needs it).
+                .when(dev_mode() || core::built_in().is_none(), |d| {
+                    d.child(field(tu("set.server"), div().rounded_md().bg(rgb(color::rail())).child(Input::new(&st.server).disabled(core::built_in().is_some())).into_any_element())).child(small(match core::built_in() {
+                        Some(u) => tf("set.server_fixed", &[("url", &u)]),
+                        None => t("set.server_hint"),
+                    }))
+                })
                 .child(field(tu("connect.language"), pick(None, "lang")))
                 .child(field(tu("set.theme"), pick(None, "theme")))
                 .child(Checkbox::new("set-tray").cursor_pointer().label(t("set.tray")).checked(tray).on_click(cx.listener(|s, v: &bool, _, cx| {
@@ -1089,12 +1204,15 @@ impl Shell {
                     crate::autostart::sync();
                     cx.notify();
                 })))
-                .child(div().flex().flex_col().items_start().gap_1p5().child(Button::new("set-logs").cursor_pointer().label(t("set.open_logs")).on_click(cx.listener(|s, _, _, cx| {
-                    if let Err(e) = core::open_logs() {
-                        s.error = Some(e);
+                // Developer mode: the logs, the remote control tab, sending the logs to someone.
+                .child(Checkbox::new("set-dev").cursor_pointer().label(t("set.dev")).checked(dev_mode()).on_click(cx.listener(|s, v: &bool, _, cx| {
+                    set_setting("dev", serde_json::Value::Bool(*v));
+                    if let Some(st) = s.dialogs.settings.as_mut() {
+                        st.send_logs = false;
                     }
                     cx.notify();
-                }))).child(small(t("set.logs_hint"))))
+                })))
+                .when(dev_mode(), |d| d.child(self.dev_section(cx)))
                 .into_any_element(),
             SetTab::Stream => div()
                 .flex()
@@ -1302,8 +1420,8 @@ impl Shell {
                     .gap_4()
                     .px_6()
                     .pb_4()
-                    .child(div().w(px(150.)).flex_none().flex().flex_col().gap_1().child(tab_button(SetTab::General, "tab-general", t("set.general"), cx)).child(tab_button(SetTab::Stream, "tab-stream", t("set.stream"), cx)).child(tab_button(SetTab::Watch, "tab-watch", t("set.watch"), cx)).child(tab_button(SetTab::Voice, "tab-voice", t("set.voice"), cx)).child(tab_button(SetTab::Updates, "tab-updates", t("set.updates"), cx)).child(tab_button(SetTab::Remote, "tab-remote", t("set.remote"), cx)))
-                    .child(div().id("set-page").flex_1().min_w_0().overflow_y_scroll().track_scroll(&st.scroll).child(div().pb_2().pr_3().child(page)).vertical_scrollbar(&st.scroll)),
+                    .child(div().w(px(150.)).flex_none().flex().flex_col().gap_1().child(tab_button(SetTab::General, "tab-general", t("set.general"), cx)).child(tab_button(SetTab::Stream, "tab-stream", t("set.stream"), cx)).child(tab_button(SetTab::Watch, "tab-watch", t("set.watch"), cx)).child(tab_button(SetTab::Voice, "tab-voice", t("set.voice"), cx)).child(tab_button(SetTab::Updates, "tab-updates", t("set.updates"), cx)).when(dev_mode() || crate::api::load().enabled, |d| d.child(tab_button(SetTab::Remote, "tab-remote", t("set.remote"), cx))))
+                    .child(crate::scroll_y(div().id("set-page").overflow_y_scroll().track_scroll(&st.scroll).child(div().pb_2().pr_3().child(page)), &st.scroll).flex_1().min_w_0()),
             )
             .child(div().px_6().py_4().flex().justify_end().bg(rgb(color::side())).child(Button::new("set-close").cursor_pointer().primary().label(t("set.close")).on_click(cx.listener(|s, _, _, cx| s.close_dialog(cx)))))
             .into_any_element()

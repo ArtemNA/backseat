@@ -1890,6 +1890,13 @@ pub fn live_session(app: &App) -> Option<Arc<Session>> {
     open.or_else(|| app.background.lock().unwrap().iter().find(|(_, s)| s.host().is_some()).map(|(_, s)| s.clone()))
 }
 
+/// Rooms where we watch someone: the open one and those kept in the background.
+pub fn watching_rooms(app: &App) -> Vec<String> {
+    let open = app.session.lock().unwrap().clone().filter(|s| !s.watching().is_empty()).map(|s| s.room.clone());
+    let bg: Vec<String> = app.background.lock().unwrap().iter().filter(|(_, s)| !s.watching().is_empty()).map(|(_, s)| s.room.clone()).collect();
+    open.into_iter().chain(bg).collect()
+}
+
 /// Our stream wherever it runs (`live_session`): its room code and settings.
 pub fn live_anywhere(app: &App) -> Option<(String, GoLive)> {
     let s = live_session(app)?;
@@ -1989,7 +1996,13 @@ pub fn end_live(app: &App) {
 /// A watch's settings: the stream's sound through the shared output only if asked
 /// (`VoiceSettings::stream_echo`).
 fn viewer_config(app: &App) -> ViewerConfig {
-    ViewerConfig { shared_audio: app.voice_settings.lock().unwrap().stream_echo, ..Default::default() }
+    let mut cfg = ViewerConfig { shared_audio: app.voice_settings.lock().unwrap().stream_echo, ..Default::default() };
+    // Tests only: STREAMER_DEBUG_NET_LOSS=<percent> drops that share of the stream's packets
+    // on the way in (as viewer.exe --debug-loss), for the app's own viewer.
+    if let Some(p) = std::env::var("STREAMER_DEBUG_NET_LOSS").ok().and_then(|v| v.parse::<f64>().ok()) {
+        cfg.impair.loss_pct = p;
+    }
+    cfg
 }
 
 /// Watches a streamer in the open room. Blocks: run it off the UI thread (creating the

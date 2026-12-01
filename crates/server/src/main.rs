@@ -40,7 +40,18 @@ async fn main() {
         }
     };
     println!("server: temporary rooms {}", if temp.is_some() { "on" } else { "off (no STREAMER_TEMP_SECRET)" });
-    let server = server::Server::with_temp(server::Config::default(), temp);
+    // A public server: only rooms its owner made (signed codes, `maketemp --forever`) and
+    // the rooms listed in STREAMER_ALLOWED_ROOMS (codes, comma-separated) open.
+    let owner_only = std::env::var("STREAMER_OWNER_ROOMS").ok().filter(|v| matches!(v.trim(), "1" | "on" | "true")).map(|_| {
+        std::env::var("STREAMER_ALLOWED_ROOMS").unwrap_or_default().split(',').map(|c| c.trim().replace('-', "").to_ascii_uppercase()).filter(|c| !c.is_empty()).collect::<std::collections::HashSet<String>>()
+    });
+    if let Some(allow) = &owner_only {
+        println!("server: owner-only rooms: signed codes and {} listed room(s)", allow.len());
+        if temp.is_none() {
+            eprintln!("server: owner-only rooms without STREAMER_TEMP_SECRET: only the listed rooms open");
+        }
+    }
+    let server = server::Server::with_rooms(server::Config::default(), temp, owner_only);
     let listener = match tokio::net::TcpListener::bind(&listen).await {
         Ok(l) => l,
         Err(e) => {

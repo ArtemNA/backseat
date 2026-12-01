@@ -10,7 +10,6 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -109,7 +108,8 @@ pub fn invite_link(r: &Room) -> String {
     let rest = r.server.strip_prefix("ws").unwrap_or(&r.server);
     let host = rest.split("://").nth(1).unwrap_or_default().split('/').next().unwrap_or_default();
     let proto = rest.split("://").next().unwrap_or_default();
-    if protocol::temp::looks_temp(&r.room) {
+    // A temporary room's link (/t/, with its end); a lasting signed one is an ordinary room's.
+    if protocol::temp::ends(&r.room).is_some() {
         let title = r.title.as_deref().map(|t| format!("?title={}", percent_encode(t))).unwrap_or_default();
         return format!("http{proto}://{host}/t/{}{title}", fmt_code(&r.room));
     }
@@ -537,7 +537,7 @@ impl Shell {
         let label = |text: SharedString| div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::muted())).child(text);
         let server_row = core::built_in().is_none() && mode != Mode::Direct;
         // Like the webview: the darkest page, the form a card on it, fields darker than the card.
-        div().id("join-page").size_full().bg(rgb(color::rail())).overflow_y_scroll().track_scroll(&self.join.scroll).child(div().min_h_full().flex().flex_col().items_center().child(
+        crate::scroll_y(div().id("join-page").size_full().bg(rgb(color::rail())).overflow_y_scroll().track_scroll(&self.join.scroll).child(div().min_h_full().flex().flex_col().items_center().child(
             div()
                 .my_auto()
                 .py_8()
@@ -585,7 +585,7 @@ impl Shell {
                 .child(Button::new("join-settings").cursor_pointer().ghost().label(t("set.open")).on_click(cx.listener(|s, _, w, cx| s.open_settings(crate::dialogs::SetTab::General, w, cx)))),
                 ),
         ))
-        .vertical_scrollbar(&self.join.scroll)
+        , &self.join.scroll).size_full()
     }
 
     fn render_direct(&self, cx: &mut Context<Self>) -> impl IntoElement {

@@ -21,6 +21,10 @@ pub const SWITCH: &str = "--video-process";
 /// More crashes than this within `CRASH_WINDOW` and the video gives up.
 const MAX_RESTARTS: usize = 3;
 const CRASH_WINDOW: Duration = Duration::from_secs(60);
+/// AV1 on the GPU ending its process this often moves to the CPU (dav1d): one end may be
+/// chance, and dav1d may not keep up with 1440p60 (it fell behind on the hardest picture).
+const AV1_GPU_ENDS: usize = 2;
+const AV1_GPU_WINDOW: Duration = Duration::from_secs(180);
 /// The video window's thread stands still for this long: the process hangs. Short, as a hung
 /// window thread may hold up the app's own input (Windows joins the input of a child window
 /// and its parent); a GPU stalled this long is reset by Windows anyway (TDR, 2 s). The window
@@ -242,6 +246,12 @@ pub struct Remote {
     /// Asks the streamer for a keyframe (a new process, a dropped frame, the decoder's ask).
     keyframe: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     crashes: Mutex<VecDeque<Instant>>,
+    /// AV1 on the CPU (dav1d) from now on: a process decoding it on the GPU ended on its own
+    /// (a user's, 7 times in 5 minutes with code -1 and no word, on a 1440p60 stream).
+    av1_on_cpu: AtomicBool,
+    /// When processes decoding AV1 on the GPU ended on their own (`AV1_GPU_ENDS` within
+    /// `AV1_GPU_WINDOW` and the next decodes on the CPU).
+    av1_gpu_ends: Mutex<VecDeque<Instant>>,
     health: Mutex<Health>,
     /// When the app last sent a window command: reports older than that may not undo it.
     last_command: Mutex<Instant>,
@@ -328,6 +338,8 @@ impl Remote {
             sink,
             keyframe: Mutex::new(None),
             crashes: Mutex::new(VecDeque::new()),
+            av1_on_cpu: AtomicBool::new(false),
+            av1_gpu_ends: Mutex::new(VecDeque::new()),
             health: Mutex::new(Health::new()),
             last_command: Mutex::new(Instant::now()),
             runs: AtomicU64::new(0),
@@ -356,6 +368,7 @@ impl Remote {
 
     /// The compressed stream's caps and decoder; the process builds its decoder from them.
     pub fn set_stream(&self, caps: &str, decoder: &str) {
+        let decoder = if decoder == "d3d11av1dec" && self.av1_on_cpu.load(Ordering::SeqCst) { "dav1ddec" } else { decoder };
         let mut d = self.desired.lock().unwrap();
         d.stream = Some((caps.into(), decoder.into()));
         self.send(Out::Json(ToVideo::Stream { caps: caps.into(), decoder: decoder.into() }));
@@ -820,6 +833,28 @@ impl Remote {
         // Closed by its user or ended meanwhile: no restart, and no such verdict either.
         if self.ending.load(Ordering::SeqCst) || self.closed.load(Ordering::SeqCst) {
             return;
+        }
+        // It ended on its own while decoding AV1 on the GPU: the next one decodes on the CPU.
+        // STREAMER_DEBUG_NO_AV1_FALLBACK: not (the spoiled variant).
+        if code.is_some_and(|c| c != 0) && std::env::var_os("STREAMER_DEBUG_NO_AV1_FALLBACK").is_none() {
+            let mut d = self.desired.lock().unwrap();
+            if let Some((_, dec)) = d.stream.as_mut().filter(|(_, dec)| dec == "d3d11av1dec") {
+                let n = {
+                    let mut e = self.av1_gpu_ends.lock().unwrap();
+                    e.push_back(Instant::now());
+                    while e.front().is_some_and(|t| t.elapsed() > AV1_GPU_WINDOW) {
+                        e.pop_front();
+                    }
+                    e.len()
+                };
+                if n >= AV1_GPU_ENDS {
+                    *dec = "dav1ddec".into();
+                    self.av1_on_cpu.store(true, Ordering::SeqCst);
+                    eprintln!("video process: AV1 on the GPU ended it {n} times in {} s; decoding on the CPU (dav1d) from now on", AV1_GPU_WINDOW.as_secs());
+                } else {
+                    eprintln!("video process: AV1 on the GPU ended it; once more within {} s and it decodes on the CPU", AV1_GPU_WINDOW.as_secs());
+                }
+            }
         }
         // A third process in a row without a single picture: the video stops, as for crashes.
         let blank = if self.run_pictured.swap(false, Ordering::SeqCst) {
@@ -1296,6 +1331,16 @@ impl ChildVideo {
         self.wait_key = true;
         self.wait_since = None;
         eprintln!("video process: decoding {codec} with {decoder}");
+        // Tests only: STREAMER_DEBUG_VP_AV1_GPU_EXIT=N ends this process with code -1 N s into
+        // decoding AV1 on the GPU, without a word, as a user's did.
+        if decoder == "d3d11av1dec" {
+            if let Some(n) = std::env::var("STREAMER_DEBUG_VP_AV1_GPU_EXIT").ok().and_then(|v| v.parse::<u64>().ok()) {
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(n));
+                    std::process::exit(-1);
+                });
+            }
+        }
         Ok(())
     }
 

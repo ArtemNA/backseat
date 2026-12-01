@@ -159,3 +159,74 @@ async fn invite_page_for_temp_codes() {
     let forged = temp::encode(temp::Parts { ends: temp::now() + 99999, ..temp::decode(&code).unwrap() });
     assert!(get(format!("/t/{forged}")).await.starts_with("HTTP/1.1 404"));
 }
+
+/// An ordinary room's invite carries a name too (`/j/CODE?title=...`), for a room nobody is in
+/// yet (a public test room in the README, say).
+#[tokio::test]
+async fn invite_page_carries_a_title() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(server::serve(listener, server::Server::with_temp(server::Config::default(), Some(key()))));
+    let get = |path: String| async move {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        out
+    };
+    let page = get("/j/TWTG-M4VC-THR7?title=Backseat%20testing".into()).await;
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    assert!(page.contains("backseat://join/TWTGM4VCTHR7?title=Backseat%20testing"), "{page}");
+    assert!(page.contains("Backseat testing"));
+    // The manual way pastes the page's own link (it names the server), not the code alone.
+    assert!(page.contains("paste this link") && page.contains("$(\"link\").value=location.href"), "{page}");
+    // Without one: as before.
+    let plain = get("/j/TWTG-M4VC-THR7".into()).await;
+    assert!(plain.contains("backseat://join/TWTGM4VCTHR7?server=") || plain.contains("backseat://join/TWTGM4VCTHR7\""), "{plain}");
+}
+
+/// A public server's owner-only rooms (STREAMER_OWNER_ROOMS): an invented code is refused,
+/// a listed room and a lasting signed code (`maketemp --forever`) open, the lasting one never
+/// ends, and temporary rooms work as before.
+#[tokio::test]
+async fn owner_only_rooms() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let allow: std::collections::HashSet<String> = ["TWTGM4VCTHR7".to_string()].into_iter().collect();
+    tokio::spawn(server::serve(listener, server::Server::with_rooms(server::Config::default(), Some(key()), Some(allow))));
+    let url = format!("ws://{addr}/ws");
+    // A code made up (two characters changed from the listed one): refused.
+    let (_a, made_up) = join(&url, "TWTGM4VCTH54", "Ann", None).await;
+    assert_eq!(made_up, Err(temp::OWNER_ONLY.to_string()));
+    let (_b, listed) = join(&url, "TWTGM4VCTHR7", "Bob", None).await;
+    assert!(listed.is_ok(), "{listed:?}");
+    // A lasting room made by the owner.
+    let lasting = key().make(temp::FOREVER);
+    assert_eq!(temp::ends(&lasting), None, "a lasting room has no end");
+    let (_c, joined) = join(&url, &lasting, "Cid", None).await;
+    assert!(joined.is_ok(), "{joined:?}");
+    // A forged lasting one: refused.
+    let forged = temp::encode(temp::Parts { mac: temp::decode(&lasting).unwrap().mac ^ 1, ..temp::decode(&lasting).unwrap() });
+    let (_d, bad) = join(&url, &forged, "Dan", None).await;
+    assert_eq!(bad, Err(temp::INVALID.to_string()));
+    // A temporary room still works.
+    let (_e, tmp) = join(&url, &key().make(temp::now() + 600), "Eve", None).await;
+    assert!(tmp.is_ok(), "{tmp:?}");
+    // Its invite page: /j/ with the lasting code.
+    let shown = lasting.as_bytes().chunks(4).map(|x| String::from_utf8_lossy(x).into_owned()).collect::<Vec<_>>().join("-");
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    s.write_all(format!("GET /j/{shown} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    let mut page = String::new();
+    s.read_to_string(&mut page).await.unwrap();
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+}
+
+/// The default (one's own server): any room opens.
+#[tokio::test]
+async fn any_room_by_default() {
+    let url = start(Some(key())).await;
+    let (_a, made_up) = join(&url, "TWTGM4VCTH54", "Ann", None).await;
+    assert!(made_up.is_ok(), "{made_up:?}");
+}

@@ -9,7 +9,6 @@ use backseat_core::chats::{self, ChatConv, MsgView};
 use chat::markup::{self, Block, Span};
 use chat::FileState;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -56,6 +55,22 @@ pub struct ChatPanel {
     pub dms: Vec<chats::DmItem>,
     /// What was shown last (a change scrolls to the end).
     shown_key: String,
+    /// Unread in the chat just opened, read before it counts as seen (`sync_chat`).
+    opened_unread: u32,
+    /// The first message not read when the chat was opened: a "new" line above it, and the
+    /// chat opens there (as Discord) instead of at the end.
+    pub new_from: Option<String>,
+    /// Scroll to the "new" line at the next draw.
+    jump_new: bool,
+    /// Windows' file picker is open (`pick_files`): the videos hide.
+    pub picking: bool,
+    /// One picker at a time.
+    picking_now: bool,
+    /// Files waiting to go with the next message (pasted, dropped, picked): shown over the
+    /// box, sent with Enter (as Discord), each can be taken off.
+    pub pending: Vec<std::path::PathBuf>,
+    /// A picture shown big over the window (a click on it in the chat; a click or Esc closes).
+    pub lightbox: Option<std::path::PathBuf>,
     _sub: Subscription,
 }
 
@@ -68,7 +83,7 @@ impl ChatPanel {
             }
         });
         let open = settings().get("chat.open").and_then(|v| v.as_bool()).unwrap_or(true);
-        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), _sub }
+        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], lightbox: None, _sub }
     }
 
     /// The chat on screen.
@@ -115,6 +130,13 @@ pub(crate) fn when(ts: i64) -> String {
     }
 }
 
+/// `c` with its alpha set (0..1).
+fn tint(c: u32, a: f32) -> Hsla {
+    let mut h: Hsla = rgb(c).into();
+    h.a = a;
+    h
+}
+
 fn hsla(c: u32) -> Hsla {
     rgb(c).into()
 }
@@ -148,15 +170,23 @@ impl Shell {
             }
         }
         let read = p.via();
-        chats::chat_viewing(visible.then(|| (read.clone(), p.current())));
         let key = format!("{}|{}", p.home, p.current());
         let key_changed = key != p.shown_key;
+        // A chat opened: how much in it is unread, before it counts as seen below.
+        // STREAMER_DEBUG_NO_NEW_LINE: not read (the spoiled variant: it opens at the end).
+        if key_changed && std::env::var_os("STREAMER_DEBUG_NO_NEW_LINE").is_none() {
+            let cur = p.current();
+            p.opened_unread = if cur.starts_with("dm:") { chats::chat_dms().iter().find(|d| d.conv == cur).map_or(0, |d| d.unread) } else { chats::chat_unread_rooms().get(&p.room).copied().unwrap_or(0) };
+        }
+        chats::chat_viewing(visible.then(|| (read.clone(), p.current())));
         if gen == p.seen && !room_changed && !key_changed {
             return;
         }
         if key_changed {
             p.shown_key = key;
             p.stick = true;
+            p.new_from = None;
+            p.pending.clear();
         }
         p.seen = chats::chat_gen();
         p.convs = chats::chat_convs(&room);
@@ -172,6 +202,17 @@ impl Shell {
         };
         if msgs.last().map(|m| &m.id) != p.msgs.last().map(|m| &m.id) && (near_bottom || msgs.last().is_some_and(|m| m.mine)) {
             p.stick = true;
+        }
+        // Unread when opened: the line goes above the first of them (counted back from the
+        // end over others' messages), and the chat opens there.
+        if key_changed && p.opened_unread > 0 {
+            let n = p.opened_unread as usize;
+            p.new_from = msgs.iter().rev().filter(|m| !m.mine).nth(n - 1).or_else(|| msgs.iter().find(|m| !m.mine)).map(|m| m.id.clone());
+            p.opened_unread = 0;
+            if p.new_from.is_some() {
+                p.stick = false;
+                p.jump_new = true;
+            }
         }
         p.files = msgs.iter().flat_map(|m| m.files.iter()).map(|f| (f.file_id.clone(), chats::chat_file_state(&read, &f.file_id))).collect();
         p.msgs = msgs;
@@ -197,6 +238,13 @@ impl Shell {
 
     /// Sends what is in the box (Enter). A link's preview is fetched first: off the UI thread.
     pub fn send_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Files waiting: they go with the text, in one message.
+        if !self.chat.pending.is_empty() {
+            let files = std::mem::take(&mut self.chat.pending);
+            self.chat.new_from = None;
+            self.share_files(files, window, cx);
+            return;
+        }
         let text = self.chat.input.read(cx).value().to_string();
         let text = text.trim_end_matches(['\n', '\r']).to_string();
         if text.trim().is_empty() || self.chat.sending {
@@ -205,6 +253,8 @@ impl Shell {
         let (room, conv) = (self.chat.via(), self.chat.current());
         self.chat.input.update(cx, |i, cx| i.set_value("", window, cx));
         self.chat.sending = true;
+        // Answering: what was new is read (as Discord drops the line).
+        self.chat.new_from = None;
         self.chat.error = None;
         let previews = settings().get("chat.previews").and_then(|v| v.as_bool()).unwrap_or(true);
         let send_text = text.clone();
@@ -259,12 +309,79 @@ impl Shell {
         cx.notify();
     }
 
-    fn pick_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some(t("chat.attach")) });
-        cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                let _ = this.update_in(cx, |s, window, cx| s.share_files(paths, window, cx));
+    /// The picture shown big, over everything: a click anywhere (or Esc) closes it.
+    pub fn render_lightbox(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = self.chat.lightbox.clone()?;
+        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        Some(
+            div()
+                .id("lightbox")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(gpui_kit::hsla(0., 0., 0., 0.82))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .p_8()
+                .cursor_pointer()
+                .child(img(p).max_w(relative(0.92)).max_h(relative(0.85)).object_fit(ObjectFit::Contain))
+                .child(div().text_sm().text_color(rgb(0xd0d0d0)).child(name))
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.chat.lightbox = None;
+                    cx.notify();
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// Files to go with the next message (not sent yet: Enter sends them).
+    /// STREAMER_DEBUG_PASTE_SENDS: sent at once (the old way, the gate's spoiled variant).
+    pub fn attach_files(&mut self, paths: Vec<std::path::PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if std::env::var_os("STREAMER_DEBUG_PASTE_SENDS").is_some() {
+            self.share_files(paths, window, cx);
+            return;
+        }
+        for p in paths.into_iter().filter(|p| p.is_file()) {
+            if !self.chat.pending.contains(&p) {
+                self.chat.pending.push(p);
             }
+        }
+        cx.notify();
+    }
+
+    /// Windows' file picker. It opens over the middle of the window, where the videos are,
+    /// and they sit above the window (another process): it was hidden under them while the
+    /// app waited for it. The videos hide while it is open (`picking`, `sync_videos_hidden`).
+    pub fn pick_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat.picking = std::env::var_os("STREAMER_DEBUG_PICK_SHOWS_VIDEO").is_none();
+        self.sync_videos_hidden(cx);
+        if self.chat.picking_now {
+            return;
+        }
+        self.chat.picking_now = true;
+        // Ours (`picker`): it opens in Downloads, and one that never shows is closed.
+        let owner = crate::hwnd().0 as isize;
+        let title = t("chat.attach").to_string();
+        let task = cx.background_executor().spawn(async move { crate::picker::pick(owner, &title) });
+        cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
+            let r = task.await;
+            let _ = this.update_in(cx, |s, window, cx| {
+                s.chat.picking = false;
+                s.chat.picking_now = false;
+                match r {
+                    Ok(crate::picker::Picked::Files(paths)) => s.attach_files(paths, window, cx),
+                    Ok(crate::picker::Picked::NotShown) => s.chat.error = Some(t("chat.picker_stuck").to_string()),
+                    Ok(crate::picker::Picked::Cancelled) => {}
+                    Err(e) => s.chat.error = Some(tf("chat.failed", &[("e", &e)]).to_string()),
+                }
+                if std::env::var_os("STREAMER_APP_TEST_GPUI").is_some() {
+                    eprintln!("test: chat picker ended; error {}", s.chat.error.as_deref().unwrap_or("-"));
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -314,7 +431,17 @@ impl Shell {
     /// The chat itself: its messages (scrolling), a notice, and the box to write in. Fills
     /// the space it is given (the middle column under the stage, or "Home").
     pub fn chat_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.chat.stick {
+        // The "new" line's place among the scrolled children (each message is one).
+        let new_ix = self.chat.new_from.as_ref().and_then(|id| self.chat.msgs.iter().position(|m| &m.id == id));
+        if self.chat.jump_new {
+            self.chat.jump_new = false;
+            if let Some(ix) = new_ix {
+                // A little of what was read stays above the line.
+                let handle = self.chat.scroll.clone();
+                handle.scroll_to_top_of_item(ix);
+                window.on_next_frame(move |_, _| handle.scroll_to_top_of_item(ix));
+            }
+        } else if self.chat.stick {
             self.chat.stick = false;
             self.chat.scroll.scroll_to_bottom();
             // Once more after layout (the newest message's height is known only then).
@@ -328,12 +455,35 @@ impl Shell {
         let dm_name = p.dms.iter().find(|d| d.conv == cur).map(|d| d.name.clone()).or_else(|| p.convs.iter().find(|c| c.conv == cur).map(|c| c.name.clone())).unwrap_or_default();
         let title = if private { format!("@{dm_name}") } else { format!("# {}", t("chat.room")) };
         let me_weak = cx.entity().downgrade();
-        let mut list = div().flex().flex_col().pb_2();
+        // The messages are the scrolled element's own children (one each), so the "new" line
+        // can be scrolled to by its message's index.
+        let mut list = div().id("chat-scroll").overflow_y_scroll().track_scroll(&p.scroll).flex().flex_col().pb_2();
         let mut prev: Option<&MsgView> = None;
-        for m in &p.msgs {
-            // A new group when the author changes or 5 minutes passed.
-            let head = prev.is_none_or(|x| x.author != m.author || m.ts - x.ts > 5 * 60_000);
-            list = list.child(self.message(m, head, me_weak.clone(), window, cx));
+        for (i, m) in p.msgs.iter().enumerate() {
+            let new_here = new_ix == Some(i);
+            // A new group when the author changes or 5 minutes passed (or after the line).
+            let head = new_here || prev.is_none_or(|x| x.author != m.author || m.ts - x.ts > 5 * 60_000);
+            let msg = self.message(m, head, me_weak.clone(), window, cx);
+            list = list.child(if new_here {
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("new-line")
+                            .mx_4()
+                            .mt_3()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().h(px(1.)).bg(rgb(color::live())))
+                            .child(div().px_1p5().rounded_sm().bg(rgb(color::live())).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child(t("chat.new"))),
+                    )
+                    .child(msg)
+                    .into_any_element()
+            } else {
+                msg
+            });
             prev = Some(m);
         }
         if p.msgs.is_empty() {
@@ -360,12 +510,40 @@ impl Shell {
             .min_w_0()
             .flex()
             .flex_col()
-            .child(div().id("chat-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&p.scroll).child(list).vertical_scrollbar(&p.scroll))
+            .child(crate::scroll_y(list, &p.scroll).flex_1())
             .when_some(notice, |d, n| d.child(div().mx_4().mb_1().px_3().py_1p5().rounded_md().bg(rgb(0x3a3220)).text_xs().text_color(rgb(0xf0d48a)).child(n)))
             .when(p.preparing > 0, |d| d.child(div().mx_4().mb_1().text_xs().text_color(rgb(color::muted())).child(tf("chat.preparing", &[("n", &p.preparing)]))))
-            // A file dropped anywhere on the chat is shared there.
+            // A file dropped anywhere on the chat waits over the box (Enter sends it).
             .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(rgb(color::hover())))
-            .on_drop(cx.listener(|s, paths: &ExternalPaths, window, cx| s.share_files(paths.paths().to_vec(), window, cx)))
+            .on_drop(cx.listener(|s, paths: &ExternalPaths, window, cx| s.attach_files(paths.paths().to_vec(), window, cx)))
+            .when(!p.pending.is_empty(), |d| {
+                d.child(div().mx_4().mb_1().flex().flex_wrap().gap_2().children(p.pending.iter().enumerate().map(|(i, path)| {
+                    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                    let image = matches!(path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(), Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"));
+                    div()
+                        .id(("pending", i))
+                        .max_w(px(260.))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .pl_2()
+                        .pr_1()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(color::input()))
+                        .border_1()
+                        .border_color(rgb(color::line()))
+                        .child(div().text_color(rgb(color::link())).child(Icon::default().path(if image { "icons/image.svg" } else { "icons/file.svg" }).small()))
+                        .child(div().flex_1().min_w_0().flex().flex_col().child(div().truncate().text_xs().text_color(rgb(color::text())).child(name)).child(div().text_xs().text_color(rgb(color::quiet())).child(size_text(size))))
+                        .child(crate::icon_button("pending-x", "icons/close.svg", t("chat.unattach"), color::bright()).on_click(cx.listener(move |s, _, _, cx| {
+                            if i < s.chat.pending.len() {
+                                s.chat.pending.remove(i);
+                            }
+                            cx.notify();
+                        })))
+                })))
+            })
             .child(
                 div()
                     .flex_none()
@@ -379,14 +557,15 @@ impl Shell {
                     .pr_1()
                     .child(crate::icon_button("chat-attach", "icons/paperclip.svg", t("chat.attach"), color::bright()).mb_1().ml_1().on_click(cx.listener(|s, _, w, cx| s.pick_files(w, cx))))
                     .child(div().flex_1().min_w_0().child(Textarea::new(&p.input).appearance(false).on_paste({
-                        // Files copied in Explorer, or a picture (a screenshot): shared at once.
+                        // Files copied in Explorer, or a picture (a screenshot): they wait over
+                        // the box, Enter sends them.
                         let shell = cx.entity().downgrade();
                         move |item, window, app| {
                             let paths = pasted_files(item);
                             if paths.is_empty() {
                                 return false;
                             }
-                            let _ = shell.update(app, |s, cx| s.share_files(paths, window, cx));
+                            let _ = shell.update(app, |s, cx| s.attach_files(paths, window, cx));
                             true
                         }
                     })))
@@ -420,8 +599,11 @@ impl Shell {
             .group(group)
             .relative()
             .px_4()
-            .when(head, |d| d.pt_3())
-            .py_0p5()
+            // A little air between messages, more between authors.
+            .when(head, |d| d.pt_4())
+            .py_1()
+            // Ours stand apart: a faint tint and a line in the accent colour on the left.
+            .when(m.mine, |d| d.bg(tint(color::accent(), 0.07)).border_l_2().border_color(tint(color::accent(), 0.6)))
             .hover(|s| s.bg(rgb(color::soft())))
             .flex()
             .gap_3()
@@ -432,7 +614,7 @@ impl Shell {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .when(head, |d| d.child(div().flex().items_baseline().gap_2().child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(m.name.clone())).child(div().text_xs().text_color(rgb(color::quiet())).child(when(m.ts))).when_some(status.clone(), |d, s| d.child(div().text_xs().text_color(rgb(color::quiet())).child(s)))))
+                    .when(head, |d| d.child(div().flex().items_baseline().gap_2().child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(if m.mine { color::link() } else { color::bright() })).child(m.name.clone())).child(div().text_xs().text_color(rgb(color::quiet())).child(when(m.ts))).when_some(status.clone(), |d, s| d.child(div().text_xs().text_color(rgb(color::quiet())).child(s)))))
                     .when(!head && status.is_some(), |d| d)
                     .child(body),
             )
@@ -602,7 +784,12 @@ impl Shell {
             .gap_1()
             .when_some(picture, |d, p| {
                 let sid = id.clone();
-                d.child(div().id(SharedString::from(format!("file-img-{sid}"))).rounded_md().overflow_hidden().cursor_pointer().max_h(px(240.)).child(img(p).max_w(px(320.)).max_h(px(240.)).object_fit(ObjectFit::Contain)).on_click(cx.listener(move |s, _, _, cx| s.file_do(sid.clone(), "show", cx))))
+                d.child(div().id(SharedString::from(format!("file-img-{sid}"))).rounded_md().overflow_hidden().cursor_pointer().max_h(px(240.)).child(img(p.clone()).max_w(px(320.)).max_h(px(240.)).object_fit(ObjectFit::Contain)).on_click(cx.listener(move |s, _, _, cx| {
+                    // Bigger, over the window (the folder: the button under it).
+                    let _ = &sid;
+                    s.chat.lightbox = Some(p.clone());
+                    cx.notify();
+                })))
             })
             .child(
                 div()
@@ -701,7 +888,20 @@ impl Shell {
         let convs: Vec<String> = p.convs.iter().map(|c| format!("{}{}:{}", if c.key.is_some() { "@" } else { "#" }, c.name, c.unread)).collect();
         // Rooms' and private chats' (counted apart: Home's badge).
         let unread: u32 = chats::chat_unread_rooms().values().sum::<u32>() + chats::chat_unread_dms();
-        let line = format!("open {}; home {}; conv {}; convs [{}]; peers {}; unread {unread}; msgs [{}]", p.open, p.home, if p.conv.is_some() { "dm" } else { "room" }, convs.join(" "), p.peers.len(), msgs.join(" | "));
+        // The "new" line: before which message (its index), and how far the chat is scrolled.
+        let new_ix = p.new_from.as_ref().and_then(|id| p.msgs.iter().position(|m| &m.id == id)).map_or("-".to_string(), |i| i.to_string());
+        let line = format!(
+            "open {}; home {}; conv {}; convs [{}]; peers {}; unread {unread}; msgs [{}]; new {new_ix}; scroll {:.0}/{:.0}; pending {}",
+            p.open,
+            p.home,
+            if p.conv.is_some() { "dm" } else { "room" },
+            convs.join(" "),
+            p.peers.len(),
+            msgs.join(" | "),
+            -f32::from(p.scroll.offset().y),
+            f32::from(p.scroll.max_offset().y),
+            p.pending.len()
+        );
         if line != p.reported {
             eprintln!("test: chat {line}");
             self.chat.reported = line;
@@ -860,6 +1060,51 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                     s.layout.tab = arg.parse().unwrap_or(0);
                     cx.notify();
                 }
+                // The chat scrolled to its top (as the wheel does: the handle's offset).
+                "scrolltop" => {
+                    s.chat.scroll.set_offset(point(px(0.), px(0.)));
+                    cx.notify();
+                }
+                "home" => s.open_home(window, cx),
+                // The folds under the stage, as their buttons.
+                "foldchat" => s.fold_chat(arg == "1", cx),
+                "foldstage" => s.fold_stage(arg == "1", cx),
+                // A private chat's "online in <room>", clicked: that room opens.
+                "openvia" => {
+                    let cur = s.chat.current();
+                    match s.chat.dms.iter().find(|d| d.conv == cur).and_then(|d| d.via.clone()) {
+                        Some(code) => s.open_room_code(&code, cx),
+                        None => eprintln!("test: chat no room to open"),
+                    }
+                }
+                // A picture shown big, as a click on it in the chat (the newest picture).
+                "zoom" => {
+                    let pic = s.chat.files.values().find_map(|f| match f {
+                        FileState::Done { path } if path.extension().is_some_and(|e| e == "png" || e == "jpg") => Some(path.clone()),
+                        _ => None,
+                    });
+                    s.chat.lightbox = pic;
+                    eprintln!("test: chat lightbox {}", s.chat.lightbox.is_some());
+                    cx.notify();
+                }
+                // The paperclip: Windows' file picker (the gate closes it from outside).
+                "attach" => s.pick_files(window, cx),
+                // The logs, packed, to someone's private chat (Settings, developer mode).
+                "sendlogs" => match chats::chat_dms().into_iter().find(|d| d.name == arg && d.via.is_some()) {
+                    Some(d) => s.send_logs_to(d.conv, window, cx),
+                    None => eprintln!("test: chat no member {arg}"),
+                },
+                // A voice member's menu (as a click on them), and its "Message privately".
+                "voicemenu" => match s.snap.peers.iter().find(|p| p.name == arg).map(|p| p.id) {
+                    Some(id) => s.open_voice_menu(id, arg.clone(), point(px(300.), px(260.)), window, cx),
+                    None => eprintln!("test: chat no member {arg}"),
+                },
+                "voicewrite" => {
+                    if let Some(id) = s.voice_menu.as_ref().map(|m| m.id) {
+                        s.voice_menu = None;
+                        s.message_person(id, window, cx);
+                    }
+                }
                 "studio" => {
                     s.layout.studio = arg == "1";
                     cx.notify();
@@ -876,7 +1121,7 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                     let item = ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, bytes));
                     let paths = pasted_files(&item);
                     eprintln!("test: chat pasted {} file(s)", paths.len());
-                    s.share_files(paths, window, cx);
+                    s.attach_files(paths, window, cx);
                 }
                 "getfile" => {
                     let id = s.chat.msgs.iter().flat_map(|m| m.files.iter()).find(|f| f.name == arg).map(|f| f.file_id.clone());

@@ -257,7 +257,7 @@ impl Shell {
         // under the video windows as the lists were.
         let menu_open = (self.voice_menu.is_some() || self.room_menu.is_some()) && std::env::var_os("STREAMER_DEBUG_LISTS_UNDER_VIDEO").is_none();
         // And while the middle shows no stage (Home, the studio, a folded stage).
-        let hide = self.join_shown() || self.dialog_open() || list_open || menu_open || (core::chats::enabled() && self.stage_hidden());
+        let hide = self.join_shown() || self.dialog_open() || list_open || menu_open || self.chat.picking || self.chat.lightbox.is_some() || (core::chats::enabled() && self.stage_hidden());
         let session = self.core.session.lock().unwrap().clone();
         // By identity: a stopped watch and a new one of the same streamer differ.
         let mut watches: Vec<usize> = session.map(|s| s.watching().iter().map(|w| std::sync::Arc::as_ptr(w) as usize).collect()).unwrap_or_default();
@@ -594,14 +594,16 @@ impl Shell {
         let (cx0, cw) = self.room.center.get();
         let mode = if self.narrow() { "narrow" } else if self.layout.width < crate::layout::MEDIUM { "medium" } else { "wide" };
         let line = format!(
-            "tiles {tiles}; below scroll max {max:.0} view {view:.0}; placed [{}]; asked [{}]; live {live}; layout {mode} width {:.0} center {cx0:.0}+{cw:.0} people {} tab {} drawer {} videos hidden {}",
+            "tiles {tiles}; below scroll max {max:.0} view {view:.0}; placed [{}]; asked [{}]; live {live}; layout {mode} width {:.0} center {cx0:.0}+{cw:.0} people {} tab {} drawer {} videos hidden {} folds stage {} chat {}",
             placed.join(" "),
             asked.join(" "),
             self.layout.width,
             self.people_shown(),
             self.layout.tab,
             self.layout.drawer,
-            self.room.videos_hidden
+            self.room.videos_hidden,
+            self.layout.stage_folded,
+            self.layout.chat_folded
         );
         if line != self.room.reported {
             eprintln!("test: {line}");

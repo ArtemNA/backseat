@@ -10,6 +10,7 @@ mod theme;
 mod layout;
 mod search_ui;
 mod api_chat;
+mod picker;
 mod i18n;
 mod join;
 mod room;
@@ -71,10 +72,42 @@ impl Room {
     /// Two letters for the rail, like the webview UI: first letters of two words, else the
     /// first two characters.
     fn initials(&self) -> String {
-        let label = self.label();
-        let words: Vec<&str> = label.split(|c: char| c.is_whitespace() || "-_.".contains(c)).filter(|w| !w.is_empty()).collect();
-        let two: String = if words.len() > 1 { words[0].chars().take(1).chain(words[1].chars().take(1)).collect() } else { label.chars().take(2).collect() };
-        two.to_uppercase()
+        initials(&self.label())
+    }
+}
+
+/// A room's two letters on the rail. Words are the runs of letters and digits (any script):
+/// brackets, dots, dashes and emoji between them only part them, so "(Не)Геи" is "НГ", not
+/// "(Н". Two words or more: their first letters; one: its first letter and the next capital
+/// in it ("NeoGames": "NG"), else its first two; none (only signs or emoji): the first one.
+fn initials(label: &str) -> String {
+    let words: Vec<Vec<char>> = label.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(|w| w.chars().collect()).collect();
+    let two: String = match words.as_slice() {
+        [] => label.chars().find(|c| !c.is_whitespace()).map(String::from).unwrap_or_default(),
+        [w] => match w.iter().skip(1).position(|c| c.is_uppercase()) {
+            Some(i) => [w[0], w[i + 1]].iter().collect(),
+            None => w.iter().take(2).collect(),
+        },
+        [a, b, ..] => [a[0], b[0]].iter().collect(),
+    };
+    two.to_uppercase()
+}
+
+#[cfg(test)]
+mod initials_tests {
+    use super::initials;
+
+    #[test]
+    fn letters_not_signs() {
+        assert_eq!(initials("(Не)Геи"), "НГ");
+        assert_eq!(initials("Friday games"), "FG");
+        assert_eq!(initials("NeoGames"), "NG");
+        assert_eq!(initials("hi"), "HI");
+        assert_eq!(initials("2CB8SMCWJMWN"), "2C");
+        assert_eq!(initials("[RU] сервер"), "RС");
+        assert_eq!(initials("🎮 Ігри"), "ІГ");
+        assert_eq!(initials("🎮🎮"), "🎮");
+        assert_eq!(initials("a"), "A");
     }
 }
 
@@ -122,6 +155,8 @@ struct Shell {
     chat: chat_ui::ChatPanel,
     /// How the window is laid out (`layout`).
     layout: layout::Layout,
+    /// Where we stream, sit in voice and watch (`refresh_activity`, each tick).
+    act: layout::Activity,
     /// Search over the messages (`search_ui`).
     search: search_ui::SearchPanel,
 }
@@ -171,7 +206,7 @@ impl Shell {
         let join = join::Join::new(window, cx);
         let chat = chat_ui::ChatPanel::new(window, cx);
         let search = search_ui::SearchPanel::new(window, cx);
-        let mut shell = Shell { core, snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, voice_menu: None, link_tip: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), search };
+        let mut shell = Shell { core, snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, voice_menu: None, link_tip: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), search };
         voice_ui::apply_settings(&shell.core);
         shell.keep_rooms();
         // Streams start with the sound as it was last left (muted stays muted after a restart).
@@ -365,6 +400,7 @@ impl Shell {
             self.remember(&r);
             self.current = Some(r);
         }
+        self.refresh_activity();
         self.report();
         self.report_room();
         self.report_chat();
@@ -548,6 +584,9 @@ impl Shell {
             "notice.temp_invalid"
         } else if e.ends_with(temp::OFF) {
             "notice.temp_off"
+        } else if e.ends_with(temp::OWNER_ONLY) {
+            // A server whose rooms its owner makes (a public one): this code opens nothing there.
+            "notice.owner_only"
         } else if e == core::BUSY {
             return t("notice.server_slow").to_string();
         } else {
@@ -690,8 +729,13 @@ impl Shell {
         }
         let rail: Vec<String> = self.rooms.iter().map(|r| format!("{}={}", r.initials(), r.room)).collect();
         let peers: Vec<String> = self.snap.peers.iter().map(|p| format!("{}{}{}{}", p.name, if p.streaming { "(live)" } else { "" }, if p.me { "(me)" } else { "" }, if p.away && !p.me { "(away)" } else { "" })).collect();
+        // Where we stream, sit in voice, watch: the marks on the rail, and the lines over our
+        // bar (Home, or another room than the one on screen).
+        let act = self.activity();
+        let marks: Vec<String> = self.rooms.iter().filter_map(|r| act.mark(&r.room).map(|(w, _, _)| format!("{}={w}", r.room))).collect();
+        let lines = self.activity_texts().join(" | ");
         let line = format!(
-            "rail [{}]; current {}; connected {}; room {}; peers {}; visible {}; join {}; error {}; form error {}",
+            "rail [{}]; current {}; connected {}; room {}; peers {}; visible {}; join {}; error {}; form error {}; marks [{}]; act live {} voice {} watching [{}]; home {}; lines [{lines}]",
             rail.join(", "),
             self.current.as_ref().map(|c| c.room.as_str()).unwrap_or("-"),
             self.snap.connected,
@@ -700,7 +744,12 @@ impl Shell {
             window_visible(),
             self.join_shown(),
             self.error.as_deref().unwrap_or("-"),
-            self.join.error.as_deref().unwrap_or("-")
+            self.join.error.as_deref().unwrap_or("-"),
+            marks.join(" "),
+            act.live.as_deref().unwrap_or("-"),
+            act.voice.as_deref().unwrap_or("-"),
+            act.watching.join(" "),
+            self.chat.home
         );
         if line != self.reported {
             eprintln!("test: {line}");
@@ -711,6 +760,7 @@ impl Shell {
     pub(crate) fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.current.clone();
         let unread = core::chats::chat_unread_rooms();
+        let act = self.activity();
         // Many rooms scroll; their buttons keep their size (flex_none) instead of squeezing.
         let home = self.chat.home;
         let dm_unread = core::chats::chat_unread_dms();
@@ -739,6 +789,9 @@ impl Shell {
             let on = !home && current.as_ref().is_some_and(|c| c.same(r));
             // Still connected in the background (watching or streaming there): a green dot.
             let kept = !on && self.snap.background.iter().any(|b| *b == r.room);
+            // What we do there, on the room's button (as Discord marks a server's call): live,
+            // in voice, watching; else kept in the background.
+            let mark = act.mark(&r.room);
             // Unread chat messages there (not in the room on screen while its chat shows).
             let unread = unread.get(&r.room).copied().unwrap_or(0);
             let room = r.clone();
@@ -746,7 +799,26 @@ impl Shell {
                 .id(("room", i))
                 .relative()
                 .when(unread > 0, |d| d.child(div().absolute().right(px(-4.)).bottom(px(-4.)).min_w(px(18.)).h(px(18.)).px_1().rounded_full().border_2().border_color(rgb(color::rail())).bg(rgb(color::live())).flex().items_center().justify_center().text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(unread.min(99).to_string())))
-                .when(kept, |d| d.child(div().absolute().right(px(-2.)).bottom(px(-2.)).size(px(16.)).rounded_full().bg(rgb(color::rail())).flex().items_center().justify_center().child(div().size(px(10.)).rounded_full().bg(rgb(color::green())))))
+                .when(kept && mark.is_none(), |d| d.child(div().absolute().right(px(-2.)).bottom(px(-2.)).size(px(16.)).rounded_full().bg(rgb(color::rail())).flex().items_center().justify_center().child(div().size(px(10.)).rounded_full().bg(rgb(color::green())))))
+                .when_some(mark, |d, (what, bg, icon)| {
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("mark-{what}-{i}")))
+                            .absolute()
+                            .right(px(-4.))
+                            .bottom(px(-4.))
+                            .size(px(20.))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(rgb(color::rail()))
+                            .bg(rgb(bg))
+                            .text_color(rgb(0xffffff))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(gpui_kit::component::Icon::default().path(icon).size(px(11.))),
+                    )
+                })
                 .size_12()
                 .flex_none()
                 .flex()
@@ -825,7 +897,8 @@ impl Shell {
                     .flex_col()
                     .child(div().truncate().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::green())).child(t("voice.connected")))
                     // In voice in a room kept in the background: which one, under it (as Discord).
-                    .when_some(v.elsewhere.clone(), |d, code| {
+                    // Which room: one kept in the background, or the open one while Home shows.
+                    .when_some(v.elsewhere.clone().or_else(|| (v.joined && self.chat.home).then(|| self.snap.room.clone())), |d, code| {
                         let label = self.rooms.iter().find(|r| r.room == code).map(|r| r.label()).unwrap_or(code);
                         d.child(div().truncate().text_xs().text_color(rgb(color::muted())).child(label))
                     }),
@@ -884,6 +957,11 @@ impl Shell {
     /// each one state for all videos (on if no video shows it). F11 and Esc: the most
     /// recently opened video.
     fn video_keys(&mut self, key: &str, shift: bool, cx: &mut Context<Self>) {
+        // Esc first closes a picture shown big.
+        if key == "escape" && self.chat.lightbox.take().is_some() {
+            cx.notify();
+            return;
+        }
         let Some(w) = self.snap.watches.last().cloned() else { return };
         let any_stats = self.snap.watches.iter().any(|w| w.overlay);
         let any_badge = self.snap.watches.iter().any(|w| w.badge);
@@ -1040,6 +1118,21 @@ pub(crate) fn icon_button(id: &'static str, icon: &'static str, tip: SharedStrin
         .child(Icon::default().path(icon).small())
 }
 
+/// A vertical scroll area with its scrollbar on a layer over it, as gpui-kit's own scrollable
+/// does. Added inside the scrolled element (`vertical_scrollbar`), the bar was part of the
+/// content: it moved away with it, its thumb stuck at the top. The caller sizes the wrapper
+/// this returns (flex_1, a width); `area` fills it. STREAMER_DEBUG_OLD_SCROLLBAR: the old way.
+#[track_caller]
+pub(crate) fn scroll_y(area: Stateful<Div>, handle: &ScrollHandle) -> Div {
+    use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
+    let wrap = div().relative().flex().flex_col().min_h_0().min_w_0();
+    if std::env::var_os("STREAMER_DEBUG_OLD_SCROLLBAR").is_some() {
+        return wrap.child(area.flex_1().min_h_0().vertical_scrollbar(handle));
+    }
+    let bar = Scrollbar::vertical(handle).id(ElementId::CodeLocation(*std::panic::Location::caller())).viewport_from_layout();
+    wrap.child(area.flex_1().min_h_0()).child(div().absolute().inset_0().child(bar))
+}
+
 fn row() -> Div {
     div().flex().items_center().gap_2p5().px_4().py_1p5()
 }
@@ -1143,6 +1236,7 @@ impl Render for Shell {
         let dialog = self.render_dialog(cx);
         let menu = self.render_room_menu(cx);
         let voice_menu = self.render_voice_menu(cx);
+        let lightbox = self.render_lightbox(cx);
         // A tip whose icon is gone (the member left, or the connection is up the usual way
         // now, or another room): no pointer leaves it, so it goes here.
         if let Some((who, tip, _)) = self.link_tip {
@@ -1203,6 +1297,7 @@ impl Render for Shell {
             ))
             .children(menu)
             .children(voice_menu)
+            .children(lightbox)
             .children(link_tip)
             .children(dialog)
             .into_any_element()
@@ -1301,8 +1396,6 @@ fn main() {
         theme::apply(cx);
         {
             let t = Theme::global_mut(cx);
-            // Scrollbars stay visible, like the webview's, so a tall page shows it scrolls.
-            t.scrollbar_mode = gpui_kit::component::scroll::ScrollbarMode::Always;
             let h = |c: u32| -> Hsla { rgb(c).into() };
             t.tokens.button_danger = h(0xa1282f).into();
             t.tokens.button_danger_hover = h(0xb8323a).into();

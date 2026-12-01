@@ -2,6 +2,29 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.3.0-beta.1
+
+Chat, and a new window. Both sides need this version to chat.
+
+- **Chat in every room**, peer to peer like the streams: no server keeps your messages. Formatting (bold, italic, struck, spoilers, quotes), code blocks with a copy button, link previews (YouTube and others), files and pictures (drop, paste or attach; big files are fetched on a click, pictures come by themselves). History is kept 30 days on each computer, signed by its author.
+- **Private chats**, as in Discord: Home at the top of the left rail lists them, from every room, with what is unread. A click on a person opens one.
+- **Search** over messages and files' names: words, `from:name`, files, pictures, links, code, the last day or week, this chat or all.
+- **A new window**: the room's channels on the left (its chat, who is live, voice), the streams you watch over the chat (drag the edge, or fold them into a line), the people on the right. Under 1100 px the people column opens on demand; under 760 px the window turns into tabs (chat with a small player, streams, people) with the rooms in a menu.
+- **The chat opens where you stopped reading**, with a "new" line, as in Discord.
+- **Where you are live, in voice or watching** shows on the rooms in the rail, and on Home.
+- **Your stream's buttons** (change, stop) are at the bottom left, where you start it.
+- **Themes**: Dusk (the new default), Slate, Graphite, Mocha and the old look; Settings, General, Theme.
+- **A sound and a flashing taskbar button** for a new message when the app is not in front.
+- **Files wait to be sent**: pasted (Ctrl+V), dropped or picked, they show over the box and go with your message when you press Enter; each can be taken off.
+- **A picture opens big** on a click, over the window (a click or Esc closes it).
+- **A voice member's menu** shows the delay in a box of its own (mouth to ear, then its parts) and has "Message privately". A private chat's "online in <room>" opens that room.
+- **Developer mode** (Settings, General): the logs' folder, the remote control tab, the server field, and sending your logs and crash records to someone privately (with a warning: they hold personal things).
+- **The file picker** opens in Downloads, and one that Windows fails to show is closed after 8 s, so the app no longer stays locked behind it.
+- Rooms' two letters on the rail come from the words in the name ("(Не)Геи" is "НГ").
+- The settings' lists follow a language change at once.
+- **The local API has the chat** (beta): chats, messages, sending, search (API.md).
+- Scrollbars show all the time again (they showed only under the pointer).
+
 ## 0.2.29
 
 - **A stream's sound no longer wheezes when the network holds packets.** On Wi-Fi, packets sometimes come in a burst after a pause of 0.1-0.3 s; the sound then broke up into bits for a moment. Now such a pause is one short gap and the sound goes on clean (in our test: 1-8 breaks per hold before, none now).
