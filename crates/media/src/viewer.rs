@@ -183,6 +183,8 @@ impl Viewer {
                 webrtc.connect("on-new-transceiver", false, |v| {
                     if let Ok(t) = v[1].get::<gst_webrtc::WebRTCRTPTransceiver>() {
                         t.set_property("do-nack", true);
+                        // RED for the sound where the streamer offers it (`crate::fec`).
+                        crate::fec::accept(&t);
                     }
                     None
                 });
@@ -1187,6 +1189,7 @@ fn add_audio(
     audio: &Audio,
 ) -> Result<(), String> {
     let depay = make("rtpopusdepay")?;
+    crate::fec::watch_lost(&depay, "stream sound".into());
     let decoder = make("opusdec")?;
     decoder.set_property("plc", true);
     // Tests: STREAMER_DEBUG_SILENT_PLAYBACK plays nothing here either (a viewer of its own,

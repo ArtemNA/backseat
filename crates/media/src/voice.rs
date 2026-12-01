@@ -966,11 +966,15 @@ impl Voice {
         let webrtc = gst::ElementFactory::make("webrtcbin").name(format!("voice-{id}")).build().map_err(|e| e.to_string())?;
         webrtc.set_property_from_str("bundle-policy", "max-bundle");
         webrtc.set_property("latency", self.cfg.latency_ms);
+        // Tests only: STREAMER_DEBUG_VOICE_SEND_LOSS=<pct>: that share of what we send is lost.
+        if let Some(pct) = std::env::var("STREAMER_DEBUG_VOICE_SEND_LOSS").ok().and_then(|v| v.parse::<f64>().ok()) {
+            crate::netsim::drop_sent(&webrtc, pct);
+        }
         // The jitter buffers kept rtpbin's own 200 ms whatever webrtcbin was told, and in the
         // shared output that latency is everyone's: a watched stream's sound came 170 ms later
         // while anyone was in voice (output latency 210 ms against 40). Set on each one.
         crate::diag::watch_jitterbuffers(&webrtc, format!("voice {id}"));
-        crate::diag::watch_sockets(&webrtc, format!("voice {id}"), VOICE_PT as u8, 48_000);
+        crate::diag::watch_sockets(&webrtc, format!("voice {id}"), 48_000);
         if let Some(rtpbin) = webrtc.downcast_ref::<gst::Bin>().and_then(|b| b.by_name("rtpbin")) {
             let ms = self.cfg.latency_ms;
             rtpbin.connect("new-jitterbuffer", false, move |v| {
@@ -1122,6 +1126,9 @@ impl Voice {
         let into_webrtc = hold_q.as_ref().and_then(|h| h.static_pad("src")).or_else(|| pay.static_pad("src"));
         if let Some(t) = into_webrtc.and_then(|p| p.peer()).and_then(|p| p.property::<Option<gst_webrtc::WebRTCRTPTransceiver>>("transceiver")) {
             t.set_property("codec-preferences", &rtp_caps);
+            // No RED for voice (yet): GStreamer's RED decoder places a rebuilt packet by the
+            // timestamps' step, and voice's timestamps come from the capture and vary (948, 950,
+            // 663, 1945 ticks for 20 ms): it rebuilt 11 of 108 lost (`crate::fec`, 2026-12-02).
         }
         for e in [&webrtc, &pay, &queue] {
             e.sync_state_with_parent().map_err(|e| e.to_string())?;
@@ -1605,7 +1612,9 @@ fn receive(pipeline: &gst::Pipeline, mixer: &gst::Element, pad: &gst::Pad, id: P
         .unwrap();
     // The queue before the volume: what is a pause is judged on the sound as it came, not as
     // turned down here (at 5%, speech looked like a pause and could be cut).
-    let chain = vec![make("rtpopusdepay")?, dec, make("audioconvert")?, make("audioresample")?, mono_caps(), wait_q.clone(), vol.clone(), make("audioconvert")?, to_mix.clone()];
+    let depay = make("rtpopusdepay")?;
+    crate::fec::watch_lost(&depay, format!("voice {id}"));
+    let chain = vec![depay, dec, make("audioconvert")?, make("audioresample")?, mono_caps(), wait_q.clone(), vol.clone(), make("audioconvert")?, to_mix.clone()];
     pipeline.add_many(&chain).map_err(|e| e.to_string())?;
     gst::Element::link_many(&chain).map_err(|e| e.to_string())?;
     level.watch(&vol.static_pad("src").unwrap());

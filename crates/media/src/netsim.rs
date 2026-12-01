@@ -373,3 +373,61 @@ fn local_ip_towards(remote: IpAddr) -> IpAddr {
         .map(|a| a.ip())
         .unwrap_or(remote)
 }
+
+/// Tests only: drops `pct` % of the RTP packets `webrtc` sends, at its socket (after RED and
+/// encryption, as a lossy network would; RTCP, STUN and DTLS pass). For a connection without the
+/// test relay (voice: STREAMER_DEBUG_VOICE_SEND_LOSS).
+pub fn drop_sent(webrtc: &gst::Element, pct: f64) {
+    use gst::prelude::*;
+    let Some(bin) = webrtc.downcast_ref::<gst::Bin>() else { return };
+    bin.connect_deep_element_added(move |_, _, e| {
+        if !e.factory().is_some_and(|f| f.name() == "nicesink") {
+            return;
+        }
+        let Some(pad) = e.static_pad("sink") else { return };
+        let rng = std::sync::atomic::AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+        // (sent, dropped), logged every 10 s.
+        let count = Arc::new((AtomicU64::new(0), AtomicU64::new(0)));
+        let (c, weak) = (count.clone(), e.downgrade());
+        let _ = std::thread::Builder::new().name("test-drop".into()).spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(10));
+            if weak.upgrade().is_none() {
+                return;
+            }
+            eprintln!("test: dropped {} of {} RTP packets sent", c.1.load(Ordering::Relaxed), c.0.load(Ordering::Relaxed));
+        });
+        let drop_one = move |b: &gst::BufferRef| -> bool {
+            let Ok(m) = b.map_readable() else { return false };
+            if !is_rtp(&m) {
+                return false;
+            }
+            let mut x = rng.load(Ordering::Relaxed);
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            rng.store(x, Ordering::Relaxed);
+            count.0.fetch_add(1, Ordering::Relaxed);
+            let drop = ((x % 100_000) as f64) < pct * 1000.0;
+            count.1.fetch_add(u64::from(drop), Ordering::Relaxed);
+            drop
+        };
+        pad.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST, move |_, info| {
+            match &mut info.data {
+                Some(gst::PadProbeData::Buffer(b)) if drop_one(b) => gst::PadProbeReturn::Drop,
+                Some(gst::PadProbeData::BufferList(l)) => {
+                    let keep: Vec<gst::Buffer> = l.iter_owned().filter(|b| !drop_one(b)).collect();
+                    let mut nl = gst::BufferList::new_sized(keep.len());
+                    {
+                        let nl = nl.get_mut().unwrap();
+                        for b in keep {
+                            nl.add(b);
+                        }
+                    }
+                    *l = nl;
+                    gst::PadProbeReturn::Ok
+                }
+                _ => gst::PadProbeReturn::Ok,
+            }
+        });
+    });
+}

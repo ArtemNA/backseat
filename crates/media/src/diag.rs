@@ -421,13 +421,17 @@ pub fn watch_send(pay: &gst::Element, label: String) {
     });
 }
 
-/// At `webrtc`'s sockets, once a minute: how late its RTP packets of payload type `pt` (clock
+/// At `webrtc`'s sockets, once a minute: how late its RTP packets (clock
 /// `rate`) came in off the network, before decryption and the jitter buffer (the RTP header
 /// is not encrypted); and how long ours took from capture to the socket (running time less
 /// the timestamp, after encryption). With "diag delay" (at the jitter buffer) and "diag send"
 /// (at the payloader): a delay seen at the jitter buffer and not at the socket is our own
 /// receiving; one at the other side's socket and not its payloader is its sending.
-pub fn watch_sockets(webrtc: &gst::Element, label: String, pt: u8, rate: u32) {
+/// Every RTP packet counts: the connection carries one sound (Opus, or Opus inside RED with
+/// its own payload type: `crate::fec`; RED's timestamp is the newest piece's). RTCP is left out
+/// (its packet types 200-204 read as payload types 72-76).
+pub fn watch_sockets(webrtc: &gst::Element, label: String, rate: u32) {
+    let ours_pt = |pt: u8| !(72..=76).contains(&pt);
     if off() {
         return;
     }
@@ -446,7 +450,7 @@ pub fn watch_sockets(webrtc: &gst::Element, label: String, pt: u8, rate: u32) {
                     let arrival = start.elapsed().as_secs_f64() * 1000.0;
                     let one = |b: &gst::BufferRef| {
                         if let Ok(rtp) = gst_rtp::RTPBuffer::from_buffer_readable(b) {
-                            if rtp.payload_type() == pt {
+                            if ours_pt(rtp.payload_type()) {
                                 d.lock().unwrap().feed(rate, rtp.timestamp(), arrival);
                             }
                         }
@@ -466,7 +470,7 @@ pub fn watch_sockets(webrtc: &gst::Element, label: String, pt: u8, rate: u32) {
                     let Some(now) = el.upgrade().and_then(|e| e.current_running_time()) else { return gst::PadProbeReturn::Ok };
                     let one = |b: &gst::BufferRef| {
                         // RTP of ours only (RTCP and others have no capture time to go by).
-                        let ours = gst_rtp::RTPBuffer::from_buffer_readable(b).is_ok_and(|r| r.payload_type() == pt);
+                        let ours = gst_rtp::RTPBuffer::from_buffer_readable(b).is_ok_and(|r| ours_pt(r.payload_type()));
                         if let (true, Some(ts)) = (ours, b.pts()) {
                             let ms = (now.nseconds() as f64 - ts.nseconds() as f64) / 1e6;
                             let mut s = o.lock().unwrap();

@@ -2054,6 +2054,10 @@ impl Host {
         crate::diag::watch_queue_drops(&video_queue, format!("viewer {id} video"));
         self.pipeline.add_many([&video_queue, &video_pay]).unwrap();
         gst::Element::link_many([&video_queue, &video_pay, &webrtc]).unwrap();
+        // ULPFEC for the picture (`crate::fec::video`), before the offer.
+        if let Some(t) = video_pay.static_pad("src").and_then(|p| p.peer()).and_then(|p| p.property::<Option<WebRTCRTPTransceiver>>("transceiver")) {
+            crate::fec::video(&t);
+        }
         let video_in = video_queue.static_pad("sink").unwrap();
         let pad = request_tee_pad(&tee);
         let mut unlinked = vec![(pad.clone(), video_in.clone())];
@@ -2094,7 +2098,13 @@ impl Host {
         if self.cfg().audio {
             let pay = make_pay("rtpopuspay", AUDIO_PT);
             crate::diag::watch_send(&pay, format!("stream sound to viewer {id}"));
-            self.feed(&mut branch, "atee", pay);
+            self.feed(&mut branch, "atee", pay.clone());
+            // The sound with a copy of the packet before in each (`crate::fec`): on its
+            // transceiver, before the offer.
+            crate::fec::copies(&branch.webrtc);
+            if let Some(t) = pay.static_pad("src").and_then(|p| p.peer()).and_then(|p| p.property::<Option<WebRTCRTPTransceiver>>("transceiver")) {
+                crate::fec::sound(&t);
+            }
         }
         Ok(branch)
     }
