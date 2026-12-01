@@ -309,7 +309,13 @@
   "chat.file_failed": "not downloaded: {why}",
   "chat.limited": "slower while you stream, watch or talk",
   "chat.full_speed": "Full speed",
-  "set.files_full": "Files at full speed while streaming, watching or in voice (may make the sound and the picture stutter)"
+  "set.files_full": "Files at full speed while streaming, watching or in voice (may make the sound and the picture stutter)",
+  "set.theme": "Theme",
+  "theme.graphite": "Graphite",
+  "theme.slate": "Slate",
+  "theme.mocha": "Mocha",
+  "theme.dusk": "Dusk",
+  "theme.discord": "Classic (before 0.3)"
  },
  "uk": {
   "card.apply": "Застосувати",
@@ -620,7 +626,13 @@
   "chat.file_failed": "не завантажено: {why}",
   "chat.limited": "повільніше, поки стрімиш, дивишся чи в голосі",
   "chat.full_speed": "На повній швидкості",
-  "set.files_full": "Файли на повній швидкості під час стріму, перегляду чи голосу (звук і картинка можуть смикатися)"
+  "set.files_full": "Файли на повній швидкості під час стріму, перегляду чи голосу (звук і картинка можуть смикатися)",
+  "set.theme": "Тема",
+  "theme.graphite": "Графіт",
+  "theme.slate": "Сланець",
+  "theme.mocha": "Мокко",
+  "theme.dusk": "Сутінки",
+  "theme.discord": "Класична (до 0.3)"
  },
  "ru": {
   "card.apply": "Применить",
@@ -931,6 +943,12 @@
   "chat.file_failed": "не скачано: {why}",
   "chat.limited": "медленнее, пока стримишь, смотришь или в голосе",
   "chat.full_speed": "На полной скорости",
-  "set.files_full": "Файлы на полной скорости во время стрима, просмотра или голоса (звук и картинка могут дёргаться)"
+  "set.files_full": "Файлы на полной скорости во время стрима, просмотра или голоса (звук и картинка могут дёргаться)",
+  "set.theme": "Тема",
+  "theme.graphite": "Графит",
+  "theme.slate": "Сланец",
+  "theme.mocha": "Мокко",
+  "theme.dusk": "Сумерки",
+  "theme.discord": "Классическая (до 0.3)"
  }
 }

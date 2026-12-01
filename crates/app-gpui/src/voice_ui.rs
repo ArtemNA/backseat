@@ -114,24 +114,24 @@ pub fn threshold_view(slider: &Entity<SliderState>, level: Option<f64>) -> Div {
             .h(px(6.))
             .w_full()
             .rounded_full()
-            .bg(rgb(color::RAIL))
-            .child(div().h_full().rounded_full().w(relative(frac)).bg(rgb(if open { color::GREEN } else { 0x6d6f78 })))
+            .bg(rgb(color::rail()))
+            .child(div().h_full().rounded_full().w(relative(frac)).bg(rgb(if open { color::green() } else { 0x6d6f78 })))
     });
     div()
         .flex()
         .flex_col()
         .gap_1p5()
-        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::MUTED)).child(label))
+        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::muted())).child(label))
         .child(div().cursor_pointer().child(Slider::new(slider)))
         .children(meter)
-        .child(div().text_xs().text_color(rgb(color::MUTED)).child(if level.is_some() { t("voice.threshold_hint") } else { t("voice.threshold_join") }))
+        .child(div().text_xs().text_color(rgb(color::muted())).child(if level.is_some() { t("voice.threshold_hint") } else { t("voice.threshold_join") }))
 }
 
 /// The microphone's level alone (push-to-talk has no threshold to show it against).
 pub fn level_meter(level: Option<f64>) -> Option<Div> {
     let db = level?;
     let frac = ((db as f32 - THRESHOLD_OFF) / (-20.0 - THRESHOLD_OFF)).clamp(0.0, 1.0);
-    Some(div().h(px(6.)).w_full().rounded_full().bg(rgb(color::RAIL)).child(div().h_full().rounded_full().w(relative(frac)).bg(rgb(color::GREEN))))
+    Some(div().h(px(6.)).w_full().rounded_full().bg(rgb(color::rail())).child(div().h_full().rounded_full().w(relative(frac)).bg(rgb(color::green()))))
 }
 
 pub fn apply_settings(c: &std::sync::Arc<core::App>) {
@@ -283,13 +283,13 @@ impl Shell {
                         .p_3()
                         .gap_2()
                         .rounded_lg()
-                        .bg(rgb(0x111214))
+                        .bg(rgb(color::popup()))
                         .border_1()
-                        .border_color(rgb(color::LINE))
+                        .border_color(rgb(color::line()))
                         .flex()
                         .flex_col()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::BRIGHT)).child(name.clone()))
+                        .child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(name.clone()))
                         // Mouth to ear with them, renewed every 2 s ("?" for a part not known
                         // yet: their side comes from them, an older version tells nothing).
                         .children(core::peer_latency(&self.core, id).map(|l| {
@@ -298,10 +298,10 @@ impl Shell {
                                 .flex()
                                 .flex_col()
                                 // A part not known (an older version, no report yet): at least.
-                                .child(div().text_xs().text_color(rgb(color::TEXT)).child(tf(if l.theirs.is_some() && l.network.is_some() { "voice.latency" } else { "voice.latency_min" }, &[("n", &format!("{:.0}", l.total()))])))
-                                .child(div().text_xs().text_color(rgb(color::MUTED)).child(tf("voice.latency_parts", &[("a", &ms(l.theirs)), ("b", &ms(l.network)), ("c", &format!("{:.0}", l.buffer)), ("d", &format!("{:.0}", l.output))])))
+                                .child(div().text_xs().text_color(rgb(color::text())).child(tf(if l.theirs.is_some() && l.network.is_some() { "voice.latency" } else { "voice.latency_min" }, &[("n", &format!("{:.0}", l.total()))])))
+                                .child(div().text_xs().text_color(rgb(color::muted())).child(tf("voice.latency_parts", &[("a", &ms(l.theirs)), ("b", &ms(l.network)), ("c", &format!("{:.0}", l.buffer)), ("d", &format!("{:.0}", l.output))])))
                         }))
-                        .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::MUTED)).child(tf("voice.volume", &[("n", &format!("{:.0}", m.percent))])))
+                        .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::muted())).child(tf("voice.volume", &[("n", &format!("{:.0}", m.percent))])))
                         .child(div().cursor_pointer().child(Slider::new(&m.slider)))
                         .child({
                             // Their sound off for us only; the volume above stays.
@@ -319,8 +319,8 @@ impl Shell {
                                 .rounded_md()
                                 .cursor_pointer()
                                 .text_xs()
-                                .text_color(rgb(if on { color::LIVE } else { color::MUTED }))
-                                .hover(|s| s.bg(rgb(0x35373c)))
+                                .text_color(rgb(if on { color::live() } else { color::muted() }))
+                                .hover(|s| s.bg(rgb(color::hover())))
                                 .child({
                                     use gpui_kit::component::Sizable as _;
                                     gpui_kit::component::Icon::default().path(if on { "icons/volume-x.svg" } else { "icons/volume-2.svg" }).small()
@@ -346,8 +346,8 @@ impl Shell {
                                     .rounded_md()
                                     .cursor_pointer()
                                     .text_xs()
-                                    .text_color(rgb(color::MUTED))
-                                    .hover(|s| s.bg(rgb(0x35373c)).text_color(rgb(color::BRIGHT)))
+                                    .text_color(rgb(color::muted()))
+                                    .hover(|s| s.bg(rgb(color::hover())).text_color(rgb(color::bright())))
                                     .child(t("voice.reset"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         core::set_peer_volume(&this.core, id, 1.0);

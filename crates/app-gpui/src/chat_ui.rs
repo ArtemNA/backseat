@@ -21,8 +21,6 @@ use std::time::{Duration, Instant};
 const SHOWN: usize = 300;
 /// Width of the column.
 pub const WIDTH: f32 = 380.;
-const CODE_BG: u32 = 0x1e1f22;
-const LINK: u32 = 0x00a8fc;
 
 pub struct ChatPanel {
     pub open: bool,
@@ -311,7 +309,7 @@ impl Shell {
                 tabs.push((Some(dm), name.clone(), 0, true));
             }
         }
-        let tab_row = div().id("chat-tabs").flex_none().flex().gap_1().px_3().py_2().overflow_x_scroll().border_b_1().border_color(rgb(color::LINE)).children(tabs.into_iter().enumerate().map(|(i, (conv, label, unread, online))| {
+        let tab_row = div().id("chat-tabs").flex_none().flex().gap_1().px_3().py_2().overflow_x_scroll().border_b_1().border_color(rgb(color::line())).children(tabs.into_iter().enumerate().map(|(i, (conv, label, unread, online))| {
             let on = conv.clone().unwrap_or_else(|| room_conv.clone()) == cur;
             let c2 = conv.clone();
             div()
@@ -324,11 +322,11 @@ impl Shell {
                 .py_0p5()
                 .rounded_md()
                 .cursor_pointer()
-                .when(on, |d| d.bg(rgb(0x404249)).text_color(rgb(color::BRIGHT)))
-                .when(!on, |d| d.text_color(rgb(if online { color::MUTED } else { color::QUIET })).hover(|s| s.bg(rgb(0x35373c))))
+                .when(on, |d| d.bg(rgb(color::select())).text_color(rgb(color::bright())))
+                .when(!on, |d| d.text_color(rgb(if online { color::muted() } else { color::quiet() })).hover(|s| s.bg(rgb(color::hover()))))
                 .when(conv.is_some(), |d| d.child(Icon::default().path("icons/at-sign.svg").xsmall()))
                 .child(div().max_w(px(120.)).truncate().child(label))
-                .when(unread > 0, |d| d.child(div().px_1p5().rounded_full().bg(rgb(color::LIVE)).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child(unread.min(99).to_string())))
+                .when(unread > 0, |d| d.child(div().px_1p5().rounded_full().bg(rgb(color::live())).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(unread.min(99).to_string())))
                 .on_click(cx.listener(move |s, _, w, cx| s.open_conv(c2.clone(), w, cx)))
         }));
         let me_weak = cx.entity().downgrade();
@@ -341,7 +339,7 @@ impl Shell {
             prev = Some(m);
         }
         if p.msgs.is_empty() {
-            list = list.child(div().px_4().py_6().text_color(rgb(color::MUTED)).text_center().child(if conv_info.as_ref().is_some_and(|c| c.key.is_some()) || cur != room_conv { t("chat.empty_dm") } else { t("chat.empty") }));
+            list = list.child(div().px_4().py_6().text_color(rgb(color::muted())).text_center().child(if conv_info.as_ref().is_some_and(|c| c.key.is_some()) || cur != room_conv { t("chat.empty_dm") } else { t("chat.empty") }));
         }
         let can_send = cur == room_conv && !p.peers.is_empty() || conv_info.as_ref().is_some_and(|c| c.online) || (cur != room_conv && p.peers.iter().any(|(_, k, _)| chats::chat_dm(k).as_deref() == Some(cur.as_str())));
         let notice = p.error.clone().or_else(|| (!can_send).then(|| t("chat.nobody").to_string()));
@@ -360,14 +358,14 @@ impl Shell {
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(color::MAIN))
+            .bg(rgb(color::main()))
             .border_l_1()
-            .border_color(rgb(color::LINE))
-            .child(div().h_12().flex_none().px_4().flex().items_center().gap_2().border_b_1().border_color(rgb(color::LINE)).child(Icon::default().path("icons/message-square.svg").small().text_color(rgb(color::MUTED))).child(div().flex_1().truncate().font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child(title)).child(crate::icon_button("chat-close", "icons/x.svg", t("chat.hide"), color::BRIGHT).on_click(cx.listener(|s, _, _, cx| s.toggle_chat(cx)))))
+            .border_color(rgb(color::line()))
+            .child(div().h_12().flex_none().px_4().flex().items_center().gap_2().border_b_1().border_color(rgb(color::line())).child(Icon::default().path("icons/message-square.svg").small().text_color(rgb(color::muted()))).child(div().flex_1().truncate().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(title)).child(crate::icon_button("chat-close", "icons/x.svg", t("chat.hide"), color::bright()).on_click(cx.listener(|s, _, _, cx| s.toggle_chat(cx)))))
             .child(tab_row)
             .child(div().id("chat-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&p.scroll).child(list).vertical_scrollbar(&p.scroll))
             .when_some(notice, |d, n| d.child(div().mx_3().mb_1().px_3().py_1p5().rounded_md().bg(rgb(0x3a3220)).text_xs().text_color(rgb(0xf0d48a)).child(n)))
-            .when(p.preparing > 0, |d| d.child(div().mx_3().mb_1().text_xs().text_color(rgb(color::MUTED)).child(tf("chat.preparing", &[("n", &p.preparing)]))))
+            .when(p.preparing > 0, |d| d.child(div().mx_3().mb_1().text_xs().text_color(rgb(color::muted())).child(tf("chat.preparing", &[("n", &p.preparing)]))))
             // A file dropped anywhere on the chat is shared there.
             .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(rgb(0x2f3a5a)))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, window, cx| s.share_files(paths.paths().to_vec(), window, cx)))
@@ -377,12 +375,12 @@ impl Shell {
                     .mx_3()
                     .mb_3()
                     .rounded_lg()
-                    .bg(rgb(0x383a40))
+                    .bg(rgb(color::input()))
                     .flex()
                     .items_end()
                     .gap_1()
                     .pr_1()
-                    .child(crate::icon_button("chat-attach", "icons/paperclip.svg", t("chat.attach"), color::BRIGHT).mb_1().ml_1().on_click(cx.listener(|s, _, w, cx| s.pick_files(w, cx))))
+                    .child(crate::icon_button("chat-attach", "icons/paperclip.svg", t("chat.attach"), color::bright()).mb_1().ml_1().on_click(cx.listener(|s, _, w, cx| s.pick_files(w, cx))))
                     .child(div().flex_1().min_w_0().child(Textarea::new(&p.input).appearance(false).on_paste({
                         // Files copied in Explorer, or a picture (a screenshot): shared at once.
                         let shell = cx.entity().downgrade();
@@ -395,7 +393,7 @@ impl Shell {
                             true
                         }
                     })))
-                    .child(crate::icon_button("chat-send", "icons/send.svg", t("chat.send"), color::BRIGHT).mb_1().when(p.sending, |d| d.opacity(0.5)).on_click(cx.listener(|s, _, w, cx| s.send_chat(w, cx)))),
+                    .child(crate::icon_button("chat-send", "icons/send.svg", t("chat.send"), color::bright()).mb_1().when(p.sending, |d| d.opacity(0.5)).on_click(cx.listener(|s, _, w, cx| s.send_chat(w, cx)))),
             )
             .into_any_element()
     }
@@ -408,7 +406,7 @@ impl Shell {
         for (bi, b) in blocks.into_iter().enumerate() {
             body = body.child(match b {
                 Block::Para(spans) => self.spans(&m.id, bi, &spans, shell.clone()).into_any_element(),
-                Block::Quote(spans) => div().flex().gap_2().child(div().w(px(4.)).flex_none().rounded_sm().bg(rgb(0x4e5058))).child(div().flex_1().min_w_0().child(self.spans(&m.id, bi, &spans, shell.clone()))).into_any_element(),
+                Block::Quote(spans) => div().flex().gap_2().child(div().w(px(4.)).flex_none().rounded_sm().bg(rgb(color::strong()))).child(div().flex_1().min_w_0().child(self.spans(&m.id, bi, &spans, shell.clone()))).into_any_element(),
                 Block::Code { lang, code } => self.code_block(&m.id, bi, &lang, &code, cx).into_any_element(),
             });
         }
@@ -427,7 +425,7 @@ impl Shell {
             .px_4()
             .when(head, |d| d.pt_3())
             .py_0p5()
-            .hover(|s| s.bg(rgb(0x2e3035)))
+            .hover(|s| s.bg(rgb(color::soft())))
             .flex()
             .gap_3()
             .child(if head { crate::avatar(&m.name).into_any_element() } else { div().w_8().flex_none().into_any_element() })
@@ -437,7 +435,7 @@ impl Shell {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .when(head, |d| d.child(div().flex().items_baseline().gap_2().child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::BRIGHT)).child(m.name.clone())).child(div().text_xs().text_color(rgb(color::QUIET)).child(when(m.ts))).when_some(status.clone(), |d, s| d.child(div().text_xs().text_color(rgb(color::QUIET)).child(s)))))
+                    .when(head, |d| d.child(div().flex().items_baseline().gap_2().child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(m.name.clone())).child(div().text_xs().text_color(rgb(color::quiet())).child(when(m.ts))).when_some(status.clone(), |d, s| d.child(div().text_xs().text_color(rgb(color::quiet())).child(s)))))
                     .when(!head && status.is_some(), |d| d)
                     .child(body),
             )
@@ -463,15 +461,15 @@ impl Shell {
                 h.font_style = Some(FontStyle::Italic);
             }
             if st.strike {
-                h.strikethrough = Some(StrikethroughStyle { thickness: px(1.), color: Some(hsla(color::TEXT)) });
+                h.strikethrough = Some(StrikethroughStyle { thickness: px(1.), color: Some(hsla(color::text())) });
             }
             if st.code {
-                h.background_color = Some(hsla(CODE_BG));
+                h.background_color = Some(hsla(color::code()));
                 h.color = Some(hsla(0xe3e5e8));
             }
             if s.link.is_some() {
-                h.color = Some(hsla(LINK));
-                h.underline = Some(UnderlineStyle { thickness: px(1.), color: Some(hsla(LINK)), wavy: false });
+                h.color = Some(hsla(color::link()));
+                h.underline = Some(UnderlineStyle { thickness: px(1.), color: Some(hsla(color::link())), wavy: false });
             }
             if st.spoiler && !shown {
                 h.background_color = Some(hsla(0x1a1b1e));
@@ -490,7 +488,7 @@ impl Shell {
         let ranges: Vec<_> = clicks.iter().map(|c| c.0.clone()).collect();
         let id_s = id.to_string();
         let styled = StyledText::new(text).with_highlights(hl);
-        div().min_w_0().text_color(rgb(color::TEXT)).child(InteractiveText::new(SharedString::from(format!("t-{id}-{bi}")), styled).on_click(ranges, move |i, _, cx| {
+        div().min_w_0().text_color(rgb(color::text())).child(InteractiveText::new(SharedString::from(format!("t-{id}-{bi}")), styled).on_click(ranges, move |i, _, cx| {
             let (_, link, key) = clicks[i].clone();
             match link {
                 Some(u) => cx.open_url(&u),
@@ -515,9 +513,9 @@ impl Shell {
         div()
             .mt_1()
             .rounded_md()
-            .bg(rgb(CODE_BG))
+            .bg(rgb(color::code()))
             .border_1()
-            .border_color(rgb(0x2b2d31))
+            .border_color(rgb(color::side()))
             .flex()
             .flex_col()
             .child(
@@ -526,7 +524,7 @@ impl Shell {
                     .items_center()
                     .px_3()
                     .pt_1()
-                    .child(div().flex_1().text_xs().text_color(rgb(color::QUIET)).child(if lang.is_empty() { t("chat.code").to_string() } else { lang.to_string() }))
+                    .child(div().flex_1().text_xs().text_color(rgb(color::quiet())).child(if lang.is_empty() { t("chat.code").to_string() } else { lang.to_string() }))
                     .child(
                         div()
                             .id(SharedString::from(format!("copy-{key}")))
@@ -538,8 +536,8 @@ impl Shell {
                             .rounded_sm()
                             .cursor_pointer()
                             .text_xs()
-                            .text_color(rgb(if copied { color::GREEN } else { color::MUTED }))
-                            .hover(|s| s.bg(rgb(0x2b2d31)).text_color(rgb(color::BRIGHT)))
+                            .text_color(rgb(if copied { color::green() } else { color::muted() }))
+                            .hover(|s| s.bg(rgb(color::side())).text_color(rgb(color::bright())))
                             .child(Icon::default().path(if copied { "icons/check.svg" } else { "icons/copy.svg" }).xsmall())
                             .child(t(if copied { "chat.copied" } else { "chat.copy" }))
                             .on_click(cx.listener(move |s, _, _, cx| s.copy(key.clone(), code_s.clone(), cx))),
@@ -563,13 +561,13 @@ impl Shell {
                 .rounded_md()
                 .cursor_pointer()
                 .text_xs()
-                .when(primary, |d| d.bg(rgb(color::ACCENT)).text_color(rgb(color::BRIGHT)))
-                .when(!primary, |d| d.bg(rgb(0x404249)).text_color(rgb(color::TEXT)))
+                .when(primary, |d| d.bg(rgb(color::accent())).text_color(rgb(color::bright())))
+                .when(!primary, |d| d.bg(rgb(color::select())).text_color(rgb(color::text())))
                 .hover(|s| s.opacity(0.85))
                 .child(label)
                 .on_click(cx.listener(move |s, _, _, cx| s.file_do(id.clone(), what, cx)))
         };
-        let bar = |done: u64, size: u64| div().h(px(4.)).w_full().rounded_full().bg(rgb(CODE_BG)).child(div().h(px(4.)).rounded_full().bg(rgb(color::ACCENT)).w(relative((done as f32 / size.max(1) as f32).min(1.0))));
+        let bar = |done: u64, size: u64| div().h(px(4.)).w_full().rounded_full().bg(rgb(color::code())).child(div().h(px(4.)).rounded_full().bg(rgb(color::accent())).w(relative((done as f32 / size.max(1) as f32).min(1.0))));
         let (line, actions, progress): (String, Vec<Stateful<Div>>, Option<Div>) = match &state {
             FileState::Done { .. } if m.mine => {
                 let ups = chats::chat_uploads(&self.chat.room, &f.file_id);
@@ -612,9 +610,9 @@ impl Shell {
             .child(
                 div()
                     .rounded_md()
-                    .bg(rgb(color::SIDE))
+                    .bg(rgb(color::side()))
                     .border_1()
-                    .border_color(rgb(color::LINE))
+                    .border_color(rgb(color::line()))
                     .p_2p5()
                     .flex()
                     .flex_col()
@@ -624,8 +622,8 @@ impl Shell {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(Icon::default().path(icon).text_color(rgb(color::MUTED)))
-                            .child(div().flex_1().min_w_0().flex().flex_col().child(div().truncate().text_color(rgb(LINK)).child(f.name.clone())).child(div().text_xs().text_color(rgb(color::QUIET)).child(if line.is_empty() { size_text(f.size) } else { format!("{} · {line}", size_text(f.size)) })))
+                            .child(Icon::default().path(icon).text_color(rgb(color::muted())))
+                            .child(div().flex_1().min_w_0().flex().flex_col().child(div().truncate().text_color(rgb(color::link())).child(f.name.clone())).child(div().text_xs().text_color(rgb(color::quiet())).child(if line.is_empty() { size_text(f.size) } else { format!("{} · {line}", size_text(f.size)) })))
                             .children(actions),
                     )
                     .children(progress),
@@ -642,16 +640,16 @@ impl Shell {
             .mt_1()
             .max_w(px(320.))
             .rounded_md()
-            .bg(rgb(color::SIDE))
+            .bg(rgb(color::side()))
             .border_l_4()
             .border_color(rgb(if youtube { 0xff0033 } else { 0x4e5058 }))
             .p_3()
             .flex()
             .flex_col()
             .gap_1()
-            .child(div().text_xs().text_color(rgb(color::MUTED)).child(e.site.clone()))
-            .child(div().id(SharedString::from(format!("embed-title-{id}-{ei}"))).cursor_pointer().text_color(rgb(LINK)).font_weight(FontWeight::SEMIBOLD).hover(|s| s.underline()).child(e.title.clone()).on_click(move |_, _, cx| cx.open_url(&u1)))
-            .when(!e.description.is_empty(), |d| d.child(div().text_xs().text_color(rgb(color::TEXT)).line_clamp(3).child(e.description.clone())))
+            .child(div().text_xs().text_color(rgb(color::muted())).child(e.site.clone()))
+            .child(div().id(SharedString::from(format!("embed-title-{id}-{ei}"))).cursor_pointer().text_color(rgb(color::link())).font_weight(FontWeight::SEMIBOLD).hover(|s| s.underline()).child(e.title.clone()).on_click(move |_, _, cx| cx.open_url(&u1)))
+            .when(!e.description.is_empty(), |d| d.child(div().text_xs().text_color(rgb(color::text())).line_clamp(3).child(e.description.clone())))
             .when_some(image, |d, img_src| {
                 d.child(
                     div()
@@ -662,7 +660,7 @@ impl Shell {
                         .overflow_hidden()
                         .cursor_pointer()
                         .child(img(img_src).w_full().object_fit(ObjectFit::Contain))
-                        .when(youtube, |d| d.child(div().absolute().inset_0().flex().items_center().justify_center().child(div().size_12().rounded_full().bg(rgba(0x000000aa)).flex().items_center().justify_center().text_color(rgb(color::BRIGHT)).child(Icon::default().path("icons/play.svg")))))
+                        .when(youtube, |d| d.child(div().absolute().inset_0().flex().items_center().justify_center().child(div().size_12().rounded_full().bg(rgba(0x000000aa)).flex().items_center().justify_center().text_color(rgb(color::bright())).child(Icon::default().path("icons/play.svg")))))
                         .on_click(move |_, _, cx| cx.open_url(&u2)),
                 )
             })

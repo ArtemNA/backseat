@@ -196,7 +196,7 @@ fn devices(input: bool) -> Vec<(&'static str, String)> {
 
 /// A segmented switch: options on a sunk strip, the chosen one lighter.
 fn seg_bar() -> Div {
-    div().flex().flex_wrap().self_start().gap_1().p_1().rounded_lg().bg(rgb(color::RAIL))
+    div().flex().flex_wrap().self_start().gap_1().p_1().rounded_lg().bg(rgb(color::rail()))
 }
 
 fn seg(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool, disabled: bool) -> Stateful<Div> {
@@ -208,14 +208,14 @@ fn seg(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool, disab
         .items_center()
         .rounded_md()
         .when(!disabled, |d| d.cursor_pointer())
-        .when(on, |d| d.bg(rgb(0x404249)).text_color(rgb(color::BRIGHT)).font_weight(FontWeight::SEMIBOLD))
-        .when(!on && !disabled, |d| d.text_color(rgb(color::MUTED)).hover(|s| s.text_color(rgb(color::TEXT))))
+        .when(on, |d| d.bg(rgb(color::select())).text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD))
+        .when(!on && !disabled, |d| d.text_color(rgb(color::muted())).hover(|s| s.text_color(rgb(color::text()))))
         .when(!on && disabled, |d| d.text_color(rgb(0x5c5f66)))
         .child(label.into())
 }
 
 fn legend(text: SharedString) -> Div {
-    div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::MUTED)).child(text)
+    div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::muted())).child(text)
 }
 
 /// Programs whose sound never goes into a stream of the whole system's sound (executable
@@ -252,7 +252,7 @@ fn follow_new_source(g: &mut GoLiveState) {
 }
 
 fn small(t: impl Into<SharedString>) -> Div {
-    div().text_xs().text_color(rgb(color::MUTED)).child(t.into())
+    div().text_xs().text_color(rgb(color::muted())).child(t.into())
 }
 
 fn banner(t: impl Into<SharedString>, warn: bool) -> Div {
@@ -554,17 +554,17 @@ impl Shell {
                 .gap_1p5()
                 .rounded_lg()
                 .cursor_pointer()
-                .bg(rgb(if on { 0x2d4f8f } else { color::SIDE }))
+                .bg(rgb(if on { 0x2d4f8f } else { color::side() }))
                 .border_1()
-                .border_color(rgb(if on { 0x3b6fd8 } else { color::SIDE }))
-                .hover(|s| s.border_color(rgb(0x3b6fd8)))
+                .border_color(rgb(if on { 0x3b6fd8 } else { color::side() }))
+                .hover(|s| s.border_color(rgb(color::accent())))
                 .child(
                     div().w_full().h(px(101.)).rounded_md().bg(rgb(0x000000)).overflow_hidden().flex().items_center().justify_center().map(|d| match image {
                         Some(i) => d.child(img(i).w_full().h_full().object_fit(ObjectFit::Contain)),
                         None => d.child(small(if x.minimized { t("golive.minimized") } else { SharedString::default() })),
                     }),
                 )
-                .child(div().flex().items_center().gap_1p5().overflow_hidden().whitespace_nowrap().text_color(rgb(color::BRIGHT)).when_some(icon, |d, i| d.child(img(i).size_4().flex_none())).child(div().overflow_hidden().child(x.title.clone())))
+                .child(div().flex().items_center().gap_1p5().overflow_hidden().whitespace_nowrap().text_color(rgb(color::bright())).when_some(icon, |d, i| d.child(img(i).size_4().flex_none())).child(div().overflow_hidden().child(x.title.clone())))
                 .child(small(x.sub.clone()))
                 .on_click(cx.listener(move |s, _, _, cx| {
                     if let Some(g) = s.dialogs.golive.as_mut() {
@@ -604,8 +604,8 @@ impl Shell {
                         .cursor_pointer()
                         .bg(rgb(0x000000))
                         .border_2()
-                        .border_color(rgb(if on { 0x3b6fd8 } else { color::RAIL }))
-                        .hover(|s| s.border_color(rgb(0x3b6fd8)))
+                        .border_color(rgb(if on { 0x3b6fd8 } else { color::rail() }))
+                        .hover(|s| s.border_color(rgb(color::accent())))
                         .when_some(image, |d, i| d.child(img(i).absolute().inset_0().size_full().object_fit(ObjectFit::Cover)))
                         .child(
                             div()
@@ -618,7 +618,7 @@ impl Shell {
                                 .bg(rgba(if on { 0x2d4f8fe0 } else { 0x000000b0 }))
                                 .flex()
                                 .flex_col()
-                                .child(div().text_color(rgb(color::BRIGHT)).whitespace_nowrap().overflow_hidden().child(x.title.clone()))
+                                .child(div().text_color(rgb(color::bright())).whitespace_nowrap().overflow_hidden().child(x.title.clone()))
                                 .child(small(x.sub.clone())),
                         )
                         .on_click(cx.listener(move |s, _, _, cx| {
@@ -712,12 +712,12 @@ impl Shell {
         let card = div()
             .w(px(860.))
             .max_h(relative(0.92))
-            .bg(rgb(color::MAIN))
+            .bg(rgb(color::main()))
             .rounded(px(12.))
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(div().px_6().pt_5().pb_3().flex().flex_col().gap_1().child(div().text_size(px(18.)).font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child(t(if g.editing { "live.change_title" } else { "golive.title" }))).child(small(tf("golive.sub", &[("room", &room), ("n", &peers.saturating_sub(1))]))))
+            .child(div().px_6().pt_5().pb_3().flex().flex_col().gap_1().child(div().text_size(px(18.)).font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(t(if g.editing { "live.change_title" } else { "golive.title" }))).child(small(tf("golive.sub", &[("room", &room), ("n", &peers.saturating_sub(1))]))))
             .child(
                 div().id("golive-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&g.scroll).child(
                     div()
@@ -746,14 +746,14 @@ impl Shell {
                             div()
                                 .p_3()
                                 .rounded_lg()
-                                .bg(rgb(color::SIDE))
+                                .bg(rgb(color::side()))
                                 .flex()
                                 .flex_col()
                                 .gap_2()
-                                .child(div().flex().justify_between().child(small(tf("golive.upload", &[("n", &n)]))).child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child(up)))
-                                .child(div().h_2().rounded(px(4.)).bg(rgb(color::RAIL)).child(div().h_2().rounded(px(4.)).w(relative(width)).bg(rgb(if over { 0xf0b232 } else { 0x2f9e6e }))))
+                                .child(div().flex().justify_between().child(small(tf("golive.upload", &[("n", &n)]))).child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(up)))
+                                .child(div().h_2().rounded(px(4.)).bg(rgb(color::rail())).child(div().h_2().rounded(px(4.)).w(relative(width)).bg(rgb(if over { 0xf0b232 } else { 0x2f9e6e }))))
                                 .child(small(tf("golive.upload_note", &[("kbit", &mbit(g.kbit))])))
-                                .child(div().flex().items_center().gap_3().child(small(t("up.limit"))).child(div().w(px(120.)).rounded_md().bg(rgb(color::RAIL)).child(Input::new(&g.limit).small())))
+                                .child(div().flex().items_center().gap_3().child(small(t("up.limit"))).child(div().w(px(120.)).rounded_md().bg(rgb(color::rail())).child(Input::new(&g.limit).small())))
                                 .child(small(t("up.limit_hint")))
                                 .when(over, |d| d.child(banner(tf("up.over", &[("need", &num(need)), ("limit", &num(limit))]), true))),
                         ),
@@ -769,7 +769,7 @@ impl Shell {
                     .flex()
                     .justify_end()
                     .gap_2()
-                    .bg(rgb(color::SIDE))
+                    .bg(rgb(color::side()))
                     .child(Button::new("gl-cancel").cursor_pointer().ghost().label(t("golive.cancel")).on_click(cx.listener(|s, _, _, cx| s.close_dialog(cx))))
                     .child(Button::new("gl-start").cursor_pointer().primary().disabled(g.busy).label(t(if g.busy { "direct.making" } else if g.editing { "live.apply" } else { "golive.start" })).on_click(cx.listener(|s, _, _, cx| s.golive_start(cx)))),
             );
@@ -789,13 +789,13 @@ impl Shell {
         div()
             .w(px(380.))
             .p_6()
-            .bg(rgb(color::MAIN))
+            .bg(rgb(color::main()))
             .rounded(px(12.))
             .flex()
             .flex_col()
             .gap_3()
-            .child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child(tf("rename.title", &[("room", &r.label())])))
-            .child(div().rounded_md().bg(rgb(color::RAIL)).child(Input::new(&name)))
+            .child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(tf("rename.title", &[("room", &r.label())])))
+            .child(div().rounded_md().bg(rgb(color::rail())).child(Input::new(&name)))
             .child(
                 div()
                     .flex()
@@ -837,6 +837,7 @@ impl Shell {
             (Some("watch"), "fps", rows(&[("", t("set.as_streamer")), ("60", plain("60")), ("30", plain("30"))])),
             (Some("watch"), "kbit", with_kbits(&t("set.as_streamer"))),
             (None, "lang", rows(&LANGS.map(|(id, name)| (id, plain(name))))),
+            (None, "theme", rows(&crate::theme::THEMES.map(|p| (p.id, t(&format!("theme.{}", p.id)))))),
             (Some("voice"), "mic", devices(true)),
             (Some("voice"), "out", devices(false)),
             (Some("voice"), "mode", rows(&[("", t("voice.mode_va")), ("ptt", t("voice.mode_ptt"))])),
@@ -846,7 +847,13 @@ impl Shell {
         ];
         let mut prefs = vec![];
         for (section, key, items) in defs {
-            let now = if section.is_none() && key == "lang" { crate::i18n::current() } else { pref(section.unwrap_or_default(), key) };
+            let now = if section.is_none() && key == "lang" {
+                crate::i18n::current()
+            } else if section.is_none() && key == "theme" {
+                crate::theme::current_id().to_string()
+            } else {
+                pref(section.unwrap_or_default(), key)
+            };
             let row = items.iter().position(|(v, _)| *v == now).unwrap_or(0);
             let labels: Vec<SharedString> = items.iter().map(|(_, l)| SharedString::from(l.clone())).collect();
             let values: Vec<&'static str> = items.iter().map(|(v, _)| *v).collect();
@@ -856,6 +863,13 @@ impl Shell {
                 let SelectEvent::Confirm(_) = e;
                 let row = p.read(cx).selected_index(cx).map_or(0, |i| i.row);
                 set_pref(section, key, vals.get(row).copied().unwrap_or(""));
+                // A theme shows at once: our colours are read at each draw, the components'
+                // are set here.
+                if section.is_none() && key == "theme" {
+                    crate::theme::set(vals.get(row).copied().unwrap_or(""));
+                    crate::theme::apply(cx);
+                    cx.refresh_windows();
+                }
                 if section == Some("voice") {
                     crate::voice_ui::apply_settings(&this.core);
                 }
@@ -977,8 +991,8 @@ impl Shell {
         }
         let address = crate::api::shown_address().unwrap_or_default();
         let token = a.token.clone();
-        let mono = |text: String| div().px_2().py_1().rounded_md().bg(rgb(color::RAIL)).text_color(rgb(color::BRIGHT)).font_family("Consolas").text_sm().child(text);
-        let field = |label: SharedString| div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::MUTED)).child(label);
+        let mono = |text: String| div().px_2().py_1().rounded_md().bg(rgb(color::rail())).text_color(rgb(color::bright())).font_family("Consolas").text_sm().child(text);
+        let field = |label: SharedString| div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::muted())).child(label);
         col.child(div().flex().flex_col().gap_1p5().child(field(tu("set.api_address"))).child(div().flex().child(mono(address))))
             .child(
                 div()
@@ -1023,10 +1037,10 @@ impl Shell {
         let tab = st.tab;
         let tray = settings().get("tray").and_then(|v| v.as_bool()) != Some(false);
         let auto = settings().get("autoUpdate").and_then(|v| v.as_bool()) != Some(false);
-        let field = |label: SharedString, el: AnyElement| div().flex().flex_col().gap_1p5().child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::MUTED)).child(label)).child(el);
+        let field = |label: SharedString, el: AnyElement| div().flex().flex_col().gap_1p5().child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::muted())).child(label)).child(el);
         let pick = |section: Option<&'static str>, key: &'static str| -> AnyElement {
             match st.prefs.iter().find(|p| p.section == section && p.key == key) {
-                Some(p) => div().rounded_md().bg(rgb(color::RAIL)).cursor_pointer().child(Select::new(&p.picker)).into_any_element(),
+                Some(p) => div().rounded_md().bg(rgb(color::rail())).cursor_pointer().child(Select::new(&p.picker)).into_any_element(),
                 None => div().into_any_element(),
             }
         };
@@ -1038,8 +1052,8 @@ impl Shell {
                 .py_2()
                 .rounded_md()
                 .cursor_pointer()
-                .when(on, |d| d.bg(rgb(0x404249)).text_color(rgb(color::BRIGHT)).font_weight(FontWeight::SEMIBOLD))
-                .when(!on, |d| d.text_color(rgb(color::MUTED)).hover(|s| s.bg(rgb(0x35373c)).text_color(rgb(color::TEXT))))
+                .when(on, |d| d.bg(rgb(color::select())).text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD))
+                .when(!on, |d| d.text_color(rgb(color::muted())).hover(|s| s.bg(rgb(color::hover())).text_color(rgb(color::text()))))
                 .child(label)
                 .on_click(cx.listener(move |s, _, _, cx| {
                     if let Some(st) = s.dialogs.settings.as_mut() {
@@ -1055,12 +1069,13 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap_4()
-                .child(field(tu("set.server"), div().rounded_md().bg(rgb(color::RAIL)).child(Input::new(&st.server).disabled(core::built_in().is_some())).into_any_element()))
+                .child(field(tu("set.server"), div().rounded_md().bg(rgb(color::rail())).child(Input::new(&st.server).disabled(core::built_in().is_some())).into_any_element()))
                 .child(small(match core::built_in() {
                     Some(u) => tf("set.server_fixed", &[("url", &u)]),
                     None => t("set.server_hint"),
                 }))
                 .child(field(tu("connect.language"), pick(None, "lang")))
+                .child(field(tu("set.theme"), pick(None, "theme")))
                 .child(Checkbox::new("set-tray").cursor_pointer().label(t("set.tray")).checked(tray).on_click(cx.listener(|s, v: &bool, _, cx| {
                     s.set_tray(*v);
                     cx.notify();
@@ -1103,16 +1118,16 @@ impl Shell {
                             .pr_1()
                             .py_0p5()
                             .rounded_md()
-                            .bg(rgb(0x3f4147))
-                            .text_color(rgb(color::BRIGHT))
+                            .bg(rgb(color::strong()))
+                            .text_color(rgb(color::bright()))
                             .child(name.clone())
                             .child(
                                 div()
                                     .id(("ex-del", i))
                                     .cursor_pointer()
                                     .px_1()
-                                    .text_color(rgb(color::MUTED))
-                                    .hover(|d| d.text_color(rgb(color::BRIGHT)))
+                                    .text_color(rgb(color::muted()))
+                                    .hover(|d| d.text_color(rgb(color::bright())))
                                     .child("✕")
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         let list: Vec<String> = audio_exclude().into_iter().filter(|e| !e.eq_ignore_ascii_case(&name)).collect();
@@ -1126,9 +1141,9 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap_1p5()
-                        .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::MUTED)).child(tu("set.exclude")))
+                        .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::muted())).child(tu("set.exclude")))
                         .child(small(t("set.exclude_hint")))
-                        .child(if ex.is_empty() { div().text_color(rgb(color::MUTED)).child(t("set.exclude_none")) } else { div().flex().flex_wrap().gap_1p5().children(ex.iter().enumerate().map(|(i, n)| chip(n.clone(), i, cx))) })
+                        .child(if ex.is_empty() { div().text_color(rgb(color::muted())).child(t("set.exclude_none")) } else { div().flex().flex_wrap().gap_1p5().children(ex.iter().enumerate().map(|(i, n)| chip(n.clone(), i, cx))) })
                         .when(!offer.is_empty(), |d| {
                             d.child(small(t("set.exclude_add"))).child(div().flex().flex_wrap().gap_1p5().children(offer.into_iter().enumerate().map(|(i, n)| {
                                 Button::new(("ex-add", i)).cursor_pointer().small().label(format!("+ {n}")).on_click(cx.listener(move |_, _, _, cx| {
@@ -1156,7 +1171,7 @@ impl Shell {
                 let on = core::mic_test_on(&self.core);
                 // Two columns side by side, each as wide as the other.
                 let two = |a: AnyElement, b: AnyElement| div().flex().gap_5().child(div().flex_1().min_w_0().child(a)).child(div().flex_1().min_w_0().child(b));
-                let group = |title: SharedString| div().pt_1().text_size(px(13.)).font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child(title);
+                let group = |title: SharedString| div().pt_1().text_size(px(13.)).font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(title);
                 let check = |id: &'static str, label: SharedString, key: &'static str, default: bool, cx: &mut Context<Self>| {
                     let checked = settings().get(key).and_then(|v| v.as_bool()).unwrap_or(default);
                     Checkbox::new(id).cursor_pointer().label(label).checked(checked).on_click(cx.listener(move |s, v: &bool, _, cx| {
@@ -1171,7 +1186,7 @@ impl Shell {
                     .gap_2()
                     .p_3()
                     .rounded_md()
-                    .bg(rgb(0x2b2d31))
+                    .bg(rgb(color::side()))
                     .child(
                         div()
                             .flex()
@@ -1239,7 +1254,7 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap_3()
-                .child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child(tf("set.version", &[("v", &core::app_version())])))
+                .child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(tf("set.version", &[("v", &core::app_version())])))
                 .child(Checkbox::new("set-auto").cursor_pointer().label(t("set.auto_update")).checked(auto).on_click(cx.listener(|_, v: &bool, _, cx| {
                     set_setting("autoUpdate", serde_json::Value::Bool(*v));
                     cx.notify();
@@ -1273,12 +1288,12 @@ impl Shell {
             .max_w(relative(0.94))
             .h(px(720.))
             .max_h(relative(0.92))
-            .bg(rgb(color::MAIN))
+            .bg(rgb(color::main()))
             .rounded(px(12.))
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(div().px_6().pt_5().pb_3().text_size(px(18.)).font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child(t("set.title")))
+            .child(div().px_6().pt_5().pb_3().text_size(px(18.)).font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(t("set.title")))
             .child(
                 div()
                     .flex_1()
@@ -1290,7 +1305,7 @@ impl Shell {
                     .child(div().w(px(150.)).flex_none().flex().flex_col().gap_1().child(tab_button(SetTab::General, "tab-general", t("set.general"), cx)).child(tab_button(SetTab::Stream, "tab-stream", t("set.stream"), cx)).child(tab_button(SetTab::Watch, "tab-watch", t("set.watch"), cx)).child(tab_button(SetTab::Voice, "tab-voice", t("set.voice"), cx)).child(tab_button(SetTab::Updates, "tab-updates", t("set.updates"), cx)).child(tab_button(SetTab::Remote, "tab-remote", t("set.remote"), cx)))
                     .child(div().id("set-page").flex_1().min_w_0().overflow_y_scroll().track_scroll(&st.scroll).child(div().pb_2().pr_3().child(page)).vertical_scrollbar(&st.scroll)),
             )
-            .child(div().px_6().py_4().flex().justify_end().bg(rgb(color::SIDE)).child(Button::new("set-close").cursor_pointer().primary().label(t("set.close")).on_click(cx.listener(|s, _, _, cx| s.close_dialog(cx)))))
+            .child(div().px_6().py_4().flex().justify_end().bg(rgb(color::side())).child(Button::new("set-close").cursor_pointer().primary().label(t("set.close")).on_click(cx.listener(|s, _, _, cx| s.close_dialog(cx)))))
             .into_any_element()
     }
 

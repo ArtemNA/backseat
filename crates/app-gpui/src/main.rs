@@ -6,6 +6,7 @@
 
 mod chat_ui;
 mod dialogs;
+mod theme;
 mod i18n;
 mod join;
 mod room;
@@ -30,21 +31,12 @@ use std::time::Duration;
 /// The main window's HWND, for showing and hiding it from the tray and other threads.
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
+/// The current theme's colours (`theme`), read at each draw.
 pub(crate) mod color {
-    pub const RAIL: u32 = 0x1e1f22;
-    pub const SIDE: u32 = 0x2b2d31;
-    pub const MAIN: u32 = 0x313338;
-    pub const LINE: u32 = 0x1f2023;
-    pub const TEXT: u32 = 0xdbdee1;
-    pub const MUTED: u32 = 0xb5bac1;
-    pub const BRIGHT: u32 = 0xf2f3f5;
-    pub const ACCENT: u32 = 0x5865f2;
-    pub const GREEN: u32 = 0x23a55a;
-    pub const LIVE: u32 = 0xed4245;
-    pub const BAR: u32 = 0x232428;
-    /// Hints that stay on screen without drawing the eye.
-    pub const QUIET: u32 = 0x80848e;
-    pub const PUNCHING: u32 = 0xf0b232;
+    macro_rules! c {
+        ($($n:ident),*) => { $(#[allow(dead_code)] pub fn $n() -> u32 { crate::theme::current().$n })* };
+    }
+    c!(rail, side, main, bar, hover, soft, select, line, strong, input, code, popup, text, muted, quiet, bright, accent, accent_hover, on_accent, link, live, green, punching);
 }
 
 /// A saved room, as the Tauri UI keeps it in the state file.
@@ -471,8 +463,8 @@ impl Shell {
                 .py_1p5()
                 .rounded_md()
                 .cursor_pointer()
-                .text_color(rgb(if danger { 0xff8a8f } else { color::TEXT }))
-                .hover(move |s| s.bg(rgb(if danger { 0xa1282f } else { 0x3b6fd8 })).text_color(rgb(color::BRIGHT)))
+                .text_color(rgb(if danger { 0xff8a8f } else { color::text() }))
+                .hover(move |s| s.bg(rgb(if danger { 0xa1282f } else { 0x3b6fd8 })).text_color(rgb(color::bright())))
                 .child(label)
         };
         let (r1, r2, r3, r4) = (r.clone(), r.clone(), r.clone(), r.clone());
@@ -499,9 +491,9 @@ impl Shell {
                         .w(px(220.))
                         .p_1p5()
                         .rounded_lg()
-                        .bg(rgb(0x111214))
+                        .bg(rgb(color::popup()))
                         .border_1()
-                        .border_color(rgb(color::LINE))
+                        .border_color(rgb(color::line()))
                         .flex()
                         .flex_col()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -713,7 +705,7 @@ impl Shell {
         let current = self.current.clone();
         let unread = core::chats::chat_unread_rooms();
         // Many rooms scroll; their buttons keep their size (flex_none) instead of squeezing.
-        div().id("rail").w(px(72.)).h_full().flex_none().bg(rgb(color::RAIL)).overflow_y_scroll().flex().flex_col().items_center().gap_2().py_3().children(self.rooms.iter().enumerate().map(|(i, r)| {
+        div().id("rail").w(px(72.)).h_full().flex_none().bg(rgb(color::rail())).overflow_y_scroll().flex().flex_col().items_center().gap_2().py_3().children(self.rooms.iter().enumerate().map(|(i, r)| {
             let on = current.as_ref().is_some_and(|c| c.same(r));
             // Still connected in the background (watching or streaming there): a green dot.
             let kept = !on && self.snap.background.iter().any(|b| *b == r.room);
@@ -723,19 +715,19 @@ impl Shell {
             div()
                 .id(("room", i))
                 .relative()
-                .when(unread > 0, |d| d.child(div().absolute().right(px(-4.)).bottom(px(-4.)).min_w(px(18.)).h(px(18.)).px_1().rounded_full().border_2().border_color(rgb(color::RAIL)).bg(rgb(color::LIVE)).flex().items_center().justify_center().text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child(unread.min(99).to_string())))
-                .when(kept, |d| d.child(div().absolute().right(px(-2.)).bottom(px(-2.)).size(px(16.)).rounded_full().bg(rgb(color::RAIL)).flex().items_center().justify_center().child(div().size(px(10.)).rounded_full().bg(rgb(color::GREEN)))))
+                .when(unread > 0, |d| d.child(div().absolute().right(px(-4.)).bottom(px(-4.)).min_w(px(18.)).h(px(18.)).px_1().rounded_full().border_2().border_color(rgb(color::rail())).bg(rgb(color::live())).flex().items_center().justify_center().text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(unread.min(99).to_string())))
+                .when(kept, |d| d.child(div().absolute().right(px(-2.)).bottom(px(-2.)).size(px(16.)).rounded_full().bg(rgb(color::rail())).flex().items_center().justify_center().child(div().size(px(10.)).rounded_full().bg(rgb(color::green())))))
                 .size_12()
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded(px(if on { 16. } else { 24. }))
-                .bg(rgb(if on { color::ACCENT } else { color::MAIN }))
-                .text_color(rgb(color::BRIGHT))
+                .bg(rgb(if on { color::accent() } else { color::main() }))
+                .text_color(rgb(color::bright()))
                 .font_weight(FontWeight::SEMIBOLD)
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(color::ACCENT)).rounded(px(16.)))
+                .hover(|s| s.bg(rgb(color::accent())).rounded(px(16.)))
                 .child(r.initials())
                 .on_click(cx.listener(move |this, _, _, cx| this.open_room(room.clone(), cx)))
                 .on_mouse_down(MouseButton::Right, {
@@ -755,10 +747,10 @@ impl Shell {
                 .items_center()
                 .justify_center()
                 .rounded(px(24.))
-                .bg(rgb(color::MAIN))
-                .text_color(rgb(color::GREEN))
+                .bg(rgb(color::main()))
+                .text_color(rgb(color::green()))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(color::GREEN)).text_color(rgb(color::BRIGHT)).rounded(px(16.)))
+                .hover(|s| s.bg(rgb(color::green())).text_color(rgb(color::bright())).rounded(px(16.)))
                 // An icon, not a "+" character: a font's plus sits off centre.
                 .child(gpui_kit::component::Icon::default().path("icons/plus.svg").size_6())
                 .on_click(cx.listener(|this, _, _, cx| this.open_join(cx))),
@@ -775,7 +767,7 @@ impl Shell {
             .w(px(240.))
             .h_full()
             .flex_none()
-            .bg(rgb(color::SIDE))
+            .bg(rgb(color::side()))
             .flex()
             .flex_col()
             .child(
@@ -786,10 +778,10 @@ impl Shell {
                     .items_center()
                     .gap_2()
                     .border_b_1()
-                    .border_color(rgb(color::LINE))
-                    .child(div().flex_1().min_w_0().flex().items_center().overflow_hidden().whitespace_nowrap().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::BRIGHT)).child(title).when(direct, |d| d.child(beta())))
+                    .border_color(rgb(color::line()))
+                    .child(div().flex_1().min_w_0().flex().items_center().overflow_hidden().whitespace_nowrap().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(title).when(direct, |d| d.child(beta())))
                     .when_some(invite, |d, r| {
-                        d.child(icon_button("invite", "icons/user-plus.svg", t("room.invite"), color::BRIGHT).on_click(cx.listener(move |this, _, _, cx| {
+                        d.child(icon_button("invite", "icons/user-plus.svg", t("room.invite"), color::bright()).on_click(cx.listener(move |this, _, _, cx| {
                             let code = if join::is_code(&r.room) { join::fmt_code(&r.room) } else { r.room.clone() };
                             let text = if join::is_code(&r.room) { tf("invite.text", &[("title", &r.label()), ("code", &code), ("link", &join::invite_link(&r))]).to_string() } else { code.clone() };
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -799,7 +791,7 @@ impl Shell {
                         })))
                     })
                     .when(self.snap.connected, |d| {
-                        d.child(icon_button("leave", "icons/log-out.svg", t("room.leave"), color::LIVE).on_click(cx.listener(|this, _, _, cx| this.leave(cx))))
+                        d.child(icon_button("leave", "icons/log-out.svg", t("room.leave"), color::live()).on_click(cx.listener(|this, _, _, cx| this.leave(cx))))
                     }),
             )
             .child({
@@ -815,12 +807,12 @@ impl Shell {
                                 .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .child(div().overflow_hidden().whitespace_nowrap().text_color(rgb(if p.me { color::BRIGHT } else { color::TEXT })).child(if p.me { format!("{} ({})", p.name, t("room.you")) } else { p.name.clone() }))
-                                .when(away, |d| d.child(div().id(SharedString::from(format!("away-{}", p.id))).truncate().text_xs().text_color(rgb(color::MUTED)).child(t("room.away")))),
+                                .child(div().overflow_hidden().whitespace_nowrap().text_color(rgb(if p.me { color::bright() } else { color::text() })).child(if p.me { format!("{} ({})", p.name, t("room.you")) } else { p.name.clone() }))
+                                .when(away, |d| d.child(div().id(SharedString::from(format!("away-{}", p.id))).truncate().text_xs().text_color(rgb(color::muted())).child(t("room.away")))),
                         )
-                        .when(p.streaming, |d| d.child(div().px_1p5().rounded_sm().bg(rgb(color::LIVE)).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child("LIVE")))
+                        .when(p.streaming, |d| d.child(div().px_1p5().rounded_sm().bg(rgb(color::live())).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child("LIVE")))
                 };
-                let section = |t: String| div().px_4().pt_4().pb_1().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::MUTED)).child(t);
+                let section = |t: String| div().px_4().pt_4().pb_1().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::muted())).child(t);
                 let live: Vec<_> = self.snap.peers.iter().filter(|p| p.streaming).collect();
                 // Those in another room last.
                 let mut rest: Vec<_> = self.snap.peers.iter().filter(|p| !p.streaming).collect();
@@ -840,7 +832,7 @@ impl Shell {
                         .py_1()
                         // A click, left or right: this member's volume (not for ourselves). The
                         // hand cursor and the highlight show it can be clicked.
-                        .when(!me, |d| d.cursor_pointer().rounded_md().hover(|s| s.bg(rgb(0x35373c))))
+                        .when(!me, |d| d.cursor_pointer().rounded_md().hover(|s| s.bg(rgb(color::hover()))))
                         .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                             if !me {
                                 this.open_voice_menu(id, name.clone(), e.position, window, cx);
@@ -852,14 +844,14 @@ impl Shell {
                             }
                         }))
                         .child(voice_avatar(&p.name, v.speaking.contains(&p.id)))
-                        .child(div().flex_1().min_w_0().truncate().text_color(rgb(if v.speaking.contains(&p.id) { color::BRIGHT } else { color::TEXT })).child(p.name.clone()))
+                        .child(div().flex_1().min_w_0().truncate().text_color(rgb(if v.speaking.contains(&p.id) { color::bright() } else { color::text() })).child(p.name.clone()))
                         // How our connection with them stands: being made, punched through the
                         // NAT, or up through a punched hole (quiet grey, always there while so).
                         .children(side_link_badge(id, voice_link(v, id), shell.clone()))
                         // Muted for us only (their sound off here): a crossed speaker.
-                        .when(!me && voice_ui::muted_here(&app_core, v.joined, id, &p.name), |d| d.child(div().id(SharedString::from(format!("muted-here-{id}"))).text_color(rgb(color::MUTED)).child(Icon::default().path("icons/volume-x.svg").small())))
-                        .when(muted, |d| d.child(div().text_color(rgb(color::LIVE)).child(Icon::default().path("icons/mic-off.svg").small())))
-                        .when(deaf, |d| d.child(div().text_color(rgb(color::LIVE)).child(Icon::default().path("icons/headphone-off.svg").small())))
+                        .when(!me && voice_ui::muted_here(&app_core, v.joined, id, &p.name), |d| d.child(div().id(SharedString::from(format!("muted-here-{id}"))).text_color(rgb(color::muted())).child(Icon::default().path("icons/volume-x.svg").small())))
+                        .when(muted, |d| d.child(div().text_color(rgb(color::live())).child(Icon::default().path("icons/mic-off.svg").small())))
+                        .when(deaf, |d| d.child(div().text_color(rgb(color::live())).child(Icon::default().path("icons/headphone-off.svg").small())))
                 };
                 div()
                     .id("people")
@@ -877,8 +869,8 @@ impl Shell {
                                         .px_2()
                                         .rounded_md()
                                         .cursor_pointer()
-                                        .text_color(rgb(color::MUTED))
-                                        .hover(|s| s.bg(rgb(0x35373c)).text_color(rgb(color::BRIGHT)))
+                                        .text_color(rgb(color::muted()))
+                                        .hover(|s| s.bg(rgb(color::hover())).text_color(rgb(color::bright())))
                                         .child(Icon::default().path("icons/headphones.svg").small())
                                         .child(t("voice.join"))
                                         .on_click(cx.listener(|s, _, _, cx| s.join_voice(cx))),
@@ -891,11 +883,11 @@ impl Shell {
             .child(
                 row()
                     .h(px(56.))
-                    .bg(rgb(color::BAR))
+                    .bg(rgb(color::bar()))
                     .child(avatar(&me))
                     // One line each; a long name ends with "…" instead of wrapping.
-                    .child(div().flex_1().min_w_0().flex().flex_col().child(div().truncate().text_color(rgb(color::BRIGHT)).font_weight(FontWeight::SEMIBOLD).child(me)).child(div().truncate().text_xs().text_color(rgb(if live { 0xff9aa0 } else { color::MUTED })).child(match &self.snap.live { Some(l) => room::live_for(l.since_secs), None => t("room.not_live") })))
-                    .child(icon_button("settings-btn", "icons/settings.svg", t("set.open"), color::BRIGHT).on_click(cx.listener(|s, _, w, cx| s.open_settings(dialogs::SetTab::General, w, cx))))
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(div().truncate().text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD).child(me)).child(div().truncate().text_xs().text_color(rgb(if live { 0xff9aa0 } else { color::muted() })).child(match &self.snap.live { Some(l) => room::live_for(l.since_secs), None => t("room.not_live") })))
+                    .child(icon_button("settings-btn", "icons/settings.svg", t("set.open"), color::bright()).on_click(cx.listener(|s, _, w, cx| s.open_settings(dialogs::SetTab::General, w, cx))))
                     .when(self.snap.connected && !live, |d| {
                         d.child(
                             gpui_kit::component::button::Button::new("go-live").cursor_pointer()
@@ -922,25 +914,25 @@ impl Shell {
             .pl_4()
             .pr_2()
             .h(px(44.))
-            .bg(rgb(color::BAR))
+            .bg(rgb(color::bar()))
             .border_b_1()
-            .border_color(rgb(color::LINE))
+            .border_color(rgb(color::line()))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .child(div().truncate().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::GREEN)).child(t("voice.connected")))
+                    .child(div().truncate().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::green())).child(t("voice.connected")))
                     // In voice in a room kept in the background: which one, under it (as Discord).
                     .when_some(v.elsewhere.clone(), |d, code| {
                         let label = self.rooms.iter().find(|r| r.room == code).map(|r| r.label()).unwrap_or(code);
-                        d.child(div().truncate().text_xs().text_color(rgb(color::MUTED)).child(label))
+                        d.child(div().truncate().text_xs().text_color(rgb(color::muted())).child(label))
                     }),
             )
             .child(
-                icon_button("voice-mic", if mic_off { "icons/mic-off.svg" } else { "icons/mic.svg" }, t(if mic_off { "voice.unmute" } else { "voice.mute" }), color::BRIGHT)
-                    .when(mic_off, |d| d.text_color(rgb(color::LIVE)))
+                icon_button("voice-mic", if mic_off { "icons/mic-off.svg" } else { "icons/mic.svg" }, t(if mic_off { "voice.unmute" } else { "voice.mute" }), color::bright())
+                    .when(mic_off, |d| d.text_color(rgb(color::live())))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         core::set_mic_muted(&s.core, !mic_off);
                         s.snap.voice = core::voice_view(&s.core);
@@ -948,15 +940,15 @@ impl Shell {
                     })),
             )
             .child(
-                icon_button("voice-deaf", if deaf { "icons/headphone-off.svg" } else { "icons/headphones.svg" }, t(if deaf { "voice.undeafen" } else { "voice.deafen" }), color::BRIGHT)
-                    .when(deaf, |d| d.text_color(rgb(color::LIVE)))
+                icon_button("voice-deaf", if deaf { "icons/headphone-off.svg" } else { "icons/headphones.svg" }, t(if deaf { "voice.undeafen" } else { "voice.deafen" }), color::bright())
+                    .when(deaf, |d| d.text_color(rgb(color::live())))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         core::set_deafened(&s.core, !deaf);
                         s.snap.voice = core::voice_view(&s.core);
                         cx.notify();
                     })),
             )
-            .child(icon_button("voice-leave", "icons/phone-off.svg", t("voice.leave"), color::LIVE).on_click(cx.listener(|s, _, _, cx| {
+            .child(icon_button("voice-leave", "icons/phone-off.svg", t("voice.leave"), color::live()).on_click(cx.listener(|s, _, _, cx| {
                 core::leave_voice(&s.core);
                 s.snap.voice = core::voice_view(&s.core);
                 cx.notify();
@@ -1014,7 +1006,7 @@ impl Shell {
     /// download has no progress to show), or a newer version to install.
     fn update_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         use gpui_kit::component::button::Button;
-        let bar = || div().flex_none().flex().items_center().gap_3().px_4().h(px(36.)).text_color(rgb(color::BRIGHT));
+        let bar = || div().flex_none().flex().items_center().gap_3().px_4().h(px(36.)).text_color(rgb(color::bright()));
         if let Some(v) = &self.installing {
             let track = div().absolute().left_0().right_0().bottom_0().h(px(3.)).bg(rgb(0x2b4f9e)).overflow_hidden().child(
                 div()
@@ -1025,7 +1017,7 @@ impl Shell {
                     .bg(rgb(0xffffff))
                     .with_animation("update-progress", Animation::new(Duration::from_millis(1400)).repeat(), |d, t| d.left(relative(t * 1.3 - 0.3))),
             );
-            return Some(bar().relative().bg(rgb(0x3b6fd8)).child(tf("update.installing", &[("v", v)])).child(track).into_any_element());
+            return Some(bar().relative().bg(rgb(color::accent())).child(tf("update.installing", &[("v", v)])).child(track).into_any_element());
         }
         let u = self.update.clone().filter(|_| !self.update_hidden)?;
         Some(
@@ -1097,11 +1089,11 @@ impl Shell {
         div()
             .flex_1()
             .h_full()
-            .bg(rgb(color::MAIN))
+            .bg(rgb(color::main()))
             .flex()
             .flex_col()
-            .child(div().h_12().px_4().flex().items_center().gap_3().border_b_1().border_color(rgb(color::LINE)).child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child(header)))
-            .child(div().flex_1().flex().items_center().justify_center().text_color(rgb(color::MUTED)).child(status))
+            .child(div().h_12().px_4().flex().items_center().gap_3().border_b_1().border_color(rgb(color::line())).child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(header)))
+            .child(div().flex_1().flex().items_center().justify_center().text_color(rgb(color::muted())).child(status))
     }
 }
 
@@ -1142,8 +1134,8 @@ pub(crate) fn icon_button(id: &'static str, icon: &'static str, tip: SharedStrin
         .justify_center()
         .rounded_md()
         .cursor_pointer()
-        .text_color(rgb(color::MUTED))
-        .hover(move |s| s.text_color(rgb(hover)).bg(rgb(0x3a3c42)))
+        .text_color(rgb(color::muted()))
+        .hover(move |s| s.text_color(rgb(hover)).bg(rgb(color::hover())))
         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
         .child(Icon::default().path(icon).small())
 }
@@ -1169,9 +1161,9 @@ fn voice_link(v: &backseat_core::VoiceView, id: u64) -> &'static str {
 /// the usual way.
 fn link_look(link: &str) -> Option<(&'static str, u32, &'static str)> {
     Some(match link {
-        "punching" => ("icons/zap.svg", color::PUNCHING, "voice.link_punching"),
-        "connecting" => ("icons/loader-circle.svg", color::MUTED, "voice.link_connecting"),
-        "punched" => ("icons/link-2.svg", color::QUIET, "voice.link_punched"),
+        "punching" => ("icons/zap.svg", color::punching(), "voice.link_punching"),
+        "connecting" => ("icons/loader-circle.svg", color::muted(), "voice.link_connecting"),
+        "punched" => ("icons/link-2.svg", color::quiet(), "voice.link_punched"),
         _ => return None,
     })
 }
@@ -1225,13 +1217,13 @@ fn side_link_badge(who: u64, link: &str, shell: WeakEntity<Shell>) -> Option<Sta
 /// An avatar with a green ring while its person speaks (the ring's room is always kept, so
 /// nothing moves when it shows).
 fn voice_avatar(name: &str, speaking: bool) -> Div {
-    div().p(px(2.)).flex_none().rounded_full().border_2().border_color(rgb(if speaking { color::GREEN } else { color::SIDE })).child(avatar(name).size_6().text_xs())
+    div().p(px(2.)).flex_none().rounded_full().border_2().border_color(rgb(if speaking { color::green() } else { color::side() })).child(avatar(name).size_6().text_xs())
 }
 
 fn avatar(name: &str) -> Div {
     const COLORS: [u32; 7] = [0xc2622d, 0x3a8a5c, 0x5d5fa8, 0x7a4e9a, 0x2f7f95, 0x9a4e6b, 0x7a6a2e];
     let h = name.chars().fold(0u32, |h, c| h.wrapping_mul(31).wrapping_add(c as u32));
-    div().size_8().flex_none().rounded_full().bg(rgb(COLORS[(h % COLORS.len() as u32) as usize])).flex().items_center().justify_center().text_color(rgb(color::BRIGHT)).font_weight(FontWeight::BOLD).child(name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default())
+    div().size_8().flex_none().rounded_full().bg(rgb(COLORS[(h % COLORS.len() as u32) as usize])).flex().items_center().justify_center().text_color(rgb(color::bright())).font_weight(FontWeight::BOLD).child(name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default())
 }
 
 impl Render for Shell {
@@ -1268,15 +1260,15 @@ impl Render for Shell {
                 .px_2()
                 .py_1()
                 .rounded_md()
-                .bg(rgb(0x111214))
+                .bg(rgb(color::popup()))
                 .border_1()
-                .border_color(rgb(color::LINE))
+                .border_color(rgb(color::line()))
                 .text_xs()
-                .text_color(rgb(color::TEXT))
+                .text_color(rgb(color::text()))
                 .child(t(tip))
         });
         if self.join_shown() {
-            return div().size_full().relative().font_family("Segoe UI").text_size(px(14.)).text_color(rgb(color::TEXT)).child(self.render_join(window, cx)).children(dialog).into_any_element();
+            return div().size_full().relative().font_family("Segoe UI").text_size(px(14.)).text_color(rgb(color::text())).child(self.render_join(window, cx)).children(dialog).into_any_element();
         }
         div()
             .relative()
@@ -1285,8 +1277,8 @@ impl Render for Shell {
             .size_full()
             .font_family("Segoe UI")
             .text_size(px(14.))
-            .text_color(rgb(color::TEXT))
-            .bg(rgb(color::MAIN))
+            .text_color(rgb(color::text()))
+            .bg(rgb(color::main()))
             .children(self.update_bar(cx))
             .child(
                 div()
@@ -1392,41 +1384,15 @@ fn main() {
     gpui_kit::application().with_assets(AppAssets).run(move |cx: &mut App| {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
-        // The webview's colours for fields and buttons: fields darker than the card with a
-        // visible border, blue primary buttons, grey ones.
+        // The saved colour theme (Graphite unless chosen), for our own drawing and for the
+        // components (`theme::apply`).
+        theme::init();
+        theme::apply(cx);
         {
             let t = Theme::global_mut(cx);
-            t.background = rgb(color::RAIL).into();
-            t.input = rgb(0x3f4147).into();
-            t.border = rgb(0x3f4147).into();
-            t.foreground = rgb(color::BRIGHT).into();
-            t.muted_foreground = rgb(color::MUTED).into();
-            t.primary = rgb(0x3b6fd8).into();
-            t.primary_hover = rgb(0x4a7ee6).into();
-            t.primary_foreground = rgb(0xffffff).into();
-            t.secondary = rgb(0x4e5058).into();
-            t.secondary_hover = rgb(0x5c5e66).into();
-            t.secondary_foreground = rgb(0xffffff).into();
-            t.ring = rgb(0x3b6fd8).into();
             // Scrollbars stay visible, like the webview's, so a tall page shows it scrolls.
             t.scrollbar_mode = gpui_kit::component::scroll::ScrollbarMode::Always;
-            // Buttons read their colours from the theme's tokens.
             let h = |c: u32| -> Hsla { rgb(c).into() };
-            t.tokens.button_primary = h(0x3b6fd8).into();
-            t.tokens.button_primary_hover = h(0x4a7ee6).into();
-            t.tokens.button_primary_active = h(0x335fba).into();
-            t.tokens.button_primary_foreground = h(0xffffff).into();
-            t.tokens.button = h(0x4e5058).into();
-            t.tokens.button_hover = h(0x5c5e66).into();
-            t.tokens.button_active = h(0x45474e).into();
-            t.tokens.button_foreground = h(0xffffff).into();
-            // ...and their text colour from the plain colours.
-            t.button_primary_foreground = h(0xffffff);
-            t.button_foreground = h(0xffffff);
-            // Checkboxes and other accents read the primary token: blue, as the buttons.
-            t.tokens.primary = h(0x3b6fd8).into();
-            t.tokens.primary_hover = h(0x4a7ee6).into();
-            t.tokens.primary_active = h(0x335fba).into();
             t.tokens.button_danger = h(0xa1282f).into();
             t.tokens.button_danger_hover = h(0xb8323a).into();
             t.tokens.button_danger_active = h(0x8c2229).into();

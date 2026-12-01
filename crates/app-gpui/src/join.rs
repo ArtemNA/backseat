@@ -534,10 +534,10 @@ impl Shell {
         let j = &self.join;
         let mode = j.mode;
         let back = self.snap.connected || !self.rooms.is_empty();
-        let label = |text: SharedString| div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::MUTED)).child(text);
+        let label = |text: SharedString| div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::muted())).child(text);
         let server_row = core::built_in().is_none() && mode != Mode::Direct;
         // Like the webview: the darkest page, the form a card on it, fields darker than the card.
-        div().id("join-page").size_full().bg(rgb(color::RAIL)).overflow_y_scroll().track_scroll(&self.join.scroll).child(div().min_h_full().flex().flex_col().items_center().child(
+        div().id("join-page").size_full().bg(rgb(color::rail())).overflow_y_scroll().track_scroll(&self.join.scroll).child(div().min_h_full().flex().flex_col().items_center().child(
             div()
                 .my_auto()
                 .py_8()
@@ -547,11 +547,11 @@ impl Shell {
                 .w(px(440.))
                 .p(px(28.))
                 .rounded(px(12.))
-                .bg(rgb(color::MAIN))
+                .bg(rgb(color::main()))
                 .flex()
                 .flex_col()
                 .gap(px(14.))
-                .child(div().text_size(px(20.)).font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child(t("connect.title")))
+                .child(div().text_size(px(20.)).font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(t("connect.title")))
                 .when(server_row, |d| d.child(label(tu("connect.server"))).child(sunk(Input::new(&j.server))))
                 .child(label(tu("connect.name")))
                 .child(sunk(Input::new(&j.name)))
@@ -592,8 +592,8 @@ impl Shell {
         let j = &self.join;
         let st = &j.step;
         let making = st.making;
-        let bold = |text: SharedString| div().font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child(text);
-        let small = |text: SharedString| div().text_xs().text_color(rgb(color::MUTED)).child(text);
+        let bold = |text: SharedString| div().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(text);
+        let small = |text: SharedString| div().text_xs().text_color(rgb(color::muted())).child(text);
         let short = Checkbox::new("direct-short").cursor_pointer().label(t("direct.short")).checked(short_codes_on()).on_click(cx.listener(|_, v: &bool, _, cx| {
             set_setting("shortCode", serde_json::Value::Bool(*v));
             cx.notify();
@@ -611,7 +611,7 @@ impl Shell {
                                 .flex()
                                 .items_center()
                                 .gap_3()
-                                .child(div().px_3().py_1().rounded_md().bg(rgb(color::RAIL)).border_1().border_color(rgb(color::LINE)).text_size(px(22.)).font_family("Consolas").font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::BRIGHT)).child(shown))
+                                .child(div().px_3().py_1().rounded_md().bg(rgb(color::rail())).border_1().border_color(rgb(color::line())).text_size(px(22.)).font_family("Consolas").font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(shown))
                                 .child(Button::new("copy-code").cursor_pointer().label(t(if j.copied == Some("code") { "direct.copied" } else { "direct.copy_code" })).on_click(cx.listener(move |s, _, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
                                     s.join.copied = Some("code");
@@ -701,14 +701,14 @@ impl Shell {
 /// A field on the darkest colour: gpui-component draws a dark-theme field see-through, so
 /// what is under it makes it darker than the card, as in the webview.
 fn sunk(field: impl IntoElement) -> Div {
-    div().rounded_md().bg(rgb(color::RAIL)).child(field)
+    div().rounded_md().bg(rgb(color::rail())).child(field)
 }
 
 /// A segmented switch like the webview's: options on a sunk strip, the chosen one lighter.
 /// The whole width of the form, the options sharing it; a long name (in a translation)
 /// takes a second line instead of pushing out of the card.
 fn seg_bar() -> Div {
-    div().w_full().flex().gap_1().p_1().rounded_lg().bg(rgb(color::RAIL))
+    div().w_full().flex().gap_1().p_1().rounded_lg().bg(rgb(color::rail()))
 }
 
 fn seg(id: &'static str, label: SharedString, on: bool) -> Stateful<Div> {
@@ -725,8 +725,8 @@ fn seg(id: &'static str, label: SharedString, on: bool) -> Stateful<Div> {
         .text_center()
         .rounded_md()
         .cursor_pointer()
-        .when(on, |d| d.bg(rgb(0x404249)).text_color(rgb(color::BRIGHT)).font_weight(FontWeight::SEMIBOLD))
-        .when(!on, |d| d.text_color(rgb(color::MUTED)).hover(|s| s.text_color(rgb(color::TEXT))))
+        .when(on, |d| d.bg(rgb(color::select())).text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD))
+        .when(!on, |d| d.text_color(rgb(color::muted())).hover(|s| s.text_color(rgb(color::text()))))
         .child(label)
 }
 

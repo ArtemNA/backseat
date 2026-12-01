@@ -115,11 +115,11 @@ pub fn live_for(secs: u64) -> SharedString {
 }
 
 fn small_text(t: impl Into<SharedString>) -> Div {
-    div().text_xs().text_color(rgb(color::MUTED)).child(t.into())
+    div().text_xs().text_color(rgb(color::muted())).child(t.into())
 }
 
 fn card() -> Div {
-    div().bg(rgb(color::SIDE)).rounded(px(10.))
+    div().bg(rgb(color::side())).rounded(px(10.))
 }
 
 impl Shell {
@@ -294,7 +294,7 @@ impl Shell {
                 let (text, bg, fg): (SharedString, Option<u32>, u32) = match (&notice, &hint) {
                     (Some(n), _) => (n.clone().into(), Some(0x3b2326), 0xffb4b4),
                     (None, Some(h)) => (h.clone().into(), Some(0x3a3220), 0xf0d48a),
-                    (None, None) => (t("tile.keys"), None, color::MUTED),
+                    (None, None) => (t("tile.keys"), None, color::muted()),
                 };
                 let tip = text.clone();
                 d.child(
@@ -318,13 +318,13 @@ impl Shell {
                     .when_some(hint.clone(), |d, h| d.child(div().p_3().rounded_md().bg(rgb(0x3a3220)).text_color(rgb(0xf0d48a)).child(h)))
             })
             .when(!others.is_empty(), |d| {
-                d.child(div().flex().flex_col().gap_2().child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::MUTED)).child(tu("room.also_live"))).child(div().flex().flex_wrap().gap_2p5().children(others.iter().map(|p| {
+                d.child(div().flex().flex_col().gap_2().child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::muted())).child(tu("room.also_live"))).child(div().flex().flex_wrap().gap_2p5().children(others.iter().map(|p| {
                     let id = p.id;
-                    card().flex().items_center().gap_2p5().pl_2().pr_2p5().py_2().child(crate::avatar(&p.name)).child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child(p.name.clone())).child(Button::new(SharedString::from(format!("watch-{id}"))).cursor_pointer().primary().small().label(t("card.watch")).on_click(cx.listener(move |s, _, _, cx| s.watch_stream(id, cx))))
+                    card().flex().items_center().gap_2p5().pl_2().pr_2p5().py_2().child(crate::avatar(&p.name)).child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(p.name.clone())).child(Button::new(SharedString::from(format!("watch-{id}"))).cursor_pointer().primary().small().label(t("card.watch")).on_click(cx.listener(move |s, _, _, cx| s.watch_stream(id, cx))))
                 }))))
             })
             .when_some(live.clone(), |d, l| d.child(self.live_panel(&l)))
-            .when(watched.is_empty() && others.is_empty() && live.is_none(), |d| d.child(div().py_10().flex().justify_center().text_color(rgb(color::MUTED)).child(t("room.none"))))
+            .when(watched.is_empty() && others.is_empty() && live.is_none(), |d| d.child(div().py_10().flex().justify_center().text_color(rgb(color::muted())).child(t("room.none"))))
             // The spoiled variant for the watch gate's scroll check.
             .when(std::env::var_os("STREAMER_DEBUG_TALL_BELOW").is_some(), |d| d.child(div().flex_none().h(px(600.))));
         let below = div()
@@ -339,7 +339,7 @@ impl Shell {
             .flex_1()
             .h_full()
             .min_w_0()
-            .bg(rgb(color::MAIN))
+            .bg(rgb(color::main()))
             .flex()
             .flex_col()
             .child(header)
@@ -349,23 +349,23 @@ impl Shell {
     }
 
     fn room_header(&self, live: &Option<LiveStats>, cx: &mut Context<Self>) -> impl IntoElement {
-        let row = div().h_12().flex_none().px_4().flex().items_center().gap_3().border_b_1().border_color(rgb(color::LINE));
+        let row = div().h_12().flex_none().px_4().flex().items_center().gap_3().border_b_1().border_color(rgb(color::line()));
         // The chat column, when hidden: a button to show it (with what is unread there).
         let chat_btn = (!self.chat.open && core::chats::enabled()).then(|| {
             let unread = core::chats::chat_unread_rooms().get(&self.snap.room).copied().unwrap_or(0);
-            div().flex().items_center().gap_1().child(crate::icon_button("chat-open", "icons/message-square.svg", t("chat.show"), color::BRIGHT).on_click(cx.listener(|s, _, _, cx| s.toggle_chat(cx)))).when(unread > 0, |d| d.child(div().px_1p5().rounded_full().bg(rgb(color::LIVE)).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child(unread.min(99).to_string())))
+            div().flex().items_center().gap_1().child(crate::icon_button("chat-open", "icons/message-square.svg", t("chat.show"), color::bright()).on_click(cx.listener(|s, _, _, cx| s.toggle_chat(cx)))).when(unread > 0, |d| d.child(div().px_1p5().rounded_full().bg(rgb(color::live())).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(unread.min(99).to_string())))
         });
         let row = match live {
             Some(l) => row
-                .child(div().px_1p5().rounded_sm().bg(rgb(color::LIVE)).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child("LIVE"))
-                .child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child(t("live.title")))
-                .child(div().flex_1().text_xs().text_color(rgb(color::MUTED)).child(format!("{} {} · {}", short_quality(&l.ceiling), t("unit.mbit"), l.encoder)))
+                .child(div().px_1p5().rounded_sm().bg(rgb(color::live())).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child("LIVE"))
+                .child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(t("live.title")))
+                .child(div().flex_1().text_xs().text_color(rgb(color::muted())).child(format!("{} {} · {}", short_quality(&l.ceiling), t("unit.mbit"), l.encoder)))
                 .child(Button::new("change-live").cursor_pointer().small().label(t("live.change")).on_click(cx.listener(|s, _, w, cx| s.open_golive(true, w, cx))))
                 .child(Button::new("end-live").cursor_pointer().danger().small().label(t("live.end")).on_click(cx.listener(|s, _, _, cx| {
                     core::end_live(&s.core);
                     s.tick(cx);
                 }))),
-            None => row.child(div().flex_1().font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child(t("room.streams"))),
+            None => row.child(div().flex_1().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(t("room.streams"))),
         };
         row.children(chat_btn)
     }
@@ -440,7 +440,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(rgb(color::MUTED))
+                    .text_color(rgb(color::muted()))
                     .relative()
                     .child(video)
                     // Over the box, centred: as a second child of the row it sat beside the
@@ -455,9 +455,9 @@ impl Shell {
                     .gap_1p5()
                     .px_2p5()
                     .py_2()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::BRIGHT)).child(p.name.clone()))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(p.name.clone()))
                     .children(crate::link_badge(format!("watch-link-{id}"), w.link))
-                    .child(div().flex_1().text_xs().whitespace_nowrap().text_color(rgb(if throttled { 0xf0b232 } else { color::MUTED })).child(stat))
+                    .child(div().flex_1().text_xs().whitespace_nowrap().text_color(rgb(if throttled { 0xf0b232 } else { color::muted() })).child(stat))
                     .when_some(tile, |d, t| d.child(div().w(px(150.)).cursor_pointer().child(Select::new(&t.mode).small())).child(div().w(px(110.)).cursor_pointer().child(Select::new(&t.kbit).small())))
                     .child(Button::new(SharedString::from(format!("mute-{id}"))).cursor_pointer().small().icon(Icon::default().path(if w.muted { "icons/volume-x.svg" } else { "icons/volume-2.svg" })).tooltip(t(if w.muted { "tile.unmute" } else { "tile.mute" })).on_click(cx.listener(move |s, _, _, cx| {
                         let _ = core::set_muted(&s.core, id, !w.muted);
@@ -515,9 +515,9 @@ impl Shell {
         let limit = settings_upload_limit();
         let cap = if limit > 0.0 { limit } else { (l.ceiling_mbit * l.viewers.len().max(1) as f64).max(1.0) };
         let wont_fit = limit > 0.0 && l.upload_mbit + l.ceiling_mbit > limit;
-        let tile = |label: SharedString, num: String| card().flex_1().p(px(14.)).flex().flex_col().gap_1p5().child(small_text(label)).child(div().text_size(px(22.)).font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child(num));
+        let tile = |label: SharedString, num: String| card().flex_1().p(px(14.)).flex().flex_col().gap_1p5().child(small_text(label)).child(div().text_size(px(22.)).font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(num));
         let row = |cells: [AnyElement; 4], head: bool| {
-            let grid = div().flex().items_center().gap_3().px_4().py(px(if head { 10. } else { 12. })).border_b_1().border_color(rgb(0x34363c));
+            let grid = div().flex().items_center().gap_3().px_4().py(px(if head { 10. } else { 12. })).border_b_1().border_color(rgb(color::line()));
             let mut i = 0;
             grid.children(cells.into_iter().map(move |c| {
                 let w = [2.0, 1.6, 1.0, 2.4][i];
@@ -538,17 +538,17 @@ impl Shell {
                         card().flex_none().p(px(8.)).flex().flex_col().gap_1p5().child(small_text(t("live.preview"))).child(
                             div().w(px(224.)).h(px(126.)).rounded_md().bg(rgb(0x000000)).overflow_hidden().flex().items_center().justify_center().map(|d| match &self.room.preview {
                                 Some(i) => d.child(img(i.clone()).w_full().h_full().object_fit(ObjectFit::Contain)),
-                                None => d.child(div().px_3().text_xs().text_center().text_color(rgb(color::MUTED)).child(t("live.preview_paused"))),
+                                None => d.child(div().px_3().text_xs().text_center().text_color(rgb(color::muted())).child(t("live.preview_paused"))),
                             }),
                         ),
                     )
                     .child(tile(t("live.viewers"), l.viewers.len().to_string()))
                     .child(tile(t("live.encoding"), format!("{fps} fps")).child(small_text(tf("live.layers", &[("n", &active.len()), ("list", &if active.is_empty() { "—".to_string() } else { active.iter().map(|x| short_quality(&x.quality)).collect::<Vec<_>>().join(", ") })]))))
-                    .child(tile(t("live.upload"), up).child(div().h_2().rounded(px(4.)).bg(rgb(color::RAIL)).child(div().h_2().rounded(px(4.)).w(relative((l.upload_mbit / cap).min(1.0) as f32)).bg(rgb(if wont_fit { 0xf0b232 } else { 0x2f9e6e }))))),
+                    .child(tile(t("live.upload"), up).child(div().h_2().rounded(px(4.)).bg(rgb(color::rail())).child(div().h_2().rounded(px(4.)).w(relative((l.upload_mbit / cap).min(1.0) as f32)).bg(rgb(if wont_fit { 0xf0b232 } else { 0x2f9e6e }))))),
             )
             .when(wont_fit, |d| d.child(div().p_3().rounded_md().bg(rgb(0x3a3220)).text_color(rgb(0xf0d48a)).child(tf("up.next_wont_fit", &[("used", &num(l.upload_mbit)), ("add", &num(l.ceiling_mbit)), ("limit", &num(limit))]))))
             .child(if l.viewers.is_empty() {
-                div().py_6().flex().justify_center().text_color(rgb(color::MUTED)).child(t("live.no_viewers")).into_any_element()
+                div().py_6().flex().justify_center().text_color(rgb(color::muted())).child(t("live.no_viewers")).into_any_element()
             } else {
                 card()
                     .overflow_hidden()
