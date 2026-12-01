@@ -114,7 +114,7 @@ impl Message {
             return Err("too big");
         }
         // A file's owner is who shares it (nobody passes another's files off as theirs).
-        if self.files.iter().any(|f| f.owner != self.author || f.file_id.len() != 32 || f.size > (1 << 50)) {
+        if self.files.iter().any(|f| f.owner != self.author || f.file_id.len() != 32 || !f.file_id.bytes().all(|b| b.is_ascii_hexdigit()) || f.size > (1 << 50)) {
             return Err("bad file");
         }
         let body = self.body();
@@ -263,6 +263,19 @@ mod tests {
         let mut t = m.clone();
         t.sig = other.sign(&m.body());
         assert_eq!(t.verify(), Err("bad signature"));
+    }
+
+    #[test]
+    fn file_ids_are_hex() {
+        let id = Identity::generate();
+        let f = |file_id: &str| FileRef { file_id: file_id.into(), sha256: "0".repeat(64), name: "a.png".into(), size: 1, mime: "image/png".into(), owner: id.public(), thumb: None };
+        assert_eq!(id.write("room:abc", "Ann", 1, "", None, vec![f(&"ab".repeat(16))]).verify(), Ok(()));
+        // 32 bytes, but a letter of two bytes where a cut at 8 falls (it took the app down, and
+        // its bytes went into a file's path).
+        let bad = format!("abcdefg\u{44f}{}", "0".repeat(23));
+        assert_eq!(bad.len(), 32);
+        assert_eq!(id.write("room:abc", "Ann", 1, "", None, vec![f(&bad)]).verify(), Err("bad file"));
+        assert_eq!(id.write("room:abc", "Ann", 1, "", None, vec![f(&format!("../../{}", "0".repeat(26)))]).verify(), Err("bad file"));
     }
 
     #[test]

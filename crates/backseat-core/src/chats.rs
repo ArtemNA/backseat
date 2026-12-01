@@ -195,25 +195,59 @@ fn start_ticker() {
         .ok();
 }
 
+/// A file that comes by itself as a picture: by its name, not the type its sender wrote.
+fn auto_picture(f: &chat::FileRef, by_mime: bool) -> bool {
+    if by_mime {
+        f.mime.starts_with("image/")
+    } else {
+        chat::files::mime_of(&chat::files::safe_name(&f.name)).starts_with("image/")
+    }
+}
+
+/// Pictures to fetch by themselves, asked for on one thread (a thread per message, review
+/// 2026-12-02). A download only asks; how many come at once is the owner's (`chat::files`:
+/// past its bound it says "busy" and they are asked again). Waiting for each here held every
+/// room's pictures behind an owner away or slow. At most 200 wait; more come on a click.
+fn auto_download(engine: Weak<Engine>, file_id: String) {
+    type Job = (Weak<Engine>, String);
+    static QUEUE: std::sync::OnceLock<std::sync::mpsc::SyncSender<Job>> = std::sync::OnceLock::new();
+    let tx = QUEUE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(200);
+        let _ = std::thread::Builder::new().name("chat-auto-pictures".into()).spawn(move || {
+            for (w, id) in rx {
+                let Some(e) = w.upgrade() else { continue };
+                if let Err(err) = e.download(&id) {
+                    eprintln!("chat: picture not downloaded: {err}");
+                }
+            }
+        });
+        tx
+    });
+    if tx.try_send((engine, file_id)).is_err() {
+        eprintln!("chat: too many pictures waiting; this one comes on a click");
+    }
+}
+
 fn on_event(room: &str, my: &str, engine: &Weak<Engine>, e: Event) {
     // STREAMER_DEBUG_FILE_GEN_ALL: a file's progress rereads everything (the spoiled variant).
     let progress = matches!(e, Event::Upload { .. } | Event::File { .. }) && std::env::var_os("STREAMER_DEBUG_FILE_GEN_ALL").is_none();
     let mut st = state().lock().unwrap();
     match e {
         Event::Message { msg, live } => {
-            // Pictures up to 5 MB from others come by themselves (shown in the chat).
-            let auto: Vec<String> = msg.files.iter().filter(|f| std::env::var_os("STREAMER_DEBUG_CHAT_NO_AUTO").is_none() && msg.author != my && f.mime.starts_with("image/") && f.size <= chat::files::AUTO_IMAGE).map(|f| f.file_id.clone()).collect();
-            if !auto.is_empty() {
-                let w = engine.clone();
-                std::thread::spawn(move || {
-                    if let Some(e) = w.upgrade() {
-                        for id in auto {
-                            if let Err(err) = e.download(&id) {
-                                eprintln!("chat: picture not downloaded: {err}");
-                            }
-                        }
-                    }
-                });
+            // Pictures up to 5 MB from others come by themselves (shown in the chat). A picture
+            // by its name's extension, never by the type the sender wrote: "setup.exe" said to
+            // be image/png came to the Downloads folder with no click (review 2026-12-02).
+            // STREAMER_DEBUG_CHAT_AUTO_BY_MIME: by the sender's type (the spoiled variant).
+            let by_mime = std::env::var_os("STREAMER_DEBUG_CHAT_AUTO_BY_MIME").is_some();
+            let auto: Vec<String> = msg
+                .files
+                .iter()
+                .filter(|f| std::env::var_os("STREAMER_DEBUG_CHAT_NO_AUTO").is_none() && msg.author != my && f.size <= chat::files::AUTO_IMAGE)
+                .filter(|f| auto_picture(f, by_mime))
+                .map(|f| f.file_id.clone())
+                .collect();
+            for id in auto {
+                auto_download(engine.clone(), id);
             }
             st.names.insert(msg.author.clone(), msg.name.clone());
             // A private chat is one, whichever room it came through (it lives on "Home").
@@ -309,7 +343,7 @@ pub fn chat_convs(room: &str) -> Vec<ChatConv> {
         if let Some((a, b)) = chat::dm_keys(&c) {
             let other = if a == me { b } else { a }.to_string();
             seen.insert(other.clone());
-            out.push(ChatConv { conv: c.clone(), name: st.names.get(&other).cloned().unwrap_or_else(|| other[..8].to_string()), unread: unread(&c), online: peers.iter().any(|(_, k, _)| *k == other), key: Some(other) });
+            out.push(ChatConv { conv: c.clone(), name: st.names.get(&other).cloned().unwrap_or_else(|| other.chars().take(8).collect::<String>()), unread: unread(&c), online: peers.iter().any(|(_, k, _)| *k == other), key: Some(other) });
         }
     }
     out
@@ -418,7 +452,7 @@ pub fn chat_dms() -> Vec<DmItem> {
         let other = if a == me { b } else { a }.to_string();
         listed.insert(other.clone());
         let on = online.get(&other);
-        out.push(DmItem { unread: st.unread.get(&(String::new(), c.clone())).copied().unwrap_or(0), name: st.names.get(&other).cloned().or_else(|| on.map(|o| o.1.clone())).unwrap_or_else(|| other[..8].to_string()), via: on.map(|o| o.0.clone()), conv: c, key: other, history: true });
+        out.push(DmItem { unread: st.unread.get(&(String::new(), c.clone())).copied().unwrap_or(0), name: st.names.get(&other).cloned().or_else(|| on.map(|o| o.1.clone())).unwrap_or_else(|| other.chars().take(8).collect::<String>()), via: on.map(|o| o.0.clone()), conv: c, key: other, history: true });
     }
     let mut extra: Vec<DmItem> = online.iter().filter(|(k, _)| !listed.contains(*k)).map(|(k, (r, n))| DmItem { conv: chat::dm_conv(&me, k), key: k.clone(), name: n.clone(), unread: 0, via: Some(r.clone()), history: false }).collect();
     extra.sort_by(|a, b| a.name.cmp(&b.name));
@@ -582,5 +616,21 @@ mod caps_tests {
         assert_eq!(file_caps(None, true, false, 40.0, false).0, 1_246_875, "watching, 40 Mbit/s upload: a quarter");
         assert_eq!(file_caps(None, false, true, 0.0, false), (mb / 2, 2 * mb), "in voice: both");
         assert_eq!(file_caps(Some(8.0), true, true, 40.0, true), (0, 0), "full speed set");
+    }
+}
+#[cfg(test)]
+mod auto_tests {
+    use super::auto_picture;
+
+    #[test]
+    fn pictures_come_by_their_name() {
+        let f = |name: &str, mime: &str| chat::FileRef { file_id: "0".repeat(32), sha256: String::new(), name: name.into(), size: 10, mime: mime.into(), owner: String::new(), thumb: None };
+        assert!(auto_picture(&f("cat.PNG", "image/png"), false));
+        assert!(auto_picture(&f("cat.jpg", "application/octet-stream"), false));
+        // Said to be a picture, named a program: never by itself.
+        assert!(!auto_picture(&f("setup.exe", "image/png"), false));
+        assert!(!auto_picture(&f("x.png.exe", "image/png"), false));
+        // The spoiled variant takes the sender's word.
+        assert!(auto_picture(&f("setup.exe", "image/png"), true));
     }
 }

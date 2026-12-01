@@ -282,12 +282,19 @@ impl ChatLinks {
             }
         }
         let mut dead = vec![];
+        let mut up = vec![];
         {
             let links = self.links.lock().unwrap();
             for (id, l) in links.iter() {
                 if !l.chat_open() {
+                    // Open once and its channel closed since (an abort from the other side, ICE
+                    // gone) with no "bye" or "again": nothing else remakes it (review 2026-12-02).
+                    if l.was_open.load(Ordering::SeqCst) && l.heard.lock().unwrap().elapsed() >= DEAD_AFTER && !l.handled.load(Ordering::SeqCst) {
+                        dead.push((*id, l.webrtc.clone()));
+                    }
                     continue;
                 }
+                up.push(*id);
                 if l.sent.lock().unwrap().elapsed() >= KEEPALIVE {
                     if let Some(ch) = l.chat.lock().unwrap().clone() {
                         *l.sent.lock().unwrap() = Instant::now();
@@ -297,6 +304,15 @@ impl ChatLinks {
                 if l.heard.lock().unwrap().elapsed() >= DEAD_AFTER && !l.handled.load(Ordering::SeqCst) {
                     dead.push((*id, l.webrtc.clone()));
                 }
+            }
+        }
+        // A link that opened starts the count of failed tries over (it was reset only when a
+        // link broke after being up: one that came back later waited up to 5 minutes, review
+        // 2026-12-02).
+        if !up.is_empty() {
+            let mut t = self.tries.lock().unwrap();
+            for id in up {
+                t.remove(&id);
             }
         }
         for (id, w) in dead {

@@ -71,6 +71,8 @@ pub(crate) struct Down {
     since: (Instant, u64),
     /// The limit we asked its sender for (bytes a second, 0: none).
     asked: u64,
+    /// Its owner was busy with others (`BUSY`): asked again from then on.
+    retry_at: Option<Instant>,
 }
 
 struct Up {
@@ -101,6 +103,14 @@ pub struct Files {
     /// Uploads running now (our limit is shared among them).
     ups_live: Arc<AtomicU64>,
 }
+
+/// Our uploads at once to one member, and to everyone (`on_fget`); past them the asker is told
+/// `BUSY` and asks again a little later (`files_retry`).
+const MAX_UPS_PER_PEER: usize = 16;
+const MAX_UPS: usize = 64;
+const BUSY: &str = "too many at once";
+/// How long a download told `BUSY` waits before asking again.
+const BUSY_WAIT: Duration = Duration::from_secs(3);
 
 /// A file name from someone else, made safe to create in a folder: no folders in it, no
 /// characters Windows refuses, not a reserved device name, not too long.
@@ -327,9 +337,16 @@ impl Engine {
         let mut out = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part).map_err(|e| e.to_string())?;
         out.set_len(received).map_err(|e| e.to_string())?;
         out.seek(SeekFrom::Start(received)).map_err(|e| e.to_string())?;
-        let d = Down { file, conv: msg.conv, peer: None, xfer: 0, part, out: Some(std::io::BufWriter::with_capacity(1 << 20, out)), received, hasher, state: FileState::Waiting { received }, told: Instant::now(), since: (Instant::now(), received), asked: 0 };
+        let d = Down { file, conv: msg.conv, peer: None, xfer: 0, part, out: Some(std::io::BufWriter::with_capacity(1 << 20, out)), received, hasher, state: FileState::Waiting { received }, told: Instant::now(), since: (Instant::now(), received), asked: 0, retry_at: None };
+        let whole = received == d.file.size;
         self.files.downs.lock().unwrap().insert(file_id.to_string(), d);
-        self.request(file_id);
+        // Nothing left to ask for (an empty file, or a part already whole: its owner would send
+        // nothing, and only a piece finished it; it waited for good, review 2026-12-02).
+        if whole {
+            self.finish(file_id);
+        } else {
+            self.request(file_id);
+        }
         Ok(())
     }
 
@@ -343,9 +360,14 @@ impl Engine {
             self.tell_file(file_id);
             return;
         };
-        let (xfer, offset) = {
+        let (xfer, offset, stop_old) = {
             let mut downs = self.files.downs.lock().unwrap();
             let Some(d) = downs.get_mut(file_id) else { return };
+            // Asked again while a request runs (a retry and the owner's return at once): the
+            // old one stops (sent below, out of the lock), or it went on to its end into
+            // nothing and held a place there.
+            let stop_old = d.peer.map(|old| (old, d.xfer));
+            d.retry_at = None;
             d.xfer = new_xfer();
             d.peer = Some(peer);
             d.since = (Instant::now(), d.received);
@@ -353,8 +375,11 @@ impl Engine {
             d.state = FileState::Downloading { received: d.received, size: d.file.size, bps: 0, limited: d.asked > 0 };
             // Tests only: STREAMER_DEBUG_CHAT_NO_RESUME: asked from the start again (the spoiled
             // variant: the pieces then never fit what is here).
-            (d.xfer, if std::env::var_os("STREAMER_DEBUG_CHAT_NO_RESUME").is_some() { 0 } else { d.received })
+            (d.xfer, if std::env::var_os("STREAMER_DEBUG_CHAT_NO_RESUME").is_some() { 0 } else { d.received }, stop_old)
         };
+        if let Some((old, x)) = stop_old {
+            (self.send)(old, &crate::engine::frame_fstop(x));
+        }
         let rate = self.down_cap(file_id);
         eprintln!("chat: asking for file {} from byte {offset}{}", &file_id[..8.min(file_id.len())], if rate > 0 { format!(", at most {} KB/s", rate / 1024) } else { String::new() });
         (self.send)(peer, &crate::engine::frame_fget(file_id, xfer, offset, rate));
@@ -399,6 +424,23 @@ impl Engine {
             (self.send)(peer, &crate::engine::frame_ferr(xfer, why.unwrap_or("no files here")));
             return;
         };
+        // Bounded: a member asking again and again started a thread (and an open file) each
+        // time, and a repeated transfer number left the old one running (review 2026-12-02).
+        {
+            let ups = self.files.ups.lock().unwrap();
+            let busy = if ups.contains_key(&xfer) {
+                Some("already sending that")
+            } else if ups.values().filter(|u| u.peer == peer).count() >= MAX_UPS_PER_PEER || ups.len() >= MAX_UPS {
+                Some(BUSY)
+            } else {
+                None
+            };
+            if let Some(why) = busy {
+                drop(ups);
+                (self.send)(peer, &crate::engine::frame_ferr(xfer, why));
+                return;
+            }
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let (recv, limited) = (Arc::new(AtomicU64::new(rate)), Arc::new(AtomicBool::new(false)));
         self.files.ups.lock().unwrap().insert(xfer, Up { peer, file_id: file_id.to_string(), stop: stop.clone(), recv: recv.clone(), limited: limited.clone() });
@@ -415,7 +457,8 @@ impl Engine {
         };
         let (ups_live, ups) = (self.files.ups_live.clone(), self.files.ups.clone());
         eprintln!("chat: sending file {} to {peer} from byte {offset}", &file_id[..8.min(file_id.len())]);
-        std::thread::Builder::new()
+        let ups_gone = self.files.ups.clone();
+        let started = std::thread::Builder::new()
             .name("chat-upload".into())
             .spawn(move || {
                 ups_live.fetch_add(1, Ordering::SeqCst);
@@ -435,8 +478,10 @@ impl Engine {
                     }
                 }
                 eprintln!("chat: file {} to {peer}: {} of {} bytes sent", &file_id[..8.min(file_id.len())], sent, l.size);
-            })
-            .ok();
+            });
+        if started.is_err() {
+            ups_gone.lock().unwrap().remove(&xfer);
+        }
     }
 
     pub(crate) fn on_fstop(&self, peer: PeerId, xfer: u64) {
@@ -453,7 +498,18 @@ impl Engine {
             let mut downs = self.files.downs.lock().unwrap();
             let Some((id, d)) = downs.iter_mut().find(|(_, d)| d.xfer == xfer && d.peer == Some(peer)) else { return };
             d.peer = None;
-            d.state = FileState::Failed { why: why.chars().take(100).collect() };
+            if why == BUSY {
+                // Its owner sends many others now: this one waits its turn (pictures from a
+                // message of ten to a room of four were failed for good, review 2026-12-02).
+                d.state = FileState::Waiting { received: d.received };
+                d.retry_at = Some(Instant::now() + BUSY_WAIT);
+            } else {
+                d.state = FileState::Failed { why: why.chars().take(100).collect() };
+                // Failed: its part file and buffer are let go of (a new download opens it again).
+                if let Some(mut o) = d.out.take() {
+                    let _ = o.flush();
+                }
+            }
             id.clone()
         };
         eprintln!("chat: file {} refused: {why}", &id[..8.min(id.len())]);
@@ -470,6 +526,7 @@ impl Engine {
         let body = &data[HEADER..];
         let mut done = None;
         let mut tell = None;
+        let mut stop_peer = None;
         {
             let mut downs = self.files.downs.lock().unwrap();
             let Some((id, d)) = downs.iter_mut().find(|(_, d)| d.xfer == xfer && d.peer == Some(peer)) else { return };
@@ -479,7 +536,12 @@ impl Engine {
             }
             let Some(out) = d.out.as_mut() else { return };
             if let Err(e) = out.write_all(body) {
+                // The sender stops (it pushed the whole file on, every piece dropped here), and
+                // the part is let go of (review 2026-12-02).
                 d.state = FileState::Failed { why: e.to_string() };
+                d.out = None;
+                d.peer = None;
+                stop_peer = Some(xfer);
                 tell = Some(id.clone());
             } else {
                 d.hasher.update(body);
@@ -493,6 +555,9 @@ impl Engine {
                     tell = Some(id.clone());
                 }
             }
+        }
+        if let Some(x) = stop_peer {
+            (self.send)(peer, &crate::engine::frame_fstop(x));
         }
         if let Some(id) = done {
             self.finish(&id);
@@ -560,6 +625,26 @@ impl Engine {
     }
 
     /// A member proved who they are: downloads of their files that wait go on.
+    /// Downloads whose owner was busy (`BUSY`) and whose wait is over ask again (the engine's
+    /// tick, every few seconds).
+    pub(crate) fn files_retry(&self) {
+        let now = Instant::now();
+        let ids: Vec<String> = {
+            let mut downs = self.files.downs.lock().unwrap();
+            downs
+                .iter_mut()
+                .filter(|(_, d)| d.retry_at.is_some_and(|t| t <= now) && d.peer.is_none() && matches!(d.state, FileState::Waiting { .. }))
+                .map(|(id, d)| {
+                    d.retry_at = None;
+                    id.clone()
+                })
+                .collect()
+        };
+        for id in ids {
+            self.request(&id);
+        }
+    }
+
     pub(crate) fn files_peer_back(&self, key: &str) {
         let ids: Vec<String> = self.files.downs.lock().unwrap().iter().filter(|(_, d)| d.file.owner == key && matches!(d.state, FileState::Waiting { .. })).map(|(id, _)| id.clone()).collect();
         for id in ids {
@@ -808,6 +893,60 @@ mod tests {
         p.e[1].download(&mc.files[0].file_id).unwrap();
         assert!(p.pump(|| matches!(p.e[1].file_state(&mc.files[0].file_id), FileState::Failed { .. }), || {}));
         let _ = &p.events;
+    }
+
+    #[test]
+    fn empty_and_whole_files_finish() {
+        let p = Pair::new();
+        p.link();
+        assert!(p.pump(|| p.e[0].peers().len() == 1 && p.e[1].peers().len() == 1, || {}));
+        // An empty file: nothing to send, and it was "downloading 0 of 0" for good.
+        let src = p.file(0);
+        let m = p.e[0].share(&room_conv("r"), "", &[src.clone()]).unwrap();
+        let id = m.files[0].file_id.clone();
+        assert!(p.pump(|| !p.e[1].history(&room_conv("r"), None, 10).is_empty(), || {}));
+        p.e[1].download(&id).unwrap();
+        assert!(p.pump(|| done(&p.e[1], &id).is_some(), || {}), "{:?}", p.e[1].file_state(&id));
+        assert_eq!(std::fs::read(done(&p.e[1], &id).unwrap()).unwrap().len(), 0);
+        // A part already whole (cut between its last piece and the rename): it finishes.
+        let src = p.file(5000);
+        let m = p.e[0].share(&room_conv("r"), "", &[src.clone()]).unwrap();
+        let id = m.files[0].file_id.clone();
+        assert!(p.pump(|| p.e[1].history(&room_conv("r"), None, 10).len() == 2, || {}));
+        let dl = p.dir.join("dl2");
+        std::fs::create_dir_all(&dl).unwrap();
+        std::fs::copy(&src, dl.join(format!("{}.{}.part", safe_name(&m.files[0].name), &id[..8]))).unwrap();
+        p.cut();
+        p.e[1].download(&id).unwrap();
+        assert!(done(&p.e[1], &id).is_some(), "{:?}", p.e[1].file_state(&id));
+    }
+
+    #[test]
+    fn more_than_an_owner_sends_at_once_all_come() {
+        let p = Pair::new();
+        p.link();
+        assert!(p.pump(|| p.e[0].peers().len() == 1 && p.e[1].peers().len() == 1, || {}));
+        // Two messages of ten: 20 asked at once, past the 16 one member is sent at once.
+        let mut ids = vec![];
+        for _ in 0..2 {
+            let srcs: Vec<PathBuf> = (0..10).map(|_| p.file(600_000)).collect();
+            let m = p.e[0].share(&room_conv("r"), "", &srcs).unwrap();
+            ids.extend(m.files.iter().map(|f| f.file_id.clone()));
+        }
+        assert!(p.pump(|| p.e[1].history(&room_conv("r"), None, 10).len() == 2, || {}));
+        for id in &ids {
+            p.e[1].download(id).unwrap();
+        }
+        let busy = AtomicU64::new(0);
+        let ok = p.pump(|| ids.iter().all(|id| done(&p.e[1], id).is_some()), || {
+            p.e[1].tick();
+            if ids.iter().any(|id| matches!(p.e[1].file_state(id), FileState::Failed { .. })) {
+                busy.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let left: Vec<String> = ids.iter().filter(|id| done(&p.e[1], id).is_none()).map(|id| format!("{:?}", p.e[1].file_state(id))).collect();
+        assert!(ok, "not all came: {left:?}");
+        assert_eq!(busy.load(Ordering::SeqCst), 0, "some shown failed meanwhile");
     }
 
     /// Downloads one shared file of `size`; seconds it took.

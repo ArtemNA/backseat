@@ -318,14 +318,37 @@ impl Shell {
         self.chat.preparing += paths.len();
         self.chat.error = None;
         let n = paths.len();
-        let task = cx.background_executor().spawn(async move { chats::chat_share(&room, &conv, &text, &paths) });
+        let (back_room, back_conv) = (room.clone(), conv.clone());
+        // At most ten files a message: more go in more messages, the text with the first (the
+        // rest were dropped without a word, review 2026-12-02). What was not sent comes back.
+        let task = cx.background_executor().spawn(async move {
+            for (i, chunk) in paths.chunks(chat::MAX_FILES).enumerate() {
+                if let Err(e) = chats::chat_share(&room, &conv, if i == 0 { &text } else { "" }, chunk) {
+                    return Err((e, if i == 0 { text } else { String::new() }, paths[i * chat::MAX_FILES..].to_vec()));
+                }
+            }
+            Ok(())
+        });
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let r = task.await;
-            let _ = this.update(cx, |s, cx| {
+            let _ = this.update_in(cx, |s, window, cx| {
                 s.chat.preparing = s.chat.preparing.saturating_sub(n);
-                if let Err(e) = r {
+                if let Err((e, back_text, back_paths)) = r {
                     eprintln!("chat: files not shared: {e}");
                     s.chat.error = Some(if e.contains("NobodyOnline") || e == "offline" { t("chat.nobody").to_string() } else { tf("chat.failed", &[("e", &e)]).to_string() });
+                    // Not sent: the text and the files come back, as for a message without
+                    // files (they were lost, review 2026-12-02); only to the chat they were for,
+                    // and not over something new typed there meanwhile.
+                    if s.chat.current() == back_conv && s.chat.via() == back_room {
+                        if s.chat.input.read(cx).value().is_empty() && !back_text.is_empty() {
+                            s.chat.input.update(cx, |i, cx| i.set_value(back_text.clone(), window, cx));
+                        }
+                        for p in back_paths {
+                            if !s.chat.pending.contains(&p) {
+                                s.chat.pending.push(p);
+                            }
+                        }
+                    }
                 }
                 s.chat.seen = u64::MAX;
                 cx.notify();
@@ -809,11 +832,14 @@ impl Shell {
             }
             FileState::Failed { why } => (tf("chat.file_failed", &[("why", why)]).to_string(), vec![btn(t("chat.retry"), "get", true)], None),
         };
+        // A picture by its name, not the type its sender wrote (as the ones that come by
+        // themselves: `chats::auto_picture`).
+        let is_picture = chat::files::mime_of(&chat::files::safe_name(&f.name)).starts_with("image/");
         let picture = match &state {
-            FileState::Done { path } if f.mime.starts_with("image/") => Some(path.clone()),
+            FileState::Done { path } if is_picture => Some(path.clone()),
             _ => None,
         };
-        let icon = if f.mime.starts_with("image/") { "icons/image.svg" } else { "icons/file.svg" };
+        let icon = if is_picture { "icons/image.svg" } else { "icons/file.svg" };
         // As wide as it may be (320 px), not as its content: in one's own message the card
         // shrank to its content and the name and its line were a letter wide (2026-12-01).
         div()

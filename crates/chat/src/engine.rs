@@ -29,6 +29,11 @@ const AHEAD_MS: i64 = 10 * 60_000;
 /// Ids per "ids" frame, and per "get".
 const IDS_PER_FRAME: usize = 1000;
 const GET_PER_FRAME: usize = 200;
+/// The most message ids asked of one member and not come yet (`Frame::Ids`): ~2 MB. A room's
+/// whole kept history is asked at once when a member comes (5000 cut a big one into rounds
+/// 5 minutes apart, review 2026-12-02). Let go of at each resync (ids never answered).
+const MAX_ASKED: usize = 50_000;
+
 /// Everyone's "have" is asked again this often (a message sent while a link was not up).
 const RESYNC_MS: i64 = 5 * 60_000;
 
@@ -250,6 +255,7 @@ impl Engine {
     /// Call now and then (every few seconds): prunes once a day, asks everyone's "have"
     /// again every few minutes.
     pub fn tick(&self) {
+        self.files_retry();
         let now = (self.now)();
         let (prune, resync) = {
             let i = self.inner.lock().unwrap();
@@ -265,6 +271,11 @@ impl Engine {
                 i.last_resync = now;
                 let keys: Vec<(PeerId, String)> = i.peers.iter().filter(|(_, p)| p.proven).filter_map(|(id, p)| Some((*id, p.key.clone()?))).collect();
                 for (id, key) in keys {
+                    // What was asked and never came (pruned there) is let go of: what is still
+                    // missing is asked again now.
+                    if let Some(p) = i.peers.get_mut(&id) {
+                        p.asked.clear();
+                    }
                     self.haves(&i, id, &key, now, true, &mut out);
                 }
             }
@@ -513,6 +524,13 @@ impl Engine {
                 let have: HashSet<String> = i.store.ids_on(&conv, day).unwrap_or_default().into_iter().collect();
                 let missing: Vec<String> = ids.into_iter().filter(|id| id.len() == 32 && !have.contains(id)).take(IDS_PER_FRAME).collect();
                 let p = i.peers.get_mut(&peer).expect("ensured");
+                // Bounded: a member could send "ids" frames without end, each adding up to a
+                // thousand made-up ids here (review 2026-12-02).
+                // At the bound nothing more is asked now (the rest at the next resync); never
+                // cleared here, or what was asked and is on its way was refused as unasked.
+                if p.asked.len() >= MAX_ASKED {
+                    return;
+                }
                 for chunk in missing.chunks(GET_PER_FRAME) {
                     p.asked.extend(chunk.iter().cloned());
                     out.push((peer, frame(&Frame::Get { ids: chunk.to_vec() })));

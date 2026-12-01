@@ -2,6 +2,32 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.3.0
+
+Chat, and a new window. Both sides need this version to chat.
+
+- **Chat in every room**, peer to peer like the streams: no server keeps your messages. Formatting (bold, italic, struck, spoilers, quotes), code blocks with a copy button, link previews (YouTube and others), files and pictures (drop, paste or attach; big files are fetched on a click, pictures come by themselves). History is kept 30 days on each computer, signed by its author.
+- **Private chats**, as in Discord: Home at the top of the left rail lists them, from every room, with what is unread. A click on a person opens one.
+- **Search** over messages and files' names: words, `from:name`, files, pictures, links, code, the last day or week, this chat or all.
+- **A new window**: the room's channels on the left (its chat, who is live, voice), the streams you watch over the chat (drag the edge, or fold them into a line), the people on the right. Under 1100 px the people column opens on demand; under 760 px the window turns into tabs (chat with a small player, streams, people) with the rooms in a menu.
+- **The chat opens where you stopped reading**, with a "new" line, as in Discord.
+- **Where you are live, in voice or watching** shows on the rooms in the rail, and on Home.
+- **Themes**: Dusk (the new default), Slate, Graphite, Mocha and the old look; Settings, General, Theme.
+- **A sound and a flashing taskbar button** for a new message when the app is not in front; a room's message has a sound of its own, different from a private one.
+- **Files wait to be sent**: pasted (Ctrl+V), dropped or picked, they show over the box and go with your message when you press Enter; more than ten go as several messages. A file in your own message shows its progress.
+- **Files are held back while you stream, watch or talk**, so they do not crowd out the stream on the same path (512 KB/s when your upload limit is not set); a button sends one at full speed.
+- **A picture opens big** on a click, over the window (a click or Esc closes it).
+- **A stream's sound keeps a reserve for a network that holds packets**, as voice does: it grows to the holds seen lately (up to 0.2 s) and comes back down when they stop. The picture waits as long, so sound and picture stay together. A hold longer than the reserve is one gap, and what piled up behind it is skipped.
+- **A quality change no longer freezes the stream** for everyone now and then.
+- **A voice member's menu** shows the delay in a box of its own (mouth to ear, then its parts) and has "Message privately". A private chat's "online in <room>" opens that room.
+- **Developer mode** (Settings, General): the logs' folder, the remote control tab, the server field, and sending your logs and crash records to someone privately (with a warning: they hold personal things).
+- **The file picker** opens in Downloads, and one that Windows fails to show is closed after 8 s, so the app no longer stays locked behind it.
+- **Safer files from others:** only a file named as a picture comes by itself (a file merely said to be a picture waits for a click), a broken file id from another member no longer takes the app down, and an empty file finishes.
+- Fewer hole punches for chat: at most one a minute, and a link that cannot open tries again later and later (up to 5 minutes). A chat link whose channel closed is made anew.
+- Rooms' two letters on the rail come from the words in the name.
+- The settings' lists follow a language change at once; scrollbars show all the time again.
+- **The local API has the chat** (beta): chats, messages, sending, search (API.md).
+
 ## 0.3.0-beta.2
 
 - **A stream's sound keeps a reserve for a network that holds packets**, as voice does: it grows to the holds seen lately (up to 0.2 s) and comes back down when they stop. The picture waits as long, so sound and picture stay together. In our test with a hold of 0.15 s every 9 s, the sound ran out 0 times after the first two holds (3 times before). The sound then comes at most about 0.26 s late; a hold longer than the reserve is one gap, and what piled up behind it is skipped.
