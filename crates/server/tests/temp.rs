@@ -215,12 +215,21 @@ async fn owner_only_rooms() {
     assert!(tmp.is_ok(), "{tmp:?}");
     // Its invite page: /j/ with the lasting code.
     let shown = lasting.as_bytes().chunks(4).map(|x| String::from_utf8_lossy(x).into_owned()).collect::<Vec<_>>().join("-");
-    let mut s = TcpStream::connect(addr).await.unwrap();
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    s.write_all(format!("GET /j/{shown} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
-    let mut page = String::new();
-    s.read_to_string(&mut page).await.unwrap();
+    let get = |path: String| async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut page = String::new();
+        s.read_to_string(&mut page).await.unwrap();
+        page
+    };
+    let page = get(format!("/j/{shown}")).await;
     assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    // A listed room's page shows; a made-up code's (one character changed) is no invite.
+    let page = get("/j/TWTG-M4VC-THR7?title=Backseat%20testing".into()).await;
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    let page = get("/j/TWTG-M4VC-THR0?title=Backseat%20testing".into()).await;
+    assert!(page.starts_with("HTTP/1.1 404"), "{page}");
 }
 
 /// The default (one's own server): any room opens.

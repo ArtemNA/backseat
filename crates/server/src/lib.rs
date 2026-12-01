@@ -387,7 +387,11 @@ async fn invite_page(
     let clean = clean_code(&code);
     // A room's 12 characters, or a lasting room made by the owner (signed, no end).
     let lasting = server.temp.as_ref().and_then(|k| k.check(&clean)).is_some_and(protocol::temp::is_forever);
-    if clean.len() != 12 && !lasting {
+    // With owner-only rooms on, a room not on the list is no invite either: the page would
+    // otherwise show for any code and the app be refused only on joining.
+    // STREAMER_DEBUG_PAGE_ANY_ROOM: it shows (the spoiled variant).
+    let listed = || server.owner_only.as_ref().is_none_or(|allow| allow.contains(&clean)) || std::env::var_os("STREAMER_DEBUG_PAGE_ANY_ROOM").is_some();
+    if !lasting && (clean.len() != 12 || !listed()) {
         return (axum::http::StatusCode::NOT_FOUND, "no such invite").into_response();
     }
     let title = q.get("title").map(|t| t.trim().chars().take(MAX_TITLE_LEN).collect::<String>()).filter(|t| !t.is_empty());
