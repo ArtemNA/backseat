@@ -345,7 +345,12 @@
   "search.day": "Last day",
   "search.week": "Last week",
   "search.none": "Nothing found",
-  "search.hint": "Type words, or from:name; the filters narrow it down."
+  "search.hint": "Type words, or from:name; the filters narrow it down.",
+  "lay.tab_chat": "Chat",
+  "lay.tab_streams": "Streams · {n}",
+  "lay.tab_people": "People · {n}",
+  "lay.menu": "Rooms and channels",
+  "lay.pick_stream": "Pick a stream below"
  },
  "uk": {
   "card.apply": "Застосувати",
@@ -692,7 +697,12 @@
   "search.day": "За добу",
   "search.week": "За тиждень",
   "search.none": "Нічого не знайдено",
-  "search.hint": "Введи слова або від:ім'я; фільтри звужують пошук."
+  "search.hint": "Введи слова або від:ім'я; фільтри звужують пошук.",
+  "lay.tab_chat": "Чат",
+  "lay.tab_streams": "Стріми · {n}",
+  "lay.tab_people": "Люди · {n}",
+  "lay.menu": "Кімнати й канали",
+  "lay.pick_stream": "Обери стрім нижче"
  },
  "ru": {
   "card.apply": "Применить",
@@ -1039,6 +1049,11 @@
   "search.day": "За сутки",
   "search.week": "За неделю",
   "search.none": "Ничего не найдено",
-  "search.hint": "Введи слова или от:имя; фильтры сужают поиск."
+  "search.hint": "Введи слова или от:имя; фильтры сужают поиск.",
+  "lay.tab_chat": "Чат",
+  "lay.tab_streams": "Стримы · {n}",
+  "lay.tab_people": "Люди · {n}",
+  "lay.menu": "Комнаты и каналы",
+  "lay.pick_stream": "Выбери стрим ниже"
  }
 }

@@ -855,6 +855,19 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                     s.run_search(cx);
                 }
                 "openfound" => s.open_first_found(window, cx),
+                // A narrow window's tab (0 chat, 1 streams, 2 people), its drawer, the people.
+                "tab" => {
+                    s.layout.tab = arg.parse().unwrap_or(0);
+                    cx.notify();
+                }
+                "studio" => {
+                    s.layout.studio = arg == "1";
+                    cx.notify();
+                }
+                "drawer" => {
+                    s.layout.drawer = arg == "1";
+                    cx.notify();
+                }
                 "share" => s.share_files(arg.split('|').map(std::path::PathBuf::from).collect(), window, cx),
                 // A picture pasted (the clipboard's content built here from the file, through
                 // the same handling as Ctrl+V: the user's clipboard is never touched).

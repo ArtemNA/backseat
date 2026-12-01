@@ -16,6 +16,12 @@ use gpui_kit::*;
 /// The stage's height, at the least and at the most (px); the chat keeps the rest.
 const STAGE_MIN: f32 = 160.;
 const CHAT_MIN: f32 = 200.;
+/// Narrower windows (px): the people column hides (opened on demand); then one column with
+/// tabs (chat, streams, people), the rooms and channels in a drawer.
+pub const MEDIUM: f32 = 1100.;
+pub const NARROW: f32 = 760.;
+/// The stage's height at most in a narrow window (a small player over the chat).
+const MINI_H: f32 = 260.;
 
 pub struct Layout {
     /// The people column shows.
@@ -28,6 +34,14 @@ pub struct Layout {
     pub stage_folded: bool,
     /// A drag of the stage's edge: (pointer y at its start, height then).
     drag: Option<(f32, f32)>,
+    /// The window's width at the last draw (px).
+    pub width: f32,
+    /// A narrow window's tab: 0 the chat, 1 the streams, 2 the people.
+    pub tab: u8,
+    /// A narrow window's drawer (the rail and the channels) is open.
+    pub drawer: bool,
+    /// The people column opened in a medium window (not kept: a wider window shows it).
+    people_medium: bool,
 }
 
 impl Default for Layout {
@@ -39,6 +53,10 @@ impl Default for Layout {
             stage_h: s.get("layout.stage").and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(380.).max(STAGE_MIN),
             stage_folded: s.get("layout.folded").and_then(|v| v.as_bool()).unwrap_or(false),
             drag: None,
+            width: 1280.,
+            tab: 0,
+            drawer: false,
+            people_medium: false,
         }
     }
 }
@@ -70,15 +88,39 @@ fn channel(id: SharedString, on: bool) -> Stateful<Div> {
 impl Shell {
     /// The videos inside the window hide while what shows in the middle has no stage (Home,
     /// the studio, a folded stage).
+    /// In a narrow window: also under the drawer, on the people tab, behind the search, and on
+    /// the chat tab while folded (the streams tab shows them even then).
     pub fn stage_hidden(&self) -> bool {
-        self.chat.home || (self.layout.studio && self.snap.live.is_some()) || self.layout.stage_folded
+        let studio = self.layout.studio && self.snap.live.is_some();
+        if self.narrow() {
+            return self.layout.drawer || self.chat.home || studio || self.search.open || self.layout.tab == 2 || (self.layout.tab == 0 && self.layout.stage_folded);
+        }
+        self.chat.home || studio || self.layout.stage_folded
+    }
+
+    /// STREAMER_DEBUG_NO_NARROW: never (the width gate's spoiled variant).
+    pub fn narrow(&self) -> bool {
+        self.layout.width < NARROW && std::env::var_os("STREAMER_DEBUG_NO_NARROW").is_none()
+    }
+
+    /// The people column shows (a wide window: as kept; a medium one: when opened).
+    pub fn people_shown(&self) -> bool {
+        if self.layout.width < MEDIUM {
+            self.layout.people_medium
+        } else {
+            self.layout.people
+        }
     }
 
     fn set_people(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.layout.people = on;
         // The people show where the search's results were.
         self.search.open = false;
-        set_setting("layout.people", serde_json::Value::Bool(on));
+        if self.layout.width < MEDIUM {
+            self.layout.people_medium = on;
+        } else {
+            self.layout.people = on;
+            set_setting("layout.people", serde_json::Value::Bool(on));
+        }
         cx.notify();
     }
 
@@ -239,13 +281,26 @@ impl Shell {
             .flex_none()
             .bg(rgb(color::bar()))
             .child(avatar(me))
-            .child(div().flex_1().min_w_0().flex().flex_col().child(div().truncate().text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD).child(me.to_string())).child(div().truncate().text_xs().text_color(rgb(if live { 0xff9aa0 } else { color::muted() })).child(match &self.snap.live {
-                Some(l) => crate::room::live_for(l.since_secs),
-                None => t("room.not_live"),
-            })))
+            // Live: only the time (with the buttons beside it the words did not fit), the words
+            // on hover.
+            .child(div().flex_1().min_w_0().flex().flex_col().child(div().truncate().text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD).child(me.to_string())).child(match &self.snap.live {
+                Some(l) => {
+                    let tip = crate::room::live_for(l.since_secs);
+                    div().id("live-time").truncate().text_xs().text_color(rgb(0xff9aa0)).child(format!("● {}", crate::room::clock(l.since_secs))).tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx)).into_any_element()
+                }
+                None => div().truncate().text_xs().text_color(rgb(color::muted())).child(t("room.not_live")).into_any_element(),
+            }))
             .child(icon_button("settings-btn", "icons/settings.svg", t("set.open"), color::bright()).on_click(cx.listener(|s, _, w, cx| s.open_settings(crate::dialogs::SetTab::General, w, cx))))
             .when(self.snap.connected && !live, |d| {
                 d.child(Button::new("go-live").cursor_pointer().primary().small().icon(Icon::default().path("icons/monitor.svg")).tooltip(t("room.go_live")).on_click(cx.listener(|s, _, w, cx| s.open_golive(false, w, cx))))
+            })
+            // Live: change the stream's settings, or end it, where it was started.
+            .when(live, |d| {
+                d.child(Button::new("change-live").cursor_pointer().small().icon(Icon::default().path("icons/sliders-horizontal.svg")).tooltip(t("live.change")).on_click(cx.listener(|s, _, w, cx| s.open_golive(true, w, cx))))
+                    .child(Button::new("end-live").cursor_pointer().danger().small().icon(Icon::default().path("icons/monitor-off.svg")).tooltip(t("live.end")).on_click(cx.listener(|s, _, _, cx| {
+                        core::end_live(&s.core);
+                        s.tick(cx);
+                    })))
             })
     }
 
@@ -317,7 +372,7 @@ impl Shell {
     }
 
     /// The people in the room: online here, then in another room.
-    pub fn people_column(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn people_column(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let mut here: Vec<&PeerView> = self.snap.peers.iter().filter(|p| !p.away || p.me).collect();
         here.sort_by_key(|p| !p.streaming);
         let away: Vec<&PeerView> = self.snap.peers.iter().filter(|p| p.away && !p.me).collect();
@@ -398,20 +453,31 @@ impl Shell {
                     cx.notify();
                 })))
             })
-            .child(div().flex_1())
-            .when_some(live.clone().filter(|_| studio), |d, l| {
-                d.child(div().text_xs().text_color(rgb(color::muted())).child(format!("{} {} · {}", crate::room::short_quality(&l.ceiling), t("unit.mbit"), l.encoder)))
-                    .child(Button::new("change-live").cursor_pointer().small().label(t("live.change")).on_click(cx.listener(|s, _, w, cx| s.open_golive(true, w, cx))))
-                    .child(Button::new("end-live").cursor_pointer().danger().small().label(t("live.end")).on_click(cx.listener(|s, _, _, cx| {
-                        core::end_live(&s.core);
-                        s.tick(cx);
-                    })))
-            })
+            // Changing and ending the stream: in our bar at the bottom left, where it starts. The
+            // stream's quality here ends with "…" when the header is short.
+            .child(div().flex_1().min_w_0().flex().justify_end().px_2().when_some(live.clone().filter(|_| studio), |d, l| {
+                d.child(div().min_w_0().truncate().text_xs().text_color(rgb(color::muted())).child(format!("{} {} · {}", crate::room::short_quality(&l.ceiling), t("unit.mbit"), l.encoder)))
+            }))
             .child(self.search_box())
             .when(self.snap.direct.is_none(), |d| {
-                let on = self.layout.people;
+                let on = self.people_shown();
                 d.child(icon_button("people-toggle", "icons/users.svg", t(if on { "lay.hide_people" } else { "lay.show_people" }), color::bright()).when(on, |b| b.text_color(rgb(color::bright()))).on_click(cx.listener(move |s, _, _, cx| s.set_people(!on, cx))))
             });
+        // A narrow window: its tabs in place of the header; the streams and the people tabs.
+        let narrow = self.narrow();
+        let header = if narrow { self.narrow_tabs(watched.len() + others.len(), cx).into_any_element() } else { header.into_any_element() };
+        if narrow && !studio && self.layout.tab == 1 {
+            let body = if watched.is_empty() {
+                div().flex_1().flex().items_center().justify_center().text_color(rgb(color::muted())).child(t(if others.is_empty() { "lay.nobody_live" } else { "lay.pick_stream" })).into_any_element()
+            } else {
+                div().flex_1().min_h_0().flex().flex_col().child(self.stage(&watched, cx)).into_any_element()
+            };
+            let also = self.also_live(&others, cx);
+            return div().flex_1().h_full().min_w_0().bg(rgb(color::main())).flex().flex_col().child(header).child(body).children(also).child(div().h_3().flex_none()).into_any_element();
+        }
+        if narrow && !studio && self.layout.tab == 2 {
+            return div().flex_1().h_full().min_w_0().bg(rgb(color::main())).flex().flex_col().child(header).child(self.people_column(cx).w_full().flex_1().min_h_0()).into_any_element();
+        }
         // What is said under the header: an error, a hint (a throttled video), reconnecting.
         let hint = self.snap.watches.iter().find(|w| w.received_fps > 20.0 && w.shown_fps < w.received_fps * 0.8).map(|w| {
             let name = self.snap.peers.iter().find(|p| p.id == w.streamer).map(|p| p.name.clone()).unwrap_or("?".into());
@@ -426,12 +492,24 @@ impl Shell {
         };
         if studio {
             let l = live.clone().unwrap();
-            let body = div().id("below").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.room.below).child(div().px_4().py_4().flex().flex_col().gap_4().when_some(line, |d, (text, bg, fg)| d.child(div().p_3().rounded_md().bg(rgb(bg)).text_color(rgb(fg)).child(text))).child(self.live_panel(&l))).vertical_scrollbar(&self.room.below);
+            // Narrow: the header's buttons (change, end) at the top of the panel instead.
+            let buttons = narrow.then(|| {
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(Button::new("change-live").cursor_pointer().small().label(t("live.change")).on_click(cx.listener(|s, _, w, cx| s.open_golive(true, w, cx))))
+                    .child(Button::new("end-live").cursor_pointer().danger().small().label(t("live.end")).on_click(cx.listener(|s, _, _, cx| {
+                        core::end_live(&s.core);
+                        s.tick(cx);
+                    })))
+            });
+            let body = div().id("below").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.room.below).child(div().px_4().py_4().flex().flex_col().gap_4().children(buttons).when_some(line, |d, (text, bg, fg)| d.child(div().p_3().rounded_md().bg(rgb(bg)).text_color(rgb(fg)).child(text))).child(self.live_panel(&l))).vertical_scrollbar(&self.room.below);
             return div().flex_1().h_full().min_w_0().bg(rgb(color::main())).flex().flex_col().child(header).child(body).into_any_element();
         }
         // The stage's height: as dragged, but the chat keeps at least CHAT_MIN.
         let avail = f32::from(window.viewport_size().height) - 48. - 60.;
         let stage_h = self.layout.stage_h.clamp(STAGE_MIN, (avail - CHAT_MIN).max(STAGE_MIN));
+        let stage_h = if narrow { stage_h.min(MINI_H) } else { stage_h };
         let folded = self.layout.stage_folded;
         let names = watched.iter().map(|p| p.name.clone()).collect::<Vec<_>>().join(", ");
         let stage = (!watched.is_empty()).then(|| {
@@ -478,28 +556,10 @@ impl Shell {
                     .into_any_element()
             }
         });
-        let also = (!others.is_empty()).then(|| {
-            div().flex_none().mx_4().mt_2().flex().flex_wrap().items_center().gap_2().text_sm().text_color(rgb(color::muted())).child(t("room.also_live")).children(others.iter().map(|p| {
-                let id = p.id;
-                div()
-                    .id(SharedString::from(format!("watch-{id}")))
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .h(px(26.))
-                    .px_2p5()
-                    .rounded_full()
-                    .bg(rgb(color::code()))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(color::hover())))
-                    .child(div().size_2().rounded_full().bg(rgb(color::live())))
-                    .child(div().text_color(rgb(color::text())).child(p.name.clone()))
-                    .child(div().text_color(rgb(color::accent())).child(t("card.watch")))
-                    .on_click(cx.listener(move |s, _, _, cx| s.watch_stream(id, cx)))
-            }))
-        });
+        let also = self.also_live(&others, cx);
         let chat = self.chat_body(window, cx);
         let overflow = self.room.overflow.clone();
+        let center = self.room.center.clone();
         div()
             .id("center")
             .flex_1()
@@ -519,7 +579,18 @@ impl Shell {
             .when(std::env::var_os("STREAMER_DEBUG_TALL_BELOW").is_some(), |d| d.child(div().flex_none().h(px(600.))))
             .child(chat)
             // Tests: where the middle ends against the window's bottom.
-            .child(canvas(move |b, w, _| overflow.set((f32::from(b.origin.y) - f32::from(w.viewport_size().height)).max(0.)), |_, _, _, _| {}).w_full().h(px(0.)).flex_none())
+            .child(
+                canvas(
+                    move |b, w, _| {
+                        overflow.set((f32::from(b.origin.y) - f32::from(w.viewport_size().height)).max(0.));
+                        center.set((f32::from(b.origin.x), f32::from(b.size.width)));
+                    },
+                    |_, _, _, _| {},
+                )
+                .w_full()
+                .h(px(0.))
+                .flex_none(),
+            )
             // Dragging the stage's edge: anywhere over the middle, until the button is let go.
             .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
                 if let Some((y0, h0)) = s.layout.drag {
@@ -533,6 +604,144 @@ impl Shell {
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, _| s.end_drag()))
             .into_any_element()
+    }
+
+    /// "Also live": who else streams, a click to watch.
+    fn also_live(&self, others: &[PeerView], cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        (!others.is_empty()).then(|| {
+            div().flex_none().mx_4().mt_2().flex().flex_wrap().items_center().gap_2().text_sm().text_color(rgb(color::muted())).child(t("room.also_live")).children(others.iter().map(|p| {
+                let id = p.id;
+                div()
+                    .id(SharedString::from(format!("watch-{id}")))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .h(px(26.))
+                    .px_2p5()
+                    .rounded_full()
+                    .bg(rgb(color::code()))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(color::hover())))
+                    .child(div().size_2().rounded_full().bg(rgb(color::live())))
+                    .child(div().text_color(rgb(color::text())).child(p.name.clone()))
+                    .child(div().text_color(rgb(color::accent())).child(t("card.watch")))
+                    .on_click(cx.listener(move |s, _, _, cx| s.watch_stream(id, cx)))
+            }))
+        })
+    }
+
+    /// A narrow window's tabs: the chat (its unread), the streams, the people.
+    fn narrow_tabs(&self, streams: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let unread = chats::chat_unread_rooms().get(&self.snap.room).copied().unwrap_or(0);
+        let studio = self.layout.studio && self.snap.live.is_some();
+        let people = self.snap.peers.iter().filter(|p| !p.away || p.me).count();
+        let tab = |id: &'static str, label: String, n: u8| {
+            let on = !studio && self.layout.tab == n;
+            div()
+                .id(id)
+                .flex_1()
+                .h(px(30.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .rounded_md()
+                .cursor_pointer()
+                .when(on, |d| d.bg(rgb(color::select())).text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD))
+                .when(!on, |d| d.text_color(rgb(color::muted())).hover(|s| s.bg(rgb(color::hover()))))
+                .child(label)
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.layout.tab = n;
+                    s.layout.studio = false;
+                    cx.notify();
+                }))
+        };
+        div()
+            .h(px(44.))
+            .flex_none()
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_1()
+            .border_b_1()
+            .border_color(rgb(color::line()))
+            .child(tab("ntab-chat", t("lay.tab_chat").to_string(), 0).when(unread > 0 && self.layout.tab != 0, |d| d.child(badge(unread))))
+            .child(tab("ntab-streams", tf("lay.tab_streams", &[("n", &streams)]).to_string(), 1))
+            .child(tab("ntab-people", tf("lay.tab_people", &[("n", &people)]).to_string(), 2))
+    }
+
+    /// A narrow window: a bar (the drawer's button with everything unread, the room's name,
+    /// the search), what is open, voice's bar; the drawer over it all.
+    pub fn narrow_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let unread: u32 = chats::chat_unread_rooms().values().sum::<u32>() + chats::chat_unread_dms();
+        let title = if self.chat.home {
+            t("lay.home").to_string()
+        } else if self.snap.direct.is_some() {
+            t("direct.title").to_string()
+        } else {
+            self.snap.title.clone().or_else(|| self.current.as_ref().map(Room::label)).unwrap_or_else(|| "Backseat".into())
+        };
+        let searching = self.search.open;
+        let bar = div()
+            .h_12()
+            .flex_none()
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_2()
+            .bg(rgb(color::side()))
+            .border_b_1()
+            .border_color(rgb(color::line()))
+            .child(
+                div()
+                    .relative()
+                    .child(icon_button("drawer", "icons/menu.svg", t("lay.menu"), color::bright()).on_click(cx.listener(|s, _, _, cx| {
+                        s.layout.drawer = !s.layout.drawer;
+                        cx.notify();
+                    })))
+                    .when(unread > 0, |d| d.child(div().absolute().right(px(-4.)).top(px(-4.)).child(badge(unread)))),
+            )
+            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(title))
+            .when(core::chats::enabled() && (self.snap.connected || self.chat.home), |d| {
+                d.child(icon_button("narrow-search", "icons/search.svg", t("search.title"), color::bright()).when(searching, |b| b.text_color(rgb(color::accent()))).on_click(cx.listener(move |s, _, _, cx| {
+                    s.search.open = !searching;
+                    cx.notify();
+                })))
+            });
+        let content = if searching && (self.snap.connected || self.chat.home) {
+            div().flex_1().min_h_0().flex().flex_col().child(div().p_2().child(self.search_box())).child(self.search_column(cx).w_full().flex_1().min_h_0()).into_any_element()
+        } else if self.chat.home {
+            self.center_home(window, cx)
+        } else if self.snap.connected && !self.joining {
+            if core::chats::enabled() { self.center_room(window, cx) } else { self.render_room(cx) }
+        } else {
+            self.main().into_any_element()
+        };
+        let voice = (self.snap.connected && (self.snap.voice.joined || self.snap.voice.elsewhere.is_some())).then(|| self.voice_bar(cx));
+        let drawer = self.layout.drawer.then(|| {
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .child(
+                    div()
+                        .id("drawer-panel")
+                        .h_full()
+                        .flex()
+                        .child(self.rail(cx))
+                        .child(self.side(cx))
+                        // A pick there (a room, a channel, a private chat) closes the drawer.
+                        .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, cx| {
+                            s.layout.drawer = false;
+                            cx.notify();
+                        })),
+                )
+                .child(div().id("drawer-scrim").flex_1().h_full().bg(hsla(0., 0., 0., 0.5)).on_click(cx.listener(|s, _, _, cx| {
+                    s.layout.drawer = false;
+                    cx.notify();
+                })))
+        });
+        div().relative().flex_1().min_h_0().flex().flex_col().bg(rgb(color::main())).child(bar).child(content).children(voice).children(drawer).into_any_element()
     }
 
     fn end_drag(&mut self) {

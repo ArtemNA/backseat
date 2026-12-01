@@ -707,7 +707,7 @@ impl Shell {
         }
     }
 
-    fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.current.clone();
         let unread = core::chats::chat_unread_rooms();
         // Many rooms scroll; their buttons keep their size (flex_none) instead of squeezing.
@@ -793,7 +793,7 @@ impl Shell {
         )
     }
 
-    fn side(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn side(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.chat.home {
             self.side_home(cx).into_any_element()
         } else {
@@ -966,7 +966,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn main(&self) -> impl IntoElement {
+    pub(crate) fn main(&self) -> impl IntoElement {
         let status = if self.joining {
             t("direct.connecting").to_string()
         } else if self.snap.reconnecting {
@@ -1133,6 +1133,8 @@ impl Render for Shell {
         if let Some(server) = self.join.pending_server.take() {
             self.join.server.update(cx, |i, cx| i.set_value(server, window, cx));
         }
+        // The window's width first: what a narrow or medium window shows depends on it.
+        self.layout.width = f32::from(window.viewport_size().width);
         self.sync_videos_hidden(cx);
         self.sync_tiles(window, cx);
         self.sync_chat();
@@ -1179,7 +1181,8 @@ impl Render for Shell {
             .text_color(rgb(color::text()))
             .bg(rgb(color::main()))
             .children(self.update_bar(cx))
-            .child(
+            .when(self.narrow(), |d| d.child(self.narrow_body(window, cx)))
+            .when(!self.narrow(), |d| d.child(
                 div()
                     .flex()
                     .flex_1()
@@ -1195,8 +1198,8 @@ impl Render for Shell {
                     })
                     // Search results in place of the people (on Home too).
                     .when(self.search.open && (self.chat.home || self.snap.connected) && !self.joining && core::chats::enabled(), |d| d.child(self.search_column(cx)))
-                    .when(!self.search.open && !self.chat.home && self.snap.connected && !self.joining && self.layout.people && self.snap.direct.is_none() && core::chats::enabled(), |d| d.child(self.people_column(cx))),
-            )
+                    .when(!self.search.open && !self.chat.home && self.snap.connected && !self.joining && self.people_shown() && self.snap.direct.is_none() && core::chats::enabled(), |d| d.child(self.people_column(cx))),
+            ))
             .children(menu)
             .children(voice_menu)
             .children(link_tip)
@@ -1207,7 +1210,7 @@ impl Render for Shell {
 
 // Icons (lucide): gpui-kit's default set for its components, plus the few this app uses that
 // the default set leaves out. Only these are in the exe, not the whole catalog.
-gpui_kit::assets::icon_assets!(ExtraIcons, [UserPlus, LogOut, Volume2, VolumeX, SquareArrowOutUpRight, PictureInPicture, Maximize, Plus, Settings, Monitor, Mic, MicOff, Headphones, HeadphoneOff, PhoneOff, Zap, Link2, MessageSquare, Send, AtSign, Play, Paperclip, File, Image]);
+gpui_kit::assets::icon_assets!(ExtraIcons, [UserPlus, LogOut, Volume2, VolumeX, SquareArrowOutUpRight, PictureInPicture, Maximize, Plus, Settings, Monitor, Mic, MicOff, Headphones, HeadphoneOff, PhoneOff, Zap, Link2, MessageSquare, Send, AtSign, Play, Paperclip, File, Image, Users, SlidersHorizontal, MonitorOff]);
 
 struct AppAssets;
 
@@ -1306,8 +1309,10 @@ fn main() {
             t.tokens.button_danger_foreground = h(0xffffff).into();
             t.button_danger_foreground = h(0xffffff);
         }
+        // STREAMER_APP_TEST_SIZE "WxH": the window's size (tests of narrow windows).
+        let (w, h) = std::env::var("STREAMER_APP_TEST_SIZE").ok().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)))).unwrap_or((1280., 800.));
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(size(px(1280.), px(800.)), cx)),
+            window_bounds: Some(WindowBounds::centered(size(px(w), px(h)), cx)),
             titlebar: Some(TitlebarOptions { title: Some("Backseat".into()), ..Default::default() }),
             show: !hidden,
             focus: !hidden,

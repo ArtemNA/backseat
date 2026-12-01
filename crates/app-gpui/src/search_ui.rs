@@ -136,7 +136,7 @@ impl Shell {
     }
 
     /// The results column.
-    pub fn search_column(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn search_column(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let s = &self.search;
         let chip = |id: &'static str, label: SharedString, on: bool| {
             div()

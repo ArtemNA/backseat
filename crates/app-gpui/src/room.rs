@@ -49,6 +49,8 @@ pub struct Room {
     /// Tests: how far the middle's end lies past the window's bottom (px; 0 when all of it,
     /// the chat's box included, fits), from its last draw.
     pub overflow: Rc<std::cell::Cell<f32>>,
+    /// Tests: the middle's left edge and width (px), from its last draw.
+    pub center: Rc<std::cell::Cell<(f32, f32)>>,
     pub videos_hidden: bool,
     /// The watches (by identity) when `videos_hidden` was last applied: one started meanwhile
     /// (through the API, under an open dialog) must be hidden too.
@@ -109,7 +111,7 @@ pub fn watch_request() -> Option<String> {
     Some(if kbit.is_empty() { format!("{res}p{fps}") } else { format!("{res}p{fps} {kbit}") })
 }
 
-fn clock(secs: u64) -> String {
+pub(crate) fn clock(secs: u64) -> String {
     format!("{:02}:{:02}:{:02}", secs / 3600, secs % 3600 / 60, secs % 60)
 }
 
@@ -589,7 +591,18 @@ impl Shell {
         let placed: Vec<String> = self.room.placed.borrow().iter().map(|(id, r)| format!("{id}:{}", r.map(|(x, y, w, h)| format!("{x},{y},{w}x{h}")).unwrap_or("none".into()))).collect();
         let live = self.snap.live.as_ref().map(|l| format!("viewers {} [{}] layers {} [{}] ceiling {}", l.viewers.len(), l.viewers.iter().map(|v| v.name.as_str()).collect::<Vec<_>>().join(","), l.layers.iter().filter(|x| !x.parked).count(), l.layers.iter().filter(|x| !x.parked).map(|x| x.quality.as_str()).collect::<Vec<_>>().join(","), l.ceiling)).unwrap_or("-".into());
         let asked: Vec<String> = self.snap.watches.iter().map(|w| format!("{}:{}", w.streamer, w.quality.clone().unwrap_or("source".into()))).collect();
-        let line = format!("tiles {tiles}; below scroll max {max:.0} view {view:.0}; placed [{}]; asked [{}]; live {live}", placed.join(" "), asked.join(" "));
+        let (cx0, cw) = self.room.center.get();
+        let mode = if self.narrow() { "narrow" } else if self.layout.width < crate::layout::MEDIUM { "medium" } else { "wide" };
+        let line = format!(
+            "tiles {tiles}; below scroll max {max:.0} view {view:.0}; placed [{}]; asked [{}]; live {live}; layout {mode} width {:.0} center {cx0:.0}+{cw:.0} people {} tab {} drawer {} videos hidden {}",
+            placed.join(" "),
+            asked.join(" "),
+            self.layout.width,
+            self.people_shown(),
+            self.layout.tab,
+            self.layout.drawer,
+            self.room.videos_hidden
+        );
         if line != self.room.reported {
             eprintln!("test: {line}");
             self.room.reported = line;
