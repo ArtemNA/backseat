@@ -740,6 +740,7 @@ pub fn refresh_audio_devices() {
 /// push-to-talk from the next key poll.
 pub fn set_voice_settings(app: &Arc<App>, new: VoiceSettings) {
     let old = std::mem::replace(&mut *app.voice_settings.lock().unwrap(), new.clone());
+    chats::set_sounds(new.event_sounds);
     if old.speakers != new.speakers {
         media::playback::set_device(new.speakers.clone());
     }

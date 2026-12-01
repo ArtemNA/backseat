@@ -14,6 +14,21 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// Bumped on every change the UI shows (a message, a delivery, someone proving who they are).
 static GEN: AtomicU64 = AtomicU64::new(0);
+/// The app's window is in front (set by the app): a message in the chat on screen then makes
+/// no sound.
+static FOCUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Notification sounds on (the settings' "sounds").
+static SOUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// When the last message sound played (one at most every 2 s).
+static LAST_DING: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+pub fn set_focused(on: bool) {
+    FOCUSED.store(on, Ordering::Relaxed);
+}
+
+pub fn set_sounds(on: bool) {
+    SOUNDS.store(on, Ordering::Relaxed);
+}
 
 struct RoomChat {
     session: Weak<Session>,
@@ -173,7 +188,7 @@ fn start_ticker() {
 fn on_event(room: &str, my: &str, engine: &Weak<Engine>, e: Event) {
     let mut st = state().lock().unwrap();
     match e {
-        Event::Message { msg, .. } => {
+        Event::Message { msg, live } => {
             // Pictures up to 5 MB from others come by themselves (shown in the chat).
             let auto: Vec<String> = msg.files.iter().filter(|f| std::env::var_os("STREAMER_DEBUG_CHAT_NO_AUTO").is_none() && msg.author != my && f.mime.starts_with("image/") && f.size <= chat::files::AUTO_IMAGE).map(|f| f.file_id.clone()).collect();
             if !auto.is_empty() {
@@ -192,6 +207,16 @@ fn on_event(room: &str, my: &str, engine: &Weak<Engine>, e: Event) {
             let here = st.viewing.as_ref().is_some_and(|(r, c)| r == room && *c == msg.conv);
             if msg.author != my && !here {
                 *st.unread.entry((room.to_string(), msg.conv.clone())).or_default() += 1;
+            }
+            // A sound for a new message from someone else, unless it shows in front of us now.
+            // (Not for ones caught up on after being away.)
+            let seen_now = here && FOCUSED.load(Ordering::Relaxed);
+            if live && msg.author != my && !seen_now && SOUNDS.load(Ordering::Relaxed) {
+                let mut last = LAST_DING.lock().unwrap();
+                if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2)) {
+                    *last = Some(std::time::Instant::now());
+                    media::sounds::play(media::sounds::Cue::Message);
+                }
             }
         }
         Event::Peer { key, name, .. } => {

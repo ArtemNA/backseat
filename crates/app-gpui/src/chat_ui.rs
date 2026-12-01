@@ -383,7 +383,18 @@ impl Shell {
                     .gap_1()
                     .pr_1()
                     .child(crate::icon_button("chat-attach", "icons/paperclip.svg", t("chat.attach"), color::BRIGHT).mb_1().ml_1().on_click(cx.listener(|s, _, w, cx| s.pick_files(w, cx))))
-                    .child(div().flex_1().min_w_0().child(Textarea::new(&p.input).appearance(false)))
+                    .child(div().flex_1().min_w_0().child(Textarea::new(&p.input).appearance(false).on_paste({
+                        // Files copied in Explorer, or a picture (a screenshot): shared at once.
+                        let shell = cx.entity().downgrade();
+                        move |item, window, app| {
+                            let paths = pasted_files(item);
+                            if paths.is_empty() {
+                                return false;
+                            }
+                            let _ = shell.update(app, |s, cx| s.share_files(paths, window, cx));
+                            true
+                        }
+                    })))
                     .child(crate::icon_button("chat-send", "icons/send.svg", t("chat.send"), color::BRIGHT).mb_1().when(p.sending, |d| d.opacity(0.5)).on_click(cx.listener(|s, _, w, cx| s.send_chat(w, cx)))),
             )
             .into_any_element()
@@ -407,20 +418,7 @@ impl Shell {
         for f in &m.files {
             body = body.child(self.file_card(m, f, cx));
         }
-        let copy_key = format!("msg:{}", m.id);
-        let copied = self.was_copied(&copy_key);
-        let text = m.text.clone();
-        let actions = div()
-            .absolute()
-            .top(px(-6.))
-            .right(px(12.))
-            .invisible()
-            .group_hover(group.clone(), |s| s.visible())
-            .rounded_md()
-            .bg(rgb(color::SIDE))
-            .border_1()
-            .border_color(rgb(color::LINE))
-            .child(crate::icon_button(if copied { "msg-copied" } else { "msg-copy" }, if copied { "icons/check.svg" } else { "icons/copy.svg" }, t(if copied { "chat.copied" } else { "chat.copy_text" }), color::BRIGHT).id(SharedString::from(format!("copy-{}", m.id))).on_click(cx.listener(move |s, _, _, cx| s.copy(copy_key.clone(), text.clone(), cx))));
+        // (Copying is on code blocks only: a whole message's copy button was clutter.)
         let status = m.mine.then(|| if m.delivered > 0 { tf("chat.delivered", &[("n", &m.delivered)]).to_string() } else { t("chat.sent").to_string() });
         div()
             .id(SharedString::from(format!("m-{}", m.id)))
@@ -443,7 +441,6 @@ impl Shell {
                     .when(!head && status.is_some(), |d| d)
                     .child(body),
             )
-            .child(actions)
             .into_any_element()
     }
 
@@ -757,8 +754,82 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
             }
             executor.timer(Duration::from_millis(250)).await;
         }
-        let t0 = Instant::now();
+        let mut t0 = Instant::now();
         for (at, action, arg) in steps {
+            // "waitpeer": waits (up to an hour) for someone in the chat; later steps count from then.
+            if action == "waitpeer" {
+                for _ in 0..14_400 {
+                    if this.update(cx, |s, _| !s.chat.peers.is_empty()).unwrap_or(false) {
+                        break;
+                    }
+                    executor.timer(Duration::from_millis(250)).await;
+                }
+                eprintln!("test: chat someone came");
+                t0 = Instant::now();
+                continue;
+            }
+            // "echo": from now on (an hour), answers each new message from someone else in the
+            // chat it came in, and downloads the files they share.
+            if action == "echo" {
+                let me = this.clone();
+                let ex = executor.clone();
+                cx.spawn(async move |cx: &mut AsyncWindowContext| {
+                    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                    let started = Instant::now();
+                    let mut first = true;
+                    while started.elapsed() < Duration::from_secs(3600) {
+                        ex.timer(Duration::from_millis(700)).await;
+                        let todo = me.update(cx, |s, _| {
+                            let room = s.chat.room.clone();
+                            let mut convs: Vec<String> = chats::chat_convs(&room).into_iter().map(|c| c.conv).collect();
+                            convs.extend(s.chat.peers.iter().filter_map(|(_, k, _)| chats::chat_dm(k)));
+                            convs.dedup();
+                            let mut out = vec![];
+                            for c in convs {
+                                for m in chats::chat_messages(&room, &c, 50) {
+                                    if seen.insert(m.id.clone()) && !m.mine && !first {
+                                        out.push((room.clone(), c.clone(), m));
+                                    }
+                                }
+                            }
+                            first = false;
+                            out
+                        });
+                        let Ok(todo) = todo else { return };
+                        for (room, conv, m) in todo {
+                            let short: String = m.text.chars().take(80).collect();
+                            let mut reply = if short.trim().is_empty() { String::new() } else { format!("> {}\nБачу, {}. Дійшло ✅", short.replace('\n', " "), m.name) };
+                            for f in &m.files {
+                                let _ = chats::chat_download(&room, &f.file_id);
+                                reply.push_str(&format!("\nКачаю `{}` ({} байт), напишу, коли дійде.", f.name, f.size));
+                            }
+                            let (r2, c2) = (room.clone(), conv.clone());
+                            let _ = std::thread::spawn(move || chats::chat_send(&r2, &c2, reply.trim(), false));
+                            // Tell when each file is here and its hash matched.
+                            for f in m.files.clone() {
+                                let (r3, c3) = (room.clone(), conv.clone());
+                                std::thread::spawn(move || {
+                                    for _ in 0..3600 {
+                                        match chats::chat_file_state(&r3, &f.file_id) {
+                                            chat::FileState::Done { .. } => {
+                                                let _ = chats::chat_send(&r3, &c3, &format!("`{}` дійшов, SHA-256 збігся.", f.name), false);
+                                                return;
+                                            }
+                                            chat::FileState::Failed { why } => {
+                                                let _ = chats::chat_send(&r3, &c3, &format!("`{}` не дійшов: {why}", f.name), false);
+                                                return;
+                                            }
+                                            _ => std::thread::sleep(Duration::from_secs(1)),
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                })
+                .detach();
+                continue;
+            }
             let wait = Duration::from_secs(at).saturating_sub(t0.elapsed());
             executor.timer(wait).await;
             eprintln!("test: chat step {action} {arg:?}");
@@ -768,7 +839,8 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                     s.send_chat(window, cx);
                 }
                 "dm" => {
-                    let key = s.chat.peers.iter().find(|(_, _, n)| *n == arg).map(|(_, k, _)| k.clone());
+                    // "*": the first person there.
+                    let key = s.chat.peers.iter().find(|(_, _, n)| *n == arg || arg == "*").map(|(_, k, _)| k.clone());
                     match key.and_then(|k| chats::chat_dm(&k)) {
                         Some(c) => s.open_conv(Some(c), window, cx),
                         None => eprintln!("test: chat no member {arg}"),
@@ -776,6 +848,15 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                 }
                 "room" => s.open_conv(None, window, cx),
                 "share" => s.share_files(arg.split('|').map(std::path::PathBuf::from).collect(), window, cx),
+                // A picture pasted (the clipboard's content built here from the file, through
+                // the same handling as Ctrl+V: the user's clipboard is never touched).
+                "pasteimg" => {
+                    let bytes = std::fs::read(&arg).unwrap_or_default();
+                    let item = ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, bytes));
+                    let paths = pasted_files(&item);
+                    eprintln!("test: chat pasted {} file(s)", paths.len());
+                    s.share_files(paths, window, cx);
+                }
                 "getfile" => {
                     let id = s.chat.msgs.iter().flat_map(|m| m.files.iter()).find(|f| f.name == arg).map(|f| f.file_id.clone());
                     match id {
@@ -816,4 +897,35 @@ fn size_text(b: u64) -> String {
     } else {
         format!("{b} B")
     }
+}
+
+/// What a paste holds as files to share: files copied in Explorer as they are; a picture (a
+/// screenshot) saved as a file first, in %LOCALAPPDATA%\Backseat\pasted (it must stay on disk
+/// while others download it).
+fn pasted_files(item: &ClipboardItem) -> Vec<std::path::PathBuf> {
+    let mut out = vec![];
+    for e in item.entries() {
+        match e {
+            ClipboardEntry::ExternalPaths(p) => out.extend(p.paths().iter().filter(|p| p.is_file()).cloned()),
+            ClipboardEntry::Image(img) => {
+                let ext = match img.format() {
+                    ImageFormat::Png => "png",
+                    ImageFormat::Jpeg => "jpg",
+                    ImageFormat::Webp => "webp",
+                    ImageFormat::Gif => "gif",
+                    ImageFormat::Bmp => "bmp",
+                    _ => "png",
+                };
+                let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Backseat").join("pasted")) else { continue };
+                let _ = std::fs::create_dir_all(&dir);
+                let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+                let path = dir.join(format!("picture-{ms}.{ext}"));
+                if std::fs::write(&path, img.bytes()).is_ok() {
+                    out.push(path);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }

@@ -240,6 +240,11 @@ impl Shell {
                 if voice_tab && core::mic_test_on(&s.core) {
                     cx.notify();
                 }
+                // Chat: a message in the chat on screen makes no sound while we are in front; new
+                // unread messages while we are not flash the taskbar button (until we come).
+                let front = window.is_window_active();
+                core::chats::set_focused(front);
+                flash_on_unread(front);
                 if !s.snap.connected {
                     return;
                 }
@@ -1097,6 +1102,27 @@ impl Shell {
             .flex_col()
             .child(div().h_12().px_4().flex().items_center().gap_3().border_b_1().border_color(rgb(color::LINE)).child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::BRIGHT)).child(header)))
             .child(div().flex_1().flex().items_center().justify_center().text_color(rgb(color::MUTED)).child(status))
+    }
+}
+
+/// Flashes the window's taskbar button (as Discord does) when there are more unread chat
+/// messages than the last time we looked and the window is not in front; Windows stops it when
+/// the window comes to the front. STREAMER_APP_TEST_GPUI: logged instead (a test never flashes).
+fn flash_on_unread(front: bool) {
+    static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let total: u32 = core::chats::chat_unread_rooms().values().sum();
+    let before = LAST.swap(total, Ordering::Relaxed);
+    if front || total <= before {
+        return;
+    }
+    if std::env::var_os("STREAMER_APP_TEST_GPUI").is_some() {
+        eprintln!("test: chat would flash the taskbar ({total} unread)");
+        return;
+    }
+    use windows::Win32::UI::WindowsAndMessaging::{FlashWindowEx, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY};
+    let info = FLASHWINFO { cbSize: std::mem::size_of::<FLASHWINFO>() as u32, hwnd: hwnd(), dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG, uCount: 0, dwTimeout: 0 };
+    unsafe {
+        let _ = FlashWindowEx(&info);
     }
 }
 
