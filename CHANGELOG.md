@@ -2,6 +2,18 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.3.0-beta.2
+
+- **A stream's sound keeps a reserve for a network that holds packets**, as voice does: it grows to the holds seen lately (up to 0.2 s) and comes back down when they stop. The picture waits as long, so sound and picture stay together. In our test with a hold of 0.15 s every 9 s, the sound ran out 0 times after the first two holds (3 times before). The sound then comes at most about 0.26 s late; a hold longer than the reserve is one gap, and what piled up behind it is skipped.
+- **A quality change no longer freezes the stream** for everyone now and then.
+- **Fewer hole punches for chat**: at most one a minute, and a chat link that cannot open tries again later and later (up to 5 minutes), instead of every 20 s once per shared room. Punching is heavy for routers on the way.
+- **Files are held back while you watch too**, not only while you stream or talk, and to 512 KB/s when your upload limit is not set: they no longer crowd out the stream on the same path.
+- A message in a room's chat has a sound of its own (different from a private one), and it now plays when another program is in front.
+- The "full speed" button leaves once a file is sent; the sender sees the progress.
+- A file in your own message is no longer squeezed to a letter's width; its buttons are on a line of their own.
+- The bar under the player stays on one line (the stats button is an icon).
+- The chat is lighter: a file's progress no longer rereads the whole chat, messages are not parsed again at every redraw, and pictures leave memory when you open another chat.
+
 ## 0.3.0-beta.1
 
 Chat, and a new window. Both sides need this version to chat.

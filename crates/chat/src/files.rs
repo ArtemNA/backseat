@@ -90,7 +90,9 @@ pub struct Files {
     /// Bytes a second each upload may send (0: as fast as the channel takes them).
     rate: Arc<AtomicU64>,
     downs: Mutex<HashMap<String, Down>>,
-    ups: Mutex<HashMap<u64, Up>>,
+    /// Uploads asked for, until they end (removed then: they stayed for good, review
+    /// 2026-12-01).
+    ups: Arc<Mutex<HashMap<u64, Up>>>,
     /// While streaming or in voice: all our uploads together, and each download, at most this
     /// many bytes a second (0: no limit). Set by the app (`set_file_caps`).
     caps: Arc<Mutex<(u64, u64)>>,
@@ -411,7 +413,7 @@ impl Engine {
             let limited = own > 0 || r > 0;
             ([own, r, b].into_iter().filter(|x| *x > 0).min().unwrap_or(0), limited)
         };
-        let ups_live = self.files.ups_live.clone();
+        let (ups_live, ups) = (self.files.ups_live.clone(), self.files.ups.clone());
         eprintln!("chat: sending file {} to {peer} from byte {offset}", &file_id[..8.min(file_id.len())]);
         std::thread::Builder::new()
             .name("chat-upload".into())
@@ -423,6 +425,15 @@ impl Engine {
                     r
                 }, &stop, &|sent| events(Event::Upload { file_id: file_id.clone(), peer, sent, size: l.size }));
                 ups_live.fetch_sub(1, Ordering::SeqCst);
+                // Over: no longer held under a limit (the "full speed" button stayed on a file
+                // already sent, 2026-12-01).
+                limited.store(false, Ordering::SeqCst);
+                {
+                    let mut u = ups.lock().unwrap();
+                    if u.get(&xfer).is_some_and(|x| Arc::ptr_eq(&x.stop, &stop)) {
+                        u.remove(&xfer);
+                    }
+                }
                 eprintln!("chat: file {} to {peer}: {} of {} bytes sent", &file_id[..8.min(file_id.len())], sent, l.size);
             })
             .ok();
@@ -822,7 +833,12 @@ mod tests {
         let free = timed(&p, mb, |_| {});
         // The sender's limit (streaming): 2 MB/s for 1 MB, about 0.5 s.
         p.e[0].set_file_caps(2 * mb as u64, 0);
-        let up = timed(&p, mb, |_| {});
+        let sent = std::cell::RefCell::new(String::new());
+        let up = timed(&p, mb, |id| *sent.borrow_mut() = id.to_string());
+        // Sent: no longer held under the limit (the "full speed" button went with it).
+        let sent = sent.into_inner();
+        assert!(p.pump(|| !p.e[0].upload_limited(&sent), || {}), "still limited after it was sent");
+        assert!(p.pump(|| p.e[0].files.ups.lock().unwrap().is_empty(), || {}), "a finished upload is kept");
         // The taker's limit (watching): 1 MB/s, about 1 s.
         p.e[0].set_file_caps(0, 0);
         p.e[1].set_file_caps(0, mb as u64);

@@ -15,6 +15,14 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// Bumped on every change the UI shows (a message, a delivery, someone proving who they are).
 static GEN: AtomicU64 = AtomicU64::new(0);
+/// Bumped by a file's progress only (an upload's or download's bytes): the chat on screen
+/// then reads its files' states again, not all its messages (each piece of a transfer reread
+/// up to 300 messages on the window's thread, review 2026-12-01).
+static FILE_GEN: AtomicU64 = AtomicU64::new(0);
+
+pub fn chat_file_gen() -> u64 {
+    FILE_GEN.load(Ordering::SeqCst)
+}
 /// The app's window is in front (set by the app): a message in the chat on screen then makes
 /// no sound.
 static FOCUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -188,6 +196,8 @@ fn start_ticker() {
 }
 
 fn on_event(room: &str, my: &str, engine: &Weak<Engine>, e: Event) {
+    // STREAMER_DEBUG_FILE_GEN_ALL: a file's progress rereads everything (the spoiled variant).
+    let progress = matches!(e, Event::Upload { .. } | Event::File { .. }) && std::env::var_os("STREAMER_DEBUG_FILE_GEN_ALL").is_none();
     let mut st = state().lock().unwrap();
     match e {
         Event::Message { msg, live } => {
@@ -220,7 +230,11 @@ fn on_event(room: &str, my: &str, engine: &Weak<Engine>, e: Event) {
                 let mut last = LAST_DING.lock().unwrap();
                 if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2)) {
                     *last = Some(std::time::Instant::now());
-                    media::sounds::play(media::sounds::Cue::Message);
+                    // A private message and one in a room's chat sound different (2026-12-01).
+                    // STREAMER_DEBUG_ONE_MESSAGE_SOUND: the same sound (the spoiled variant).
+                    let room_cue = !dm && std::env::var_os("STREAMER_DEBUG_ONE_MESSAGE_SOUND").is_none();
+                    eprintln!("chat: sound for a {} message", if room_cue { "room" } else { "private" });
+                    media::sounds::play(if room_cue { media::sounds::Cue::RoomMessage } else { media::sounds::Cue::Message });
                 }
             }
         }
@@ -233,7 +247,11 @@ fn on_event(room: &str, my: &str, engine: &Weak<Engine>, e: Event) {
         Event::Delivered { .. } | Event::PeerGone { .. } | Event::File { .. } => {}
     }
     drop(st);
-    GEN.fetch_add(1, Ordering::SeqCst);
+    if progress {
+        FILE_GEN.fetch_add(1, Ordering::SeqCst);
+    } else {
+        GEN.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 pub fn chat_gen() -> u64 {
@@ -508,21 +526,28 @@ pub fn set_caps(up: u64, down: u64) {
     GEN.fetch_add(1, Ordering::SeqCst);
 }
 
-/// The limits for the state the app is in: streaming (`live_up_mbit`: what the stream sends)
-/// or in voice holds uploads to a quarter of the upload left over (the settings' upload limit
-/// less the stream; at least 256 KB/s), or to 1 MB/s with no limit set; watching or in voice
-/// holds each download to 2 MB/s. `full`: no limits (the setting).
+/// The limits for the state the app is in: streaming (`live_up_mbit`: what the stream sends),
+/// watching or in voice holds uploads to a quarter of the upload left over (the settings'
+/// upload limit less the stream; at least 256 KB/s), or to 512 KB/s with no limit set;
+/// watching or in voice holds each download to 2 MB/s. `full`: no limits (the setting).
+/// Watching held uploads too since 2026-12-01: a viewer's file to the streamer went as fast as
+/// it could, over the same path as the stream's repair requests and the voice (review).
 pub fn file_caps(live_up_mbit: Option<f64>, watching: bool, voice: bool, upload_limit_mbit: f64, full: bool) -> (u64, u64) {
     const MB: u64 = 1024 * 1024;
     if full {
         return (0, 0);
     }
-    let up = if live_up_mbit.is_some() || voice {
+    // STREAMER_DEBUG_OLD_FILE_CAPS: watching does not hold uploads, 1 MB/s with no limit set
+    // (0.3.0-beta.1, the spoiled variant).
+    let old = std::env::var_os("STREAMER_DEBUG_OLD_FILE_CAPS").is_some();
+    let up = if live_up_mbit.is_some() || voice || (watching && !old) {
         if upload_limit_mbit > 0.0 {
             let spare = (upload_limit_mbit - live_up_mbit.unwrap_or(0.0) - 0.1).max(0.0);
             ((spare * 125_000.0 * 0.25) as u64).max(256 * 1024)
-        } else {
+        } else if old {
             MB
+        } else {
+            MB / 2
         }
     } else {
         0
@@ -549,12 +574,13 @@ mod caps_tests {
     fn limits_follow_what_the_app_does() {
         let mb = 1024 * 1024;
         assert_eq!(file_caps(None, false, false, 0.0, false), (0, 0), "nothing going on");
-        assert_eq!(file_caps(Some(8.0), false, false, 0.0, false), (mb, 0), "live, no upload limit known");
+        assert_eq!(file_caps(Some(8.0), false, false, 0.0, false), (mb / 2, 0), "live, no upload limit known");
         // 40 Mbit/s upload, 8 for the stream: a quarter of 31.9 Mbit/s, about 1 MB/s.
         assert_eq!(file_caps(Some(8.0), false, false, 40.0, false).0, 996_875);
         assert_eq!(file_caps(Some(15.0), false, false, 16.0, false).0, 256 * 1024, "at least 256 KB/s");
-        assert_eq!(file_caps(None, true, false, 0.0, false), (0, 2 * mb), "watching");
-        assert_eq!(file_caps(None, false, true, 0.0, false), (mb, 2 * mb), "in voice: both");
+        assert_eq!(file_caps(None, true, false, 0.0, false), (mb / 2, 2 * mb), "watching: uploads held too");
+        assert_eq!(file_caps(None, true, false, 40.0, false).0, 1_246_875, "watching, 40 Mbit/s upload: a quarter");
+        assert_eq!(file_caps(None, false, true, 0.0, false), (mb / 2, 2 * mb), "in voice: both");
         assert_eq!(file_caps(Some(8.0), true, true, 40.0, true), (0, 0), "full speed set");
     }
 }

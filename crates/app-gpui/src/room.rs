@@ -454,22 +454,26 @@ impl Shell {
                     .when(popped, |d| d.child(div().absolute().inset_0().px_4().flex().items_center().justify_center().text_center().child(tf("tile.popped", &[("name", &p.name)])))),
             )
             .child(
+                // One line, never wrapped (a second line under the player looked broken,
+                // 2026-12-01): the numbers give way first (cut short), then the lists narrow;
+                // the stats button is an icon. STREAMER_DEBUG_BAR_WRAPS: the old wrapping bar.
                 div()
                     .flex()
-                    .flex_wrap()
+                    .when(std::env::var_os("STREAMER_DEBUG_BAR_WRAPS").is_some(), |d| d.flex_wrap())
                     .items_center()
                     .gap_1p5()
                     .px_2p5()
                     .py_2()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(p.name.clone()))
+                    .overflow_hidden()
+                    .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(p.name.clone()))
                     .children(crate::link_badge(format!("watch-link-{id}"), w.link))
-                    .child(div().flex_1().text_xs().whitespace_nowrap().text_color(rgb(if throttled { 0xf0b232 } else { color::muted() })).child(stat))
-                    .when_some(tile, |d, t| d.child(div().w(px(150.)).cursor_pointer().child(Select::new(&t.mode).small())).child(div().w(px(110.)).cursor_pointer().child(Select::new(&t.kbit).small())))
+                    .child(div().flex_1().min_w_0().truncate().text_xs().whitespace_nowrap().text_color(rgb(if throttled { 0xf0b232 } else { color::muted() })).child(stat))
+                    .when_some(tile, |d, t| d.child(div().id(SharedString::from(format!("bar-mode-{id}"))).flex_shrink(1.).min_w(px(96.)).w(px(140.)).cursor_pointer().child(Select::new(&t.mode).small())).child(div().flex_shrink(1.).min_w(px(84.)).w(px(110.)).cursor_pointer().child(Select::new(&t.kbit).small())))
                     .child(Button::new(SharedString::from(format!("mute-{id}"))).cursor_pointer().small().icon(Icon::default().path(if w.muted { "icons/volume-x.svg" } else { "icons/volume-2.svg" })).tooltip(t(if w.muted { "tile.unmute" } else { "tile.mute" })).on_click(cx.listener(move |s, _, _, cx| {
                         let _ = core::set_muted(&s.core, id, !w.muted);
                         s.tick(cx);
                     })))
-                    .child(Button::new(SharedString::from(format!("stats-{id}"))).cursor_pointer().small().label(t("tile.stats")).when(w.overlay, |b| b.primary()).on_click(act(if w.overlay { "no_overlay" } else { "overlay" })))
+                    .child(Button::new(SharedString::from(format!("stats-{id}"))).cursor_pointer().small().icon(Icon::default().path("icons/activity.svg")).tooltip(t("tile.stats")).when(w.overlay, |b| b.primary()).on_click(act(if w.overlay { "no_overlay" } else { "overlay" })))
                     .child(Button::new(SharedString::from(format!("pop-{id}"))).cursor_pointer().small().icon(Icon::default().path(if w.embedded { "icons/square-arrow-out-up-right.svg" } else { "icons/picture-in-picture.svg" })).tooltip(t(if w.embedded { "tile.popout" } else { "tile.popin" })).on_click(act(if w.embedded { "pop_out" } else { "pop_in" })))
                     .child(Button::new(SharedString::from(format!("fs-{id}"))).cursor_pointer().small().icon(Icon::default().path("icons/maximize.svg")).tooltip(t("tile.fullscreen")).on_click(act("toggle_fullscreen")))
                     .child(Button::new(SharedString::from(format!("stop-{id}"))).cursor_pointer().danger().small().label(t("card.stop")).on_click(cx.listener(move |s, _, _, cx| s.stop_watch(id, cx)))),

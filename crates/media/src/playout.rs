@@ -39,6 +39,59 @@ pub const LEAD_MS: u64 = 10;
 /// The queue's name in the viewer's pipeline.
 const NAME: &str = "swait";
 
+/// The wait in hand grows up to this for a network that holds sound back often (a Wi-Fi
+/// upload: holds of 45-230 ms several times a minute, 2026-12-01, a crackle at each), and
+/// comes back to `TARGET_MS` once such holds stop for `RESERVE_WINDOW`. The user's limit: up
+/// to 0.1-0.2 s later sound in bad moments.
+pub const RESERVE_CAP_MS: u64 = 200;
+/// Sound that stopped coming for longer than this was held on the way (pieces are 10-20 ms).
+const HOLD_MS: u64 = 40;
+const RESERVE_WINDOW: Duration = Duration::from_secs(120);
+
+/// How far over the wait kept the wait may go before it is played out faster. 100 ms on top of
+/// a 200 ms reserve kept the sound 0.2-0.3 s late, 0.44 s at peaks (stream-drift-gate with
+/// holds, 2026-12-01; the user's limit: 0.1-0.2 s). STREAMER_DEBUG_STREAM_LOOSE: 100 ms, no cut
+/// after a gap, 5-10 % faster (the spoiled variant).
+fn loose() -> bool {
+    static L: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *L.get_or_init(|| std::env::var_os("STREAMER_DEBUG_STREAM_LOOSE").is_some())
+}
+
+fn over_ms() -> u64 {
+    if loose() { 100 } else { 50 }
+}
+
+/// A backlog arriving this soon after the queue ran dry (a hold longer than the reserve) is cut
+/// down to the reserve at once: the gap was heard anyway, and played out faster it kept the
+/// sound up to 0.44 s late for seconds.
+const AFTER_GAP: Duration = Duration::from_secs(1);
+
+/// The wait to keep in hand, from the holds seen on the way (as the voice's cushion): the
+/// second longest of the last `RESERVE_WINDOW` (one odd hold does not raise it; two do) and
+/// 20 ms, between the configured target and `RESERVE_CAP_MS`.
+#[derive(Debug, Default)]
+pub struct Reserve {
+    holds: std::collections::VecDeque<(std::time::Instant, u64)>,
+}
+
+impl Reserve {
+    /// Sound came after `gap_ms` with none: a hold on the way, when long enough.
+    pub fn note_gap(&mut self, gap_ms: u64, now: std::time::Instant) {
+        if gap_ms > HOLD_MS {
+            self.holds.push_back((now, gap_ms));
+        }
+    }
+
+    pub fn target(&mut self, base: u64, now: std::time::Instant) -> u64 {
+        while self.holds.front().is_some_and(|(t, _)| now.duration_since(*t) > RESERVE_WINDOW) {
+            self.holds.pop_front();
+        }
+        let mut v: Vec<u64> = self.holds.iter().map(|h| h.1).collect();
+        v.sort_unstable_by(|a, b| b.cmp(a));
+        v.get(1).map_or(base, |h| (h + 20).clamp(base, RESERVE_CAP_MS.max(base)))
+    }
+}
+
 /// Plays a piece `remove` frames shorter, the pitch kept: the piece's sound is joined to itself
 /// `remove` frames later, at the place in it where the two match best, over `2 * remove`
 /// frames (one step of WSOLA). `data` is interleaved S16 with `channels`; returns the shorter
@@ -99,6 +152,12 @@ impl Policy {
         Self { target, high, cutting_to: None, least: u64::MAX, since: None }
     }
 
+    /// A new wait to keep (`Reserve`); the most it may reach stays at least `OVER_MS` over it.
+    pub fn set_target(&mut self, target: u64, base_high: u64) {
+        self.target = target;
+        self.high = base_high.max(target + over_ms());
+    }
+
     /// Whether to drop the piece now leaving, with `level_ms` waiting behind it, at `now`. A
     /// cut takes every piece until the wait is down to its mark, in one go (the queue gives them
     /// back to back while they are dropped: one cut, not many).
@@ -152,7 +211,9 @@ pub fn on() -> bool {
 
 /// The queue the stream's sound waits in before the speakers; `pipeline` gives the clock it is
 /// stamped by. Put it after the decoder (S16 interleaved), before the volume.
-pub fn wait_queue(pipeline: &gst::Pipeline) -> gst::Element {
+/// `video_wait`: set to how much more than the target the sound keeps in hand (ms), for the
+/// picture to wait as much.
+pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::AtomicU64>) -> gst::Element {
     let q = gst::ElementFactory::make("queue")
         .name(NAME)
         .property("max-size-time", 2_000_000_000u64)
@@ -171,6 +232,21 @@ pub fn wait_queue(pipeline: &gst::Pipeline) -> gst::Element {
     let out = q.static_pad("src").unwrap();
     let (pw, qw) = (pipeline.downgrade(), q.downgrade());
     let policy = Mutex::new(Policy::new(target, high));
+    // Holds on the way: sound reaching the queue after a while with none. The wait in hand
+    // follows them (`Reserve`). STREAMER_DEBUG_STREAM_FIXED_RESERVE: it stays at the target
+    // (the 0.3.0-beta.1 way, the spoiled variant).
+    let reserve = Arc::new(Mutex::new(Reserve::default()));
+    let fixed = std::env::var_os("STREAMER_DEBUG_STREAM_FIXED_RESERVE").is_some();
+    if !fixed {
+        let (r, last_in) = (reserve.clone(), Mutex::new(None::<std::time::Instant>));
+        q.static_pad("sink").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            let now = std::time::Instant::now();
+            if let Some(prev) = last_in.lock().unwrap().replace(now) {
+                r.lock().unwrap().note_gap(now.duration_since(prev).as_millis() as u64, now);
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
     let no_cut = std::env::var_os("STREAMER_DEBUG_STREAM_NO_CUT").is_some();
     let cut_only = std::env::var_os("STREAMER_DEBUG_STREAM_CUT_ONLY").is_some();
     // The last frame let through (per channel) and whether the next one fades in from it.
@@ -183,6 +259,14 @@ pub fn wait_queue(pipeline: &gst::Pipeline) -> gst::Element {
     // ... and how far the stamps ran ahead of the clock at most (ms): the sound's delay past the
     // queue, which must not grow either.
     let minute = Arc::new(Mutex::new((u64::MAX, 0u64, 0u32, 0u64, false, 0i64, 0u64)));
+    // Over the minute: times the queue ran dry (a gap heard), and the wait kept now.
+    let dry = Arc::new(Mutex::new((0u32, target)));
+    // When the queue last ran dry (see AFTER_GAP).
+    let last_gap = Arc::new(Mutex::new(None::<std::time::Instant>));
+    let last_gap2 = last_gap.clone();
+    // Cutting a backlog after a gap, until the wait is down to the wait kept.
+    let hard_cut = Mutex::new(false);
+    let d2 = dry.clone();
     let m2 = minute.clone();
     out.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
         let Some(p) = pw.upgrade() else { return gst::PadProbeReturn::Ok };
@@ -196,14 +280,37 @@ pub fn wait_queue(pipeline: &gst::Pipeline) -> gst::Element {
             .upgrade()
             .map(|q| (q.property::<u64>("current-level-time") / 1_000_000).min(q.property::<u32>("current-level-buffers") as u64 * piece))
             .unwrap_or(0);
+        let keep = if fixed { target } else { reserve.lock().unwrap().target(target, std::time::Instant::now()) };
+        let after_gap = !loose() && last_gap.lock().unwrap().is_some_and(|t| t.elapsed() < AFTER_GAP);
+        video_wait.store(keep.saturating_sub(target), std::sync::atomic::Ordering::Relaxed);
         // STREAMER_DEBUG_STREAM_NO_CUT: nothing is cut (the spoiled variant: the wait grows).
-        let cut = !no_cut && policy.lock().unwrap().cut(level, std::time::Instant::now());
+        let cut = !no_cut && {
+            let mut pol = policy.lock().unwrap();
+            pol.set_target(keep, high);
+            pol.cut(level, std::time::Instant::now())
+        };
+        // Just after a gap, a backlog over the most allowed is cut, not played out faster: in one
+        // go, down to the wait kept (as the backlog came in, every other piece was cut: 11 cuts
+        // in 10 s, each a join heard).
+        let cut_now = {
+            let mut h = hard_cut.lock().unwrap();
+            if cut && after_gap && level > keep + over_ms() {
+                *h = true;
+            }
+            if !cut || level <= keep {
+                *h = false;
+            }
+            *h
+        };
         {
             let mut m = m2.lock().unwrap();
-            m.0 = m.0.min(level);
-            m.1 = m.1.max(level);
             // Cuts only (playing faster is counted where it is done).
-            let hard = cut && (level > HARD_MS || cut_only);
+            let hard = cut && (level > HARD_MS || cut_only || cut_now);
+            // The wait of what is played (a piece cut never waits before the speakers).
+            if !hard {
+                m.0 = m.0.min(level);
+                m.1 = m.1.max(level);
+            }
             if hard {
                 if !m.4 {
                     m.2 += 1;
@@ -221,14 +328,25 @@ pub fn wait_queue(pipeline: &gst::Pipeline) -> gst::Element {
         let mut j = join.lock().unwrap();
         // Under HARD_MS the surplus is played out a little faster (5 %, 10 % for a bigger one)
         // instead of cut: nothing goes missing. STREAMER_DEBUG_STREAM_CUT_ONLY: cuts as before.
-        let faster = cut && s16 && level <= HARD_MS && !cut_only;
+        let faster = cut && s16 && level <= HARD_MS && !cut_only && !cut_now;
         if cut && !faster {
             j.1 = true;
             return gst::PadProbeReturn::Drop;
         }
         if faster {
             let frames = b.size() as u64 / 2 / channels as u64;
-            let remove = (frames * if level > TARGET_MS + 100 { 10 } else { 5 } / 100) as usize;
+            // Over the most allowed: 10 % (15 % 50 ms further on); a standing surplus under it: 5 %.
+            // (15 % is near the most `shorten` takes from a 10 ms piece.)
+            let pct = if loose() {
+                if level > TARGET_MS + 100 { 10 } else { 5 }
+            } else if level > keep + 2 * over_ms() {
+                15
+            } else if level > keep + over_ms() {
+                10
+            } else {
+                5
+            };
+            let remove = (frames * pct / 100) as usize;
             let shorter = b.map_readable().ok().and_then(|m| shorten(m.as_slice(), channels, remove));
             if let Some(v) = shorter {
                 let (pts, flags) = (b.pts(), b.flags());
@@ -269,10 +387,22 @@ pub fn wait_queue(pipeline: &gst::Pipeline) -> gst::Element {
         }
         let dur = b.duration().unwrap_or(gst::ClockTime::from_mseconds(piece));
         let mut e = end.lock().unwrap();
+        // After running dry the run starts again later by what the wait lacks of the wait to
+        // keep: the queue fills up to it meanwhile (the gap is there anyway, only longer), so
+        // the next hold as long finds sound in hand.
         let (pts, restart) = match *e {
             Some(at) if now <= at + gst::ClockTime::from_mseconds(RESTART_MS) => (at, false),
-            _ => (now, true),
+            Some(_) => (now + gst::ClockTime::from_mseconds(keep.saturating_sub(level + piece)), true),
+            None => (now, true),
         };
+        {
+            let mut d = d2.lock().unwrap();
+            if restart && e.is_some() {
+                d.0 += 1;
+                *last_gap2.lock().unwrap() = Some(std::time::Instant::now());
+            }
+            d.1 = keep;
+        }
         *e = Some(pts + dur);
         // A break only where the run starts again (the speakers and a resampler realign at once
         // there, not a second later); the network's own breaks are gone with its timestamps.
@@ -308,9 +438,13 @@ pub fn wait_queue(pipeline: &gst::Pipeline) -> gst::Element {
                 return;
             }
             let mut m = minute.lock().unwrap();
+            let (runs_dry, keep) = {
+                let mut d = dry.lock().unwrap();
+                (std::mem::take(&mut d.0), d.1)
+            };
             if m.0 != u64::MAX {
                 eprintln!(
-                    "viewer: stream sound waited {}..{} ms before the speakers over the last {period} s, {} cuts ({} ms of sound), {} ms caught up by playing faster, stamps ahead of the clock by up to {} ms",
+                    "viewer: stream sound waited {}..{} ms before the speakers over the last {period} s, {} cuts ({} ms of sound), {} ms caught up by playing faster, stamps ahead of the clock by up to {} ms, ran dry {runs_dry} times, keeps {keep} ms",
                     if m.0 == u64::MAX { 0 } else { m.0 },
                     m.1,
                     m.2,
@@ -322,7 +456,7 @@ pub fn wait_queue(pipeline: &gst::Pipeline) -> gst::Element {
             *m = (u64::MAX, 0, 0, 0, m.4, 0, 0);
         }
     });
-    eprintln!("viewer: stream sound waits before the speakers (keeps {target} ms, cuts over {high} ms)");
+    eprintln!("viewer: stream sound waits before the speakers (keeps {target}..{} ms as the network holds it back, cuts over {high} ms)", if fixed { target } else { RESERVE_CAP_MS.max(target) });
     q
 }
 
@@ -353,6 +487,39 @@ mod tests {
         let (a, b) = (step(&samples(&d)), step(&samples(&out)));
         assert!(b as f32 <= a as f32 * 1.2, "steps {a} -> {b}");
         assert!(shorten(&d[..40 * 4], 2, 24).is_none(), "too short to take from");
+    }
+
+    /// One hold does not raise the wait kept; two do (the second longest + 20 ms, at most the
+    /// cap); they are forgotten after the window.
+    #[test]
+    fn reserve_follows_holds() {
+        let t = Instant::now();
+        let mut r = Reserve::default();
+        r.note_gap(20, t);
+        assert_eq!(r.target(20, t), 20, "a piece's spacing is no hold");
+        r.note_gap(150, t);
+        assert_eq!(r.target(20, t), 20, "one hold: not yet");
+        r.note_gap(120, t + Duration::from_secs(10));
+        assert_eq!(r.target(20, t + Duration::from_secs(10)), 140);
+        r.note_gap(400, t + Duration::from_secs(20));
+        assert_eq!(r.target(20, t + Duration::from_secs(20)), 170, "second longest: 150");
+        r.note_gap(390, t + Duration::from_secs(21));
+        assert_eq!(r.target(20, t + Duration::from_secs(21)), RESERVE_CAP_MS);
+        assert_eq!(r.target(20, t + Duration::from_secs(200)), 20, "forgotten after the window");
+    }
+
+    /// A standing 119 ms with the target set again before every piece (as the queue does):
+    /// trimmed within a window and a bit.
+    #[test]
+    fn standing_wait_with_target_set_each_piece() {
+        let t = Instant::now();
+        let mut p = Policy::new(20, 200);
+        let mut cut = false;
+        for i in 0..700u64 {
+            p.set_target(20, 200);
+            cut |= p.cut(119, t + Duration::from_millis(i * 10));
+        }
+        assert!(cut);
     }
 
     /// Over HIGH: cut down to TARGET in one go.

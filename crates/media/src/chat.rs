@@ -65,6 +65,44 @@ impl Link {
     fn stop(&self) {
         let _ = self.pipeline.set_state(gst::State::Null);
     }
+
+    /// Lets go of its data channels: a channel's own "on-open" handler holds the hooks that
+    /// hold the channel, so a closed link's channels (and their transport) were never freed
+    /// (review 2026-12-01).
+    fn forget(&self) {
+        self.chat.lock().unwrap().take();
+        self.files.lock().unwrap().take();
+    }
+}
+
+/// Chat holes punched in this process (all rooms), with when: punching is costly for the
+/// routers on the way (256 sockets on one side, up to 3000 probes from the other), and every
+/// room shared with a person has a chat link of its own. A link that broke on a lossy network
+/// punched again each time, once per room (2026-12-01). At most one chat punch a minute here;
+/// the voice and the stream punch as before. STREAMER_DEBUG_CHAT_PUNCH_ANY: no such limit
+/// (the spoiled variant).
+static CHAT_PUNCHED: Mutex<Option<Instant>> = Mutex::new(None);
+const CHAT_PUNCH_EVERY: Duration = Duration::from_secs(60);
+
+/// How long to wait before the next chat punch (zero: now, and it is taken).
+fn chat_punch_wait(now: Instant, last: &mut Option<Instant>, every: Duration) -> Duration {
+    match *last {
+        Some(t) if now.duration_since(t) < every => every - now.duration_since(t),
+        _ => {
+            *last = Some(now);
+            Duration::ZERO
+        }
+    }
+}
+
+/// The wait before making a link anew after `tries` links in a row did not open: none for the
+/// first, then 15 s doubling up to 5 minutes (a link that cannot open was made anew every 20 s
+/// for good, a new connection each time).
+fn retry_wait(tries: u32) -> Duration {
+    if tries <= 1 {
+        return Duration::ZERO;
+    }
+    Duration::from_secs((15u64 << (tries - 2).min(5)).min(300))
 }
 
 type OnText = Arc<dyn Fn(PeerId, String) + Send + Sync>;
@@ -90,6 +128,8 @@ pub struct ChatLinks {
     on_data: Arc<Mutex<Option<OnData>>>,
     stopped: AtomicBool,
     me_weak: std::sync::OnceLock<Weak<ChatLinks>>,
+    /// Links with a member in a row that did not open (reset when one was up): `retry_wait`.
+    tries: Mutex<HashMap<PeerId, u32>>,
 }
 
 /// Tests only: STREAMER_DEBUG_CHAT_KILL_AT=<s>: that many seconds after the links started,
@@ -114,7 +154,7 @@ fn no_reconnect() -> bool {
 impl ChatLinks {
     pub fn new(me: PeerId, ice: IceConfig, puncher: Arc<Puncher>, out: impl Fn(PeerId) -> Arc<dyn Outbox> + Send + Sync + 'static) -> Arc<Self> {
         let _ = epoch();
-        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), on_data: Arc::default(), stopped: AtomicBool::new(false), me_weak: Default::default() });
+        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), on_data: Arc::default(), stopped: AtomicBool::new(false), me_weak: Default::default(), tries: Mutex::default() });
         let _ = c.me_weak.set(Arc::downgrade(&c));
         // The other side started punching for our link (its failure came first): join in.
         let weak = Arc::downgrade(&c);
@@ -441,8 +481,48 @@ impl ChatLinks {
                 return;
             }
             let current = |c: &ChatLinks| c.links.lock().unwrap().get(&id).is_some_and(|l| l.webrtc == w);
+            // A link that never opened: waits longer each time in a row.
+            let tries = {
+                let mut t = c.tries.lock().unwrap();
+                let n = t.entry(id).or_default();
+                *n = if was_up { 0 } else { *n + 1 };
+                *n
+            };
+            let wait = retry_wait(tries);
+            if !wait.is_zero() {
+                eprintln!("chat: link with {id} did not open {tries} times in a row; next try in {} s", wait.as_secs());
+                drop(c);
+                let until = Instant::now() + wait;
+                while Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(500));
+                    let Some(c) = me.upgrade() else { return };
+                    if !current(&c) || c.stopped.load(Ordering::SeqCst) {
+                        return;
+                    }
+                }
+            }
+            let Some(c) = me.upgrade() else { return };
             let punch = !was_up && std::env::var_os("STREAMER_DEBUG_PUNCH_OFF").is_none();
             if punch {
+                // One chat punch a minute in the whole process (see CHAT_PUNCHED).
+                if std::env::var_os("STREAMER_DEBUG_CHAT_PUNCH_ANY").is_none() {
+                    drop(c);
+                    loop {
+                        let w = chat_punch_wait(Instant::now(), &mut CHAT_PUNCHED.lock().unwrap(), CHAT_PUNCH_EVERY);
+                        if w.is_zero() {
+                            break;
+                        }
+                        eprintln!("chat: another chat hole was punched lately; punching for {id} in {} s", w.as_secs());
+                        std::thread::sleep(w.min(Duration::from_secs(5)));
+                        let Some(c) = me.upgrade() else { return };
+                        if !current(&c) || c.stopped.load(Ordering::SeqCst) {
+                            return;
+                        }
+                    }
+                } else {
+                    drop(c);
+                }
+                let Some(c) = me.upgrade() else { return };
                 let puncher = c.puncher.clone();
                 let started = Instant::now();
                 drop(c);
@@ -507,6 +587,7 @@ impl ChatLinks {
         if let Some(l) = l {
             l.stop();
             self.closed(id, &l);
+            l.forget();
             eprintln!("chat: link with {id} closed");
         }
     }
@@ -521,6 +602,7 @@ impl ChatLinks {
             self.out(id).send("bye", "");
             l.stop();
             self.closed(id, &l);
+            l.forget();
         }
     }
 }
@@ -529,6 +611,7 @@ impl Drop for ChatLinks {
     fn drop(&mut self) {
         for (_, l) in self.links.get_mut().unwrap().drain() {
             l.stop();
+            l.forget();
         }
     }
 }
@@ -599,5 +682,30 @@ impl Hooks {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One chat punch a minute: the second asks to wait out the rest of the minute; after it,
+    /// it may go.
+    #[test]
+    fn chat_punches_spaced() {
+        let t = Instant::now();
+        let mut last = None;
+        let every = Duration::from_secs(60);
+        assert_eq!(chat_punch_wait(t, &mut last, every), Duration::ZERO);
+        assert_eq!(chat_punch_wait(t + Duration::from_secs(20), &mut last, every), Duration::from_secs(40));
+        assert_eq!(chat_punch_wait(t + Duration::from_secs(61), &mut last, every), Duration::ZERO);
+        assert_eq!(last, Some(t + Duration::from_secs(61)));
+    }
+
+    /// A link that keeps not opening waits longer each time, at most 5 minutes.
+    #[test]
+    fn retries_back_off() {
+        let w: Vec<u64> = (1..=9).map(|n| retry_wait(n).as_secs()).collect();
+        assert_eq!(w, vec![0, 15, 30, 60, 120, 240, 300, 300, 300]);
     }
 }

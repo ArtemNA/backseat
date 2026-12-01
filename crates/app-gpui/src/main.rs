@@ -276,14 +276,14 @@ impl Shell {
                 }
                 // Chat: a message in the chat on screen makes no sound while we are in front; new
                 // unread messages while we are not flash the taskbar button (until we come).
-                let front = window.is_window_active();
+                let front = in_front(window.is_window_active());
                 core::chats::set_focused(front);
                 flash_on_unread(front);
                 if !s.snap.connected {
                     return;
                 }
                 // A chat message (or delivery) shows within a moment, not at the next second.
-                if core::chats::chat_gen() != s.chat_seen() {
+                if core::chats::chat_gen() != s.chat_seen() || core::chats::chat_file_gen() != s.chat_file_seen() {
                     cx.notify();
                 }
                 let v = core::voice_view(&s.core);
@@ -1306,7 +1306,7 @@ impl Render for Shell {
 
 // Icons (lucide): gpui-kit's default set for its components, plus the few this app uses that
 // the default set leaves out. Only these are in the exe, not the whole catalog.
-gpui_kit::assets::icon_assets!(ExtraIcons, [UserPlus, LogOut, Volume2, VolumeX, SquareArrowOutUpRight, PictureInPicture, Maximize, Plus, Settings, Monitor, Mic, MicOff, Headphones, HeadphoneOff, PhoneOff, Zap, Link2, MessageSquare, Send, AtSign, Play, Paperclip, File, Image, Users, SlidersHorizontal, MonitorOff]);
+gpui_kit::assets::icon_assets!(ExtraIcons, [UserPlus, LogOut, Volume2, VolumeX, SquareArrowOutUpRight, PictureInPicture, Maximize, Plus, Settings, Monitor, Mic, MicOff, Headphones, HeadphoneOff, PhoneOff, Zap, Link2, MessageSquare, Send, AtSign, Play, Paperclip, File, Image, Users, SlidersHorizontal, MonitorOff, Activity]);
 
 struct AppAssets;
 
@@ -1328,6 +1328,22 @@ impl AssetSource for AppAssets {
 
 fn hwnd() -> windows::Win32::Foundation::HWND {
     windows::Win32::Foundation::HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _)
+}
+
+/// Whether we are in front: GPUI's "active" and, on Windows, also Windows' own foreground
+/// window being ours (or a dialog of ours). GPUI's alone could stay on with another program in
+/// front: a room's chat on screen then made no sound for a new message (2026-12-01; on the
+/// hidden desktop of the tests it is on throughout). STREAMER_DEBUG_GPUI_FRONT: GPUI's alone
+/// (the spoiled variant).
+fn in_front(active: bool) -> bool {
+    #[cfg(windows)]
+    if MAIN_HWND.load(Ordering::SeqCst) != 0 && std::env::var_os("STREAMER_DEBUG_GPUI_FRONT").is_none() {
+        use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetForegroundWindow, GA_ROOTOWNER};
+        let fg = unsafe { GetForegroundWindow() };
+        let ours = fg == hwnd() || unsafe { GetAncestor(fg, GA_ROOTOWNER) } == hwnd();
+        return active && ours;
+    }
+    active
 }
 
 fn window_visible() -> bool {

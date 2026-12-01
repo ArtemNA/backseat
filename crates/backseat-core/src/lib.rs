@@ -1194,6 +1194,10 @@ pub fn state_save(json: &str) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let tmp = path.with_extension("json.tmp");
+    // What is read back from now on (the file is ours alone).
+    if let serde_json::Value::Object(m) = &value {
+        *STATE_CACHE.lock().unwrap() = Some((path.clone(), m.clone()));
+    }
     std::fs::write(&tmp, json.as_bytes()).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &path).map_err(|e| {
         eprintln!("state: save failed: {e}");
@@ -1205,6 +1209,28 @@ pub fn state_save(json: &str) -> Result<(), String> {
 /// STREAMER_APP_STATE_FILE reads another file (tests of the GPUI UI).
 pub fn state_load() -> serde_json::Map<String, serde_json::Value> {
     let path = std::env::var_os("STREAMER_APP_STATE_FILE").map(std::path::PathBuf::from).or_else(state_file);
+    // Read from the disk once, then kept (saving updates it): the window read and parsed the
+    // whole file several times a second (review 2026-12-01). STREAMER_DEBUG_STATE_NO_CACHE:
+    // read every time (the old way).
+    let cached = std::env::var_os("STREAMER_DEBUG_STATE_NO_CACHE").is_none();
+    if cached {
+        if let Some((p, m)) = STATE_CACHE.lock().unwrap().as_ref() {
+            if Some(p) == path.as_ref() {
+                return m.clone();
+            }
+        }
+    }
+    let m = state_read(path.clone());
+    if let (true, Some(p)) = (cached, path) {
+        *STATE_CACHE.lock().unwrap() = Some((p, m.clone()));
+    }
+    m
+}
+
+/// The state, as `state_load` last read or saved it, with its file.
+static STATE_CACHE: Mutex<Option<(std::path::PathBuf, serde_json::Map<String, serde_json::Value>)>> = Mutex::new(None);
+
+fn state_read(path: Option<std::path::PathBuf>) -> serde_json::Map<String, serde_json::Value> {
     let text = path.and_then(|p| std::fs::read_to_string(p).ok());
     match text.map(|t| serde_json::from_str::<serde_json::Value>(&t)) {
         Some(Ok(serde_json::Value::Object(m))) => m,

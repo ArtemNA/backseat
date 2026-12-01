@@ -19,8 +19,11 @@ pub enum Cue {
     TalkOff,
     MicOff,
     MicOn,
-    /// A chat message for us (a private one, or one in a chat not on screen).
+    /// A private message for us.
     Message,
+    /// A message in a room's chat (not on screen, or we are not in front): softer, one note
+    /// lower, told apart from a private one by ear.
+    RoomMessage,
 }
 
 const RATE: usize = crate::playback::RATE as usize;
@@ -45,6 +48,8 @@ fn notes(cue: Cue) -> &'static [(f32, u32, u32)] {
         Cue::MicOn => &[(440.0, 0, 70), (659.3, 55, 120)],
         // Two soft high notes, a fourth up: a message.
         Cue::Message => &[(880.0, 0, 70), (1174.7, 55, 190)],
+        // One soft note: a message in a room's chat.
+        Cue::RoomMessage => &[(783.99, 0, 160)],
     }
 }
 

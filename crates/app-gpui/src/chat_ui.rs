@@ -28,6 +28,8 @@ pub struct ChatPanel {
     scroll: ScrollHandle,
     /// `chats::chat_gen` when read last.
     seen: u64,
+    /// `chats::chat_file_gen` when the files' states were read.
+    file_seen: u64,
     convs: Vec<ChatConv>,
     peers: Vec<(u64, String, String)>,
     msgs: Vec<MsgView>,
@@ -71,6 +73,12 @@ pub struct ChatPanel {
     pub pending: Vec<std::path::PathBuf>,
     /// A picture shown big over the window (a click on it in the chat; a click or Esc closes).
     pub lightbox: Option<std::path::PathBuf>,
+    /// The pictures shown in the open chat, with that chat's key: a new chat gets a new cache
+    /// and the old one's pictures leave memory (and the GPU) with it. Before, every picture
+    /// seen stayed until the app closed (review 2026-12-01).
+    img_cache: Option<(String, Entity<gpui::RetainAllImageCache>)>,
+    /// Messages' text parsed (by message id), for those shown.
+    parsed: std::cell::RefCell<HashMap<String, std::rc::Rc<Vec<Block>>>>,
     _sub: Subscription,
 }
 
@@ -83,7 +91,7 @@ impl ChatPanel {
             }
         });
         let open = settings().get("chat.open").and_then(|v| v.as_bool()).unwrap_or(true);
-        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], lightbox: None, _sub }
+        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], lightbox: None, img_cache: None, parsed: Default::default(), _sub }
     }
 
     /// The chat on screen.
@@ -146,6 +154,10 @@ impl Shell {
         self.chat.seen
     }
 
+    pub fn chat_file_seen(&self) -> u64 {
+        self.chat.file_seen
+    }
+
     /// Reads the chat again when it changed (or the room or chat did). Called each draw.
     pub fn sync_chat(&mut self) {
         let room = self.snap.room.clone();
@@ -179,8 +191,21 @@ impl Shell {
             p.opened_unread = if cur.starts_with("dm:") { chats::chat_dms().iter().find(|d| d.conv == cur).map_or(0, |d| d.unread) } else { chats::chat_unread_rooms().get(&p.room).copied().unwrap_or(0) };
         }
         chats::chat_viewing(visible.then(|| (read.clone(), p.current())));
+        let file_gen = chats::chat_file_gen();
         if gen == p.seen && !room_changed && !key_changed {
+            // Only a file moved on: its state, not the messages.
+            if file_gen != p.file_seen {
+                p.file_seen = file_gen;
+                p.files = p.msgs.iter().flat_map(|m| m.files.iter()).map(|f| (f.file_id.clone(), chats::chat_file_state(&read, &f.file_id))).collect();
+                if std::env::var_os("STREAMER_APP_TEST_CHAT").is_some() {
+                    eprintln!("test: chat reread files only");
+                }
+            }
             return;
+        }
+        p.file_seen = file_gen;
+        if std::env::var_os("STREAMER_APP_TEST_CHAT").is_some() {
+            eprintln!("test: chat reread all");
         }
         if key_changed {
             p.shown_key = key;
@@ -215,6 +240,7 @@ impl Shell {
             }
         }
         p.files = msgs.iter().flat_map(|m| m.files.iter()).map(|f| (f.file_id.clone(), chats::chat_file_state(&read, &f.file_id))).collect();
+        p.parsed.borrow_mut().retain(|id, _| msgs.iter().any(|m| &m.id == id));
         p.msgs = msgs;
     }
 
@@ -327,7 +353,7 @@ impl Shell {
                 .gap_3()
                 .p_8()
                 .cursor_pointer()
-                .child(img(p).max_w(relative(0.92)).max_h(relative(0.85)).object_fit(ObjectFit::Contain))
+                .child(img(p).when_some(self.chat.img_cache.as_ref(), |i, (_, c)| i.image_cache(c)).max_w(relative(0.92)).max_h(relative(0.85)).object_fit(ObjectFit::Contain))
                 .child(div().text_sm().text_color(rgb(0xd0d0d0)).child(name))
                 .on_click(cx.listener(|s, _, _, cx| {
                     s.chat.lightbox = None;
@@ -447,6 +473,11 @@ impl Shell {
             // Once more after layout (the newest message's height is known only then).
             let handle = self.chat.scroll.clone();
             window.on_next_frame(move |_, _| handle.scroll_to_bottom());
+        }
+        // STREAMER_DEBUG_KEEP_IMAGES: one cache for good (the spoiled variant).
+        let img_key = if std::env::var_os("STREAMER_DEBUG_KEEP_IMAGES").is_some() { String::new() } else { self.chat.shown_key.clone() };
+        if self.chat.img_cache.as_ref().is_none_or(|(k, _)| *k != img_key) {
+            self.chat.img_cache = Some((img_key, gpui::RetainAllImageCache::new(cx)));
         }
         let p = &self.chat;
         let cur = p.current();
@@ -577,13 +608,15 @@ impl Shell {
     fn message(&self, m: &MsgView, head: bool, shell: WeakEntity<Shell>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let _ = window;
         let group: SharedString = format!("msg-{}", m.id).into();
-        let blocks = markup::parse(&m.text);
+        // Parsed once per message, not at every draw (the window redraws ~5 times a second
+        // while live, for the preview: up to 300 messages parsed each time, review 2026-12-01).
+        let blocks = self.chat.parsed.borrow_mut().entry(m.id.clone()).or_insert_with(|| std::rc::Rc::new(markup::parse(&m.text))).clone();
         let mut body = div().flex().flex_col().gap_1().min_w_0();
-        for (bi, b) in blocks.into_iter().enumerate() {
+        for (bi, b) in blocks.iter().enumerate() {
             body = body.child(match b {
-                Block::Para(spans) => self.spans(&m.id, bi, &spans, shell.clone()).into_any_element(),
-                Block::Quote(spans) => div().flex().gap_2().child(div().w(px(4.)).flex_none().rounded_sm().bg(rgb(color::strong()))).child(div().flex_1().min_w_0().child(self.spans(&m.id, bi, &spans, shell.clone()))).into_any_element(),
-                Block::Code { lang, code } => self.code_block(&m.id, bi, &lang, &code, cx).into_any_element(),
+                Block::Para(spans) => self.spans(&m.id, bi, spans, shell.clone()).into_any_element(),
+                Block::Quote(spans) => div().flex().gap_2().child(div().w(px(4.)).flex_none().rounded_sm().bg(rgb(color::strong()))).child(div().flex_1().min_w_0().child(self.spans(&m.id, bi, spans, shell.clone()))).into_any_element(),
+                Block::Code { lang, code } => self.code_block(&m.id, bi, lang, code, cx).into_any_element(),
             });
         }
         for (ei, e) in m.embeds.iter().enumerate() {
@@ -752,11 +785,16 @@ impl Shell {
                 let ups = chats::chat_uploads(&self.chat.room, &f.file_id);
                 let mut line = if ups.is_empty() { t("chat.shared").to_string() } else { ups.iter().map(|(n, s, z)| if s >= z { tf("chat.got_it", &[("name", n)]).to_string() } else { tf("chat.uploading", &[("name", n), ("pct", &(s * 100 / (*z).max(1)))]).to_string() }).collect::<Vec<_>>().join(", ") };
                 let mut acts = vec![btn(t("chat.show_folder"), "show", false)];
-                if chats::chat_upload_limited(&self.chat.room, &f.file_id) {
+                // Slowed only while someone still gets it: once all have it, no such note or
+                // button (2026-12-01: both stayed after the file was sent).
+                if ups.iter().any(|(_, s, z)| s < z) && chats::chat_upload_limited(&self.chat.room, &f.file_id) {
                     line = format!("{line} · {}", t("chat.limited"));
                     acts.insert(0, btn(t("chat.full_speed"), "full", false));
                 }
-                (line, acts, None)
+                // While anyone still gets it, how far they are (all of them together).
+                let going: Vec<_> = ups.iter().filter(|(_, s, z)| s < z).collect();
+                let progress = (!going.is_empty()).then(|| bar(going.iter().map(|(_, s, _)| *s).sum(), going.iter().map(|(_, _, z)| *z).sum()));
+                (line, acts, progress)
             }
             FileState::Done { .. } => (t("chat.downloaded").to_string(), vec![btn(t("chat.show_folder"), "show", false)], None),
             FileState::Remote if m.mine => (t("chat.not_here").to_string(), vec![], None),
@@ -776,15 +814,18 @@ impl Shell {
             _ => None,
         };
         let icon = if f.mime.starts_with("image/") { "icons/image.svg" } else { "icons/file.svg" };
+        // As wide as it may be (320 px), not as its content: in one's own message the card
+        // shrank to its content and the name and its line were a letter wide (2026-12-01).
         div()
             .mt_1()
+            .w_full()
             .max_w(px(320.))
             .flex()
             .flex_col()
             .gap_1()
             .when_some(picture, |d, p| {
                 let sid = id.clone();
-                d.child(div().id(SharedString::from(format!("file-img-{sid}"))).rounded_md().overflow_hidden().cursor_pointer().max_h(px(240.)).child(img(p.clone()).max_w(px(320.)).max_h(px(240.)).object_fit(ObjectFit::Contain)).on_click(cx.listener(move |s, _, _, cx| {
+                d.child(div().id(SharedString::from(format!("file-img-{sid}"))).rounded_md().overflow_hidden().cursor_pointer().max_h(px(240.)).child(img(p.clone()).when_some(self.chat.img_cache.as_ref(), |i, (_, c)| i.image_cache(c)).max_w(px(320.)).max_h(px(240.)).object_fit(ObjectFit::Contain)).on_click(cx.listener(move |s, _, _, cx| {
                     // Bigger, over the window (the folder: the button under it).
                     let _ = &sid;
                     s.chat.lightbox = Some(p.clone());
@@ -807,9 +848,11 @@ impl Shell {
                             .items_center()
                             .gap_2()
                             .child(Icon::default().path(icon).text_color(rgb(color::muted())))
-                            .child(div().flex_1().min_w_0().flex().flex_col().child(div().truncate().text_color(rgb(color::link())).child(f.name.clone())).child(div().text_xs().text_color(rgb(color::quiet())).child(if line.is_empty() { size_text(f.size) } else { format!("{} · {line}", size_text(f.size)) })))
-                            .children(actions),
+                            .child(div().flex_1().min_w_0().flex().flex_col().child(div().truncate().text_color(rgb(color::link())).child(f.name.clone())).child(div().text_xs().text_color(rgb(color::quiet())).child(if line.is_empty() { size_text(f.size) } else { format!("{} · {line}", size_text(f.size)) }))),
                     )
+                    // The buttons on a line of their own: beside the name, two long ones (in
+                    // Russian) left the name and its line a letter wide (2026-12-01).
+                    .when(!actions.is_empty(), |d| d.child(div().flex().flex_wrap().gap_1p5().children(actions)))
                     .children(progress),
             )
             .into_any_element()

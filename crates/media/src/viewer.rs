@@ -336,7 +336,7 @@ impl Viewer {
                     if let Ok(c) = &c {
                         *video_codec2.lock().unwrap() = Some((c.rtp_name().to_string(), dec.clone()));
                     }
-                    add_remote_video(&pipeline, pad, &encoding, &cfg2, &clock, &stats2, started, remote2.as_ref().unwrap(), &dec)
+                    add_remote_video(&pipeline, pad, &encoding, &cfg2, &clock, &stats2, started, remote2.as_ref().unwrap(), &dec, audio2.video_wait.clone())
                 }
                 "video" => {
                     #[cfg(windows)]
@@ -927,6 +927,7 @@ fn add_remote_video(
     started: Instant,
     remote: &Arc<crate::videoproc::Remote>,
     decoder: &str,
+    video_wait: Arc<AtomicU64>,
 ) -> Result<(), String> {
     let codec = crate::config::Codec::parse(encoding)?;
     let depay = make(&format!("rtp{}depay", codec.short()))?;
@@ -961,6 +962,7 @@ fn add_remote_video(
     let drop_keys = std::env::var("STREAMER_DEBUG_VP_DROP_KEYS_SECS").ok().and_then(|v| v.parse::<u64>().ok());
     let (dbg_timing, dbg_delta, av1_by_flag) = (std::env::var_os("STREAMER_DEBUG_VP_TIMING").is_some(), std::env::var_os("STREAMER_DEBUG_VP_DELTA").is_some(), std::env::var_os("STREAMER_DEBUG_VP_AV1_FLAGS").is_some());
     let caps_sent = Mutex::new(String::new());
+    let delay = VideoDelay::new(Arc::downgrade(remote), video_wait);
     sink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
             .new_sample(move |s| {
@@ -1023,7 +1025,7 @@ fn add_remote_video(
                         *a = (0, Vec::new());
                     }
                 }
-                remote.push(crate::videolink::Frame {
+                delay.push(&remote, crate::videolink::Frame {
                     pts,
                     dts: b.dts().map(|p| p.nseconds()),
                     duration: b.duration().map(|p| p.nseconds()),
@@ -1042,6 +1044,84 @@ fn add_remote_video(
     Ok(())
 }
 
+/// Holds the compressed frames for the video process as long as the sound waits more than
+/// usual (`Audio::video_wait`), so picture and sound stay together while the sound keeps a
+/// reserve for a network that holds it back (2026-12-01, the user's: "video with the sound").
+/// A longer wait applies at once (the network held both just then: the picture stood anyway);
+/// a shorter one comes down by at most a tenth of the time passed, as the sound plays its
+/// surplus out faster, not in one jump of frames. Frames keep their order.
+/// STREAMER_DEBUG_VIDEO_NO_WAIT: frames never wait (the spoiled variant).
+#[cfg(windows)]
+struct VideoDelay {
+    want: Arc<AtomicU64>,
+    off: bool,
+    /// (the wait applied, when, the last frame's due time), and the frames waiting.
+    state: Mutex<(f64, Instant, Instant)>,
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+    tx: Mutex<Option<std::sync::mpsc::Sender<(Instant, crate::videolink::Frame)>>>,
+    remote: std::sync::Weak<crate::videoproc::Remote>,
+    /// The most the frames waited over the last second (ms), logged.
+    most: Arc<AtomicU64>,
+}
+
+#[cfg(windows)]
+impl VideoDelay {
+    fn new(remote: std::sync::Weak<crate::videoproc::Remote>, want: Arc<AtomicU64>) -> Self {
+        let now = Instant::now();
+        let off = std::env::var_os("STREAMER_DEBUG_VIDEO_NO_WAIT").is_some();
+        let most = Arc::new(AtomicU64::new(0));
+        // Tests: STREAMER_DEBUG_STREAM_WAIT_SECS, the period of the line below (and the sound's).
+        let period = std::env::var("STREAMER_DEBUG_STREAM_WAIT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60u64);
+        let (m, w) = (most.clone(), Arc::downgrade(&want));
+        let _ = std::thread::Builder::new().name("video-wait-log".into()).spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(period));
+            if w.upgrade().is_none() {
+                return;
+            }
+            eprintln!("viewer: video waited up to {} ms for the sound over the last {period} s", m.swap(0, Ordering::Relaxed));
+        });
+        Self { want, off, state: Mutex::new((0.0, now, now)), pending: Arc::default(), tx: Mutex::new(None), remote, most }
+    }
+
+    fn push(&self, remote: &crate::videoproc::Remote, f: crate::videolink::Frame) {
+        let now = Instant::now();
+        let want = if self.off { 0.0 } else { self.want.load(Ordering::Relaxed) as f64 };
+        let due = {
+            let mut s = self.state.lock().unwrap();
+            let passed = now.duration_since(s.1).as_secs_f64() * 1000.0;
+            s.0 = if want >= s.0 { want } else { want.max(s.0 - passed / 10.0) };
+            s.1 = now;
+            let due = (now + std::time::Duration::from_micros((s.0 * 1000.0) as u64)).max(s.2);
+            s.2 = due;
+            due
+        };
+        self.most.fetch_max(due.saturating_duration_since(now).as_millis() as u64, Ordering::Relaxed);
+        // Nothing to wait for and nothing waiting: straight on, as before.
+        if due <= now && self.pending.load(Ordering::SeqCst) == 0 {
+            remote.push(f);
+            return;
+        }
+        let mut tx = self.tx.lock().unwrap();
+        let tx = tx.get_or_insert_with(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<(Instant, crate::videolink::Frame)>();
+            let (pending, r) = (self.pending.clone(), self.remote.clone());
+            let _ = std::thread::Builder::new().name("video-wait".into()).spawn(move || {
+                for (due, f) in rx {
+                    std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                    let Some(r) = r.upgrade() else { return };
+                    r.push(f);
+                    pending.fetch_sub(1, Ordering::SeqCst);
+                }
+            });
+            tx
+        });
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        if tx.send((due, f)).is_err() {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
 /// The element that mutes a viewer's sound and sets its level.
 const AUDIO_VOLUME: &str = "avolume";
 
@@ -1051,13 +1131,17 @@ struct Audio {
     volume: std::sync::atomic::AtomicU32,
     /// The stream's input of the shared output (Windows), kept while the branch lives.
     output: Mutex<Option<Arc<crate::playback::Input>>>,
+    /// How much longer than usual the sound waits before the speakers now (ms, its reserve
+    /// for a network that holds it back: `crate::playout`): the picture waits as much, so the
+    /// two stay together.
+    video_wait: Arc<AtomicU64>,
 }
 
 impl Default for Audio {
     /// As the user last left a stream's sound (kept between runs by the app).
     fn default() -> Self {
         let (muted, volume) = *SOUND.lock().unwrap();
-        Self { muted: muted.into(), volume: volume.into(), output: Mutex::new(None) }
+        Self { muted: muted.into(), volume: volume.into(), output: Mutex::new(None), video_wait: Arc::default() }
     }
 }
 
@@ -1201,7 +1285,7 @@ fn add_audio(
         // Waits before the speakers, stamped as it leaves (crate::playout), when played in
         // time (with `audio_sync`, as on Windows) and not only measured.
         if audio_sync && !debug_level && crate::playout::on() {
-            c.push(crate::playout::wait_queue(pipeline));
+            c.push(crate::playout::wait_queue(pipeline, audio.video_wait.clone()));
         }
         c.push(volume);
         // Tests only: STREAMER_DEBUG_STREAM_SINK_RATE=44100 resamples to that rate first, as
