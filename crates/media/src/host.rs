@@ -1340,8 +1340,10 @@ impl Host {
         let o = on.clone();
         // Buffers only: caps and other events still pass, so it is ready the moment it turns on.
         feed.add_probe(gst::PadProbeType::BUFFER, move |_, _| if o.load(Ordering::Relaxed) { gst::PadProbeReturn::Ok } else { gst::PadProbeReturn::Drop });
-        feed.link(&bin.static_pad("sink").unwrap()).map_err(|e| format!("preview: {e}"))?;
+        // Started before it is linked, as a layer: a frame pushed into it while still stopped
+        // came back "flushing" and the capture tee stopped the capture for everyone.
         bin.sync_state_with_parent().map_err(|e| format!("preview: {e}"))?;
+        feed.link(&bin.static_pad("sink").unwrap()).map_err(|e| format!("preview: {e}"))?;
         Ok(Preview { sink, on })
     }
 
@@ -1416,8 +1418,27 @@ impl Host {
                 gst::PadProbeReturn::Ok
             }
         });
-        feed.link(&bin.static_pad("sink").unwrap()).map_err(|e| format!("layer {q}: {e}"))?;
-        bin.sync_state_with_parent().map_err(|e| format!("layer {q}: {e}"))?;
+        // Started before it is linked: linked first, a frame the capture pushed into it while it
+        // was still stopped came back "flushing", and the capture tee stopped the capture for
+        // every layer and viewer (a quality change froze the stream, 1 time in 6).
+        // Tests only: STREAMER_DEBUG_LAYER_GAP_MS waits that long between the two steps (the
+        // window made wide); STREAMER_DEBUG_LAYER_LINK_FIRST links first (the old order).
+        let gap = std::env::var("STREAMER_DEBUG_LAYER_GAP_MS").ok().and_then(|v| v.parse::<u64>().ok());
+        let link = || feed.link(&bin.static_pad("sink").unwrap()).map(|_| ()).map_err(|e| format!("layer {q}: {e}"));
+        let start = || bin.sync_state_with_parent().map_err(|e| format!("layer {q}: {e}"));
+        if std::env::var_os("STREAMER_DEBUG_LAYER_LINK_FIRST").is_some() {
+            link()?;
+            if let Some(ms) = gap {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            start()?;
+        } else {
+            start()?;
+            if let Some(ms) = gap {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            link()?;
+        }
         if q == self.ceiling() {
             debug_switch_size(&bin, q.width, q.height);
         }
