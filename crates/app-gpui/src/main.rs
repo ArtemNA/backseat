@@ -7,6 +7,8 @@
 mod chat_ui;
 mod dialogs;
 mod theme;
+mod layout;
+mod search_ui;
 mod i18n;
 mod join;
 mod room;
@@ -17,7 +19,6 @@ mod autostart;
 mod api;
 
 use backseat_core::{self as core, App as Core, Snapshot};
-use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::{Sizable as _, Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -116,8 +117,12 @@ struct Shell {
     update_hidden: bool,
     /// Temporary rooms that ended while this app ran: never put back on the rail.
     ended: Vec<String>,
-    /// The room's chat column.
+    /// The chat (the middle of the window, or Home's).
     chat: chat_ui::ChatPanel,
+    /// How the window is laid out (`layout`).
+    layout: layout::Layout,
+    /// Search over the messages (`search_ui`).
+    search: search_ui::SearchPanel,
 }
 
 /// One value of the state file.
@@ -164,7 +169,8 @@ impl Shell {
         let snap = core::snapshot(&core);
         let join = join::Join::new(window, cx);
         let chat = chat_ui::ChatPanel::new(window, cx);
-        let mut shell = Shell { core, snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, voice_menu: None, link_tip: None, volumes_for: vec![], ended: vec![], chat };
+        let search = search_ui::SearchPanel::new(window, cx);
+        let mut shell = Shell { core, snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, voice_menu: None, link_tip: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), search };
         voice_ui::apply_settings(&shell.core);
         shell.keep_rooms();
         // Streams start with the sound as it was last left (muted stays muted after a restart).
@@ -522,7 +528,7 @@ impl Shell {
     }
 
     /// Copies a room's invite (a code room: text with the link and code; an older room: its name).
-    fn copy_invite(&mut self, r: &Room, cx: &mut Context<Self>) {
+    pub(crate) fn copy_invite(&mut self, r: &Room, cx: &mut Context<Self>) {
         let code = if join::is_code(&r.room) { join::fmt_code(&r.room) } else { r.room.clone() };
         let text = if join::is_code(&r.room) { tf("invite.text", &[("title", &r.label()), ("code", &code), ("link", &join::invite_link(r))]).to_string() } else { code.clone() };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -705,8 +711,31 @@ impl Shell {
         let current = self.current.clone();
         let unread = core::chats::chat_unread_rooms();
         // Many rooms scroll; their buttons keep their size (flex_none) instead of squeezing.
-        div().id("rail").w(px(72.)).h_full().flex_none().bg(rgb(color::rail())).overflow_y_scroll().flex().flex_col().items_center().gap_2().py_3().children(self.rooms.iter().enumerate().map(|(i, r)| {
-            let on = current.as_ref().is_some_and(|c| c.same(r));
+        let home = self.chat.home;
+        let dm_unread = core::chats::chat_unread_dms();
+        div().id("rail").w(px(72.)).h_full().flex_none().bg(rgb(color::rail())).overflow_y_scroll().flex().flex_col().items_center().gap_2().py_3()
+        // Home: the private chats from every room.
+        .child(
+            div()
+                .id("home")
+                .relative()
+                .size_12()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(if home { 16. } else { 24. }))
+                .bg(rgb(if home { color::accent() } else { color::main() }))
+                .text_color(rgb(color::bright()))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(color::accent())).rounded(px(16.)))
+                .child(gpui_kit::component::Icon::default().path("icons/message-square.svg").size_6())
+                .when(dm_unread > 0, |d| d.child(div().absolute().right(px(-4.)).bottom(px(-4.)).min_w(px(18.)).h(px(18.)).px_1().rounded_full().border_2().border_color(rgb(color::rail())).bg(rgb(color::live())).flex().items_center().justify_center().text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child(dm_unread.min(99).to_string())))
+                .on_click(cx.listener(|this, _, w, cx| this.open_home(w, cx))),
+        )
+        .child(div().w(px(32.)).h(px(2.)).flex_none().rounded_full().bg(rgb(color::line())))
+        .children(self.rooms.iter().enumerate().map(|(i, r)| {
+            let on = !home && current.as_ref().is_some_and(|c| c.same(r));
             // Still connected in the background (watching or streaming there): a green dot.
             let kept = !on && self.snap.background.iter().any(|b| *b == r.room);
             // Unread chat messages there (not in the room on screen while its chat shows).
@@ -729,7 +758,14 @@ impl Shell {
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(color::accent())).rounded(px(16.)))
                 .child(r.initials())
-                .on_click(cx.listener(move |this, _, _, cx| this.open_room(room.clone(), cx)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.chat.home {
+                        this.chat.home = false;
+                        this.chat.conv = None;
+                    }
+                    this.open_room(room.clone(), cx);
+                    cx.notify();
+                }))
                 .on_mouse_down(MouseButton::Right, {
                     let room = r.clone();
                     cx.listener(move |this, e: &MouseDownEvent, _, cx| {
@@ -757,153 +793,16 @@ impl Shell {
         )
     }
 
-    fn side(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let direct = self.snap.direct.is_some();
-        let title = if direct { t("direct.title").to_string() } else { self.snap.title.clone().or_else(|| self.current.as_ref().map(Room::label)).unwrap_or_else(|| "Backseat".into()) };
-        let invite = self.current.clone().filter(|_| self.snap.connected && self.snap.direct.is_none());
-        let me = self.snap.peers.iter().find(|p| p.me).map(|p| p.name.clone()).or_else(|| self.current.as_ref().map(|c| c.name.clone())).unwrap_or_default();
-        let live = self.snap.live.is_some();
-        div()
-            .w(px(240.))
-            .h_full()
-            .flex_none()
-            .bg(rgb(color::side()))
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .h_12()
-                    .px_4()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(rgb(color::line()))
-                    .child(div().flex_1().min_w_0().flex().items_center().overflow_hidden().whitespace_nowrap().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(title).when(direct, |d| d.child(beta())))
-                    .when_some(invite, |d, r| {
-                        d.child(icon_button("invite", "icons/user-plus.svg", t("room.invite"), color::bright()).on_click(cx.listener(move |this, _, _, cx| {
-                            let code = if join::is_code(&r.room) { join::fmt_code(&r.room) } else { r.room.clone() };
-                            let text = if join::is_code(&r.room) { tf("invite.text", &[("title", &r.label()), ("code", &code), ("link", &join::invite_link(&r))]).to_string() } else { code.clone() };
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
-                            this.error = Some(tf(if join::is_code(&r.room) { "room.copied" } else { "room.copied_plain" }, &[("code", &code)]).to_string());
-                            this.error_since = Some(std::time::Instant::now());
-                            cx.notify();
-                        })))
-                    })
-                    .when(self.snap.connected, |d| {
-                        d.child(icon_button("leave", "icons/log-out.svg", t("room.leave"), color::live()).on_click(cx.listener(|this, _, _, cx| this.leave(cx))))
-                    }),
-            )
-            .child({
-                let person = |p: &backseat_core::PeerView| {
-                    // Connected here with another room open: dimmed, "in another room" under the name.
-                    let away = p.away && !p.me;
-                    row()
-                        .when(away, |d| d.opacity(0.55))
-                        .child(avatar(&p.name))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(div().overflow_hidden().whitespace_nowrap().text_color(rgb(if p.me { color::bright() } else { color::text() })).child(if p.me { format!("{} ({})", p.name, t("room.you")) } else { p.name.clone() }))
-                                .when(away, |d| d.child(div().id(SharedString::from(format!("away-{}", p.id))).truncate().text_xs().text_color(rgb(color::muted())).child(t("room.away")))),
-                        )
-                        .when(p.streaming, |d| d.child(div().px_1p5().rounded_sm().bg(rgb(color::live())).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child("LIVE")))
-                };
-                let section = |t: String| div().px_4().pt_4().pb_1().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::muted())).child(t);
-                let live: Vec<_> = self.snap.peers.iter().filter(|p| p.streaming).collect();
-                // Those in another room last.
-                let mut rest: Vec<_> = self.snap.peers.iter().filter(|p| !p.streaming).collect();
-                rest.sort_by_key(|p| p.away && !p.me);
-                let v = &self.snap.voice;
-                let in_voice: Vec<_> = self.snap.peers.iter().filter(|p| v.members.contains(&p.id)).collect();
-                let shell = cx.entity().downgrade();
-                let app_core = self.core.clone();
-                let voice_person = |p: &backseat_core::PeerView| {
-                    use gpui_kit::component::{Icon, Sizable as _};
-                    let (id, name, me) = (p.id, p.name.clone(), p.me);
-                    let muted = if p.me { v.mic_muted || v.deafened } else { v.muted.contains(&p.id) };
-                    let deaf = if p.me { v.deafened } else { v.deaf.contains(&p.id) };
-                    let left_name = name.clone();
-                    row()
-                        .id(SharedString::from(format!("voice-member-{id}")))
-                        .py_1()
-                        // A click, left or right: this member's volume (not for ourselves). The
-                        // hand cursor and the highlight show it can be clicked.
-                        .when(!me, |d| d.cursor_pointer().rounded_md().hover(|s| s.bg(rgb(color::hover()))))
-                        .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, window, cx| {
-                            if !me {
-                                this.open_voice_menu(id, name.clone(), e.position, window, cx);
-                            }
-                        }))
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, window, cx| {
-                            if !me {
-                                this.open_voice_menu(id, left_name.clone(), e.position, window, cx);
-                            }
-                        }))
-                        .child(voice_avatar(&p.name, v.speaking.contains(&p.id)))
-                        .child(div().flex_1().min_w_0().truncate().text_color(rgb(if v.speaking.contains(&p.id) { color::bright() } else { color::text() })).child(p.name.clone()))
-                        // How our connection with them stands: being made, punched through the
-                        // NAT, or up through a punched hole (quiet grey, always there while so).
-                        .children(side_link_badge(id, voice_link(v, id), shell.clone()))
-                        // Muted for us only (their sound off here): a crossed speaker.
-                        .when(!me && voice_ui::muted_here(&app_core, v.joined, id, &p.name), |d| d.child(div().id(SharedString::from(format!("muted-here-{id}"))).text_color(rgb(color::muted())).child(Icon::default().path("icons/volume-x.svg").small())))
-                        .when(muted, |d| d.child(div().text_color(rgb(color::live())).child(Icon::default().path("icons/mic-off.svg").small())))
-                        .when(deaf, |d| d.child(div().text_color(rgb(color::live())).child(Icon::default().path("icons/headphone-off.svg").small())))
-                };
-                div()
-                    .id("people")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .when(self.snap.connected, |d| {
-                        use gpui_kit::component::{Icon, Sizable as _};
-                        d.child(section(tf("voice.section", &[("n", &in_voice.len())]).to_string()))
-                            .children(in_voice.iter().map(|p| voice_person(p)))
-                            .when(!v.joined, |d| {
-                                d.child(
-                                    row()
-                                        .id("join-voice")
-                                        .mx_2()
-                                        .px_2()
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .text_color(rgb(color::muted()))
-                                        .hover(|s| s.bg(rgb(color::hover())).text_color(rgb(color::bright())))
-                                        .child(Icon::default().path("icons/headphones.svg").small())
-                                        .child(t("voice.join"))
-                                        .on_click(cx.listener(|s, _, _, cx| s.join_voice(cx))),
-                                )
-                            })
-                    })
-                    .when(self.snap.connected, |d| d.child(section(tf("room.live", &[("n", &live.len())]).to_string())).children(live.iter().map(|p| person(p))).child(section(tf("room.here", &[("n", &rest.len())]).to_string())).children(rest.iter().map(|p| person(p))))
-            })
-            .when(self.snap.connected && (self.snap.voice.joined || self.snap.voice.elsewhere.is_some()), |d| d.child(self.voice_bar(cx)))
-            .child(
-                row()
-                    .h(px(56.))
-                    .bg(rgb(color::bar()))
-                    .child(avatar(&me))
-                    // One line each; a long name ends with "…" instead of wrapping.
-                    .child(div().flex_1().min_w_0().flex().flex_col().child(div().truncate().text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD).child(me)).child(div().truncate().text_xs().text_color(rgb(if live { 0xff9aa0 } else { color::muted() })).child(match &self.snap.live { Some(l) => room::live_for(l.since_secs), None => t("room.not_live") })))
-                    .child(icon_button("settings-btn", "icons/settings.svg", t("set.open"), color::bright()).on_click(cx.listener(|s, _, w, cx| s.open_settings(dialogs::SetTab::General, w, cx))))
-                    .when(self.snap.connected && !live, |d| {
-                        d.child(
-                            gpui_kit::component::button::Button::new("go-live").cursor_pointer()
-                                .primary()
-                                .small()
-                                .icon(gpui_kit::component::Icon::default().path("icons/monitor.svg"))
-                                // An icon (with its name as a tooltip): the bar is narrow, the name needs the room.
-                                .tooltip(t("room.go_live"))
-                                .on_click(cx.listener(|s, _, w, cx| s.open_golive(false, w, cx))),
-                        )
-                    }),
-            )
+    fn side(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.chat.home {
+            self.side_home(cx).into_any_element()
+        } else {
+            self.side_room(cx).into_any_element()
+        }
     }
 
     /// "Voice connected" with the microphone, sound and hang-up buttons, above the name.
-    fn voice_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn voice_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let v = &self.snap.voice;
         let (mic_off, deaf) = (v.mic_muted || v.deafened, v.deafened);
         // Tighter than the other rows: three buttons and the words share 240 px.
@@ -1287,8 +1186,16 @@ impl Render for Shell {
                     .min_h_0()
                     .child(self.rail(cx))
                     .child(self.side(cx))
-                    .child(if self.snap.connected && !self.joining { self.render_room(cx) } else { self.main().into_any_element() })
-                    .when(self.snap.connected && !self.joining && self.chat.open && core::chats::enabled(), |d| d.child(self.render_chat(window, cx))),
+                    .child(if self.chat.home {
+                        self.center_home(window, cx)
+                    } else if self.snap.connected && !self.joining {
+                        if core::chats::enabled() { self.center_room(window, cx) } else { self.render_room(cx) }
+                    } else {
+                        self.main().into_any_element()
+                    })
+                    // Search results in place of the people (on Home too).
+                    .when(self.search.open && (self.chat.home || self.snap.connected) && !self.joining && core::chats::enabled(), |d| d.child(self.search_column(cx)))
+                    .when(!self.search.open && !self.chat.home && self.snap.connected && !self.joining && self.layout.people && self.snap.direct.is_none() && core::chats::enabled(), |d| d.child(self.people_column(cx))),
             )
             .children(menu)
             .children(voice_menu)

@@ -46,6 +46,9 @@ pub struct Room {
     /// Shared with the boxes' paint step, which places the windows.
     pub placed: Rc<RefCell<HashMap<u64, Option<(i32, i32, i32, i32)>>>>,
     pub below: ScrollHandle,
+    /// Tests: how far the middle's end lies past the window's bottom (px; 0 when all of it,
+    /// the chat's box included, fits), from its last draw.
+    pub overflow: Rc<std::cell::Cell<f32>>,
     pub videos_hidden: bool,
     /// The watches (by identity) when `videos_hidden` was last applied: one started meanwhile
     /// (through the API, under an open dialog) must be hidden too.
@@ -114,11 +117,11 @@ pub fn live_for(secs: u64) -> SharedString {
     tf("room.live_for", &[("t", &clock(secs))])
 }
 
-fn small_text(t: impl Into<SharedString>) -> Div {
+pub(crate) fn small_text(t: impl Into<SharedString>) -> Div {
     div().text_xs().text_color(rgb(color::muted())).child(t.into())
 }
 
-fn card() -> Div {
+pub(crate) fn card() -> Div {
     div().bg(rgb(color::side())).rounded(px(10.))
 }
 
@@ -251,7 +254,8 @@ impl Shell {
         // Our own popups too (a member's volume, a room's menu): drawn in the main window,
         // under the video windows as the lists were.
         let menu_open = (self.voice_menu.is_some() || self.room_menu.is_some()) && std::env::var_os("STREAMER_DEBUG_LISTS_UNDER_VIDEO").is_none();
-        let hide = self.join_shown() || self.dialog_open() || list_open || menu_open;
+        // And while the middle shows no stage (Home, the studio, a folded stage).
+        let hide = self.join_shown() || self.dialog_open() || list_open || menu_open || (core::chats::enabled() && self.stage_hidden());
         let session = self.core.session.lock().unwrap().clone();
         // By identity: a stopped watch and a new one of the same streamer differ.
         let mut watches: Vec<usize> = session.map(|s| s.watching().iter().map(|w| std::sync::Arc::as_ptr(w) as usize).collect()).unwrap_or_default();
@@ -348,7 +352,7 @@ impl Shell {
             .into_any_element()
     }
 
-    fn room_header(&self, live: &Option<LiveStats>, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn room_header(&self, live: &Option<LiveStats>, cx: &mut Context<Self>) -> impl IntoElement {
         let row = div().h_12().flex_none().px_4().flex().items_center().gap_3().border_b_1().border_color(rgb(color::line()));
         // The chat column, when hidden: a button to show it (with what is unread there).
         let chat_btn = (!self.chat.open && core::chats::enabled()).then(|| {
@@ -371,7 +375,7 @@ impl Shell {
     }
 
     /// Watched streams side by side: one, two in a row, or a 2×2 grid.
-    fn stage(&self, watched: &[PeerView], cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn stage(&self, watched: &[PeerView], cx: &mut Context<Self>) -> impl IntoElement {
         let tiles: Vec<AnyElement> = watched.iter().map(|p| self.tile(p, cx).into_any_element()).collect();
         let mut rows: Vec<Vec<AnyElement>> = vec![];
         let per_row = if tiles.len() == 1 { 1 } else { 2 };
@@ -509,7 +513,7 @@ impl Shell {
         }
     }
 
-    fn live_panel(&self, l: &LiveStats) -> impl IntoElement {
+    pub(crate) fn live_panel(&self, l: &LiveStats) -> impl IntoElement {
         let active: Vec<_> = l.layers.iter().filter(|x| !x.parked).collect();
         let fps = active.iter().map(|x| x.fps).fold(0.0, f64::max).round();
         let limit = settings_upload_limit();
@@ -578,7 +582,9 @@ impl Shell {
             return;
         }
         let tiles = self.snap.peers.iter().filter(|p| p.watching).count();
-        let max = f32::from(self.room.below.max_offset().y);
+        // The room's middle with the chat: nothing may be pushed out under the window's edge;
+        // the studio (or no chat): nothing extra to scroll in its column.
+        let max = if core::chats::enabled() && !(self.layout.studio && self.snap.live.is_some()) { self.room.overflow.get() } else { f32::from(self.room.below.max_offset().y) };
         let view = f32::from(self.room.below.bounds().size.height);
         let placed: Vec<String> = self.room.placed.borrow().iter().map(|(id, r)| format!("{id}:{}", r.map(|(x, y, w, h)| format!("{x},{y},{w}x{h}")).unwrap_or("none".into()))).collect();
         let live = self.snap.live.as_ref().map(|l| format!("viewers {} [{}] layers {} [{}] ceiling {}", l.viewers.len(), l.viewers.iter().map(|v| v.name.as_str()).collect::<Vec<_>>().join(","), l.layers.iter().filter(|x| !x.parked).count(), l.layers.iter().filter(|x| !x.parked).map(|x| x.quality.as_str()).collect::<Vec<_>>().join(","), l.ceiling)).unwrap_or("-".into());

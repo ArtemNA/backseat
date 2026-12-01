@@ -13,7 +13,7 @@ pub mod store;
 pub use engine::{Engine, Event, SendError};
 pub use files::{DataLink, FileState};
 pub use model::{dm_conv, dm_keys, room_conv, Embed, FileRef, Identity, Message};
-pub use store::{ChatStore, DaySum, LocalFile, SqliteStore};
+pub use store::{ChatStore, DaySum, LocalFile, Search, SqliteStore, HAS_CODE, HAS_FILE, HAS_IMAGE, HAS_LINK};
 
 /// Messages are kept this long; older ones are pruned (here and by every member).
 pub const KEEP_DAYS: i64 = 30;

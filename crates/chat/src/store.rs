@@ -41,6 +41,71 @@ pub trait ChatStore: Send {
     /// Where a file is on this computer (ours, shared; or downloaded here). Not synced.
     fn set_local(&mut self, f: &LocalFile) -> Result<(), String>;
     fn local(&self, file_id: &str) -> Result<Option<LocalFile>, String>;
+    /// The messages that match `q`, newest first, at most `limit`.
+    fn search(&self, q: &Search, limit: usize) -> Result<Vec<Message>, String>;
+}
+
+/// What a message holds, for search filters (`Search::has`).
+pub const HAS_FILE: u8 = 1;
+pub const HAS_IMAGE: u8 = 2;
+pub const HAS_LINK: u8 = 4;
+pub const HAS_CODE: u8 = 8;
+
+/// A search over kept messages. Every part given must match.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Search {
+    /// Words, each found anywhere in the text or a file's name (any case).
+    pub text: String,
+    /// Only these chats (empty: any).
+    pub convs: Vec<String>,
+    /// The author's name starts with this (any case).
+    pub from: Option<String>,
+    /// All of these (`HAS_*`).
+    pub has: u8,
+    /// From this time on / before it (ms).
+    pub after: Option<i64>,
+    pub before: Option<i64>,
+}
+
+/// What a search looks through for one message: its text and files' names, lower case.
+fn search_body(m: &Message) -> String {
+    let mut b = m.text.to_lowercase();
+    for f in &m.files {
+        b.push('\n');
+        b.push_str(&f.name.to_lowercase());
+    }
+    b
+}
+
+/// What a message holds (`HAS_*`).
+pub fn has_bits(m: &Message) -> u8 {
+    let mut h = 0;
+    if !m.files.is_empty() {
+        h |= HAS_FILE;
+    }
+    if m.files.iter().any(|f| f.mime.starts_with("image/")) {
+        h |= HAS_IMAGE;
+    }
+    if m.text.contains("https://") || m.text.contains("http://") || !m.embeds.is_empty() {
+        h |= HAS_LINK;
+    }
+    if m.text.contains('`') {
+        h |= HAS_CODE;
+    }
+    h
+}
+
+/// `s` for LIKE, its % _ and \ taken as they are.
+fn like(s: &str) -> String {
+    let mut o = String::from("%");
+    for c in s.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            o.push('\\');
+        }
+        o.push(c);
+    }
+    o.push('%');
+    o
 }
 
 /// A file on this computer that a message refers to.
@@ -95,11 +160,39 @@ impl SqliteStore {
              CREATE INDEX IF NOT EXISTS messages_conv ON messages (conv, day, ts);
              CREATE TABLE IF NOT EXISTS acks (id TEXT NOT NULL, by_key TEXT NOT NULL, PRIMARY KEY (id, by_key));
              CREATE TABLE IF NOT EXISTS files (file_id TEXT PRIMARY KEY, msg_id TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS local_files (file_id TEXT PRIMARY KEY, path TEXT NOT NULL, conv TEXT NOT NULL, size INTEGER NOT NULL, mine INTEGER NOT NULL);",
+             CREATE TABLE IF NOT EXISTS local_files (file_id TEXT PRIMARY KEY, path TEXT NOT NULL, conv TEXT NOT NULL, size INTEGER NOT NULL, mine INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS search (id TEXT PRIMARY KEY, conv TEXT NOT NULL, ts INTEGER NOT NULL, who TEXT NOT NULL, body TEXT NOT NULL, has INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS search_ts ON search (ts);",
         )
         .map_err(e)?;
-        Ok(Self { db })
+        let mut s = Self { db };
+        s.index_missing()?;
+        Ok(s)
     }
+}
+
+impl SqliteStore {
+    /// Messages kept before search came (0.2): into the search table, once.
+    fn index_missing(&mut self) -> Result<(), String> {
+        let missing: Vec<Message> = {
+            let mut st = self.db.prepare("SELECT json FROM messages WHERE id NOT IN (SELECT id FROM search)").map_err(e)?;
+            let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(e)?;
+            rows.filter_map(|r| r.ok()).filter_map(parse).collect()
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let tx = self.db.transaction().map_err(e)?;
+        for m in &missing {
+            index(&tx, m)?;
+        }
+        tx.commit().map_err(e)
+    }
+}
+
+fn index(db: &Connection, m: &Message) -> Result<(), String> {
+    db.execute("INSERT OR IGNORE INTO search (id, conv, ts, who, body, has) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![m.id, m.conv, m.ts, m.name.to_lowercase(), search_body(m), has_bits(m)]).map_err(e)?;
+    Ok(())
 }
 
 fn parse(json: String) -> Option<Message> {
@@ -111,6 +204,7 @@ impl ChatStore for SqliteStore {
         let json = serde_json::to_string(m).map_err(|x| x.to_string())?;
         let n = self.db.execute("INSERT OR IGNORE INTO messages (id, conv, ts, day, json) VALUES (?1, ?2, ?3, ?4, ?5)", params![m.id, m.conv, m.ts, m.day(), json]).map_err(e)?;
         if n == 1 {
+            index(&self.db, m)?;
             for f in &m.files {
                 // The first message with a file id keeps it (another cannot take it over).
                 self.db.execute("INSERT OR IGNORE INTO files (file_id, msg_id) VALUES (?1, ?2)", params![f.file_id, m.id]).map_err(e)?;
@@ -163,6 +257,7 @@ impl ChatStore for SqliteStore {
         tx.execute("DELETE FROM acks WHERE id IN (SELECT id FROM messages WHERE ts < ?1)", params![before_ts]).map_err(e)?;
         tx.execute("DELETE FROM local_files WHERE file_id IN (SELECT file_id FROM files WHERE msg_id IN (SELECT id FROM messages WHERE ts < ?1))", params![before_ts]).map_err(e)?;
         tx.execute("DELETE FROM files WHERE msg_id IN (SELECT id FROM messages WHERE ts < ?1)", params![before_ts]).map_err(e)?;
+        tx.execute("DELETE FROM search WHERE ts < ?1", params![before_ts]).map_err(e)?;
         let n = tx.execute("DELETE FROM messages WHERE ts < ?1", params![before_ts]).map_err(e)?;
         tx.commit().map_err(e)?;
         Ok(n)
@@ -192,6 +287,43 @@ impl ChatStore for SqliteStore {
             .query_row("SELECT path, conv, size, mine FROM local_files WHERE file_id = ?1", params![file_id], |r| Ok(LocalFile { file_id: file_id.into(), path: r.get::<_, String>(0)?.into(), conv: r.get(1)?, size: r.get::<_, i64>(2)? as u64, mine: r.get(3)? }))
             .optional()
             .map_err(e)
+    }
+
+    fn search(&self, q: &Search, limit: usize) -> Result<Vec<Message>, String> {
+        let mut sql = String::from("SELECT m.json FROM search s JOIN messages m ON m.id = s.id WHERE 1");
+        let mut args: Vec<rusqlite::types::Value> = vec![];
+        for w in q.text.to_lowercase().split_whitespace() {
+            sql.push_str(" AND s.body LIKE ? ESCAPE '\\'");
+            args.push(like(w).into());
+        }
+        if !q.convs.is_empty() {
+            sql.push_str(&format!(" AND s.conv IN ({})", vec!["?"; q.convs.len()].join(",")));
+            args.extend(q.convs.iter().map(|c| c.clone().into()));
+        }
+        if let Some(f) = q.from.as_deref().filter(|f| !f.is_empty()) {
+            sql.push_str(" AND s.who LIKE ? ESCAPE '\\'");
+            let mut p = like(&f.to_lowercase());
+            p.remove(0);
+            args.push(p.into());
+        }
+        if q.has != 0 {
+            sql.push_str(" AND (s.has & ?) = ?");
+            args.push((q.has as i64).into());
+            args.push((q.has as i64).into());
+        }
+        if let Some(a) = q.after {
+            sql.push_str(" AND s.ts >= ?");
+            args.push(a.into());
+        }
+        if let Some(b) = q.before {
+            sql.push_str(" AND s.ts < ?");
+            args.push(b.into());
+        }
+        sql.push_str(" ORDER BY s.ts DESC, s.id DESC LIMIT ?");
+        args.push((limit as i64).into());
+        let mut st = self.db.prepare(&sql).map_err(e)?;
+        let rows = st.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(0)).map_err(e)?;
+        Ok(rows.filter_map(|r| r.ok()).filter_map(parse).collect())
     }
 
     fn convs(&self) -> Result<Vec<(String, i64)>, String> {
@@ -247,6 +379,90 @@ mod tests {
         assert_eq!(SqliteStore::open(&p).unwrap().get(&[m.id.clone()]).unwrap(), vec![m]);
         for ext in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{ext}", p.display()));
+        }
+    }
+
+    fn file(name: &str, mime: &str) -> crate::FileRef {
+        crate::FileRef { file_id: crate::model::random_hex(16), sha256: "0".repeat(64), name: name.into(), size: 10, mime: mime.into(), owner: String::new(), thumb: None }
+    }
+
+    fn texts(v: Vec<Message>) -> Vec<String> {
+        v.into_iter().map(|m| m.text).collect()
+    }
+
+    #[test]
+    fn search_text_files_filters() {
+        let mut s = SqliteStore::memory().unwrap();
+        let (a, b) = (Identity::generate(), Identity::generate());
+        let m = [
+            a.write("room:x", "Олена", 10, "Привіт, ГРА о дев'ятій", None, vec![]),
+            b.write("room:x", "Taras", 20, "see https://example.org", None, vec![]),
+            b.write("room:x", "Taras", 30, "run `cargo build` 100% done", None, vec![]),
+            a.write_files(a.write("room:y", "Олена", 40, "", None, vec![]), vec![file("Save_Game.zip", "application/zip"), file("shot.png", "image/png")]),
+            a.write("dm:1:2", "Олена", 50, "гра завтра", None, vec![]),
+        ];
+        for x in &m {
+            s.add(x).unwrap();
+        }
+        let q = |q: Search| texts(s.search(&q, 10).unwrap());
+        // Any case, Cyrillic too, every word anywhere; newest first.
+        assert_eq!(q(Search { text: "гра".into(), ..Default::default() }), vec!["гра завтра", "Привіт, ГРА о дев'ятій"]);
+        assert_eq!(q(Search { text: "дев'ятій привіт".into(), ..Default::default() }), vec!["Привіт, ГРА о дев'ятій"]);
+        // A file's name; % and _ are themselves, not patterns.
+        assert_eq!(s.search(&Search { text: "save_game".into(), ..Default::default() }, 10).unwrap().len(), 1);
+        assert_eq!(s.search(&Search { text: "save%".into(), ..Default::default() }, 10).unwrap().len(), 0);
+        assert_eq!(q(Search { text: "100%".into(), ..Default::default() }), vec!["run `cargo build` 100% done"]);
+        // Chats, author, kinds, time.
+        assert_eq!(q(Search { text: "гра".into(), convs: vec!["room:x".into()], ..Default::default() }), vec!["Привіт, ГРА о дев'ятій"]);
+        assert_eq!(s.search(&Search { from: Some("ole".into()), ..Default::default() }, 10).unwrap().len(), 0);
+        assert_eq!(s.search(&Search { from: Some("ОЛ".into()), ..Default::default() }, 10).unwrap().len(), 3);
+        assert_eq!(q(Search { has: HAS_LINK, ..Default::default() }), vec!["see https://example.org"]);
+        assert_eq!(q(Search { has: HAS_CODE, ..Default::default() }), vec!["run `cargo build` 100% done"]);
+        assert_eq!(s.search(&Search { has: HAS_FILE | HAS_IMAGE, ..Default::default() }, 10).unwrap().len(), 1);
+        assert_eq!(q(Search { after: Some(20), before: Some(40), ..Default::default() }), vec!["run `cargo build` 100% done", "see https://example.org"]);
+        assert_eq!(s.search(&Search::default(), 2).unwrap().len(), 2);
+        // Pruned messages are not found.
+        s.prune(35).unwrap();
+        assert_eq!(texts(s.search(&Search { text: "гра".into(), ..Default::default() }, 10).unwrap()), vec!["гра завтра"]);
+    }
+
+    #[test]
+    fn search_finds_messages_kept_before_it() {
+        let p = std::env::temp_dir().join(format!("chat-store-{}.db", crate::model::random_hex(4)));
+        let a = Identity::generate();
+        let m = a.write("room:x", "A", 5, "old words", None, vec![]);
+        {
+            let mut st = SqliteStore::open(&p).unwrap();
+            st.add(&m).unwrap();
+            // As a store from before search: the message without its search row.
+            st.db.execute("DELETE FROM search", []).unwrap();
+            assert_eq!(st.search(&Search { text: "old".into(), ..Default::default() }, 10).unwrap().len(), 0);
+        }
+        assert_eq!(SqliteStore::open(&p).unwrap().search(&Search { text: "old".into(), ..Default::default() }, 10).unwrap(), vec![m]);
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{ext}", p.display()));
+        }
+    }
+
+    /// cargo test -p chat --release -- --ignored --nocapture search_speed
+    #[test]
+    #[ignore]
+    fn search_speed() {
+        let mut s = SqliteStore::memory().unwrap();
+        let a = Identity::generate();
+        let words = ["гра", "стрім", "build", "привіт", "завтра", "save", "code", "match"];
+        s.db.execute_batch("BEGIN").unwrap();
+        for i in 0..50_000i64 {
+            let t = format!("{} {} message number {i} with some more text to look through", words[(i % 8) as usize], words[((i / 8) % 8) as usize]);
+            s.add(&a.write(if i % 3 == 0 { "room:x" } else { "room:y" }, "A", i, &t, None, vec![])).unwrap();
+        }
+        s.db.execute_batch("COMMIT").unwrap();
+        let mut ms = vec![];
+        for q in ["гра стрім", "number 4999", "nothing like this", "привіт"] {
+            let t = std::time::Instant::now();
+            let n = s.search(&Search { text: q.into(), ..Default::default() }, 50).unwrap().len();
+            ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            println!("{q:20} {n:3} found  {:.1} ms", ms.last().unwrap());
         }
     }
 }

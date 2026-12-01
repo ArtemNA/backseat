@@ -1,7 +1,7 @@
-//! The room's chat, a column to the right of the streams (as Discord's chat beside a call):
-//! the room's own chat and private ones as tabs, messages with their formatting (code blocks
-//! with a copy button, inline code, bold, italic, struck, spoilers, quotes, links), link
-//! previews, and the box to write in (Enter sends, Shift+Enter a new line).
+//! The chat in the middle of the window (`layout`): the open room's chat, or on "Home" a
+//! private one. Messages with their formatting (code blocks with a copy button, inline code,
+//! bold, italic, struck, spoilers, quotes, links), link previews, files, and the box to write
+//! in (Enter sends, Shift+Enter a new line).
 
 use crate::i18n::{t, tf};
 use crate::{color, settings, Shell};
@@ -19,14 +19,12 @@ use std::time::{Duration, Instant};
 
 /// Messages shown (the newest).
 const SHOWN: usize = 300;
-/// Width of the column.
-pub const WIDTH: f32 = 380.;
 
 pub struct ChatPanel {
     pub open: bool,
     /// The room it shows, and the chat in it.
     room: String,
-    conv: Option<String>,
+    pub conv: Option<String>,
     pub input: Entity<TextareaState>,
     scroll: ScrollHandle,
     /// `chats::chat_gen` when read last.
@@ -52,6 +50,12 @@ pub struct ChatPanel {
     files: HashMap<String, FileState>,
     /// Files being hashed before they are shared.
     preparing: usize,
+    /// "Home" (private chats) is open instead of a room; `conv` is the private chat there.
+    pub home: bool,
+    /// Private chats from every room ("Home"'s list).
+    pub dms: Vec<chats::DmItem>,
+    /// What was shown last (a change scrolls to the end).
+    shown_key: String,
     _sub: Subscription,
 }
 
@@ -64,17 +68,33 @@ impl ChatPanel {
             }
         });
         let open = settings().get("chat.open").and_then(|v| v.as_bool()).unwrap_or(true);
-        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), preparing: 0, _sub }
+        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), _sub }
     }
 
     /// The chat on screen.
-    fn current(&self) -> String {
+    pub fn current(&self) -> String {
         self.conv.clone().unwrap_or_else(|| chat::room_conv(&self.room))
+    }
+
+    /// The room whose chat carries the one on screen: the open room's, or for a private chat
+    /// one where that person is online now (else any: the history is in one store).
+    pub fn via(&self) -> String {
+        if !self.home {
+            return self.room.clone();
+        }
+        let cur = self.current();
+        self.dms.iter().find(|d| d.conv == cur).and_then(|d| d.via.clone()).or_else(chats::chat_any_room).unwrap_or_default()
+    }
+
+    /// The private chat on screen can reach its person now.
+    pub fn dm_online(&self) -> bool {
+        let cur = self.current();
+        self.dms.iter().any(|d| d.conv == cur && d.via.is_some())
     }
 }
 
 /// Local time of a message: "14:05", or "29.11 14:05" on another day.
-fn when(ts: i64) -> String {
+pub(crate) fn when(ts: i64) -> String {
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
     let local = |ms: i64| -> Option<SYSTEMTIME> {
@@ -112,11 +132,13 @@ impl Shell {
         let room_changed = p.room != room;
         if room_changed {
             p.room = room.clone();
-            p.conv = None;
+            if !p.home {
+                p.conv = None;
+            }
             p.stick = true;
             p.images.clear();
         }
-        let visible = p.open && self.snap.connected;
+        let visible = self.snap.connected || p.home;
         // A direct connection: its chat is the private one with the other person.
         if self.snap.direct.is_some() && p.conv.is_none() {
             if let Some(dm) = p.peers.first().and_then(|(_, k, _)| chats::chat_dm(k)) {
@@ -125,14 +147,23 @@ impl Shell {
                 p.seen = u64::MAX;
             }
         }
-        chats::chat_viewing(visible.then(|| (room.clone(), p.current())));
-        if gen == p.seen && !room_changed {
+        let read = p.via();
+        chats::chat_viewing(visible.then(|| (read.clone(), p.current())));
+        let key = format!("{}|{}", p.home, p.current());
+        let key_changed = key != p.shown_key;
+        if gen == p.seen && !room_changed && !key_changed {
             return;
+        }
+        if key_changed {
+            p.shown_key = key;
+            p.stick = true;
         }
         p.seen = chats::chat_gen();
         p.convs = chats::chat_convs(&room);
         p.peers = chats::chat_peers(&room);
-        let msgs = chats::chat_messages(&room, &p.current(), SHOWN);
+        p.dms = chats::chat_dms();
+        let read = p.via();
+        let msgs = chats::chat_messages(&read, &p.current(), SHOWN);
         // New at the end and we were at (or near) the bottom: follow it.
         let near_bottom = {
             let max = p.scroll.max_offset().y;
@@ -142,11 +173,13 @@ impl Shell {
         if msgs.last().map(|m| &m.id) != p.msgs.last().map(|m| &m.id) && (near_bottom || msgs.last().is_some_and(|m| m.mine)) {
             p.stick = true;
         }
-        p.files = msgs.iter().flat_map(|m| m.files.iter()).map(|f| (f.file_id.clone(), chats::chat_file_state(&room, &f.file_id))).collect();
+        p.files = msgs.iter().flat_map(|m| m.files.iter()).map(|f| (f.file_id.clone(), chats::chat_file_state(&read, &f.file_id))).collect();
         p.msgs = msgs;
     }
 
-    fn open_conv(&mut self, conv: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens a chat: None, the room's; Some, a private one (on "Home").
+    pub fn open_conv(&mut self, conv: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat.home = conv.is_some() && self.snap.direct.is_none();
         self.chat.conv = conv;
         self.chat.stick = true;
         self.chat.seen = u64::MAX;
@@ -169,7 +202,7 @@ impl Shell {
         if text.trim().is_empty() || self.chat.sending {
             return;
         }
-        let (room, conv) = (self.chat.room.clone(), self.chat.current());
+        let (room, conv) = (self.chat.via(), self.chat.current());
         self.chat.input.update(cx, |i, cx| i.set_value("", window, cx));
         self.chat.sending = true;
         self.chat.error = None;
@@ -205,7 +238,7 @@ impl Shell {
         }
         let text = self.chat.input.read(cx).value().trim_end_matches(['\n', '\r']).to_string();
         self.chat.input.update(cx, |i, cx| i.set_value("", window, cx));
-        let (room, conv) = (self.chat.room.clone(), self.chat.current());
+        let (room, conv) = (self.chat.via(), self.chat.current());
         self.chat.preparing += paths.len();
         self.chat.error = None;
         let n = paths.len();
@@ -237,7 +270,7 @@ impl Shell {
     }
 
     fn file_do(&mut self, file_id: String, what: &'static str, cx: &mut Context<Self>) {
-        let room = self.chat.room.clone();
+        let room = self.chat.via();
         match what {
             "get" => {
                 if let Err(e) = chats::chat_download(&room, &file_id) {
@@ -278,7 +311,9 @@ impl Shell {
         self.chat.copied.as_ref().is_some_and(|(k, at)| k == key && at.elapsed() < Duration::from_millis(1500))
     }
 
-    pub fn render_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The chat itself: its messages (scrolling), a notice, and the box to write in. Fills
+    /// the space it is given (the middle column under the stage, or "Home").
+    pub fn chat_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.chat.stick {
             self.chat.stick = false;
             self.chat.scroll.scroll_to_bottom();
@@ -289,46 +324,9 @@ impl Shell {
         let p = &self.chat;
         let cur = p.current();
         let room_conv = chat::room_conv(&p.room);
-        let conv_info = p.convs.iter().find(|c| c.conv == cur).cloned();
-        let title = match conv_info.as_ref().filter(|c| c.key.is_some()) {
-            Some(c) => format!("@{}", c.name),
-            None => format!("# {}", t("chat.room")),
-        };
-        // Tabs: the room's chat, private chats, and anyone online with none yet.
-        let mut tabs: Vec<(Option<String>, String, u32, bool)> = vec![];
-        for c in &p.convs {
-            let label = if c.key.is_some() { c.name.clone() } else { format!("# {}", t("chat.room")) };
-            tabs.push(((c.conv != room_conv).then(|| c.conv.clone()), label, c.unread, c.online || c.key.is_none()));
-        }
-        // (A direct connection has no room chat: only the private one.)
-        if tabs.is_empty() && self.snap.direct.is_none() {
-            tabs.push((None, format!("# {}", t("chat.room")), 0, true));
-        }
-        for (_, key, name) in &p.peers {
-            if let Some(dm) = chats::chat_dm(key).filter(|dm| !p.convs.iter().any(|c| c.conv == *dm)) {
-                tabs.push((Some(dm), name.clone(), 0, true));
-            }
-        }
-        let tab_row = div().id("chat-tabs").flex_none().flex().gap_1().px_3().py_2().overflow_x_scroll().border_b_1().border_color(rgb(color::line())).children(tabs.into_iter().enumerate().map(|(i, (conv, label, unread, online))| {
-            let on = conv.clone().unwrap_or_else(|| room_conv.clone()) == cur;
-            let c2 = conv.clone();
-            div()
-                .id(("chat-tab", i))
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap_1()
-                .px_2()
-                .py_0p5()
-                .rounded_md()
-                .cursor_pointer()
-                .when(on, |d| d.bg(rgb(color::select())).text_color(rgb(color::bright())))
-                .when(!on, |d| d.text_color(rgb(if online { color::muted() } else { color::quiet() })).hover(|s| s.bg(rgb(color::hover()))))
-                .when(conv.is_some(), |d| d.child(Icon::default().path("icons/at-sign.svg").xsmall()))
-                .child(div().max_w(px(120.)).truncate().child(label))
-                .when(unread > 0, |d| d.child(div().px_1p5().rounded_full().bg(rgb(color::live())).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(unread.min(99).to_string())))
-                .on_click(cx.listener(move |s, _, w, cx| s.open_conv(c2.clone(), w, cx)))
-        }));
+        let private = cur != room_conv;
+        let dm_name = p.dms.iter().find(|d| d.conv == cur).map(|d| d.name.clone()).or_else(|| p.convs.iter().find(|c| c.conv == cur).map(|c| c.name.clone())).unwrap_or_default();
+        let title = if private { format!("@{dm_name}") } else { format!("# {}", t("chat.room")) };
         let me_weak = cx.entity().downgrade();
         let mut list = div().flex().flex_col().pb_2();
         let mut prev: Option<&MsgView> = None;
@@ -339,9 +337,13 @@ impl Shell {
             prev = Some(m);
         }
         if p.msgs.is_empty() {
-            list = list.child(div().px_4().py_6().text_color(rgb(color::muted())).text_center().child(if conv_info.as_ref().is_some_and(|c| c.key.is_some()) || cur != room_conv { t("chat.empty_dm") } else { t("chat.empty") }));
+            list = list.child(div().px_4().py_6().text_color(rgb(color::muted())).text_center().child(if private { t("chat.empty_dm") } else { t("chat.empty") }));
         }
-        let can_send = cur == room_conv && !p.peers.is_empty() || conv_info.as_ref().is_some_and(|c| c.online) || (cur != room_conv && p.peers.iter().any(|(_, k, _)| chats::chat_dm(k).as_deref() == Some(cur.as_str())));
+        let can_send = if private {
+            p.dm_online() || (self.snap.direct.is_some() && !p.peers.is_empty())
+        } else {
+            !p.peers.is_empty()
+        };
         let notice = p.error.clone().or_else(|| (!can_send).then(|| t("chat.nobody").to_string()));
         let placeholder = tf("chat.write", &[("to", &title)]).to_string();
         // The placeholder follows the chat (a value set each draw only when it changed).
@@ -353,27 +355,22 @@ impl Shell {
         let p = &self.chat;
         div()
             .id("chat")
-            .w(px(WIDTH))
-            .flex_none()
-            .h_full()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
             .flex()
             .flex_col()
-            .bg(rgb(color::main()))
-            .border_l_1()
-            .border_color(rgb(color::line()))
-            .child(div().h_12().flex_none().px_4().flex().items_center().gap_2().border_b_1().border_color(rgb(color::line())).child(Icon::default().path("icons/message-square.svg").small().text_color(rgb(color::muted()))).child(div().flex_1().truncate().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(title)).child(crate::icon_button("chat-close", "icons/x.svg", t("chat.hide"), color::bright()).on_click(cx.listener(|s, _, _, cx| s.toggle_chat(cx)))))
-            .child(tab_row)
             .child(div().id("chat-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&p.scroll).child(list).vertical_scrollbar(&p.scroll))
-            .when_some(notice, |d, n| d.child(div().mx_3().mb_1().px_3().py_1p5().rounded_md().bg(rgb(0x3a3220)).text_xs().text_color(rgb(0xf0d48a)).child(n)))
-            .when(p.preparing > 0, |d| d.child(div().mx_3().mb_1().text_xs().text_color(rgb(color::muted())).child(tf("chat.preparing", &[("n", &p.preparing)]))))
+            .when_some(notice, |d, n| d.child(div().mx_4().mb_1().px_3().py_1p5().rounded_md().bg(rgb(0x3a3220)).text_xs().text_color(rgb(0xf0d48a)).child(n)))
+            .when(p.preparing > 0, |d| d.child(div().mx_4().mb_1().text_xs().text_color(rgb(color::muted())).child(tf("chat.preparing", &[("n", &p.preparing)]))))
             // A file dropped anywhere on the chat is shared there.
-            .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(rgb(0x2f3a5a)))
+            .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(rgb(color::hover())))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, window, cx| s.share_files(paths.paths().to_vec(), window, cx)))
             .child(
                 div()
                     .flex_none()
-                    .mx_3()
-                    .mb_3()
+                    .mx_4()
+                    .mb_4()
                     .rounded_lg()
                     .bg(rgb(color::input()))
                     .flex()
@@ -702,8 +699,9 @@ impl Shell {
         };
         let msgs: Vec<String> = p.msgs.iter().map(|m| format!("{}:{}{}{}", m.name, m.text.replace('\n', "\\n"), if m.embeds.is_empty() { String::new() } else { format!(" [embed {}]", m.embeds.iter().map(|e| format!("{}|{}|thumb {}", e.site, e.title, e.thumb.as_ref().map_or(0, |t| t.len()))).collect::<Vec<_>>().join(",")) }, m.files.iter().map(&file).collect::<String>())).collect();
         let convs: Vec<String> = p.convs.iter().map(|c| format!("{}{}:{}", if c.key.is_some() { "@" } else { "#" }, c.name, c.unread)).collect();
-        let unread: u32 = chats::chat_unread_rooms().values().sum();
-        let line = format!("open {}; conv {}; convs [{}]; peers {}; unread {unread}; msgs [{}]", p.open, if p.conv.is_some() { "dm" } else { "room" }, convs.join(" "), p.peers.len(), msgs.join(" | "));
+        // Rooms' and private chats' (counted apart: Home's badge).
+        let unread: u32 = chats::chat_unread_rooms().values().sum::<u32>() + chats::chat_unread_dms();
+        let line = format!("open {}; home {}; conv {}; convs [{}]; peers {}; unread {unread}; msgs [{}]", p.open, p.home, if p.conv.is_some() { "dm" } else { "room" }, convs.join(" "), p.peers.len(), msgs.join(" | "));
         if line != p.reported {
             eprintln!("test: chat {line}");
             self.chat.reported = line;
@@ -845,6 +843,18 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                     }
                 }
                 "room" => s.open_conv(None, window, cx),
+                // Search: the box's text, a filter by name (files, images, links, code, day,
+                // week), every chat or this one, and the first result opened.
+                "search" => {
+                    s.search.input.update(cx, |i, cx| i.set_value(arg.clone(), window, cx));
+                    s.run_search(cx);
+                }
+                "searchhas" => s.search_filter(&arg, cx),
+                "searchall" => {
+                    s.search.all = arg != "here";
+                    s.run_search(cx);
+                }
+                "openfound" => s.open_first_found(window, cx),
                 "share" => s.share_files(arg.split('|').map(std::path::PathBuf::from).collect(), window, cx),
                 // A picture pasted (the clipboard's content built here from the file, through
                 // the same handling as Ctrl+V: the user's clipboard is never touched).

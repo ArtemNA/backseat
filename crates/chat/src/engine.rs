@@ -225,6 +225,11 @@ impl Engine {
         i.store.convs().unwrap_or_default().into_iter().map(|(c, _)| c).filter(|c| *c == self.room || dm_keys(c).is_some_and(|(a, b)| a == self.my_key || b == self.my_key)).collect()
     }
 
+    /// Kept messages that match `q`, newest first.
+    pub fn search(&self, q: &crate::Search, limit: usize) -> Vec<Message> {
+        self.inner.lock().unwrap().store.search(q, limit).unwrap_or_default()
+    }
+
     /// How many others have our message `id`.
     pub fn delivered(&self, id: &str) -> usize {
         self.inner.lock().unwrap().store.acks(id).unwrap_or(0)

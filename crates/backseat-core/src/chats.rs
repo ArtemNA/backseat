@@ -204,9 +204,12 @@ fn on_event(room: &str, my: &str, engine: &Weak<Engine>, e: Event) {
                 });
             }
             st.names.insert(msg.author.clone(), msg.name.clone());
-            let here = st.viewing.as_ref().is_some_and(|(r, c)| r == room && *c == msg.conv);
+            // A private chat is one, whichever room it came through (it lives on "Home").
+            let dm = msg.conv.starts_with("dm:");
+            let here = st.viewing.as_ref().is_some_and(|(r, c)| *c == msg.conv && (dm || r == room));
             if msg.author != my && !here {
-                *st.unread.entry((room.to_string(), msg.conv.clone())).or_default() += 1;
+                let key = (if dm { String::new() } else { room.to_string() }, msg.conv.clone());
+                *st.unread.entry(key).or_default() += 1;
             }
             // A sound for a new message from someone else, unless it shows in front of us now.
             // (Not for ones caught up on after being away.)
@@ -275,7 +278,8 @@ pub fn chat_convs(room: &str) -> Vec<ChatConv> {
     let me = e.my_key().to_string();
     let peers = if alive { e.peers() } else { vec![] };
     let st = state().lock().unwrap();
-    let unread = |c: &str| st.unread.get(&(room.to_string(), c.to_string())).copied().unwrap_or(0);
+    // A private chat's are kept under no room (`""`): the same in every room it shows in.
+    let unread = |c: &str| st.unread.get(&(if c.starts_with("dm:") { String::new() } else { room.to_string() }, c.to_string())).copied().unwrap_or(0);
     let room_conv = e.room().to_string();
     // A direct connection: only the private chat with the other person (and those before).
     let direct = room_conv.starts_with("room:direct-");
@@ -317,22 +321,110 @@ pub fn chat_messages(room: &str, conv: &str, limit: usize) -> Vec<MsgView> {
 /// The chat on screen (None: none); its unread count goes to 0.
 pub fn chat_viewing(v: Option<(String, String)>) {
     let mut st = state().lock().unwrap();
-    if let Some(k) = &v {
-        if st.unread.remove(k).is_some() {
+    if let Some((r, c)) = &v {
+        // A private chat's unread is kept under no room (`on_event`).
+        let key = (if c.starts_with("dm:") { String::new() } else { r.clone() }, c.clone());
+        if st.unread.remove(&key).is_some() {
             GEN.fetch_add(1, Ordering::SeqCst);
         }
     }
     st.viewing = v;
 }
 
-/// Unread messages by room code (all its chats).
+/// Unread messages by room code (its own chat; private chats are counted on "Home",
+/// `chat_unread_dms`).
 pub fn chat_unread_rooms() -> HashMap<String, u32> {
     let st = state().lock().unwrap();
     let mut out = HashMap::new();
     for ((r, _), n) in &st.unread {
-        *out.entry(r.clone()).or_default() += n;
+        if !r.is_empty() {
+            *out.entry(r.clone()).or_default() += n;
+        }
     }
     out
+}
+
+/// Unread private messages, all together.
+pub fn chat_unread_dms() -> u32 {
+    state().lock().unwrap().unread.iter().filter(|((r, _), _)| r.is_empty()).map(|(_, n)| n).sum()
+}
+
+/// A private chat for "Home": with whom, unread, and the room it can go through now (one
+/// where they are online), if any.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DmItem {
+    pub conv: String,
+    pub key: String,
+    pub name: String,
+    pub unread: u32,
+    pub via: Option<String>,
+    /// Has messages (else: someone online in a shared room, no chat yet).
+    pub history: bool,
+}
+
+/// Every private chat: those with history (newest first), then people online in a shared
+/// room with none yet.
+pub fn chat_dms() -> Vec<DmItem> {
+    let Some(me) = my_key() else { return vec![] };
+    let engines: Vec<(String, Arc<Engine>, bool)> = state().lock().unwrap().rooms.iter().map(|(r, x)| (r.clone(), x.engine.clone(), x.session.upgrade().is_some())).collect();
+    // Who is online where: key -> (room, name).
+    let mut online: HashMap<String, (String, String)> = HashMap::new();
+    for (r, e, alive) in &engines {
+        if *alive {
+            for (_, k, n) in e.peers() {
+                online.entry(k).or_insert((r.clone(), n));
+            }
+        }
+    }
+    let convs = engines.first().map(|(_, e, _)| e.history_convs()).unwrap_or_default();
+    let st = state().lock().unwrap();
+    let mut out = vec![];
+    let mut listed = std::collections::HashSet::new();
+    for c in convs {
+        let Some((a, b)) = chat::dm_keys(&c) else { continue };
+        let other = if a == me { b } else { a }.to_string();
+        listed.insert(other.clone());
+        let on = online.get(&other);
+        out.push(DmItem { unread: st.unread.get(&(String::new(), c.clone())).copied().unwrap_or(0), name: st.names.get(&other).cloned().or_else(|| on.map(|o| o.1.clone())).unwrap_or_else(|| other[..8].to_string()), via: on.map(|o| o.0.clone()), conv: c, key: other, history: true });
+    }
+    let mut extra: Vec<DmItem> = online.iter().filter(|(k, _)| !listed.contains(*k)).map(|(k, (r, n))| DmItem { conv: chat::dm_conv(&me, k), key: k.clone(), name: n.clone(), unread: 0, via: Some(r.clone()), history: false }).collect();
+    extra.sort_by(|a, b| a.name.cmp(&b.name));
+    out.extend(extra);
+    out
+}
+
+/// Any room with a chat (a private chat's history is read through any: the store is one).
+/// A message found by `chat_search`, and the chat it is in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub conv: String,
+    pub msg: MsgView,
+}
+
+/// Searches the kept messages. `q.convs` empty: every chat that can be opened here (the
+/// connected rooms' and our private ones).
+pub fn chat_search(mut q: chat::Search, limit: usize) -> Vec<Found> {
+    let engines: Vec<Arc<Engine>> = state().lock().unwrap().rooms.values().map(|r| r.engine.clone()).collect();
+    let Some(e) = engines.first().cloned() else { return vec![] };
+    if q.convs.is_empty() {
+        let mut all: Vec<String> = engines.iter().flat_map(|e| e.history_convs()).collect();
+        all.extend(state().lock().unwrap().rooms.keys().map(|r| chat::room_conv(r)));
+        all.sort();
+        all.dedup();
+        q.convs = all;
+    }
+    let me = e.my_key().to_string();
+    e.search(&q, limit)
+        .into_iter()
+        .map(|m| {
+            let mine = m.author == me;
+            Found { conv: m.conv.clone(), msg: MsgView { delivered: if mine { e.delivered(&m.id) } else { 0 }, id: m.id, mine, author: m.author, name: m.name, ts: m.ts, text: m.text, embeds: m.embeds, files: m.files } }
+        })
+        .collect()
+}
+
+pub fn chat_any_room() -> Option<String> {
+    state().lock().unwrap().rooms.keys().next().cloned()
 }
 
 /// Sends `text` to a room's chat `conv`. Blocks a moment when the text has a link and
