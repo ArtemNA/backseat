@@ -4,7 +4,8 @@
 //! redraws when `chat_gen` changes.
 //!
 //! Where: %LOCALAPPDATA%\Backseat\chat.db and chat.key (this install's key), or the folder in
-//! STREAMER_CHAT_DIR (tests: each app its own). STREAMER_NO_CHAT: no chat at all.
+//! STREAMER_CHAT_DIR (tests: each app its own); a test run without it uses its state file's
+//! folder (`state_file`), never the real one. STREAMER_NO_CHAT: no chat at all.
 
 use chat::{Embed, Engine, Event, Identity};
 use media::session::Session;
@@ -60,7 +61,8 @@ fn dir() -> Option<std::path::PathBuf> {
     if let Some(d) = std::env::var_os("STREAMER_CHAT_DIR") {
         return Some(d.into());
     }
-    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Backseat"))
+    // As the state file: a test run keeps its chat (and its key) next to its own state.
+    crate::state_file()?.parent().map(|p| p.to_path_buf())
 }
 
 fn identity() -> Option<&'static Identity> {
@@ -307,15 +309,28 @@ pub fn chat_dm(key: &str) -> Option<String> {
 
 /// A chat's last `limit` messages, oldest first.
 pub fn chat_messages(room: &str, conv: &str, limit: usize) -> Vec<MsgView> {
+    chat_messages_before(room, conv, None, limit)
+}
+
+/// A chat's messages before `before` (ms; None: up to now), the last `limit`, oldest first.
+pub fn chat_messages_before(room: &str, conv: &str, before: Option<i64>, limit: usize) -> Vec<MsgView> {
     let Some((e, _)) = engine(room) else { return vec![] };
     let me = e.my_key().to_string();
-    e.history(conv, None, limit)
+    e.history(conv, before, limit)
         .into_iter()
         .map(|m| {
             let mine = m.author == me;
             MsgView { delivered: if mine { e.delivered(&m.id) } else { 0 }, id: m.id, mine, author: m.author, name: m.name, ts: m.ts, text: m.text, embeds: m.embeds, files: m.files }
         })
         .collect()
+}
+
+/// A chat's unread count to 0 (read elsewhere: the local API). A room's chat by its room code.
+pub fn chat_mark_read(room: &str, conv: &str) {
+    let key = (if conv.starts_with("dm:") { String::new() } else { room.to_string() }, conv.to_string());
+    if state().lock().unwrap().unread.remove(&key).is_some() {
+        GEN.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// The chat on screen (None: none); its unread count goes to 0.

@@ -121,6 +121,12 @@ e.g. 4–5 times a second, while the screen that shows it is open.
 | POST | `/api/v1/watch/{id}/volume` | That stream's volume. |
 | POST | `/api/v1/watch/{id}/quality` | Ask for a lower quality. |
 | POST | `/api/v1/watch/{id}/window` | Fullscreen, pop out, stats overlay of the video window. |
+| GET | `/api/v1/chats` | **Beta.** Chats (rooms' and private) with what is unread. |
+| GET | `/api/v1/chats/messages` | **Beta.** A chat's messages. |
+| POST | `/api/v1/chats/send` | **Beta.** Send a message. |
+| POST | `/api/v1/chats/read` | **Beta.** Mark a chat read. |
+| POST | `/api/v1/chats/dm` | **Beta.** The private chat with someone online. |
+| GET | `/api/v1/chats/search` | **Beta.** Search messages and files' names. |
 
 ### GET /api/v1/info
 
@@ -381,6 +387,71 @@ when a slider is let go.
 | `topmost`, `not_topmost` | Keep a popped-out window above others. |
 | `overlay`, `no_overlay` | Detailed stats over the video (Shift+F3). |
 | `badge`, `no_badge` | The small stats badge in the corner (F3). |
+
+## Chat (beta)
+
+**Beta:** the chat comes with 0.3; these calls may still change before it is final.
+
+A chat is named by its `conv`: `room:<code>` for a room's own chat, `dm:<key>:<key>` for a
+private one. A message:
+
+```json
+{ "id": "9f…", "conv": "room:K7M2Q9XR4TBA", "author": "<key>", "name": "Taras", "mine": false,
+  "ts": 1764590400000, "text": "**hi** see `this`",
+  "files": [ { "id": "…", "name": "save.zip", "size": 1048576, "mime": "application/zip" } ],
+  "delivered": 0 }
+```
+
+`ts` is ms since 1970 (UTC). `text` is as written (Markdown-like: `**bold**`, `` `code` ``,
+code blocks, links). `delivered`: for your own messages, how many others have it. Messages
+are kept 30 days.
+
+### GET /api/v1/chats
+
+```json
+{ "ok": true, "unread": 3,
+  "rooms": [ { "conv": "room:K7M2Q9XR4TBA", "room": "K7M2Q9XR4TBA", "label": "Friday games", "unread": 2 } ],
+  "dms": [ { "conv": "dm:…:…", "key": "<key>", "name": "Olena", "unread": 1,
+             "online_in": "K7M2Q9XR4TBA", "history": true } ] }
+```
+
+`online_in`: a room where that person is online now (`null`: offline; you can read but not
+send). A chat on screen in the app counts as read.
+
+### GET /api/v1/chats/messages
+
+`?conv=room:K7M2Q9XR4TBA&limit=50&before=1764590400000`: the last `limit` (1 to 200,
+default 50) messages before `before` (a message's `ts`; leave it out for the newest), oldest
+first. Page back with the first message's `ts`.
+
+### POST /api/v1/chats/send
+
+`{"conv": "room:K7M2Q9XR4TBA", "text": "hi"}`. 409 when nobody it is for is online (a
+private chat: that person is in none of your rooms now). Files cannot be sent through the API.
+
+### POST /api/v1/chats/read
+
+`{"conv": "dm:…:…"}`: its unread count to 0.
+
+### POST /api/v1/chats/dm
+
+`{"name": "Olena"}` (or `"key"`, and optionally `"room"`): someone online in your rooms' chat;
+answers `{"conv", "key", "name"}` to send to.
+
+### GET /api/v1/chats/search
+
+`?q=words&from=Taras&has=files,links&since=week&conv=room:K7M2Q9XR4TBA`, any of them (at
+least one):
+
+| Parameter | Meaning |
+|---|---|
+| `q` | Words, each anywhere in the text or a file's name, any case. `from:name` in it works too. |
+| `from` | The author's name starts with this. |
+| `has` | Comma-separated: `files`, `images`, `links`, `code`; all must be there. |
+| `since` | `day` or `week`. |
+| `conv` | One chat; leave it out for all. |
+
+Answers `{"found": [message, …]}`, newest first, at most 100.
 
 ## Examples
 

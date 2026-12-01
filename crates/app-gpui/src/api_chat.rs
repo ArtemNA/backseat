@@ -1,0 +1,187 @@
+//! The chat in the local API (API.md, "Chat"): the chats with what is unread, a chat's
+//! messages, sending, marking read, a private chat with someone, search. The chat lives in the
+//! core, so these calls do not go through the UI thread; the window picks up what changed at
+//! its next draw (as for a message that came in).
+
+use backseat_core::api::{Reply, Request};
+use backseat_core::chats::{self, MsgView};
+use chat::{Search, HAS_CODE, HAS_FILE, HAS_IMAGE, HAS_LINK};
+use serde_json::{json, Value};
+
+/// Messages in one answer at most.
+const MAX: usize = 200;
+const DAY_MS: i64 = 24 * 3600 * 1000;
+
+/// The calls under `/chats`; `p` is the path after it.
+pub fn handle(r: &Request, get: bool, post: bool, p: &[&str], rooms: &[(String, String)]) -> Reply {
+    if !chats::enabled() {
+        return Reply::err(404, "the chat is off in this app");
+    }
+    match (get, post, p) {
+        (true, _, []) => Reply::ok(list(rooms)),
+        (true, _, ["messages"]) => messages(r),
+        (_, true, ["send"]) => send(r),
+        (_, true, ["read"]) => read(r),
+        (_, true, ["dm"]) => dm(r, rooms),
+        (true, _, ["search"]) => search(r),
+        (true, _, _) | (_, true, _) => Reply::err(404, "no such call; see API.md"),
+        _ => Reply::err(405, "use GET or POST"),
+    }
+}
+
+fn message(conv: &str, m: &MsgView) -> Value {
+    json!({
+        "id": m.id,
+        "conv": conv,
+        "author": m.author,
+        "name": m.name,
+        "mine": m.mine,
+        "ts": m.ts,
+        "text": m.text,
+        "files": m.files.iter().map(|f| json!({ "id": f.file_id, "name": f.name, "size": f.size, "mime": f.mime })).collect::<Vec<_>>(),
+        "delivered": m.delivered,
+    })
+}
+
+/// Every chat: the saved rooms' (connected ones; `rooms` is (code, label)) and the private
+/// ones, with what is unread.
+fn list(rooms: &[(String, String)]) -> Value {
+    let unread = chats::chat_unread_rooms();
+    let room_list: Vec<Value> = rooms
+        .iter()
+        .map(|(code, label)| json!({ "conv": chat::room_conv(code), "room": code, "label": label, "unread": unread.get(code).copied().unwrap_or(0) }))
+        .collect();
+    let dms: Vec<Value> = chats::chat_dms().iter().map(|d| json!({ "conv": d.conv, "key": d.key, "name": d.name, "unread": d.unread, "online_in": d.via, "history": d.history })).collect();
+    json!({ "unread": unread.values().sum::<u32>() + chats::chat_unread_dms(), "rooms": room_list, "dms": dms })
+}
+
+/// The room whose chat engine carries `conv`: a room's own; for a private chat one where that
+/// person is online (`must_reach`), else any (its history is in one store).
+fn via(conv: &str, must_reach: bool) -> Result<String, Reply> {
+    if let Some(code) = conv.strip_prefix("room:") {
+        return Ok(code.to_string());
+    }
+    if chat::dm_keys(conv).is_none() {
+        return Err(Reply::err(400, "\"conv\" is \"room:<code>\" or \"dm:<key>:<key>\" (GET /chats lists them)"));
+    }
+    let d = chats::chat_dms().into_iter().find(|d| d.conv == conv);
+    match d.and_then(|d| d.via) {
+        Some(room) => Ok(room),
+        None if must_reach => Err(Reply::err(409, "that person is not online in any of your rooms now")),
+        None => chats::chat_any_room().ok_or_else(|| Reply::err(409, "no room is connected")),
+    }
+}
+
+fn conv_of(r: &Request) -> Result<String, Reply> {
+    let body = r.opt_str("conv").map_err(|e| Reply::err(400, e))?;
+    body.or_else(|| r.query.get("conv").cloned()).filter(|c| !c.is_empty()).ok_or_else(|| Reply::err(400, "\"conv\" is missing"))
+}
+
+fn messages(r: &Request) -> Reply {
+    let conv = match conv_of(r) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let room = match via(&conv, false) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let limit = match r.query.get("limit").map(|v| v.parse::<usize>()) {
+        None => 50,
+        Some(Ok(n)) if (1..=MAX).contains(&n) => n,
+        Some(_) => return Reply::err(400, format!("\"limit\" is 1 to {MAX}")),
+    };
+    let before = match r.query.get("before").map(|v| v.parse::<i64>()) {
+        None => None,
+        Some(Ok(t)) => Some(t),
+        Some(Err(_)) => return Reply::err(400, "\"before\" is a time in ms (a message's \"ts\")"),
+    };
+    let msgs = chats::chat_messages_before(&room, &conv, before, limit);
+    Reply::ok(json!({ "conv": conv, "messages": msgs.iter().map(|m| message(&conv, m)).collect::<Vec<_>>() }))
+}
+
+fn send(r: &Request) -> Reply {
+    let conv = match conv_of(r) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let text = match r.opt_str("text") {
+        Ok(Some(t)) if !t.trim().is_empty() => t,
+        Ok(_) => return Reply::err(400, "\"text\" is missing or empty"),
+        Err(e) => return Reply::err(400, e),
+    };
+    let room = match via(&conv, true) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let previews = crate::settings().get("chat.previews").and_then(|v| v.as_bool()).unwrap_or(true);
+    // STREAMER_DEBUG_API_CHAT_NO_SEND: answers without sending (the API gate's spoiled run).
+    if std::env::var_os("STREAMER_DEBUG_API_CHAT_NO_SEND").is_some() {
+        return Reply::ok(json!({ "sent": true }));
+    }
+    match chats::chat_send(&room, &conv, &text, previews) {
+        Ok(()) => Reply::ok(json!({ "sent": true })),
+        Err(e) => Reply::err(409, e),
+    }
+}
+
+fn read(r: &Request) -> Reply {
+    let conv = match conv_of(r) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let room = conv.strip_prefix("room:").unwrap_or("").to_string();
+    chats::chat_mark_read(&room, &conv);
+    Reply::ok(json!({ "conv": conv, "unread": 0 }))
+}
+
+/// The private chat with someone online in a room: by "name" (or "key"), in "room" (else any
+/// connected room).
+fn dm(r: &Request, rooms: &[(String, String)]) -> Reply {
+    let (name, key, room) = match (r.opt_str("name"), r.opt_str("key"), r.opt_str("room")) {
+        (Ok(n), Ok(k), Ok(rm)) => (n, k, rm),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return Reply::err(400, e),
+    };
+    if name.is_none() && key.is_none() {
+        return Reply::err(400, "\"name\" or \"key\" is missing");
+    }
+    let codes: Vec<String> = match room {
+        Some(c) => vec![c],
+        None => rooms.iter().map(|(c, _)| c.clone()).collect(),
+    };
+    let found = codes.iter().flat_map(|c| chats::chat_peers(c)).find(|(_, k, n)| key.as_deref().map_or(true, |x| x == k) && name.as_deref().map_or(true, |x| x == n));
+    match found.and_then(|(_, k, n)| chats::chat_dm(&k).map(|c| (c, k, n))) {
+        Some((conv, k, n)) => Reply::ok(json!({ "conv": conv, "key": k, "name": n })),
+        None => Reply::err(404, "nobody by that name or key online in the chat of your rooms"),
+    }
+}
+
+/// `q` words (and "from:name"), `has` (files,images,links,code), `since` (day, week), `conv`
+/// (one chat; else all).
+fn search(r: &Request) -> Reply {
+    let (text, from) = crate::search_ui::parse(r.query.get("q").map(String::as_str).unwrap_or(""));
+    let mut has = 0;
+    for h in r.query.get("has").map(String::as_str).unwrap_or("").split(',').filter(|h| !h.is_empty()) {
+        has |= match h {
+            "files" => HAS_FILE,
+            "images" => HAS_IMAGE,
+            "links" => HAS_LINK,
+            "code" => HAS_CODE,
+            _ => return Reply::err(400, "\"has\" is a list of files, images, links, code"),
+        };
+    }
+    let now = chat::now_ms();
+    let after = match r.query.get("since").map(String::as_str) {
+        None | Some("") => None,
+        Some("day") => Some(now - DAY_MS),
+        Some("week") => Some(now - 7 * DAY_MS),
+        Some(_) => return Reply::err(400, "\"since\" is day or week"),
+    };
+    let from = from.or_else(|| r.query.get("from").cloned().filter(|f| !f.is_empty()));
+    if text.is_empty() && from.is_none() && has == 0 && after.is_none() {
+        return Reply::err(400, "give \"q\", \"from\", \"has\" or \"since\"");
+    }
+    let convs = r.query.get("conv").filter(|c| !c.is_empty()).map(|c| vec![c.clone()]).unwrap_or_default();
+    let found = chats::chat_search(Search { text, convs, from, has, after, before: None }, 100);
+    Reply::ok(json!({ "found": found.iter().map(|f| message(&f.conv, &f.msg)).collect::<Vec<_>>() }))
+}

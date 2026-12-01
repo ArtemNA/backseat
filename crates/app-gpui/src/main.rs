@@ -9,6 +9,7 @@ mod dialogs;
 mod theme;
 mod layout;
 mod search_ui;
+mod api_chat;
 mod i18n;
 mod join;
 mod room;

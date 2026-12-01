@@ -316,6 +316,11 @@ fn handle(core: &Arc<Core>, r: &Request) -> Reply {
             let Ok(id) = id.parse::<u64>() else { return Reply::err(400, "the streamer id is a number (\"id\" of a member)") };
             watch(core, id, rest, r)
         }
+        (_, _, ["chats", rest @ ..]) => {
+            // The saved rooms (each keeps its chat connected in the background), with their names.
+            let rooms: Vec<(String, String)> = mirror().rooms.iter().map(|r| (r.room.clone(), r.label())).collect();
+            crate::api_chat::handle(r, get, post, rest, &rooms)
+        }
         (true, _, _) | (_, true, _) => Reply::err(404, "no such call; see API.md"),
         _ => Reply::err(405, "use GET or POST"),
     }
