@@ -855,7 +855,7 @@ struct LinkIn {
     /// another time than it got, and the latency to the screen found no match: NaN).
     times: Mutex<std::collections::HashMap<u64, (u32, gst::ClockTime)>>,
     /// The stream sound's times (`SoundTimes`).
-    smooth: Mutex<std::collections::HashMap<u64, SoundTimes>>,
+    smooth: Mutex<std::collections::HashMap<u64, crate::link::SoundTimes>>,
     /// Sets a jitter buffer of the pair up for this stream (its wait, counters, watches).
     adopt: Box<dyn Fn(&gst::Element) -> Option<(gst::Pad, gst::PadProbeId)> + Send + Sync>,
     /// What `adopt` put on the pair's jitter buffers: they serve the next watch too
@@ -866,48 +866,6 @@ struct LinkIn {
 /// STREAMER_DEBUG_LINK_SOUND_BY_ARRIVAL: the stream sound timed by arrival, as before (tests).
 fn sound_by_arrival() -> bool {
     std::env::var_os("STREAMER_DEBUG_LINK_SOUND_BY_ARRIVAL").is_some()
-}
-
-/// The stream sound's times over the one connection, as its own connection's jitter buffer
-/// gives them: by its RTP time, on our clock by the least delay seen over the last 2 s. By
-/// arrival, a sender's uneven pace came with it (on its own connection webrtcbin's clocksync
-/// paces it to its times before it goes; here it goes as encoded, in clumps of one capture
-/// buffer, 21 ms with the test sound): the wait before the speakers, measured by times, went
-/// up and down by that, 148-190 ms most against 118-128 (stream-drift-gate, 1% fast sender).
-/// Never later than arrival: the least delay is never more than this packet's.
-#[derive(Default)]
-struct SoundTimes {
-    last: Option<u32>,
-    /// RTP time with its wraps, in ticks.
-    ticks: i64,
-    /// The least (arrival - RTP time) in each 200 ms of arrival, the last ten.
-    least: std::collections::VecDeque<(u64, i64)>,
-    /// The time last given: never back from it.
-    given: u64,
-}
-
-impl SoundTimes {
-    fn pts(&mut self, ts: u32, rate: i32, now: gst::ClockTime) -> gst::ClockTime {
-        let step = match self.last {
-            Some(l) => ts.wrapping_sub(l) as i32 as i64,
-            None => 0,
-        };
-        self.last = Some(ts);
-        self.ticks += step;
-        let rtp_ns = self.ticks * 1_000_000_000 / rate.max(1) as i64;
-        let d = now.nseconds() as i64 - rtp_ns;
-        let slot = now.nseconds() / 200_000_000;
-        match self.least.back_mut() {
-            Some((s, m)) if *s == slot => *m = (*m).min(d),
-            _ => self.least.push_back((slot, d)),
-        }
-        while self.least.front().is_some_and(|(s, _)| *s + 10 <= slot) {
-            self.least.pop_front();
-        }
-        let least = self.least.iter().map(|(_, m)| *m).min().unwrap_or(d);
-        self.given = self.given.max((rtp_ns + least).max(0) as u64);
-        gst::ClockTime::from_nseconds(self.given)
-    }
 }
 
 impl LinkIn {
@@ -1811,32 +1769,4 @@ fn measure_in(depay: &gst::Element, clock_rate: u64, clock: &HostClock, started:
         gst::PadProbeReturn::Ok
     });
     by_pts
-}
-
-
-#[cfg(test)]
-mod tests {
-    use super::SoundTimes;
-
-    /// Packets of 10 ms sent in clumps (two at once every 20 ms, then late by up to 21 ms):
-    /// their times come out evenly 10 ms apart, never after arrival, never back.
-    #[test]
-    fn sound_times_even_out_clumps() {
-        let mut t = SoundTimes::default();
-        let mut prev = None;
-        for k in 0..600u64 {
-            let ts = (1000 + k * 480) as u32;
-            let jitter = [0u64, 21, 7, 14][(k / 2 % 4) as usize];
-            let arrival = 5_000_000_000 + (k / 2) * 20_000_000 + jitter * 1_000_000;
-            let pts = t.pts(ts, 48000, gst::ClockTime::from_nseconds(arrival)).nseconds();
-            assert!(pts <= arrival, "packet {k} timed after its arrival");
-            if let Some(p) = prev {
-                assert!(pts >= p, "packet {k} timed back");
-                if k > 100 {
-                    assert_eq!(pts - p, 10_000_000, "packet {k} not 10 ms after the one before");
-                }
-            }
-            prev = Some(pts);
-        }
-    }
 }

@@ -190,7 +190,10 @@ impl Level {
 }
 
 struct Peer {
-    webrtc: gst::Element,
+    /// Its own connection; None over the pair's one connection (`linked`).
+    webrtc: Option<gst::Element>,
+    /// The pair's one connection carries it (0.4, `crate::link`), and what takes its sound.
+    linked: Option<(Arc<crate::link::Peer>, Arc<VoiceIn>)>,
     /// The connection is (or was) up.
     up: Arc<AtomicBool>,
     /// The connection is up right now (`ice::live`), for the UI.
@@ -703,7 +706,7 @@ impl Voice {
         let me = self.me.lock().unwrap().clone();
         p.on_info("voice", move |id, _| {
             let Some(v) = me.upgrade() else { return };
-            let found = v.peers.lock().unwrap().get(&id).filter(|p| !p.up.load(Ordering::SeqCst)).map(|p| (p.webrtc.clone(), p.offerer));
+            let found = v.peers.lock().unwrap().get(&id).filter(|p| !p.up.load(Ordering::SeqCst)).and_then(|p| Some((p.webrtc.clone()?, p.offerer)));
             if let Some((w, offerer)) = found {
                 eprintln!("voice: {id} started punching; joining in");
                 v.failed(id, w, offerer, false);
@@ -714,7 +717,7 @@ impl Voice {
 
     /// Whether `w` is still the connection with `id` (not removed or replaced meanwhile).
     fn current(&self, id: PeerId, w: &gst::Element) -> bool {
-        self.peers.lock().unwrap().get(&id).is_some_and(|p| p.webrtc == *w)
+        self.peers.lock().unwrap().get(&id).is_some_and(|p| p.webrtc.as_ref() == Some(w))
     }
 
     /// The connection `w` with `id` failed (`was_up`: it had worked). A connection that never
@@ -737,7 +740,7 @@ impl Voice {
             let Some(v) = me.upgrade() else { return };
             // This connection, once: a second call (its own failure after the other side's
             // punch, or the other way round) leaves it to the first.
-            let found = v.peers.lock().unwrap().get(&id).filter(|p| p.webrtc == w).map(|p| (p.handled.clone(), p.missed.clone()));
+            let found = v.peers.lock().unwrap().get(&id).filter(|p| p.webrtc.as_ref() == Some(&w)).map(|p| (p.handled.clone(), p.missed.clone()));
             let Some((handled, missed)) = found else { return };
             {
                 // Under the `missed` lock, as the early punch gives the claim back: a failure
@@ -947,6 +950,12 @@ impl Voice {
         }
     }
 
+    /// A TURN server of the voice's own: the one connection has none, so the voice keeps
+    /// its own connections.
+    pub fn has_turn(&self) -> bool {
+        self.cfg.ice.turn.is_some()
+    }
+
     pub fn has(&self, id: PeerId) -> bool {
         self.peers.lock().unwrap().contains_key(&id)
     }
@@ -1057,57 +1066,8 @@ impl Voice {
             }
         });
 
-        let queue = gst::ElementFactory::make("queue")
-            .property("max-size-buffers", 5u32)
-            .property("max-size-bytes", 0u32)
-            .property("max-size-time", 0u64)
-            .property_from_str("leaky", "downstream")
-            .build()
-            .unwrap();
-        // Tests only: STREAMER_DEBUG_VOICE_SEND_JITTER_MS=<n>: each packet to a peer leaves
-        // 0..n ms late (a jittery network; below 20 on average it keeps up).
-        if let Some(j) = std::env::var("STREAMER_DEBUG_VOICE_SEND_JITTER_MS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|j| *j > 0) {
-            let seed = std::sync::atomic::AtomicU64::new(0x2545_f491_4f6c_dd1d);
-            queue.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-                let mut x = seed.load(Ordering::Relaxed);
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                seed.store(x, Ordering::Relaxed);
-                std::thread::sleep(Duration::from_millis(x % (j + 1)));
-                gst::PadProbeReturn::Ok
-            });
-        }
-        let pay = make("rtpopuspay")?;
-        pay.set_property("pt", VOICE_PT);
-        crate::fec::voice_timestamps(&pay);
+        let (queue, pay, hold_q) = send_chain()?;
         self.pipeline.add_many([&webrtc, &queue, &pay]).map_err(|e| e.to_string())?;
-        // Tests only: STREAMER_DEBUG_VOICE_SEND_HOLD="SECS MS[;SECS MS...]": that many seconds
-        // after the first packet, packets to a peer are held MS ms and then go at once, in order
-        // (a Wi-Fi upload that retransmits).
-        let hold_q = std::env::var("STREAMER_DEBUG_VOICE_SEND_HOLD").ok().map(|spec| {
-            let mut plan: Vec<(f64, u64)> = spec.split(';').filter_map(|x| {
-                let mut p = x.split_whitespace();
-                Some((p.next()?.parse().ok()?, p.next()?.parse().ok()?))
-            }).collect();
-            plan.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let q = gst::ElementFactory::make("queue").property("max-size-buffers", 0u32).property("max-size-bytes", 0u32).property("max-size-time", 5_000_000_000u64).build().unwrap();
-            let state = Mutex::new((None::<Instant>, plan.into_iter().collect::<std::collections::VecDeque<_>>()));
-            q.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-                let mut st = state.lock().unwrap();
-                let t0 = *st.0.get_or_insert_with(Instant::now);
-                if let Some(&(at, ms)) = st.1.front() {
-                    if t0.elapsed().as_secs_f64() >= at {
-                        st.1.pop_front();
-                        drop(st);
-                        eprintln!("voice test: holding packets {ms} ms");
-                        std::thread::sleep(Duration::from_millis(ms));
-                    }
-                }
-                gst::PadProbeReturn::Ok
-            });
-            q
-        });
         match &hold_q {
             Some(h) => {
                 self.pipeline.add(h).map_err(|e| e.to_string())?;
@@ -1158,7 +1118,7 @@ impl Voice {
             tee_pad.link(&queue.static_pad("sink").unwrap()).map_err(|e| format!("voice {id}: {e:?}"))?;
         }
         let early = ice.pinned.is_none().then(|| webrtc.clone());
-        peers.insert(id, Peer { webrtc, up, live, offerer, handled: Arc::default(), missed: Arc::default(), hole: ice.pinned, send: vec![queue, pay], tee_pad, recv, level, link, send_ms });
+        peers.insert(id, Peer { webrtc: Some(webrtc), linked: None, up, live, offerer, handled: Arc::default(), missed: Arc::default(), hole: ice.pinned, send: vec![queue, pay], tee_pad, recv, level, link, send_ms });
         // A connection made again starts with no delay parts of the last one.
         self.lat.lock().unwrap().remove(&id);
         eprintln!("voice: connecting with {id} ({})", if offerer { "offering" } else { "answering" });
@@ -1167,6 +1127,75 @@ impl Voice {
             v.punch_for(id, w, offerer, false, true);
         }
         Ok(())
+    }
+
+    /// Voice with `id` over the pair's one connection (`peer`, `crate::link`): our sound goes
+    /// to its voice way in, theirs comes from it into the mixer as from a connection of its
+    /// own. Nothing to negotiate, punch or start over here: the one connection does that.
+    pub fn add_peer_linked(&self, id: PeerId, link: Arc<dyn Outbox>, peer: Arc<crate::link::Peer>, offerer: bool) -> Result<(), String> {
+        let mut peers = self.peers.lock().unwrap();
+        if self.stopped.load(Ordering::SeqCst) || peers.contains_key(&id) {
+            return Ok(());
+        }
+        let level = Arc::new(Level::default());
+        let recv: Arc<Mutex<Option<(Vec<gst::Element>, gst::Pad)>>> = Arc::default();
+        let vin = Arc::new(VoiceIn {
+            id,
+            pipeline: self.pipeline.downgrade(),
+            mixer: self.mixer.clone(),
+            level: level.clone(),
+            volumes: self.volumes.clone(),
+            deafened: self.deafened.clone(),
+            muted: self.muted_peers.clone(),
+            latency_ms: self.cfg.latency_ms,
+            src: Mutex::default(),
+            recv: recv.clone(),
+            times: Mutex::default(),
+        });
+        peer.set_receiver(crate::link::Route::Voice, vin.clone() as Arc<dyn crate::link::Receiver>);
+        let (queue, pay, hold_q) = send_chain()?;
+        let sink = crate::host::link_sink(&peer, crate::link::Route::Voice, id);
+        let mut send = vec![queue.clone(), pay.clone()];
+        send.extend(hold_q.clone());
+        send.push(sink.clone());
+        self.pipeline.add_many(&send).map_err(|e| e.to_string())?;
+        let mut chain = vec![&queue, &pay];
+        chain.extend(hold_q.as_ref());
+        chain.push(&sink);
+        gst::Element::link_many(chain).map_err(|e| e.to_string())?;
+        for e in &send {
+            e.sync_state_with_parent().map_err(|e| e.to_string())?;
+        }
+        crate::diag::watch_send(&pay, format!("voice to {id}"));
+        let send_ms: Arc<Mutex<(f64, u32)>> = Arc::default();
+        {
+            let (sm, el) = (send_ms.clone(), pay.downgrade());
+            pay.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let (Some(now), Some(pts)) = (el.upgrade().and_then(|e| e.current_running_time()), info.buffer().and_then(|b| b.pts())) {
+                    let ms = (now.nseconds() as f64 - pts.nseconds() as f64) / 1e6;
+                    if (0.0..2000.0).contains(&ms) {
+                        let mut s = sm.lock().unwrap();
+                        s.0 += ms;
+                        s.1 += 1;
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
+        let tee_pad = self.tee.request_pad_simple("src_%u").unwrap();
+        if std::env::var_os("STREAMER_DEBUG_VOICE_NO_SEND").is_none() {
+            tee_pad.link(&queue.static_pad("sink").unwrap()).map_err(|e| format!("voice {id}: {e:?}"))?;
+        }
+        let up = Arc::new(AtomicBool::new(true));
+        peers.insert(id, Peer { webrtc: None, linked: Some((peer, vin)), up: up.clone(), live: up, offerer, handled: Arc::default(), missed: Arc::default(), hole: None, send, tee_pad, recv, level, link, send_ms });
+        self.lat.lock().unwrap().remove(&id);
+        eprintln!("voice: {id} over the one connection");
+        Ok(())
+    }
+
+    /// Whether the voice with `id` goes over the pair's one connection.
+    pub fn is_linked(&self, id: PeerId) -> bool {
+        self.peers.lock().unwrap().get(&id).is_some_and(|p| p.linked.is_some())
     }
 
     /// Closes the connection to `id`.
@@ -1185,11 +1214,18 @@ impl Voice {
             let _ = rx.recv_timeout(Duration::from_millis(500));
         }
         tee.release_request_pad(&p.tee_pad);
-        let _ = p.webrtc.set_state(gst::State::Null);
+        if let Some(w) = &p.webrtc {
+            let _ = w.set_state(gst::State::Null);
+        }
+        if let Some((peer, vin)) = &p.linked {
+            peer.clear_receiver(&(vin.clone() as Arc<dyn crate::link::Receiver>));
+        }
         for e in &p.send {
             let _ = e.set_state(gst::State::Null);
         }
-        let _ = self.pipeline.remove(&p.webrtc);
+        if let Some(w) = &p.webrtc {
+            let _ = self.pipeline.remove(w);
+        }
         for e in &p.send {
             let _ = self.pipeline.remove(e);
         }
@@ -1208,7 +1244,18 @@ impl Voice {
 
     /// One signaling message from `id`: offer, answer, ice.
     pub fn on_message(&self, id: PeerId, kind: &str, payload: &str) {
-        let Some((webrtc, link, hole)) = self.peers.lock().unwrap().get(&id).map(|p| (p.webrtc.clone(), p.link.clone(), p.hole)) else { return };
+        // Their part of the delay to us (`report_latency`).
+        if kind == "lat" {
+            if let Ok(ms) = payload.trim().parse::<f64>() {
+                if ms.is_finite() && (0.0..10_000.0).contains(&ms) && self.has(id) {
+                    self.lat.lock().unwrap().entry(id).or_default().theirs = Some((ms, Instant::now()));
+                }
+            }
+            return;
+        }
+        // Over the one connection there is nothing to negotiate here (the session moves a
+        // peer whose offer comes anyway to a connection of its own first: `is_linked`).
+        let Some((Some(webrtc), link, hole)) = self.peers.lock().unwrap().get(&id).map(|p| (p.webrtc.clone(), p.link.clone(), p.hole)) else { return };
         match kind {
             "offer" => {
                 let Ok(sdp) = gst_sdp::SDPMessage::parse_buffer(payload.as_bytes()) else { return };
@@ -1230,14 +1277,6 @@ impl Voice {
                 }
             }
             "ice" => crate::host::add_ice(&webrtc, payload),
-            // Their part of the delay to us (`report_latency`).
-            "lat" => {
-                if let Ok(ms) = payload.trim().parse::<f64>() {
-                    if ms.is_finite() && (0.0..10_000.0).contains(&ms) {
-                        self.lat.lock().unwrap().entry(id).or_default().theirs = Some((ms, Instant::now()));
-                    }
-                }
-            }
             _ => {}
         }
     }
@@ -1307,8 +1346,13 @@ impl Voice {
     /// Every `LAT_EVERY`: tells each peer our part of the delay to them, and renews ours to
     /// them (half the round trip, what waits before our mixer) and our output's latency.
     fn report_latency(&self) {
-        let peers: Vec<(PeerId, gst::Element, Arc<dyn Outbox>, Arc<Mutex<(f64, u32)>>)> =
-            self.peers.lock().unwrap().iter().map(|(id, p)| (*id, p.webrtc.clone(), p.link.clone(), p.send_ms.clone())).collect();
+        let peers: Vec<(PeerId, Option<gst::Element>, Arc<dyn Outbox>, Arc<Mutex<(f64, u32)>>)> = self
+            .peers
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, p)| (*id, p.webrtc.clone().or_else(|| p.linked.as_ref().and_then(|(l, _)| l.webrtc())), p.link.clone(), p.send_ms.clone()))
+            .collect();
         // Capture to the encoder, the mean since the last report (kept when no sound went).
         let mic = std::mem::take(&mut *self.mic_ms.lock().unwrap());
         if mic.1 > 0 {
@@ -1336,7 +1380,7 @@ impl Voice {
             if sent > 0.0 && std::env::var_os("STREAMER_DEBUG_NO_LAT").is_none() {
                 link.send("lat", &format!("{sent:.0}"));
             }
-            let rtt = round_trip_ms(&webrtc);
+            let rtt = webrtc.as_ref().and_then(round_trip_ms);
             let wait = waits.get(&id).copied().unwrap_or(0.0);
             // Not for a peer that left meanwhile.
             if !self.peers.lock().unwrap().contains_key(&id) {
@@ -1425,7 +1469,16 @@ impl Voice {
         // From a flag set on ICE state changes, not a property of its webrtcbin: the UI asks
         // 6-7 times a second, and a property read waits on webrtcbin's lock (a slow or stuck
         // operation would hold up the whole window).
-        let peers: Vec<(PeerId, bool, bool)> = self.peers.lock().unwrap().iter().map(|(id, p)| (*id, p.live.load(Ordering::SeqCst), p.hole.is_some())).collect();
+        let peers: Vec<(PeerId, bool, bool)> = self
+            .peers
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, p)| match &p.linked {
+                Some((l, _)) => (*id, l.live(), l.on_hole()),
+                None => (*id, p.live.load(Ordering::SeqCst), p.hole.is_some()),
+            })
+            .collect();
         peers
             .iter()
             .map(|(id, up, hole)| {
@@ -1469,6 +1522,130 @@ impl Drop for Voice {
 }
 
 /// Mean square of S16 samples, 0..1.
+/// A peer's sound over the pair's one connection (`crate::link::Receiver`): into the shared
+/// pipeline by an appsrc, timed as its own connection's jitter buffer would (`SoundTimes`),
+/// then on as from that connection (`receive`).
+struct VoiceIn {
+    id: PeerId,
+    pipeline: gst::glib::WeakRef<gst::Pipeline>,
+    mixer: gst::Element,
+    level: Arc<Level>,
+    volumes: Arc<Mutex<HashMap<PeerId, f64>>>,
+    deafened: Arc<AtomicBool>,
+    muted: Arc<Mutex<std::collections::HashSet<PeerId>>>,
+    latency_ms: u32,
+    src: Mutex<Option<gst_app::AppSrc>>,
+    recv: Arc<Mutex<Option<(Vec<gst::Element>, gst::Pad)>>>,
+    times: Mutex<crate::link::SoundTimes>,
+}
+
+impl crate::link::Receiver for VoiceIn {
+    fn jitterbuffer(&self, _route: crate::link::Route, jb: &gst::Element) {
+        // As on a connection of its own (`add_peer`): the voice's wait, not rtpbin's 200 ms.
+        jb.set_property("latency", self.latency_ms);
+        if std::env::var_os("STREAMER_DEBUG_VOICE_JB_DROP").is_some() {
+            jb.set_property("drop-on-latency", true);
+        }
+    }
+
+    fn sample(&self, _stream: u64, route: crate::link::Route, sample: &gst::Sample, _back: &gst::Element) {
+        if route != crate::link::Route::Voice {
+            return;
+        }
+        let id = self.id;
+        let known = self.src.lock().unwrap().clone();
+        let src = match known {
+            Some(s) => s,
+            None => {
+                let (Some(p), Some(caps)) = (self.pipeline.upgrade(), sample.caps_owned()) else { return };
+                let src = gst_app::AppSrc::builder().name(format!("vlink-{id}")).is_live(true).format(gst::Format::Time).caps(&caps).max_bytes(1_000_000).build();
+                src.set_property_from_str("leaky-type", "downstream");
+                if p.add(&src).is_err() {
+                    return;
+                }
+                let volume = self.volumes.lock().unwrap().get(&id).copied().unwrap_or(1.0);
+                let off = self.deafened.load(Ordering::SeqCst) || self.muted.lock().unwrap().contains(&id);
+                match receive(&p, &self.mixer, &src.static_pad("src").unwrap(), id, &self.level, volume, off) {
+                    Ok((mut chain, pad)) => {
+                        chain.push(src.clone().upcast());
+                        *self.recv.lock().unwrap() = Some((chain, pad));
+                    }
+                    Err(e) => {
+                        eprintln!("voice: cannot play {id}: {e}");
+                        let _ = p.remove(&src);
+                        return;
+                    }
+                }
+                let _ = src.sync_state_with_parent();
+                *self.src.lock().unwrap() = Some(src.clone());
+                src
+            }
+        };
+        let ts = sample.buffer().and_then(|b| gst_rtp::RTPBuffer::from_buffer_readable(b).ok().map(|r| r.timestamp()));
+        let pts = match (ts, src.current_running_time()) {
+            (Some(ts), Some(now)) => Some(self.times.lock().unwrap().pts(ts, RATE, now)),
+            _ => None,
+        };
+        let _ = crate::link::push_at(&src, sample, pts);
+    }
+}
+
+/// What sends our sound to one peer, after the fan-out: a small leaky queue, the payloader,
+/// and (tests) a queue that holds packets back now and then.
+fn send_chain() -> Result<(gst::Element, gst::Element, Option<gst::Element>), String> {
+    let queue = gst::ElementFactory::make("queue")
+        .property("max-size-buffers", 5u32)
+        .property("max-size-bytes", 0u32)
+        .property("max-size-time", 0u64)
+        .property_from_str("leaky", "downstream")
+        .build()
+        .unwrap();
+    // Tests only: STREAMER_DEBUG_VOICE_SEND_JITTER_MS=<n>: each packet to a peer leaves
+    // 0..n ms late (a jittery network; below 20 on average it keeps up).
+    if let Some(j) = std::env::var("STREAMER_DEBUG_VOICE_SEND_JITTER_MS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|j| *j > 0) {
+        let seed = std::sync::atomic::AtomicU64::new(0x2545_f491_4f6c_dd1d);
+        queue.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            let mut x = seed.load(Ordering::Relaxed);
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            seed.store(x, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(x % (j + 1)));
+            gst::PadProbeReturn::Ok
+        });
+    }
+    let pay = make("rtpopuspay")?;
+    pay.set_property("pt", VOICE_PT);
+    crate::fec::voice_timestamps(&pay);
+        // Tests only: STREAMER_DEBUG_VOICE_SEND_HOLD="SECS MS[;SECS MS...]": that many seconds
+    // after the first packet, packets to a peer are held MS ms and then go at once, in order
+    // (a Wi-Fi upload that retransmits).
+    let hold_q = std::env::var("STREAMER_DEBUG_VOICE_SEND_HOLD").ok().map(|spec| {
+        let mut plan: Vec<(f64, u64)> = spec.split(';').filter_map(|x| {
+            let mut p = x.split_whitespace();
+            Some((p.next()?.parse().ok()?, p.next()?.parse().ok()?))
+        }).collect();
+        plan.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let q = gst::ElementFactory::make("queue").property("max-size-buffers", 0u32).property("max-size-bytes", 0u32).property("max-size-time", 5_000_000_000u64).build().unwrap();
+        let state = Mutex::new((None::<Instant>, plan.into_iter().collect::<std::collections::VecDeque<_>>()));
+        q.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            let mut st = state.lock().unwrap();
+            let t0 = *st.0.get_or_insert_with(Instant::now);
+            if let Some(&(at, ms)) = st.1.front() {
+                if t0.elapsed().as_secs_f64() >= at {
+                    st.1.pop_front();
+                    drop(st);
+                    eprintln!("voice test: holding packets {ms} ms");
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+        q
+    });
+    Ok((queue, pay, hold_q))
+}
+
 fn mean_square_s16(b: &[u8]) -> f64 {
     let n = b.len() / 2;
     if n == 0 {

@@ -194,7 +194,7 @@ impl Branch {
 
 /// The end of a viewer branch over the one connection: each RTP packet to the connection's
 /// way in for `route` (`crate::link::Peer::send`), dropped while there is none.
-fn link_sink(peer: &Arc<crate::link::Peer>, route: crate::link::Route, id: u64) -> gst::Element {
+pub(crate) fn link_sink(peer: &Arc<crate::link::Peer>, route: crate::link::Route, id: u64) -> gst::Element {
     let sink = gst_app::AppSink::builder().name(format!("viewer-{id}-{route:?}").to_lowercase()).sync(false).async_(false).enable_last_sample(false).qos(false).build();
     let p = peer.clone();
     sink.set_callbacks(

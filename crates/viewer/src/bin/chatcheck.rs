@@ -58,6 +58,10 @@ fn main() {
     let mut caps: Vec<u64> = vec![];
     let (mut stream, mut watch, mut cycles, mut on, mut off, mut blast) = (None::<String>, None::<String>, 20u32, 6u64, 3u64, 0usize);
     let mut codecs: Vec<String> = vec!["h264".into()];
+    // Voice: in it all along with a tone (`--voice HZ`), or joined and left N times
+    // (`--voice-cycles N --voice-on S --voice-off S`, a tone of `--voice` or 500 Hz).
+    let (mut voice_tone, mut voice_cycles, mut voice_on, mut voice_off) = (None::<f64>, 0u32, 6u64, 3u64);
+    let mut stream_kbit = 3000u32;
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < argv.len() {
@@ -81,6 +85,14 @@ fn main() {
             "--off" => off = val.parse().unwrap_or(3),
             "--blast" => blast = val.parse().unwrap_or(0),
             "--codecs" => codecs = val.split(',').map(|c| c.trim().to_string()).collect(),
+            "--voice" => voice_tone = val.parse().ok(),
+            "--voice-cycles" => voice_cycles = val.parse().unwrap_or(0),
+            "--voice-on" => voice_on = val.parse().unwrap_or(6),
+            "--voice-off" => voice_off = val.parse().unwrap_or(3),
+            "--kbit" => stream_kbit = val.parse().unwrap_or(3000),
+            // Tests only: this member's one connections through a relay capped at KBIT (what the
+            // other side sends waits in its queue), as the viewer's --debug-cap-kbit.
+            "--cap-kbit" => media::netsim::set_link_impairment(media::netsim::Impairment { cap_kbit: val.parse().unwrap_or(0), ..Default::default() }),
             "--caps" => caps = val.split([',', ' ']).filter_map(|x| x.parse().ok()).collect(),
             _ => {
                 eprintln!("{USAGE}");
@@ -105,7 +117,7 @@ fn main() {
     if let Some(mode) = &stream {
         let cfg = media::config::HostConfig {
             mode: media::config::VideoMode::parse(mode).expect("mode"),
-            kbit: 3000,
+            kbit: stream_kbit,
             codec: media::config::Codec::parse(&codecs[0]).expect("codec"),
             keyframe_secs: 2,
             audio: true,
@@ -181,6 +193,34 @@ fn main() {
                 std::thread::sleep(Duration::from_secs(off));
             }
             println!("cycles done");
+        });
+    }
+    if voice_tone.is_some() || voice_cycles > 0 {
+        let (s, ice) = (s.clone(), ice.clone());
+        let cfg = media::voice::VoiceConfig { ice, test_tone: Some(voice_tone.unwrap_or(500.0)), silent: true, ..Default::default() };
+        std::thread::spawn(move || {
+            if voice_cycles == 0 {
+                if let Err(e) = s.join_voice(cfg) {
+                    println!("voice: cannot join: {e}");
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(4));
+            for k in 1..=voice_cycles {
+                println!("voice cycle {k} start");
+                match s.join_voice(cfg.clone()) {
+                    Ok(v) => {
+                        std::thread::sleep(Duration::from_secs(voice_on));
+                        // Each peer's loudest of the last moments, and whether over the one connection.
+                        let heard: Vec<String> = v.peer_db().iter().map(|(id, db)| format!("{id}:{db:.0}:{}", v.is_linked(*id))).collect();
+                        println!("voice cycle {k} heard [{}]", heard.join(" "));
+                    }
+                    Err(e) => println!("voice cycle {k} cannot join: {e}"),
+                }
+                s.leave_voice();
+                std::thread::sleep(Duration::from_secs(voice_off));
+            }
+            println!("voice cycles done");
         });
     }
     let data_in = Arc::new(std::sync::atomic::AtomicU64::new(0));

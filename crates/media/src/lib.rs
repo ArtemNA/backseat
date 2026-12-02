@@ -101,7 +101,18 @@ pub(crate) fn drain_bus_with(pipeline: &gst::Pipeline, label: &'static str, on_e
     std::thread::Builder::new()
         .name(format!("{label}-bus"))
         .spawn(move || {
-            for msg in bus.iter_timed(gst::ClockTime::NONE) {
+            // Ends once the pipeline is gone: waiting on its bus for good kept a thread (and
+            // its handle and stack) per pipeline ever made, one per voice join (~0.1 MB each).
+            // STREAMER_DEBUG_BUS_WAIT_FOREVER: the old way (the spoiled variant).
+            let forever = std::env::var_os("STREAMER_DEBUG_BUS_WAIT_FOREVER").is_some();
+            loop {
+                let wait: Option<gst::ClockTime> = if forever { None } else { Some(gst::ClockTime::from_mseconds(500)) };
+                let Some(msg) = bus.timed_pop(wait) else {
+                    if weak.upgrade().is_none() {
+                        return;
+                    }
+                    continue;
+                };
                 match msg.view() {
                     // Branches added at runtime change the latency. Without recalculating
                     // it, rtpsession cannot map packets to running time, sends no sender

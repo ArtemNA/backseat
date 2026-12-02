@@ -215,7 +215,8 @@ pub trait Receiver: Send + Sync {
 pub struct Peer {
     /// The current connection and its ways in.
     now: Mutex<Option<(gst::Element, Media)>>,
-    receiver: Mutex<Option<(Route, Arc<dyn Receiver>)>>,
+    /// Who takes what comes: one for the stream (video and sound), one for the voice.
+    receivers: Mutex<Vec<(Route, Arc<dyn Receiver>)>>,
     /// Packets that came with nothing to take them (logged once in a while).
     unclaimed: AtomicU64,
     sent: [std::sync::atomic::AtomicBool; 3],
@@ -226,6 +227,9 @@ pub struct Peer {
     senders: Mutex<Vec<(Route, gst::glib::WeakRef<gst::Element>)>>,
     /// The current connection sits on a punched hole.
     hole: std::sync::atomic::AtomicBool,
+    /// The current connection is up right now (`crate::ice::live`): read often (the UI), no
+    /// property read of webrtcbin.
+    live: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// The stream's routes as one source each for the pair (`Continuous`).
     continuous: Mutex<[Option<Continuous>; 3]>,
     /// The connection's jitter buffers and their routes: each watch sets up those there
@@ -249,6 +253,14 @@ struct Continuous {
     seq: u16,
     ts: u32,
     at: std::time::Instant,
+}
+
+/// Routes taken by one receiver: the stream's two, the voice alone.
+fn group(r: Route) -> u8 {
+    match r {
+        Route::Voice => 0,
+        Route::Video | Route::Sound => 1,
+    }
 }
 
 /// STREAMER_DEBUG_LINK_SSRC_PER_WATCH: each watch its own SSRC, as before (tests).
@@ -306,10 +318,18 @@ fn rand_ssrc() -> u32 {
 impl Peer {
     /// Sends one RTP packet of `route` on the current connection; false without one.
     pub fn send(&self, route: Route, sample: &gst::Sample) -> bool {
+        // Not before the connection is up: before its descriptions its pads are not linked
+        // inside, and the first packet in stopped our appsrc for good (not-linked): the voice,
+        // which starts with the join, never went (the stream starts on one already up).
+        // STREAMER_DEBUG_LINK_SEND_EARLY: sent at once, as before (tests).
+        static EARLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !self.live() && !*EARLY.get_or_init(|| std::env::var_os("STREAMER_DEBUG_LINK_SEND_EARLY").is_some()) {
+            return false;
+        }
         let now = self.now.lock().unwrap();
         let Some(src) = now.as_ref().and_then(|(_, m)| m.srcs.iter().find(|(r, _)| *r == route).map(|(_, s)| s)) else { return false };
         let i = ROUTES.iter().position(|x| *x == route).unwrap_or(0);
-        let r = if route == Route::Voice || ssrc_per_watch() {
+        let r = if ssrc_per_watch() {
             push(src, sample)
         } else {
             match continue_source(&mut self.continuous.lock().unwrap()[i], sample) {
@@ -329,6 +349,11 @@ impl Peer {
         self.now.lock().unwrap().as_ref().map(|(w, _)| w.clone())
     }
 
+    /// The current connection is up right now, from a flag (for the UI, read often).
+    pub fn live(&self) -> bool {
+        self.live.lock().unwrap().as_ref().is_some_and(|l| l.load(Ordering::SeqCst))
+    }
+
     /// The current connection is up (ICE connected).
     pub fn up(&self) -> bool {
         use gst_webrtc::WebRTCICEConnectionState as State;
@@ -340,10 +365,14 @@ impl Peer {
         self.hole.load(Ordering::Relaxed)
     }
 
-    /// `r` takes what comes on `route` and the routes with it (the stream: video and sound),
-    /// until `clear_receiver` with it.
+    /// `r` takes what comes on `route` and the routes with it (the stream: video and sound;
+    /// the voice alone), until `clear_receiver` with it.
     pub fn set_receiver(&self, route: Route, r: Arc<dyn Receiver>) {
-        *self.receiver.lock().unwrap() = Some((route, r.clone()));
+        {
+            let mut rs = self.receivers.lock().unwrap();
+            rs.retain(|(x, _)| group(*x) != group(route));
+            rs.push((route, r.clone()));
+        }
         let jbs: Vec<(Route, gst::Element)> = {
             let mut jbs = self.jbs.lock().unwrap();
             jbs.retain(|(_, j)| j.upgrade().is_some());
@@ -357,15 +386,11 @@ impl Peer {
     }
 
     pub fn clear_receiver(&self, r: &Arc<dyn Receiver>) {
-        let mut cur = self.receiver.lock().unwrap();
-        if cur.as_ref().is_some_and(|(_, x)| Arc::ptr_eq(x, r)) {
-            *cur = None;
-        }
+        self.receivers.lock().unwrap().retain(|(_, x)| !Arc::ptr_eq(x, r));
     }
 
     fn receiver_for(&self, route: Route) -> Option<Arc<dyn Receiver>> {
-        let stream = |r: Route| matches!(r, Route::Video | Route::Sound);
-        self.receiver.lock().unwrap().as_ref().filter(|(r, _)| *r == route || (stream(*r) && stream(route))).map(|(_, x)| x.clone())
+        self.receivers.lock().unwrap().iter().find(|(r, _)| group(*r) == group(route)).map(|(_, x)| x.clone())
     }
 
     /// `el` (an appsink feeding `send`) takes what goes up against `route`: key frame requests.
@@ -399,6 +424,7 @@ impl Peer {
             });
         }
         *self.now.lock().unwrap() = Some((webrtc.clone(), media.clone()));
+        *self.live.lock().unwrap() = Some(crate::ice::live(webrtc));
         self.hole.store(hole, Ordering::Relaxed);
     }
 
@@ -515,6 +541,48 @@ impl Peer {
     }
 }
 
+/// Sound's times over the one connection (a stream's sound, the voice), as a connection of its
+/// own's jitter buffer gives them: by its RTP time, on our clock by the least delay seen over the last 2 s. By
+/// arrival, a sender's uneven pace came with it (on its own connection webrtcbin's clocksync
+/// paces it to its times before it goes; here it goes as encoded, in clumps of one capture
+/// buffer, 21 ms with the test sound): the wait before the speakers, measured by times, went
+/// up and down by that, 148-190 ms most against 118-128 (stream-drift-gate, 1% fast sender).
+/// Never later than arrival: the least delay is never more than this packet's.
+#[derive(Default)]
+pub(crate) struct SoundTimes {
+    last: Option<u32>,
+    /// RTP time with its wraps, in ticks.
+    ticks: i64,
+    /// The least (arrival - RTP time) in each 200 ms of arrival, the last ten.
+    least: std::collections::VecDeque<(u64, i64)>,
+    /// The time last given: never back from it.
+    given: u64,
+}
+
+impl SoundTimes {
+    pub(crate) fn pts(&mut self, ts: u32, rate: i32, now: gst::ClockTime) -> gst::ClockTime {
+        let step = match self.last {
+            Some(l) => ts.wrapping_sub(l) as i32 as i64,
+            None => 0,
+        };
+        self.last = Some(ts);
+        self.ticks += step;
+        let rtp_ns = self.ticks * 1_000_000_000 / rate.max(1) as i64;
+        let d = now.nseconds() as i64 - rtp_ns;
+        let slot = now.nseconds() / 200_000_000;
+        match self.least.back_mut() {
+            Some((s, m)) if *s == slot => *m = (*m).min(d),
+            _ => self.least.push_back((slot, d)),
+        }
+        while self.least.front().is_some_and(|(s, _)| *s + 10 <= slot) {
+            self.least.pop_front();
+        }
+        let least = self.least.iter().map(|(_, m)| *m).min().unwrap_or(d);
+        self.given = self.given.max((rtp_ns + least).max(0) as u64);
+        gst::ClockTime::from_nseconds(self.given)
+    }
+}
+
 /// The m-lines of an SDP, for the log ("audio video audio application").
 pub fn mlines(sdp: &str) -> String {
     sdp.lines().filter_map(|l| l.strip_prefix("m=")).filter_map(|l| l.split(' ').next()).collect::<Vec<_>>().join(" ")
@@ -523,6 +591,28 @@ pub fn mlines(sdp: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Packets of 10 ms sent in clumps (two at once every 20 ms, then late by up to 21 ms):
+    /// their times come out evenly 10 ms apart, never after arrival, never back.
+    #[test]
+    fn sound_times_even_out_clumps() {
+        let mut t = SoundTimes::default();
+        let mut prev = None;
+        for k in 0..600u64 {
+            let ts = (1000 + k * 480) as u32;
+            let jitter = [0u64, 21, 7, 14][(k / 2 % 4) as usize];
+            let arrival = 5_000_000_000 + (k / 2) * 20_000_000 + jitter * 1_000_000;
+            let pts = t.pts(ts, 48000, gst::ClockTime::from_nseconds(arrival)).nseconds();
+            assert!(pts <= arrival, "packet {k} timed after its arrival");
+            if let Some(p) = prev {
+                assert!(pts >= p, "packet {k} timed back");
+                if k > 100 {
+                    assert_eq!(pts - p, 10_000_000, "packet {k} not 10 ms after the one before");
+                }
+            }
+            prev = Some(pts);
+        }
+    }
 
     #[test]
     fn payload_types_route_uniquely() {

@@ -59,6 +59,12 @@ pub enum Event {
 }
 
 /// STREAMER_DEBUG_VOICE_SIGNAL: logs each voice message's kind, sent and received.
+/// How long the offering side waits for the one connection before voice gets its own
+/// (`Session::voice_connect`). STREAMER_TEST_VOICE_LINK_WAIT_SECS: another wait (tests).
+fn voice_link_wait() -> Duration {
+    Duration::from_secs(std::env::var("STREAMER_TEST_VOICE_LINK_WAIT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(5))
+}
+
 fn debug_voice_signal() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("STREAMER_DEBUG_VOICE_SIGNAL").is_some())
@@ -955,10 +961,76 @@ impl Session {
         inner
     }
 
+    /// Voice with `id`: over the pair's one connection, or a connection of its own (0.3.1).
+    /// The offering side decides: the one connection when it is up (and says "via"), else
+    /// its own (its offer goes). It waits for that up to `VOICE_LINK_WAIT` (their version not
+    /// known yet, or the one connection not up: voice is often joined right after the room,
+    /// before either). The other side waits on the one connection where it has one, and
+    /// follows: an offer moves it to its own, a "via" to the one connection ("novia" when it
+    /// has none: the offering side then makes its own). STREAMER_DEBUG_NO_VOICE_LINK: always
+    /// its own (tests).
     fn voice_connect(&self, voice: &Voice, id: PeerId) {
-        if let Err(e) = voice.add_peer(id, self.voice_link(id), self.id < id) {
-            let _ = self.events.send(Event::Error(format!("voice with {id}: {e}")));
+        let offerer = self.id < id;
+        let (out, events) = (self.voice_link(id), self.events.clone());
+        let chat = if self.voice_may_link() { self.chat() } else { None };
+        if !offerer {
+            let r = match chat.and_then(|c| c.peer(id)) {
+                Some(p) => voice.add_peer_linked(id, out, p, false),
+                None => voice.add_peer(id, out, false),
+            };
+            if let Err(e) = r {
+                let _ = events.send(Event::Error(format!("voice with {id}: {e}")));
+            }
+            return;
         }
+        let Some(voice) = self.voice() else { return };
+        let decide = move || {
+            let peer = chat.and_then(|c| {
+                let t = Instant::now();
+                let wait = voice_link_wait();
+                while t.elapsed() < wait && (!c.settled(id) || c.peer(id).is_some_and(|p| !p.up())) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let p = c.peer(id)?;
+                if p.up() || std::env::var_os("STREAMER_DEBUG_LINK_ANY").is_some() {
+                    Some(p)
+                } else {
+                    eprintln!("voice: the one connection with {id} is not up; the voice gets its own");
+                    None
+                }
+            });
+            // Left voice, or connected meanwhile (a "hi" again): nothing to do.
+            if voice.has(id) {
+                return;
+            }
+            let r = match peer {
+                Some(p) => voice.add_peer_linked(id, out.clone(), p, true).map(|_| out.send("via", "")),
+                None => voice.add_peer(id, out, true),
+            };
+            if let Err(e) = r {
+                let _ = events.send(Event::Error(format!("voice with {id}: {e}")));
+            }
+        };
+        // At once when nothing is to wait for (no one connection, or it is up).
+        match self.chat().filter(|_| self.voice_may_link()) {
+            Some(c) if !c.settled(id) || c.peer(id).is_some_and(|p| !p.up()) => {
+                std::thread::spawn(decide);
+            }
+            _ => decide(),
+        }
+    }
+
+    /// The voice may go over one connections: not with a TURN server of its own (the one
+    /// connection has none), nor in tests that say so.
+    fn voice_may_link(&self) -> bool {
+        std::env::var_os("STREAMER_DEBUG_NO_VOICE_LINK").is_none() && !self.voice().is_some_and(|v| v.has_turn())
+    }
+
+    fn voice_link_peer(&self, id: PeerId) -> Option<Arc<crate::link::Peer>> {
+        if !self.voice_may_link() {
+            return None;
+        }
+        self.chat().and_then(|c| c.peer(id))
     }
 
     fn on_voice(&self, from: PeerId, kind: &str, payload: &str) {
@@ -1003,6 +1075,42 @@ impl Session {
                 }
             }
             "bye" => self.voice_gone(from),
+            // The offering side put the voice on the one connection (`voice_connect`).
+            "via" => {
+                let Some(v) = self.voice() else { return };
+                if !v.has(from) || v.is_linked(from) {
+                    return;
+                }
+                match self.voice_link_peer(from) {
+                    Some(p) => {
+                        v.remove_peer(from);
+                        if let Err(e) = v.add_peer_linked(from, self.voice_link(from), p, false) {
+                            let _ = self.events.send(Event::Error(format!("voice with {from}: {e}")));
+                        }
+                    }
+                    None => self.voice_link(from).send("novia", ""),
+                }
+            }
+            // We said "via" and they have no one connection: a connection of its own.
+            "novia" => {
+                let Some(v) = self.voice() else { return };
+                if v.is_linked(from) {
+                    v.remove_peer(from);
+                    if let Err(e) = v.add_peer(from, self.voice_link(from), true) {
+                        let _ = self.events.send(Event::Error(format!("voice with {from}: {e}")));
+                    }
+                }
+            }
+            // An offer while we wait on the one connection: they chose a connection of its own.
+            "offer" if self.voice().is_some_and(|v| v.is_linked(from)) => {
+                let Some(v) = self.voice() else { return };
+                v.remove_peer(from);
+                if let Err(e) = v.add_peer(from, self.voice_link(from), false) {
+                    let _ = self.events.send(Event::Error(format!("voice with {from}: {e}")));
+                    return;
+                }
+                v.on_message(from, kind, payload);
+            }
             _ => {
                 if let Some(v) = self.voice() {
                     v.on_message(from, kind, payload);

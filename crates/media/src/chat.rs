@@ -273,6 +273,12 @@ impl ChatLinks {
     }
 
     /// Whether the link with `id` is the one connection.
+    /// Whether `id`'s version is known (old or new), so `peer` says for good whether there is
+    /// a one connection with them.
+    pub fn settled(&self, id: PeerId) -> bool {
+        matches!(self.kinds.lock().unwrap().get(&id), Some(Kind::Legacy | Kind::Unified))
+    }
+
     fn unified(&self, id: PeerId) -> bool {
         !crate::link::off() && matches!(self.kinds.lock().unwrap().get(&id), Some(Kind::Unified))
     }
@@ -652,6 +658,11 @@ impl ChatLinks {
             peer.receive(&pipeline, &webrtc, id);
             crate::fec::watch_video_fec(&webrtc);
             crate::diag::watch_jitterbuffers(&webrtc, format!("link {id}"));
+            // Tests only: STREAMER_DEBUG_VOICE_SEND_LOSS=<pct>: that share of the voice we send
+            // is lost (its payload types only: plain, RED, ULPFEC).
+            if let Some(pct) = std::env::var("STREAMER_DEBUG_VOICE_SEND_LOSS").ok().and_then(|v| v.parse::<f64>().ok()) {
+                crate::netsim::drop_sent_of(&webrtc, pct, Some(&[111, 97, 99]));
+            }
             Some((m, peer))
         } else {
             None

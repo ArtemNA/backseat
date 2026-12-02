@@ -32,7 +32,12 @@ pub fn link_relay_new() -> Option<Arc<LossRelay>> {
         std::thread::sleep(Duration::from_secs(10));
         let Some(r) = w.upgrade() else { return };
         let (d, f) = (r.dropped.load(Ordering::Relaxed), r.forwarded.load(Ordering::Relaxed));
-        eprintln!("test: link relay dropped {d} of {} RTP packets from the other side, overflow {}", d + f, r.overflow.load(Ordering::Relaxed));
+        eprintln!(
+            "test: link relay dropped {d} of {} RTP packets from the other side, overflow {}, most queued so far {} ms",
+            d + f,
+            r.overflow.load(Ordering::Relaxed),
+            r.max_queue_us.load(Ordering::Relaxed) / 1000
+        );
     });
     Some(r)
 }
@@ -408,6 +413,12 @@ fn local_ip_towards(remote: IpAddr) -> IpAddr {
 /// encryption, as a lossy network would; RTCP, STUN and DTLS pass). For a connection without the
 /// test relay (voice: STREAMER_DEBUG_VOICE_SEND_LOSS).
 pub fn drop_sent(webrtc: &gst::Element, pct: f64) {
+    drop_sent_of(webrtc, pct, None)
+}
+
+/// `drop_sent`, only for RTP of the payload types `only` (the voice's on the pair's one
+/// connection, where the stream and the chat go too).
+pub fn drop_sent_of(webrtc: &gst::Element, pct: f64, only: Option<&'static [u8]>) {
     use gst::prelude::*;
     let Some(bin) = webrtc.downcast_ref::<gst::Bin>() else { return };
     bin.connect_deep_element_added(move |_, _, e| {
@@ -428,7 +439,7 @@ pub fn drop_sent(webrtc: &gst::Element, pct: f64) {
         });
         let drop_one = move |b: &gst::BufferRef| -> bool {
             let Ok(m) = b.map_readable() else { return false };
-            if !is_rtp(&m) {
+            if !is_rtp(&m) || only.is_some_and(|o| !o.contains(&(m[1] & 0x7f))) {
                 return false;
             }
             let mut x = rng.load(Ordering::Relaxed);
