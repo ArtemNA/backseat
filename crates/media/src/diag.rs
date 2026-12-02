@@ -429,9 +429,9 @@ pub fn watch_send(pay: &gst::Element, label: String) {
 /// receiving; one at the other side's socket and not its payloader is its sending.
 /// Every RTP packet counts: the connection carries one sound (Opus, or Opus inside RED with
 /// its own payload type: `crate::fec`; RED's timestamp is the newest piece's). RTCP is left out
-/// (its packet types 200-204 read as payload types 72-76).
+/// (its packet types 192-223 read as payload types 64-95, RFC 5761).
 pub fn watch_sockets(webrtc: &gst::Element, label: String, rate: u32) {
-    let ours_pt = |pt: u8| !(72..=76).contains(&pt);
+    let ours_pt = |pt: u8| !(64..=95).contains(&pt);
     if off() {
         return;
     }

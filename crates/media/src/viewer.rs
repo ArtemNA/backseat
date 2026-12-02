@@ -180,6 +180,7 @@ impl Viewer {
                     }
                 });
                 webrtc.set_property("latency", latency);
+                crate::fec::watch_video_fec(webrtc);
                 webrtc.connect("on-new-transceiver", false, |v| {
                     if let Ok(t) = v[1].get::<gst_webrtc::WebRTCRTPTransceiver>() {
                         t.set_property("do-nack", true);

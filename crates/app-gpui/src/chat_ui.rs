@@ -48,6 +48,8 @@ pub struct ChatPanel {
     /// until the user scrolls up. With the bottom of the content the last draw saw.
     follow: bool,
     last_max: Pixels,
+    /// How far it was scrolled the draw before: only the reader moves it up.
+    last_off: Pixels,
     /// Tests: the last line written.
     reported: String,
     /// The box's placeholder as set last.
@@ -96,7 +98,7 @@ impl ChatPanel {
             }
         });
         let open = settings().get("chat.open").and_then(|v| v.as_bool()).unwrap_or(true);
-        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, follow: true, last_max: px(0.), reported: String::new(), placeholder: String::new(), files: HashMap::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], lightbox: None, img_cache: None, parsed: Default::default(), _sub }
+        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, follow: true, last_max: px(0.), last_off: px(0.), reported: String::new(), placeholder: String::new(), files: HashMap::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], lightbox: None, img_cache: None, parsed: Default::default(), _sub }
     }
 
     /// The chat on screen.
@@ -490,6 +492,9 @@ impl Shell {
         if self.chat.jump_new {
             self.chat.jump_new = false;
             if let Some(ix) = new_ix {
+                // Opened at the line, not kept at the end (it was taken back to the end when the
+                // chat before was shorter, review 2026-12-02).
+                self.chat.follow = false;
                 // A little of what was read stays above the line.
                 let handle = self.chat.scroll.clone();
                 handle.scroll_to_top_of_item(ix);
@@ -504,20 +509,25 @@ impl Shell {
             window.on_next_frame(move |_, _| handle.scroll_to_bottom());
         } else {
             // Kept at the end while content grows under a reader who was there: asked each
-            // draw, it is done after layout, with what grew in this very frame. Scrolled away
-            // from the end (upwards), no longer; back at it, again.
-            // STREAMER_DEBUG_NO_FOLLOW: never (the spoiled variant).
+            // draw, it is done after layout, with what grew in this very frame. Only the reader
+            // moves the offset up (growth leaves it, shrinking clamps it to the end): scrolled up,
+            // no longer kept there; scrolled back down to the end (the layout as it was), kept
+            // again. Not from the layout alone: a chat just opened is not laid out yet (its end
+            // read as the chat before's), and a jump to the "new" line may land at the end
+            // (review 2026-12-02). STREAMER_DEBUG_NO_FOLLOW: never (the spoiled variant).
             let (max, off) = (self.chat.scroll.max_offset().y, -self.chat.scroll.offset().y);
-            if max - off < px(2.) {
-                self.chat.follow = true;
-            } else if self.chat.last_max - off >= px(2.) {
+            let stable = (self.chat.last_max - max).abs() < px(2.) && max > px(0.);
+            if self.chat.follow && off < self.chat.last_off - px(2.) && max - off >= px(2.) {
                 self.chat.follow = false;
+            } else if !self.chat.follow && stable && off > self.chat.last_off + px(2.) && max - off < px(2.) {
+                self.chat.follow = true;
             }
             if self.chat.follow && std::env::var_os("STREAMER_DEBUG_NO_FOLLOW").is_none() {
                 self.chat.scroll.scroll_to_bottom();
             }
         }
         self.chat.last_max = self.chat.scroll.max_offset().y;
+        self.chat.last_off = -self.chat.scroll.offset().y;
         // STREAMER_DEBUG_KEEP_IMAGES: one cache for good (the spoiled variant).
         let img_key = if std::env::var_os("STREAMER_DEBUG_KEEP_IMAGES").is_some() { String::new() } else { self.chat.shown_key.clone() };
         if self.chat.img_cache.as_ref().is_none_or(|(k, _)| *k != img_key) {
@@ -562,7 +572,7 @@ impl Shell {
             prev = Some(m);
         }
         // Tests only: STREAMER_DEBUG_CHAT_GROW_MS=<ms>: that long after the app starts, the
-        // chat's end grows by 300 px (as a link's preview or a picture loaded late) and a redraw
+        // chat's end grows by 300 px (STREAMER_DEBUG_CHAT_GROW_PX: another height) (as a link's preview or a picture loaded late) and a redraw
         // is asked for then.
         if let Some(ms) = std::env::var("STREAMER_DEBUG_CHAT_GROW_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
             static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -585,7 +595,9 @@ impl Shell {
                     })
                     .detach();
                 }
-                list = list.child(div().flex_none().h(px(300.)));
+                // STREAMER_DEBUG_CHAT_GROW_PX: by that much instead.
+                let grow = std::env::var("STREAMER_DEBUG_CHAT_GROW_PX").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(300.);
+                list = list.child(div().flex_none().h(px(grow)));
             } else if !ASKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
                     cx.background_executor().timer(at.saturating_duration_since(Instant::now()) + std::time::Duration::from_millis(50)).await;

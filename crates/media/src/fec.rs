@@ -10,8 +10,9 @@
 //! with RED; at 10% for sound it left 8.5% lost, so it gets 0% here (no packets).
 //! Cost: the stream's sound about twice its 128 kbit/s.
 //!
-//! Voice has none: GStreamer's RED decoder finds where a rebuilt packet goes by an even step of
-//! timestamps, and voice's come from the capture and vary (it rebuilt 11 of 108 lost packets).
+//! Voice too, with its timestamps made even (`EvenTs`): GStreamer's RED decoder finds where a
+//! rebuilt packet goes by an even step of timestamps, and voice's came from the capture and
+//! varied (it rebuilt 11 of 108 lost packets).
 //!
 //! A peer of an older version answers without RED, and plain Opus goes as before.
 //! STREAMER_DEBUG_NO_RED: none offered nor accepted (the spoiled variant).
@@ -95,6 +96,113 @@ pub fn copies(webrtc: &gst::Element) {
     });
 }
 
+/// Voice's RTP timestamps made even for RED (`voice_timestamps`): each packet's is the one
+/// before plus how long that one plays, so GStreamer's RED decoder can place a rebuilt packet.
+/// Voice's come from the capture's clock and vary by up to ~20 ms either way (steps of 663 and
+/// 1945 ticks for 20 ms), so the decoder placed 11 of 108 lost. They still follow the capture
+/// forwards: once the capture is two packets or more ahead of them (it stopped a while, or its
+/// samples come slower than its clock), they move forward by whole packets. They never step
+/// back (a timestamp before the last one sent overlapped sound, review 2026-12-02): when the
+/// samples come faster than the clock, they run ahead of it, as the samples do, and the
+/// receiver drops the surplus in pauses as it did before (its drain).
+#[derive(Default)]
+pub struct EvenTs {
+    /// (the timestamp given last, how long that packet plays)
+    last: Option<(u32, u32)>,
+    /// Moves forward (the capture was ahead), for the log.
+    pub moved: u64,
+}
+
+impl EvenTs {
+    /// The timestamp for a packet stamped `orig` that plays `len` ticks.
+    pub fn next(&mut self, orig: u32, len: u32) -> u32 {
+        let out = match self.last {
+            None => orig,
+            Some((t, l)) => {
+                let even = t.wrapping_add(l);
+                let off = orig.wrapping_sub(even) as i32;
+                let len_i = len.max(1) as i32;
+                if off > 48_000 * 2 {
+                    // A restart (seconds ahead): the capture's again.
+                    orig
+                } else if off >= 2 * len_i {
+                    self.moved += 1;
+                    even.wrapping_add((off / len_i * len_i) as u32)
+                } else {
+                    even
+                }
+            }
+        };
+        self.last = Some((out, len));
+        out
+    }
+}
+
+/// Makes a voice payloader's timestamps even (`EvenTs`), on its way out (its buffers' times
+/// stay the capture's: the delay measured from them is as before).
+/// STREAMER_DEBUG_VOICE_CAPTURE_TS: the capture's as before (the spoiled variant: RED rebuilds
+/// little).
+pub fn voice_timestamps(pay: &gst::Element) {
+    if std::env::var_os("STREAMER_DEBUG_VOICE_CAPTURE_TS").is_some() {
+        return;
+    }
+    let Some(pad) = pay.static_pad("src") else { return };
+    let even = std::sync::Mutex::new(EvenTs::default());
+    let fix = move |b: &mut gst::BufferRef| {
+        let Ok(mut r) = gst_rtp::RTPBuffer::from_buffer_writable(b) else { return };
+        let Some(len) = r.payload().ok().and_then(opus_ticks) else { return };
+        let mut e = even.lock().unwrap();
+        let before = e.moved;
+        let t = e.next(r.timestamp(), len);
+        // Logged at the 1st, 2nd, 4th, 8th... move, then every 100th (a slow capture moves them
+        // every few seconds).
+        if e.moved != before && (e.moved.is_power_of_two() || e.moved % 100 == 0) {
+            eprintln!("voice: timestamps moved forward to the capture ({} times so far)", e.moved);
+        }
+        r.set_timestamp(t);
+    };
+    pad.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST, move |_, info| {
+        match &mut info.data {
+            Some(gst::PadProbeData::Buffer(b)) => fix(b.make_mut()),
+            Some(gst::PadProbeData::BufferList(l)) => {
+                l.make_mut().foreach_mut(|mut b, _| {
+                    fix(b.make_mut());
+                    std::ops::ControlFlow::Continue(Some(b))
+                });
+            }
+            _ => {}
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
+/// Logs once a minute (tests: STREAMER_DEBUG_LOST_SECS) how many video packets this
+/// connection's ULPFEC decoders rebuilt and how many they could not, when any: "fec: video
+/// rebuilt N packets, M not" (a friend's log shows whether FEC worked). Call once per webrtcbin.
+pub fn watch_video_fec(webrtc: &gst::Element) {
+    let Some(bin) = webrtc.downcast_ref::<gst::Bin>() else { return };
+    let period = std::env::var("STREAMER_DEBUG_LOST_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60u64);
+    bin.connect_deep_element_added(move |_, _, e| {
+        if !e.factory().is_some_and(|f| f.name() == "rtpulpfecdec") {
+            return;
+        }
+        let w = e.downgrade();
+        let _ = std::thread::Builder::new().name("fec-log".into()).spawn(move || {
+            let mut seen = (0u32, 0u32);
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(period));
+                let Some(e) = w.upgrade() else { return };
+                let now = (e.property::<u32>("recovered"), e.property::<u32>("unrecovered"));
+                let (r, u) = (now.0.wrapping_sub(seen.0), now.1.wrapping_sub(seen.1));
+                seen = now;
+                if r > 0 || u > 0 {
+                    eprintln!("fec: video rebuilt {r} packets, {u} not, over the last {period} s");
+                }
+            }
+        });
+    });
+}
+
 /// How long an Opus packet plays, in 48 kHz ticks (RFC 6716, 3.1: the TOC byte), or None.
 fn opus_ticks(p: &[u8]) -> Option<u32> {
     let toc = *p.first()?;
@@ -133,8 +241,9 @@ pub fn watch_lost(depay: &gst::Element, label: String) {
             let mut s = st.lock().unwrap();
             if let Some(end) = s.0 {
                 let d = ts.wrapping_sub(end) as i32;
-                // Under a second either way (a restart is not a loss).
-                if d.abs() < 48_000 {
+                // Under a second either way (a restart is not a loss). A voice timestamp moved
+                // forward to its capture (`EvenTs`) reads as a loss of that much here (known).
+                if d.unsigned_abs() < 48_000 {
                     s.1 += i64::from(d) + i64::from(len);
                     s.2 += i64::from(len);
                 }
@@ -171,6 +280,61 @@ pub fn watch_lost(depay: &gst::Element, label: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_timestamps_even_and_near_the_capture() {
+        let mut e = EvenTs::default();
+        let mut x = 7u32;
+        let mut real = 1_000_000u32;
+        let mut prev = None;
+        let mut worst = 0i32;
+        for i in 0..3000 {
+            // 20 ms pieces, the capture's clock 0.1% fast, each stamp off by up to ~20 ms.
+            real = real.wrapping_add(961);
+            // The capture stops 300 ms once.
+            if i == 1500 {
+                real = real.wrapping_add(14_400);
+            }
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let jitter = (x >> 16) % 1900;
+            let orig = real.wrapping_add(jitter).wrapping_sub(950);
+            let t = e.next(orig, 960);
+            if let Some(p) = prev {
+                let step = t.wrapping_sub(p);
+                assert_eq!(step % 960, 0, "uneven step {step} at {i}");
+            }
+            prev = Some(t);
+            worst = worst.max((real.wrapping_sub(t) as i32).abs());
+        }
+        // Within two packets and the jitter of the capture, all along (gap and drift too).
+        assert!(worst < 2 * 960 + 1900, "{worst} ticks off the capture");
+        // Samples faster than the clock (the capture falls behind): never a step back, steps of
+        // one packet (they run ahead, the receiver drops the surplus in pauses).
+        let mut e = EvenTs::default();
+        let (mut real, mut prev) = (5_000u32, None::<u32>);
+        for i in 0..5000u32 {
+            real = real.wrapping_add(959);
+            let orig = real.wrapping_add(i * 7919 % 1920).wrapping_sub(960);
+            let t = e.next(orig, 960);
+            if let Some(p) = prev {
+                assert_eq!(t.wrapping_sub(p), 960, "step at {i}");
+            }
+            prev = Some(t);
+        }
+        // Steps of exactly 960 nearly always (RED's decoder needs them).
+        let mut e = EvenTs::default();
+        let (mut odd, mut real, mut prev) = (0, 0u32, None::<u32>);
+        for i in 0..3000u32 {
+            real += 960;
+            let orig = real + (i * 7919 % 1900) - 950;
+            let t = e.next(orig, 960);
+            if prev.is_some_and(|p| t - p != 960) {
+                odd += 1;
+            }
+            prev = Some(t);
+        }
+        assert!(odd <= 2, "{odd} steps not of one packet");
+    }
 
     #[test]
     fn opus_lengths() {
