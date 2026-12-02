@@ -34,6 +34,9 @@ const AWAY: &str = "a/";
 /// A viewer to the streamer: "my connection with you is new (on a punched hole), make yours
 /// again". Not passed to the host's own messages.
 const RESTART: &str = "restart";
+/// "v/via": the viewer takes the stream over the pair's one connection (0.4, `crate::link`);
+/// "s/via": the streamer sends it there. Older versions drop it and do as before.
+const VIA: &str = "via";
 
 /// What changed, for the UI or a command-line report.
 #[derive(Debug, Clone)]
@@ -105,6 +108,8 @@ pub struct Watch {
     pub quality: Mutex<Option<String>>,
     link: Arc<dyn Outbox>,
     stop: Arc<AtomicBool>,
+    /// The pair's one connection, if the stream may come over it (asked with "via").
+    peer: Option<Arc<crate::link::Peer>>,
 }
 
 #[derive(Default)]
@@ -113,6 +118,8 @@ struct State {
     host: Option<Arc<Host>>,
     /// Our viewers and the outboxes our host answers them through.
     viewers: HashMap<PeerId, Arc<dyn Outbox>>,
+    /// Viewers that asked for the stream over the one connection ("via"), not added yet.
+    via: std::collections::HashSet<PeerId>,
     watches: HashMap<PeerId, Arc<Watch>>,
     /// Watches being set up (their viewer and video process are made outside the lock): a
     /// second start for the same streamer meanwhile is refused, not made twice (seventh
@@ -426,6 +433,10 @@ impl Session {
     /// again on it (the window and decoder stay) and the streamer asked to start over.
     /// One that worked, or no hole: as before (the watch shows no connection).
     fn watch_failed(self: &Arc<Self>, w: Arc<Watch>, conn: gst::Element, was_up: bool) {
+        // Over the one connection the watch's own one is never used (its timer runs out).
+        if w.viewer.on_link() {
+            return;
+        }
         self.punch_for_watch(w, conn, was_up, false);
     }
 
@@ -639,8 +650,24 @@ impl Session {
     fn watch_new(self: &Arc<Self>, streamer: PeerId, cfg: ViewerConfig, quality: Option<String>) -> Result<Arc<Watch>, String> {
         let link: Arc<dyn Outbox> = Arc::new(Tagged { inner: self.client.to_peer(streamer), tag: TO_STREAMER });
         let clock = HostClock::default();
+        // The stream over the pair's one connection, where there is one and it is up (not with
+        // a TURN server of the watch's own: the one connection has none). One not up yet (its
+        // direct try fails only after 20 s, and then it punches) leaves the stream its own
+        // connection, as 0.3.1 had, with its early punch: video came in 24 s on the one
+        // connection between NATs that need a hole, in 14 at most on its own (watch-punch).
+        let peer = if cfg.ice.turn.is_none() { self.chat().and_then(|c| c.peer(streamer)) } else { None };
+        let peer = match peer {
+            Some(p) if !p.up() && std::env::var_os("STREAMER_DEBUG_LINK_ANY").is_none() => {
+                eprintln!("viewer: the one connection with {streamer} is not up; the stream gets its own");
+                None
+            }
+            p => p,
+        };
         let viewer = Arc::new(Viewer::new(cfg, clock.clone(), link.clone())?);
         viewer.start()?;
+        if let Some(p) = &peer {
+            viewer.receive_from(p);
+        }
         #[cfg(windows)]
         if let (Some(win), Some(p)) = (viewer.window.clone(), self.peers().into_iter().find(|p| p.id == streamer)) {
             win.set_title(&p.name);
@@ -652,6 +679,7 @@ impl Session {
             quality: Mutex::new(quality.clone()),
             link,
             stop: Arc::new(AtomicBool::new(false)),
+            peer,
         });
         self.state.lock().unwrap().watches.insert(streamer, w.clone());
         {
@@ -666,9 +694,16 @@ impl Session {
                 });
             }));
         }
+        if w.peer.is_some() {
+            // Before subscribing: the streamer knows it when it adds us.
+            w.link.send(VIA, crate::link::VERSION);
+        }
         self.client.send(ClientMsg::Subscribe { streamer, quality });
-        // Punch at once beside the direct try, if the NAT kinds say so.
-        self.punch_for_watch(w.clone(), w.viewer.webrtc(), false, true);
+        // Punch at once beside the direct try, if the NAT kinds say so (not over the one
+        // connection: that one punches for itself).
+        if w.peer.is_none() {
+            self.punch_for_watch(w.clone(), w.viewer.webrtc(), false, true);
+        }
         // Clock sync for latency figures; also notices a closed window.
         let (weak, w2) = (Arc::downgrade(self), w.clone());
         std::thread::spawn(move || {
@@ -740,6 +775,9 @@ impl Session {
     fn finish_watch(&self, w: Arc<Watch>, reason: &str, unsubscribe: bool) {
         let streamer = w.streamer;
         w.stop.store(true, Ordering::SeqCst);
+        if let Some(p) = &w.peer {
+            w.viewer.leave_link(p);
+        }
         if unsubscribe {
             self.client.send(ClientMsg::Unsubscribe { streamer });
         }
@@ -1040,7 +1078,10 @@ impl Session {
                 }
             }
             ServerMsg::Signal { from, kind, payload } => {
-                if let Some(k) = kind.strip_prefix(TO_STREAMER) {
+                if kind.strip_prefix(TO_STREAMER) == Some(VIA) {
+                    // Comes before its subscribe (`watch_new`).
+                    self.state.lock().unwrap().via.insert(from);
+                } else if let Some(k) = kind.strip_prefix(TO_STREAMER) {
                     let st = self.state.lock().unwrap();
                     if let (Some(host), Some(out)) = (st.host.clone(), st.viewers.get(&from).cloned()) {
                         drop(st);
@@ -1078,7 +1119,17 @@ impl Session {
                 } else if let Some(k) = kind.strip_prefix(TO_VIEWER) {
                     let w = self.state.lock().unwrap().watches.get(&from).cloned();
                     if let Some(w) = w {
-                        w.viewer.on_message(&w.link, &w.clock, k, &payload);
+                        if k == VIA {
+                            match &w.peer {
+                                Some(p) => {
+                                    eprintln!("viewer: the stream of {from} comes over the one connection");
+                                    w.viewer.via_link(p.clone());
+                                }
+                                None => eprintln!("viewer: {from} sends over the one connection, which we did not ask for"),
+                            }
+                        } else {
+                            w.viewer.on_message(&w.link, &w.clock, k, &payload);
+                        }
                     }
                 }
             }
@@ -1170,8 +1221,17 @@ impl Session {
             }
         });
         let out: Arc<dyn Outbox> = Arc::new(Tagged { inner: self.client.to_peer(viewer), tag: TO_VIEWER });
-        match host.add_viewer(viewer, out.clone(), want) {
+        // Over the pair's one connection when the viewer asked for it ("via") and we have one
+        // with them (not with a TURN server of the stream's own: the one connection has none).
+        // STREAMER_DEBUG_NO_STREAM_LINK: never (the spoiled variant).
+        let asked = self.state.lock().unwrap().via.remove(&viewer);
+        let via = if asked && host.cfg().ice.turn.is_none() && std::env::var_os("STREAMER_DEBUG_NO_STREAM_LINK").is_none() { self.chat().and_then(|c| c.peer(viewer)) } else { None };
+        let linked = via.is_some();
+        match host.add_viewer(viewer, out.clone(), want, via) {
             Ok(()) => {
+                if linked {
+                    out.send(VIA, crate::link::VERSION);
+                }
                 self.state.lock().unwrap().viewers.insert(viewer, out);
                 // Punch at once beside the direct try, if the NAT kinds say so (not for a
                 // branch on a punched hole: `claim_viewer` leaves those).
@@ -1189,6 +1249,7 @@ impl Session {
     fn drop_viewer(&self, viewer: PeerId) {
         let host = {
             let mut st = self.state.lock().unwrap();
+            st.via.remove(&viewer);
             if st.viewers.remove(&viewer).is_none() {
                 return;
             }

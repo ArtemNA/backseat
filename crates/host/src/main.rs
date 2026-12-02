@@ -130,7 +130,7 @@ fn main() {
             });
             let (link, mut reader) = Link::new(stream);
             let link = Arc::new(link);
-            if let Err(e) = host.add_viewer(0, link.clone(), None) {
+            if let Err(e) = host.add_viewer(0, link.clone(), None, None) {
                 eprintln!("host: {e}");
                 std::process::exit(1);
             }
@@ -158,6 +158,11 @@ fn main() {
                 std::process::exit(1);
             });
             println!("host: joined room {room} as {name} (id {}), streaming", s.id);
+            // Tests only: STREAMER_TEST_CHAT: the chat links run, as in the app (0.4: viewers
+            // with one take the stream over it, `media::link`).
+            if std::env::var_os("STREAMER_TEST_CHAT").is_some() {
+                let _ = s.start_chat(args.cfg.ice.clone());
+            }
             let (h, gone) = (host.clone(), gone.clone());
             std::thread::spawn(move || {
                 while let Ok(e) = events.recv() {

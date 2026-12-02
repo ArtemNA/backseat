@@ -64,6 +64,8 @@ struct Link {
     handled: Arc<AtomicBool>,
     /// The chat channel opened at least once.
     was_open: Arc<AtomicBool>,
+    /// Tests only: the relay the media of this link goes through (`crate::netsim`).
+    relay: Option<Arc<crate::netsim::LossRelay>>,
 }
 
 impl Link {
@@ -154,6 +156,8 @@ pub struct ChatLinks {
     kinds: Mutex<HashMap<PeerId, Kind>>,
     /// When we last told a member our version ("m/v").
     told: Mutex<HashMap<PeerId, Instant>>,
+    /// The one connection's media with each member that has it (`crate::link::Peer`).
+    peers: Mutex<HashMap<PeerId, Arc<crate::link::Peer>>>,
     puncher: Arc<Puncher>,
     links: Mutex<HashMap<PeerId, Link>>,
     /// Holes punched for a member's next link, with when.
@@ -189,7 +193,7 @@ fn no_reconnect() -> bool {
 impl ChatLinks {
     pub fn new(me: PeerId, ice: IceConfig, puncher: Arc<Puncher>, out: impl Fn(PeerId) -> Arc<dyn Outbox> + Send + Sync + 'static) -> Arc<Self> {
         let _ = epoch();
-        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), kinds: Mutex::default(), told: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), on_data: Arc::default(), stopped: AtomicBool::new(false), me_weak: Default::default(), tries: Mutex::default() });
+        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), kinds: Mutex::default(), told: Mutex::default(), peers: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), on_data: Arc::default(), stopped: AtomicBool::new(false), me_weak: Default::default(), tries: Mutex::default() });
         let _ = c.me_weak.set(Arc::downgrade(&c));
         // The other side started punching for our link (its failure came first): join in.
         let weak = Arc::downgrade(&c);
@@ -321,6 +325,17 @@ impl ChatLinks {
         self.remove(id);
         self.kinds.lock().unwrap().remove(&id);
         self.told.lock().unwrap().remove(&id);
+        self.peers.lock().unwrap().remove(&id);
+    }
+
+    /// The media of the one connection with `id`: None for a member without it (an older
+    /// version, or not known yet). Kept while they are in the room, across the connection
+    /// being made anew.
+    pub fn peer(&self, id: PeerId) -> Option<Arc<crate::link::Peer>> {
+        if !self.unified(id) {
+            return None;
+        }
+        Some(self.peers.lock().unwrap().entry(id).or_default().clone())
     }
 
     /// Members whose version did not come in time: the old link with them, and their "t/"
@@ -585,9 +600,17 @@ impl ChatLinks {
                 }
             }
             "ice" => {
-                let w = self.links.lock().unwrap().get(&from).map(|l| l.webrtc.clone());
-                if let Some(w) = w {
-                    crate::host::add_ice(&w, payload);
+                let w = self.links.lock().unwrap().get(&from).map(|l| (l.webrtc.clone(), l.relay.clone()));
+                match w {
+                    Some((w, None)) => crate::host::add_ice(&w, payload),
+                    Some((w, Some(r))) => {
+                        if let Some((mline, cand)) = payload.split_once(' ') {
+                            if let Some(c) = r.rewrite_remote(cand) {
+                                crate::host::add_ice(&w, &format!("{mline} {c}"));
+                            }
+                        }
+                    }
+                    None => {}
                 }
             }
             _ => {}
@@ -625,11 +648,19 @@ impl ChatLinks {
             if offerer {
                 m.offer(&webrtc)?;
             }
-            crate::link::sink_unclaimed(&pipeline, &webrtc, id);
-            Some(m)
+            let peer = self.peers.lock().unwrap().entry(id).or_default().clone();
+            peer.receive(&pipeline, &webrtc, id);
+            crate::fec::watch_video_fec(&webrtc);
+            crate::diag::watch_jitterbuffers(&webrtc, format!("link {id}"));
+            Some((m, peer))
         } else {
             None
         };
+        let (media, peer) = media.unzip();
+        let relay = if unified { crate::netsim::link_relay_new() } else { None };
+        if relay.is_some() {
+            eprintln!("chat: test: the link with {id} goes through the test relay");
+        }
         let link = Link {
             pipeline: pipeline.clone(),
             webrtc: webrtc.clone(),
@@ -643,13 +674,20 @@ impl ChatLinks {
             sent: Arc::new(Mutex::new(Instant::now())),
             handled: Arc::default(),
             was_open: Arc::default(),
+            relay: relay.clone(),
         };
         let out = self.out(id);
         let send_candidates = std::env::var_os("STREAMER_DEBUG_ICE_NO_CANDIDATES").is_none();
         {
             let out = out.clone();
             webrtc.connect("on-ice-candidate", false, move |v| {
-                let (Ok(m), Ok(c)) = (v[1].get::<u32>(), v[2].get::<String>()) else { return None };
+                let (Ok(m), Ok(mut c)) = (v[1].get::<u32>(), v[2].get::<String>()) else { return None };
+                if let Some(r) = &relay {
+                    match r.rewrite_local(&c) {
+                        Some(x) => c = x,
+                        None => return None,
+                    }
+                }
                 if send_candidates {
                     out.send("ice", &format!("{m} {c}"));
                 }
@@ -682,6 +720,9 @@ impl ChatLinks {
         }
         crate::drain_bus(&pipeline, "chat");
         pipeline.set_state(gst::State::Playing).map_err(|e| format!("chat link: {e}"))?;
+        if let (Some(p), Some(m)) = (&peer, &link.media) {
+            p.attach(&webrtc, m, link.hole.is_some());
+        }
         if offerer {
             for label in ["chat", "files"] {
                 if let Some(ch) = webrtc.emit_by_name::<Option<WebRTCDataChannel>>("create-data-channel", &[&label, &None::<gst::Structure>]) {
@@ -695,6 +736,11 @@ impl ChatLinks {
                 w.emit_by_name::<()>("set-local-description", &[&offer, &None::<gst::Promise>]);
                 let text = offer.sdp().as_text().unwrap_or_default();
                 eprintln!("link: offer to {id}: {}", crate::link::mlines(&text));
+                if std::env::var_os("STREAMER_DEBUG_LINK_SDP").is_some() {
+                    for l in text.lines().filter(|l| l.starts_with("m=") || l.starts_with("a=rtpmap") || l.starts_with("a=fmtp")) {
+                        eprintln!("link sdp: {l}");
+                    }
+                }
                 out.send("offer", &crate::ice::sdp_out(text));
             });
             webrtc.emit_by_name::<()>("create-offer", &[&None::<gst::Structure>, &promise]);
@@ -821,10 +867,18 @@ impl ChatLinks {
     pub fn remove(&self, id: PeerId) {
         let l = self.links.lock().unwrap().remove(&id);
         if let Some(l) = l {
+            self.detach(id, &l);
             l.stop();
             self.closed(id, &l);
             l.forget();
             eprintln!("chat: link with {id} closed");
+        }
+    }
+
+    /// Nothing goes to the closed link `l` with `id` any more.
+    fn detach(&self, id: PeerId, l: &Link) {
+        if let Some(p) = self.peers.lock().unwrap().get(&id) {
+            p.detach(&l.webrtc);
         }
     }
 
@@ -836,6 +890,7 @@ impl ChatLinks {
         let links: Vec<(PeerId, Link)> = self.links.lock().unwrap().drain().collect();
         for (id, l) in links {
             self.out(id).send("bye", "");
+            self.detach(id, &l);
             l.stop();
             self.closed(id, &l);
             l.forget();

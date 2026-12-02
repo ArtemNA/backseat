@@ -43,6 +43,12 @@ pub fn add_pinned(webrtc: &gst::Element, hole: Option<crate::punch::Pinned>) {
 /// failure is being handled) is watched again: its next failure is told too. Returns
 /// whether it is (or was) up, as it goes.
 pub fn watch(webrtc: &gst::Element, label: String, has_turn: bool, on_failed: impl Fn(bool) + Send + Sync + 'static) -> Arc<AtomicBool> {
+    watch_unless(webrtc, label, has_turn, Arc::default(), on_failed)
+}
+
+/// `watch`, silent (no message, no `on_failed`) once `unused` is set: a connection made but
+/// not used (a viewer's own one while the stream comes over the pair's one connection).
+pub fn watch_unless(webrtc: &gst::Element, label: String, has_turn: bool, unused: Arc<AtomicBool>, on_failed: impl Fn(bool) + Send + Sync + 'static) -> Arc<AtomicBool> {
     let connected = Arc::new(AtomicBool::new(false));
     let failed = Arc::new(AtomicBool::new(false));
     let on_failed = Arc::new(on_failed);
@@ -55,6 +61,9 @@ pub fn watch(webrtc: &gst::Element, label: String, has_turn: bool, on_failed: im
     let report = {
         let (failed, on_failed, label, was_up) = (failed.clone(), on_failed.clone(), label.clone(), connected.clone());
         move |why: &str| {
+            if unused.load(Ordering::SeqCst) {
+                return;
+            }
             if !failed.swap(true, Ordering::SeqCst) {
                 eprintln!("ice: no direct connection with {label}: {why}; {hint}");
                 on_failed(was_up.load(Ordering::SeqCst));

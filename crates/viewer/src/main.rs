@@ -157,6 +157,10 @@ fn main() {
                 std::process::exit(1);
             });
             println!("viewer: joined room {room} as {name} (id {})", s.id);
+            // Tests only: STREAMER_TEST_CHAT: the chat links run, as in the app.
+            // The test relay (--debug-loss and the like) on the one connection too.
+            media::netsim::set_link_impairment(cfg.impair);
+            let chat = std::env::var_os("STREAMER_TEST_CHAT").and_then(|_| s.start_chat(cfg.ice.clone()));
             let pick = |p: &PeerInfo| p.id != s.id && p.streaming && watch.as_ref().is_none_or(|w| *w == p.name);
             let mut streamer = s.peers().iter().find(|p| pick(p)).map(|p| p.id);
             while streamer.is_none() {
@@ -171,6 +175,21 @@ fn main() {
                 }
             }
             let streamer = streamer.unwrap();
+            // With chat links: their versions told first (up to 3 s), as in the app, where
+            // watching starts later than joining.
+            // Then its one connection up, up to STREAMER_TEST_LINK_WAIT_SECS (5; not up: the
+            // stream gets a connection of its own).
+            if let Some(c) = &chat {
+                let t = Instant::now();
+                while c.peer(streamer).is_none() && t.elapsed() < Duration::from_secs(3) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let wait = std::env::var("STREAMER_TEST_LINK_WAIT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+                let t = Instant::now();
+                while c.peer(streamer).is_some_and(|p| !p.up()) && t.elapsed() < Duration::from_secs(wait) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
             println!("viewer: watching peer {streamer}");
             // The quality rides on the subscription, so the stream starts at it.
             // STREAMER_DEBUG_QUALITY_LATE asks only after subscribing: the spoiled variant.
@@ -322,8 +341,8 @@ fn main() {
             clock.best_rtt_ns().map(|r| r as f64 / 2e6).unwrap_or(f64::NAN),
         );
         if let Some(i) = viewer.inbound() {
-            let (dropped, forwarded, overflow, max_queue_ms) = viewer
-                .relay
+            let relay = if viewer.on_link() { media::netsim::link_relay() } else { viewer.relay.clone() };
+            let (dropped, forwarded, overflow, max_queue_ms) = relay
                 .as_ref()
                 .map(|r| {
                     (

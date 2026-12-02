@@ -268,6 +268,9 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
     let hard_cut = Mutex::new(false);
     let d2 = dry.clone();
     let m2 = minute.clone();
+    // The wait of each piece played, summed, and how many: its mean in the report.
+    let mean = Arc::new(Mutex::new((0u64, 0u64)));
+    let mean2 = mean.clone();
     out.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
         let Some(p) = pw.upgrade() else { return gst::PadProbeReturn::Ok };
         let (Some(clock), Some(base)) = (p.clock(), p.base_time()) else { return gst::PadProbeReturn::Ok };
@@ -310,6 +313,9 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
             if !hard {
                 m.0 = m.0.min(level);
                 m.1 = m.1.max(level);
+                let mut a = mean2.lock().unwrap();
+                a.0 += level;
+                a.1 += 1;
             }
             if hard {
                 if !m.4 {
@@ -442,11 +448,13 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
                 let mut d = dry.lock().unwrap();
                 (std::mem::take(&mut d.0), d.1)
             };
+            let (sum, n) = std::mem::take(&mut *mean.lock().unwrap());
             if m.0 != u64::MAX {
                 eprintln!(
-                    "viewer: stream sound waited {}..{} ms before the speakers over the last {period} s, {} cuts ({} ms of sound), {} ms caught up by playing faster, stamps ahead of the clock by up to {} ms, ran dry {runs_dry} times, keeps {keep} ms",
+                    "viewer: stream sound waited {}..{} ms (mean {}) before the speakers over the last {period} s, {} cuts ({} ms of sound), {} ms caught up by playing faster, stamps ahead of the clock by up to {} ms, ran dry {runs_dry} times, keeps {keep} ms",
                     if m.0 == u64::MAX { 0 } else { m.0 },
                     m.1,
+                    sum / n.max(1),
                     m.2,
                     m.3,
                     m.6 / 1000,

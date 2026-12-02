@@ -3,6 +3,13 @@
 //! each link stands and how many texts came from each member. With `--db` and `--key` it runs
 //! the chat itself (`chat::Engine`): `--script` says what to send when, and every message,
 //! delivery and member proven is printed. No windows, no sound.
+//!
+//! For the stream over the one connection (0.4 O2): `--stream MODE` streams the test pattern;
+//! `--watch NAME --cycles N [--on S --off S]` watches NAME's stream N times (headless), each
+//! for S s, printing the frames each time; `--blast KB` sends that many KB a second of raw data
+//! on each link's file channel beside the texts (received bytes are printed); `--codecs
+//! h264,h265,av1` (with `--stream`): each time the last viewer leaves, the stream starts again
+//! with the next codec.
 
 use media::chat::LinkState;
 use media::config::IceConfig;
@@ -11,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: chatcheck --server ws://HOST:PORT/ws [--room NAME] [--name NAME] [--stun stun://HOST:PORT|none] [--seconds 30] [--leave-after 0] [--db PATH --key PATH [--script \"T:room:TEXT;T:dm:NAME:TEXT\"]]";
+const USAGE: &str = "usage: chatcheck --server ws://HOST:PORT/ws [--room NAME] [--name NAME] [--stun stun://HOST:PORT|none] [--seconds 30] [--leave-after 0] [--stream 720p30] [--watch NAME --cycles 20 --on 6 --off 3] [--blast KB] [--db PATH --key PATH [--script \"T:room:TEXT;T:dm:NAME:TEXT\"]]";
 
 /// One scripted step at `at` s: a text to the room (`to` None) or privately to the member
 /// named; `kind` "share" (text: a file's path) or "getall" (download every file seen).
@@ -49,6 +56,8 @@ fn main() {
     let (mut seconds, mut leave_after) = (30u64, 0u64);
     let (mut db, mut key, mut script, mut downloads) = (None::<String>, None::<String>, String::new(), None::<String>);
     let mut caps: Vec<u64> = vec![];
+    let (mut stream, mut watch, mut cycles, mut on, mut off, mut blast) = (None::<String>, None::<String>, 20u32, 6u64, 3u64, 0usize);
+    let mut codecs: Vec<String> = vec!["h264".into()];
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < argv.len() {
@@ -65,6 +74,13 @@ fn main() {
             "--script" => script = val,
             "--downloads" => downloads = Some(val),
             // File limits as the app sets them while live or in voice: "UP DOWN" bytes a second.
+            "--stream" => stream = Some(val),
+            "--watch" => watch = Some(val),
+            "--cycles" => cycles = val.parse().unwrap_or(20),
+            "--on" => on = val.parse().unwrap_or(6),
+            "--off" => off = val.parse().unwrap_or(3),
+            "--blast" => blast = val.parse().unwrap_or(0),
+            "--codecs" => codecs = val.split(',').map(|c| c.trim().to_string()).collect(),
             "--caps" => caps = val.split([',', ' ']).filter_map(|x| x.parse().ok()).collect(),
             _ => {
                 eprintln!("{USAGE}");
@@ -85,7 +101,90 @@ fn main() {
         }
     };
     println!("chatcheck: joined as {}", s.id);
-    let chat = s.start_chat(ice).expect("chat links");
+    let chat = s.start_chat(ice.clone()).expect("chat links");
+    if let Some(mode) = &stream {
+        let cfg = media::config::HostConfig {
+            mode: media::config::VideoMode::parse(mode).expect("mode"),
+            kbit: 3000,
+            codec: media::config::Codec::parse(&codecs[0]).expect("codec"),
+            keyframe_secs: 2,
+            audio: true,
+            audio_pid: None,
+            audio_exclude: Vec::new(),
+            source: media::config::Source::Bars,
+            ice: ice.clone(),
+        };
+        match s.start_streaming(cfg.clone()) {
+            Ok(_) => println!("chatcheck: streaming {mode} {}", codecs[0]),
+            Err(e) => {
+                eprintln!("chatcheck: cannot stream: {e}");
+                std::process::exit(1);
+            }
+        }
+        if codecs.len() > 1 {
+            let (s, codecs) = (s.clone(), codecs.clone());
+            std::thread::spawn(move || {
+                let (mut i, mut had) = (0usize, false);
+                loop {
+                    std::thread::sleep(Duration::from_millis(100));
+                    let n = s.host().map_or(0, |h| h.viewer_count());
+                    if n > 0 {
+                        had = true;
+                    } else if had {
+                        had = false;
+                        i = (i + 1) % codecs.len();
+                        s.stop_streaming();
+                        let cfg = media::config::HostConfig { codec: media::config::Codec::parse(&codecs[i]).expect("codec"), ..cfg.clone() };
+                        match s.start_streaming(cfg) {
+                            Ok(_) => println!("chatcheck: streaming again, {}", codecs[i]),
+                            Err(e) => println!("chatcheck: cannot stream {}: {e}", codecs[i]),
+                        }
+                    }
+                }
+            });
+        }
+    }
+    if let Some(name) = watch.clone() {
+        let (s, chat, ice) = (s.clone(), chat.clone(), ice.clone());
+        std::thread::spawn(move || {
+            for k in 1..=cycles {
+                let t = Instant::now();
+                let id = loop {
+                    if let Some(p) = s.peers().into_iter().find(|p| p.streaming && p.name == name && p.id != s.id) {
+                        break Some(p.id);
+                    }
+                    if t.elapsed() > Duration::from_secs(20) {
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                };
+                let Some(id) = id else {
+                    println!("cycle {k} no stream of {name}");
+                    return;
+                };
+                while t.elapsed() < Duration::from_secs(20) && !chat.peer(id).is_some_and(|p| p.up()) {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                println!("cycle {k} start");
+                let cfg = media::config::ViewerConfig { headless: true, ice: ice.clone(), ..Default::default() };
+                match s.watch(id, cfg, None) {
+                    Ok(w) => {
+                        std::thread::sleep(Duration::from_secs(1));
+                        let f0 = w.viewer.stats.frames.load(std::sync::atomic::Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_secs(on.saturating_sub(1).max(1)));
+                        let f1 = w.viewer.stats.frames.load(std::sync::atomic::Ordering::Relaxed);
+                        println!("cycle {k} frames {} in {} s, over the one connection {}", f1 - f0, on.saturating_sub(1).max(1), w.viewer.on_link());
+                    }
+                    Err(e) => println!("cycle {k} watch failed: {e}"),
+                }
+                s.unwatch(id);
+                std::thread::sleep(Duration::from_secs(off));
+            }
+            println!("cycles done");
+        });
+    }
+    let data_in = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut data_out = 0u64;
     let got: Arc<Mutex<HashMap<u64, u64>>> = Arc::default();
     // The chat itself, when asked for.
     let engine: Option<Arc<chat::Engine>> = match (db, key) {
@@ -161,6 +260,12 @@ fn main() {
         }
         _ => None,
     };
+    if engine.is_none() {
+        let d = data_in.clone();
+        chat.on_data(move |_, data| {
+            d.fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
     {
         let (got, engine) = (got.clone(), engine.clone());
         chat.on_text(move |from, t| {
@@ -227,8 +332,16 @@ fn main() {
         }
         if engine.is_none() {
             n += 1;
-            for (id, _) in chat.states() {
+            for (id, st) in chat.states() {
                 chat.send_text(id, &format!("m{n}"));
+                // Raw data on the file channel, half a second's worth, while little waits.
+                if blast > 0 && matches!(st, LinkState::Open) && chat.buffered(id).unwrap_or(u64::MAX) < 1_000_000 {
+                    for _ in 0..(blast / 2 / 16).max(1) {
+                        if chat.send_data(id, vec![0x5a; 16 * 1024]) {
+                            data_out += 16 * 1024;
+                        }
+                    }
+                }
             }
         }
         if el >= next_print {
@@ -249,7 +362,7 @@ fn main() {
             away.sort();
             let away: Vec<String> = away.iter().map(|x| x.to_string()).collect();
             let peers: Vec<String> = s.peers().iter().filter(|p| p.id != s.id).map(|p| format!("{}={}", p.id, p.name)).collect();
-            println!("chat: t {} links [{}] got [{}] away [{}] peers [{}]", el.as_secs(), states.join(" "), counts.join(" "), away.join(" "), peers.join(" "));
+            println!("chat: t {} links [{}] got [{}] away [{}] peers [{}] data out {} KB in {} KB", el.as_secs(), states.join(" "), counts.join(" "), away.join(" "), peers.join(" "), data_out / 1024, data_in.load(std::sync::atomic::Ordering::Relaxed) / 1024);
         }
     }
     if let Some(e) = &engine {

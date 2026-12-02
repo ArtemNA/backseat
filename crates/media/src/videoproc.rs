@@ -1316,7 +1316,12 @@ impl ChildVideo {
             }
             if let (true, Some(pts)) = (warm, b.pts().map(|p| p.nseconds())) {
                 let host = videolink::qpc_ns() as i64 + offset.load(Ordering::Relaxed);
-                if let Some(&(_, s)) = sent.lock().unwrap().iter().find(|(p, _)| *p == pts) {
+                // The frame it was, by its time: the same, or within 2 ms (frames are 16 ms
+                // apart at most 60 fps): over the one connection a frame's time is when its
+                // first packet came, and the decoder gave it back 0.1-0.3 ms later (why is not
+                // found), so none matched: no latency at all (2026-12-02).
+                let near = sent.lock().unwrap().iter().filter(|(p, _)| p.abs_diff(pts) <= 2_000_000).min_by_key(|(p, _)| p.abs_diff(pts)).map(|(_, s)| *s);
+                if let Some(s) = near {
                     if s != 0 && host > s as i64 {
                         a.latencies.push(host as u64 - s);
                     }

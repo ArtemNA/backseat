@@ -106,6 +106,12 @@ pub struct Viewer {
     video_rtp: Arc<(AtomicU64, AtomicU64)>,
     /// How far behind the video is, and catch-up requests sent.
     pub lag: Arc<crate::catchup::LagWatch>,
+    /// The stream as it comes over the pair's one connection (0.4, `crate::link`).
+    link_in: Arc<LinkIn>,
+    /// The pair's one connection carries this stream: its own connection is not used.
+    via_link: Mutex<Option<Arc<crate::link::Peer>>>,
+    /// Set with `via_link`: the own connection is not used, its failure is not told.
+    own_unused: Arc<std::sync::atomic::AtomicBool>,
     never_answer: bool,
     no_ice: bool,
 }
@@ -157,14 +163,15 @@ impl Viewer {
         let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let offered = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let on_failed: Arc<Mutex<Option<FailHook>>> = Arc::default();
+        let own_unused: Arc<std::sync::atomic::AtomicBool> = Arc::default();
         // What each connection (webrtcbin) gets, the first one and any made later.
         type Part = Box<dyn Fn(&gst::Element) + Send + Sync>;
         let mut parts: Vec<Part> = vec![];
         {
-            let (f, o, h, turn, latency) = (failed.clone(), offered.clone(), on_failed.clone(), cfg.ice.turn.is_some(), cfg.latency_ms);
+            let (f, o, h, turn, latency, unused) = (failed.clone(), offered.clone(), on_failed.clone(), cfg.ice.turn.is_some(), cfg.latency_ms, own_unused.clone());
             parts.push(Box::new(move |webrtc: &gst::Element| {
                 let (f, o, h, w) = (f.clone(), o.clone(), h.clone(), webrtc.downgrade());
-                let _ = crate::ice::watch(webrtc, "the streamer".into(), turn, move |was_up| {
+                let _ = crate::ice::watch_unless(webrtc, "the streamer".into(), turn, unused.clone(), move |was_up| {
                     if !o.load(Ordering::SeqCst) {
                         eprintln!("viewer: the streamer never answered the request to watch; the network was not tried");
                     }
@@ -234,7 +241,7 @@ impl Viewer {
             })
         };
         {
-            let (transit, jbs, lag) = (stats.transit.clone(), jitterbuffers.clone(), lag.clone());
+            let (transit, jbs, lag, ask) = (stats.transit.clone(), jitterbuffers.clone(), lag.clone(), ask.clone());
             parts.push(Box::new(move |webrtc: &gst::Element| {
                 tune_jitterbuffer(webrtc, transit.clone(), jbs.clone(), (lag.clone(), ask.clone()));
                 crate::diag::watch_jitterbuffers(webrtc, "stream".into());
@@ -307,13 +314,15 @@ impl Viewer {
         }
         let media_came: Arc<std::sync::atomic::AtomicBool> = Arc::default();
         let mc = media_came.clone();
-        let pad_added = Arc::new(move |pad: &gst::Pad| {
+        // A stream that came: a pad of the connection, or of an appsrc fed from the pair's one
+        // connection (`LinkIn`), whose caps are told (it has none before data flows).
+        let pad_added: PadAdded = Arc::new(move |pad: &gst::Pad, caps: Option<gst::Caps>| {
             if pad.direction() != gst::PadDirection::Src {
                 return;
             }
             mc.store(true, Ordering::SeqCst);
             let Some(pipeline) = pipeline_weak.upgrade() else { return };
-            let Some(caps) = pad.current_caps() else { return };
+            let Some(caps) = caps.or_else(|| pad.current_caps()) else { return };
             let s = caps.structure(0).unwrap();
             let media = s.get::<&str>("media").unwrap_or("");
             let encoding = s.get::<&str>("encoding-name").unwrap_or("").to_ascii_lowercase();
@@ -359,9 +368,28 @@ impl Viewer {
                 eprintln!("viewer: cannot build {media} branch: {e}");
             }
         });
+        let link_in = {
+            let (transit, jbs, lag, ask) = (stats.transit.clone(), jitterbuffers.clone(), lag.clone(), ask.clone());
+            let latency = cfg.latency_ms;
+            Arc::new(LinkIn {
+                pipeline: pipeline.downgrade(),
+                pad_added: pad_added.clone(),
+                srcs: Mutex::default(),
+                times: Mutex::default(),
+                smooth: Mutex::default(),
+                adopt: Box::new(move |jb: &gst::Element| {
+                    jb.set_property("latency", latency);
+                    // NACK, as the stream's own connection has (webrtcbin sets it there from the
+                    // transceiver; in the bundle it cannot tell this source's transceiver).
+                    jb.set_property("do-retransmission", true);
+                    adopt_jitterbuffer(jb, &transit, &jbs, (lag.clone(), ask.clone()))
+                }),
+                probes: Mutex::default(),
+            })
+        };
         parts.push(Box::new(move |webrtc: &gst::Element| {
             let h = pad_added.clone();
-            webrtc.connect_pad_added(move |_, pad| h(pad));
+            webrtc.connect_pad_added(move |_, pad| h(pad, None));
         }));
         let setup: Arc<dyn Fn(&gst::Element, &crate::config::IceConfig) + Send + Sync> = Arc::new(move |webrtc, ice| {
             webrtc.set_property_from_str("bundle-policy", "max-bundle");
@@ -409,6 +437,9 @@ impl Viewer {
             jitterbuffers,
             video_rtp,
             lag,
+            link_in,
+            via_link: Default::default(),
+            own_unused,
             never_answer: cfg.debug_never_answer,
             no_ice: cfg.debug_no_ice,
         })
@@ -447,7 +478,8 @@ impl Viewer {
     /// Video receive counters from webrtcbin, or None before the stream starts.
     pub fn inbound(&self) -> Option<Inbound> {
         let promise = gst::Promise::new();
-        self.webrtc().emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
+        let w = self.via_link.lock().unwrap().as_ref().and_then(|p| p.webrtc()).unwrap_or_else(|| self.webrtc());
+        w.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
         if promise.wait() != gst::PromiseResult::Replied {
             return None;
         }
@@ -489,6 +521,32 @@ impl Viewer {
         }
         #[cfg(not(windows))]
         None
+    }
+
+    /// Takes the stream from the pair's one connection with the streamer (`crate::link`):
+    /// whatever comes there goes to this watch from now on, before the streamer says it
+    /// sends it there (`via_link`).
+    pub fn receive_from(&self, peer: &Arc<crate::link::Peer>) {
+        peer.set_receiver(crate::link::Route::Video, self.link_in.clone() as Arc<dyn crate::link::Receiver>);
+    }
+
+    /// The streamer sends this stream over the one connection (it said "via"): its own
+    /// connection is not used (no offer comes to it), and how the connection stands is the
+    /// one connection's.
+    pub fn via_link(&self, peer: Arc<crate::link::Peer>) {
+        *self.via_link.lock().unwrap() = Some(peer);
+        self.own_unused.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the stream comes over the one connection.
+    pub fn on_link(&self) -> bool {
+        self.via_link.lock().unwrap().is_some()
+    }
+
+    /// Stops taking the stream from the one connection (the watch ended).
+    pub fn leave_link(&self, peer: &Arc<crate::link::Peer>) {
+        peer.clear_receiver(&(self.link_in.clone() as Arc<dyn crate::link::Receiver>));
+        self.link_in.release();
     }
 
     /// The connection with the streamer now.
@@ -570,13 +628,23 @@ impl Viewer {
     /// Whether the connection is up now.
     pub fn connected(&self) -> bool {
         use gst_webrtc::WebRTCICEConnectionState as State;
-        matches!(self.webrtc().property::<State>("ice-connection-state"), State::Connected | State::Completed)
+        let w = match self.via_link.lock().unwrap().as_ref() {
+            Some(p) => match p.webrtc() {
+                Some(w) => w,
+                None => return false,
+            },
+            None => self.webrtc(),
+        };
+        matches!(w.property::<State>("ice-connection-state"), State::Connected | State::Completed)
     }
 
     /// How the connection stands. STREAMER_DEBUG_LINK_NO_HOLE: a hole is not told (tests).
     pub fn link(&self) -> Link {
         if self.connected() {
-            let hole = self.hole.lock().unwrap().is_some() && std::env::var_os("STREAMER_DEBUG_LINK_NO_HOLE").is_none();
+            let hole = match self.via_link.lock().unwrap().as_ref() {
+                Some(p) => p.on_hole(),
+                None => self.hole.lock().unwrap().is_some(),
+            } && std::env::var_os("STREAMER_DEBUG_LINK_NO_HOLE").is_none();
             if hole { Link::Punched } else { Link::Direct }
         } else if self.ice_failed.load(Ordering::SeqCst) {
             Link::Failed
@@ -733,50 +801,208 @@ const JB_DEFAULTS: &str = "rtx-next-seqnum=false";
 type LagHook = (Arc<crate::catchup::LagWatch>, Arc<dyn Fn(std::time::Duration) + Send + Sync>);
 
 fn tune_jitterbuffer(webrtc: &gst::Element, transit: Arc<Mutex<Vec<Series>>>, jbs: Arc<Mutex<Vec<gst::Element>>>, lag: LagHook) {
-    let jb_props = format!("{JB_DEFAULTS},{}", std::env::var("STREAMER_JB_PROPS").unwrap_or_default());
-    let session_props = format!("{SESSION_DEFAULTS},{}", std::env::var("STREAMER_SESSION_PROPS").unwrap_or_default());
     let Some(rtpbin) = webrtc.downcast_ref::<gst::Bin>().and_then(|b| b.by_name("rtpbin")) else {
         eprintln!("viewer: no rtpbin inside webrtcbin, tuning ignored");
         return;
-    };
-    let apply = |obj: &gst::glib::Object, props: &str| {
-        for kv in props.split(',').filter(|s| !s.is_empty()) {
-            if let Some((k, val)) = kv.split_once('=') {
-                obj.set_property_from_str(k.trim(), val.trim());
-            }
-        }
     };
     rtpbin.connect("new-jitterbuffer", false, move |v| {
         let rtpbin = v[0].get::<gst::Element>().unwrap();
         let jb = v[1].get::<gst::Element>().unwrap();
         let session = v[2].get::<u32>().unwrap();
-        apply(jb.upcast_ref(), &jb_props);
-        jbs.lock().unwrap().push(jb.clone());
-        let series = Series::default();
-        transit.lock().unwrap().push(series.clone());
-        watch_transit(&jb, series, lag.clone());
-        if !session_props.is_empty() {
-            if let Some(s) = rtpbin.emit_by_name::<Option<gst::glib::Object>>("get-internal-session", &[&session]) {
-                apply(&s, &session_props);
-            }
+        let _ = adopt_jitterbuffer(&jb, &transit, &jbs, lag.clone());
+        if let Some(s) = rtpbin.emit_by_name::<Option<gst::glib::Object>>("get-internal-session", &[&session]) {
+            tune_session(&s);
         }
         None
     });
 }
 
+fn apply_props(obj: &gst::glib::Object, props: &str) {
+    for kv in props.split(',').filter(|s| !s.is_empty()) {
+        if let Some((k, val)) = kv.split_once('=') {
+            obj.set_property_from_str(k.trim(), val.trim());
+        }
+    }
+}
+
+/// The receive budget of an RTP session (`SESSION_DEFAULTS`, STREAMER_SESSION_PROPS): a
+/// viewer's own connection, and the pair's one connection (`crate::link`).
+pub(crate) fn tune_session(session: &gst::glib::Object) {
+    apply_props(session, &format!("{SESSION_DEFAULTS},{}", std::env::var("STREAMER_SESSION_PROPS").unwrap_or_default()));
+}
+
+/// A jitter buffer of the stream: its settings (`JB_DEFAULTS`, STREAMER_JB_PROPS), its
+/// counters, and its transit and lag watch.
+fn adopt_jitterbuffer(jb: &gst::Element, transit: &Arc<Mutex<Vec<Series>>>, jbs: &Arc<Mutex<Vec<gst::Element>>>, lag: LagHook) -> Option<(gst::Pad, gst::PadProbeId)> {
+    apply_props(jb.upcast_ref(), &format!("{JB_DEFAULTS},{}", std::env::var("STREAMER_JB_PROPS").unwrap_or_default()));
+    jbs.lock().unwrap().push(jb.clone());
+    let series = Series::default();
+    transit.lock().unwrap().push(series.clone());
+    watch_transit(jb, series, lag)
+}
+
+type PadAdded = Arc<dyn Fn(&gst::Pad, Option<gst::Caps>) + Send + Sync>;
+
+/// The stream over the pair's one connection (`crate::link::Receiver`): each source that comes
+/// gets an appsrc here (timed by arrival, as the connection's own pads are), linked as a pad of
+/// the viewer's own connection would be (`pad_added`).
+struct LinkIn {
+    pipeline: gst::glib::WeakRef<gst::Pipeline>,
+    pad_added: PadAdded,
+    srcs: Mutex<std::collections::HashMap<u64, gst_app::AppSrc>>,
+    /// Each stream's last RTP time and the time its first packet came: the packets of one
+    /// frame share it, as out of a jitter buffer (by arrival each, a decoder gave the frame
+    /// another time than it got, and the latency to the screen found no match: NaN).
+    times: Mutex<std::collections::HashMap<u64, (u32, gst::ClockTime)>>,
+    /// The stream sound's times (`SoundTimes`).
+    smooth: Mutex<std::collections::HashMap<u64, SoundTimes>>,
+    /// Sets a jitter buffer of the pair up for this stream (its wait, counters, watches).
+    adopt: Box<dyn Fn(&gst::Element) -> Option<(gst::Pad, gst::PadProbeId)> + Send + Sync>,
+    /// What `adopt` put on the pair's jitter buffers: they serve the next watch too
+    /// (`crate::link::Continuous`), so it comes off when this one ends (`release`).
+    probes: Mutex<Vec<(gst::Pad, gst::PadProbeId)>>,
+}
+
+/// STREAMER_DEBUG_LINK_SOUND_BY_ARRIVAL: the stream sound timed by arrival, as before (tests).
+fn sound_by_arrival() -> bool {
+    std::env::var_os("STREAMER_DEBUG_LINK_SOUND_BY_ARRIVAL").is_some()
+}
+
+/// The stream sound's times over the one connection, as its own connection's jitter buffer
+/// gives them: by its RTP time, on our clock by the least delay seen over the last 2 s. By
+/// arrival, a sender's uneven pace came with it (on its own connection webrtcbin's clocksync
+/// paces it to its times before it goes; here it goes as encoded, in clumps of one capture
+/// buffer, 21 ms with the test sound): the wait before the speakers, measured by times, went
+/// up and down by that, 148-190 ms most against 118-128 (stream-drift-gate, 1% fast sender).
+/// Never later than arrival: the least delay is never more than this packet's.
+#[derive(Default)]
+struct SoundTimes {
+    last: Option<u32>,
+    /// RTP time with its wraps, in ticks.
+    ticks: i64,
+    /// The least (arrival - RTP time) in each 200 ms of arrival, the last ten.
+    least: std::collections::VecDeque<(u64, i64)>,
+    /// The time last given: never back from it.
+    given: u64,
+}
+
+impl SoundTimes {
+    fn pts(&mut self, ts: u32, rate: i32, now: gst::ClockTime) -> gst::ClockTime {
+        let step = match self.last {
+            Some(l) => ts.wrapping_sub(l) as i32 as i64,
+            None => 0,
+        };
+        self.last = Some(ts);
+        self.ticks += step;
+        let rtp_ns = self.ticks * 1_000_000_000 / rate.max(1) as i64;
+        let d = now.nseconds() as i64 - rtp_ns;
+        let slot = now.nseconds() / 200_000_000;
+        match self.least.back_mut() {
+            Some((s, m)) if *s == slot => *m = (*m).min(d),
+            _ => self.least.push_back((slot, d)),
+        }
+        while self.least.front().is_some_and(|(s, _)| *s + 10 <= slot) {
+            self.least.pop_front();
+        }
+        let least = self.least.iter().map(|(_, m)| *m).min().unwrap_or(d);
+        self.given = self.given.max((rtp_ns + least).max(0) as u64);
+        gst::ClockTime::from_nseconds(self.given)
+    }
+}
+
+impl LinkIn {
+    fn release(&self) {
+        for (pad, id) in self.probes.lock().unwrap().drain(..) {
+            pad.remove_probe(id);
+        }
+    }
+}
+
+impl crate::link::Receiver for LinkIn {
+    fn jitterbuffer(&self, route: crate::link::Route, jb: &gst::Element) {
+        eprintln!("viewer: the stream's {route:?} jitter buffer on the one connection");
+        if let Some(p) = (self.adopt)(jb) {
+            self.probes.lock().unwrap().push(p);
+        }
+    }
+
+    fn sample(&self, stream: u64, route: crate::link::Route, sample: &gst::Sample, back: &gst::Element) {
+        if route == crate::link::Route::Voice {
+            return;
+        }
+        let known = self.srcs.lock().unwrap().get(&stream).cloned();
+        let src = match known {
+            Some(s) => s,
+            None => {
+                let (Some(pipeline), Some(caps)) = (self.pipeline.upgrade(), sample.caps_owned()) else { return };
+                let src = gst_app::AppSrc::builder()
+                    .name(format!("link-in-{stream}"))
+                    .is_live(true)
+                    .format(gst::Format::Time)
+                    .do_timestamp(true)
+                    .caps(&caps)
+                    .max_bytes(4_000_000)
+                    .build();
+                src.set_property_from_str("leaky-type", "downstream");
+                if pipeline.add(&src).is_err() {
+                    return;
+                }
+                eprintln!("viewer: {route:?} over the one connection (stream {stream})");
+                // Key frame requests (a depayloader's after a loss) go on to the connection,
+                // which asks the sender (PLI); here they would end at the appsrc.
+                let (back, bridge) = (back.downgrade(), crate::link::key_bridge());
+                src.static_pad("src").unwrap().add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
+                    if let (Some(ev), Some(to)) = (info.event(), back.upgrade()) {
+                        if bridge && crate::link::is_key_request(ev) {
+                            to.send_event(ev.clone());
+                        }
+                    }
+                    gst::PadProbeReturn::Ok
+                });
+                (self.pad_added)(&src.static_pad("src").unwrap(), Some(caps));
+                // Playing whatever the pipeline is in: the branch just added waits in PAUSED for
+                // its first buffer, which a live source in PAUSED never gives (synced to the
+                // pipeline, it stood there).
+                let _ = src.set_state(gst::State::Playing);
+                self.srcs.lock().unwrap().insert(stream, src.clone());
+                src
+            }
+        };
+        let rtp_ts = sample.buffer().and_then(|b| gst_rtp::RTPBuffer::from_buffer_readable(b).ok().map(|r| r.timestamp()));
+        let pts = match (rtp_ts, src.current_running_time()) {
+            (Some(ts), Some(now)) if route == crate::link::Route::Sound && !sound_by_arrival() => {
+                let rate = sample.caps().and_then(|c| c.structure(0).and_then(|s| s.get::<i32>("clock-rate").ok())).unwrap_or(48000);
+                Some(self.smooth.lock().unwrap().entry(stream).or_default().pts(ts, rate, now))
+            }
+            (Some(ts), Some(now)) => {
+                let mut times = self.times.lock().unwrap();
+                let t = times.entry(stream).or_insert((ts, now));
+                if t.0 != ts {
+                    *t = (ts, now);
+                }
+                Some(t.1)
+            }
+            _ => None,
+        };
+        let _ = crate::link::push_at(&src, sample, pts);
+    }
+}
+
 /// Records each packet's transit (arrival on our clock minus its RTP time) at the
 /// jitterbuffer input, which is right after the network. A constant clock offset cancels out
 /// in the spread.
-fn watch_transit(jb: &gst::Element, transit: Series, (lag, ask): LagHook) {
-    let Some(pad) = jb.static_pad("sink") else { return };
+/// Returns its probe (taken off when a jitter buffer of the pair outlives the watch).
+fn watch_transit(jb: &gst::Element, transit: Series, (lag, ask): LagHook) -> Option<(gst::Pad, gst::PadProbeId)> {
+    let pad = jb.static_pad("sink")?;
     let epoch = Instant::now();
     // (last RTP timestamp, unwrapped high bits); None until the first video packet.
     let state = Mutex::new(None::<(u32, i64)>);
-    pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+    let id = pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
         let Some(buf) = info.buffer() else { return gst::PadProbeReturn::Ok };
         let Ok(rtp) = gst_rtp::RTPBuffer::from_buffer_readable(buf) else { return gst::PadProbeReturn::Ok };
         let ts = rtp.timestamp();
-        let video = rtp.payload_type() as u32 == crate::host::VIDEO_PT;
+        // Its own connection's video is always 96; the one connection's is the codec's.
+        let video = crate::link::route_of(rtp.payload_type() as i32) == Some(crate::link::Route::Video);
         let mut st = state.lock().unwrap();
         let (last, wraps) = st.get_or_insert((ts, 0));
         // Packets may arrive out of order; only a big jump counts as a wrap.
@@ -797,7 +1023,8 @@ fn watch_transit(jb: &gst::Element, transit: Series, (lag, ask): LagHook) {
             }
         }
         gst::PadProbeReturn::Ok
-    });
+    })?;
+    Some((pad, id))
 }
 
 /// Test-only video branch: depayloads and asks for keyframes on loss, like a decoder would,
@@ -1541,7 +1768,9 @@ fn measure(
         let Some(pts) = info.buffer().and_then(|b| b.pts()).map(|p| p.nseconds()) else {
             return gst::PadProbeReturn::Ok;
         };
-        let sent = by_pts.lock().unwrap().iter().rev().find(|(k, _)| *k == pts).map(|(_, v)| *v);
+        // Within 2 ms, as in the video process (`videoproc`): a decoder may give a frame back
+        // a little off the time it got.
+        let sent = by_pts.lock().unwrap().iter().filter(|(k, _)| k.abs_diff(pts) <= 2_000_000).min_by_key(|(k, _)| k.abs_diff(pts)).map(|(_, v)| *v);
         if let (Some(sent), Some(now)) = (sent, clock.host_now()) {
             after_decoder.push(now.saturating_sub(sent));
         }
@@ -1582,4 +1811,32 @@ fn measure_in(depay: &gst::Element, clock_rate: u64, clock: &HostClock, started:
         gst::PadProbeReturn::Ok
     });
     by_pts
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::SoundTimes;
+
+    /// Packets of 10 ms sent in clumps (two at once every 20 ms, then late by up to 21 ms):
+    /// their times come out evenly 10 ms apart, never after arrival, never back.
+    #[test]
+    fn sound_times_even_out_clumps() {
+        let mut t = SoundTimes::default();
+        let mut prev = None;
+        for k in 0..600u64 {
+            let ts = (1000 + k * 480) as u32;
+            let jitter = [0u64, 21, 7, 14][(k / 2 % 4) as usize];
+            let arrival = 5_000_000_000 + (k / 2) * 20_000_000 + jitter * 1_000_000;
+            let pts = t.pts(ts, 48000, gst::ClockTime::from_nseconds(arrival)).nseconds();
+            assert!(pts <= arrival, "packet {k} timed after its arrival");
+            if let Some(p) = prev {
+                assert!(pts >= p, "packet {k} timed back");
+                if k > 100 {
+                    assert_eq!(pts - p, 10_000_000, "packet {k} not 10 ms after the one before");
+                }
+            }
+            prev = Some(pts);
+        }
+    }
 }

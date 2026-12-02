@@ -2114,6 +2114,14 @@ pub fn automate(app: &Arc<App>) {
                 if let Some(s) = s {
                     todo.retain(|(name, quality)| {
                         let Some(p) = s.peers().into_iter().find(|p| p.streaming && &p.name == name && p.id != s.id) else { return true };
+                        // Tests only: STREAMER_TEST_LINK_WAIT_SECS: the pair's one connection up
+                        // first, that long at most (as a watch started later than the join).
+                        if let Some(secs) = std::env::var("STREAMER_TEST_LINK_WAIT_SECS").ok().and_then(|v| v.parse::<u64>().ok()) {
+                            let t = std::time::Instant::now();
+                            while t.elapsed() < std::time::Duration::from_secs(secs) && !s.chat().and_then(|c| c.peer(p.id)).is_some_and(|l| l.up()) {
+                                std::thread::sleep(std::time::Duration::from_millis(50));
+                            }
+                        }
                         match s.watch(p.id, viewer_config(&app), quality.clone()) {
                             Ok(w) => {
                                 test_window_actions(w.viewer.window.clone());

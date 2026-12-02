@@ -21,6 +21,8 @@
 
 use gst::prelude::*;
 use gst_webrtc::{WebRTCRTPTransceiver, WebRTCRTPTransceiverDirection as Dir};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The version of this connection told to others ("m/v").
@@ -45,6 +47,15 @@ pub enum Route {
 /// The media m-lines, in order.
 pub const ROUTES: [Route; 3] = [Route::Voice, Route::Video, Route::Sound];
 
+/// The stream video's payload type for a codec ("h264", "h265", "av1").
+pub fn video_pt(codec: &str) -> u32 {
+    match codec {
+        "h265" => H265_PT as u32,
+        "av1" => AV1_PT as u32,
+        _ => H264_PT as u32,
+    }
+}
+
 /// Which stream a received payload type belongs to.
 pub fn route_of(pt: i32) -> Option<Route> {
     match pt {
@@ -53,6 +64,11 @@ pub fn route_of(pt: i32) -> Option<Route> {
         SOUND_PT => Some(Route::Sound),
         _ => None,
     }
+}
+
+/// Test only: a stream of a payload type nothing takes is left unlinked, as before the fix.
+fn no_drop_unknown() -> bool {
+    std::env::var_os("STREAMER_DEBUG_LINK_KEEP_UNKNOWN_UNLINKED").is_some()
 }
 
 /// No one connection: behave as 0.3.1 (tests).
@@ -94,7 +110,11 @@ impl Media {
         crate::fec::copies(webrtc);
         let mut srcs = vec![];
         for r in ROUTES {
-            let src = gst_app::AppSrc::builder().name(format!("link-{r:?}").to_lowercase()).is_live(true).format(gst::Format::Time).do_timestamp(true).build();
+            let src = gst_app::AppSrc::builder().name(format!("link-{r:?}").to_lowercase()).is_live(true).format(gst::Format::Time).do_timestamp(true)
+                // Never grows without end while the connection cannot send (not up yet).
+                .max_bytes(4_000_000)
+                .build();
+            src.set_property_from_str("leaky-type", "downstream");
             pipeline.add(&src).map_err(|e| e.to_string())?;
             srcs.push((r, src));
         }
@@ -126,10 +146,15 @@ impl Media {
         for (i, (r, src)) in self.srcs.iter().enumerate() {
             let t = webrtc.emit_by_name::<Option<WebRTCRTPTransceiver>>("get-transceiver", &[&(i as i32)]).ok_or_else(|| format!("the offer has no m-line {i} ({r:?})"))?;
             t.set_property("direction", Dir::Sendrecv);
-            if *r == Route::Video {
-                t.set_property("do-nack", true);
+            // What this side sends gets its FEC as the offering side's does (`accept` alone
+            // sends none: the answering side may be the one streaming).
+            match r {
+                Route::Video => {
+                    t.set_property("do-nack", true);
+                    crate::fec::video(&t);
+                }
+                _ => crate::fec::sound(&t),
             }
-            crate::fec::accept(&t);
             let pad = webrtc.request_pad_simple(&format!("sink_{i}")).ok_or_else(|| format!("no sink pad for m-line {i}"))?;
             src.static_pad("src").unwrap().link(&pad).map_err(|e| format!("{r:?}: {e:?}"))?;
         }
@@ -137,23 +162,357 @@ impl Media {
     }
 }
 
-/// Streams that come in while nothing takes them yet go nowhere (a later step gives them to
-/// voice and the viewer).
-pub fn sink_unclaimed(pipeline: &gst::Pipeline, webrtc: &gst::Element, who: u64) {
-    let p = pipeline.downgrade();
-    webrtc.connect_pad_added(move |_, pad| {
-        if pad.direction() != gst::PadDirection::Src {
+/// A key frame request going up (GstForceKeyUnit, as webrtcbin and depayloaders send it).
+pub fn is_key_request(ev: &gst::EventRef) -> bool {
+    ev.type_() == gst::EventType::CustomUpstream && ev.structure().is_some_and(|s| s.name() == "GstForceKeyUnit")
+}
+
+/// Key frame requests cross between the pipelines (STREAMER_DEBUG_LINK_NO_KEY_BRIDGE: they
+/// do not, the spoiled variant: the host never heard one).
+pub fn key_bridge() -> bool {
+    std::env::var_os("STREAMER_DEBUG_LINK_NO_KEY_BRIDGE").is_none()
+}
+
+/// Pushes a packet from another pipeline into `src`: its caps when they change, never its
+/// segment or times (`push_sample` takes the segment too, and the host's encoders start theirs
+/// at 1000 hours: the connection's video stood after its first packet, 2026-12-02).
+pub fn push(src: &gst_app::AppSrc, sample: &gst::Sample) -> Result<gst::FlowSuccess, gst::FlowError> {
+    push_at(src, sample, None)
+}
+
+/// As `push`, at time `pts` when given (the buffer's own time on `src`'s pipeline), else by
+/// arrival (`do-timestamp`). Never a DTS.
+pub fn push_at(src: &gst_app::AppSrc, sample: &gst::Sample, pts: Option<gst::ClockTime>) -> Result<gst::FlowSuccess, gst::FlowError> {
+    if let Some(caps) = sample.caps_owned() {
+        if src.caps().is_none_or(|c| c.as_ptr() != caps.as_ptr() && c != caps) {
+            src.set_caps(Some(&caps));
+        }
+    }
+    let Some(mut buf) = sample.buffer_owned() else { return Ok(gst::FlowSuccess::Ok) };
+    // Timed here by arrival (`do-timestamp` keeps a time a buffer already has).
+    {
+        let b = buf.make_mut();
+        b.set_pts(pts);
+        b.set_dts(gst::ClockTime::NONE);
+        b.set_duration(gst::ClockTime::NONE);
+    }
+    src.push_buffer(buf)
+}
+
+/// Takes what comes from one member over the one connection (a watch takes the stream).
+pub trait Receiver: Send + Sync {
+    /// A new jitter buffer of the pair carries `route` (told at its first packet).
+    fn jitterbuffer(&self, route: Route, jb: &gst::Element);
+    /// One RTP packet out of the jitter buffer; `stream` tells one source (pad) from another.
+    /// `back`: where the stream comes out of the connection; key frame requests go up from it
+    /// (to the jitter buffer, which asks the sender: PLI).
+    fn sample(&self, stream: u64, route: Route, sample: &gst::Sample, back: &gst::Element);
+}
+
+/// One member's side of the one connection, kept while they are in the room, across the
+/// connection being made anew: where our media for them goes now, and who takes theirs.
+#[derive(Default)]
+pub struct Peer {
+    /// The current connection and its ways in.
+    now: Mutex<Option<(gst::Element, Media)>>,
+    receiver: Mutex<Option<(Route, Arc<dyn Receiver>)>>,
+    /// Packets that came with nothing to take them (logged once in a while).
+    unclaimed: AtomicU64,
+    sent: [std::sync::atomic::AtomicBool; 3],
+    failed: [std::sync::atomic::AtomicBool; 3],
+    /// Where each route's packets come from in our other pipeline (the host's branch): key
+    /// frame requests from the other side go up to it, as they go up from webrtcbin to the
+    /// encoder on a connection of its own.
+    senders: Mutex<Vec<(Route, gst::glib::WeakRef<gst::Element>)>>,
+    /// The current connection sits on a punched hole.
+    hole: std::sync::atomic::AtomicBool,
+    /// The stream's routes as one source each for the pair (`Continuous`).
+    continuous: Mutex<[Option<Continuous>; 3]>,
+    /// The connection's jitter buffers and their routes: each watch sets up those there
+    /// already (`set_receiver`), not only those made for it.
+    jbs: Mutex<Vec<(Route, gst::glib::WeakRef<gst::Element>)>>,
+}
+
+/// One route's packets as one RTP source for the pair's whole connection: each watch's
+/// stream (a new payloader: its own SSRC, numbers and times) goes on where the one before
+/// ended, in the same SSRC, numbers one after another and times by the clock. The other
+/// side's state for a source (jitter buffer, FEC decoder, packet storage, pad) is made once
+/// and used by every watch; with an SSRC per watch each one left its own behind for the
+/// connection's life (+0.45 MB a watch, KNOWLEDGE/one-connection.md).
+struct Continuous {
+    ssrc: u32,
+    /// The SSRC of the stream now in, and what is added to its numbers and times.
+    from: u32,
+    seq_add: u16,
+    ts_add: u32,
+    /// The last packet out: its number, time, and when it went.
+    seq: u16,
+    ts: u32,
+    at: std::time::Instant,
+}
+
+/// STREAMER_DEBUG_LINK_SSRC_PER_WATCH: each watch its own SSRC, as before (tests).
+fn ssrc_per_watch() -> bool {
+    std::env::var_os("STREAMER_DEBUG_LINK_SSRC_PER_WATCH").is_some()
+}
+
+/// `sample` as packet of `c`'s source (`Continuous`); a new one for the route when `c` is None.
+fn continue_source(c: &mut Option<Continuous>, sample: &gst::Sample) -> Option<gst::Sample> {
+    let caps = sample.caps_owned()?;
+    let rate = caps.structure(0).and_then(|s| s.get::<i32>("clock-rate").ok()).unwrap_or(90000).max(1) as u64;
+    let mut buf = sample.buffer_owned()?;
+    {
+        let b = buf.make_mut();
+        let mut rtp = gst_rtp::RTPBuffer::from_buffer_writable(b).ok()?;
+        let (ssrc, seq, ts) = (rtp.ssrc(), rtp.seq(), rtp.timestamp());
+        let now = std::time::Instant::now();
+        let s = c.get_or_insert_with(|| Continuous { ssrc: rand_ssrc(), from: ssrc, seq_add: 0, ts_add: 0, seq: seq.wrapping_sub(1), ts, at: now });
+        if s.from != ssrc {
+            // A new stream: its first packet right after the last one, its time as much later
+            // as the clock went on meanwhile.
+            let ticks = (now.duration_since(s.at).as_micros() as u64 * rate / 1_000_000) as u32;
+            s.from = ssrc;
+            s.seq_add = s.seq.wrapping_add(1).wrapping_sub(seq);
+            s.ts_add = s.ts.wrapping_add(ticks.max(1)).wrapping_sub(ts);
+        }
+        let (out_seq, out_ts) = (seq.wrapping_add(s.seq_add), ts.wrapping_add(s.ts_add));
+        rtp.set_ssrc(s.ssrc);
+        rtp.set_seq(out_seq);
+        rtp.set_timestamp(out_ts);
+        // Numbers and times as they go on (a packet sent again goes back: not a step back).
+        if out_seq.wrapping_sub(s.seq) < 0x8000 {
+            s.seq = out_seq;
+            s.ts = out_ts;
+            s.at = now;
+        }
+    }
+    // The caps tell the source too: the pair's one, and no offsets of a single stream.
+    let mut caps = caps;
+    {
+        let st = caps.make_mut().structure_mut(0)?;
+        st.set("ssrc", c.as_ref()?.ssrc);
+        st.remove_fields(["seqnum-offset", "timestamp-offset"]);
+    }
+    Some(gst::Sample::builder().buffer(&buf).caps(&caps).build())
+}
+
+fn rand_ssrc() -> u32 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    (h.finish() as u32).max(1)
+}
+
+impl Peer {
+    /// Sends one RTP packet of `route` on the current connection; false without one.
+    pub fn send(&self, route: Route, sample: &gst::Sample) -> bool {
+        let now = self.now.lock().unwrap();
+        let Some(src) = now.as_ref().and_then(|(_, m)| m.srcs.iter().find(|(r, _)| *r == route).map(|(_, s)| s)) else { return false };
+        let i = ROUTES.iter().position(|x| *x == route).unwrap_or(0);
+        let r = if route == Route::Voice || ssrc_per_watch() {
+            push(src, sample)
+        } else {
+            match continue_source(&mut self.continuous.lock().unwrap()[i], sample) {
+                Some(s) => push(src, &s),
+                None => push(src, sample),
+            }
+        };
+        // The first packet of each route, and each failure while it goes on, said once.
+        if !self.sent[i].swap(true, Ordering::Relaxed) || (r.is_err() && !self.failed[i].swap(true, Ordering::Relaxed)) {
+            eprintln!("link: {route:?} sent ({:?}, caps {:?})", r, sample.caps().map(|c| c.to_string()));
+        }
+        r.is_ok()
+    }
+
+    /// The current connection, if any.
+    pub fn webrtc(&self) -> Option<gst::Element> {
+        self.now.lock().unwrap().as_ref().map(|(w, _)| w.clone())
+    }
+
+    /// The current connection is up (ICE connected).
+    pub fn up(&self) -> bool {
+        use gst_webrtc::WebRTCICEConnectionState as State;
+        self.webrtc().is_some_and(|w| matches!(w.property::<State>("ice-connection-state"), State::Connected | State::Completed))
+    }
+
+    /// The current connection sits on a punched hole.
+    pub fn on_hole(&self) -> bool {
+        self.hole.load(Ordering::Relaxed)
+    }
+
+    /// `r` takes what comes on `route` and the routes with it (the stream: video and sound),
+    /// until `clear_receiver` with it.
+    pub fn set_receiver(&self, route: Route, r: Arc<dyn Receiver>) {
+        *self.receiver.lock().unwrap() = Some((route, r.clone()));
+        let jbs: Vec<(Route, gst::Element)> = {
+            let mut jbs = self.jbs.lock().unwrap();
+            jbs.retain(|(_, j)| j.upgrade().is_some());
+            jbs.iter().filter_map(|(x, j)| Some((*x, j.upgrade()?))).collect()
+        };
+        for (x, jb) in jbs {
+            if self.receiver_for(x).is_some_and(|y| Arc::ptr_eq(&y, &r)) {
+                r.jitterbuffer(x, &jb);
+            }
+        }
+    }
+
+    pub fn clear_receiver(&self, r: &Arc<dyn Receiver>) {
+        let mut cur = self.receiver.lock().unwrap();
+        if cur.as_ref().is_some_and(|(_, x)| Arc::ptr_eq(x, r)) {
+            *cur = None;
+        }
+    }
+
+    fn receiver_for(&self, route: Route) -> Option<Arc<dyn Receiver>> {
+        let stream = |r: Route| matches!(r, Route::Video | Route::Sound);
+        self.receiver.lock().unwrap().as_ref().filter(|(r, _)| *r == route || (stream(*r) && stream(route))).map(|(_, x)| x.clone())
+    }
+
+    /// `el` (an appsink feeding `send`) takes what goes up against `route`: key frame requests.
+    pub fn set_sender(&self, route: Route, el: &gst::Element) {
+        let mut s = self.senders.lock().unwrap();
+        s.retain(|(r, _)| *r != route);
+        s.push((route, el.downgrade()));
+    }
+
+    pub fn clear_sender(&self, route: Route, el: &gst::Element) {
+        self.senders.lock().unwrap().retain(|(r, w)| !(*r == route && w.upgrade().as_ref() == Some(el)));
+    }
+
+    /// The connection `webrtc` (just made, playing) is the one now.
+    pub(crate) fn attach(self: &Arc<Self>, webrtc: &gst::Element, media: &Media, hole: bool) {
+        let bridge = key_bridge();
+        // Key frame requests (the other side's PLI, which webrtcbin sends up as
+        // GstForceKeyUnit) end at our appsrc: on to the sender's pipeline. Without this the
+        // host never heard one over the one connection (0 against 136 on its own, 5% loss).
+        for (route, src) in &media.srcs {
+            let (me, route) = (Arc::downgrade(self), *route);
+            src.static_pad("src").unwrap().add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
+                let Some(ev) = info.event() else { return gst::PadProbeReturn::Ok };
+                if bridge && is_key_request(ev) {
+                    let to = me.upgrade().and_then(|p| p.senders.lock().unwrap().iter().find(|(r, _)| *r == route).and_then(|(_, w)| w.upgrade()));
+                    if let Some(to) = to {
+                        to.send_event(ev.clone());
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
+        *self.now.lock().unwrap() = Some((webrtc.clone(), media.clone()));
+        self.hole.store(hole, Ordering::Relaxed);
+    }
+
+    /// The connection `webrtc` closed: nothing goes to it any more (unless a newer one is in).
+    pub(crate) fn detach(&self, webrtc: &gst::Element) {
+        let mut now = self.now.lock().unwrap();
+        if now.as_ref().is_some_and(|(w, _)| w == webrtc) {
+            *now = None;
+        }
+    }
+
+    /// Takes what comes on `webrtc` (the connection with `who`): each stream to whoever
+    /// takes its route (`Receiver`), else nowhere; each jitter buffer told its route.
+    pub(crate) fn receive(self: &Arc<Self>, pipeline: &gst::Pipeline, webrtc: &gst::Element, who: u64) {
+        static STREAMS: AtomicU64 = AtomicU64::new(1);
+        let (p, me) = (pipeline.downgrade(), Arc::downgrade(self));
+        // Each stream's sink here, by its pad: taken away with the pad (the pair's connection
+        // outlives many watches; every watch's streams are new ones).
+        let sinks: Arc<Mutex<std::collections::HashMap<String, gst::Element>>> = Arc::default();
+        {
+            let (p, sinks) = (pipeline.downgrade(), sinks.clone());
+            webrtc.connect_pad_removed(move |_, pad| {
+                let Some(sink) = sinks.lock().unwrap().remove(pad.name().as_str()) else { return };
+                if let Some(p) = p.upgrade() {
+                    let _ = sink.set_state(gst::State::Null);
+                    let _ = p.remove(&sink);
+                }
+            });
+        }
+        let added = sinks.clone();
+        webrtc.connect_pad_added(move |_, pad| {
+            if pad.direction() != gst::PadDirection::Src {
+                return;
+            }
+            let Some(p) = p.upgrade() else { return };
+            let pt = pad.current_caps().and_then(|c| c.structure(0).and_then(|s| s.get::<i32>("payload").ok())).unwrap_or(-1);
+            let Some(route) = route_of(pt) else {
+                // Left unlinked, its first packet stops the connection's whole way in
+                // (not-linked up to nicesrc): dropped instead.
+                let caps = pad.current_caps().map(|c| c.to_string()).unwrap_or_default();
+                eprintln!("link: {who} sends payload type {pt}, which is nothing of ours; dropped ({caps})");
+                let sink = gst::ElementFactory::make("fakesink").property("sync", false).property("async", false).build();
+                if let Ok(sink) = sink {
+                    if !no_drop_unknown() && p.add(&sink).is_ok() {
+                        let _ = sink.sync_state_with_parent();
+                        let _ = pad.link(&sink.static_pad("sink").unwrap());
+                        added.lock().unwrap().insert(pad.name().to_string(), sink);
+                    }
+                }
+                return;
+            };
+            let stream = STREAMS.fetch_add(1, Ordering::Relaxed);
+            eprintln!("link: {who} sends {route:?} (payload type {pt}, stream {stream})");
+            let sink = gst_app::AppSink::builder().sync(false).async_(false).enable_last_sample(false).qos(false).build();
+            let me = me.clone();
+            sink.set_callbacks(
+                gst_app::AppSinkCallbacks::builder()
+                    .new_sample(move |s| {
+                        let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                        let Some(peer) = me.upgrade() else { return Ok(gst::FlowSuccess::Ok) };
+                        match peer.receiver_for(route) {
+                            Some(r) => r.sample(stream, route, &sample, s.upcast_ref()),
+                            None => {
+                                let n = peer.unclaimed.fetch_add(1, Ordering::Relaxed);
+                                if n.is_power_of_two() {
+                                    eprintln!("link: {who} sends {route:?} that nothing takes ({} packets)", n + 1);
+                                }
+                            }
+                        }
+                        Ok(gst::FlowSuccess::Ok)
+                    })
+                    .build(),
+            );
+            if p.add(&sink).is_ok() {
+                added.lock().unwrap().insert(pad.name().to_string(), sink.clone().upcast());
+                let _ = sink.sync_state_with_parent();
+                if let Err(e) = pad.link(&sink.static_pad("sink").unwrap()) {
+                    eprintln!("link: {who}: {route:?} not taken: {e:?}");
+                }
+            }
+        });
+        // Each jitter buffer is told the route of its first packet: a watch sets its wait and
+        // counters on it (`Receiver::jitterbuffer`). The session's receive budget as a
+        // viewer's own connection had it (`viewer::SESSION_DEFAULTS`).
+        let Some(rtpbin) = webrtc.downcast_ref::<gst::Bin>().and_then(|b| b.by_name("rtpbin")) else {
+            eprintln!("link: no rtpbin inside webrtcbin");
             return;
-        }
-        let Some(p) = p.upgrade() else { return };
-        let pt = pad.current_caps().and_then(|c| c.structure(0).and_then(|s| s.get::<i32>("payload").ok())).unwrap_or(-1);
-        eprintln!("link: {who} sends {:?} (payload type {pt}); nothing takes it yet", route_of(pt));
-        let Ok(sink) = gst::ElementFactory::make("fakesink").property("sync", false).property("async", false).build() else { return };
-        if p.add(&sink).is_ok() {
-            let _ = sink.sync_state_with_parent();
-            let _ = pad.link(&sink.static_pad("sink").unwrap());
-        }
-    });
+        };
+        let me = Arc::downgrade(self);
+        rtpbin.connect("new-jitterbuffer", false, move |v| {
+            let rtpbin = v[0].get::<gst::Element>().ok()?;
+            let jb = v[1].get::<gst::Element>().ok()?;
+            let session = v[2].get::<u32>().ok()?;
+            if let Some(s) = rtpbin.emit_by_name::<Option<gst::glib::Object>>("get-internal-session", &[&session]) {
+                crate::viewer::tune_session(&s);
+            }
+            let me = me.clone();
+            let jb2 = jb.downgrade();
+            jb.static_pad("sink")?.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                let Some(buf) = info.buffer() else { return gst::PadProbeReturn::Ok };
+                let Ok(rtp) = gst_rtp::RTPBuffer::from_buffer_readable(buf) else { return gst::PadProbeReturn::Ok };
+                let route = route_of(rtp.payload_type() as i32);
+                drop(rtp);
+                if let (Some(route), Some(peer), Some(jb)) = (route, me.upgrade(), jb2.upgrade()) {
+                    peer.jbs.lock().unwrap().push((route, jb.downgrade()));
+                    if let Some(r) = peer.receiver_for(route) {
+                        r.jitterbuffer(route, &jb);
+                    }
+                }
+                gst::PadProbeReturn::Remove
+            });
+            None
+        });
+    }
 }
 
 /// The m-lines of an SDP, for the log ("audio video audio application").

@@ -11,6 +11,36 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// Tests only: the impairment for this process's one connections (`crate::chat`), as the
+/// viewer's own connection has with `--debug-loss` and the like; set before the links are made.
+static LINK_IMPAIR: std::sync::OnceLock<Impairment> = std::sync::OnceLock::new();
+/// The relay of the latest one connection made with it (for the viewer's report).
+static LINK_RELAY: Mutex<Option<Arc<LossRelay>>> = Mutex::new(None);
+
+pub fn set_link_impairment(imp: Impairment) {
+    if imp.active() {
+        let _ = LINK_IMPAIR.set(imp);
+    }
+}
+
+/// A relay for a one connection just being made, when tests asked for one.
+pub fn link_relay_new() -> Option<Arc<LossRelay>> {
+    let r = LossRelay::start(*LINK_IMPAIR.get()?);
+    *LINK_RELAY.lock().unwrap() = Some(r.clone());
+    let w = Arc::downgrade(&r);
+    let _ = std::thread::Builder::new().name("link-relay-log".into()).spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(10));
+        let Some(r) = w.upgrade() else { return };
+        let (d, f) = (r.dropped.load(Ordering::Relaxed), r.forwarded.load(Ordering::Relaxed));
+        eprintln!("test: link relay dropped {d} of {} RTP packets from the other side, overflow {}", d + f, r.overflow.load(Ordering::Relaxed));
+    });
+    Some(r)
+}
+
+pub fn link_relay() -> Option<Arc<LossRelay>> {
+    LINK_RELAY.lock().unwrap().clone()
+}
+
 /// What the relay does to traffic from the host.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Impairment {

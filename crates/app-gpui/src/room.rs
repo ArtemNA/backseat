@@ -631,6 +631,11 @@ pub fn test_click_watch(window: &mut Window, cx: &mut Context<Shell>) {
             executor.timer(Duration::from_millis(250)).await;
             let id = this.update(cx, |s, _| s.snap.peers.iter().find(|p| p.streaming && !p.me && !p.watching && p.name == name).map(|p| p.id)).ok().flatten();
             if let Some(id) = id {
+                // STREAMER_TEST_WATCH_DELAY_SECS: pressed that much later (the pair's one
+                // connection up first, as when a watch starts well after the join).
+                if let Some(secs) = std::env::var("STREAMER_TEST_WATCH_DELAY_SECS").ok().and_then(|v| v.parse::<u64>().ok()) {
+                    executor.timer(Duration::from_secs(secs)).await;
+                }
                 let _ = this.update(cx, |s, cx| s.watch_stream(id, cx));
                 eprintln!("test: watch pressed for {name}");
                 return;
