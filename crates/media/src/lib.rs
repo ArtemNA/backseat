@@ -8,6 +8,7 @@ pub mod config;
 pub mod crash;
 pub mod host;
 pub mod ice;
+pub mod link;
 pub mod instance;
 pub mod logfile;
 pub mod playout;

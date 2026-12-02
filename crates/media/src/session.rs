@@ -27,6 +27,8 @@ const VOICE: &str = "c/";
 const PUNCH: &str = "p/";
 /// The chat link between two members (`crate::chat`).
 const CHAT: &str = "t/";
+/// The pair's one connection (0.4.0, `crate::link`; made by `crate::chat`).
+const LINK: &str = "m/";
 /// "away 1": I am connected here but have another room open; "away 0": this one is open.
 const AWAY: &str = "a/";
 /// A viewer to the streamer: "my connection with you is new (on a punched hole), make yours
@@ -794,7 +796,8 @@ impl Session {
         let chat = self.chat.get_or_init(|| {
             new = true;
             let client = self.client.clone();
-            crate::chat::ChatLinks::new(self.id, ice, self.puncher.clone(), move |to| Arc::new(Tagged { inner: client.to_peer(to), tag: CHAT }) as Arc<dyn Outbox>)
+            // The chat adds "t/" or "m/" itself (`crate::chat`).
+            crate::chat::ChatLinks::new(self.id, ice, self.puncher.clone(), move |to| client.to_peer(to))
         });
         if new {
             for id in self.peers().iter().map(|p| p.id) {
@@ -1019,7 +1022,7 @@ impl Session {
                 self.drop_viewer(id);
                 self.voice_gone(id);
                 if let Some(c) = self.chat() {
-                    c.remove(id);
+                    c.gone(id);
                 }
                 self.state.lock().unwrap().away_peers.remove(&id);
             }
@@ -1058,6 +1061,10 @@ impl Session {
                 } else if let Some(k) = kind.strip_prefix(CHAT) {
                     if let Some(c) = self.chat() {
                         c.on_message(from, k, &payload);
+                    }
+                } else if let Some(k) = kind.strip_prefix(LINK) {
+                    if let Some(c) = self.chat() {
+                        c.on_unified_message(from, k, &payload);
                     }
                 } else if kind.strip_prefix(AWAY) == Some("away") {
                     let peers = {
@@ -1116,7 +1123,7 @@ impl Session {
                     let here: Vec<PeerId> = peers.iter().map(|p| p.id).collect();
                     for (id, _) in c.states() {
                         if !here.contains(&id) {
-                            c.remove(id);
+                            c.gone(id);
                         }
                     }
                     for id in here {

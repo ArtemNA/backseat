@@ -8,6 +8,13 @@
 //! Its messages go through the session as "t/<kind>": "hi" (I have chat; "join": I made my
 //! link with you anew, make yours anew too; "again": mine with you broke, the offering side
 //! makes it anew), "bye" (I left), "offer", "answer", "ice". Older versions drop them.
+//!
+//! 0.4.0: with a member of 0.4 or later the link is the pair's one connection (`crate::link`):
+//! the same data channels, keepalive, punching and remaking, but its webrtcbin also has every
+//! media transceiver from the start, and its messages are "m/<kind>" (the same kinds). Which
+//! one: "m/v" (our version) goes to each member first; one that answers it gets the one
+//! connection, one that does not within `link::DECIDE_AFTER` (an older version) the old link,
+//! and its "t/" messages that came meanwhile are handled then.
 
 use crate::config::IceConfig;
 use crate::punch::{Pinned, Puncher};
@@ -45,6 +52,8 @@ struct Link {
     pipeline: gst::Pipeline,
     webrtc: gst::Element,
     offerer: bool,
+    /// The pair's one connection (`crate::link`), with its media ways in.
+    media: Option<crate::link::Media>,
     hole: Option<Pinned>,
     made: Instant,
     chat: Arc<Mutex<Option<WebRTCDataChannel>>>,
@@ -114,11 +123,37 @@ type OnData = Arc<dyn Fn(PeerId, Vec<u8>) + Send + Sync>;
 /// 2026-11-28).
 pub const MAX_DATA: usize = 64 * 1024;
 
+/// What we know of a member's version (`crate::link`).
+enum Kind {
+    /// Asked ("m/v"), no answer yet: their "t/" messages wait here; `hello`: ours waits too.
+    Unknown { since: Instant, queued: Vec<(String, String)>, hello: bool },
+    /// An older version: the old chat link ("t/").
+    Legacy,
+    /// 0.4 or later: the one connection ("m/").
+    Unified,
+}
+
+/// Adds a prefix to each kind sent ("t/", "m/").
+struct Prefixed {
+    inner: Arc<dyn Outbox>,
+    tag: &'static str,
+}
+
+impl Outbox for Prefixed {
+    fn send(&self, kind: &str, payload: &str) {
+        self.inner.send(&format!("{}{kind}", self.tag), payload);
+    }
+}
+
 pub struct ChatLinks {
     me: PeerId,
     ice: IceConfig,
-    /// The outbox to a member ("t/" is added by it).
+    /// The outbox to a member, as it is ("t/" or "m/" is added here).
     out: Box<dyn Fn(PeerId) -> Arc<dyn Outbox> + Send + Sync>,
+    /// Each member's version, as far as known.
+    kinds: Mutex<HashMap<PeerId, Kind>>,
+    /// When we last told a member our version ("m/v").
+    told: Mutex<HashMap<PeerId, Instant>>,
     puncher: Arc<Puncher>,
     links: Mutex<HashMap<PeerId, Link>>,
     /// Holes punched for a member's next link, with when.
@@ -154,7 +189,7 @@ fn no_reconnect() -> bool {
 impl ChatLinks {
     pub fn new(me: PeerId, ice: IceConfig, puncher: Arc<Puncher>, out: impl Fn(PeerId) -> Arc<dyn Outbox> + Send + Sync + 'static) -> Arc<Self> {
         let _ = epoch();
-        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), on_data: Arc::default(), stopped: AtomicBool::new(false), me_weak: Default::default(), tries: Mutex::default() });
+        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), kinds: Mutex::default(), told: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), on_data: Arc::default(), stopped: AtomicBool::new(false), me_weak: Default::default(), tries: Mutex::default() });
         let _ = c.me_weak.set(Arc::downgrade(&c));
         // The other side started punching for our link (its failure came first): join in.
         let weak = Arc::downgrade(&c);
@@ -227,14 +262,120 @@ impl ChatLinks {
         }
     }
 
+    /// The outbox for the link's messages with `id`: "m/" for the one connection, else "t/".
     fn out(&self, id: PeerId) -> Arc<dyn Outbox> {
-        (self.out)(id)
+        let tag = if self.unified(id) { "m/" } else { "t/" };
+        Arc::new(Prefixed { inner: (self.out)(id), tag })
     }
 
-    /// Tells `id` we have chat (they connect with us; see the module's comment).
+    /// Whether the link with `id` is the one connection.
+    fn unified(&self, id: PeerId) -> bool {
+        !crate::link::off() && matches!(self.kinds.lock().unwrap().get(&id), Some(Kind::Unified))
+    }
+
+    /// Tells `id` our version ("m/v"); `again`: only if not told in the last `DECIDE_AFTER`.
+    fn tell_version(&self, id: PeerId, again: bool) {
+        {
+            let mut told = self.told.lock().unwrap();
+            if again && told.get(&id).is_some_and(|t| t.elapsed() < crate::link::DECIDE_AFTER) {
+                return;
+            }
+            told.insert(id, Instant::now());
+        }
+        Prefixed { inner: (self.out)(id), tag: "m/" }.send("v", crate::link::VERSION);
+    }
+
+    /// Tells `id` we have chat (they connect with us; see the module's comment). To a member
+    /// whose version is not known yet: our version first, the rest once theirs is known.
     pub fn hello(&self, id: PeerId) {
-        if id != self.me && !self.stopped.load(Ordering::SeqCst) {
+        if id == self.me || self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        if crate::link::off() {
             self.out(id).send("hi", "");
+            return;
+        }
+        let ask = {
+            let mut kinds = self.kinds.lock().unwrap();
+            match kinds.get_mut(&id) {
+                Some(Kind::Unknown { hello, .. }) => {
+                    *hello = true;
+                    false
+                }
+                Some(_) => false,
+                None => {
+                    kinds.insert(id, Kind::Unknown { since: Instant::now(), queued: vec![], hello: true });
+                    true
+                }
+            }
+        };
+        if ask {
+            self.tell_version(id, false);
+        } else if !matches!(self.kinds.lock().unwrap().get(&id), Some(Kind::Unknown { .. })) {
+            self.out(id).send("hi", "");
+        }
+    }
+
+    /// `id` is gone from the room: its link closes and what we knew of it goes.
+    pub fn gone(&self, id: PeerId) {
+        self.remove(id);
+        self.kinds.lock().unwrap().remove(&id);
+        self.told.lock().unwrap().remove(&id);
+    }
+
+    /// Members whose version did not come in time: the old link with them, and their "t/"
+    /// messages that waited.
+    fn decide_late(&self) {
+        let late: Vec<(PeerId, Vec<(String, String)>, bool)> = {
+            let mut kinds = self.kinds.lock().unwrap();
+            let ids: Vec<PeerId> = kinds.iter().filter(|(_, k)| matches!(k, Kind::Unknown { since, .. } if since.elapsed() >= crate::link::DECIDE_AFTER)).map(|(id, _)| *id).collect();
+            ids.into_iter()
+                .filter_map(|id| match kinds.insert(id, Kind::Legacy) {
+                    Some(Kind::Unknown { queued, hello, .. }) => Some((id, queued, hello)),
+                    _ => None,
+                })
+                .collect()
+        };
+        for (id, queued, hello) in late {
+            eprintln!("chat: {id} did not tell its version in {} s: an older version, the old chat link", crate::link::DECIDE_AFTER.as_secs());
+            if hello {
+                self.out(id).send("hi", "");
+            }
+            for (kind, payload) in queued {
+                self.handle(id, &kind, &payload);
+            }
+        }
+    }
+
+    /// One "m/" message from `from`: its version ("v"), or the one connection's own (the same
+    /// kinds as "t/").
+    pub fn on_unified_message(&self, from: PeerId, kind: &str, payload: &str) {
+        if self.stopped.load(Ordering::SeqCst) || from == self.me || crate::link::off() {
+            return;
+        }
+        let was = {
+            let mut kinds = self.kinds.lock().unwrap();
+            let was = match kinds.get(&from) {
+                Some(Kind::Unified) => 2,
+                Some(Kind::Legacy) => 1,
+                _ => 0,
+            };
+            kinds.insert(from, Kind::Unified);
+            was
+        };
+        if was != 2 {
+            eprintln!("chat: {from} has the one connection (version {})", if kind == "v" { payload } else { "?" });
+            if was == 1 {
+                // Taken for an older version before (its answer came late): the old link goes.
+                self.remove(from);
+            }
+            if !self.told.lock().unwrap().contains_key(&from) {
+                self.tell_version(from, false);
+            }
+            self.out(from).send("hi", "");
+        }
+        if kind != "v" {
+            self.handle(from, kind, payload);
         }
     }
 
@@ -274,6 +415,7 @@ impl ChatLinks {
 
     /// Keepalives out; links that went quiet are taken as broken.
     fn tick(&self) {
+        self.decide_late();
         static KILLED: AtomicBool = AtomicBool::new(false);
         if kill_at().is_some_and(|k| epoch().elapsed() >= k) && !KILLED.swap(true, Ordering::SeqCst) {
             eprintln!("chat: (test) every link stops dead now");
@@ -321,9 +463,44 @@ impl ChatLinks {
         }
     }
 
-    /// One "t/" message from `from`.
+    /// One "t/" message from `from` (the old link): handled now for an older version, kept
+    /// until its version is known, dropped for one with the one connection (which is told our
+    /// version again: it took us for an older one).
     pub fn on_message(&self, from: PeerId, kind: &str, payload: &str) {
         if self.stopped.load(Ordering::SeqCst) || from == self.me {
+            return;
+        }
+        if crate::link::off() {
+            self.handle(from, kind, payload);
+            return;
+        }
+        let (now, ask, unified) = {
+            let mut kinds = self.kinds.lock().unwrap();
+            match kinds.get_mut(&from) {
+                Some(Kind::Legacy) => (true, false, false),
+                Some(Kind::Unified) => (false, false, true),
+                Some(Kind::Unknown { queued, .. }) => {
+                    queued.push((kind.to_string(), payload.to_string()));
+                    (false, false, false)
+                }
+                None => {
+                    kinds.insert(from, Kind::Unknown { since: Instant::now(), queued: vec![(kind.to_string(), payload.to_string())], hello: false });
+                    (false, true, false)
+                }
+            }
+        };
+        if now {
+            self.handle(from, kind, payload);
+        } else if ask {
+            self.tell_version(from, false);
+        } else if unified {
+            self.tell_version(from, true);
+        }
+    }
+
+    /// One message of the link with `from` ("t/" or "m/" taken off).
+    fn handle(&self, from: PeerId, kind: &str, payload: &str) {
+        if self.stopped.load(Ordering::SeqCst) {
             return;
         }
         match kind {
@@ -359,8 +536,34 @@ impl ChatLinks {
                 if !self.links.lock().unwrap().contains_key(&from) {
                     self.connect(from);
                 }
-                let Some((w, hole)) = self.links.lock().unwrap().get(&from).map(|l| (l.webrtc.clone(), l.hole)) else { return };
+                let Some((w, hole, media)) = self.links.lock().unwrap().get(&from).map(|l| (l.webrtc.clone(), l.hole, l.media.clone())) else { return };
                 let Ok(sdp) = gst_sdp::SDPMessage::parse_buffer(payload.as_bytes()) else { return };
+                if let Some(media) = media {
+                    // The one connection: each transceiver of the offer gets its way in before
+                    // the answer (`link::Media::answer`), off this thread (it waits on webrtcbin).
+                    let out = self.out(from);
+                    std::thread::spawn(move || {
+                        let p = gst::Promise::new();
+                        w.emit_by_name::<()>("set-remote-description", &[&WebRTCSessionDescription::new(WebRTCSDPType::Offer, sdp), &p]);
+                        let _ = p.wait();
+                        crate::ice::add_pinned(&w, hole);
+                        if let Err(e) = media.answer(&w) {
+                            eprintln!("chat: the one connection with {from}: {e}");
+                        }
+                        let p = gst::Promise::new();
+                        w.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &p]);
+                        let _ = p.wait();
+                        let Some(answer) = p.get_reply().and_then(|r| r.get::<WebRTCSessionDescription>("answer").ok()) else {
+                            eprintln!("chat: the one connection with {from}: no answer made");
+                            return;
+                        };
+                        w.emit_by_name::<()>("set-local-description", &[&answer, &None::<gst::Promise>]);
+                        let text = answer.sdp().as_text().unwrap_or_default();
+                        eprintln!("link: answer to {from}: {}", crate::link::mlines(&text));
+                        out.send("answer", &crate::ice::sdp_out(text));
+                    });
+                    return;
+                }
                 w.emit_by_name::<()>("set-remote-description", &[&WebRTCSessionDescription::new(WebRTCSDPType::Offer, sdp), &None::<gst::Promise>]);
                 crate::ice::add_pinned(&w, hole);
                 let (w2, out) = (w.clone(), self.out(from));
@@ -368,7 +571,9 @@ impl ChatLinks {
                     let Ok(Some(reply)) = reply else { return };
                     let Ok(answer) = reply.get::<WebRTCSessionDescription>("answer") else { return };
                     w2.emit_by_name::<()>("set-local-description", &[&answer, &None::<gst::Promise>]);
-                    out.send("answer", &crate::ice::sdp_out(answer.sdp().as_text().unwrap_or_default()));
+                    let text = answer.sdp().as_text().unwrap_or_default();
+                    eprintln!("link: answer to {from}: {}", crate::link::mlines(&text));
+                    out.send("answer", &crate::ice::sdp_out(text));
                 });
                 w.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &promise]);
             }
@@ -402,7 +607,8 @@ impl ChatLinks {
             return Ok(());
         }
         let offerer = self.me < id;
-        let pipeline = gst::Pipeline::with_name(&format!("chat-{id}"));
+        let unified = self.unified(id);
+        let pipeline = gst::Pipeline::with_name(&format!("{}-{id}", if unified { "link" } else { "chat" }));
         let webrtc = gst::ElementFactory::make("webrtcbin").build().map_err(|e| format!("webrtcbin: {e}"))?;
         webrtc.set_property_from_str("bundle-policy", "max-bundle");
         let mut ice = self.ice.clone();
@@ -413,10 +619,22 @@ impl ChatLinks {
         }
         crate::ice::configure(&webrtc, &ice);
         pipeline.add(&webrtc).map_err(|e| e.to_string())?;
+        // The one connection: every media transceiver now, fed later (`crate::link`).
+        let media = if unified {
+            let m = crate::link::Media::new(&pipeline, &webrtc)?;
+            if offerer {
+                m.offer(&webrtc)?;
+            }
+            crate::link::sink_unclaimed(&pipeline, &webrtc, id);
+            Some(m)
+        } else {
+            None
+        };
         let link = Link {
             pipeline: pipeline.clone(),
             webrtc: webrtc.clone(),
             offerer,
+            media,
             hole: ice.pinned,
             made: Instant::now(),
             chat: Arc::default(),
@@ -475,12 +693,14 @@ impl ChatLinks {
                 let Ok(Some(reply)) = reply else { return };
                 let Ok(offer) = reply.get::<WebRTCSessionDescription>("offer") else { return };
                 w.emit_by_name::<()>("set-local-description", &[&offer, &None::<gst::Promise>]);
-                out.send("offer", &crate::ice::sdp_out(offer.sdp().as_text().unwrap_or_default()));
+                let text = offer.sdp().as_text().unwrap_or_default();
+                eprintln!("link: offer to {id}: {}", crate::link::mlines(&text));
+                out.send("offer", &crate::ice::sdp_out(text));
             });
             webrtc.emit_by_name::<()>("create-offer", &[&None::<gst::Structure>, &promise]);
         }
         links.insert(id, link);
-        eprintln!("chat: connecting with {id} ({})", if offerer { "offering" } else { "answering" });
+        eprintln!("chat: connecting with {id} ({}{})", if offerer { "offering" } else { "answering" }, if unified { ", the one connection" } else { "" });
         Ok(())
     }
 
