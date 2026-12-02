@@ -43,6 +43,11 @@ pub struct ChatPanel {
     pub error: Option<String>,
     /// Scroll to the end at the next draw (a new message, a chat opened).
     stick: bool,
+    /// At the end and kept there while what is above grows (a link's preview or a picture
+    /// that comes after the chat was scrolled: it opened short of the end, 2026-12-02),
+    /// until the user scrolls up. With the bottom of the content the last draw saw.
+    follow: bool,
+    last_max: Pixels,
     /// Tests: the last line written.
     reported: String,
     /// The box's placeholder as set last.
@@ -91,7 +96,7 @@ impl ChatPanel {
             }
         });
         let open = settings().get("chat.open").and_then(|v| v.as_bool()).unwrap_or(true);
-        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], lightbox: None, img_cache: None, parsed: Default::default(), _sub }
+        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, follow: true, last_max: px(0.), reported: String::new(), placeholder: String::new(), files: HashMap::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], lightbox: None, img_cache: None, parsed: Default::default(), _sub }
     }
 
     /// The chat on screen.
@@ -492,11 +497,27 @@ impl Shell {
             }
         } else if self.chat.stick {
             self.chat.stick = false;
+            self.chat.follow = true;
             self.chat.scroll.scroll_to_bottom();
             // Once more after layout (the newest message's height is known only then).
             let handle = self.chat.scroll.clone();
             window.on_next_frame(move |_, _| handle.scroll_to_bottom());
+        } else {
+            // Kept at the end while content grows under a reader who was there: asked each
+            // draw, it is done after layout, with what grew in this very frame. Scrolled away
+            // from the end (upwards), no longer; back at it, again.
+            // STREAMER_DEBUG_NO_FOLLOW: never (the spoiled variant).
+            let (max, off) = (self.chat.scroll.max_offset().y, -self.chat.scroll.offset().y);
+            if max - off < px(2.) {
+                self.chat.follow = true;
+            } else if self.chat.last_max - off >= px(2.) {
+                self.chat.follow = false;
+            }
+            if self.chat.follow && std::env::var_os("STREAMER_DEBUG_NO_FOLLOW").is_none() {
+                self.chat.scroll.scroll_to_bottom();
+            }
         }
+        self.chat.last_max = self.chat.scroll.max_offset().y;
         // STREAMER_DEBUG_KEEP_IMAGES: one cache for good (the spoiled variant).
         let img_key = if std::env::var_os("STREAMER_DEBUG_KEEP_IMAGES").is_some() { String::new() } else { self.chat.shown_key.clone() };
         if self.chat.img_cache.as_ref().is_none_or(|(k, _)| *k != img_key) {
@@ -539,6 +560,39 @@ impl Shell {
                 msg
             });
             prev = Some(m);
+        }
+        // Tests only: STREAMER_DEBUG_CHAT_GROW_MS=<ms>: that long after the app starts, the
+        // chat's end grows by 300 px (as a link's preview or a picture loaded late) and a redraw
+        // is asked for then.
+        if let Some(ms) = std::env::var("STREAMER_DEBUG_CHAT_GROW_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+            static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            let at = *START.get_or_init(Instant::now) + std::time::Duration::from_millis(ms);
+            if Instant::now() >= at {
+                static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !TOLD.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    eprintln!("test: chat grew by 300 px");
+                    // Reported again once laid out (reports follow the app's state, not draws).
+                    cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+                        cx.background_executor().timer(std::time::Duration::from_millis(1000)).await;
+                        let r = this.update(cx, |s, _| {
+                            eprintln!("test: chat after growing: scroll {:.0}/{:.0}", -f32::from(s.chat.scroll.offset().y), f32::from(s.chat.scroll.max_offset().y));
+                            s.report_chat();
+                        });
+                        if r.is_err() {
+                            eprintln!("test: chat after growing: no view");
+                        }
+                    })
+                    .detach();
+                }
+                list = list.child(div().flex_none().h(px(300.)));
+            } else if !ASKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+                    cx.background_executor().timer(at.saturating_duration_since(Instant::now()) + std::time::Duration::from_millis(50)).await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+            }
         }
         if p.msgs.is_empty() {
             list = list.child(div().px_4().py_6().text_color(rgb(color::muted())).text_center().child(if private { t("chat.empty_dm") } else { t("chat.empty") }));
