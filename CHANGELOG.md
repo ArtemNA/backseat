@@ -2,6 +2,15 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.3.1
+
+Less sound and picture lost on a network that drops packets. Works with friends still on 0.3.0 (they get it as before).
+
+- **A stream's sound and voice carry a copy of the packet before in each**, so one lost packet is rebuilt from the next with no extra wait. In our test with 10% of packets lost, 1% of the sound was lost instead of 10%. The cost: the stream's sound about twice its 128 kbit/s, voice about twice too (a few dozen kbit/s).
+- **The picture sends 10% more packets that rebuild lost ones** when a resend would come too late (a far or slow link). In our test with 5% loss and 80 ms one way: 25 frames a second instead of 14.
+- **The chat stays at its end while a link's preview or a picture loads**, until you scroll up (it opened a little short of the end).
+- The log shows how many video packets were rebuilt.
+
 ## 0.3.0
 
 Chat, and a new window. Both sides need this version to chat.
