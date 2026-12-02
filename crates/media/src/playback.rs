@@ -305,6 +305,15 @@ fn sink_for_inner(silent: bool, device: &Option<String>) -> Result<gst::Element,
     if let (Some(d), true) = (device, s.has_property("device")) {
         s.set_property("device", d);
     }
+    // Tests only: STREAMER_DEBUG_SINK_SESSION_MUTE mutes the device session, not the samples
+    // (the real speakers' timing, nothing heard), as the viewer's own sink does.
+    if std::env::var_os("STREAMER_DEBUG_SINK_SESSION_MUTE").is_some() && s.has_property("mute") {
+        s.set_property("mute", true);
+        if s.has_property("volume") {
+            s.set_property("volume", 0.0f64);
+        }
+        eprintln!("playback: test: speakers session muted {} at volume {}", s.property::<bool>("mute"), s.property::<f64>("volume"));
+    }
     // Speakers unplugged: the output goes on without them instead of stopping the whole
     // shared pipeline (the voice's sending side lives in it too).
     if s.has_property("continue-on-error") && std::env::var_os("STREAMER_DEBUG_SINK_STOPS_ON_ERROR").is_none() {
