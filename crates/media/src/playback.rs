@@ -374,6 +374,40 @@ impl Playback {
             gst::PadProbeReturn::Ok
         });
         log_levels(mixer.downgrade(), levels.clone());
+        // Tests only: STREAMER_DEBUG_VOICE_STALLS logs waits over 200 ms between the mixer's pieces.
+        if std::env::var_os("STREAMER_DEBUG_VOICE_STALLS").is_some() {
+            let last: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+            let t0 = std::time::Instant::now();
+            mixer.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                let now = std::time::Instant::now();
+                if let Some(prev) = last.lock().unwrap().replace(now) {
+                    let ms = now.duration_since(prev).as_millis();
+                    if ms > 200 {
+                        eprintln!("stall: the mixer gave no piece for {ms} ms (at {} ms of playback)", now.duration_since(t0).as_millis());
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
+        // Tests only: STREAMER_DEBUG_VOICE_ONSETS: when a sound starts after a pause in what the
+        // mixer gives out, on the system clock (its time to play, before the speakers' own
+        // latency): mouth to mixer as mixed, not as it went in.
+        if std::env::var_os("STREAMER_DEBUG_VOICE_ONSETS").is_some() {
+            let (pw, loud) = (pipeline.downgrade(), std::sync::atomic::AtomicBool::new(false));
+            mixer.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                let (Some(p), Some(b)) = (pw.upgrade(), info.buffer()) else { return gst::PadProbeReturn::Ok };
+                if let (Some(pts), Some(base), Ok(m)) = (b.pts(), p.base_time(), b.map_readable()) {
+                    let (sum, n) = sum_squares_s16(m.as_slice());
+                    let ms2 = if n > 0 { sum / n as f64 } else { 0.0 };
+                    if ms2 > 1e-3 && !loud.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        eprintln!("mix test: sound starts at {} ns", (pts + base).nseconds());
+                    } else if ms2 < 3e-4 {
+                        loud.store(false, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
         // Tests only: STREAMER_DEBUG_PLAYBACK_DUMP=<file> writes what goes to the speakers (S16
         // stereo 48 kHz, raw), to find breaks in a test tone.
         if let Some(path) = std::env::var_os("STREAMER_DEBUG_PLAYBACK_DUMP") {

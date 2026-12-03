@@ -362,6 +362,10 @@ impl ChatLinks {
     /// Members whose version did not come in time: the old link with them, and their "t/"
     /// messages that waited.
     fn decide_late(&self) {
+        // Tests only (the O5 gate's spoil): an older version is never taken as one.
+        if std::env::var_os("STREAMER_DEBUG_NO_LEGACY").is_some() {
+            return;
+        }
         let late: Vec<(PeerId, Vec<(String, String)>, bool)> = {
             let mut kinds = self.kinds.lock().unwrap();
             let ids: Vec<PeerId> = kinds.iter().filter(|(_, k)| matches!(k, Kind::Unknown { since, .. } if since.elapsed() >= crate::link::DECIDE_AFTER)).map(|(id, _)| *id).collect();

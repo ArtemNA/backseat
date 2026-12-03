@@ -158,9 +158,15 @@ impl Level {
         }
     }
 
-    /// dBFS of the last 100 ms of sound (-100: nothing, or nothing for 300 ms).
+    /// dBFS of the last 100 ms of sound (-100: nothing, or nothing for 600 ms). 600, not 300: a
+    /// voice on its own connection can reach the mixer in clumps, ~290 ms with nothing between
+    /// (see the stamping in `receive`), and read as silence at 300 (2026-12-03). Muted or gated
+    /// sound still comes (silent pieces), so a speaker still goes quiet at once.
+    /// STREAMER_DEBUG_LEVEL_STALE_MS: another (tests; 300 is the old one).
     pub fn db(&self) -> f64 {
-        if epoch().elapsed().as_millis() as u64 > self.at.load(Ordering::Relaxed) + 300 {
+        static STALE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let stale = *STALE.get_or_init(|| std::env::var("STREAMER_DEBUG_LEVEL_STALE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(600));
+        if epoch().elapsed().as_millis() as u64 > self.at.load(Ordering::Relaxed) + stale {
             return -100.0;
         }
         match self.last.load(Ordering::Relaxed) {
@@ -1935,6 +1941,12 @@ fn receive(pipeline: &gst::Pipeline, mixer: &gst::Element, pad: &gst::Pad, id: P
                             }
                         }
                     }
+                    // Stamped "now": pieces that leave back to back (a pile) get about the same
+                    // time and the mixer lays them end to end, taking a pile at once and then
+                    // nothing while it plays (clumps every ~480 ms with a steady tone, own
+                    // connections, 2026-12-03; the level meter read them as silence). Stamping
+                    // each no earlier than the last one's end removed the clumps but put speech
+                    // 18 ms later (as mixed, 151 against 133 ms, 5 pairs): not taken.
                     b.set_pts(now);
                     b.set_dts(gst::ClockTime::NONE);
                 }
