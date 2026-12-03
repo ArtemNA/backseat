@@ -2,6 +2,18 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.4.0-beta.1
+
+One connection per friend. Works with friends still on 0.3 (with them everything goes as before).
+
+- **Voice, streams, chat and files with a friend share one connection** instead of one each. Joining voice or opening a stream needs no new connection and no new hole punched through the NAT, so they start at once once you are in a room together.
+- **After a network drop everything comes back together**, within a few seconds of the network: the picture, voice and the chat. A file being sent goes on from where it stopped.
+- **Voice joins at once over a connection that is already up**; if it is not up within 5 s, voice takes a connection of its own as before and moves over later.
+- **A connection that stops carrying sound or picture while the chat still goes is made anew** (about 4 s without sound or picture).
+- Friends on 0.3 are connected as in 0.3: their voice and streams on connections of their own.
+- Fixed: a connection could stay down for good after a drop while a file was going (also in 0.3).
+- Known in this beta: a stream watched over a connection that never comes back after a drop may show "connecting" until you open it again.
+
 ## 0.3.2
 
 - **A screenshot pasted into the chat goes once.** Some screenshot tools put the shot on the clipboard both as a file and as a picture, and the chat sent both, the same picture twice under two names.
