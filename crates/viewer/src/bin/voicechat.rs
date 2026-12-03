@@ -15,7 +15,8 @@ fn main() {
     // stands in); the inviter takes the answer `accept_delay` seconds after it comes.
     let (mut direct, mut direct_dir, mut accept_delay) = (None::<String>, None::<String>, 0u64);
     let mut cfg = VoiceConfig::default();
-    let (mut seconds, mut leave_after) = (0u64, 0u64);
+    let (mut seconds, mut leave_after, mut rejoin_at) = (0u64, 0u64, 0u64);
+    let mut rejoined = false;
     // Also watch this streamer (no window, sound to the shared output).
     let mut watch = None::<String>;
     // Tests only (O6, direct sessions): stream the test pattern in this mode ("720p30").
@@ -85,6 +86,7 @@ fn main() {
             "--threshold" => threshold = val.parse().ok(),
             "--seconds" => seconds = val.parse().unwrap_or(0),
             "--leave-after" => leave_after = val.parse().unwrap_or(0),
+            "--rejoin-at" => rejoin_at = val.parse().unwrap_or(0),
             "--stun" => cfg.ice = IceConfig { stun: (val != "none").then_some(val), turn: None, pinned: None },
             _ => {
                 eprintln!("unknown {key}\n{USAGE}");
@@ -151,7 +153,8 @@ fn main() {
         let mine = session.join_voice(cfg.clone()).map(|_| ());
         println!("voice: double join: {:?} / {:?}", mine, other.join().unwrap());
     }
-    let voice = session.join_voice(cfg).unwrap_or_else(|e| {
+    let rejoin_cfg = cfg.clone();
+    let mut voice = session.join_voice(cfg).unwrap_or_else(|e| {
         eprintln!("cannot join voice: {e}");
         std::process::exit(1);
     });
@@ -206,6 +209,20 @@ fn main() {
             println!("voice: left at {s} s");
             std::thread::sleep(Duration::from_secs(2));
             break;
+        }
+        // Tests only (review 2026-12-03): leave voice and join again at once, as the app does
+        // when the microphone settings change; the levels below are the new voice's.
+        if rejoin_at > 0 && s >= rejoin_at && !rejoined {
+            rejoined = true;
+            session.leave_voice();
+            match session.join_voice(rejoin_cfg.clone()) {
+                Ok(v) => {
+                    v.set_threshold(threshold);
+                    voice = v;
+                    println!("voice: rejoined at {s} s");
+                }
+                Err(e) => eprintln!("voice: cannot rejoin: {e}"),
+            }
         }
         let peers = session.peers();
         if let (Some(w), false) = (&watch, watching) {

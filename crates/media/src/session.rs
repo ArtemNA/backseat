@@ -37,6 +37,8 @@ const RESTART: &str = "restart";
 /// "v/via": the viewer takes the stream over the pair's one connection (0.4, `crate::link`);
 /// "s/via": the streamer sends it there. Older versions drop it and do as before.
 const VIA: &str = "via";
+/// A viewer's stream on its own connection this time (undoes a "via" left from before).
+const OWN: &str = "own";
 
 /// What changed, for the UI or a command-line report.
 #[derive(Debug, Clone)]
@@ -177,6 +179,8 @@ struct State {
     voice: Option<Arc<Voice>>,
     /// Other members who said they are in voice.
     voice_members: std::collections::BTreeSet<PeerId>,
+    /// Members whose voice path is being decided (`voice_connect`, up to 5 s): one at a time.
+    voice_deciding: std::collections::HashSet<(PeerId, usize)>,
     /// Our microphone off and sound off, as the others are told ("c/state").
     voice_state: (bool, bool),
     /// The others' microphone off and sound off.
@@ -704,6 +708,8 @@ impl Session {
         // connection, as 0.3.1 had, with its early punch: video came in 24 s on the one
         // connection between NATs that need a hole, in 14 at most on its own (watch-punch).
         let peer = if cfg.ice.turn.is_none() { self.chat().and_then(|c| c.peer(streamer)) } else { None };
+        // A 0.4 streamer (the pair has a one connection) is told our choice either way.
+        let pair = peer.is_some();
         let peer = match peer {
             Some(p) if !p.up() && std::env::var_os("STREAMER_DEBUG_LINK_ANY").is_none() => {
                 eprintln!("viewer: the one connection with {streamer} is not up; the stream gets its own");
@@ -742,9 +748,19 @@ impl Session {
                 });
             }));
         }
-        if w.peer.is_some() {
-            // Before subscribing: the streamer knows it when it adds us.
+        // Tests only: STREAMER_DEBUG_VIEW_STALE_VIA: a "via" first, as one left from a watch
+        // whose subscribe the server turned down (the streamer was stopping).
+        if pair && std::env::var_os("STREAMER_DEBUG_VIEW_STALE_VIA").is_some() {
             w.link.send(VIA, crate::link::VERSION);
+        }
+        // Before subscribing: the streamer knows it when it adds us. A "via" it kept from a
+        // watch that never reached it is undone with "own", or the stream went to the one
+        // connection we do not listen on: no picture and no way back (review 2026-12-03).
+        // STREAMER_DEBUG_VIEW_NO_OWN: not undone (the spoiled variant).
+        if w.peer.is_some() {
+            w.link.send(VIA, crate::link::VERSION);
+        } else if pair && std::env::var_os("STREAMER_DEBUG_VIEW_NO_OWN").is_none() {
+            w.link.send(OWN, "");
         }
         self.client.send(ClientMsg::Subscribe { streamer, quality });
         // Punch at once beside the direct try, if the NAT kinds say so (not over the one
@@ -1026,7 +1042,23 @@ impl Session {
             return;
         }
         let Some(voice) = self.voice() else { return };
+        // One decision per member at a time: a second "hi" during the wait started a second
+        // one, which said "via" for a voice the first had put on its own connection (review
+        // 2026-12-03).
+        // Keyed by the voice too: a leave and join within the wait is a new voice, whose
+        // decision must not wait for the old one's (it never came: review 2026-12-03, round 2).
+        // STREAMER_DEBUG_VOICE_DECIDE_BY_ID: by the member alone (the spoiled variant, tests).
+        let key = (id, if std::env::var_os("STREAMER_DEBUG_VOICE_DECIDE_BY_ID").is_some() { 0 } else { Arc::as_ptr(&voice) as usize });
+        if !self.state.lock().unwrap().voice_deciding.insert(key) {
+            return;
+        }
+        let me = self.me.get().cloned();
         let decide = move || {
+            let done = || {
+                if let Some(s) = me.as_ref().and_then(|w| w.upgrade()) {
+                    s.state.lock().unwrap().voice_deciding.remove(&key);
+                }
+            };
             let peer = chat.clone().and_then(|c| {
                 let t = Instant::now();
                 let wait = voice_link_wait();
@@ -1041,8 +1073,23 @@ impl Session {
                     None
                 }
             });
-            // Left voice, or connected meanwhile (a "hi" again): nothing to do.
-            if voice.has(id) {
+            // Connected meanwhile (a "hi" again), or they left voice or the room during the
+            // wait (nobody would remove a connection made now: review 2026-12-03): nothing to do.
+            // STREAMER_DEBUG_VOICE_NO_GONE_CHECK: made anyway, as before (the spoiled variant).
+            let gone = me.as_ref().and_then(|w| w.upgrade()).is_none_or(|s| !s.state.lock().unwrap().voice_members.contains(&id));
+            // This voice was left meanwhile (a new one may be in): its decision is void, no
+            // connection for a stopped voice and no "via" for the new one's peer.
+            let stale = me.as_ref().and_then(|w| w.upgrade()).is_none_or(|s| !s.voice().is_some_and(|v| Arc::ptr_eq(&v, &voice)));
+            if stale && std::env::var_os("STREAMER_DEBUG_VOICE_DECIDE_BY_ID").is_none() {
+                eprintln!("voice: left during the wait for {id}; nothing made");
+                done();
+                return;
+            }
+            if voice.has(id) || (gone && std::env::var_os("STREAMER_DEBUG_VOICE_NO_GONE_CHECK").is_none()) {
+                if gone && !voice.has(id) {
+                    eprintln!("voice: {id} left during the wait; no connection made");
+                }
+                done();
                 return;
             }
             let own = peer.is_none();
@@ -1050,6 +1097,7 @@ impl Session {
                 Some(p) => voice.add_peer_linked(id, out.clone(), p, true).map(|_| out.send("via", "")),
                 None => voice.add_peer(id, out.clone(), true),
             };
+            done();
             if let Err(e) = r {
                 let _ = events.send(Event::Error(format!("voice with {id}: {e}")));
             } else if own {
@@ -1236,6 +1284,8 @@ impl Session {
                 if kind.strip_prefix(TO_STREAMER) == Some(VIA) {
                     // Comes before its subscribe (`watch_new`).
                     self.state.lock().unwrap().via.insert(from);
+                } else if kind.strip_prefix(TO_STREAMER) == Some(OWN) {
+                    self.state.lock().unwrap().via.remove(&from);
                 } else if let Some(k) = kind.strip_prefix(TO_STREAMER) {
                     let st = self.state.lock().unwrap();
                     if let (Some(host), Some(out)) = (st.host.clone(), st.viewers.get(&from).cloned()) {

@@ -383,7 +383,7 @@ impl Viewer {
                     // NACK, as the stream's own connection has (webrtcbin sets it there from the
                     // transceiver; in the bundle it cannot tell this source's transceiver).
                     jb.set_property("do-retransmission", true);
-                    adopt_jitterbuffer(jb, &transit, &jbs, (lag.clone(), ask.clone()))
+                    adopt_jitterbuffer(jb, &transit, &jbs, (lag.clone(), ask.clone()), true)
                 }),
                 probes: Mutex::default(),
             })
@@ -812,7 +812,7 @@ fn tune_jitterbuffer(webrtc: &gst::Element, transit: Arc<Mutex<Vec<Series>>>, jb
         let rtpbin = v[0].get::<gst::Element>().unwrap();
         let jb = v[1].get::<gst::Element>().unwrap();
         let session = v[2].get::<u32>().unwrap();
-        let _ = adopt_jitterbuffer(&jb, &transit, &jbs, lag.clone());
+        let _ = adopt_jitterbuffer(&jb, &transit, &jbs, lag.clone(), false);
         if let Some(s) = rtpbin.emit_by_name::<Option<gst::glib::Object>>("get-internal-session", &[&session]) {
             tune_session(&s);
         }
@@ -836,12 +836,12 @@ pub(crate) fn tune_session(session: &gst::glib::Object) {
 
 /// A jitter buffer of the stream: its settings (`JB_DEFAULTS`, STREAMER_JB_PROPS), its
 /// counters, and its transit and lag watch.
-fn adopt_jitterbuffer(jb: &gst::Element, transit: &Arc<Mutex<Vec<Series>>>, jbs: &Arc<Mutex<Vec<gst::Element>>>, lag: LagHook) -> Option<(gst::Pad, gst::PadProbeId)> {
+fn adopt_jitterbuffer(jb: &gst::Element, transit: &Arc<Mutex<Vec<Series>>>, jbs: &Arc<Mutex<Vec<gst::Element>>>, lag: LagHook, link: bool) -> Option<(gst::Pad, gst::PadProbeId)> {
     apply_props(jb.upcast_ref(), &format!("{JB_DEFAULTS},{}", std::env::var("STREAMER_JB_PROPS").unwrap_or_default()));
     jbs.lock().unwrap().push(jb.clone());
     let series = Series::default();
     transit.lock().unwrap().push(series.clone());
-    watch_transit(jb, series, lag)
+    watch_transit(jb, series, lag, link)
 }
 
 type PadAdded = Arc<dyn Fn(&gst::Pad, Option<gst::Caps>) + Send + Sync>;
@@ -966,7 +966,7 @@ impl crate::link::Receiver for LinkIn {
 /// jitterbuffer input, which is right after the network. A constant clock offset cancels out
 /// in the spread.
 /// Returns its probe (taken off when a jitter buffer of the pair outlives the watch).
-fn watch_transit(jb: &gst::Element, transit: Series, (lag, ask): LagHook) -> Option<(gst::Pad, gst::PadProbeId)> {
+fn watch_transit(jb: &gst::Element, transit: Series, (lag, ask): LagHook, link: bool) -> Option<(gst::Pad, gst::PadProbeId)> {
     let pad = jb.static_pad("sink")?;
     let epoch = Instant::now();
     // (last RTP timestamp, unwrapped high bits); None until the first video packet.
@@ -976,7 +976,9 @@ fn watch_transit(jb: &gst::Element, transit: Series, (lag, ask): LagHook) -> Opt
         let Ok(rtp) = gst_rtp::RTPBuffer::from_buffer_readable(buf) else { return gst::PadProbeReturn::Ok };
         let ts = rtp.timestamp();
         // Its own connection's video is always 96; the one connection's is the codec's.
-        let video = crate::link::route_of(rtp.payload_type() as i32) == Some(crate::link::Route::Video);
+        let pt = rtp.payload_type();
+        // Not the codec's on its own: its FEC may take 98 or 100 there (review 2026-12-03).
+        let video = if link { crate::link::route_of(pt as i32) == Some(crate::link::Route::Video) } else { pt as u32 == crate::host::VIDEO_PT };
         let mut st = state.lock().unwrap();
         let (last, wraps) = st.get_or_insert((ts, 0));
         // Packets may arrive out of order; only a big jump counts as a wrap.

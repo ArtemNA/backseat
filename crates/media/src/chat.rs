@@ -84,7 +84,7 @@ impl Link {
     }
 
     fn stop(&self) {
-        let _ = self.pipeline.set_state(gst::State::Null);
+        stop_pipeline(&self.pipeline);
     }
 
     /// Lets go of its data channels: a channel's own "on-open" handler holds the hooks that
@@ -93,6 +93,34 @@ impl Link {
     fn forget(&self) {
         self.chat.lock().unwrap().take();
         self.files.lock().unwrap().take();
+    }
+}
+
+/// How long a link's pipeline is waited for to stop (`stop_pipeline`).
+const STOP_WAIT: Duration = Duration::from_secs(3);
+
+/// Sets a link's pipeline to Null, waiting for it at most STOP_WAIT. GStreamer's dtlsenc can
+/// stop for good in PAUSED->READY while data goes on the link (KNOWLEDGE/one-connection.md;
+/// 0.3.1 too): the link made anew, the room left, the test break must not stop with it. A
+/// pipeline that did not stop in time is left to its own thread.
+/// STREAMER_DEBUG_LINK_STOP_BLOCKING: waited for as long as it takes (the spoiled variant, tests).
+fn stop_pipeline(p: &gst::Pipeline) {
+    if std::env::var_os("STREAMER_DEBUG_LINK_STOP_BLOCKING").is_some() {
+        let _ = p.set_state(gst::State::Null);
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let q = p.clone();
+    let spawned = std::thread::Builder::new().name("link-stop".into()).spawn(move || {
+        let _ = q.set_state(gst::State::Null);
+        let _ = tx.send(());
+    });
+    if spawned.is_err() {
+        let _ = p.set_state(gst::State::Null);
+        return;
+    }
+    if rx.recv_timeout(STOP_WAIT).is_err() {
+        eprintln!("chat: link pipeline {} did not stop in {} s (GStreamer); left behind", p.name(), STOP_WAIT.as_secs());
     }
 }
 
@@ -459,8 +487,12 @@ impl ChatLinks {
         static KILLED: AtomicBool = AtomicBool::new(false);
         if kill_at().is_some_and(|k| epoch().elapsed() >= k) && !KILLED.swap(true, Ordering::SeqCst) {
             eprintln!("chat: (test) every link stops dead now");
-            for l in self.links.lock().unwrap().values() {
-                l.stop();
+            // Stopped outside the `links` lock, as `stop` does: a pipeline going to Null waits
+            // for its streaming threads, and one in a data channel's handler may wait for the
+            // lock (B hung for good here once in the regression, 2026-12-03).
+            let pipelines: Vec<gst::Pipeline> = self.links.lock().unwrap().values().map(|l| l.pipeline.clone()).collect();
+            for p in pipelines {
+                stop_pipeline(&p);
             }
         }
         let mut dead = vec![];
@@ -916,14 +948,28 @@ impl ChatLinks {
                     }
                     c.out(id).send("hi", "again");
                 }
+                // Nothing came of it in 30 s (their signaling down, say): the link may be found
+                // dead or stuck again and asked anew, not left as it is for good (it carries the
+                // voice and the stream now; review 2026-12-03). The one connection only: the
+                // old link with an older version asks once, as in 0.3.1 (review round 3).
+                if let Some(c) = me.upgrade() {
+                    if current(&c) && c.unified(id) {
+                        handled.store(false, Ordering::SeqCst);
+                    }
+                }
             }
         });
     }
 
     /// Whether the link with `id` was open within RECENT_UP (STREAMER_DEBUG_LINK_RETRY_BACKOFF:
-    /// never, the old waits; the spoiled variant).
+    /// never, the old waits; the spoiled variant). Only the one connection: the old link with
+    /// an older version carries chat alone (its voice and stream have their own connections),
+    /// so it keeps 0.3.1's waits, no try after try for 300 s (user's decision 2026-12-03).
+    /// STREAMER_DEBUG_LINK_RETRY_LEGACY_FAST: the old link too (the spoiled variant, tests).
     fn recently_up(&self, id: PeerId) -> bool {
-        std::env::var_os("STREAMER_DEBUG_LINK_RETRY_BACKOFF").is_none() && self.last_up.lock().unwrap().get(&id).is_some_and(|t| t.elapsed() < RECENT_UP)
+        std::env::var_os("STREAMER_DEBUG_LINK_RETRY_BACKOFF").is_none()
+            && (self.unified(id) || std::env::var_os("STREAMER_DEBUG_LINK_RETRY_LEGACY_FAST").is_some())
+            && self.last_up.lock().unwrap().get(&id).is_some_and(|t| t.elapsed() < RECENT_UP)
     }
 
     /// Makes the link with `id` anew, as the offering side, and tells them ("hi join").

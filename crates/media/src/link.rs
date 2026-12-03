@@ -333,10 +333,13 @@ impl Peer {
         // which starts with the join, never went (the stream starts on one already up).
         // STREAMER_DEBUG_LINK_SEND_EARLY: sent at once, as before (tests).
         static EARLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // `live` read under the `now` lock: attach sets `live` before `now`, so a send that
+        // holds the old `now` sees the new connection's (not yet live) flag and drops one
+        // packet, never pushes into an unnegotiated connection (review 2026-12-03).
+        let now = self.now.lock().unwrap();
         if !self.live() && !*EARLY.get_or_init(|| std::env::var_os("STREAMER_DEBUG_LINK_SEND_EARLY").is_some()) {
             return false;
         }
-        let now = self.now.lock().unwrap();
         let Some(src) = now.as_ref().and_then(|(_, m)| m.srcs.iter().find(|(r, _)| *r == route).map(|(_, s)| s)) else { return false };
         let i = ROUTES.iter().position(|x| *x == route).unwrap_or(0);
         let r = if ssrc_per_watch() {
@@ -436,10 +439,13 @@ impl Peer {
                 gst::PadProbeReturn::Ok
             });
         }
-        *self.now.lock().unwrap() = Some((webrtc.clone(), media.clone()));
+        // Its own "live" first: with `now` first, a send between the two saw the old
+        // connection's (still true) and pushed into this one before it was negotiated (review
+        // 2026-12-03; the appsrc stops for good then).
         *self.live.lock().unwrap() = Some(crate::ice::ready(webrtc));
         *self.rtp_out.lock().unwrap() = Some(crate::ice::rtp_out(webrtc));
         self.hole.store(hole, Ordering::Relaxed);
+        *self.now.lock().unwrap() = Some((webrtc.clone(), media.clone()));
     }
 
     /// The watchdog (pitfall 1, KNOWLEDGE/one-connection.md: the pair's SRTP encoder stopped

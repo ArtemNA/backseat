@@ -1167,6 +1167,7 @@ impl Voice {
             muted: self.muted_peers.clone(),
             latency_ms: self.cfg.latency_ms,
             src: Mutex::default(),
+            closed: AtomicBool::new(false),
             recv: recv.clone(),
             times: Mutex::default(),
             log: Mutex::default(),
@@ -1238,6 +1239,9 @@ impl Voice {
         }
         if let Some((peer, vin)) = &p.linked {
             peer.clear_receiver(&(vin.clone() as Arc<dyn crate::link::Receiver>));
+            // No chain after this; one being built now is waited for (it is in `recv` then).
+            vin.closed.store(true, Ordering::SeqCst);
+            drop(vin.src.lock().unwrap());
         }
         for e in &p.send {
             let _ = e.set_state(gst::State::Null);
@@ -1554,6 +1558,8 @@ struct VoiceIn {
     muted: Arc<Mutex<std::collections::HashSet<PeerId>>>,
     latency_ms: u32,
     src: Mutex<Option<gst_app::AppSrc>>,
+    /// Set by `remove_peer` (`close`): no chain is built after.
+    closed: AtomicBool,
     recv: Arc<Mutex<Option<(Vec<gst::Element>, gst::Pad)>>>,
     times: Mutex<crate::link::SoundTimes>,
     /// STREAMER_DEBUG_VOICE_IN_LOG: (since, packets, first RTP time, first number, most behind ns).
@@ -1578,6 +1584,13 @@ impl crate::link::Receiver for VoiceIn {
         let src = match known {
             Some(s) => s,
             None => {
+                // Built under the lock, and not once `close`d: a first packet taken while
+                // `remove_peer` ran built a chain nobody removed, and its names (vwait-N) then
+                // kept every later chain for that member from playing (review 2026-12-03).
+                let mut slot = self.src.lock().unwrap();
+                if self.closed.load(Ordering::SeqCst) || slot.is_some() {
+                    return;
+                }
                 let (Some(p), Some(caps)) = (self.pipeline.upgrade(), sample.caps_owned()) else { return };
                 let src = gst_app::AppSrc::builder().name(format!("vlink-{id}")).is_live(true).format(gst::Format::Time).caps(&caps).max_bytes(1_000_000).build();
                 src.set_property_from_str("leaky-type", "downstream");
@@ -1598,7 +1611,7 @@ impl crate::link::Receiver for VoiceIn {
                     }
                 }
                 let _ = src.sync_state_with_parent();
-                *self.src.lock().unwrap() = Some(src.clone());
+                *slot = Some(src.clone());
                 src
             }
         };
@@ -1865,13 +1878,27 @@ fn second_stream(pipeline: &gst::Pipeline, depay: &gst::Element, pad: &gst::Pad,
             let _ = f.sync_state_with_parent();
             let (tx, rx) = std::sync::mpsc::channel();
             let (new, sink2) = (pad.clone(), sink.clone());
+            // Either the probe swaps, or (not run within 500 ms) the new stream is dropped and
+            // the probe, running later, does nothing: never both (both streams ended in
+            // fakesinks, review 2026-12-03).
+            let taken = Arc::new(AtomicBool::new(false));
+            let t = taken.clone();
             old.add_probe(gst::PadProbeType::IDLE, move |old, _| {
+                if t.swap(true, Ordering::SeqCst) {
+                    return gst::PadProbeReturn::Remove;
+                }
                 let _ = old.unlink(&sink2);
                 let _ = old.link(&f.static_pad("sink").unwrap());
                 let _ = tx.send(new.link(&sink2).is_ok());
                 gst::PadProbeReturn::Remove
             });
-            if rx.recv_timeout(Duration::from_millis(500)) != Ok(true) && !pad.is_linked() {
+            let linked = match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(ok) => ok,
+                // Not run yet: given up. Running now: its answer.
+                Err(_) if !taken.swap(true, Ordering::SeqCst) => false,
+                Err(_) => rx.recv().unwrap_or(false),
+            };
+            if !linked {
                 eprintln!("voice: {id}: cannot play the second stream");
                 drop_into(pad);
             }
