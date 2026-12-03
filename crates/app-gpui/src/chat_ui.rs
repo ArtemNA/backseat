@@ -1304,10 +1304,24 @@ fn size_text(b: u64) -> String {
 /// screenshot) saved as a file first, in %LOCALAPPDATA%\Backseat\pasted (it must stay on disk
 /// while others download it).
 fn pasted_files(item: &ClipboardItem) -> Vec<std::path::PathBuf> {
+    let dir = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Backseat").join("pasted"));
+    pasted_files_in(item, dir)
+}
+
+/// pasted_files, saving pictures in `dir`. Some screenshot tools put the shot on the
+/// clipboard twice, as a file and as a picture: the files win, so it is shared once.
+fn pasted_files_in(item: &ClipboardItem, dir: Option<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
     let mut out = vec![];
     for e in item.entries() {
+        if let ClipboardEntry::ExternalPaths(p) = e {
+            out.extend(p.paths().iter().filter(|p| p.is_file()).cloned());
+        }
+    }
+    if !out.is_empty() && std::env::var_os("STREAMER_DEBUG_PASTE_BOTH").is_none() {
+        return out;
+    }
+    for e in item.entries() {
         match e {
-            ClipboardEntry::ExternalPaths(p) => out.extend(p.paths().iter().filter(|p| p.is_file()).cloned()),
             ClipboardEntry::Image(img) => {
                 let ext = match img.format() {
                     ImageFormat::Png => "png",
@@ -1317,8 +1331,8 @@ fn pasted_files(item: &ClipboardItem) -> Vec<std::path::PathBuf> {
                     ImageFormat::Bmp => "bmp",
                     _ => "png",
                 };
-                let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Backseat").join("pasted")) else { continue };
-                let _ = std::fs::create_dir_all(&dir);
+                let Some(dir) = dir.as_ref() else { continue };
+                let _ = std::fs::create_dir_all(dir);
                 let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
                 let path = dir.join(format!("picture-{ms}.{ext}"));
                 if std::fs::write(&path, img.bytes()).is_ok() {
@@ -1329,4 +1343,42 @@ fn pasted_files(item: &ClipboardItem) -> Vec<std::path::PathBuf> {
         }
     }
     out
+}
+#[cfg(test)]
+mod paste_tests {
+    use super::pasted_files_in;
+    use gpui_kit::{ClipboardEntry, ClipboardItem, ExternalPaths, Image, ImageFormat};
+
+    /// A screenshot tool that puts the shot on the clipboard as a file and as a picture:
+    /// one file is shared, not the same shot twice under two names.
+    /// STREAMER_DEBUG_PASTE_BOTH (the old way) shares both and fails this.
+    #[test]
+    fn file_and_picture_of_one_shot_share_once() {
+        let dir = std::env::temp_dir().join(format!("backseat-paste-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shot = dir.join("{3DBA9178}.png");
+        std::fs::write(&shot, b"png").unwrap();
+        let item = ClipboardItem {
+            entries: vec![
+                ClipboardEntry::Image(Image::from_bytes(ImageFormat::Png, b"png".to_vec())),
+                ClipboardEntry::ExternalPaths(ExternalPaths(vec![shot.clone()].into())),
+            ],
+        };
+        let got = pasted_files_in(&item, Some(dir.join("pasted")));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, vec![shot]);
+    }
+
+    /// A picture alone (a screenshot copied as a picture only) is still saved and shared.
+    #[test]
+    fn picture_alone_is_saved() {
+        let dir = std::env::temp_dir().join(format!("backseat-paste-test-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let item = ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, b"png".to_vec()));
+        let got = pasted_files_in(&item, Some(dir.clone()));
+        let ok = got.len() == 1 && got[0].starts_with(&dir) && std::fs::read(&got[0]).ok().as_deref() == Some(&b"png"[..]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ok, "{got:?}");
+    }
 }
