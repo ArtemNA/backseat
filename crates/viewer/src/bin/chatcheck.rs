@@ -105,6 +105,10 @@ fn main() {
         eprintln!("{USAGE}");
         std::process::exit(2);
     };
+    let started = Instant::now();
+    // Tests only: STREAMER_DEBUG_NET_BLACKOUT and the like put this member's one connections
+    // through the test relay (none when nothing is asked: `Impairment::active`).
+    media::netsim::set_link_impairment(media::netsim::Impairment::default());
     let (s, _events) = match Session::join(&server, &room, &name) {
         Ok(x) => x,
         Err(e) => {
@@ -183,7 +187,12 @@ fn main() {
                     Ok(w) => {
                         std::thread::sleep(Duration::from_secs(1));
                         let f0 = w.viewer.stats.frames.load(std::sync::atomic::Ordering::Relaxed);
-                        std::thread::sleep(Duration::from_secs(on.saturating_sub(1).max(1)));
+                        // Frames so far each second (a break of the pair's connection shows here).
+                        let until = Instant::now() + Duration::from_secs(on.saturating_sub(1).max(1));
+                        while Instant::now() < until {
+                            std::thread::sleep(Duration::from_secs(1).min(until.saturating_duration_since(Instant::now())));
+                            println!("watch {k} at {} s frames {} link {}", started.elapsed().as_secs(), w.viewer.stats.frames.load(std::sync::atomic::Ordering::Relaxed) - f0, w.viewer.on_link());
+                        }
                         let f1 = w.viewer.stats.frames.load(std::sync::atomic::Ordering::Relaxed);
                         println!("cycle {k} frames {} in {} s, over the one connection {}", f1 - f0, on.saturating_sub(1).max(1), w.viewer.on_link());
                     }
@@ -200,10 +209,19 @@ fn main() {
         let cfg = media::voice::VoiceConfig { ice, test_tone: Some(voice_tone.unwrap_or(500.0)), silent: true, ..Default::default() };
         std::thread::spawn(move || {
             if voice_cycles == 0 {
-                if let Err(e) = s.join_voice(cfg) {
-                    println!("voice: cannot join: {e}");
+                let v = match s.join_voice(cfg) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        println!("voice: cannot join: {e}");
+                        return;
+                    }
+                };
+                // Each second: each peer's loudest of the last moments, and whether linked.
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                    let heard: Vec<String> = v.peer_db().iter().map(|(id, db)| format!("{id}:{db:.0}:{}", v.is_linked(*id))).collect();
+                    println!("voice at {} s heard [{}]", started.elapsed().as_secs(), heard.join(" "));
                 }
-                return;
             }
             std::thread::sleep(Duration::from_secs(4));
             for k in 1..=voice_cycles {

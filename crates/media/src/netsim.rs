@@ -25,7 +25,11 @@ pub fn set_link_impairment(imp: Impairment) {
 
 /// A relay for a one connection just being made, when tests asked for one.
 pub fn link_relay_new() -> Option<Arc<LossRelay>> {
-    let r = LossRelay::start(*LINK_IMPAIR.get()?);
+    // Holds and blackouts count from the first one connection's relay: a link made anew after
+    // a blackout is still in it until it ends, as a network that stopped would be.
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let imp = *LINK_IMPAIR.get()?;
+    let r = LossRelay::start_at(imp, *T0.get_or_init(Instant::now));
     *LINK_RELAY.lock().unwrap() = Some(r.clone());
     let w = Arc::downgrade(&r);
     let _ = std::thread::Builder::new().name("link-relay-log".into()).spawn(move || loop {
@@ -153,6 +157,11 @@ fn is_rtp(b: &[u8]) -> bool {
 
 impl LossRelay {
     pub fn start(imp: Impairment) -> Arc<Self> {
+        Self::start_at(imp, Instant::now())
+    }
+
+    /// As start, with holds and blackouts counted from 	0.
+    pub fn start_at(imp: Impairment, t0: Instant) -> Arc<Self> {
         let open = || {
             let s = UdpSocket::bind("0.0.0.0:0").expect("relay socket");
             s.set_read_timeout(Some(Duration::from_millis(100))).ok();
@@ -170,7 +179,7 @@ impl LossRelay {
             forwarded: AtomicU64::new(0),
             overflow: AtomicU64::new(0),
             max_queue_us: AtomicU64::new(0),
-            started: Instant::now(),
+            started: t0,
             held_h2v: Mutex::new(VecDeque::new()),
             held_v2h: Mutex::new(VecDeque::new()),
         });
@@ -407,6 +416,48 @@ fn local_ip_towards(remote: IpAddr) -> IpAddr {
         .and_then(|s| s.local_addr())
         .map(|a| a.ip())
         .unwrap_or(remote)
+}
+
+/// Tests only: STREAMER_DEBUG_NET_BLACKOUT_ALL="START SECS[;...]": every connection of this
+/// process (`webrtc`) sends and gets nothing (RTP, RTCP, STUN, DTLS) in those windows, counted
+/// from the first connection made: a network that stops for all of them, as the test relay
+/// does for the one connection only. Call it on each webrtcbin as it is made.
+pub fn dark_all(webrtc: &gst::Element) {
+    use gst::prelude::*;
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let Some(windows) = std::env::var("STREAMER_DEBUG_NET_BLACKOUT_ALL").ok().and_then(|v| {
+        let w: Vec<(Duration, Duration)> = v
+            .split(';')
+            .filter_map(|w| {
+                let mut it = w.split_whitespace().filter_map(|x| x.parse::<f64>().ok());
+                let (a, b) = (it.next()?, it.next()?);
+                Some((Duration::from_secs_f64(a), Duration::from_secs_f64(a + b)))
+            })
+            .collect();
+        (!w.is_empty()).then_some(w)
+    }) else {
+        return;
+    };
+    let t0 = *T0.get_or_init(Instant::now);
+    let windows = Arc::new(windows);
+    let Some(bin) = webrtc.downcast_ref::<gst::Bin>() else { return };
+    bin.connect_deep_element_added(move |_, _, e| {
+        let pad = match e.factory().map(|f| f.name()) {
+            Some(n) if n == "nicesink" => e.static_pad("sink"),
+            Some(n) if n == "nicesrc" => e.static_pad("src"),
+            _ => None,
+        };
+        let Some(pad) = pad else { return };
+        let w = windows.clone();
+        pad.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST, move |_, _| {
+            let t = t0.elapsed();
+            if w.iter().any(|(a, b)| (*a..*b).contains(&t)) {
+                gst::PadProbeReturn::Drop
+            } else {
+                gst::PadProbeReturn::Ok
+            }
+        });
+    });
 }
 
 /// Tests only: drops `pct` % of the RTP packets `webrtc` sends, at its socket (after RED and

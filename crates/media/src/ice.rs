@@ -112,6 +112,26 @@ pub fn live(webrtc: &gst::Element) -> Arc<AtomicBool> {
     live
 }
 
+/// Whether the connection can carry media right now: its peer connection state (ICE and DTLS)
+/// Connected; cleared on Disconnected, Failed or Closed. ICE alone connects before DTLS is
+/// done (and, in the tests' blackout, while DTLS cannot get through): what was sent then
+/// waited and came all at once later (16 s of voice in one second after a link was made anew).
+/// STREAMER_DEBUG_LINK_LIVE_ON_ICE: `live` (ICE alone), as before (the spoiled variant).
+pub fn ready(webrtc: &gst::Element) -> Arc<AtomicBool> {
+    if std::env::var_os("STREAMER_DEBUG_LINK_LIVE_ON_ICE").is_some() {
+        return live(webrtc);
+    }
+    use gst_webrtc::WebRTCPeerConnectionState as Pc;
+    let ready = Arc::new(AtomicBool::new(false));
+    let r = ready.clone();
+    webrtc.connect_notify(Some("connection-state"), move |w, _| match w.property::<Pc>("connection-state") {
+        Pc::Connected => r.store(true, Ordering::SeqCst),
+        Pc::Disconnected | Pc::Failed | Pc::Closed => r.store(false, Ordering::SeqCst),
+        _ => {}
+    });
+    ready
+}
+
 /// An SDP as sent to the other side. Tests only: STREAMER_DEBUG_ICE_NO_CANDIDATES: without
 /// its candidates (gathered before the description was made, they go inside it, not only
 /// one by one), so the connection fails as between two NATs that block each other.

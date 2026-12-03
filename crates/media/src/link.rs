@@ -424,7 +424,7 @@ impl Peer {
             });
         }
         *self.now.lock().unwrap() = Some((webrtc.clone(), media.clone()));
-        *self.live.lock().unwrap() = Some(crate::ice::live(webrtc));
+        *self.live.lock().unwrap() = Some(crate::ice::ready(webrtc));
         self.hole.store(hole, Ordering::Relaxed);
     }
 

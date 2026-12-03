@@ -36,6 +36,8 @@ const DEAD_AFTER: Duration = Duration::from_secs(6);
 const AGAIN_AFTER: Duration = Duration::from_secs(3);
 /// A link whose chat channel is not open by then failed.
 const OPEN_WITHIN: Duration = Duration::from_secs(20);
+/// A link open this lately is tried again without waits when it breaks (`failed`).
+const RECENT_UP: Duration = Duration::from_secs(300);
 /// What a keepalive is, on the chat channel (application messages never take this form).
 const KA: &str = "ka";
 
@@ -169,6 +171,11 @@ pub struct ChatLinks {
     me_weak: std::sync::OnceLock<Weak<ChatLinks>>,
     /// Links with a member in a row that did not open (reset when one was up): `retry_wait`.
     tries: Mutex<HashMap<PeerId, u32>>,
+    /// When the link with a member was last seen open (each keepalive round): `recently_up`.
+    last_up: Mutex<HashMap<PeerId, Instant>>,
+    /// Members whose link `reconnect` is making anew (between taking the old one out and
+    /// putting the new one in): their "hi" makes no link of its own meanwhile.
+    remaking: Mutex<std::collections::HashSet<PeerId>>,
 }
 
 /// Tests only: STREAMER_DEBUG_CHAT_KILL_AT=<s>: that many seconds after the links started,
@@ -193,7 +200,7 @@ fn no_reconnect() -> bool {
 impl ChatLinks {
     pub fn new(me: PeerId, ice: IceConfig, puncher: Arc<Puncher>, out: impl Fn(PeerId) -> Arc<dyn Outbox> + Send + Sync + 'static) -> Arc<Self> {
         let _ = epoch();
-        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), kinds: Mutex::default(), told: Mutex::default(), peers: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), on_data: Arc::default(), stopped: AtomicBool::new(false), me_weak: Default::default(), tries: Mutex::default() });
+        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), kinds: Mutex::default(), told: Mutex::default(), peers: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), on_data: Arc::default(), stopped: AtomicBool::new(false), me_weak: Default::default(), tries: Mutex::default(), last_up: Mutex::default(), remaking: Mutex::default() });
         let _ = c.me_weak.set(Arc::downgrade(&c));
         // The other side started punching for our link (its failure came first): join in.
         let weak = Arc::downgrade(&c);
@@ -473,9 +480,10 @@ impl ChatLinks {
         // link broke after being up: one that came back later waited up to 5 minutes, review
         // 2026-12-02).
         if !up.is_empty() {
-            let mut t = self.tries.lock().unwrap();
+            let (mut t, mut u) = (self.tries.lock().unwrap(), self.last_up.lock().unwrap());
             for id in up {
                 t.remove(&id);
+                u.insert(id, Instant::now());
             }
         }
         for (id, w) in dead {
@@ -543,7 +551,14 @@ impl ChatLinks {
                             self.reconnect(from);
                         }
                     }
+                    // Ours is being made anew right now (`reconnect`, on another thread: the old
+                    // one is stopping): that one offers. A link made here too offered twice; the
+                    // other side took both offers on one link ("no sink pad for m-line 0").
+                    _ if !has && self.remaking.lock().unwrap().contains(&from) && std::env::var_os("STREAMER_DEBUG_LINK_REMAKE_UNGUARDED").is_none() => {
+                        eprintln!("chat: {from} said hi ({payload}) while the link is made anew; that one goes on");
+                    }
                     _ if !has => {
+                        eprintln!("chat: {from} said hi ({payload}); no link with them: making one");
                         // Our answer first, so it reaches them before our offer does.
                         self.out(from).send("hi", "");
                         self.connect(from);
@@ -639,6 +654,7 @@ impl ChatLinks {
         let unified = self.unified(id);
         let pipeline = gst::Pipeline::with_name(&format!("{}-{id}", if unified { "link" } else { "chat" }));
         let webrtc = gst::ElementFactory::make("webrtcbin").build().map_err(|e| format!("webrtcbin: {e}"))?;
+        crate::netsim::dark_all(&webrtc);
         webrtc.set_property_from_str("bundle-policy", "max-bundle");
         let mut ice = self.ice.clone();
         // A hole is good for a moment only (the NAT drops it when nothing uses it).
@@ -781,7 +797,12 @@ impl ChatLinks {
                 *n = if was_up { 0 } else { *n + 1 };
                 *n
             };
-            let wait = retry_wait(tries);
+            // A link that was open lately (a call or a stream may be on it) is tried again at once,
+            // each try bounded by OPEN_WITHIN: with the waits meant for links that never opened,
+            // the pair came back up to ~45 s after its network did (O4 break gate), while 0.3.1's
+            // stream came back at once.
+            let recent = c.recently_up(id);
+            let wait = if recent { Duration::ZERO } else { retry_wait(tries) };
             if !wait.is_zero() {
                 eprintln!("chat: link with {id} did not open {tries} times in a row; next try in {} s", wait.as_secs());
                 drop(c);
@@ -798,7 +819,12 @@ impl ChatLinks {
             let punch = !was_up && std::env::var_os("STREAMER_DEBUG_PUNCH_OFF").is_none();
             if punch {
                 // One chat punch a minute in the whole process (see CHAT_PUNCHED).
-                if std::env::var_os("STREAMER_DEBUG_CHAT_PUNCH_ANY").is_none() {
+                // The one-a-minute rule is for background links; one lately open punches now
+                // (and counts as the minute's punch).
+                if recent {
+                    *CHAT_PUNCHED.lock().unwrap() = Some(Instant::now());
+                    drop(c);
+                } else if std::env::var_os("STREAMER_DEBUG_CHAT_PUNCH_ANY").is_none() {
                     drop(c);
                     loop {
                         let w = chat_punch_wait(Instant::now(), &mut CHAT_PUNCHED.lock().unwrap(), CHAT_PUNCH_EVERY);
@@ -848,9 +874,21 @@ impl ChatLinks {
             } else {
                 // Ours broke and theirs may not have noticed: ask them, and listen for their
                 // new offer. Asked again if nothing comes (their "again" rule: once per 3 s).
-                c.out(id).send("hi", "again");
+                // Tests only: STREAMER_DEBUG_LINK_AGAIN_DELAY_MS: asked that much later (their
+                // own remake comes first, so this "again" falls into it; see `reconnect`).
+                if let Some(ms) = std::env::var("STREAMER_DEBUG_LINK_AGAIN_DELAY_MS").ok().and_then(|v| v.parse().ok()) {
+                    drop(c);
+                    std::thread::sleep(Duration::from_millis(ms));
+                    let Some(c2) = me.upgrade() else { return };
+                    if !current(&c2) {
+                        return;
+                    }
+                    c2.out(id).send("hi", "again");
+                } else {
+                    c.out(id).send("hi", "again");
+                    drop(c);
+                }
                 let started = Instant::now();
-                drop(c);
                 while started.elapsed() < Duration::from_secs(30) {
                     std::thread::sleep(Duration::from_secs(4));
                     let Some(c) = me.upgrade() else { return };
@@ -863,15 +901,30 @@ impl ChatLinks {
         });
     }
 
+    /// Whether the link with `id` was open within RECENT_UP (STREAMER_DEBUG_LINK_RETRY_BACKOFF:
+    /// never, the old waits; the spoiled variant).
+    fn recently_up(&self, id: PeerId) -> bool {
+        std::env::var_os("STREAMER_DEBUG_LINK_RETRY_BACKOFF").is_none() && self.last_up.lock().unwrap().get(&id).is_some_and(|t| t.elapsed() < RECENT_UP)
+    }
+
     /// Makes the link with `id` anew, as the offering side, and tells them ("hi join").
     fn reconnect(&self, id: PeerId) {
         if self.stopped.load(Ordering::SeqCst) {
             return;
         }
         eprintln!("chat: making the link with {id} anew");
+        self.remaking.lock().unwrap().insert(id);
         self.remove(id);
+        // Tests only: STREAMER_DEBUG_LINK_REMAKE_GAP_MS: a longer wait between the old link gone
+        // and the new one made (stopping the old one takes this long at times), so a "hi" from
+        // them falls into it (with STREAMER_DEBUG_LINK_REMAKE_UNGUARDED, the spoiled variant:
+        // that "hi" makes a link of its own, as before).
+        if let Some(ms) = std::env::var("STREAMER_DEBUG_LINK_REMAKE_GAP_MS").ok().and_then(|v| v.parse().ok()) {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
         self.out(id).send("hi", "join");
         self.connect(id);
+        self.remaking.lock().unwrap().remove(&id);
     }
 
     /// Closes the link with `id` (they left, or it is made anew).

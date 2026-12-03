@@ -973,6 +973,7 @@ impl Voice {
             return Ok(());
         }
         let webrtc = gst::ElementFactory::make("webrtcbin").name(format!("voice-{id}")).build().map_err(|e| e.to_string())?;
+        crate::netsim::dark_all(&webrtc);
         webrtc.set_property_from_str("bundle-policy", "max-bundle");
         webrtc.set_property("latency", self.cfg.latency_ms);
         crate::fec::copies(&webrtc);
@@ -1151,6 +1152,7 @@ impl Voice {
             src: Mutex::default(),
             recv: recv.clone(),
             times: Mutex::default(),
+            log: Mutex::default(),
         });
         peer.set_receiver(crate::link::Route::Voice, vin.clone() as Arc<dyn crate::link::Receiver>);
         let (queue, pay, hold_q) = send_chain()?;
@@ -1537,6 +1539,8 @@ struct VoiceIn {
     src: Mutex<Option<gst_app::AppSrc>>,
     recv: Arc<Mutex<Option<(Vec<gst::Element>, gst::Pad)>>>,
     times: Mutex<crate::link::SoundTimes>,
+    /// STREAMER_DEBUG_VOICE_IN_LOG: (since, packets, first RTP time, first number, most behind ns).
+    log: Mutex<Option<(Instant, u32, u32, u16, i64)>>,
 }
 
 impl crate::link::Receiver for VoiceIn {
@@ -1581,11 +1585,26 @@ impl crate::link::Receiver for VoiceIn {
                 src
             }
         };
-        let ts = sample.buffer().and_then(|b| gst_rtp::RTPBuffer::from_buffer_readable(b).ok().map(|r| r.timestamp()));
+        let rtp = sample.buffer().and_then(|b| gst_rtp::RTPBuffer::from_buffer_readable(b).ok().map(|r| (r.timestamp(), r.seq())));
+        let ts = rtp.map(|(t, _)| t);
         let pts = match (ts, src.current_running_time()) {
             (Some(ts), Some(now)) => Some(self.times.lock().unwrap().pts(ts, RATE, now)),
             _ => None,
         };
+        // Tests only: STREAMER_DEBUG_VOICE_IN_LOG: each second, packets in, their RTP time and
+        // numbers' steps, and how far behind now they are timed.
+        if std::env::var_os("STREAMER_DEBUG_VOICE_IN_LOG").is_some() {
+            if let (Some((ts, seq)), Some(pts), Some(now)) = (rtp, pts, src.current_running_time()) {
+                let mut l = self.log.lock().unwrap();
+                let (at, n, t0, s0, behind) = l.get_or_insert((Instant::now(), 0, ts, seq, 0));
+                *n += 1;
+                *behind = (*behind).max(now.nseconds() as i64 - pts.nseconds() as i64);
+                if at.elapsed() >= Duration::from_secs(1) {
+                    eprintln!("voice in {id}: {n} packets, rtp time +{} ms, numbers +{}, timed up to {} ms behind now", ts.wrapping_sub(*t0) / 48, seq.wrapping_sub(*s0), *behind / 1_000_000);
+                    *l = None;
+                }
+            }
+        }
         let _ = crate::link::push_at(&src, sample, pts);
     }
 }

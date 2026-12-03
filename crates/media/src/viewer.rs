@@ -375,6 +375,7 @@ impl Viewer {
                 pipeline: pipeline.downgrade(),
                 pad_added: pad_added.clone(),
                 srcs: Mutex::default(),
+                from: Mutex::default(),
                 times: Mutex::default(),
                 smooth: Mutex::default(),
                 adopt: Box::new(move |jb: &gst::Element| {
@@ -399,6 +400,7 @@ impl Viewer {
             }
         });
         let webrtc = gst::ElementFactory::make("webrtcbin").build().map_err(|e| e.to_string())?;
+        crate::netsim::dark_all(&webrtc);
         setup(&webrtc, &cfg.ice);
         pipeline.add(&webrtc).unwrap();
 
@@ -663,6 +665,7 @@ impl Viewer {
         ice.pinned = Some(hole);
         let ice = &ice;
         let new = gst::ElementFactory::make("webrtcbin").build().map_err(|e| e.to_string())?;
+        crate::netsim::dark_all(&new);
         (self.setup)(&new, ice);
         self.pipeline.add(&new).map_err(|e| e.to_string())?;
         let old = {
@@ -849,7 +852,12 @@ type PadAdded = Arc<dyn Fn(&gst::Pad, Option<gst::Caps>) + Send + Sync>;
 struct LinkIn {
     pipeline: gst::glib::WeakRef<gst::Pipeline>,
     pad_added: PadAdded,
-    srcs: Mutex<std::collections::HashMap<u64, gst_app::AppSrc>>,
+    /// One appsrc per route for the watch's life: a link made anew (its streams numbered anew)
+    /// feeds the same one, else a second branch was built beside the first (the sound's failed:
+    /// "Failed to add elements", and the stream went on without sound).
+    srcs: Mutex<std::collections::HashMap<crate::link::Route, gst_app::AppSrc>>,
+    /// The stream each route last came from (a new one: the link was made anew).
+    from: Mutex<std::collections::HashMap<crate::link::Route, u64>>,
     /// Each stream's last RTP time and the time its first packet came: the packets of one
     /// frame share it, as out of a jitter buffer (by arrival each, a decoder gave the frame
     /// another time than it got, and the latency to the screen found no match: NaN).
@@ -888,11 +896,19 @@ impl crate::link::Receiver for LinkIn {
         if route == crate::link::Route::Voice {
             return;
         }
-        let known = self.srcs.lock().unwrap().get(&stream).cloned();
+        // STREAMER_DEBUG_LINK_IN_PER_STREAM: an appsrc per stream, as before (the spoiled variant).
+        let per_stream = std::env::var_os("STREAMER_DEBUG_LINK_IN_PER_STREAM").is_some();
+        let known = self.srcs.lock().unwrap().get(&route).cloned().filter(|s| !per_stream || s.name() == format!("link-in-{stream}"));
         let src = match known {
-            Some(s) => s,
+            Some(s) => {
+                if self.from.lock().unwrap().insert(route, stream).is_some_and(|was| was != stream) {
+                    eprintln!("viewer: {route:?} goes on from stream {stream} over the one connection made anew");
+                }
+                s
+            }
             None => {
                 let (Some(pipeline), Some(caps)) = (self.pipeline.upgrade(), sample.caps_owned()) else { return };
+                self.from.lock().unwrap().insert(route, stream);
                 let src = gst_app::AppSrc::builder()
                     .name(format!("link-in-{stream}"))
                     .is_live(true)
@@ -922,7 +938,7 @@ impl crate::link::Receiver for LinkIn {
                 // its first buffer, which a live source in PAUSED never gives (synced to the
                 // pipeline, it stood there).
                 let _ = src.set_state(gst::State::Playing);
-                self.srcs.lock().unwrap().insert(stream, src.clone());
+                self.srcs.lock().unwrap().insert(route, src.clone());
                 src
             }
         };
