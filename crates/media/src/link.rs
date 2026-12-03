@@ -235,6 +235,16 @@ pub struct Peer {
     /// The connection's jitter buffers and their routes: each watch sets up those there
     /// already (`set_receiver`), not only those made for it.
     jbs: Mutex<Vec<(Route, gst::glib::WeakRef<gst::Element>)>>,
+    /// When media was last taken in by the current connection (`ms`): the watchdog's half.
+    pushed: AtomicU64,
+    /// When an RTP or RTCP packet last left the current connection's socket (`crate::ice::rtp_out`).
+    rtp_out: Mutex<Option<Arc<AtomicU64>>>,
+}
+
+/// Milliseconds since the first call: one clock for `Peer::pushed` and `crate::ice::rtp_out`.
+pub(crate) fn ms() -> u64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
 /// One route's packets as one RTP source for the pair's whole connection: each watch's
@@ -337,6 +347,9 @@ impl Peer {
                 None => push(src, sample),
             }
         };
+        if r.is_ok() {
+            self.pushed.store(ms(), Ordering::Relaxed);
+        }
         // The first packet of each route, and each failure while it goes on, said once.
         if !self.sent[i].swap(true, Ordering::Relaxed) || (r.is_err() && !self.failed[i].swap(true, Ordering::Relaxed)) {
             eprintln!("link: {route:?} sent ({:?}, caps {:?})", r, sample.caps().map(|c| c.to_string()));
@@ -425,7 +438,22 @@ impl Peer {
         }
         *self.now.lock().unwrap() = Some((webrtc.clone(), media.clone()));
         *self.live.lock().unwrap() = Some(crate::ice::ready(webrtc));
+        *self.rtp_out.lock().unwrap() = Some(crate::ice::rtp_out(webrtc));
         self.hole.store(hole, Ordering::Relaxed);
+    }
+
+    /// The watchdog (pitfall 1, KNOWLEDGE/one-connection.md: the pair's SRTP encoder stopped
+    /// and nothing went out in that direction, voice included, while the data channels went
+    /// on): the connection is live, media went into it within the last second, yet no RTP or
+    /// RTCP left its socket for `after`. The link is then made anew.
+    pub fn stuck(&self, after: Duration) -> bool {
+        if !self.live() || crate::netsim::dark_within(after) {
+            return false;
+        }
+        let now = ms();
+        let pushed = self.pushed.load(Ordering::Relaxed);
+        let Some(out) = self.rtp_out.lock().unwrap().as_ref().map(|o| o.load(Ordering::Relaxed)) else { return false };
+        pushed > 0 && now.saturating_sub(pushed) < 1000 && now.saturating_sub(out) >= after.as_millis() as u64
     }
 
     /// The connection `webrtc` closed: nothing goes to it any more (unless a newer one is in).

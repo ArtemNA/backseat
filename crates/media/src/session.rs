@@ -65,6 +65,48 @@ fn voice_link_wait() -> Duration {
     Duration::from_secs(std::env::var("STREAMER_TEST_VOICE_LINK_WAIT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(5))
 }
 
+/// The offering side's voice with `id` went its own way (the pair's one connection was not up
+/// in time: a punch it took longer for, or it was being made anew). Once the one connection
+/// has been up for 2 s in a row, the voice moves onto it and says "via" (the other side
+/// follows, as at the start): one connection and one punch for the pair again. Checked once a
+/// second while the voice with `id` is on its own connection. STREAMER_DEBUG_VOICE_NO_MOVE:
+/// it stays (as in step 3).
+fn voice_move_later(chat: Arc<crate::chat::ChatLinks>, voice: std::sync::Weak<Voice>, id: PeerId, out: Arc<dyn Outbox>, events: mpsc::Sender<Event>) {
+    if std::env::var_os("STREAMER_DEBUG_VOICE_NO_MOVE").is_some() {
+        return;
+    }
+    let chat = Arc::downgrade(&chat);
+    std::thread::spawn(move || {
+        let mut up_since: Option<Instant> = None;
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let (Some(v), Some(c)) = (voice.upgrade(), chat.upgrade()) else { return };
+            if !v.has(id) || v.is_linked(id) {
+                return;
+            }
+            let Some(p) = c.peer(id) else { return };
+            // Live: ICE and DTLS (what goes in before DTLS waits and comes at once, O4).
+            if !p.live() {
+                up_since = None;
+                continue;
+            }
+            let since = *up_since.get_or_insert_with(Instant::now);
+            if since.elapsed() < Duration::from_secs(2) {
+                continue;
+            }
+            eprintln!("voice: the one connection with {id} is up now; the voice moves onto it");
+            v.remove_peer(id);
+            match v.add_peer_linked(id, out.clone(), p, true) {
+                Ok(()) => out.send("via", ""),
+                Err(e) => {
+                    let _ = events.send(Event::Error(format!("voice with {id}: {e}")));
+                }
+            }
+            return;
+        }
+    });
+}
+
 fn debug_voice_signal() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("STREAMER_DEBUG_VOICE_SIGNAL").is_some())
@@ -985,7 +1027,7 @@ impl Session {
         }
         let Some(voice) = self.voice() else { return };
         let decide = move || {
-            let peer = chat.and_then(|c| {
+            let peer = chat.clone().and_then(|c| {
                 let t = Instant::now();
                 let wait = voice_link_wait();
                 while t.elapsed() < wait && (!c.settled(id) || c.peer(id).is_some_and(|p| !p.up())) {
@@ -1003,12 +1045,17 @@ impl Session {
             if voice.has(id) {
                 return;
             }
+            let own = peer.is_none();
             let r = match peer {
                 Some(p) => voice.add_peer_linked(id, out.clone(), p, true).map(|_| out.send("via", "")),
-                None => voice.add_peer(id, out, true),
+                None => voice.add_peer(id, out.clone(), true),
             };
             if let Err(e) = r {
                 let _ = events.send(Event::Error(format!("voice with {id}: {e}")));
+            } else if own {
+                if let Some(c) = chat {
+                    voice_move_later(c, Arc::downgrade(&voice), id, out, events);
+                }
             }
         };
         // At once when nothing is to wait for (no one connection, or it is up).

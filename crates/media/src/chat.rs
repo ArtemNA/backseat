@@ -32,6 +32,14 @@ pub type PeerId = u64;
 const KEEPALIVE: Duration = Duration::from_secs(2);
 /// An open link that heard nothing for this long is taken as broken.
 const DEAD_AFTER: Duration = Duration::from_secs(6);
+/// The one connection's watchdog (`link::Peer::stuck`): media went in, nothing left this long.
+const STUCK_AFTER: Duration = Duration::from_secs(5);
+
+/// STREAMER_DEBUG_LINK_NO_WATCHDOG: no watchdog (the spoiled variant).
+fn watchdog_on() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*OFF.get_or_init(|| std::env::var_os("STREAMER_DEBUG_LINK_NO_WATCHDOG").is_some())
+}
 /// A link is not made again sooner than this after it was made (two "again"s crossing).
 const AGAIN_AFTER: Duration = Duration::from_secs(3);
 /// A link whose chat channel is not open by then failed.
@@ -452,6 +460,7 @@ impl ChatLinks {
             }
         }
         let mut dead = vec![];
+        let mut stuck = vec![];
         let mut up = vec![];
         {
             let links = self.links.lock().unwrap();
@@ -473,8 +482,14 @@ impl ChatLinks {
                 }
                 if l.heard.lock().unwrap().elapsed() >= DEAD_AFTER && !l.handled.load(Ordering::SeqCst) {
                     dead.push((*id, l.webrtc.clone()));
+                } else if !l.handled.load(Ordering::SeqCst) && watchdog_on() && self.peers.lock().unwrap().get(id).is_some_and(|p| p.webrtc().as_ref() == Some(&l.webrtc) && p.stuck(STUCK_AFTER)) {
+                    stuck.push((*id, l.webrtc.clone()));
                 }
             }
+        }
+        for (id, w) in stuck {
+            eprintln!("chat: media to {id} went in but nothing left for {} s (the data channels go on); the link is made anew", STUCK_AFTER.as_secs());
+            self.failed(id, w, true);
         }
         // A link that opened starts the count of failed tries over (it was reset only when a
         // link broke after being up: one that came back later waited up to 5 minutes, review

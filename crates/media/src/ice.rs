@@ -132,6 +132,61 @@ pub fn ready(webrtc: &gst::Element) -> Arc<AtomicBool> {
     ready
 }
 
+/// When (`crate::link::ms`) an RTP or RTCP packet last left `webrtc`'s socket (first byte
+/// 128..=191; STUN and DTLS start lower), starting at now. For the watchdog
+/// (`link::Peer::stuck`). Tests only: STREAMER_DEBUG_LINK_RTP_DEAD_AT=SECS: from SECS after the
+/// first connection watched, that connection sends no RTP or RTCP any more (as with pitfall 1,
+/// a stopped SRTP encoder: DTLS and the data channels go on); connections made after it send.
+pub fn rtp_out(webrtc: &gst::Element) -> Arc<std::sync::atomic::AtomicU64> {
+    use std::sync::atomic::AtomicU64;
+    static FIRST: AtomicBool = AtomicBool::new(true);
+    let last = Arc::new(AtomicU64::new(crate::link::ms()));
+    let dead_at = std::env::var("STREAMER_DEBUG_LINK_RTP_DEAD_AT").ok().and_then(|v| v.parse::<u64>().ok()).filter(|_| FIRST.swap(false, Ordering::SeqCst)).map(|s| crate::link::ms() + s * 1000);
+    if dead_at.is_some() {
+        eprintln!("link: (test) this connection's RTP and RTCP stop going out in {} s", std::env::var("STREAMER_DEBUG_LINK_RTP_DEAD_AT").unwrap_or_default());
+    }
+    let watch = {
+        let last = last.clone();
+        move |e: &gst::Element| {
+            if e.factory().is_none_or(|f| f.name() != "nicesink") {
+                return;
+            }
+            let Some(pad) = e.static_pad("sink") else { return };
+            let last = last.clone();
+            let told = Arc::new(AtomicBool::new(false));
+            pad.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST, move |_, info| {
+                let is_rtp = |b: &gst::BufferRef| {
+                    let mut x = [0u8; 1];
+                    b.copy_to_slice(0, &mut x).is_ok() && (128..=191).contains(&x[0])
+                };
+                let rtp = match &info.data {
+                    Some(gst::PadProbeData::Buffer(b)) => is_rtp(b),
+                    Some(gst::PadProbeData::BufferList(l)) => l.iter().any(is_rtp),
+                    _ => false,
+                };
+                if !rtp {
+                    return gst::PadProbeReturn::Ok;
+                }
+                if dead_at.is_some_and(|d| crate::link::ms() >= d) {
+                    if !told.swap(true, Ordering::SeqCst) {
+                        eprintln!("link: (test) RTP and RTCP stop going out now");
+                    }
+                    return gst::PadProbeReturn::Drop;
+                }
+                last.store(crate::link::ms(), Ordering::Relaxed);
+                gst::PadProbeReturn::Ok
+            });
+        }
+    };
+    if let Some(bin) = webrtc.downcast_ref::<gst::Bin>() {
+        for e in bin.iterate_recurse().into_iter().flatten() {
+            watch(&e);
+        }
+        bin.connect_deep_element_added(move |_, _, e| watch(e));
+    }
+    last
+}
+
 /// An SDP as sent to the other side. Tests only: STREAMER_DEBUG_ICE_NO_CANDIDATES: without
 /// its candidates (gathered before the description was made, they go inside it, not only
 /// one by one), so the connection fails as between two NATs that block each other.

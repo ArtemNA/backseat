@@ -422,6 +422,17 @@ fn local_ip_towards(remote: IpAddr) -> IpAddr {
 /// process (`webrtc`) sends and gets nothing (RTP, RTCP, STUN, DTLS) in those windows, counted
 /// from the first connection made: a network that stops for all of them, as the test relay
 /// does for the one connection only. Call it on each webrtcbin as it is made.
+/// When (`crate::link::ms`, 0: never) `dark_all` last dropped a packet.
+static DARK_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Tests only: `dark_all` dropped a packet within `d` (it drops at the socket, before the
+/// watchdog sees a packet leave; on a real network they leave and are lost on the way, so the
+/// watchdog keeps out of it).
+pub fn dark_within(d: Duration) -> bool {
+    let last = DARK_LAST.load(std::sync::atomic::Ordering::Relaxed);
+    last > 0 && crate::link::ms().saturating_sub(last) < d.as_millis() as u64
+}
+
 pub fn dark_all(webrtc: &gst::Element) {
     use gst::prelude::*;
     static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -452,6 +463,7 @@ pub fn dark_all(webrtc: &gst::Element) {
         pad.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST, move |_, _| {
             let t = t0.elapsed();
             if w.iter().any(|(a, b)| (*a..*b).contains(&t)) {
+                DARK_LAST.store(crate::link::ms(), std::sync::atomic::Ordering::Relaxed);
                 gst::PadProbeReturn::Drop
             } else {
                 gst::PadProbeReturn::Ok
