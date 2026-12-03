@@ -1065,9 +1065,19 @@ impl Voice {
                 return;
             }
             let Some(p) = pw.upgrade() else { return };
+            let playing = r.lock().unwrap().as_ref().map(|(chain, _)| chain[0].clone());
+            // STREAMER_DEBUG_VOICE_SECOND_BOTH (the spoiled variant): the second stream plays
+            // as well, on a chain of its own (the same voice twice).
+            let both = std::env::var_os("STREAMER_DEBUG_VOICE_SECOND_BOTH").is_some();
+            if let Some(depay) = playing.as_ref().filter(|_| !both) {
+                second_stream(&p, depay, pad, id);
+                return;
+            }
             let volume = vols.lock().unwrap().get(&id).copied().unwrap_or(1.0);
             let off = deaf.load(Ordering::SeqCst) || muted.lock().unwrap().contains(&id);
-            match receive(&p, &mixer, pad, id, &lv, volume, off) {
+            let names = if playing.is_some() { id ^ (1 << 63) } else { id };
+            match receive(&p, &mixer, pad, names, &lv, volume, off) {
+                Ok(_) if playing.is_some() => {}
                 Ok(chain) => *r.lock().unwrap() = Some(chain),
                 Err(e) => eprintln!("voice: cannot play {id}: {e}"),
             }
@@ -1103,6 +1113,7 @@ impl Voice {
             e.sync_state_with_parent().map_err(|e| e.to_string())?;
         }
         crate::diag::watch_send(&pay, format!("voice to {id}"));
+        second_ssrc_test(&pay);
         // Our part of the delay, told to them (`report_latency`).
         let send_ms: Arc<Mutex<(f64, u32)>> = Arc::default();
         {
@@ -1787,6 +1798,93 @@ impl Drain {
             self.fade = true;
         }
         (drop, quiet)
+    }
+}
+
+/// Tests only: STREAMER_DEBUG_VOICE_NEW_SSRC_AT=S: S seconds after its first packet, a voice
+/// connection's sender goes on under another SSRC (the other side's connection gets a second
+/// stream, as once in 132 runs with a punch, `second_stream`); with
+/// STREAMER_DEBUG_VOICE_NEW_SSRC_DUP, under both from then on (two streams at once).
+fn second_ssrc_test(pay: &gst::Element) {
+    let Some(at) = std::env::var("STREAMER_DEBUG_VOICE_NEW_SSRC_AT").ok().and_then(|v| v.parse::<f64>().ok()) else { return };
+    let dup = std::env::var_os("STREAMER_DEBUG_VOICE_NEW_SSRC_DUP").is_some();
+    let first = Mutex::new(None::<Instant>);
+    pay.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+        let t = *first.lock().unwrap().get_or_insert_with(Instant::now);
+        if t.elapsed().as_secs_f64() < at {
+            return gst::PadProbeReturn::Ok;
+        }
+        let Some(b) = info.buffer_mut() else { return gst::PadProbeReturn::Ok };
+        let mut other = if dup { b.copy() } else { std::mem::replace(b, gst::Buffer::new()) };
+        if let Ok(mut r) = gst_rtp::RTPBuffer::from_buffer_writable(other.make_mut()) {
+            let s = r.ssrc() ^ 0x5a5a_5a5a;
+            r.set_ssrc(s);
+        }
+        if dup {
+            if let Some(peer) = pad.peer() {
+                let _ = peer.chain(other);
+            }
+        } else {
+            *b = other;
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
+/// A second stream on a voice connection's one audio line (a new SSRC; seen once in 132 runs
+/// with a punch, cause not found). Left unlinked, its pad stops the connection's whole receive
+/// (not-linked: nothing heard until the connection is made anew), so it never is: an Opus one
+/// is played from now on (a sender that went on under another SSRC) and the one before goes
+/// to a fakesink; anything else goes to a fakesink. One stream plays at a time: never the same
+/// voice twice. STREAMER_DEBUG_VOICE_SECOND_UNLINKED: left unlinked as before (the spoiled
+/// variant).
+fn second_stream(pipeline: &gst::Pipeline, depay: &gst::Element, pad: &gst::Pad, id: PeerId) {
+    let caps = pad.current_caps();
+    let s = caps.as_ref().and_then(|c| c.structure(0));
+    let ssrc = s.and_then(|s| s.get::<u32>("ssrc").ok());
+    let opus = s.and_then(|s| s.get::<&str>("encoding-name").ok()).is_some_and(|n| n.eq_ignore_ascii_case("OPUS"));
+    if std::env::var_os("STREAMER_DEBUG_VOICE_SECOND_UNLINKED").is_some() {
+        eprintln!("voice: {id} sends a second stream (ssrc {ssrc:?}); left unlinked (test)");
+        return;
+    }
+    let drop_into = |p: &gst::Pad| {
+        let f = gst::ElementFactory::make("fakesink").property("sync", false).property("async", false).build().unwrap();
+        if pipeline.add(&f).is_ok() {
+            let _ = f.sync_state_with_parent();
+            let _ = p.link(&f.static_pad("sink").unwrap());
+        }
+    };
+    let sink = depay.static_pad("sink").unwrap();
+    match (opus, sink.peer()) {
+        (true, Some(old)) => {
+            eprintln!("voice: {id} sends a second stream (ssrc {ssrc:?}); playing it, the one before is dropped");
+            // Each stream has its own thread (its jitter buffer's): the swap is made between
+            // the old one's buffers, and done before this returns (the new pad pushes then).
+            let f = gst::ElementFactory::make("fakesink").property("sync", false).property("async", false).build().unwrap();
+            let _ = pipeline.add(&f);
+            let _ = f.sync_state_with_parent();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (new, sink2) = (pad.clone(), sink.clone());
+            old.add_probe(gst::PadProbeType::IDLE, move |old, _| {
+                let _ = old.unlink(&sink2);
+                let _ = old.link(&f.static_pad("sink").unwrap());
+                let _ = tx.send(new.link(&sink2).is_ok());
+                gst::PadProbeReturn::Remove
+            });
+            if rx.recv_timeout(Duration::from_millis(500)) != Ok(true) && !pad.is_linked() {
+                eprintln!("voice: {id}: cannot play the second stream");
+                drop_into(pad);
+            }
+        }
+        (true, None) => {
+            if pad.link(&sink).is_err() {
+                drop_into(pad);
+            }
+        }
+        (false, _) => {
+            eprintln!("voice: {id} sends a second stream (ssrc {ssrc:?}, not Opus); dropped");
+            drop_into(pad);
+        }
     }
 }
 

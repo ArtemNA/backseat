@@ -18,6 +18,8 @@ fn main() {
     let (mut seconds, mut leave_after) = (0u64, 0u64);
     // Also watch this streamer (no window, sound to the shared output).
     let mut watch = None::<String>;
+    // Tests only (O6, direct sessions): stream the test pattern in this mode ("720p30").
+    let mut stream = None::<String>;
     // Watch for this many seconds before joining voice (the echo probe has played that long).
     let mut voice_after = 0u64;
     let mut stream_echo = false;
@@ -78,6 +80,7 @@ fn main() {
             "--name" => name = val,
             "--tone" => cfg.test_tone = val.parse().ok(),
             "--watch" => watch = Some(val),
+            "--stream" => stream = Some(val),
             "--voice-after" => voice_after = val.parse().unwrap_or(0),
             "--threshold" => threshold = val.parse().ok(),
             "--seconds" => seconds = val.parse().unwrap_or(0),
@@ -104,7 +107,25 @@ fn main() {
     });
     // Tests only: STREAMER_TEST_CHAT: the chat links run beside voice, as in the app.
     let _chat = std::env::var_os("STREAMER_TEST_CHAT").and_then(|_| session.start_chat(cfg.ice.clone()));
+    if let Some(mode) = &stream {
+        let hc = media::config::HostConfig {
+            mode: media::config::VideoMode::parse(mode).expect("mode"),
+            kbit: 3000,
+            codec: media::config::Codec::parse("h264").expect("codec"),
+            keyframe_secs: 2,
+            audio: true,
+            audio_pid: None,
+            audio_exclude: Vec::new(),
+            source: media::config::Source::Bars,
+            ice: cfg.ice.clone(),
+        };
+        match session.start_streaming(hc) {
+            Ok(_) => println!("voice: streaming {mode}"),
+            Err(e) => eprintln!("voice: cannot stream: {e}"),
+        }
+    }
     let mut watching = false;
+    let mut watched: Option<std::sync::Arc<media::session::Watch>> = None;
     if voice_after > 0 {
         let t = Instant::now();
         while t.elapsed() < Duration::from_secs(voice_after) {
@@ -191,11 +212,18 @@ fn main() {
             if let Some(p) = peers.iter().find(|p| p.streaming && &p.name == w) {
                 let cfg = media::config::ViewerConfig { headless: true, shared_audio: stream_echo, ..Default::default() };
                 match session.watch(p.id, cfg, None) {
-                    Ok(_) => println!("voice: watching {w}"),
+                    Ok(w) => {
+                        println!("voice: watching {w_name}", w_name = w.streamer);
+                        watched = Some(w);
+                    }
                     Err(e) => eprintln!("voice: cannot watch {w}: {e}"),
                 }
                 watching = true;
             }
+        }
+        // Frames so far and whether over the pair's one connection.
+        if let Some(w) = &watched {
+            println!("watch at {s} s frames {} link {}", w.viewer.stats.frames.load(std::sync::atomic::Ordering::Relaxed), w.viewer.on_link());
         }
         at("out level");
         let out = std::mem::replace(&mut *out_max.lock().unwrap(), -100.0);
