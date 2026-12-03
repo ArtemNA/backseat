@@ -2,6 +2,10 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.3.2
+
+- **A screenshot pasted into the chat goes once.** Some screenshot tools put the shot on the clipboard both as a file and as a picture, and the chat sent both, the same picture twice under two names.
+
 ## 0.3.1
 
 Less sound and picture lost on a network that drops packets. Works with friends still on 0.3.0 (they get it as before).
