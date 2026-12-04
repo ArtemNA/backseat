@@ -55,6 +55,7 @@ fn load(s: u8) -> Result<DfTract, String> {
 /// behind by the model's own delay; samples not processed yet (the start, when buffers are
 /// shorter than 10 ms) come out as zeros.
 fn work(mut model: DfTract, rx: Receiver<Vec<f32>>, tx: Sender<Vec<f32>>, s: u8, load: fn(u8) -> Result<DfTract, String>) {
+    crate::platform::pro_audio_thread("denoiser");
     let hop = model.hop_size;
     let (mut inq, mut outq) = (VecDeque::<f32>::new(), VecDeque::<f32>::new());
     let mut noisy = ndarray::Array2::<f32>::zeros((1, hop));

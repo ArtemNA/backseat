@@ -898,6 +898,9 @@ impl LinkIn {
 impl crate::link::Receiver for LinkIn {
     fn jitterbuffer(&self, route: crate::link::Route, jb: &gst::Element) {
         eprintln!("viewer: the stream's {route:?} jitter buffer on the one connection");
+        if route == crate::link::Route::Sound {
+            crate::platform::pro_audio_pad(&jb.static_pad("src").unwrap(), "stream sound jitter buffer");
+        }
         if let Some(p) = (self.adopt)(jb) {
             self.probes.lock().unwrap().push(p);
         }
@@ -1432,6 +1435,11 @@ fn add_audio(
     // see change. The stream keeps coming, so unmuting is instant and stays in sync.
     let volume = make("volume")?;
     volume.set_property("name", AUDIO_VOLUME);
+    // The stream's sound threads in Windows' Pro Audio class, as the voice's: the jitter
+    // buffer's (it pushes into the depayloader) with the decoder, and what waits before the
+    // speakers. Not the video's: its work is heavy and must not get ahead of a game.
+    crate::platform::pro_audio_pad(&depay.static_pad("sink").unwrap(), "stream sound decoder");
+    crate::platform::pro_audio_pad(&volume.static_pad("sink").unwrap(), "stream sound to the speakers");
     // STREAMER_DEBUG_AUDIO_SINK_PROBE: muted from the first sample, nothing is heard.
     volume.set_property("mute", audio.muted.load(Ordering::SeqCst) || std::env::var_os("STREAMER_DEBUG_AUDIO_SINK_PROBE").is_some());
     volume.set_property("volume", audio.volume.load(Ordering::SeqCst) as f64 / 100.0);

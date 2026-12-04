@@ -465,6 +465,41 @@ pub fn adapters_report() -> String {
     "unknown".into()
 }
 
+/// Puts the calling thread in Windows' "Pro Audio" class (MMCSS), as voice apps do: the
+/// scheduler runs it ahead of ordinary threads (a game's), so sound is not starved when the
+/// machine is busy. Once per thread; logged once per thread with `what`. Kept for the thread's
+/// life. STREAMER_DEBUG_NO_MMCSS: never (the comparison).
+#[cfg(windows)]
+pub fn pro_audio_thread(what: &str) {
+    use std::cell::Cell;
+    thread_local!(static DONE: Cell<bool> = const { Cell::new(false) });
+    if DONE.with(|d| d.replace(true)) {
+        return;
+    }
+    if std::env::var_os("STREAMER_DEBUG_NO_MMCSS").is_some() {
+        return;
+    }
+    let mut index = 0u32;
+    let r = unsafe { windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW(windows::core::w!("Pro Audio"), &mut index) };
+    let name = std::thread::current().name().map(str::to_owned).unwrap_or_else(|| format!("{:?}", std::thread::current().id()));
+    match r {
+        Ok(_) => eprintln!("mmcss: {what} ({name}) runs as Pro Audio (task {index})"),
+        Err(e) => eprintln!("mmcss: {what} ({name}) not put in Pro Audio: {e}"),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn pro_audio_thread(_what: &str) {}
+
+/// `pro_audio_thread` for whichever threads push buffers through `pad`.
+pub fn pro_audio_pad(pad: &gst::Pad, what: &'static str) {
+    use gst::prelude::*;
+    pad.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST, move |_, _| {
+        pro_audio_thread(what);
+        gst::PadProbeReturn::Ok
+    });
+}
+
 /// CPU time so far, in 100 ns units: this process's (kernel + user), and the whole machine's
 /// busy and total (all cores). Only read.
 #[cfg(windows)]

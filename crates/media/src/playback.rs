@@ -338,6 +338,7 @@ impl Playback {
             .build()
             .map_err(|e| e.to_string())?;
         let mixer = gst::ElementFactory::make("audiomixer").name("pmix").build().map_err(|e| e.to_string())?;
+        crate::platform::pro_audio_pad(&mixer.static_pad("src").unwrap(), "sound mixer");
         // Every input is stamped as it comes in (streams' sound, voices, sounds), so only a
         // busy machine makes one late: `MIX_ROOM_MS` for that (none before 0.2.24, when a
         // voice could break up). Everything here plays that much later. (5 ms pieces instead

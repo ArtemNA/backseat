@@ -679,6 +679,10 @@ impl Voice {
         // (captured, after webrtcdsp, as sent). The denoiser's output runs 1440 samples (30 ms)
         // behind (`denoise`: fft 960 - hop 480 + 2 hops of lookahead).
         crate::diag::cpu_minute();
+        // The voice's own threads in Windows' Pro Audio class (the devices' threads already are,
+        // in wasapi2): capture with the canceller and denoiser, the encoder.
+        crate::platform::pro_audio_pad(&inp[4].static_pad("sink").unwrap(), "microphone");
+        crate::platform::pro_audio_pad(&send[0].static_pad("src").unwrap(), "voice encoder");
         crate::diag::watch_ts(&inp[4].static_pad("sink").unwrap(), "microphone capture".into());
         let denoiser_delay = if inp.len() - 3 > 4 { 1440 } else { 0 };
         crate::diag::watch_mic_cuts(&inp[4].static_pad("sink").unwrap(), &inp[4].static_pad("src").unwrap(), &inp[inp.len() - 3].static_pad("src").unwrap(), denoiser_delay);
@@ -1010,6 +1014,9 @@ impl Voice {
             let ms = self.cfg.latency_ms;
             rtpbin.connect("new-jitterbuffer", false, move |v| {
                 if let Ok(jb) = v[1].get::<gst::Element>() {
+                    if let Some(p) = jb.static_pad("src") {
+                        crate::platform::pro_audio_pad(&p, "voice jitter buffer");
+                    }
                     jb.set_property("latency", ms);
                     // Tests only: STREAMER_DEBUG_VOICE_JB_DROP: the jitter buffer drops what is late
                     // (tried for the growing delay: three breaks a second; the gate's spoiled run
@@ -1582,6 +1589,7 @@ struct VoiceIn {
 
 impl crate::link::Receiver for VoiceIn {
     fn jitterbuffer(&self, _route: crate::link::Route, jb: &gst::Element) {
+        crate::platform::pro_audio_pad(&jb.static_pad("src").unwrap(), "voice jitter buffer");
         // As on a connection of its own (`add_peer`): the voice's wait, not rtpbin's 200 ms.
         jb.set_property("latency", self.latency_ms);
         if std::env::var_os("STREAMER_DEBUG_VOICE_JB_DROP").is_some() {
@@ -1957,6 +1965,8 @@ fn receive(pipeline: &gst::Pipeline, mixer: &gst::Element, pad: &gst::Pad, id: P
     // turned down here (at 5%, speech looked like a pause and could be cut).
     let depay = make("rtpopusdepay")?;
     crate::fec::watch_lost(&depay, format!("voice {id}"));
+    crate::platform::pro_audio_pad(&depay.static_pad("sink").unwrap(), "voice decoder");
+    crate::platform::pro_audio_pad(&wait_q.static_pad("src").unwrap(), "voice to the mixer");
     let chain = vec![depay, dec, make("audioconvert")?, make("audioresample")?, mono_caps(), wait_q.clone(), vol.clone(), make("audioconvert")?, to_mix.clone()];
     pipeline.add_many(&chain).map_err(|e| e.to_string())?;
     gst::Element::link_many(&chain).map_err(|e| e.to_string())?;
