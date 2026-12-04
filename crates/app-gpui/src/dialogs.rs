@@ -67,7 +67,7 @@ pub struct GoLiveState {
     pub screen: bool,
     pub sources: Option<Sources>,
     /// (screen tab, id) -> picture and program icon.
-    thumbs: HashMap<(bool, u64), (Option<Arc<Image>>, Option<Arc<Image>>)>,
+    pub(crate) thumbs: HashMap<(bool, u64), (Option<Arc<Image>>, Option<Arc<Image>>)>,
     pub pick: Option<u64>,
     pub res: &'static str,
     pub fps: &'static str,
@@ -412,6 +412,10 @@ impl Shell {
             .detach();
         }
         self.refresh_thumbs(cx);
+        // The other tab's too, at the same time: ready before its tab is clicked.
+        if let Some(screen) = self.dialogs.golive.as_ref().map(|g| g.screen) {
+            self.thumbs_for(!screen, cx);
+        }
         cx.notify();
     }
 
@@ -480,14 +484,33 @@ impl Shell {
         ["av1", "h265", "h264"].iter().filter(|c| have.iter().any(|h| h == *c) && (!g.editing || **c == g.codec)).map(|c| c.to_string()).collect()
     }
 
+    /// The monitor or the window tab, as its click does: its pictures are asked for at once,
+    /// not at the next 2 s refresh (the window tab stayed empty for up to 2 s).
+    /// STREAMER_DEBUG_TAB_NO_THUMBS: they wait for that refresh (the spoiled variant).
+    pub fn golive_tab(&mut self, screen: bool, cx: &mut Context<Self>) {
+        let Some(g) = self.dialogs.golive.as_mut() else { return };
+        let changed = g.screen != screen;
+        g.screen = screen;
+        if changed && std::env::var_os("STREAMER_DEBUG_TAB_NO_THUMBS").is_none() {
+            self.refresh_thumbs(cx);
+        }
+        cx.notify();
+    }
+
     /// Pictures for the visible tab, every 2 s while the dialog is open.
     pub fn refresh_thumbs(&mut self, cx: &mut Context<Self>) {
+        let Some(screen) = self.dialogs.golive.as_ref().map(|g| g.screen) else { return };
+        self.thumbs_for(screen, cx);
+    }
+
+    /// Pictures for one tab (`screen`: the monitors), taken off the UI thread.
+    fn thumbs_for(&mut self, screen: bool, cx: &mut Context<Self>) {
         let Some(g) = &self.dialogs.golive else { return };
         if self.dialogs.open != Some(Open::GoLive) {
             return;
         }
-        let screen = g.screen;
-        let ids: Vec<u64> = self.golive_list().iter().map(|x| x.id).collect();
+        let Some(s) = &g.sources else { return };
+        let ids: Vec<u64> = if screen { s.monitors.iter().map(|m| m.handle).collect() } else { s.windows.iter().map(|w| w.hwnd).collect() };
         let task = cx.background_executor().spawn(async move {
             core::thumbnails(if screen { "monitor" } else { "window" }, ids).into_iter().map(|t| (t.id, t.image.as_deref().and_then(decode_data_url), t.icon.as_deref().and_then(decode_data_url))).collect::<Vec<_>>()
         });
@@ -712,12 +735,6 @@ impl Shell {
                 .collect();
             div().id("monitors").relative().mx_auto().w(px(bw * scale)).h(px(bh * scale)).children(tiles).into_any_element()
         });
-        let set = |f: fn(&mut GoLiveState)| move |s: &mut Shell, _: &ClickEvent, _: &mut Window, cx: &mut Context<Shell>| {
-            if let Some(g) = s.dialogs.golive.as_mut() {
-                f(g);
-            }
-            cx.notify();
-        };
         let audio_row = {
             let opts: Vec<(Audio, SharedString)> = [(Audio::System, t("golive.audio_system")), (Audio::App, t("golive.audio_app")), (Audio::None, t("golive.audio_none"))].into_iter().filter(|(a, _)| *a != Audio::App || !screen).collect();
             seg_bar().children(opts.into_iter().map(|(a, label)| {
@@ -806,7 +823,7 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap_4()
-                        .child(seg_bar().child(seg("tab-screen", t("golive.screen"), screen, false).on_click(cx.listener(set(|g| g.screen = true)))).child(seg("tab-window", t("golive.window"), !screen, false).on_click(cx.listener(set(|g| g.screen = false)))))
+                        .child(seg_bar().child(seg("tab-screen", t("golive.screen"), screen, false).on_click(cx.listener(|s, _, _, cx| s.golive_tab(true, cx)))).child(seg("tab-window", t("golive.window"), !screen, false).on_click(cx.listener(|s, _, _, cx| s.golive_tab(false, cx)))))
                         .map(|d| match layout {
                             Some(l) => d.child(l),
                             None => d.child(div().flex().flex_wrap().gap_2p5().children(sources)),
