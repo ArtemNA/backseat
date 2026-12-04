@@ -152,6 +152,8 @@ impl NetCounters {
 pub struct RenderReport {
     pub presented: u64,
     pub skipped: u64,
+    pub still_drawing: u64,
+    pub pulled: u64,
     pub max_present_ms: f64,
     pub max_lock_ms: f64,
 }
@@ -518,6 +520,8 @@ impl Viewer {
             Some(RenderReport {
                 presented: r.presented.load(Ordering::Relaxed),
                 skipped: r.skipped.load(Ordering::Relaxed),
+                still_drawing: r.still_drawing.load(Ordering::Relaxed),
+                pulled: r.pulled.load(Ordering::Relaxed),
                 max_present_ms: r.max_present_us.swap(0, Ordering::Relaxed) as f64 / 1000.0,
                 max_lock_ms: r.max_lock_us.swap(0, Ordering::Relaxed) as f64 / 1000.0,
             })

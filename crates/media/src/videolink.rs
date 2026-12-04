@@ -85,6 +85,11 @@ pub enum FromVideo {
         latencies: Vec<u64>,
         presented: u64,
         skipped: u64,
+        /// Of `skipped`: the GPU was still drawing; and frames the loop took from the decoder.
+        #[serde(default)]
+        still_drawing: u64,
+        #[serde(default)]
+        pulled: u64,
         max_present_us: u64,
         max_lock_us: u64,
         size: Option<(u32, u32)>,
@@ -283,7 +288,7 @@ mod tests {
         }
         assert_eq!(got_f, frames);
         assert_eq!(got_c, cmds);
-        let rep = FromVideo::Report { state: WindowStateMsg { embedded: true, alive: true, ..Default::default() }, closed: false, frames: 3, intervals: vec![1, 2], latencies: vec![9], presented: 3, skipped: 0, max_present_us: 10, max_lock_us: 2, size: Some((1920, 1080)), loops: 77 };
+        let rep = FromVideo::Report { state: WindowStateMsg { embedded: true, alive: true, ..Default::default() }, closed: false, frames: 3, intervals: vec![1, 2], latencies: vec![9], presented: 3, skipped: 0, still_drawing: 0, pulled: 3, max_present_us: 10, max_lock_us: 2, size: Some((1920, 1080)), loops: 77 };
         let mut b = Vec::new();
         write_json(&mut b, &rep).unwrap();
         assert!(matches!(read::<FromVideo>(&mut b.as_slice()).unwrap(), Some(Msg::Json(x)) if x == rep));

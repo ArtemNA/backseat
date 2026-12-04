@@ -701,7 +701,7 @@ impl Remote {
 
     fn on_message(&self, m: FromVideo) {
         match m {
-            FromVideo::Report { state, closed, frames, intervals, latencies, presented, skipped, max_present_us, max_lock_us, size, loops } => {
+            FromVideo::Report { state, closed, frames, intervals, latencies, presented, skipped, still_drawing, pulled, max_present_us, max_lock_us, size, loops } => {
                 {
                     let mut h = self.health.lock().unwrap();
                     // Its first report: the decoder is only now built (or being built), so its
@@ -801,6 +801,8 @@ impl Remote {
                 }
                 self.render.presented.fetch_add(presented, Ordering::Relaxed);
                 self.render.skipped.fetch_add(skipped, Ordering::Relaxed);
+                self.render.still_drawing.fetch_add(still_drawing, Ordering::Relaxed);
+                self.render.pulled.fetch_add(pulled, Ordering::Relaxed);
                 self.render.max_present_us.fetch_max(max_present_us, Ordering::Relaxed);
                 self.render.max_lock_us.fetch_max(max_lock_us, Ordering::Relaxed);
             }
@@ -1464,12 +1466,12 @@ impl ChildVideo {
         std::thread::Builder::new()
             .name("video-report".into())
             .spawn(move || {
-                let mut last = (0u64, 0u64);
+                let mut last = (0u64, 0u64, 0u64, 0u64);
                 while !stop.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(100));
                     let a = std::mem::take(&mut *acc.lock().unwrap());
                     let st = window.state();
-                    let (p, s) = (stats.presented.load(Ordering::Relaxed), stats.skipped.load(Ordering::Relaxed));
+                    let (p, s, d, u) = (stats.presented.load(Ordering::Relaxed), stats.skipped.load(Ordering::Relaxed), stats.still_drawing.load(Ordering::Relaxed), stats.pulled.load(Ordering::Relaxed));
                     let m = FromVideo::Report {
                         state: WindowStateMsg { fullscreen: st.fullscreen, topmost: st.topmost, overlay: st.overlay, badge: st.badge, embedded: st.embedded, alive: window.alive() },
                         closed: closed.load(Ordering::SeqCst),
@@ -1478,12 +1480,14 @@ impl ChildVideo {
                         latencies: a.latencies,
                         presented: p - last.0,
                         skipped: s - last.1,
+                        still_drawing: d - last.2,
+                        pulled: u - last.3,
                         max_present_us: stats.max_present_us.swap(0, Ordering::Relaxed),
                         max_lock_us: stats.max_lock_us.swap(0, Ordering::Relaxed),
                         size: a.size,
                         loops: stats.loops.load(Ordering::Relaxed) + crate::present::ticks(),
                     };
-                    last = (p, s);
+                    last = (p, s, d, u);
                     if videolink::write_json(&mut *out.lock().unwrap(), &m).is_err() {
                         return;
                     }

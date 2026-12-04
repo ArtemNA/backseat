@@ -16,6 +16,16 @@ pub struct WatchStats {
     pub received_fps: f64,
     /// Frames presented per second; below `received_fps` means the window is throttled.
     pub shown_fps: f64,
+    /// Decoded frames not shown, per second, by why (for the log, not the API): replaced by a
+    /// newer one before the video loop took it (the loop was late: slow Presents, a frame-rate
+    /// limit on the window), the swapchain's queue full (the compositor or the driver had not
+    /// taken the frames before), the GPU still drawing (busy with something else).
+    #[serde(skip)]
+    pub drop_late: f64,
+    #[serde(skip)]
+    pub drop_queue: f64,
+    #[serde(skip)]
+    pub drop_busy: f64,
     pub latency_ms: f64,
     pub window_closed: bool,
     /// What we asked for ("720p30 2000"), None for the streamer's own quality.
@@ -103,6 +113,9 @@ struct Inner {
     live_since: Option<Instant>,
     /// Per watch: frames decoded and presented at the last sample.
     last: HashMap<u64, (u64, u64, Instant)>,
+    /// Per watch: frames taken by the video loop, dropped with the queue full, dropped while
+    /// the GPU was drawing, at the last sample.
+    drops: HashMap<u64, (u64, u64, u64)>,
     /// Per watch: video bytes, packets received and lost at the last sample.
     net: HashMap<u64, media::viewer::NetCounters>,
     /// Per viewer of our stream: bytes sent at the last sample.
@@ -255,7 +268,9 @@ fn sample(inner: &Mutex<Inner>) {
     let mut seen = Vec::new();
     for w in s.watching() {
         let frames = w.viewer.stats.frames.load(Ordering::Relaxed);
-        let shown = w.viewer.render_report().map(|r| r.presented).unwrap_or(0);
+        let report = w.viewer.render_report();
+        let shown = report.as_ref().map(|r| r.presented).unwrap_or(0);
+        let drops = report.as_ref().map(|r| (r.pulled, r.skipped.saturating_sub(r.still_drawing), r.still_drawing)).unwrap_or_default();
         let lat = w.viewer.stats.video_latency.take();
         let gaps = w.viewer.stats.frame_interval.take();
         let net = w.viewer.net();
@@ -263,6 +278,8 @@ fn sample(inner: &Mutex<Inner>) {
         let (f0, p0, t0) = i.last.get(&w.streamer).copied().unwrap_or((frames, shown, now));
         let dt = now.duration_since(t0).as_secs_f64().max(0.001);
         i.last.insert(w.streamer, (frames, shown, now));
+        let d0 = i.drops.insert(w.streamer, drops).unwrap_or(drops);
+        let pulled = drops.0.saturating_sub(d0.0);
         let (mbit, loss_pct) = match (net, i.net.get(&w.streamer)) {
             (Some(n), Some(n0)) => n.rate(n0, dt),
             _ => (0.0, 0.0),
@@ -293,6 +310,9 @@ fn sample(inner: &Mutex<Inner>) {
             streamer: w.streamer,
             received_fps: (frames - f0) as f64 / dt,
             shown_fps: (shown.saturating_sub(p0)) as f64 / dt,
+            drop_late: (frames - f0).saturating_sub(pulled) as f64 / dt,
+            drop_queue: drops.1.saturating_sub(d0.1) as f64 / dt,
+            drop_busy: drops.2.saturating_sub(d0.2) as f64 / dt,
             latency_ms: if lat.is_empty() { 0.0 } else { lat.ms(0.5) },
             window_closed: w.viewer.window_closed(),
             quality: w.quality.lock().unwrap().clone(),
@@ -305,6 +325,7 @@ fn sample(inner: &Mutex<Inner>) {
     {
         let mut i = inner.lock().unwrap();
         i.last.retain(|k, _| seen.contains(k));
+        i.drops.retain(|k, _| seen.contains(k));
         i.net.retain(|k, _| seen.contains(k));
     }
     let names: HashMap<u64, String> = s.peers().into_iter().map(|p| (p.id, p.name)).collect();
@@ -369,16 +390,16 @@ fn sample(inner: &Mutex<Inner>) {
                 (None, false) => continue,
             }
             eprintln!(
-                "video: the window of {} shows {:.0} of {:.0} fps received (fullscreen {}, topmost {}, frame gap max {:.0} ms)",
-                w.streamer, w.shown_fps, w.received_fps, w.fullscreen, w.topmost, w.gap_max_ms
+                "video: the window of {} shows {:.0} of {:.0} fps received (fullscreen {}, topmost {}, frame gap max {:.0} ms; not shown per s: late {:.0}, queue full {:.0}, GPU busy {:.0})",
+                w.streamer, w.shown_fps, w.received_fps, w.fullscreen, w.topmost, w.gap_max_ms, w.drop_late, w.drop_queue, w.drop_busy
             );
         }
     }
     if std::env::var_os("STREAMER_APP_DEBUG_STATS").is_some() {
         for w in &watches {
             eprintln!(
-                "stats: watch {} received {:.1} shown {:.1} fps, gap p99 {:.1} max {:.1} ms, fullscreen {} topmost {}",
-                w.streamer, w.received_fps, w.shown_fps, w.gap_p99_ms, w.gap_max_ms, w.fullscreen, w.topmost
+                "stats: watch {} received {:.1} shown {:.1} fps, gap p99 {:.1} max {:.1} ms, fullscreen {} topmost {}, not shown late {:.1} queue {:.1} busy {:.1}",
+                w.streamer, w.received_fps, w.shown_fps, w.gap_p99_ms, w.gap_max_ms, w.fullscreen, w.topmost, w.drop_late, w.drop_queue, w.drop_busy
             );
         }
     }

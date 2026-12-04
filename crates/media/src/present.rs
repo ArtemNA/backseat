@@ -1202,8 +1202,13 @@ unsafe fn fullscreen(hwnd: HWND, mode: usize) {
 #[derive(Default)]
 pub struct RenderStats {
     pub presented: AtomicU64,
-    /// Frames dropped because the swapchain had no free slot.
+    /// Frames dropped because the swapchain had no free slot, or the GPU was still drawing.
     pub skipped: AtomicU64,
+    /// Of `skipped`: Present said the GPU was still drawing (busy with something else).
+    pub still_drawing: AtomicU64,
+    /// Frames taken from the decoder (the rest were replaced by newer ones before this loop
+    /// came for them: the loop was late).
+    pub pulled: AtomicU64,
     pub max_present_us: AtomicU64,
     /// Longest hold of the lock shared with the decoder.
     pub max_lock_us: AtomicU64,
@@ -1811,6 +1816,7 @@ unsafe fn run(
             continue;
         };
         let (Some(buffer), Some(frame)) = (sample.buffer(), frame_size(&sample)) else { continue };
+        stats.pulled.fetch_add(1, Ordering::Relaxed);
         // Tests only: STREAMER_DEBUG_FIRST_FRAME_AFTER_MS holds the picture back that long, as a
         // slow network would (to see what shows before the first frame).
         {
@@ -2012,6 +2018,7 @@ unsafe fn run(
         stall.presented(hwnd, hr, size);
         if hr == DXGI_ERROR_WAS_STILL_DRAWING {
             stats.skipped.fetch_add(1, Ordering::Relaxed);
+            stats.still_drawing.fetch_add(1, Ordering::Relaxed);
         } else {
             let n = stats.presented.fetch_add(1, Ordering::Relaxed) + 1;
             debug_crash(n);
