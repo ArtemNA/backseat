@@ -535,6 +535,13 @@ impl Voice {
             bin.upcast()
         } else {
             match cfg.test_tone {
+            // Tests only: STREAMER_DEBUG_VOICE_FILE=<wav> with a test tone: that file instead
+            // of the tone, at real time (speech to listen to before and after the network).
+            Some(_) if std::env::var_os("STREAMER_DEBUG_VOICE_FILE").is_some() => {
+                let path = std::env::var("STREAMER_DEBUG_VOICE_FILE").unwrap_or_default().replace('\\', "/");
+                let desc = format!("filesrc location=\"{path}\" ! wavparse ! audioconvert ! audioresample ! audio/x-raw,format=S16LE,rate=48000,channels=1 ! identity sync=true");
+                gst::parse::bin_from_description(&desc, true).map_err(|e| format!("voice file: {e}"))?.upcast()
+            }
             Some(f) => gst::ElementFactory::make("audiotestsrc")
                 .property_from_str("wave", "sine")
                 .property("freq", f)
