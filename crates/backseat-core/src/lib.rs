@@ -5,6 +5,7 @@
 
 pub mod api;
 pub mod chats;
+pub mod games;
 mod preview;
 pub mod sampler;
 pub mod update;
@@ -1722,12 +1723,48 @@ pub fn sources() -> Sources {
         }
     }
     // Test runs show test entries only, never the user's own window titles.
-    let windows = if dev_sources() {
-        vec![media::platform::WindowInfo { hwnd: 0, title: "Test game window".into(), pid: 0, exe: "game.exe".into(), minimized: false, width: 2560, height: 1440 }]
-    } else {
-        media::platform::windows()
+    let mut windows = if dev_sources() { dev_windows() } else { media::platform::windows() };
+    let settings = match state_load().remove("settings") {
+        Some(serde_json::Value::Object(m)) => m,
+        _ => Default::default(),
     };
+    games::classify(&mut windows, &games::Marks::from_settings(&settings));
     Sources { monitors, windows }
+}
+
+/// First id of the windows from STREAMER_APP_DEV_WINDOWS: they stream the test pattern.
+const DEV_WINDOW_IDS: u64 = 1000;
+/// Tests only: the test window last streamed (its test pattern), for what runs (`golive_of`).
+static DEV_LIVE_WINDOW: Mutex<Option<u64>> = Mutex::new(None);
+
+/// Tests only: the window list. STREAMER_APP_DEV_WINDOWS="title|exe|path|fullscreen|minimized;..."
+/// gives it (ids 1000, 1001... in that order, as if the first were the most recently
+/// active; they stream the test pattern), else one "Test game window" (id 0).
+fn dev_windows() -> Vec<media::platform::WindowInfo> {
+    let Ok(v) = std::env::var("STREAMER_APP_DEV_WINDOWS") else {
+        return vec![media::platform::WindowInfo { hwnd: 0, title: "Test game window".into(), pid: 0, exe: "game.exe".into(), path: String::new(), fullscreen: false, game: false, minimized: false, width: 2560, height: 1440 }];
+    };
+    v.split(';')
+        .filter(|x| !x.trim().is_empty())
+        .enumerate()
+        .map(|(i, x)| {
+            let f: Vec<&str> = x.split('|').collect();
+            let get = |n: usize| f.get(n).copied().unwrap_or("").to_string();
+            media::platform::WindowInfo {
+                hwnd: DEV_WINDOW_IDS + i as u64,
+                title: get(0),
+                // Its own process: "app" sound from a window that is no program.
+                pid: std::process::id(),
+                exe: get(1),
+                path: get(2),
+                fullscreen: get(3) == "1",
+                game: false,
+                minimized: get(4) == "1",
+                width: 1920,
+                height: 1080,
+            }
+        })
+        .collect()
 }
 
 pub fn video_window(app: &App, streamer: u64) -> Option<media::videoproc::VideoWindow> {
@@ -1866,7 +1903,12 @@ pub struct GoLive {
 }
 
 fn live_config(req: &GoLive) -> Result<HostConfig, String> {
+    *DEV_LIVE_WINDOW.lock().unwrap() = None;
     let source = match req.kind.as_str() {
+        "window" if dev_sources() && req.id >= DEV_WINDOW_IDS && std::env::var_os("STREAMER_APP_DEV_WINDOWS").is_some() => {
+            *DEV_LIVE_WINDOW.lock().unwrap() = Some(req.id);
+            Source::Bars
+        }
         "window" => Source::Window { hwnd: req.id },
         _ if req.id == 0 && dev_sources() => Source::Bars,
         _ => Source::Monitor { handle: req.id },
@@ -1951,7 +1993,8 @@ fn golive_of(s: &Session) -> Option<GoLive> {
     let (kind, id) = match c.source {
         Source::Window { hwnd } => ("window", hwnd),
         Source::Monitor { handle } => ("monitor", handle),
-        _ => ("monitor", 0),
+        // The test pattern: a test window's (STREAMER_APP_DEV_WINDOWS) if one was asked for.
+        _ => DEV_LIVE_WINDOW.lock().unwrap().map_or(("monitor", 0), |id| ("window", id)),
     };
     let audio = if !c.audio { "none" } else if c.audio_pid.is_some() { "app" } else { "system" };
     Some(GoLive {

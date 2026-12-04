@@ -279,12 +279,20 @@ What can be streamed and how.
   "ok": true,
   "monitors": [ { "id": 65537, "name": "DISPLAY1", "width": 2560, "height": 1440, "primary": true } ],
   "windows": [ { "id": 395274, "title": "Some Game", "exe": "game.exe", "pid": 8120,
-                 "minimized": false, "width": 2560, "height": 1440 } ],
+                 "minimized": false, "width": 2560, "height": 1440, "game": true } ],
+  "game": 395274,
   "codecs": ["av1", "h265", "h264"],
   "modes": ["720p30", "720p60", "1080p30", "1080p60", "1440p30", "1440p60"],
   "kbit_presets": [2000, 4000, 8000, 12000, 15000, 20000, 35000, 50000]
 }
 ```
+
+`windows` come games first, then the rest, each part with the most recently active first.
+`game` (0.4): the window counts as a game: its program is marked a game in the go-live
+dialog, or is installed in a game library (Steam, Epic, GOG, Riot, Xbox, EA, Ubisoft,
+Battle.net, Rockstar, a `Games` folder), or runs borderless over its whole monitor (not a
+browser or video player). Top-level `game`: the game being played, `null` when none: the
+first game not minimized, else the first game.
 
 `codecs`: the hardware encoders this PC has, best first. Window and monitor ids are valid
 until the window closes or the monitors change; read them again before starting.
@@ -306,12 +314,20 @@ app's "Go live" dialog chooses them (the settings' Stream tab first).
 
 | Field | Values | When missing |
 |---|---|---|
-| `source.kind` | `"monitor"`, `"window"` | `"monitor"` |
+| `source.kind` | `"monitor"`, `"window"`, `"game"` (0.4: the game being played, `game` in `/sources`) | `"monitor"` |
 | `source.id` | an id from `/sources` | the primary monitor (a window needs an id) |
 | `mode` | one of `modes` | the settings', else by the source's height (1440 / 1080 / 720), 60 fps |
 | `kbit` | one of `kbit_presets` | the settings', else 20000; when no codec is given or saved and AV1 is picked, 20000 becomes 15000 |
 | `codec` | one of `codecs` | the settings', else the first of `codecs` |
 | `audio` | `"system"` (the whole PC's sound), `"app"` (only the window's program), `"none"` | the settings', else `system` for a monitor and `app` for a window |
+
+`"game"` with no game running: `409`. With `"ask": true` as well, Backseat opens its go-live
+dialog for the user to pick the source, and the `409` carries `"asked": true` (a Stream Deck
+key: "stream my game, or let me choose"):
+
+```json
+{ "source": { "kind": "game" }, "ask": true, "mode": "1080p60" }
+```
 
 The whole system's sound leaves out the programs listed in the settings (Discord by
 default). Already live: `409`; use `/live/update` (or, for a stream in a background room,

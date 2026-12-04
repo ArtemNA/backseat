@@ -201,6 +201,13 @@ pub struct WindowInfo {
     pub pid: u32,
     /// The program's file name, e.g. "eldenring.exe".
     pub exe: String,
+    /// The program's full path, to tell games by where they are installed.
+    pub path: String,
+    /// Borderless (no caption, not maximized) and covering its whole monitor: how games run
+    /// full screen. Maximized programs keep their caption and do not count.
+    pub fullscreen: bool,
+    /// Set by the caller that classifies windows (backseat-core's `games`); false here.
+    pub game: bool,
     pub minimized: bool,
     /// Client area in pixels (0 while minimized), to suggest a streaming resolution.
     pub width: u32,
@@ -283,28 +290,52 @@ pub fn windows() -> Vec<WindowInfo> {
             return true.into();
         }
         let mut exe = String::new();
+        let mut full_path = String::new();
         if let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
             let mut path = [0u16; 520];
             let mut len = path.len() as u32;
             if QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, windows::core::PWSTR(path.as_mut_ptr()), &mut len).is_ok() {
                 let full = String::from_utf16_lossy(&path[..len as usize]);
                 exe = full.rsplit(['\\', '/']).next().unwrap_or("").to_string();
+                full_path = full;
             }
             let _ = CloseHandle(p);
         }
         let mut rc = windows::Win32::Foundation::RECT::default();
         let _ = GetClientRect(h, &mut rc);
+        let minimized = IsIconic(h).as_bool();
         out.push(WindowInfo {
             hwnd: h.0 as u64,
             title: String::from_utf16_lossy(&buf[..n as usize]),
             pid,
             exe,
-            minimized: IsIconic(h).as_bool(),
+            path: full_path,
+            fullscreen: !minimized && covers_monitor(h),
+            game: false,
+            minimized,
             width: (rc.right - rc.left).max(0) as u32,
             height: (rc.bottom - rc.top).max(0) as u32,
         });
         true.into()
     }
+    // Borderless, not maximized, and the window's rectangle covers its monitor's.
+    unsafe fn covers_monitor(h: HWND) -> bool {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+        if IsZoomed(h).as_bool() || GetWindowLongW(h, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0 {
+            return false;
+        }
+        let mut r = windows::Win32::Foundation::RECT::default();
+        if GetWindowRect(h, &mut r).is_err() {
+            return false;
+        }
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+            return false;
+        }
+        let m = mi.rcMonitor;
+        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+    }
+    // Windows lists them top to bottom: the most recently active first.
     let mut out: Vec<WindowInfo> = Vec::new();
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut out as *mut _ as isize));

@@ -1,0 +1,173 @@
+//! Which windows are games: for the source list (games first, the main game picked) and the
+//! API's `{"kind": "game"}` source (a Stream Deck key streams the game being played).
+//!
+//! A window is a game when its user marked the program so, else when the program is
+//! installed in a game library (Steam, Epic, GOG...), else when it runs borderless over its
+//! whole monitor (how games run full screen) and is not a known non-game (a browser or a
+//! video player full screen). A program marked "not a game" never is.
+//! The main game is the first game in the list, which Windows keeps in the order the windows
+//! were last active: the game in front, else the one left last.
+
+use media::platform::WindowInfo;
+
+/// Path parts of game libraries (lower case, backslashes).
+const LIBRARIES: [&str; 12] = [
+    "\\steamapps\\common\\",
+    "\\epic games\\",
+    "\\gog galaxy\\games\\",
+    "\\gog games\\",
+    "\\riot games\\",
+    "\\xboxgames\\",
+    "\\ea games\\",
+    "\\electronic arts\\",
+    "\\ubisoft game launcher\\games\\",
+    "\\battle.net\\",
+    "\\rockstar games\\",
+    "\\games\\",
+];
+
+/// Launchers and helpers that live in those libraries but are no games.
+const NOT_GAMES: [&str; 22] = [
+    "steam.exe", "steamwebhelper.exe", "epicgameslauncher.exe", "epicwebhelper.exe", "galaxyclient.exe",
+    "riotclientservices.exe", "riotclientux.exe", "riotclientuxrender.exe", "battle.net.exe", "eadesktop.exe",
+    "eabackgroundservice.exe", "upc.exe", "ubisoftconnect.exe", "launcher.exe", "rockstarlauncher.exe", "socialclubhelper.exe",
+    // Full screen but not games.
+    "chrome.exe", "msedge.exe", "firefox.exe", "vlc.exe", "mpv.exe", "explorer.exe",
+];
+const NOT_GAMES_FULLSCREEN: [&str; 8] = ["opera.exe", "brave.exe", "vivaldi.exe", "wmplayer.exe", "mpc-hc64.exe", "potplayermini64.exe", "powerpnt.exe", "applicationframehost.exe"];
+
+/// Programs the user marked, by executable name in lower case.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Marks {
+    pub yes: Vec<String>,
+    pub no: Vec<String>,
+}
+
+impl Marks {
+    /// From the settings' `"games": {"yes": [...], "no": [...]}`.
+    pub fn from_settings(settings: &serde_json::Map<String, serde_json::Value>) -> Marks {
+        let list = |k: &str| -> Vec<String> {
+            settings.get("games").and_then(|g| g.get(k)).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()).map(|x| x.to_lowercase()).collect()).unwrap_or_default()
+        };
+        Marks { yes: list("yes"), no: list("no") }
+    }
+
+    /// The settings' value with `exe` marked a game (true), not a game (false) or unmarked.
+    pub fn with(&self, exe: &str, game: Option<bool>) -> serde_json::Value {
+        let exe = exe.to_lowercase();
+        let mut m = self.clone();
+        m.yes.retain(|x| *x != exe);
+        m.no.retain(|x| *x != exe);
+        match game {
+            Some(true) => m.yes.push(exe),
+            Some(false) => m.no.push(exe),
+            None => {}
+        }
+        serde_json::json!({ "yes": m.yes, "no": m.no })
+    }
+}
+
+/// Why a window counts as a game: "marked", "library" or "fullscreen"; None: not a game.
+pub fn reason(path: &str, exe: &str, fullscreen: bool, marks: &Marks) -> Option<&'static str> {
+    let exe = exe.to_lowercase();
+    if exe.is_empty() || marks.no.contains(&exe) {
+        return None;
+    }
+    if marks.yes.contains(&exe) {
+        return Some("marked");
+    }
+    if NOT_GAMES.contains(&exe.as_str()) {
+        return None;
+    }
+    let path = path.to_lowercase().replace('/', "\\");
+    if LIBRARIES.iter().any(|l| path.contains(l)) {
+        return Some("library");
+    }
+    if fullscreen && !NOT_GAMES_FULLSCREEN.contains(&exe.as_str()) {
+        return Some("fullscreen");
+    }
+    None
+}
+
+/// Marks the games and puts them first, each part in the order it came (the most recently
+/// active first).
+pub fn classify(windows: &mut Vec<WindowInfo>, marks: &Marks) {
+    for w in windows.iter_mut() {
+        w.game = reason(&w.path, &w.exe, w.fullscreen, marks).is_some();
+    }
+    windows.sort_by_key(|w| !w.game);
+}
+
+/// The game being played: the first game that is not minimized, else the first game.
+/// `windows` as `classify` left them.
+pub fn main_game(windows: &[WindowInfo]) -> Option<&WindowInfo> {
+    windows.iter().find(|w| w.game && !w.minimized).or_else(|| windows.iter().find(|w| w.game))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn win(hwnd: u64, exe: &str, path: &str, fullscreen: bool, minimized: bool) -> WindowInfo {
+        WindowInfo { hwnd, title: exe.into(), pid: 1, exe: exe.into(), path: path.into(), fullscreen, game: false, minimized, width: 1920, height: 1080 }
+    }
+
+    #[test]
+    fn libraries_fullscreen_and_marks() {
+        let none = Marks::default();
+        assert_eq!(reason(r"D:\SteamLibrary\steamapps\common\Elden Ring\Game\eldenring.exe", "eldenring.exe", false, &none), Some("library"));
+        assert_eq!(reason(r"C:\Program Files\Epic Games\Fortnite\FortniteClient-Win64-Shipping.exe", "FortniteClient-Win64-Shipping.exe", false, &none), Some("library"));
+        assert_eq!(reason(r"C:\XboxGames\Starfield\Content\Starfield.exe", "Starfield.exe", false, &none), Some("library"));
+        // Launchers in the same folders are not games.
+        assert_eq!(reason(r"C:\Program Files (x86)\Steam\steam.exe", "steam.exe", false, &none), None);
+        assert_eq!(reason(r"C:\Program Files (x86)\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe", "EpicGamesLauncher.exe", false, &none), None);
+        // Tools a streamer has open: no game, windowed or maximized.
+        assert_eq!(reason(r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.0\WindowsTerminal.exe", "WindowsTerminal.exe", false, &none), None);
+        assert_eq!(reason(r"C:\Users\u\AppData\Local\AnthropicClaude\app-1.0\claude.exe", "claude.exe", false, &none), None);
+        assert_eq!(reason(r"C:\Users\u\AppData\Local\Programs\Microsoft VS Code\Code.exe", "Code.exe", false, &none), None);
+        // A game outside the libraries, borderless over the whole monitor.
+        assert_eq!(reason(r"C:\Indie\game.exe", "game.exe", true, &none), Some("fullscreen"));
+        // A browser or player full screen is no game.
+        assert_eq!(reason(r"C:\Program Files\Google\Chrome\Application\chrome.exe", "chrome.exe", true, &none), None);
+        assert_eq!(reason(r"C:\Program Files\VideoLAN\VLC\vlc.exe", "vlc.exe", true, &none), None);
+        // The user's marks win, in any case of letters.
+        let m = Marks { yes: vec!["notes.exe".into()], no: vec!["eldenring.exe".into()] };
+        assert_eq!(reason(r"C:\Apps\Notes.exe", "Notes.exe", false, &m), Some("marked"));
+        assert_eq!(reason(r"D:\steamapps\common\ER\eldenring.exe", "EldenRing.exe", true, &m), None);
+        assert_eq!(reason("", "", true, &none), None);
+    }
+
+    #[test]
+    fn games_first_and_the_main_game() {
+        let none = Marks::default();
+        let mut v = vec![
+            win(1, "WindowsTerminal.exe", r"C:\WT\WindowsTerminal.exe", false, false),
+            win(2, "old.exe", r"D:\steamapps\common\Old\old.exe", false, true),
+            win(3, "claude.exe", r"C:\AnthropicClaude\claude.exe", false, false),
+            win(4, "game.exe", r"D:\steamapps\common\G\game.exe", false, false),
+        ];
+        classify(&mut v, &none);
+        assert_eq!(v.iter().map(|w| w.hwnd).collect::<Vec<_>>(), vec![2, 4, 1, 3]);
+        assert!(v[0].game && v[1].game && !v[2].game && !v[3].game);
+        // A minimized game is passed over for one on screen.
+        assert_eq!(main_game(&v).map(|w| w.hwnd), Some(4));
+        // Only minimized games: the most recently active one.
+        let mut v = vec![win(5, "a.exe", r"D:\games\a.exe", false, true), win(6, "b.exe", r"D:\games\b.exe", false, true)];
+        classify(&mut v, &none);
+        assert_eq!(main_game(&v).map(|w| w.hwnd), Some(5));
+        let mut v = vec![win(7, "Code.exe", r"C:\VS Code\Code.exe", false, false)];
+        classify(&mut v, &none);
+        assert!(main_game(&v).is_none());
+    }
+
+    #[test]
+    fn marks_in_the_settings() {
+        let mut s = serde_json::Map::new();
+        s.insert("games".into(), serde_json::json!({ "yes": ["Notes.exe"], "no": ["x.exe"] }));
+        let m = Marks::from_settings(&s);
+        assert_eq!(m, Marks { yes: vec!["notes.exe".into()], no: vec!["x.exe".into()] });
+        assert_eq!(m.with("X.EXE", Some(true)), serde_json::json!({ "yes": ["notes.exe", "x.exe"], "no": [] }));
+        assert_eq!(m.with("notes.exe", None), serde_json::json!({ "yes": [], "no": ["x.exe"] }));
+        assert_eq!(Marks::from_settings(&serde_json::Map::new()), Marks::default());
+    }
+}

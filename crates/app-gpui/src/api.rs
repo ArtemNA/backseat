@@ -34,6 +34,8 @@ enum Cmd {
     Watch(u64, Option<String>),
     Unwatch(u64),
     JoinVoice,
+    /// The go-live dialog, to ask for the source (a stream of the game with no game running).
+    AskGoLive,
     /// Anything else that must run on the UI thread (it writes the settings, as the UI does).
     Run(Box<dyn FnOnce(&mut Shell) -> Result<(), String> + Send>),
 }
@@ -143,14 +145,14 @@ pub fn start(core: &Arc<Core>, window: &mut Window, cx: &mut Context<Shell>) {
     apply();
     cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| loop {
         cx.background_executor().timer(Duration::from_millis(50)).await;
-        if this.update(cx, |s, cx| pump(s, cx)).is_err() {
+        if this.update_in(cx, |s, window, cx| pump(s, window, cx)).is_err() {
             break;
         }
     })
     .detach();
 }
 
-fn pump(s: &mut Shell, cx: &mut Context<Shell>) {
+fn pump(s: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
     // Nothing to do while the API is off (the usual case).
     if api::address().is_none() && QUEUE.lock().unwrap().is_empty() {
         return;
@@ -178,12 +180,30 @@ fn pump(s: &mut Shell, cx: &mut Context<Shell>) {
                 done(Ok(()));
             }
             Cmd::JoinVoice => s.join_voice_then(cx, Some(done)),
+            Cmd::AskGoLive => {
+                // Not over a dialog that is open (the settings, a stream being changed).
+                if !s.dialog_open() {
+                    s.open_golive(false, window, cx);
+                }
+                // Test runs stay on their desktop: no window brought to the front.
+                if core::testing() {
+                    eprintln!("test: api asks for the source");
+                } else {
+                    crate::show_main_window();
+                }
+                done(Ok(()));
+            }
             Cmd::Run(f) => {
                 done(f(s));
                 cx.notify();
             }
         }
     }
+}
+
+/// Runs a call on the UI thread without waiting for it.
+fn post(cmd: Cmd) {
+    QUEUE.lock().unwrap().push((cmd, Box::new(|_| {}), Arc::new(AtomicBool::new(false))));
 }
 
 /// Runs a call on the UI thread and waits for it.
@@ -467,6 +487,22 @@ fn live(core: &Arc<Core>, r: &Request, update: bool) -> Reply {
     }
     let given_kind = field!(r.opt_str("/source/kind")).map(|k| k.to_ascii_lowercase());
     let given_id = field!(r.opt_u64("/source/id"));
+    let ask = field!(r.opt_bool("ask")).unwrap_or(false);
+    // "game": the game being played, as its window (games::main_game).
+    let (given_kind, given_id) = match given_kind.as_deref() {
+        Some("game") => match core::games::main_game(&src.windows) {
+            Some(w) => (Some("window".to_string()), Some(w.hwnd)),
+            None => {
+                // "ask": the app's go-live dialog asks for the source instead.
+                if ask && !update {
+                    post(Cmd::AskGoLive);
+                    return Reply { status: 409, body: json!({ "ok": false, "error": "no game is running; Backseat asks for the source", "asked": true }) };
+                }
+                return conflict("no game is running (GET /sources: no window with \"game\": true)".into());
+            }
+        },
+        _ => (given_kind, given_id),
+    };
     // The source: given, else the running one, else the primary monitor.
     let kind = given_kind.clone().or_else(|| base.as_ref().map(|b| b.kind.clone())).unwrap_or_else(|| "monitor".into());
     // No id: the running one if the kind is the running one (an update), else the default.
@@ -494,7 +530,7 @@ fn live(core: &Arc<Core>, r: &Request, update: bool) -> Reply {
             let Some(w) = src.windows.iter().find(|w| w.hwnd == id) else { return Reply::err(404, "no such window (GET /sources)") };
             (w.hwnd, w.height as i64, Some(w.pid))
         }
-        _ => return Reply::err(400, "\"source.kind\" is \"monitor\" or \"window\""),
+        _ => return Reply::err(400, "\"source.kind\" is \"monitor\", \"window\" or \"game\""),
     };
     let stream = settings().get("stream").cloned().unwrap_or_default();
     let pref = |k: &str| stream.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
@@ -596,7 +632,8 @@ fn sources() -> Value {
     let codecs: Vec<&str> = ["av1", "h265", "h264"].into_iter().filter(|c| have.iter().any(|h| h == c)).collect();
     json!({
         "monitors": s.monitors.iter().map(|m| json!({ "id": m.handle, "name": m.name.trim_start_matches(r"\\.\"), "width": m.width, "height": m.height, "primary": m.primary })).collect::<Vec<_>>(),
-        "windows": s.windows.iter().map(|w| json!({ "id": w.hwnd, "title": w.title, "exe": w.exe, "pid": w.pid, "minimized": w.minimized, "width": w.width, "height": w.height })).collect::<Vec<_>>(),
+        "windows": s.windows.iter().map(|w| json!({ "id": w.hwnd, "title": w.title, "exe": w.exe, "pid": w.pid, "minimized": w.minimized, "width": w.width, "height": w.height, "game": w.game })).collect::<Vec<_>>(),
+        "game": core::games::main_game(&s.windows).map(|w| w.hwnd),
         "codecs": codecs,
         "modes": MODES,
         "kbit_presets": crate::room::PRESETS,

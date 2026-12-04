@@ -58,6 +58,9 @@ struct Src {
     /// A monitor's place on the desktop (x, y, width, height), for the layout.
     rect: Option<(i32, i32, i32, i32)>,
     primary: bool,
+    /// A window's program, and whether it counts as a game (`core::games`).
+    exe: String,
+    game: bool,
 }
 
 pub struct GoLiveState {
@@ -376,6 +379,17 @@ impl Shell {
         let limit = upload_limit();
         g.limit.update(cx, |i, cx| i.set_value(if limit > 0.0 { format!("{limit}") } else { String::new() }, window, cx));
         g.sources = Some(core::sources());
+        // Starting: the game being played is picked first, as in Discord (a later click or tab
+        // switch picks otherwise). STREAMER_DEBUG_NO_MAIN_GAME: not (the spoiled variant).
+        if !editing && std::env::var_os("STREAMER_DEBUG_NO_MAIN_GAME").is_none() {
+            if let Some(w) = g.sources.as_ref().and_then(|x| core::games::main_game(&x.windows)) {
+                g.screen = false;
+                g.pick = Some(w.hwnd);
+            }
+        }
+        if std::env::var_os("STREAMER_APP_TEST_PEEK_GOLIVE").is_some() {
+            eprintln!("test: go-live opens on {} {:?}", if g.screen { "monitor" } else { "window" }, g.pick);
+        }
         self.dialogs.golive = Some(g);
         self.dialogs.open = Some(Open::GoLive);
         self.golive_fixups();
@@ -405,12 +419,16 @@ impl Shell {
         let Some(g) = &self.dialogs.golive else { return vec![] };
         let Some(s) = &g.sources else { return vec![] };
         if g.screen {
-            let mut v: Vec<Src> = s.monitors.iter().map(|m| Src { id: m.handle, title: format!("{}{}", m.name.trim_start_matches(r"\\.\"), if m.primary { format!(" · {}", t("golive.primary")) } else { String::new() }), sub: format!("{}×{}", m.width, m.height), minimized: false, pid: None, height: m.height as i32, rect: Some((m.x, m.y, m.width, m.height)), primary: m.primary }).collect();
+            let mut v: Vec<Src> = s.monitors.iter().map(|m| Src { id: m.handle, title: format!("{}{}", m.name.trim_start_matches(r"\\.\"), if m.primary { format!(" · {}", t("golive.primary")) } else { String::new() }), sub: format!("{}×{}", m.width, m.height), minimized: false, pid: None, height: m.height as i32, rect: Some((m.x, m.y, m.width, m.height)), primary: m.primary, exe: String::new(), game: false }).collect();
             // As Windows lays them out: left to right, then top to bottom.
             v.sort_by_key(|x| x.rect.map(|r| (r.0, r.1)));
             v
         } else {
-            s.windows.iter().map(|w| Src { id: w.hwnd, title: w.title.clone(), sub: w.exe.clone(), minimized: w.minimized, pid: Some(w.pid), height: w.height as i32, rect: None, primary: false }).collect()
+            // Games first, as `core::sources` put them, each marked.
+            s.windows
+                .iter()
+                .map(|w| Src { id: w.hwnd, title: w.title.clone(), sub: if w.game { format!("{} · {}", t("golive.game"), w.exe) } else { w.exe.clone() }, minimized: w.minimized, pid: Some(w.pid), height: w.height as i32, rect: None, primary: false, exe: w.exe.clone(), game: w.game })
+                .collect()
         }
     }
 
@@ -420,7 +438,8 @@ impl Shell {
         let list = self.golive_list();
         let Some(g) = self.dialogs.golive.as_mut() else { return };
         if !list.iter().any(|x| Some(x.id) == g.pick) {
-            g.pick = if g.screen { list.iter().find(|x| x.primary).or(list.first()).map(|x| x.id) } else { None };
+            // Windows: the game being played, if any (games come first, on screen first).
+            g.pick = if g.screen { list.iter().find(|x| x.primary).or(list.first()).map(|x| x.id) } else { list.iter().find(|x| x.game && !x.minimized).or(list.iter().find(|x| x.game)).map(|x| x.id) };
             follow_new_source(g);
         }
         if let Some(p) = list.iter().find(|x| Some(x.id) == g.pick) {
@@ -582,6 +601,22 @@ impl Shell {
                 }))
         };
         let sources: Vec<AnyElement> = list.iter().map(|x| source(x, cx).into_any_element()).collect();
+        // The picked window's program: a game or not, as the user says (kept by its name).
+        let game_mark: Option<AnyElement> = (!screen).then(|| list.iter().find(|x| Some(x.id) == g.pick).filter(|x| !x.exe.is_empty())).flatten().map(|x| {
+            let exe = x.exe.clone();
+            Checkbox::new("golive-game")
+                .cursor_pointer()
+                .label(tf("golive.is_game", &[("exe", &exe)]))
+                .checked(x.game)
+                .on_click(cx.listener(move |s, v: &bool, _, cx| {
+                    set_setting("games", core::games::Marks::from_settings(&settings()).with(&exe, Some(*v)));
+                    if let Some(g) = s.dialogs.golive.as_mut() {
+                        g.sources = Some(core::sources());
+                    }
+                    cx.notify();
+                }))
+                .into_any_element()
+        });
         // The monitors as Windows lays them out, to scale (side by side, one above another);
         // a click on one picks it.
         let layout: Option<AnyElement> = (screen && !list.is_empty() && list.iter().all(|x| x.rect.is_some())).then(|| {
@@ -739,6 +774,7 @@ impl Shell {
                             Some(l) => d.child(l),
                             None => d.child(div().flex().flex_wrap().gap_2p5().children(sources)),
                         })
+                        .when_some(game_mark, |d, m| d.child(m))
                         .child(div().flex().flex_col().gap_2().child(legend(tu("golive.audio"))).child(audio_row))
                         .child(
                             div()
