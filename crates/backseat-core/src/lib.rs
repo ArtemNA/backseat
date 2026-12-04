@@ -1036,16 +1036,35 @@ fn mark_away(app: &App) {
 /// `games::shown_to_others`), looked up at most every 2 s (the windows are listed for it).
 fn current_game(marks: &games::Marks) -> Option<(u64, String, bool, String)> {
     static CACHE: Mutex<Option<(std::time::Instant, Option<(u64, String, bool, String)>, games::Marks)>> = Mutex::new(None);
-    let mut c = CACHE.lock().unwrap();
+    // STREAMER_DEBUG_GAME_LIST_LOCKED: the lock held over the listing, as before (the spoiled
+    // variant).
+    let held = std::env::var_os("STREAMER_DEBUG_GAME_LIST_LOCKED").map(|_| CACHE.lock().unwrap());
     // Kept 2 s, unless the marks changed meanwhile ("This is a game" shows at once).
-    if let Some((at, g, m)) = c.as_ref() {
-        if at.elapsed() < std::time::Duration::from_secs(2) && m == marks {
-            return g.clone();
-        }
+    let fresh = |c: &Option<(std::time::Instant, Option<(u64, String, bool, String)>, games::Marks)>| {
+        c.as_ref().filter(|(at, _, m)| at.elapsed() < std::time::Duration::from_secs(2) && m == marks).map(|(_, g, _)| g.clone())
+    };
+    let cached = match &held {
+        Some(c) => fresh(c),
+        None => fresh(&CACHE.lock().unwrap()),
+    };
+    if let Some(g) = cached {
+        return g;
+    }
+    // The windows listed with the lock let go: the UI thread (its tick) never waits behind
+    // another thread's listing (the local API's; the hang of 2026-12-04). Two listings at
+    // once each store theirs, the later one stays.
+    // STREAMER_DEBUG_GAME_LIST_SLOW_MS: a slower listing (tests: the hang gate's race made
+    // wide; the listing itself takes milliseconds).
+    if let Some(ms) = std::env::var("STREAMER_DEBUG_GAME_LIST_SLOW_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
     }
     let s = sources();
     let g = games::main_game(&s.windows).map(|w| (w.hwnd, games::name_of(w), games::shown_to_others(w, marks), w.exe.clone()));
-    *c = Some((std::time::Instant::now(), g.clone(), marks.clone()));
+    let entry = Some((std::time::Instant::now(), g.clone(), marks.clone()));
+    match held {
+        Some(mut c) => *c = entry,
+        None => *CACHE.lock().unwrap() = entry,
+    }
     g
 }
 

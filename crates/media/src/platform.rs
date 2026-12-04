@@ -275,14 +275,20 @@ pub fn windows() -> Vec<WindowInfo> {
         if got.is_ok() && cloaked != 0 {
             return true.into();
         }
-        let mut buf = [0u16; 256];
-        let n = GetWindowTextW(h, &mut buf);
-        if n <= 0 {
-            return true.into();
-        }
+        // Our own windows first, before their titles: GetWindowTextW sends WM_GETTEXT to a
+        // window of this process and waits for its thread. Listed from another thread (the
+        // local API's) while the UI thread waited on that thread (the game's cache lock), the
+        // app hung for good (0.4.0-beta.2, 2026-12-04). Other processes' titles are read
+        // without a message. STREAMER_DEBUG_OWN_TITLE_FIRST: the title first, as before.
         let mut pid = 0u32;
         GetWindowThreadProcessId(h, Some(&mut pid));
-        if pid == std::process::id() {
+        let own_first = std::env::var_os("STREAMER_DEBUG_OWN_TITLE_FIRST").is_none();
+        if own_first && pid == std::process::id() {
+            return true.into();
+        }
+        let mut buf = [0u16; 256];
+        let n = GetWindowTextW(h, &mut buf);
+        if n <= 0 || pid == std::process::id() {
             return true.into();
         }
         // Our video windows live in video processes of their own now (`crate::videoproc`): a
