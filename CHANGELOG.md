@@ -2,6 +2,17 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.4.0-beta.2
+
+The game you play, shown to your friends, and streamed with one click. Works with friends on 0.3 and 0.4.0-beta.1 (they do not see what you play).
+
+- **Your game above your name, as in Discord.** Backseat finds the game you play (one in a Steam, Epic, GOG, Xbox or other game library, or a program you marked as a game) and shows it to the others in your room: "Playing Elden Ring". The name is the game's folder in its library, never a window's title. On by default in ordinary rooms and direct connections, off in temporary rooms; the "Shared" menu under it turns it on or off per room.
+- **Stream your game with one click.** The button next to it starts streaming the game at once, with the quality you used last. "Go live" still opens on your last choice.
+- **Games come first in the list of windows** to stream, marked as games. A window over the whole monitor may count as a game there, but is never shown to others.
+- **The window tab of "Go live" shows its pictures at once** (they came up to 2 s later).
+- **A picture in the chat shows alone**, without the file card under it; its name, size and "show in folder" are in its corner when the mouse is over it.
+- Local API: the game in `/status` and for each member, `{"kind": "game"}` as a stream's source (a Stream Deck key can stream the game you play), `POST /game/share`. See [API.md](API.md).
+
 ## 0.4.0-beta.1
 
 One connection per friend. Works with friends still on 0.3 (with them everything goes as before).
