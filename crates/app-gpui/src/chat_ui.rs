@@ -1590,6 +1590,11 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                     }
                 }
                 "room" => s.open_conv(None, window, cx),
+                // An error said in the room (as a failed action says one).
+                "error" => {
+                    s.error = Some(arg.clone());
+                    s.error_since = Some(Instant::now());
+                }
                 // Search: the box's text, a filter by name (files, images, links, code, day,
                 // week), every chat or this one, and the first result opened.
                 "search" => {

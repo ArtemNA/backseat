@@ -369,6 +369,14 @@ impl Shell {
                 }
                 on.then(|| (w.streamer, text.clone()))
             }).collect();
+            // An error or "reconnecting" is said over the videos too (the line for it floats
+            // over the middle and the video windows lie above it): before the frame rate.
+            // STREAMER_DEBUG_LINE_IN_FLOW: only in the line, as before (the spoiled variant).
+            let line = self.error.clone().or_else(|| self.snap.reconnecting.then(|| t("notice.reconnecting").to_string()));
+            let notices = match line.filter(|_| std::env::var_os("STREAMER_DEBUG_LINE_IN_FLOW").is_none()) {
+                Some(l) => self.snap.watches.iter().map(|w| (w.streamer, l.clone())).collect(),
+                None => notices,
+            };
             core::video_notices(&self.core, &notices);
         }
         if let Some(n) = self.snap.notice.clone() {

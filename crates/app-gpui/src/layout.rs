@@ -775,8 +775,22 @@ impl Shell {
         };
         let overflow = self.room.overflow.clone();
         let center = self.room.center.clone();
+        let stage_shown = !watched.is_empty() && !folded && !self.room.videos_hidden;
+        let floating = line.clone().filter(|_| !stage_shown && std::env::var_os("STREAMER_DEBUG_LINE_IN_FLOW").is_none()).map(|(text, bg, fg)| {
+            let tip = text.clone();
+            div()
+                .absolute()
+                .top(px(56.))
+                .left_0()
+                .right_0()
+                .px_4()
+                .flex()
+                .justify_center()
+                .child(div().id("below-line").max_w_full().h(px(30.)).flex().items_center().px_3().rounded_md().shadow_md().bg(rgb(bg)).text_color(rgb(fg)).text_xs().tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)).child(div().min_w_0().truncate().child(text)))
+        });
         div()
             .id("center")
+            .relative()
             .flex_1()
             .h_full()
             .min_w_0()
@@ -784,9 +798,12 @@ impl Shell {
             .flex()
             .flex_col()
             .child(header)
-            .when_some(line, |d, (text, bg, fg)| {
-                let tip = text.clone();
-                d.child(div().id("below-line").mx_4().mt_2().h(px(30.)).flex_none().flex().items_center().px_3().rounded_md().bg(rgb(bg)).text_color(rgb(fg)).text_xs().tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)).child(div().min_w_0().truncate().child(text)))
+            // An error or "reconnecting": floating under the header, over what is there, instead
+            // of a line that came and went and moved the videos and the chat (2026-12-04). Over
+            // shown videos it is said on them (the video windows lie above this one).
+            // STREAMER_DEBUG_LINE_IN_FLOW: a line in the layout, as before (the spoiled variant).
+            .when_some(line.filter(|_| std::env::var_os("STREAMER_DEBUG_LINE_IN_FLOW").is_some()), |d, (text, bg, fg)| {
+                d.child(div().id("below-line").mx_4().mt_2().h(px(30.)).flex_none().flex().items_center().px_3().rounded_md().bg(rgb(bg)).text_color(rgb(fg)).text_xs().child(div().min_w_0().truncate().child(text)))
             })
             .children(stage)
             .children(also)
@@ -806,6 +823,8 @@ impl Shell {
                 .h(px(0.))
                 .flex_none(),
             )
+            // The floating line, drawn over the rest.
+            .children(floating)
             // Dragging the stage's edge: anywhere over the middle, until the button is let go.
             .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
                 if let Some((y0, h0)) = s.layout.drag {
