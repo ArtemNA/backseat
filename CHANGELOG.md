@@ -2,6 +2,19 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.4.0-beta.3
+
+Fixes for 0.4.0-beta.2. Works with friends on 0.3 and earlier 0.4 betas.
+
+- **Backseat no longer hangs while the local API is on** (for example with the Stream Deck plugin). Looking up the game you play from the API and from the window at the same time could stop the window for good.
+- **The "fewer frames shown" warning is drawn over the video**, under its badge, instead of a line above the videos that came and went and moved the whole layout. It comes and goes only after 3 s, so the first second of watching no longer blinks it.
+- **Chat text can be selected with the mouse and copied with Ctrl+C**, across several messages too. Links and spoilers still open with a click.
+- **"Show what I play" in the settings** (on by default) turns the game status off for every room and direct connection at once.
+- **"This is a game" button** for a window over the whole monitor that only looks like a game: it is never shown to others until you mark its program as a game ("Go live" no longer shows it ticked).
+- **The game shown is the one on screen**, before a minimized one.
+- **A picture's corner menu in the chat sits on the picture**, not over the empty band beside a wide one.
+- Watching over the one connection: after the connection is made anew, the picture recovers from a loss at once again (it waited for the next planned key frame).
+
 ## 0.4.0-beta.2
 
 The game you play, shown to your friends, and streamed with one click. Works with friends on 0.3 and 0.4.0-beta.1 (they do not see what you play).
