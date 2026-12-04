@@ -48,7 +48,6 @@ pub struct ChatText {
     on_click: Option<OnClick>,
     color: Hsla,
     order: u64,
-    focus: Option<FocusHandle>,
 }
 
 /// What this paragraph keeps between frames: its part in the window's selection, and a press
@@ -62,7 +61,7 @@ pub struct Kept {
 impl ChatText {
     pub fn new(id: impl Into<ElementId>, text: impl Into<SharedString>, highlights: Vec<(Range<usize>, HighlightStyle)>, color: Hsla) -> Self {
         let text = text.into();
-        Self { id: id.into(), styled: StyledText::new(text.clone()).with_highlights(highlights), text, clicks: vec![], on_click: None, color, order: 0, focus: None }
+        Self { id: id.into(), styled: StyledText::new(text.clone()).with_highlights(highlights), text, clicks: vec![], on_click: None, color, order: 0 }
     }
 
     /// Its place among the window's selectable texts (a selection from one to another takes
@@ -73,15 +72,6 @@ impl ChatText {
     pub fn order(mut self, order: u64) -> Self {
         static ONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         self.order = if *ONE.get_or_init(|| std::env::var_os("STREAMER_DEBUG_TEXT_ONE_ORDER").is_some()) { 0 } else { order };
-        self
-    }
-
-    /// What takes the focus when a drag selected text (the list it is in): Ctrl+C must reach
-    /// the window's Copy from it. None: the focus is let go of (and Ctrl+C reaches nothing).
-    /// STREAMER_DEBUG_TEXT_BLUR: let go of, as at first (the spoiled variant).
-    pub fn focus_on_select(mut self, focus: FocusHandle) -> Self {
-        static BLUR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        self.focus = (!*BLUR.get_or_init(|| std::env::var_os("STREAMER_DEBUG_TEXT_BLUR").is_some())).then_some(focus);
         self
     }
 
@@ -185,31 +175,16 @@ impl Element for ChatText {
             }
         });
         let (press, clicks, hb, on_click) = (kept.press.clone(), self.clicks.clone(), hitbox.clone(), self.on_click.clone());
-        let take = self.focus.clone();
-        let take = move |window: &mut Window, cx: &mut App| match &take {
-            Some(f) => f.focus(window, cx),
-            None => window.blur(cx),
-        };
         window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || e.button != MouseButton::Left {
                 return;
             }
             // Only a press that began in this paragraph.
             let Some(pressed) = press.take() else { return };
-            // A drag that selected something: the focus leaves the message box (its Ctrl+C,
-            // nothing selected in it, copied nothing over the clipboard instead of this text)
-            // for the list (`focus_on_select`). A plain click leaves the focus where it was.
+            // A drag that selected something is no click (the focus: `focus_after_drag`).
             if !TextSelection::selected_text(window, cx).is_empty() {
-                take(window, cx);
                 return;
             }
-            // (A drag quicker than a frame: what it selected is known once painted.)
-            let later = take.clone();
-            window.on_next_frame(move |window, cx| {
-                if !TextSelection::selected_text(window, cx).is_empty() {
-                    later(window, cx);
-                }
-            });
             // A click: pressed and let go on the same clickable range, as InteractiveText did.
             if let (Some(i), Some(f)) = (pressed, on_click.as_ref()) {
                 if hb.is_hovered(window) && Self::hit(&layout, &clicks, e.position) == Some(i) {
@@ -218,4 +193,41 @@ impl Element for ChatText {
             }
         });
     }
+}
+
+/// Over the chat's messages (`area`, painted each frame): a drag begun anywhere in it (on a
+/// text, beside it, on a name, between messages) that selected text gives the focus to
+/// `focus`, under the window's Root: Ctrl+C then reaches its Copy, which copies the selection.
+/// Left in the message box, Ctrl+C went to the box's own copy (nothing selected in it) and
+/// copied nothing; with nothing focused it reached nothing (review 2026-12-04). A plain click
+/// leaves the focus where it was (typing goes on).
+/// STREAMER_DEBUG_TEXT_BLUR: the focus let go of instead (the spoiled variant).
+/// `pressed`: kept by the caller across frames (the press and the release come in different
+/// ones).
+pub fn focus_after_drag(area: Bounds<Pixels>, focus: FocusHandle, pressed: Rc<std::cell::Cell<bool>>, window: &mut Window) {
+    static BLUR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let blur = *BLUR.get_or_init(|| std::env::var_os("STREAMER_DEBUG_TEXT_BLUR").is_some());
+    let take = move |window: &mut Window, cx: &mut App| if blur { window.blur(cx) } else { focus.focus(window, cx) };
+    let p = pressed.clone();
+    window.on_mouse_event(move |e: &MouseDownEvent, phase, _, _| {
+        if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
+            p.set(area.contains(&e.position));
+        }
+    });
+    window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+        if phase != DispatchPhase::Capture || e.button != MouseButton::Left || !pressed.take() {
+            return;
+        }
+        if !TextSelection::selected_text(window, cx).is_empty() {
+            take(window, cx);
+            return;
+        }
+        // (A drag quicker than a frame: what it selected is known once painted.)
+        let later = take.clone();
+        window.on_next_frame(move |window, cx| {
+            if !TextSelection::selected_text(window, cx).is_empty() {
+                later(window, cx);
+            }
+        });
+    });
 }

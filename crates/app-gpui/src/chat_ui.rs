@@ -31,6 +31,8 @@ pub struct ChatPanel {
     /// nothing focused it reached nothing (review 2026-12-04); in the message box it is the
     /// box's own Copy.
     list_focus: FocusHandle,
+    /// A left press began over the messages (`seltext::focus_after_drag`).
+    list_pressed: std::rc::Rc<std::cell::Cell<bool>>,
     /// `chats::chat_gen` when read last.
     seen: u64,
     /// `chats::chat_file_gen` when the files' states were read.
@@ -105,7 +107,7 @@ impl ChatPanel {
             }
         });
         let open = settings().get("chat.open").and_then(|v| v.as_bool()).unwrap_or(true);
-        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), list_focus: cx.focus_handle(), seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, follow: true, last_max: px(0.), last_off: px(0.), reported: String::new(), placeholder: String::new(), files: HashMap::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], lightbox: None, img_cache: None, dims: Default::default(), parsed: Default::default(), _sub }
+        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), list_focus: cx.focus_handle(), list_pressed: Default::default(), seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, follow: true, last_max: px(0.), last_off: px(0.), reported: String::new(), placeholder: String::new(), files: HashMap::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], lightbox: None, img_cache: None, dims: Default::default(), parsed: Default::default(), _sub }
     }
 
     /// The chat on screen.
@@ -637,7 +639,10 @@ impl Shell {
             .min_w_0()
             .flex()
             .flex_col()
-            .child(crate::scroll_y(list, &p.scroll).flex_1())
+            .child(crate::scroll_y(list, &p.scroll).flex_1().child({
+                let (focus, pressed) = (p.list_focus.clone(), p.list_pressed.clone());
+                canvas(|bounds, _, _| bounds, move |_, area, window, _| crate::seltext::focus_after_drag(area, focus, pressed, window)).absolute().inset_0()
+            }))
             // Where the focus goes after a drag selected text (`list_focus`): nothing to press,
             // so a click never takes the focus from the message box (on the list it did).
             .child(div().absolute().size_0().track_focus(&p.list_focus))
@@ -815,7 +820,7 @@ impl Shell {
                 }
             })).into_any_element();
         }
-        div().min_w_0().text_color(rgb(color::text())).child(crate::seltext::ChatText::new(SharedString::from(format!("t-{id}-{bi}")), text, hl, tint(color::accent(), 0.35)).order(order).focus_on_select(self.chat.list_focus.clone()).on_click(ranges, move |i, _, cx| {
+        div().min_w_0().text_color(rgb(color::text())).child(crate::seltext::ChatText::new(SharedString::from(format!("t-{id}-{bi}")), text, hl, tint(color::accent(), 0.35)).order(order).on_click(ranges, move |i, _, cx| {
             let (_, link, key) = clicks[i].clone();
             match link {
                 Some(u) => open_link(&u, cx),
@@ -1292,11 +1297,17 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
             // is selected and whether the box kept the focus (Ctrl+C would go to it).
             if action == "select" || action == "click" {
                 // "select|A|B": from the start of A to the end of B (another paragraph or message).
+                // "select|<A|B": pressed 40 px left of A (beside the text, not on it).
                 let (first, last) = arg.split_once('|').unwrap_or((arg.as_str(), arg.as_str()));
-                let (Some((a, _)), Some((_, b))) = (crate::seltext::test_span(first), crate::seltext::test_span(last)) else {
+                let (beside, first) = match first.strip_prefix('<') { Some(f) => (true, f), None => (false, first) };
+                let last = if last == arg.as_str() { first } else { last };
+                let (Some((mut a, _)), Some((_, b))) = (crate::seltext::test_span(first), crate::seltext::test_span(last)) else {
                     eprintln!("test: chat no text {arg:?} on screen");
                     continue;
                 };
+                if beside {
+                    a.x -= px(40.);
+                }
                 let (from, to) = if action == "select" { (a, b) } else { let m = point((a.x + b.x) / 2.0, a.y); (m, m) };
                 let _ = this.update_in(cx, |s, window, cx| s.chat.input.update(cx, |i, cx| i.focus(window, cx)));
                 executor.timer(Duration::from_millis(150)).await;
