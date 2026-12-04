@@ -32,7 +32,8 @@ impl Shell {
                         .child(div().id("game-name").truncate().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(g.name.clone()))
                         // A guess (a window over its whole monitor): not shown to the others
                         // until its user says it is a game (2026-12-04).
-                        .when(!g.shown, |d| {
+                        // (With the settings' switch off nothing is shown anyway: that is said.)
+                        .when(!g.shown && g.status, |d| {
                             d.child(
                                 div()
                                     .flex()
@@ -55,7 +56,7 @@ impl Shell {
                             )
                         })
                         // The settings' switch off: hidden everywhere, no room menu.
-                        .when(g.shown && !g.status, |d| d.child(div().id("game-status-off").text_xs().text_color(rgb(color::muted())).child(t("game.status_off"))))
+                        .when(!g.status, |d| d.child(div().id("game-status-off").text_xs().text_color(rgb(color::muted())).child(t("game.status_off"))))
                         .when(g.shown && g.status, |d| d.child(
                             div()
                                 .id("game-share")

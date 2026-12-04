@@ -908,8 +908,14 @@ impl crate::link::Receiver for LinkIn {
         let known = self.srcs.lock().unwrap().get(&route).cloned().filter(|s| !per_stream || s.name() == format!("link-in-{stream}"));
         let src = match known {
             Some(s) => {
-                let was = self.from.lock().unwrap().insert(route, stream);
-                if was.is_some_and(|was| was != stream) {
+                // Only a newer stream takes over (streams are numbered up, `link::receive`): a
+                // packet the old link still gives during a remake neither turns the key frame
+                // requests back to its sink for good nor logs every packet (review 2026-12-04).
+                // `backs` under `from`'s lock, so the two never disagree; the probe takes only
+                // `backs`.
+                let mut from = self.from.lock().unwrap();
+                if from.get(&route).is_some_and(|was| *was < stream) {
+                    from.insert(route, stream);
                     eprintln!("viewer: {route:?} goes on from stream {stream} over the one connection made anew");
                     // STREAMER_DEBUG_LINK_KEY_FIRST_BACK: the first stream's sink kept, as
                     // before (the spoiled variant).
@@ -917,6 +923,7 @@ impl crate::link::Receiver for LinkIn {
                         self.backs.lock().unwrap().insert(route, back.downgrade());
                     }
                 }
+                drop(from);
                 s
             }
             None => {

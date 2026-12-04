@@ -99,10 +99,13 @@ pub fn classify(windows: &mut Vec<WindowInfo>, marks: &Marks) {
     windows.sort_by_key(|w| !w.game);
 }
 
-/// The game being played: the first game that is not minimized, else the first game.
-/// `windows` as `classify` left them.
+/// The game being played: on screen first, and one the others may see (a library's or marked)
+/// before a guess (a window over its whole monitor), else a minimized one the same way.
+/// `windows` as `classify` left them. (Review 2026-12-04: a full-screen browser beside a
+/// library game took its place, the status and the quick stream with it.)
 pub fn main_game(windows: &[WindowInfo]) -> Option<&WindowInfo> {
-    windows.iter().find(|w| w.game && !w.minimized).or_else(|| windows.iter().find(|w| w.game))
+    let first = |on_screen: bool, shown: bool| windows.iter().find(|w| w.game && (!on_screen || !w.minimized) && (!shown || w.shown));
+    first(true, true).or_else(|| first(true, false)).or_else(|| first(false, true)).or_else(|| first(false, false))
 }
 
 /// Whether the game we play is shown to the others in `room`: the settings'
@@ -230,6 +233,13 @@ mod tests {
         let mut v = vec![win(5, "a.exe", r"D:\games\a.exe", false, true), win(6, "b.exe", r"D:\games\b.exe", false, true)];
         classify(&mut v, &none);
         assert_eq!(main_game(&v).map(|w| w.hwnd), Some(5));
+        // A library game before a full-screen guess, both on screen; a guess on screen before
+        // a minimized library game.
+        let mut v = vec![win(8, "browser.exe", r"C:\Apps\browser.exe", true, false), win(9, "g.exe", r"D:\steamapps\common\G\g.exe", false, false)];
+        classify(&mut v, &none);
+        assert_eq!(main_game(&v).map(|w| w.hwnd), Some(9));
+        v[1].minimized = true;
+        assert_eq!(main_game(&v).map(|w| w.hwnd), Some(8));
         let mut v = vec![win(7, "Code.exe", r"C:\VS Code\Code.exe", false, false)];
         classify(&mut v, &none);
         assert!(main_game(&v).is_none());
