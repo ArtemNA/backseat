@@ -465,6 +465,30 @@ pub fn adapters_report() -> String {
     "unknown".into()
 }
 
+/// CPU time so far, in 100 ns units: this process's (kernel + user), and the whole machine's
+/// busy and total (all cores). Only read.
+#[cfg(windows)]
+pub fn cpu_times() -> Option<(u64, u64, u64)> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
+    let v = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+    let (mut c, mut e, mut k, mut u) = Default::default();
+    let (mut si, mut sk, mut su) = Default::default();
+    unsafe {
+        GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u).ok()?;
+        GetSystemTimes(Some(&mut si), Some(&mut sk), Some(&mut su)).ok()?;
+    }
+    // The system's kernel time includes its idle time.
+    let total = v(sk) + v(su);
+    Some((v(k) + v(u), total.saturating_sub(v(si)), total))
+}
+
+#[cfg(not(windows))]
+pub fn cpu_times() -> Option<(u64, u64, u64)> {
+    None
+}
+
+
 /// A connected Wi-Fi link's state, for the log: band by channel, standard, signal quality and
 /// link rates; no network name or address. None without a connected Wi-Fi adapter. wlanapi.dll
 /// is loaded when asked (it is missing on some Windows editions), and only read: nothing about

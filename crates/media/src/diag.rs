@@ -546,7 +546,94 @@ pub fn net_minute() {
         eprintln!("net: {w}");
     }
     crate::platform::wifi_refresh();
+    cpu_minute();
     *g = Some((Instant::now(), adapters));
+}
+
+/// The CPU over a minute, from one-second samples: this process in % of one core and the
+/// whole machine in % of all its cores, each as a mean and the busiest second. A voice that
+/// breaks while the machine is busy (a game loading) shows next to it.
+pub struct CpuMeter {
+    cores: f64,
+    last: Option<(Instant, u64, u64, u64)>,
+    n: u32,
+    proc_sum: f64,
+    proc_max: f64,
+    sys_sum: f64,
+    sys_max: f64,
+}
+
+impl CpuMeter {
+    pub fn new(cores: usize) -> Self {
+        Self { cores: cores.max(1) as f64, last: None, n: 0, proc_sum: 0.0, proc_max: 0.0, sys_sum: 0.0, sys_max: 0.0 }
+    }
+
+    /// Times so far (100 ns units: this process, the machine busy, the machine in all).
+    pub fn sample(&mut self, now: Instant, proc: u64, busy: u64, total: u64) {
+        if let Some((t, p0, b0, a0)) = self.last {
+            let wall = now.duration_since(t).as_secs_f64() * 1e7;
+            if wall > 0.0 && total > a0 {
+                let p = 100.0 * proc.saturating_sub(p0) as f64 / wall;
+                let s = 100.0 * busy.saturating_sub(b0) as f64 / (total - a0) as f64;
+                self.n += 1;
+                self.proc_sum += p;
+                self.proc_max = self.proc_max.max(p);
+                self.sys_sum += s;
+                self.sys_max = self.sys_max.max(s);
+            }
+        }
+        self.last = Some((now, proc, busy, total));
+    }
+
+    /// The line for the samples since the last one (None without any); they start over.
+    pub fn take_line(&mut self) -> Option<String> {
+        if self.n == 0 {
+            return None;
+        }
+        let n = f64::from(self.n);
+        let line = format!(
+            "diag cpu, last minute: Backseat {:.0} % of one core (busiest second {:.0}), the machine {:.0} % of its {} cores (busiest second {:.0})",
+            self.proc_sum / n,
+            self.proc_max,
+            self.sys_sum / n,
+            self.cores,
+            self.sys_max
+        );
+        (self.n, self.proc_sum, self.proc_max, self.sys_sum, self.sys_max) = (0, 0.0, 0.0, 0.0, 0.0);
+        Some(line)
+    }
+}
+
+/// Asks for the CPU line: logged once a minute while anything asked within the last 90 s
+/// (voice, a stream's minute logs), so an idle app writes none. The sampling thread starts
+/// on the first call and samples every second.
+pub fn cpu_minute() {
+    static WANTED: Mutex<Option<Instant>> = Mutex::new(None);
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    *WANTED.lock().unwrap() = Some(Instant::now());
+    if off() {
+        return;
+    }
+    STARTED.call_once(|| {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let _ = std::thread::Builder::new().name("diag-cpu".into()).spawn(move || {
+            let mut m = CpuMeter::new(cores);
+            let mut since = Instant::now();
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let Some((p, b, t)) = crate::platform::cpu_times() else { return };
+                let now = Instant::now();
+                m.sample(now, p, b, t);
+                if now.duration_since(since) >= Duration::from_secs(60) {
+                    since = now;
+                    let wanted = WANTED.lock().unwrap().is_some_and(|w| w.elapsed() < Duration::from_secs(90));
+                    if let (Some(line), true) = (m.take_line(), wanted) {
+                        eprintln!("{line}");
+                    }
+                }
+            }
+        });
+    });
 }
 
 pub fn watch_queue_drops(queue: &gst::Element, name: String) {
@@ -775,5 +862,29 @@ mod mic_cut_tests {
         let line = m.take_line(now).unwrap();
         assert!(line.contains("speech in 4 of 5 200-ms windows; cut by the echo/noise processing 1, by the denoiser 1 (at -0s -0s)"), "{line}");
         assert_eq!(m.take_line(now), None, "the next minute starts from nothing");
+    }
+}
+
+#[cfg(test)]
+mod cpu_tests {
+    use super::CpuMeter;
+    use std::time::{Duration, Instant};
+
+    /// Two seconds: this process used 0.5 s then 1.5 s of CPU (50 % and 150 % of one core);
+    /// the machine (8 cores) was busy 25 % then 75 %. Mean and busiest second of each; nothing
+    /// before the second sample and after the line.
+    #[test]
+    fn cpu_line_means_and_peaks() {
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let mut m = CpuMeter::new(8);
+        m.sample(s(0), 0, 0, 0);
+        assert_eq!(m.take_line(), None);
+        // The machine's total per second: 8 cores x 1e7.
+        m.sample(s(1), 5_000_000, 20_000_000, 80_000_000);
+        m.sample(s(2), 20_000_000, 80_000_000, 160_000_000);
+        let line = m.take_line().unwrap();
+        assert_eq!(line, "diag cpu, last minute: Backseat 100 % of one core (busiest second 150), the machine 50 % of its 8 cores (busiest second 75)");
+        assert_eq!(m.take_line(), None);
     }
 }

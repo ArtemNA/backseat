@@ -678,6 +678,7 @@ impl Voice {
         // For the log: breaks in what the microphone gives, and speech its processing removed
         // (captured, after webrtcdsp, as sent). The denoiser's output runs 1440 samples (30 ms)
         // behind (`denoise`: fft 960 - hop 480 + 2 hops of lookahead).
+        crate::diag::cpu_minute();
         crate::diag::watch_ts(&inp[4].static_pad("sink").unwrap(), "microphone capture".into());
         let denoiser_delay = if inp.len() - 3 > 4 { 1440 } else { 0 };
         crate::diag::watch_mic_cuts(&inp[4].static_pad("sink").unwrap(), &inp[4].static_pad("src").unwrap(), &inp[inp.len() - 3].static_pad("src").unwrap(), denoiser_delay);
@@ -2039,6 +2040,7 @@ fn receive(pipeline: &gst::Pipeline, mixer: &gst::Element, pad: &gst::Pad, id: P
                                 m.2 = 0;
                                 r
                             };
+                            crate::diag::cpu_minute();
                             eprintln!("voice {id}: waited {}..{} ms before the mixer over the last {} s, {} pieces dropped to catch up ({} of them not quiet); {gone} ms of sound missing in {n} gaps; cushion {cushion} ms", w.0, w.1, period.as_secs(), w.3 + w.4, w.4);
                             *w = (u64::MAX, 0, Instant::now(), 0, 0);
                         }
