@@ -1025,9 +1025,10 @@ fn mark_away(app: &App) {
     }
 }
 
-/// The game being played, looked up at most every 2 s (the windows are listed for it).
-fn current_game() -> Option<(u64, String)> {
-    static CACHE: Mutex<Option<(std::time::Instant, Option<(u64, String)>)>> = Mutex::new(None);
+/// The game being played (its window, its name, whether the others may see it:
+/// `games::shown_to_others`), looked up at most every 2 s (the windows are listed for it).
+fn current_game(marks: &games::Marks) -> Option<(u64, String, bool)> {
+    static CACHE: Mutex<Option<(std::time::Instant, Option<(u64, String, bool)>)>> = Mutex::new(None);
     let mut c = CACHE.lock().unwrap();
     if let Some((at, g)) = c.as_ref() {
         if at.elapsed() < std::time::Duration::from_secs(2) {
@@ -1035,28 +1036,29 @@ fn current_game() -> Option<(u64, String)> {
         }
     }
     let s = sources();
-    let g = games::main_game(&s.windows).map(|w| (w.hwnd, games::name_of(w)));
+    let g = games::main_game(&s.windows).map(|w| (w.hwnd, games::name_of(w), games::shown_to_others(w, marks)));
     *c = Some((std::time::Instant::now(), g.clone()));
     g
 }
 
 /// Tells each room (the open one and those in the background) the game we play where we
-/// share it (`games::shared_in`), else none. Only changes are sent (`Session::set_game`).
+/// share it (`games::shared_in`) and it may be shown (`games::shown_to_others`), else none.
+/// Only changes are sent (`Session::set_game`).
 fn mark_game(app: &App) -> Option<GameNow> {
-    let game = current_game();
     let settings = match state_load().remove("settings") {
         Some(serde_json::Value::Object(m)) => m,
         _ => Default::default(),
     };
+    let game = current_game(&games::Marks::from_settings(&settings));
     let open = app.session.lock().unwrap().clone();
     let mut all: Vec<Arc<Session>> = app.background.lock().unwrap().iter().map(|(_, s)| s.clone()).collect();
     all.extend(open.clone());
+    // STREAMER_DEBUG_NO_GAME_SHARE: test spoil, the game is never told to the others.
+    let spoil = std::env::var_os("STREAMER_DEBUG_NO_GAME_SHARE").is_some();
     for s in all {
-        // STREAMER_DEBUG_NO_GAME_SHARE: test spoil, the game is never told to the others.
-        let spoil = std::env::var_os("STREAMER_DEBUG_NO_GAME_SHARE").is_some();
-        s.set_game(game.as_ref().filter(|_| !spoil && games::shared_in(&settings, &s.room)).map(|g| g.1.clone()));
+        s.set_game(game.as_ref().filter(|g| !spoil && g.2 && games::shared_in(&settings, &s.room)).map(|g| g.1.clone()));
     }
-    game.map(|(hwnd, name)| GameNow { hwnd, name, shared: open.as_ref().is_some_and(|s| games::shared_in(&settings, &s.room)) })
+    game.map(|(hwnd, name, shown)| GameNow { hwnd, name, shared: shown && open.as_ref().is_some_and(|s| games::shared_in(&settings, &s.room)) })
 }
 
 fn snapshot_with(app: &App, take: bool) -> Snapshot {

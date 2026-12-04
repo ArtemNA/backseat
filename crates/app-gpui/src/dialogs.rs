@@ -284,6 +284,14 @@ impl Shell {
 
     /// The go-live dialog; `editing`: change the running stream instead of starting one.
     pub fn open_golive(&mut self, editing: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_golive_as(editing, false, window, cx);
+    }
+
+    /// `quick`: for a quick stream of the game (`quick_live`): the game is picked first and no
+    /// pictures are taken for a dialog that stays hidden. "Go live" itself opens as before, on
+    /// the last pick (user's decision 2026-12-04: only the game bar's button and the Stream
+    /// Deck key put the game first).
+    fn open_golive_as(&mut self, editing: bool, quick: bool, window: &mut Window, cx: &mut Context<Self>) {
         let first = self.dialogs.golive.is_none();
         let mut g = self.dialogs.golive.take().unwrap_or_else(|| GoLiveState {
             screen: true,
@@ -379,9 +387,9 @@ impl Shell {
         let limit = upload_limit();
         g.limit.update(cx, |i, cx| i.set_value(if limit > 0.0 { format!("{limit}") } else { String::new() }, window, cx));
         g.sources = Some(core::sources());
-        // Starting: the game being played is picked first, as in Discord (a later click or tab
-        // switch picks otherwise). STREAMER_DEBUG_NO_MAIN_GAME: not (the spoiled variant).
-        if !editing && std::env::var_os("STREAMER_DEBUG_NO_MAIN_GAME").is_none() {
+        // A quick stream: the game being played is picked first, as in Discord.
+        // STREAMER_DEBUG_NO_MAIN_GAME: not (the spoiled variant).
+        if quick && !editing && std::env::var_os("STREAMER_DEBUG_NO_MAIN_GAME").is_none() {
             if let Some(w) = g.sources.as_ref().and_then(|x| core::games::main_game(&x.windows)) {
                 g.screen = false;
                 g.pick = Some(w.hwnd);
@@ -411,10 +419,12 @@ impl Shell {
             })
             .detach();
         }
-        self.refresh_thumbs(cx);
-        // The other tab's too, at the same time: ready before its tab is clicked.
-        if let Some(screen) = self.dialogs.golive.as_ref().map(|g| g.screen) {
-            self.thumbs_for(!screen, cx);
+        if !quick {
+            self.refresh_thumbs(cx);
+            // The other tab's too, at the same time: ready before its tab is clicked.
+            if let Some(screen) = self.dialogs.golive.as_ref().map(|g| g.screen) {
+                self.thumbs_for(!screen, cx);
+            }
         }
         cx.notify();
     }
@@ -534,13 +544,22 @@ impl Shell {
     /// picked would (the settings' or the dialog's last quality). The dialog shows only if
     /// that fails, with the reason.
     pub fn quick_live(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_golive(false, window, cx);
+        // Once: not while live, a start is going, or a dialog is open (a second click started
+        // a second stream and showed its "already live" over the running one, review 2026-12-04).
+        if self.snap.live.is_some() || self.dialog_open() || self.dialogs.golive.as_ref().is_some_and(|g| g.busy) {
+            return;
+        }
+        self.open_golive_as(false, true, window, cx);
         let picked = self.dialogs.golive.as_ref().is_some_and(|g| !g.screen && g.pick.is_some());
         if !picked {
-            // No game any more: the dialog asks.
+            // No game any more: the dialog asks (with its pictures).
+            self.refresh_thumbs(cx);
             return;
         }
         self.dialogs.open = None;
+        if let Some(g) = self.dialogs.golive.as_mut() {
+            g.busy = true;
+        }
         let known = self.dialogs.golive.as_ref().is_some_and(|g| g.codecs.is_some());
         let codecs = (!known).then(|| cx.background_executor().spawn(async move { core::codecs() }));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
@@ -549,8 +568,15 @@ impl Shell {
                 None => None,
             };
             let _ = this.update(cx, |s, cx| {
-                if let (Some(g), Some(c)) = (s.dialogs.golive.as_mut(), codecs) {
-                    g.codecs = Some(c);
+                if let Some(g) = s.dialogs.golive.as_mut() {
+                    g.busy = false;
+                    if let Some(c) = codecs {
+                        g.codecs = Some(c);
+                    }
+                }
+                // The dialog opened meanwhile (by hand): it is the user's now, nothing starts.
+                if s.dialog_open() || s.snap.live.is_some() {
+                    return;
                 }
                 s.golive_fixups();
                 if std::env::var_os("STREAMER_APP_TEST_PEEK_GOLIVE").is_some() {
@@ -603,8 +629,10 @@ impl Shell {
                         Err(e) => {
                             g.error = Some(e);
                             // A quick stream (`quick_live`) starts with the dialog hidden: it
-                            // shows the reason.
-                            s.dialogs.open = Some(Open::GoLive);
+                            // shows the reason, unless another dialog was opened meanwhile.
+                            if s.dialogs.open.is_none() {
+                                s.dialogs.open = Some(Open::GoLive);
+                            }
                         }
                     }
                 }

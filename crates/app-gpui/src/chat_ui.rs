@@ -1370,7 +1370,9 @@ fn size_text(b: u64) -> String {
 /// (the spoiled variant).
 fn picture_bare(room: &str, f: &chat::FileRef, state: &FileState, mine: bool) -> bool {
     let is_picture = chat::files::mime_of(&chat::files::safe_name(&f.name)).starts_with("image/");
-    matches!(state, FileState::Done { .. })
+    // A picture file gone or empty keeps its card: with nothing to show the message was
+    // left blank, its name and folder button out of reach (review 2026-12-04).
+    matches!(state, FileState::Done { path } if std::fs::metadata(path).is_ok_and(|m| m.len() > 0))
         && is_picture
         && !(mine && chats::chat_uploads(room, &f.file_id).iter().any(|(_, s, z)| s < z))
         && std::env::var_os("STREAMER_DEBUG_PICTURE_CARD").is_none()

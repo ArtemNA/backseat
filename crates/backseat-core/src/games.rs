@@ -111,15 +111,39 @@ pub fn shared_in(settings: &serde_json::Map<String, serde_json::Value>, room: &s
     settings.get("game_share").and_then(|m| m.get(room)).and_then(|v| v.as_bool()).unwrap_or_else(|| protocol::temp::ends(room).is_none())
 }
 
-/// The name the others see: the window's title (games name their window), else the
-/// program's name without ".exe".
+/// The name the others see: the game's folder in its library ("Elden Ring" for
+/// `...\steamapps\common\Elden Ring\Game\eldenring.exe`), else the program's name without
+/// ".exe". Not the window's title: it may be anything (a document's name in a full-screen
+/// viewer), and some games put their frame rate in it, a new name every 2 s (review 2026-12-04).
+/// STREAMER_DEBUG_GAME_TITLE: the window's title and every game shown, the old way (the
+/// spoiled variant for the game gate).
 pub fn name_of(w: &WindowInfo) -> String {
-    let title = w.title.trim();
-    if !title.is_empty() {
-        return title.chars().take(80).collect();
+    if std::env::var_os("STREAMER_DEBUG_GAME_TITLE").is_some() && !w.title.trim().is_empty() {
+        return w.title.trim().chars().take(80).collect();
     }
-    let exe = w.exe.trim();
-    exe.strip_suffix(".exe").or_else(|| exe.strip_suffix(".EXE")).unwrap_or(exe).to_string()
+    let path = w.path.replace('/', "\\");
+    let lower = path.to_ascii_lowercase();
+    let from_library = LIBRARIES.iter().find_map(|l| lower.find(l).map(|i| i + l.len())).and_then(|start| path[start..].split('\\').next()).map(str::trim).filter(|n| !n.is_empty() && !n.contains('.'));
+    let name = match from_library {
+        Some(n) => n.to_string(),
+        None => {
+            let exe = w.exe.trim();
+            let lower = exe.to_ascii_lowercase();
+            if lower.ends_with(".exe") { exe[..exe.len() - 4].to_string() } else { exe.to_string() }
+        }
+    };
+    name.chars().take(80).collect()
+}
+
+/// Whether the game may be shown to the others: only one in a game library or marked a game
+/// by its user, never a guess from a window over its whole monitor (a browser, a document, a
+/// remote desktop full screen; user's decision 2026-12-04).
+pub fn shown_to_others(w: &WindowInfo, marks: &Marks) -> bool {
+    let r = reason(&w.path, &w.exe, w.fullscreen, marks);
+    if std::env::var_os("STREAMER_DEBUG_GAME_TITLE").is_some() {
+        return r.is_some();
+    }
+    matches!(r, Some("library" | "marked"))
 }
 
 #[cfg(test)]
@@ -128,6 +152,28 @@ mod tests {
 
     fn win(hwnd: u64, exe: &str, path: &str, fullscreen: bool, minimized: bool) -> WindowInfo {
         WindowInfo { hwnd, title: exe.into(), pid: 1, exe: exe.into(), path: path.into(), fullscreen, game: false, minimized, width: 1920, height: 1080 }
+    }
+
+    #[test]
+    fn names_from_the_library_folder_or_the_program() {
+        let mut w = win(1, "eldenring.exe", r"D:\SteamLibrary\steamapps\common\ELDEN RING\Game\eldenring.exe", false, false);
+        w.title = "ELDEN RING™ 144 FPS".into();
+        assert_eq!(name_of(&w), "ELDEN RING");
+        let w = win(2, "Dolphin.EXE", r"C:\Emu\Dolphin\Dolphin.EXE", true, false);
+        assert_eq!(name_of(&w), "Dolphin");
+        // A library entry without a folder after it: the program.
+        let w = win(3, "game.exe", r"C:\Games\game.exe", false, false);
+        assert_eq!(name_of(&w), "game");
+    }
+
+    #[test]
+    fn only_library_or_marked_games_are_shown() {
+        let none = Marks::default();
+        assert!(shown_to_others(&win(1, "eldenring.exe", r"D:\SteamLibrary\steamapps\common\Elden Ring\eldenring.exe", false, false), &none));
+        // A guess from full screen: streamed first, never shown to others.
+        assert!(!shown_to_others(&win(2, "browser.exe", r"C:\Apps\Yandexrowser.exe", true, false), &none));
+        let marked = Marks { yes: vec!["browser.exe".into()], no: vec![] };
+        assert!(shown_to_others(&win(2, "browser.exe", r"C:\Apps\Yandexrowser.exe", true, false), &marked));
     }
 
     #[test]
@@ -185,11 +231,9 @@ mod tests {
         s.insert("game_share".into(), serde_json::json!({ "K7M2Q9XR4TBA": false, "other": true }));
         assert!(!shared_in(&s, "K7M2Q9XR4TBA"));
         assert!(shared_in(&s, "other"));
-        assert_eq!(name_of(&win(1, "hunger.exe", "", false, false)), "hunger.exe");
+        // The program, never the window's title.
         let mut w = win(1, "hunger.exe", "", false, false);
         w.title = "  HUNGER  ".into();
-        assert_eq!(name_of(&w), "HUNGER");
-        w.title = String::new();
         assert_eq!(name_of(&w), "hunger");
     }
 
