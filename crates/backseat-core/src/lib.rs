@@ -350,6 +350,18 @@ pub struct PeerView {
     pub watching: bool,
     /// Connected here, with another room open ("in another room").
     pub away: bool,
+    /// The game they play (they share it in this room); ours for us, if shared here.
+    pub game: Option<String>,
+}
+
+/// The game we play now (`games::main_game`), for the bar above our name.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct GameNow {
+    /// Its window, to stream it.
+    pub hwnd: u64,
+    pub name: String,
+    /// Shown to the others in the open room.
+    pub shared: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -371,6 +383,8 @@ pub struct Snapshot {
     pub reconnecting: bool,
     /// Room codes of rooms kept connected in the background (watching or streaming there).
     pub background: Vec<String>,
+    /// The game we play, if any.
+    pub game: Option<GameNow>,
 }
 
 /// The room's voice chat as the UI shows it.
@@ -1011,19 +1025,56 @@ fn mark_away(app: &App) {
     }
 }
 
+/// The game being played, looked up at most every 2 s (the windows are listed for it).
+fn current_game() -> Option<(u64, String)> {
+    static CACHE: Mutex<Option<(std::time::Instant, Option<(u64, String)>)>> = Mutex::new(None);
+    let mut c = CACHE.lock().unwrap();
+    if let Some((at, g)) = c.as_ref() {
+        if at.elapsed() < std::time::Duration::from_secs(2) {
+            return g.clone();
+        }
+    }
+    let s = sources();
+    let g = games::main_game(&s.windows).map(|w| (w.hwnd, games::name_of(w)));
+    *c = Some((std::time::Instant::now(), g.clone()));
+    g
+}
+
+/// Tells each room (the open one and those in the background) the game we play where we
+/// share it (`games::shared_in`), else none. Only changes are sent (`Session::set_game`).
+fn mark_game(app: &App) -> Option<GameNow> {
+    let game = current_game();
+    let settings = match state_load().remove("settings") {
+        Some(serde_json::Value::Object(m)) => m,
+        _ => Default::default(),
+    };
+    let open = app.session.lock().unwrap().clone();
+    let mut all: Vec<Arc<Session>> = app.background.lock().unwrap().iter().map(|(_, s)| s.clone()).collect();
+    all.extend(open.clone());
+    for s in all {
+        // STREAMER_DEBUG_NO_GAME_SHARE: test spoil, the game is never told to the others.
+        let spoil = std::env::var_os("STREAMER_DEBUG_NO_GAME_SHARE").is_some();
+        s.set_game(game.as_ref().filter(|_| !spoil && games::shared_in(&settings, &s.room)).map(|g| g.1.clone()));
+    }
+    game.map(|(hwnd, name)| GameNow { hwnd, name, shared: open.as_ref().is_some_and(|s| games::shared_in(&settings, &s.room)) })
+}
+
 fn snapshot_with(app: &App, take: bool) -> Snapshot {
     mark_away(app);
+    let game = mark_game(app);
     let s = app.session.lock().unwrap().clone();
     let (notice, link) = if take { (app.notice.lock().unwrap().take(), app.link.lock().unwrap().take()) } else { (None, None) };
     let Some(s) = s else {
-        return Snapshot { connected: false, room: String::new(), title: None, me: 0, peers: vec![], watches: vec![], live: None, notice, link, direct: None, voice: voice_view(app), reconnecting: app.rejoining.load(std::sync::atomic::Ordering::SeqCst), background: background_rooms(app) };
+        return Snapshot { connected: false, room: String::new(), title: None, me: 0, peers: vec![], watches: vec![], live: None, notice, link, direct: None, voice: voice_view(app), reconnecting: app.rejoining.load(std::sync::atomic::Ordering::SeqCst), background: background_rooms(app), game };
     };
     let watching: Vec<u64> = s.watching().iter().map(|w| w.streamer).collect();
     let away = s.away_peers();
+    let games = s.game_peers();
+    let mine = game.as_ref().filter(|g| g.shared).map(|g| g.name.clone());
     let peers = s
         .peers()
         .into_iter()
-        .map(|p| PeerView { me: p.id == s.id, watching: watching.contains(&p.id), away: away.contains(&p.id), id: p.id, name: p.name, streaming: p.streaming })
+        .map(|p| PeerView { me: p.id == s.id, watching: watching.contains(&p.id), away: away.contains(&p.id), game: if p.id == s.id { mine.clone() } else { games.get(&p.id).cloned() }, id: p.id, name: p.name, streaming: p.streaming })
         .collect();
     Snapshot {
         connected: true,
@@ -1037,6 +1088,7 @@ fn snapshot_with(app: &App, take: bool) -> Snapshot {
         link,
         reconnecting: s.reconnecting(),
         background: background_rooms(app),
+        game,
         // "connected", "punching" (no direct way: a hole is being punched, waiting for the
         // other side), "failed" (no hole either) or "waiting".
         direct: s.direct.then(|| app.direct.lock().unwrap().as_ref().map(|(c, _)| c.status()).unwrap_or("waiting")),

@@ -104,6 +104,24 @@ pub fn main_game(windows: &[WindowInfo]) -> Option<&WindowInfo> {
     windows.iter().find(|w| w.game && !w.minimized).or_else(|| windows.iter().find(|w| w.game))
 }
 
+/// Whether the game we play is shown to the others in `room`: the settings'
+/// `"game_share": {"<room>": true|false}`, else yes, but not in a temporary room (it may be
+/// open to anyone with the link).
+pub fn shared_in(settings: &serde_json::Map<String, serde_json::Value>, room: &str) -> bool {
+    settings.get("game_share").and_then(|m| m.get(room)).and_then(|v| v.as_bool()).unwrap_or_else(|| protocol::temp::ends(room).is_none())
+}
+
+/// The name the others see: the window's title (games name their window), else the
+/// program's name without ".exe".
+pub fn name_of(w: &WindowInfo) -> String {
+    let title = w.title.trim();
+    if !title.is_empty() {
+        return title.chars().take(80).collect();
+    }
+    let exe = w.exe.trim();
+    exe.strip_suffix(".exe").or_else(|| exe.strip_suffix(".EXE")).unwrap_or(exe).to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +176,21 @@ mod tests {
         let mut v = vec![win(7, "Code.exe", r"C:\VS Code\Code.exe", false, false)];
         classify(&mut v, &none);
         assert!(main_game(&v).is_none());
+    }
+
+    #[test]
+    fn sharing_per_room_and_the_name() {
+        let mut s = serde_json::Map::new();
+        assert!(shared_in(&s, "K7M2Q9XR4TBA"));
+        s.insert("game_share".into(), serde_json::json!({ "K7M2Q9XR4TBA": false, "other": true }));
+        assert!(!shared_in(&s, "K7M2Q9XR4TBA"));
+        assert!(shared_in(&s, "other"));
+        assert_eq!(name_of(&win(1, "hunger.exe", "", false, false)), "hunger.exe");
+        let mut w = win(1, "hunger.exe", "", false, false);
+        w.title = "  HUNGER  ".into();
+        assert_eq!(name_of(&w), "HUNGER");
+        w.title = String::new();
+        assert_eq!(name_of(&w), "hunger");
     }
 
     #[test]

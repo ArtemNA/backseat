@@ -409,6 +409,8 @@ impl Shell {
             )
             .children(self.activity_lines(cx))
             .when(self.snap.connected && (self.snap.voice.joined || self.snap.voice.elsewhere.is_some()), |d| d.child(self.voice_bar(cx)))
+            // The game we play, above our name (as Discord).
+            .children(self.game_bar(self.act.live.is_some(), cx))
             // Live anywhere (a room in the background too): its buttons, not "Go live".
             .child(self.user_bar(&me, self.act.live.is_some(), cx))
     }
@@ -548,7 +550,9 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .child(div().truncate().text_color(rgb(if me { color::bright() } else { color::text() })).child(if me { format!("{} ({})", p.name, t("room.you")) } else { p.name.clone() }))
-                        .when(p.away && !me, |d| d.child(div().id(SharedString::from(format!("away-{id}"))).truncate().text_xs().text_color(rgb(color::muted())).child(t("room.away")))),
+                        .when(p.away && !me, |d| d.child(div().id(SharedString::from(format!("away-{id}"))).truncate().text_xs().text_color(rgb(color::muted())).child(t("room.away"))))
+                        // The game they play (they share it here), as Discord's "Playing".
+                        .when_some(p.game.clone().filter(|_| !p.away || me), |d, g| d.child(div().id(SharedString::from(format!("playing-{id}"))).truncate().text_xs().text_color(rgb(color::muted())).child(crate::i18n::tf("room.playing", &[("game", &g)])))),
                 )
                 .when(p.streaming, |d| d.child(div().px_1p5().rounded_sm().bg(rgb(color::live())).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child("LIVE")))
                 .when(!me, |d| d.on_click(cx.listener(move |s, _, w, cx| s.message_person(id, w, cx))))

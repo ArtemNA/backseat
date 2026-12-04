@@ -161,6 +161,7 @@ No token needed. Use it to check that the address is right.
     ]
   },
   "background_rooms": [],
+  "game": { "name": "Some Game", "shared": true },
   "voice": { "joined": true, "room": "K7M2Q9XR4TBA", "mic_muted": false, "deafened": false,
              "push_to_talk": false, "talking": true },
   "live": {
@@ -188,10 +189,12 @@ No token needed. Use it to check that the address is right.
 | `room.members[]` | Everyone in the room, you included (`me: true`). |
 | `members[].streaming` | They are live; you can watch them. |
 | `members[].watching` | You are watching them. |
+| `members[].game` | The game they play (0.4), `null` when none or when they do not share it in this room. For you: only while it is shared here. |
 | `members[].away` | Connected here with another room open (the app shows *In another room*). |
 | `members[].in_voice`, `speaking`, `mic_muted`, `deafened` | Voice chat state. `speaking` is true while their sound is above the speaking threshold. |
 | `members[].voice_link` | Our voice connection with them, while we are both in voice (else null): `connecting`, `punching` (no direct connection, a hole is being punched in the NAT), `punched` (connected through that hole) or `direct`. |
 | `members[].volume` | How loud they are for you, percent (100: as they speak); `null` for you, for those not in voice, and for everyone while your voice is in another room. |
+| `game` | The game you play (0.4; the bar above your name in the app), `null` when none: `name`, and `shared`: shown to the open room's members (see `/game/share`). |
 | `background_rooms` | Codes of rooms in the background with something going on there (you switched away while watching, streaming or in voice there). Every saved room stays connected; only these are listed. |
 | `voice.joined`, `voice.room` | You are in voice, and in which room's (it may be a background room). |
 | `voice.mic_muted`, `voice.deafened` | Your microphone and sound switches; `mic_muted` is true while deafened too (the microphone sends nothing then). They are kept between voice joins, so they are valid outside voice too. |
@@ -258,6 +261,18 @@ ends them in background rooms. Leaving voice works wherever you are in voice.
 Without a body each call toggles, as the app's buttons do: while deafened the microphone
 counts as off, and turning it on turns the sound on too. Both work outside voice too: they are what the next join
 starts with.
+
+### POST /api/v1/game/share
+
+```json
+{ "shared": false }
+{ "shared": true, "room": "K7M2Q9XR4TBA" }
+```
+
+0.4. Whether the game you play is shown to the members of a room: the open room, or `room`
+(a saved room's code, or a direct connection's). Without `shared` it toggles, as the app's
+"Shared ▾" menu does. By default it is shown in ordinary rooms and direct connections, not
+in temporary rooms. Replies with the status. No room open and no `room`: `409`.
 
 ### POST /api/v1/voice/members/{id}/volume
 

@@ -321,6 +321,24 @@ fn handle(core: &Arc<Core>, r: &Request) -> Reply {
                 Err(e) => conflict(e),
             }
         }
+        (_, true, ["game", "share"]) => {
+            // The open room, or {"room": code}; no "shared": toggles.
+            let snap = core::status(core);
+            let room = match field!(r.opt_str("room")) {
+                Some(r) => r,
+                None if snap.connected => snap.room.clone(),
+                None => return conflict("not in a room".into()),
+            };
+            let on = field!(r.opt_bool("shared")).unwrap_or_else(|| !core::games::shared_in(&settings(), &room));
+            let run = Cmd::Run(Box::new(move |_| {
+                crate::set_game_shared(&room, on);
+                Ok(())
+            }));
+            match ui(run, Duration::from_secs(5)) {
+                Ok(()) => Reply::ok(status(core)),
+                Err(e) => conflict(e),
+            }
+        }
         (_, true, ["live", "start"]) => live(core, r, false),
         (_, true, ["live", "update"]) => live(core, r, true),
         (_, true, ["live", "stop"]) => {
@@ -691,6 +709,7 @@ fn status(core: &Arc<Core>) -> Value {
                     "streaming": if p.me { live_now } else { p.streaming },
                     "watching": watched.contains(&p.id),
                     "away": p.away && !p.me,
+                    "game": p.game,
                     "in_voice": in_voice,
                     "speaking": v.speaking.contains(&p.id),
                     "mic_muted": in_voice && if p.me { v.mic_muted || v.deafened } else { v.muted.contains(&p.id) },
@@ -764,6 +783,7 @@ fn status(core: &Arc<Core>) -> Value {
         "reconnecting": s.reconnecting,
         "room": room,
         "background_rooms": s.background,
+        "game": s.game.as_ref().map(|g| json!({ "name": g.name, "shared": g.shared })),
         "voice": {
             "joined": voice_room.is_some(),
             "room": voice_room,

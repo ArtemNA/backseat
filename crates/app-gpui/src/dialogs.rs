@@ -507,6 +507,38 @@ impl Shell {
         .detach();
     }
 
+    /// The game bar's button: streams the game being played at once, as "Go live" with it
+    /// picked would (the settings' or the dialog's last quality). The dialog shows only if
+    /// that fails, with the reason.
+    pub fn quick_live(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_golive(false, window, cx);
+        let picked = self.dialogs.golive.as_ref().is_some_and(|g| !g.screen && g.pick.is_some());
+        if !picked {
+            // No game any more: the dialog asks.
+            return;
+        }
+        self.dialogs.open = None;
+        let known = self.dialogs.golive.as_ref().is_some_and(|g| g.codecs.is_some());
+        let codecs = (!known).then(|| cx.background_executor().spawn(async move { core::codecs() }));
+        cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+            let codecs = match codecs {
+                Some(t) => Some(t.await),
+                None => None,
+            };
+            let _ = this.update(cx, |s, cx| {
+                if let (Some(g), Some(c)) = (s.dialogs.golive.as_mut(), codecs) {
+                    g.codecs = Some(c);
+                }
+                s.golive_fixups();
+                if std::env::var_os("STREAMER_APP_TEST_PEEK_GOLIVE").is_some() {
+                    eprintln!("test: quick stream of {:?}", s.dialogs.golive.as_ref().and_then(|g| g.pick));
+                }
+                s.golive_start(cx);
+            });
+        })
+        .detach();
+    }
+
     /// "Start streaming" (or "Apply" while live).
     pub fn golive_start(&mut self, cx: &mut Context<Self>) {
         let list = self.golive_list();
@@ -545,7 +577,12 @@ impl Shell {
                             }
                             s.dialogs.open = None;
                         }
-                        Err(e) => g.error = Some(e),
+                        Err(e) => {
+                            g.error = Some(e);
+                            // A quick stream (`quick_live`) starts with the dialog hidden: it
+                            // shows the reason.
+                            s.dialogs.open = Some(Open::GoLive);
+                        }
                     }
                 }
                 s.tick(cx);
@@ -1538,7 +1575,9 @@ pub fn test_dialogs(window: &mut Window, cx: &mut Context<Shell>) {
     let change = std::env::var("STREAMER_APP_TEST_CHANGE").ok();
     // STREAMER_APP_TEST_SETTINGS=general|stream|watch|updates: the settings open at that tab.
     let show = std::env::var("STREAMER_APP_TEST_SETTINGS").ok();
-    if prefs.is_none() && golive.is_none() && change.is_none() && show.is_none() {
+    // STREAMER_APP_TEST_QUICK_LIVE=<secs>: that long after connecting, the game bar's stream button.
+    let quick = std::env::var("STREAMER_APP_TEST_QUICK_LIVE").ok().and_then(|v| v.parse::<u64>().ok());
+    if prefs.is_none() && golive.is_none() && change.is_none() && show.is_none() && quick.is_none() {
         return;
     }
     cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
@@ -1615,6 +1654,16 @@ pub fn test_dialogs(window: &mut Window, cx: &mut Context<Shell>) {
             if g == "start" {
                 let _ = this.update(cx, |s, cx| s.golive_start(cx));
             }
+        }
+        if let Some(q) = quick {
+            for _ in 0..120 {
+                if this.update(cx, |s, _| s.snap.connected).unwrap_or(false) {
+                    break;
+                }
+                ex.timer(Duration::from_millis(250)).await;
+            }
+            ex.timer(Duration::from_secs(q)).await;
+            let _ = this.update_in(cx, |s, window, cx| s.quick_live(window, cx));
         }
         if let Some(c) = change {
             let (mode, kbit) = c.split_once(' ').unwrap_or((c.as_str(), ""));

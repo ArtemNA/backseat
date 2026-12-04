@@ -31,6 +31,11 @@ const CHAT: &str = "t/";
 const LINK: &str = "m/";
 /// "away 1": I am connected here but have another room open; "away 0": this one is open.
 const AWAY: &str = "a/";
+/// "game <name>": the game I am playing (0.4); "game" with nothing: none, or not shared here.
+/// Older versions ignore it.
+const GAME: &str = "g/";
+/// The longest game name taken from another member, in characters.
+const GAME_NAME_MAX: usize = 80;
 /// A viewer to the streamer: "my connection with you is new (on a punched hole), make yours
 /// again". Not passed to the host's own messages.
 const RESTART: &str = "restart";
@@ -189,6 +194,10 @@ struct State {
     away: bool,
     /// Others who said they have another room open.
     away_peers: std::collections::HashSet<PeerId>,
+    /// The game we tell the others we play (`set_game`).
+    game: Option<String>,
+    /// What the others said they play.
+    game_peers: HashMap<PeerId, String>,
 }
 
 /// Peer ids in a direct session (no server, beta): the one who invited and the invited.
@@ -934,6 +943,32 @@ impl Session {
         self.client.to_peer(id).send(&format!("{AWAY}away"), if away { "1" } else { "0" });
     }
 
+    /// Tells the others which game we play (None: none, or not shared in this room). Only on
+    /// a change; who joins later hears it then.
+    pub fn set_game(&self, game: Option<String>) {
+        let others = {
+            let mut st = self.state.lock().unwrap();
+            if st.game == game {
+                return;
+            }
+            st.game = game;
+            st.peers.iter().map(|p| p.id).filter(|id| *id != self.id).collect::<Vec<_>>()
+        };
+        for id in others {
+            self.tell_game(id);
+        }
+    }
+
+    fn tell_game(&self, id: PeerId) {
+        let game = self.state.lock().unwrap().game.clone().unwrap_or_default();
+        self.client.to_peer(id).send(&format!("{GAME}game"), &game);
+    }
+
+    /// The games the others said they play.
+    pub fn game_peers(&self) -> HashMap<PeerId, String> {
+        self.state.lock().unwrap().game_peers.clone()
+    }
+
     /// Members who have another room open.
     pub fn away_peers(&self) -> std::collections::HashSet<PeerId> {
         self.state.lock().unwrap().away_peers.clone()
@@ -1243,6 +1278,9 @@ impl Session {
                 if self.state.lock().unwrap().away {
                     self.tell_away(id);
                 }
+                if self.state.lock().unwrap().game.is_some() {
+                    self.tell_game(id);
+                }
             }
             ServerMsg::PeerUpdated { peer } => {
                 let stopped = !peer.streaming;
@@ -1266,6 +1304,7 @@ impl Session {
                     c.gone(id);
                 }
                 self.state.lock().unwrap().away_peers.remove(&id);
+                self.state.lock().unwrap().game_peers.remove(&id);
             }
             ServerMsg::SubscribeRequest { viewer, quality } => self.add_viewer(viewer, quality),
             ServerMsg::UnsubscribeRequest { viewer } => self.drop_viewer(viewer),
@@ -1321,6 +1360,17 @@ impl Session {
                     if let Some(peers) = peers {
                         let _ = self.events.send(Event::Peers(peers));
                     }
+                } else if kind.strip_prefix(GAME) == Some("game") {
+                    // A name, shortened; control characters are dropped. Empty: no game.
+                    let name: String = payload.chars().filter(|c| !c.is_control()).take(GAME_NAME_MAX).collect::<String>().trim().to_string();
+                    let peers = {
+                        let mut st = self.state.lock().unwrap();
+                        let changed = if name.is_empty() { st.game_peers.remove(&from).is_some() } else { st.game_peers.insert(from, name.clone()).as_ref() != Some(&name) };
+                        changed.then(|| st.peers.clone())
+                    };
+                    if let Some(peers) = peers {
+                        let _ = self.events.send(Event::Peers(peers));
+                    }
                 } else if let Some(k) = kind.strip_prefix(TO_VIEWER) {
                     let w = self.state.lock().unwrap().watches.get(&from).cloned();
                     if let Some(w) = w {
@@ -1369,9 +1419,11 @@ impl Session {
                 {
                     let mut st = self.state.lock().unwrap();
                     st.away_peers.retain(|id| peers.iter().any(|p| p.id == *id));
+                    st.game_peers.retain(|id, _| peers.iter().any(|p| p.id == *id));
                 }
                 for id in peers.iter().map(|p| p.id).filter(|id| *id != self.id) {
                     self.tell_away(id);
+                    self.tell_game(id);
                 }
                 // Chat: links with who left meanwhile go; the others hear "hi" again (a link
                 // that broke meanwhile is made anew by its keepalive).

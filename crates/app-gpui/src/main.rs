@@ -16,6 +16,7 @@ mod join;
 mod room;
 mod testing;
 mod voice_ui;
+mod game_ui;
 mod tray;
 mod autostart;
 mod api;
@@ -137,6 +138,8 @@ struct Shell {
     room_menu: Option<(Room, Point<Pixels>)>,
     /// A voice member's volume (right click on them).
     voice_menu: Option<voice_ui::VoiceMenu>,
+    /// The menu of where the game we play is shown, at this point (`game_ui`).
+    game_menu: Option<Point<Pixels>>,
     /// The tip of a voice member's connection icon under the pointer: its text and where the
     /// pointer is (drawn to the pointer's left, inside the side panel: a tooltip's usual place,
     /// to the right, is under the video window there).
@@ -184,6 +187,16 @@ pub(crate) fn set_setting(key: &str, value: serde_json::Value) {
     }
 }
 
+/// Shows the game we play to the others in `room` or not (`core::games::shared_in`).
+pub(crate) fn set_game_shared(room: &str, on: bool) {
+    let mut m = match settings().remove("game_share") {
+        Some(serde_json::Value::Object(m)) => m,
+        _ => Default::default(),
+    };
+    m.insert(room.to_string(), serde_json::Value::Bool(on));
+    set_setting("game_share", serde_json::Value::Object(m));
+}
+
 impl Shell {
     fn new(core: Arc<Core>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = core::state_load();
@@ -206,7 +219,7 @@ impl Shell {
         let join = join::Join::new(window, cx);
         let chat = chat_ui::ChatPanel::new(window, cx);
         let search = search_ui::SearchPanel::new(window, cx);
-        let mut shell = Shell { core, snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, voice_menu: None, link_tip: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), search };
+        let mut shell = Shell { core, snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, voice_menu: None, game_menu: None, link_tip: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), search };
         voice_ui::apply_settings(&shell.core);
         shell.keep_rooms();
         // Streams start with the sound as it was last left (muted stays muted after a restart).
@@ -1133,7 +1146,7 @@ pub(crate) fn scroll_y(area: Stateful<Div>, handle: &ScrollHandle) -> Div {
     wrap.child(area.flex_1().min_h_0()).child(div().absolute().inset_0().child(bar))
 }
 
-fn row() -> Div {
+pub(crate) fn row() -> Div {
     div().flex().items_center().gap_2p5().px_4().py_1p5()
 }
 
@@ -1236,6 +1249,7 @@ impl Render for Shell {
         let dialog = self.render_dialog(cx);
         let menu = self.render_room_menu(cx);
         let voice_menu = self.render_voice_menu(cx);
+        let game_menu = self.render_game_menu(window, cx);
         let lightbox = self.render_lightbox(cx);
         // A tip whose icon is gone (the member left, or the connection is up the usual way
         // now, or another room): no pointer leaves it, so it goes here.
@@ -1297,6 +1311,7 @@ impl Render for Shell {
             ))
             .children(menu)
             .children(voice_menu)
+            .children(game_menu)
             .children(lightbox)
             .children(link_tip)
             .children(dialog)
@@ -1306,7 +1321,7 @@ impl Render for Shell {
 
 // Icons (lucide): gpui-kit's default set for its components, plus the few this app uses that
 // the default set leaves out. Only these are in the exe, not the whole catalog.
-gpui_kit::assets::icon_assets!(ExtraIcons, [UserPlus, LogOut, Volume2, VolumeX, SquareArrowOutUpRight, PictureInPicture, Maximize, Plus, Settings, Monitor, Mic, MicOff, Headphones, HeadphoneOff, PhoneOff, Zap, Link2, MessageSquare, Send, AtSign, Play, Paperclip, File, Image, Users, SlidersHorizontal, MonitorOff, Activity]);
+gpui_kit::assets::icon_assets!(ExtraIcons, [UserPlus, LogOut, Volume2, VolumeX, SquareArrowOutUpRight, PictureInPicture, Maximize, Plus, Settings, Monitor, Mic, MicOff, Headphones, HeadphoneOff, PhoneOff, Zap, Link2, MessageSquare, Send, AtSign, Play, Paperclip, File, Image, Users, SlidersHorizontal, MonitorOff, Activity, Gamepad2, ScreenShare]);
 
 struct AppAssets;
 
