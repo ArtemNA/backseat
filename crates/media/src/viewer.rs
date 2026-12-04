@@ -376,6 +376,7 @@ impl Viewer {
                 pad_added: pad_added.clone(),
                 srcs: Mutex::default(),
                 from: Mutex::default(),
+                backs: Arc::default(),
                 times: Mutex::default(),
                 smooth: Mutex::default(),
                 adopt: Box::new(move |jb: &gst::Element| {
@@ -858,6 +859,12 @@ struct LinkIn {
     srcs: Mutex<std::collections::HashMap<crate::link::Route, gst_app::AppSrc>>,
     /// The stream each route last came from (a new one: the link was made anew).
     from: Mutex<std::collections::HashMap<crate::link::Route, u64>>,
+    /// Where each route's key frame requests go now: the appsink of the stream it last came
+    /// from. The appsrc stays for the watch's life, but a link made anew brings new streams
+    /// with new appsinks (the old one is taken away with its pad), so its probe looks it up
+    /// here (review 2026-12-04: the requests went to the first link's sink, gone, and the
+    /// host never heard one after a remake).
+    backs: Arc<Mutex<std::collections::HashMap<crate::link::Route, gst::glib::WeakRef<gst::Element>>>>,
     /// Each stream's last RTP time and the time its first packet came: the packets of one
     /// frame share it, as out of a jitter buffer (by arrival each, a decoder gave the frame
     /// another time than it got, and the latency to the screen found no match: NaN).
@@ -901,8 +908,14 @@ impl crate::link::Receiver for LinkIn {
         let known = self.srcs.lock().unwrap().get(&route).cloned().filter(|s| !per_stream || s.name() == format!("link-in-{stream}"));
         let src = match known {
             Some(s) => {
-                if self.from.lock().unwrap().insert(route, stream).is_some_and(|was| was != stream) {
+                let was = self.from.lock().unwrap().insert(route, stream);
+                if was.is_some_and(|was| was != stream) {
                     eprintln!("viewer: {route:?} goes on from stream {stream} over the one connection made anew");
+                    // STREAMER_DEBUG_LINK_KEY_FIRST_BACK: the first stream's sink kept, as
+                    // before (the spoiled variant).
+                    if std::env::var_os("STREAMER_DEBUG_LINK_KEY_FIRST_BACK").is_none() {
+                        self.backs.lock().unwrap().insert(route, back.downgrade());
+                    }
                 }
                 s
             }
@@ -924,10 +937,14 @@ impl crate::link::Receiver for LinkIn {
                 eprintln!("viewer: {route:?} over the one connection (stream {stream})");
                 // Key frame requests (a depayloader's after a loss) go on to the connection,
                 // which asks the sender (PLI); here they would end at the appsrc.
-                let (back, bridge) = (back.downgrade(), crate::link::key_bridge());
+                // The stream's sink now (`backs`): a link made anew has another.
+                self.backs.lock().unwrap().insert(route, back.downgrade());
+                let (backs, bridge) = (self.backs.clone(), crate::link::key_bridge());
                 src.static_pad("src").unwrap().add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
-                    if let (Some(ev), Some(to)) = (info.event(), back.upgrade()) {
-                        if bridge && crate::link::is_key_request(ev) {
+                    let Some(ev) = info.event() else { return gst::PadProbeReturn::Ok };
+                    if bridge && crate::link::is_key_request(ev) {
+                        let to = backs.lock().unwrap().get(&route).and_then(|w| w.upgrade());
+                        if let Some(to) = to {
                             to.send_event(ev.clone());
                         }
                     }
