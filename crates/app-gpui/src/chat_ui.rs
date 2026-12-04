@@ -84,6 +84,8 @@ pub struct ChatPanel {
     /// and the old one's pictures leave memory (and the GPU) with it. Before, every picture
     /// seen stayed until the app closed (review 2026-12-01).
     img_cache: Option<(String, Entity<gpui::RetainAllImageCache>)>,
+    /// Pictures' sizes in pixels by file, read once from their headers (None: unreadable).
+    dims: std::cell::RefCell<HashMap<std::path::PathBuf, Option<(u32, u32)>>>,
     /// Messages' text parsed (by message id), for those shown.
     parsed: std::cell::RefCell<HashMap<String, std::rc::Rc<Vec<Block>>>>,
     _sub: Subscription,
@@ -98,7 +100,7 @@ impl ChatPanel {
             }
         });
         let open = settings().get("chat.open").and_then(|v| v.as_bool()).unwrap_or(true);
-        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, follow: true, last_max: px(0.), last_off: px(0.), reported: String::new(), placeholder: String::new(), files: HashMap::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], lightbox: None, img_cache: None, parsed: Default::default(), _sub }
+        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, follow: true, last_max: px(0.), last_off: px(0.), reported: String::new(), placeholder: String::new(), files: HashMap::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], lightbox: None, img_cache: None, dims: Default::default(), parsed: Default::default(), _sub }
     }
 
     /// The chat on screen.
@@ -975,7 +977,11 @@ impl Shell {
                         .overflow_hidden()
                         .cursor_pointer()
                         .max_h(px(240.))
-                        .child(img(p.clone()).when_some(self.chat.img_cache.as_ref(), |i, (_, c)| i.image_cache(c)).max_w(px(320.)).max_h(px(240.)).object_fit(ObjectFit::Contain))
+                        // As big as the picture shown (its own shape, within 320x240): the box
+                        // was 320x240 whatever the shape, a wide picture letterboxed in it, and
+                        // the corner overlay hung over the empty band above it (2026-12-04).
+                        .when_some(self.picture_box(&p), |d, (w, h)| d.w(px(w)).h(px(h)))
+                        .child(img(p.clone()).when_some(self.chat.img_cache.as_ref(), |i, (_, c)| i.image_cache(c)).max_w(px(320.)).max_h(px(240.)).when_some(self.picture_box(&p), |i, (w, h)| i.w(px(w)).h(px(h))).object_fit(ObjectFit::Contain))
                         .children(overlay)
                         .on_click(cx.listener(move |s, _, _, cx| {
                             // Bigger, over the window.
@@ -1011,6 +1017,18 @@ impl Shell {
                 )
             })
             .into_any_element()
+    }
+
+    /// A picture's size in the chat: its own shape, within 320x240, never bigger than it is.
+    /// STREAMER_DEBUG_PICTURE_BOX: the whole 320x240 box, the old way (the spoiled variant).
+    fn picture_box(&self, path: &std::path::Path) -> Option<(f32, f32)> {
+        if std::env::var_os("STREAMER_DEBUG_PICTURE_BOX").is_some() {
+            return None;
+        }
+        let dims = *self.chat.dims.borrow_mut().entry(path.to_path_buf()).or_insert_with(|| image::image_dimensions(path).ok());
+        let (w, h) = dims.filter(|(w, h)| *w > 0 && *h > 0)?;
+        let scale = (320. / w as f32).min(240. / h as f32).min(1.);
+        Some(((w as f32 * scale).round().max(1.), (h as f32 * scale).round().max(1.)))
     }
 
     fn embed(&self, id: &str, ei: usize, e: &chat::Embed) -> AnyElement {
@@ -1081,7 +1099,12 @@ impl Shell {
             };
             let ups: Vec<String> = chats::chat_uploads(&p.room, &f.file_id).iter().map(|(n, s, z)| format!("{n} {}%", s * 100 / (*z).max(1))).collect();
             let bare = p.files.get(&f.file_id).is_some_and(|st| picture_bare(&p.room, f, st, p.msgs.iter().any(|m| m.mine && m.files.iter().any(|x| x.file_id == f.file_id))));
-            format!(" [file {} {st}{}{}]", f.name, if ups.is_empty() { String::new() } else { format!(" up {}", ups.join(",")) }, if bare { " bare" } else { "" })
+            // A picture's box as shown (w x h), or "-" when it takes the whole 320x240.
+            let boxed = match p.files.get(&f.file_id) {
+                Some(FileState::Done { path }) if bare => format!(" box {}", self.picture_box(path).map_or("-".to_string(), |(w, h)| format!("{w}x{h}"))),
+                _ => String::new(),
+            };
+            format!(" [file {} {st}{}{}{boxed}]", f.name, if ups.is_empty() { String::new() } else { format!(" up {}", ups.join(",")) }, if bare { " bare" } else { "" })
         };
         let msgs: Vec<String> = p.msgs.iter().map(|m| format!("{}:{}{}{}", m.name, m.text.replace('\n', "\\n"), if m.embeds.is_empty() { String::new() } else { format!(" [embed {}]", m.embeds.iter().map(|e| format!("{}|{}|thumb {}", e.site, e.title, e.thumb.as_ref().map_or(0, |t| t.len()))).collect::<Vec<_>>().join(",")) }, m.files.iter().map(&file).collect::<String>())).collect();
         let convs: Vec<String> = p.convs.iter().map(|c| format!("{}{}:{}", if c.key.is_some() { "@" } else { "#" }, c.name, c.unread)).collect();
