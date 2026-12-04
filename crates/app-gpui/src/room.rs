@@ -51,6 +51,8 @@ pub struct Room {
     pub overflow: Rc<std::cell::Cell<f32>>,
     /// Tests: the middle's left edge and width (px), from its last draw.
     pub center: Rc<std::cell::Cell<(f32, f32)>>,
+    /// Tests: the studio's right-most tile's right edge, and the panel's (px), last drawn.
+    pub studio_edge: Rc<std::cell::Cell<(f32, f32)>>,
     pub videos_hidden: bool,
     /// The watches (by identity) when `videos_hidden` was last applied: one started meanwhile
     /// (through the API, under an open dialog) must be hidden too.
@@ -527,7 +529,13 @@ impl Shell {
         let limit = settings_upload_limit();
         let cap = if limit > 0.0 { limit } else { (l.ceiling_mbit * l.viewers.len().max(1) as f64).max(1.0) };
         let wont_fit = limit > 0.0 && l.upload_mbit + l.ceiling_mbit > limit;
-        let tile = |label: SharedString, num: String| card().flex_1().p(px(14.)).flex().flex_col().gap_1p5().child(small_text(label)).child(div().text_size(px(22.)).font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(num));
+        // In a narrow window the tiles go to the next line instead of past the right edge
+        // (they were cut off there, 2026-12-04). STREAMER_DEBUG_STUDIO_NO_WRAP: one line, as
+        // before (the spoiled variant).
+        let wrap = std::env::var_os("STREAMER_DEBUG_STUDIO_NO_WRAP").is_none();
+        let edge = self.room.studio_edge.clone();
+        let edge2 = edge.clone();
+        let tile = |label: SharedString, num: String| card().flex_1().when(wrap, |d| d.min_w(px(140.))).p(px(14.)).flex().flex_col().gap_1p5().child(small_text(label)).child(div().text_size(px(22.)).font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(num));
         let row = |cells: [AnyElement; 4], head: bool| {
             let grid = div().flex().items_center().gap_3().px_4().py(px(if head { 10. } else { 12. })).border_b_1().border_color(rgb(color::line()));
             let mut i = 0;
@@ -539,12 +547,15 @@ impl Shell {
         };
         let up = if limit > 0.0 { tf("up.of", &[("used", &num(l.upload_mbit)), ("limit", &num(limit))]).to_string() } else { format!("{} {}", num(l.upload_mbit), t("unit.mbit")) };
         div()
+            .relative()
             .flex()
             .flex_col()
             .gap_4()
+            .child(canvas(move |b, _, _| edge2.set((edge2.get().0, f32::from(b.right()))), |_, _, _, _| {}).absolute().inset_0())
             .child(
                 div()
                     .flex()
+                    .when(wrap, |d| d.flex_wrap())
                     .gap_3()
                     .child(
                         card().flex_none().p(px(8.)).flex().flex_col().gap_1p5().child(small_text(t("live.preview"))).child(
@@ -556,7 +567,7 @@ impl Shell {
                     )
                     .child(tile(t("live.viewers"), l.viewers.len().to_string()))
                     .child(tile(t("live.encoding"), format!("{fps} fps")).child(small_text(tf("live.layers", &[("n", &active.len()), ("list", &if active.is_empty() { "—".to_string() } else { active.iter().map(|x| short_quality(&x.quality)).collect::<Vec<_>>().join(", ") })]))))
-                    .child(tile(t("live.upload"), up).child(div().h_2().rounded(px(4.)).bg(rgb(color::rail())).child(div().h_2().rounded(px(4.)).w(relative((l.upload_mbit / cap).min(1.0) as f32)).bg(rgb(if wont_fit { 0xf0b232 } else { 0x2f9e6e }))))),
+                    .child(tile(t("live.upload"), up).relative().child(canvas(move |b, _, _| edge.set((f32::from(b.right()), edge.get().1)), |_, _, _, _| {}).absolute().inset_0()).child(div().h_2().rounded(px(4.)).bg(rgb(color::rail())).child(div().h_2().rounded(px(4.)).w(relative((l.upload_mbit / cap).min(1.0) as f32)).bg(rgb(if wont_fit { 0xf0b232 } else { 0x2f9e6e }))))),
             )
             .when(wont_fit, |d| d.child(div().p_3().rounded_md().bg(rgb(0x3a3220)).text_color(rgb(0xf0d48a)).child(tf("up.next_wont_fit", &[("used", &num(l.upload_mbit)), ("add", &num(l.ceiling_mbit)), ("limit", &num(limit))]))))
             .child(if l.viewers.is_empty() {
@@ -598,9 +609,10 @@ impl Shell {
         let live = self.snap.live.as_ref().map(|l| format!("viewers {} [{}] layers {} [{}] ceiling {}", l.viewers.len(), l.viewers.iter().map(|v| v.name.as_str()).collect::<Vec<_>>().join(","), l.layers.iter().filter(|x| !x.parked).count(), l.layers.iter().filter(|x| !x.parked).map(|x| x.quality.as_str()).collect::<Vec<_>>().join(","), l.ceiling)).unwrap_or("-".into());
         let asked: Vec<String> = self.snap.watches.iter().map(|w| format!("{}:{}", w.streamer, w.quality.clone().unwrap_or("source".into()))).collect();
         let (cx0, cw) = self.room.center.get();
+        let (tr, pr) = self.room.studio_edge.get();
         let mode = if self.narrow() { "narrow" } else if self.layout.width < crate::layout::MEDIUM { "medium" } else { "wide" };
         let line = format!(
-            "tiles {tiles}; below scroll max {max:.0} view {view:.0}; placed [{}]; asked [{}]; live {live}; layout {mode} width {:.0} center {cx0:.0}+{cw:.0} people {} tab {} drawer {} videos hidden {} folds stage {} chat {}",
+            "tiles {tiles}; below scroll max {max:.0} view {view:.0}; placed [{}]; asked [{}]; live {live}; layout {mode} width {:.0} center {cx0:.0}+{cw:.0} people {} tab {} drawer {} videos hidden {} folds stage {} chat {} studio tiles right {tr:.0} of {pr:.0}",
             placed.join(" "),
             asked.join(" "),
             self.layout.width,
