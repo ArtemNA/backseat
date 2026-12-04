@@ -123,7 +123,7 @@ pub fn name_of(w: &WindowInfo) -> String {
     }
     let path = w.path.replace('/', "\\");
     let lower = path.to_ascii_lowercase();
-    let from_library = LIBRARIES.iter().find_map(|l| lower.find(l).map(|i| i + l.len())).and_then(|start| path[start..].split('\\').next()).map(str::trim).filter(|n| !n.is_empty() && !n.contains('.'));
+    let from_library = LIBRARIES.iter().find_map(|l| lower.find(l).map(|i| i + l.len())).and_then(|start| path[start..].split_once('\\').map(|(dir, _)| dir)).map(str::trim).filter(|n| !n.is_empty());
     let name = match from_library {
         Some(n) => n.to_string(),
         None => {
@@ -164,6 +164,9 @@ mod tests {
         // A library entry without a folder after it: the program.
         let w = win(3, "game.exe", r"C:\Games\game.exe", false, false);
         assert_eq!(name_of(&w), "game");
+        // Dots in the folder's name are kept.
+        let w = win(4, "stalker2.exe", r"D:\SteamLibrary\steamapps\common\S.T.A.L.K.E.R. 2\stalker2.exe", false, false);
+        assert_eq!(name_of(&w), "S.T.A.L.K.E.R. 2");
     }
 
     #[test]

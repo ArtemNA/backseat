@@ -88,6 +88,9 @@ pub struct GoLiveState {
     res_hand: bool,
     pub error: Option<String>,
     pub busy: bool,
+    /// Each opening's number: a quick stream acts only if the dialog was not opened again
+    /// meanwhile (by hand, even if closed since; review 2026-12-04).
+    pub opened: u64,
     limit: Entity<InputState>,
     scroll: ScrollHandle,
 }
@@ -313,6 +316,7 @@ impl Shell {
             res_hand: false,
             error: None,
             busy: false,
+            opened: 0,
             limit: cx.new(|cx| InputState::new(window, cx).placeholder(t("unit.mbit"))),
             scroll: ScrollHandle::new(),
         });
@@ -361,6 +365,7 @@ impl Shell {
         }
         g.error = None;
         g.busy = false;
+        g.opened += 1;
         g.thumbs.clear();
         // STREAMER_DEBUG_IGNORE_PREFS: the spoiled variant for the go-live gate.
         if !editing && std::env::var_os("STREAMER_DEBUG_IGNORE_PREFS").is_none() {
@@ -557,9 +562,10 @@ impl Shell {
             return;
         }
         self.dialogs.open = None;
-        if let Some(g) = self.dialogs.golive.as_mut() {
+        let mine = self.dialogs.golive.as_mut().map(|g| {
             g.busy = true;
-        }
+            g.opened
+        });
         let known = self.dialogs.golive.as_ref().is_some_and(|g| g.codecs.is_some());
         let codecs = (!known).then(|| cx.background_executor().spawn(async move { core::codecs() }));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
@@ -568,13 +574,13 @@ impl Shell {
                 None => None,
             };
             let _ = this.update(cx, |s, cx| {
-                if let Some(g) = s.dialogs.golive.as_mut() {
-                    g.busy = false;
-                    if let Some(c) = codecs {
-                        g.codecs = Some(c);
-                    }
+                // The dialog opened meanwhile (by hand, closed since or not): it is the user's
+                // now, nothing starts and its own start is left alone.
+                let Some(g) = s.dialogs.golive.as_mut().filter(|g| Some(g.opened) == mine) else { return };
+                g.busy = false;
+                if let Some(c) = codecs {
+                    g.codecs = Some(c);
                 }
-                // The dialog opened meanwhile (by hand): it is the user's now, nothing starts.
                 if s.dialog_open() || s.snap.live.is_some() {
                     return;
                 }
