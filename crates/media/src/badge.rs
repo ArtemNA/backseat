@@ -32,8 +32,8 @@ pub struct Badge {
     brush: ID2D1SolidColorBrush,
     dim: ID2D1SolidColorBrush,
     scale: f32,
-    /// The text the layout was made for, the layout and its size.
-    laid: Option<(String, IDWriteTextLayout, f32, f32)>,
+    /// The text and the widest it may be that the layout was made for, the layout and its size.
+    laid: Option<(String, f32, IDWriteTextLayout, f32, f32)>,
 }
 
 impl Badge {
@@ -44,6 +44,9 @@ impl Badge {
         let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
         let format = dwrite.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0 * scale, w!("en-us"))?;
         format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        // Wider than it may be (a notice in a small window): cut with "…".
+        let sign = dwrite.CreateEllipsisTrimmingSign(&format)?;
+        format.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, &sign)?;
         let brush = dc.CreateSolidColorBrush(&rgba(0xf2, 0xf3, 0xf5, 1.0), None)?;
         let dim = dc.CreateSolidColorBrush(&rgba(0x80, 0x84, 0x8e, 1.0), None)?;
         Ok(Self { dc, dwrite, format, brush, dim, scale, laid: None })
@@ -53,14 +56,14 @@ impl Badge {
         self.scale
     }
 
-    unsafe fn layout(&mut self, text: &str) -> Result<(IDWriteTextLayout, f32, f32)> {
-        if let Some((t, l, w, h)) = &self.laid {
-            if t == text {
+    unsafe fn layout(&mut self, text: &str, max_w: f32) -> Result<(IDWriteTextLayout, f32, f32)> {
+        if let Some((t, mw, l, w, h)) = &self.laid {
+            if t == text && *mw == max_w {
                 return Ok((l.clone(), *w, *h));
             }
         }
         let wide: Vec<u16> = text.encode_utf16().collect();
-        let layout = self.dwrite.CreateTextLayout(&wide, &self.format, 4000.0, 400.0)?;
+        let layout = self.dwrite.CreateTextLayout(&wide, &self.format, max_w, 400.0)?;
         // The separators dimmer.
         let dim: windows::core::IUnknown = self.dim.cast()?;
         let sep: Vec<u16> = SEP.encode_utf16().collect();
@@ -75,19 +78,31 @@ impl Badge {
         }
         let mut m = DWRITE_TEXT_METRICS::default();
         layout.GetMetrics(&mut m)?;
-        self.laid = Some((text.to_string(), layout.clone(), m.widthIncludingTrailingWhitespace, m.height));
-        Ok((layout, m.widthIncludingTrailingWhitespace, m.height))
+        let w = m.widthIncludingTrailingWhitespace.min(max_w);
+        self.laid = Some((text.to_string(), max_w, layout.clone(), w, m.height));
+        Ok((layout, w, m.height))
     }
 
     /// The badge in the top right corner of `back` (`size` pixels).
     pub unsafe fn draw(&mut self, back: &ID3D11Texture2D, size: (u32, u32), text: &str, ok: bool) -> Result<()> {
-        let (layout, tw, th) = self.layout(text)?;
+        self.draw_row(back, size, text, ok, 0, false)
+    }
+
+    /// As `draw`, in row `row` from the top (0: the badge's place, 1: under it). `fit`: cut
+    /// with "…" to the window's width instead of not drawn (a notice: its text is long).
+    pub unsafe fn draw_row(&mut self, back: &ID3D11Texture2D, size: (u32, u32), text: &str, ok: bool, row: u32, fit: bool) -> Result<()> {
         let s = self.scale;
-        let bw = PAD_L * s + DOT * s + GAP * s + tw + PAD_R * s;
+        let chrome = PAD_L * s + DOT * s + GAP * s + PAD_R * s;
+        let max_w = if fit { (size.0 as f32 - 2.0 * MARGIN * s - chrome).floor() } else { 4000.0 };
+        if max_w < 40.0 * s {
+            return Ok(());
+        }
+        let (layout, tw, th) = self.layout(text, max_w)?;
+        let bw = chrome + tw;
         let bh = th + 2.0 * PAD_Y * s;
         let right = size.0 as f32 - MARGIN * s;
         let left = right - bw;
-        let top = MARGIN * s;
+        let top = MARGIN * s + row as f32 * (bh + 6.0 * s);
         if left < MARGIN * s || top + bh > size.1 as f32 {
             return Ok(());
         }

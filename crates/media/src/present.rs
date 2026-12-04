@@ -175,6 +175,22 @@ impl Window {
         }
     }
 
+    /// A notice over the video, under the badge (amber dot), whether the badge is on or not:
+    /// it no longer takes a line over the video in the app, which made the layout jump
+    /// (2026-12-04). Empty: none.
+    pub fn set_notice(&self, text: &str) {
+        // The video loop draws it, with the next frame or, with none coming, over the last one.
+        if let Some(st) = WINDOWS.lock().unwrap().get_mut(&self.hwnd) {
+            if st.notice != text {
+                // Logged when it comes and goes, not at each new number.
+                if st.notice.is_empty() != text.is_empty() {
+                    eprintln!("video: notice {}", if text.is_empty() { "off".to_string() } else { format!("on: {text}") });
+                }
+                st.notice = text.to_string();
+            }
+        }
+    }
+
     /// A line shown in the middle of the window until the first frame ("Connecting...");
     /// empty clears it.
     pub fn set_status(&self, text: &str) {
@@ -229,6 +245,8 @@ struct WinState {
     /// The badge's line and whether all is well (the dot's colour); empty: not drawn.
     badge_text: String,
     badge_ok: bool,
+    /// See `Window::set_notice`.
+    notice: String,
     /// Shown before the first frame; see `Window::set_status`.
     status: String,
     /// The app's main window when the video lives inside it, else 0 (own window).
@@ -577,6 +595,13 @@ fn badge_of(hwnd: HWND) -> Option<(String, bool)> {
     let map = WINDOWS.lock().unwrap();
     let st = map.get(&(hwnd.0 as isize))?;
     (st.badge && !st.badge_text.is_empty()).then(|| (st.badge_text.clone(), st.badge_ok))
+}
+
+/// The notice and its row: under the badge while the badge shows, else in its place.
+fn notice_of(hwnd: HWND) -> Option<(String, u32)> {
+    let map = WINDOWS.lock().unwrap();
+    let st = map.get(&(hwnd.0 as isize))?;
+    (!st.notice.is_empty()).then(|| (st.notice.clone(), (st.badge && !st.badge_text.is_empty()) as u32))
 }
 
 /// The overlay text and its version while the overlay is on.
@@ -1553,6 +1578,7 @@ unsafe fn run(
             badge: BADGE.load(Ordering::Relaxed),
             badge_text: String::new(),
             badge_ok: true,
+            notice: String::new(),
             status: String::new(),
             video: false,
             parent,
@@ -1604,8 +1630,12 @@ unsafe fn run(
     let mut pending = ((0u32, 0u32), std::time::Instant::now());
     let mut overlay: Option<crate::overlay::Overlay> = None;
     let mut badge: Option<crate::badge::Badge> = None;
+    let mut notice: Option<crate::badge::Badge> = None;
     let mut controls: Option<crate::controls::Controls> = None;
     let mut drawn_look: Option<crate::controls::Look> = None;
+    // The notice as last drawn: one changed with no frame coming is drawn over the last frame
+    // (else a notice cleared while the stream stood still stayed on its last picture).
+    let mut drawn_notice: Option<(String, u32)> = None;
     // Before the first frame: the loader, redrawn every 90 ms. STREAMER_DEBUG_NO_LOADER: a
     // black window instead, as before.
     let mut first_frame = false;
@@ -1733,7 +1763,8 @@ unsafe fn run(
             let look = controls_of(hwnd);
             let client = client_size(hwnd);
             let resized = !stretch && !no_fit && first_frame && client.0 > 0 && client.1 > 0 && client != size;
-            if (!old_way && look != drawn_look) || resized {
+            let note = notice_of(hwnd);
+            if (!old_way && look != drawn_look) || resized || note != drawn_notice {
                 if let (Some(sc), Some(prev)) = (&swapchain, &last) {
                     if resized {
                         if let Err(e) = sc.ResizeBuffers(0, client.0, client.1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(swap_flags as i32)) {
@@ -1754,6 +1785,15 @@ unsafe fn run(
                         if let (Some((text, ok)), Some(b)) = (badge_of(hwnd), badge.as_mut()) {
                             let _ = b.draw(&back, size, &text, ok);
                         }
+                        if let Some((text, row)) = &note {
+                            let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+                            if notice.as_ref().is_none_or(|b| b.scale() != scale) {
+                                notice = crate::badge::Badge::new(&pdevice, scale).map_err(|e| eprintln!("notice: {e}")).ok();
+                            }
+                            if let Some(n) = notice.as_mut() {
+                                let _ = n.draw_row(&back, size, text, false, *row, true);
+                            }
+                        }
                         if let (Some(l), Some(c)) = (look, controls.as_mut()) {
                             c.draw(&pcontext, &back, size, l);
                         }
@@ -1763,6 +1803,7 @@ unsafe fn run(
                                 shown_input();
                             }
                             drawn_look = look;
+                            drawn_notice = note;
                         }
                     }
                 }
@@ -1914,6 +1955,19 @@ unsafe fn run(
                 let _ = b.draw(&back, size, &text, ok);
             }
         }
+        let frame_notice = notice_of(hwnd);
+        if let Some((text, row)) = frame_notice.clone() {
+            let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+            if notice.as_ref().is_some_and(|b| b.scale() != scale) {
+                notice = None;
+            }
+            if notice.is_none() {
+                notice = crate::badge::Badge::new(&pdevice, scale).map_err(|e| eprintln!("notice: {e}")).ok();
+            }
+            if let Some(n) = notice.as_mut() {
+                let _ = n.draw_row(&back, size, &text, false, row, true);
+            }
+        }
         let frame_look = controls_of(hwnd);
         if let Some(look) = frame_look {
             let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
@@ -1938,6 +1992,9 @@ unsafe fn run(
                     eprintln!("fullscreen: switch to a fitted frame {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
                 }
             }
+        }
+        if hr != DXGI_ERROR_WAS_STILL_DRAWING {
+            drawn_notice = frame_notice;
         }
         if hr != DXGI_ERROR_WAS_STILL_DRAWING && frame_look != drawn_look {
             if frame_look.is_some() {

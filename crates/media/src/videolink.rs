@@ -50,6 +50,8 @@ pub enum ToVideo {
     OverlayText { text: String },
     Badge { on: bool },
     BadgeInfo { text: String, ok: bool },
+    /// A notice over the video under the badge (`present::Window::set_notice`); empty: none.
+    Notice { text: String },
     Status { text: String },
     PlaceAgain,
     /// The stream's sound as the app has it, for the video window's own controls.

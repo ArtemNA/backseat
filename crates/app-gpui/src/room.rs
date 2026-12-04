@@ -276,7 +276,9 @@ impl Shell {
         let live = self.snap.live.clone();
         let header = self.room_header(&live, cx);
         let stage = if watched.is_empty() { None } else { Some(self.stage(&watched, cx)) };
-        let hint = self.snap.watches.iter().find(|w| w.received_fps > 20.0 && w.shown_fps < w.received_fps * 0.8).map(|w| {
+        // A throttled video is said over the video itself now (`core::video_notices`);
+        // STREAMER_DEBUG_NOTICE_LINE: here, as before.
+        let hint = self.snap.watches.iter().filter(|_| std::env::var_os("STREAMER_DEBUG_NOTICE_LINE").is_some()).find(|w| core::throttled(w)).map(|w| {
             let name = self.snap.peers.iter().find(|p| p.id == w.streamer).map(|p| p.name.clone()).unwrap_or("?".into());
             tf("hint.background", &[("name", &name), ("shown", &w.shown_fps.round()), ("rx", &w.received_fps.round())]).to_string()
         });

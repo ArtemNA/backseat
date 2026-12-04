@@ -1914,6 +1914,31 @@ pub fn set_muted(app: &App, streamer: u64, muted: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// A watch whose video window shows fewer frames than come (`sampler`'s test, the same).
+pub fn throttled(w: &sampler::WatchStats) -> bool {
+    w.received_fps > 20.0 && w.shown_fps < w.received_fps * 0.8
+}
+
+/// The notice over each watched video (`present::Window::set_notice`): `notices` by
+/// streamer; the others' cleared.
+/// Watches kept in background rooms (a popped-out window still shows) are cleared too: their
+/// stats are not in the snapshot, and a notice on when the room went to the background stayed.
+pub fn video_notices(app: &App, notices: &[(u64, String)]) {
+    // (Ids are a room's own: a background room's watch is never matched to the open one's.)
+    let background: Vec<Arc<Session>> = app.background.lock().unwrap().iter().map(|(_, s)| s.clone()).collect();
+    for w in background.iter().flat_map(|s| s.watching()) {
+        if let Some(win) = &w.viewer.window {
+            win.set_notice("");
+        }
+    }
+    let Some(s) = app.session.lock().unwrap().clone() else { return };
+    for w in s.watching() {
+        if let Some(win) = &w.viewer.window {
+            win.set_notice(notices.iter().find(|(id, _)| *id == w.streamer).map(|(_, t)| t.as_str()).unwrap_or(""));
+        }
+    }
+}
+
 /// Hides all video inside the main window while a dialog is open over it.
 pub fn videos_hidden(app: &App, hidden: bool) {
     let Some(s) = app.session.lock().unwrap().clone() else { return };

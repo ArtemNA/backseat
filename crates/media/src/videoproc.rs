@@ -145,6 +145,12 @@ impl VideoWindow {
             Self::Remote(r) => r.command_if_changed(ToVideo::BadgeInfo { text: text.into(), ok }),
         }
     }
+    pub fn set_notice(&self, text: &str) {
+        match self {
+            Self::Local(w) => w.set_notice(text),
+            Self::Remote(r) => r.command_if_changed(ToVideo::Notice { text: text.into() }),
+        }
+    }
     pub fn set_status(&self, text: &str) {
         match self {
             Self::Local(w) => w.set_status(text),
@@ -188,6 +194,7 @@ struct Desired {
     overlay: bool,
     badge: bool,
     badge_info: Option<(String, bool)>,
+    notice: String,
     status: String,
     overlay_text: String,
     audio: (bool, f32),
@@ -462,6 +469,7 @@ impl Remote {
                 ToVideo::Badge { on } => d.badge = *on,
                 ToVideo::Title { text } => d.title = text.clone(),
                 ToVideo::BadgeInfo { text, ok } => d.badge_info = Some((text.clone(), *ok)),
+                ToVideo::Notice { text } => d.notice = text.clone(),
                 ToVideo::Status { text } => d.status = text.clone(),
                 ToVideo::OverlayText { text } => d.overlay_text = text.clone(),
                 ToVideo::Audio { muted, volume } => d.audio = (*muted, *volume),
@@ -492,6 +500,7 @@ impl Remote {
             let d = self.desired.lock().unwrap();
             match &m {
                 ToVideo::BadgeInfo { text, ok } => d.badge_info.as_ref() == Some(&(text.clone(), *ok)),
+                ToVideo::Notice { text } => &d.notice == text,
                 ToVideo::Status { text } => &d.status == text,
                 ToVideo::OverlayText { text } => &d.overlay_text == text,
                 _ => false,
@@ -632,6 +641,9 @@ impl Remote {
         first.push(ToVideo::Topmost { on: d.topmost });
         if let Some((text, ok)) = d.badge_info {
             first.push(ToVideo::BadgeInfo { text, ok });
+        }
+        if !d.notice.is_empty() {
+            first.push(ToVideo::Notice { text: d.notice });
         }
         if !d.status.is_empty() {
             first.push(ToVideo::Status { text: d.status });
@@ -1438,6 +1450,7 @@ impl ChildVideo {
                 }
             }
             ToVideo::BadgeInfo { text, ok } => w.set_badge_info(&text, ok),
+            ToVideo::Notice { text } => w.set_notice(&text),
             ToVideo::Status { text } => w.set_status(&text),
             ToVideo::PlaceAgain => w.place_again(),
             ToVideo::Audio { muted, volume } => *self.audio.lock().unwrap() = (muted, volume),

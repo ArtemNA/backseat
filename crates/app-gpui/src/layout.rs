@@ -638,7 +638,9 @@ impl Shell {
             return div().flex_1().h_full().min_w_0().bg(rgb(color::main())).flex().flex_col().child(header).child(self.people_column(cx).w_full().flex_1().min_h_0()).into_any_element();
         }
         // What is said under the header: an error, a hint (a throttled video), reconnecting.
-        let hint = self.snap.watches.iter().find(|w| w.received_fps > 20.0 && w.shown_fps < w.received_fps * 0.8).map(|w| {
+        // A throttled video is said over the video itself now (`core::video_notices`);
+        // STREAMER_DEBUG_NOTICE_LINE: here, as before.
+        let hint = self.snap.watches.iter().filter(|_| std::env::var_os("STREAMER_DEBUG_NOTICE_LINE").is_some()).find(|w| core::throttled(w)).map(|w| {
             let name = self.snap.peers.iter().find(|p| p.id == w.streamer).map(|p| p.name.clone()).unwrap_or("?".into());
             tf("hint.background", &[("name", &name), ("shown", &w.shown_fps.round()), ("rx", &w.received_fps.round())]).to_string()
         });

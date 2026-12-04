@@ -113,8 +113,15 @@ mod initials_tests {
 }
 
 struct Shell {
+/// How long the frames must say so before the frame-rate notice comes or goes.
+const NOTICE_HOLD: Duration = Duration::from_secs(3);
+
     core: Arc<Core>,
     snap: Snapshot,
+    /// Per watched streamer: whether its frame-rate notice is on, and since when the frames
+    /// say otherwise (it flips only after `NOTICE_HOLD` of that: the first second of a watch
+    /// shows fewer frames than come and made it blink, review 2026-12-04).
+    notice_hold: std::collections::HashMap<u64, (bool, Option<std::time::Instant>)>,
     rooms: Vec<Room>,
     current: Option<Room>,
     /// A join running in the background.
@@ -219,7 +226,7 @@ impl Shell {
         let join = join::Join::new(window, cx);
         let chat = chat_ui::ChatPanel::new(window, cx);
         let search = search_ui::SearchPanel::new(window, cx);
-        let mut shell = Shell { core, snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, voice_menu: None, game_menu: None, link_tip: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), search };
+        let mut shell = Shell { core, notice_hold: Default::default(), snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, voice_menu: None, game_menu: None, link_tip: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), search };
         voice_ui::apply_settings(&shell.core);
         shell.keep_rooms();
         // Streams start with the sound as it was last left (muted stays muted after a restart).
@@ -341,6 +348,24 @@ impl Shell {
         let (up, down) = core::chats::file_caps(self.snap.live.as_ref().map(|l| l.upload_mbit), !self.snap.watches.is_empty(), self.snap.voice.joined, room::settings_upload_limit(), full);
         core::chats::set_caps(up, down);
         if let Some(n) = self.snap.notice.clone() {
+        // A video window that shows fewer frames than come: said over that video (under its
+        // badge), not in a line over the videos that came and went and moved them (2026-12-04).
+        // STREAMER_DEBUG_NOTICE_LINE: in the line, as before (the spoiled variant).
+        if std::env::var_os("STREAMER_DEBUG_NOTICE_LINE").is_none() {
+            let now = std::time::Instant::now();
+            let hold = &mut self.notice_hold;
+            hold.retain(|id, _| self.snap.watches.iter().any(|w| w.streamer == *id));
+            let notices: Vec<(u64, String)> = self.snap.watches.iter().filter(|w| {
+                let (on, since) = hold.entry(w.streamer).or_insert((false, None));
+                if core::throttled(w) == *on {
+                    *since = None;
+                } else if since.get_or_insert(now).elapsed() >= NOTICE_HOLD {
+                    (*on, *since) = (!*on, None);
+                }
+                *on
+            }).map(|w| (w.streamer, tf("hint.video_background", &[("shown", &w.shown_fps.round()), ("rx", &w.received_fps.round())]).to_string())).collect();
+            core::video_notices(&self.core, &notices);
+        }
             let (kind, rest) = n.split_once(':').unwrap_or((n.as_str(), ""));
             self.error = Some(match kind {
                 "direct_ended" => t("notice.direct_ended").to_string(),
