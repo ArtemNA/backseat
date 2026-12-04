@@ -550,7 +550,7 @@ impl Shell {
             let new_here = new_ix == Some(i);
             // A new group when the author changes or 5 minutes passed (or after the line).
             let head = new_here || prev.is_none_or(|x| x.author != m.author || m.ts - x.ts > 5 * 60_000);
-            let msg = self.message(m, head, me_weak.clone(), window, cx);
+            let msg = self.message(i, m, head, me_weak.clone(), window, cx);
             list = list.child(if new_here {
                 div()
                     .flex()
@@ -696,7 +696,7 @@ impl Shell {
             .into_any_element()
     }
 
-    fn message(&self, m: &MsgView, head: bool, shell: WeakEntity<Shell>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn message(&self, ix: usize, m: &MsgView, head: bool, shell: WeakEntity<Shell>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let _ = window;
         let group: SharedString = format!("msg-{}", m.id).into();
         // Parsed once per message, not at every draw (the window redraws ~5 times a second
@@ -705,8 +705,8 @@ impl Shell {
         let mut body = div().flex().flex_col().gap_1().min_w_0();
         for (bi, b) in blocks.iter().enumerate() {
             body = body.child(match b {
-                Block::Para(spans) => self.spans(&m.id, bi, spans, shell.clone()).into_any_element(),
-                Block::Quote(spans) => div().flex().gap_2().child(div().w(px(4.)).flex_none().rounded_sm().bg(rgb(color::strong()))).child(div().flex_1().min_w_0().child(self.spans(&m.id, bi, spans, shell.clone()))).into_any_element(),
+                Block::Para(spans) => self.spans(&m.id, bi, (ix * 1000 + bi) as u64, spans, shell.clone()).into_any_element(),
+                Block::Quote(spans) => div().flex().gap_2().child(div().w(px(4.)).flex_none().rounded_sm().bg(rgb(color::strong()))).child(div().flex_1().min_w_0().child(self.spans(&m.id, bi, (ix * 1000 + bi) as u64, spans, shell.clone()))).into_any_element(),
                 Block::Code { lang, code } => self.code_block(&m.id, bi, lang, code, cx).into_any_element(),
             });
         }
@@ -746,7 +746,7 @@ impl Shell {
     }
 
     /// A paragraph's spans as one text: styles as highlights, links and spoilers clickable.
-    fn spans(&self, id: &str, bi: usize, spans: &[Span], shell: WeakEntity<Shell>) -> impl IntoElement {
+    fn spans(&self, id: &str, bi: usize, order: u64, spans: &[Span], shell: WeakEntity<Shell>) -> impl IntoElement {
         let mut text = String::new();
         let mut hl: Vec<(std::ops::Range<usize>, HighlightStyle)> = vec![];
         let mut clicks: Vec<(std::ops::Range<usize>, Option<String>, usize)> = vec![];
@@ -790,11 +790,27 @@ impl Shell {
         }
         let ranges: Vec<_> = clicks.iter().map(|c| c.0.clone()).collect();
         let id_s = id.to_string();
-        let styled = StyledText::new(text).with_highlights(hl);
-        div().min_w_0().text_color(rgb(color::text())).child(InteractiveText::new(SharedString::from(format!("t-{id}-{bi}")), styled).on_click(ranges, move |i, _, cx| {
+        // Selectable (copied with Ctrl+C), links and spoilers still clicked (`seltext`).
+        // STREAMER_DEBUG_TEXT_UNSELECTABLE: InteractiveText, as before (the spoiled variant).
+        if std::env::var_os("STREAMER_DEBUG_TEXT_UNSELECTABLE").is_some() {
+            let styled = StyledText::new(text).with_highlights(hl);
+            return div().min_w_0().text_color(rgb(color::text())).child(InteractiveText::new(SharedString::from(format!("t-{id}-{bi}")), styled).on_click(ranges, move |i, _, cx| {
+                let (_, link, key) = clicks[i].clone();
+                match link {
+                    Some(u) => open_link(&u, cx),
+                    None => {
+                        let _ = shell.update(cx, |s, cx| {
+                            s.chat.revealed.insert((id_s.clone(), key));
+                            cx.notify();
+                        });
+                    }
+                }
+            })).into_any_element();
+        }
+        div().min_w_0().text_color(rgb(color::text())).child(crate::seltext::ChatText::new(SharedString::from(format!("t-{id}-{bi}")), text, hl, tint(color::accent(), 0.35)).order(order).on_click(ranges, move |i, _, cx| {
             let (_, link, key) = clicks[i].clone();
             match link {
-                Some(u) => cx.open_url(&u),
+                Some(u) => open_link(&u, cx),
                 None => {
                     let _ = shell.update(cx, |s, cx| {
                         s.chat.revealed.insert((id_s.clone(), key));
@@ -803,6 +819,7 @@ impl Shell {
                 }
             }
         }))
+        .into_any_element()
     }
 
     fn code_block(&self, id: &str, bi: usize, lang: &str, code: &str, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1149,11 +1166,21 @@ fn unescape(s: &str) -> String {
     out
 }
 
+/// A link in a message opened in the browser; a test run logs it instead (a crutch, on purpose:
+/// no browser opened on the user's desktop).
+fn open_link(u: &str, cx: &mut App) {
+    if std::env::var_os("STREAMER_APP_TEST_GPUI").is_some() {
+        eprintln!("test: chat open url {u}");
+    } else {
+        cx.open_url(u);
+    }
+}
+
 /// Tests only: STREAMER_APP_TEST_CHAT="secs|action|arg;;..." drives the chat as a user would,
 /// each step that many seconds after the room opened: "send|text" (typed into the box, then
 /// sent as Enter does; \n and \t in it are a new line and a tab), "dm|Name" (that person's
 /// private chat), "room" (the room's chat), "copycode" (the copy button of the newest code
-/// block: the same call as its click), "hide" / "show" (the column).
+/// block: the same call as its click), "hide" / "show" (the column), "select" / "click" (below).
 pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
     let Ok(spec) = std::env::var("STREAMER_APP_TEST_CHAT") else { return };
     let steps: Vec<(u64, String, String)> = spec
@@ -1251,6 +1278,43 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
             let wait = Duration::from_secs(at).saturating_sub(t0.elapsed());
             executor.timer(wait).await;
             eprintln!("test: chat step {action} {arg:?}");
+            // "select|text" (or "select|A|B", below): the mouse pressed at the start of that text in the chat, moved to
+            // its end and let go (as a drag does), the message box focused first; "click|text":
+            // pressed and let go at its middle (a link: opened, logged in tests). Then logs what
+            // is selected and whether the box kept the focus (Ctrl+C would go to it).
+            if action == "select" || action == "click" {
+                // "select|A|B": from the start of A to the end of B (another paragraph or message).
+                let (first, last) = arg.split_once('|').unwrap_or((arg.as_str(), arg.as_str()));
+                let (Some((a, _)), Some((_, b))) = (crate::seltext::test_span(first), crate::seltext::test_span(last)) else {
+                    eprintln!("test: chat no text {arg:?} on screen");
+                    continue;
+                };
+                let (from, to) = if action == "select" { (a, b) } else { let m = point((a.x + b.x) / 2.0, a.y); (m, m) };
+                let _ = this.update_in(cx, |s, window, cx| s.chat.input.update(cx, |i, cx| i.focus(window, cx)));
+                executor.timer(Duration::from_millis(150)).await;
+                let ev = [
+                    PlatformInput::MouseMove(MouseMoveEvent { position: from, pressed_button: None, modifiers: Modifiers::default() }),
+                    PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: from, modifiers: Modifiers::default(), click_count: 1, first_mouse: false }),
+                    PlatformInput::MouseMove(MouseMoveEvent { position: point((from.x + to.x) / 2.0, to.y), pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default() }),
+                    PlatformInput::MouseMove(MouseMoveEvent { position: to, pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default() }),
+                    PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: to, modifiers: Modifiers::default(), click_count: 1 }),
+                ];
+                for e in ev {
+                    // Through the window, outside of an update of the shell (its handlers update it).
+                    let _ = cx.update(|window, cx| {
+                        window.dispatch_event(e, cx);
+                        window.refresh();
+                    });
+                    executor.timer(Duration::from_millis(80)).await;
+                }
+                executor.timer(Duration::from_millis(200)).await;
+                let _ = this.update_in(cx, |s, window, cx| {
+                    let sel = gpui_kit::base::TextSelection::selected_text(window, cx);
+                    let boxed = s.chat.input.read(cx).focus_handle(cx).is_focused(window);
+                    eprintln!("test: chat selected {sel:?} box focused {boxed}");
+                });
+                continue;
+            }
             let _ = this.update_in(cx, |s, window, cx| match action.as_str() {
                 "send" => {
                     s.chat.input.update(cx, |i, cx| i.set_value(arg.clone(), window, cx));

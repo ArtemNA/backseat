@@ -5,6 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod chat_ui;
+mod seltext;
 mod dialogs;
 mod theme;
 mod layout;
@@ -112,16 +113,16 @@ mod initials_tests {
     }
 }
 
-struct Shell {
 /// How long the frames must say so before the frame-rate notice comes or goes.
 const NOTICE_HOLD: Duration = Duration::from_secs(3);
 
+struct Shell {
     core: Arc<Core>,
-    snap: Snapshot,
     /// Per watched streamer: whether its frame-rate notice is on, and since when the frames
     /// say otherwise (it flips only after `NOTICE_HOLD` of that: the first second of a watch
     /// shows fewer frames than come and made it blink, review 2026-12-04).
     notice_hold: std::collections::HashMap<u64, (bool, Option<std::time::Instant>)>,
+    snap: Snapshot,
     rooms: Vec<Room>,
     current: Option<Room>,
     /// A join running in the background.
@@ -347,7 +348,6 @@ impl Shell {
         let full = settings().get("chat.files_full").and_then(|v| v.as_bool()).unwrap_or(false);
         let (up, down) = core::chats::file_caps(self.snap.live.as_ref().map(|l| l.upload_mbit), !self.snap.watches.is_empty(), self.snap.voice.joined, room::settings_upload_limit(), full);
         core::chats::set_caps(up, down);
-        if let Some(n) = self.snap.notice.clone() {
         // A video window that shows fewer frames than come: said over that video (under its
         // badge), not in a line over the videos that came and went and moved them (2026-12-04).
         // STREAMER_DEBUG_NOTICE_LINE: in the line, as before (the spoiled variant).
@@ -366,6 +366,7 @@ impl Shell {
             }).map(|w| (w.streamer, tf("hint.video_background", &[("shown", &w.shown_fps.round()), ("rx", &w.received_fps.round())]).to_string())).collect();
             core::video_notices(&self.core, &notices);
         }
+        if let Some(n) = self.snap.notice.clone() {
             let (kind, rest) = n.split_once(':').unwrap_or((n.as_str(), ""));
             self.error = Some(match kind {
                 "direct_ended" => t("notice.direct_ended").to_string(),
