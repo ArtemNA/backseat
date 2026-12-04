@@ -906,6 +906,54 @@ impl Shell {
             _ => None,
         };
         let icon = if is_picture { "icons/image.svg" } else { "icons/file.svg" };
+        // A picture that is here and has nothing going on (no one still getting it, nothing to
+        // speed up) shows alone: its name, size and "show in folder" in a small overlay in its
+        // corner while the mouse is over it. The card under it took more eye than the picture
+        // (2026-12-04). STREAMER_DEBUG_PICTURE_CARD: the card as before (the spoiled variant).
+        let bare = picture_bare(&self.chat.room, f, &state, m.mine);
+        let gname = SharedString::from(format!("pic-{id}"));
+        let (fid, tip) = (id.clone(), format!("{} · {}", f.name, size_text(f.size)));
+        let overlay = bare.then(|| {
+            div()
+                .absolute()
+                .top_1p5()
+                .right_1p5()
+                .invisible()
+                .group_hover(gname.clone(), |s| s.visible())
+                // Tests (a crutch): shown without the mouse over it, for a picture of the window.
+                .when(std::env::var_os("STREAMER_DEBUG_PICTURE_OVERLAY").is_some(), |d| d.visible())
+                .flex()
+                .items_center()
+                .gap_1()
+                .max_w(px(300.))
+                .pl_2()
+                .pr_0p5()
+                .py_0p5()
+                .rounded_md()
+                .bg(rgba(0x000000b8))
+                .text_xs()
+                .text_color(rgb(0xe8e8e8))
+                .child(div().min_w_0().truncate().child(tip.clone()))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("file-show-{fid}")))
+                        .flex_none()
+                        .p_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(0xffffff26)))
+                        .child(Icon::default().path("icons/folder-open.svg").small())
+                        .tooltip({
+                            let label = t("chat.show_folder");
+                            move |w, cx| gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(w, cx)
+                        })
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            // Not the lightbox under it as well.
+                            cx.stop_propagation();
+                            s.file_do(fid.clone(), "show", cx);
+                        })),
+                )
+        });
         // As wide as it may be (320 px), not as its content: in one's own message the card
         // shrank to its content and the name and its line were a letter wide (2026-12-01).
         div()
@@ -917,36 +965,51 @@ impl Shell {
             .gap_1()
             .when_some(picture, |d, p| {
                 let sid = id.clone();
-                d.child(div().id(SharedString::from(format!("file-img-{sid}"))).rounded_md().overflow_hidden().cursor_pointer().max_h(px(240.)).child(img(p.clone()).when_some(self.chat.img_cache.as_ref(), |i, (_, c)| i.image_cache(c)).max_w(px(320.)).max_h(px(240.)).object_fit(ObjectFit::Contain)).on_click(cx.listener(move |s, _, _, cx| {
-                    // Bigger, over the window (the folder: the button under it).
-                    let _ = &sid;
-                    s.chat.lightbox = Some(p.clone());
-                    cx.notify();
-                })))
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("file-img-{sid}")))
+                        .group(gname.clone())
+                        .relative()
+                        .self_start()
+                        .rounded_md()
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .max_h(px(240.))
+                        .child(img(p.clone()).when_some(self.chat.img_cache.as_ref(), |i, (_, c)| i.image_cache(c)).max_w(px(320.)).max_h(px(240.)).object_fit(ObjectFit::Contain))
+                        .children(overlay)
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            // Bigger, over the window.
+                            let _ = &sid;
+                            s.chat.lightbox = Some(p.clone());
+                            cx.notify();
+                        })),
+                )
             })
-            .child(
-                div()
-                    .rounded_md()
-                    .bg(rgb(color::side()))
-                    .border_1()
-                    .border_color(rgb(color::line()))
-                    .p_2p5()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(Icon::default().path(icon).text_color(rgb(color::muted())))
-                            .child(div().flex_1().min_w_0().flex().flex_col().child(div().truncate().text_color(rgb(color::link())).child(f.name.clone())).child(div().text_xs().text_color(rgb(color::quiet())).child(if line.is_empty() { size_text(f.size) } else { format!("{} · {line}", size_text(f.size)) }))),
-                    )
-                    // The buttons on a line of their own: beside the name, two long ones (in
-                    // Russian) left the name and its line a letter wide (2026-12-01).
-                    .when(!actions.is_empty(), |d| d.child(div().flex().flex_wrap().gap_1p5().children(actions)))
-                    .children(progress),
-            )
+            .when(!bare, |d| {
+                d.child(
+                    div()
+                        .rounded_md()
+                        .bg(rgb(color::side()))
+                        .border_1()
+                        .border_color(rgb(color::line()))
+                        .p_2p5()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(Icon::default().path(icon).text_color(rgb(color::muted())))
+                                .child(div().flex_1().min_w_0().flex().flex_col().child(div().truncate().text_color(rgb(color::link())).child(f.name.clone())).child(div().text_xs().text_color(rgb(color::quiet())).child(if line.is_empty() { size_text(f.size) } else { format!("{} · {line}", size_text(f.size)) }))),
+                        )
+                        // The buttons on a line of their own: beside the name, two long ones (in
+                        // Russian) left the name and its line a letter wide (2026-12-01).
+                        .when(!actions.is_empty(), |d| d.child(div().flex().flex_wrap().gap_1p5().children(actions)))
+                        .children(progress),
+                )
+            })
             .into_any_element()
     }
 
@@ -1017,7 +1080,8 @@ impl Shell {
                 _ => "remote".into(),
             };
             let ups: Vec<String> = chats::chat_uploads(&p.room, &f.file_id).iter().map(|(n, s, z)| format!("{n} {}%", s * 100 / (*z).max(1))).collect();
-            format!(" [file {} {st}{}]", f.name, if ups.is_empty() { String::new() } else { format!(" up {}", ups.join(",")) })
+            let bare = p.files.get(&f.file_id).is_some_and(|st| picture_bare(&p.room, f, st, p.msgs.iter().any(|m| m.mine && m.files.iter().any(|x| x.file_id == f.file_id))));
+            format!(" [file {} {st}{}{}]", f.name, if ups.is_empty() { String::new() } else { format!(" up {}", ups.join(",")) }, if bare { " bare" } else { "" })
         };
         let msgs: Vec<String> = p.msgs.iter().map(|m| format!("{}:{}{}{}", m.name, m.text.replace('\n', "\\n"), if m.embeds.is_empty() { String::new() } else { format!(" [embed {}]", m.embeds.iter().map(|e| format!("{}|{}|thumb {}", e.site, e.title, e.thumb.as_ref().map_or(0, |t| t.len()))).collect::<Vec<_>>().join(",")) }, m.files.iter().map(&file).collect::<String>())).collect();
         let convs: Vec<String> = p.convs.iter().map(|c| format!("{}{}:{}", if c.key.is_some() { "@" } else { "#" }, c.name, c.unread)).collect();
@@ -1298,6 +1362,18 @@ fn size_text(b: u64) -> String {
     } else {
         format!("{b} B")
     }
+}
+
+/// A picture that is here with nothing going on (no one still getting it from us) shows
+/// alone, its name and "show in folder" in an overlay in its corner; any other file, or a
+/// picture still on its way, keeps its card. STREAMER_DEBUG_PICTURE_CARD: always the card
+/// (the spoiled variant).
+fn picture_bare(room: &str, f: &chat::FileRef, state: &FileState, mine: bool) -> bool {
+    let is_picture = chat::files::mime_of(&chat::files::safe_name(&f.name)).starts_with("image/");
+    matches!(state, FileState::Done { .. })
+        && is_picture
+        && !(mine && chats::chat_uploads(room, &f.file_id).iter().any(|(_, s, z)| s < z))
+        && std::env::var_os("STREAMER_DEBUG_PICTURE_CARD").is_none()
 }
 
 /// What a paste holds as files to share: files copied in Explorer as they are; a picture (a
