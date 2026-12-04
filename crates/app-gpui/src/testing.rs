@@ -137,6 +137,54 @@ pub fn test_rooms(window: &mut Window, cx: &mut Context<Shell>) {
     .detach();
 }
 
+/// STREAMER_APP_TEST_THUMB_TABS: once in a room, opens the go-live dialog and switches its
+/// tabs 6 times as their clicks do, each time with that tab's pictures not taken yet, and
+/// prints how long each tab waited for them: "test: tab window pictures in N ms".
+pub fn test_thumb_tabs(window: &mut Window, cx: &mut Context<Shell>) {
+    if std::env::var_os("STREAMER_APP_TEST_THUMB_TABS").is_none() {
+        return;
+    }
+    cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
+        let ex = cx.background_executor().clone();
+        for _ in 0..80 {
+            if this.update(cx, |s, _| s.snap.connected).unwrap_or(false) {
+                break;
+            }
+            ex.timer(Duration::from_millis(250)).await;
+        }
+        let _ = this.update_in(cx, |s, window, cx| s.open_golive(false, window, cx));
+        ex.timer(Duration::from_millis(2500)).await;
+        for i in 0..6 {
+            let screen = i % 2 == 1;
+            let _ = this.update(cx, |s, cx| {
+                if let Some(g) = s.dialogs.golive.as_mut() {
+                    g.thumbs.retain(|k, _| k.0 != screen);
+                }
+                s.golive_tab(screen, cx);
+            });
+            let t0 = std::time::Instant::now();
+            let mut got = false;
+            while t0.elapsed() < Duration::from_secs(5) {
+                got = this.update(cx, |s, _| s.dialogs.golive.as_ref().is_some_and(|g| g.thumbs.keys().any(|k| k.0 == screen))).unwrap_or(false);
+                if got {
+                    break;
+                }
+                ex.timer(Duration::from_millis(10)).await;
+            }
+            let tab = if screen { "monitor" } else { "window" };
+            if got {
+                eprintln!("test: tab {tab} pictures in {} ms", t0.elapsed().as_millis());
+            } else {
+                eprintln!("test: tab {tab} pictures none in 5 s");
+            }
+            // Not in step with the 2 s refresh.
+            ex.timer(Duration::from_millis(700 + 130 * i as u64)).await;
+        }
+        eprintln!("test: thumb tabs done");
+    })
+    .detach();
+}
+
 /// STREAMER_APP_UI_STRESS keeps the UI busy while in a room: every 1.5 s the go-live dialog
 /// (with its source pictures) opens or closes, and every other time the language changes.
 /// "windows" opens the dialog on the program window tab.

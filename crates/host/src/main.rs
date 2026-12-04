@@ -237,17 +237,23 @@ fn main() {
             let mut state = false;
             let (mut n, mut last) = (0u32, String::from("-"));
             let mut sec = 0;
+            // When it last turned on, until its first picture came.
+            let mut since: Option<Instant> = None;
             loop {
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(10));
                 let s = t0.elapsed().as_secs();
                 let want = s >= on && s < off;
                 if want != state {
                     state = want;
+                    since = want.then(Instant::now);
                     if let Err(e) = h.set_preview(want) {
                         println!("preview failed: {e}");
                     }
                 }
                 if let Some((w, hh, px)) = h.preview_frame() {
+                    if let Some(at) = since.take() {
+                        println!("preview first picture in {} ms", at.elapsed().as_millis());
+                    }
                     n += 1;
                     let mean = px.as_chunks::<4>().0.iter().map(|c| (c[0] as u64 + c[1] as u64 + c[2] as u64) / 3).sum::<u64>() / (w as u64 * hh as u64).max(1);
                     last = format!("{w}x{hh} mean {mean}");

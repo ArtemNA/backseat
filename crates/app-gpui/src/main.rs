@@ -315,6 +315,7 @@ impl Shell {
         testing::test_form_more(window, cx);
         testing::test_rooms(window, cx);
         testing::test_ui_stress(window, cx);
+        testing::test_thumb_tabs(window, cx);
         testing::on_main(window, cx);
         shell.start_updates(cx);
         shell

@@ -23,6 +23,9 @@ fn main() {
                 bytes += i.len();
             }
             slowest = slowest.max(t1.elapsed().as_millis());
+            if round == 1 && std::env::var_os("THUMBS_EACH").is_some() {
+                println!("  {} {}x{} {} ms", w.exe, w.width, w.height, t1.elapsed().as_millis());
+            }
         }
         let tw = t.elapsed().as_millis();
         let t = Instant::now();
