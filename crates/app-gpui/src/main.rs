@@ -121,7 +121,8 @@ struct Shell {
     /// Per watched streamer: whether its frame-rate notice is on, and since when the frames
     /// say otherwise (it flips only after `NOTICE_HOLD` of that: the first second of a watch
     /// shows fewer frames than come and made it blink, review 2026-12-04).
-    notice_hold: std::collections::HashMap<u64, (bool, Option<std::time::Instant>)>,
+    /// The text is the last one said while throttled: it stays while the notice goes.
+    notice_hold: std::collections::HashMap<u64, (bool, Option<std::time::Instant>, String)>,
     snap: Snapshot,
     rooms: Vec<Room>,
     current: Option<Room>,
@@ -355,15 +356,19 @@ impl Shell {
             let now = std::time::Instant::now();
             let hold = &mut self.notice_hold;
             hold.retain(|id, _| self.snap.watches.iter().any(|w| w.streamer == *id));
-            let notices: Vec<(u64, String)> = self.snap.watches.iter().filter(|w| {
-                let (on, since) = hold.entry(w.streamer).or_insert((false, None));
-                if core::throttled(w) == *on {
+            let notices: Vec<(u64, String)> = self.snap.watches.iter().filter_map(|w| {
+                let (on, since, text) = hold.entry(w.streamer).or_insert((false, None, String::new()));
+                let throttled = core::throttled(w);
+                if throttled {
+                    *text = tf("hint.video_background", &[("shown", &w.shown_fps.round()), ("rx", &w.received_fps.round())]).to_string();
+                }
+                if throttled == *on {
                     *since = None;
                 } else if since.get_or_insert(now).elapsed() >= NOTICE_HOLD {
                     (*on, *since) = (!*on, None);
                 }
-                *on
-            }).map(|w| (w.streamer, tf("hint.video_background", &[("shown", &w.shown_fps.round()), ("rx", &w.received_fps.round())]).to_string())).collect();
+                on.then(|| (w.streamer, text.clone()))
+            }).collect();
             core::video_notices(&self.core, &notices);
         }
         if let Some(n) = self.snap.notice.clone() {

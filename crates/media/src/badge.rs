@@ -85,17 +85,18 @@ impl Badge {
 
     /// The badge in the top right corner of `back` (`size` pixels).
     pub unsafe fn draw(&mut self, back: &ID3D11Texture2D, size: (u32, u32), text: &str, ok: bool) -> Result<()> {
-        self.draw_row(back, size, text, ok, 0, false)
+        self.draw_row(back, size, text, ok, 0, false).map(|_| ())
     }
 
     /// As `draw`, in row `row` from the top (0: the badge's place, 1: under it). `fit`: cut
     /// with "…" to the window's width instead of not drawn (a notice: its text is long).
-    pub unsafe fn draw_row(&mut self, back: &ID3D11Texture2D, size: (u32, u32), text: &str, ok: bool, row: u32, fit: bool) -> Result<()> {
+    /// Ok(false): no room for it, not drawn.
+    pub unsafe fn draw_row(&mut self, back: &ID3D11Texture2D, size: (u32, u32), text: &str, ok: bool, row: u32, fit: bool) -> Result<bool> {
         let s = self.scale;
         let chrome = PAD_L * s + DOT * s + GAP * s + PAD_R * s;
         let max_w = if fit { (size.0 as f32 - 2.0 * MARGIN * s - chrome).floor() } else { 4000.0 };
         if max_w < 40.0 * s {
-            return Ok(());
+            return Ok(false);
         }
         let (layout, tw, th) = self.layout(text, max_w)?;
         let bw = chrome + tw;
@@ -104,7 +105,7 @@ impl Badge {
         let left = right - bw;
         let top = MARGIN * s + row as f32 * (bh + 6.0 * s);
         if left < MARGIN * s || top + bh > size.1 as f32 {
-            return Ok(());
+            return Ok(false);
         }
         let props = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
@@ -131,6 +132,6 @@ impl Badge {
         self.dc.DrawTextLayout(at, &layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
         let r = self.dc.EndDraw(None, None);
         self.dc.SetTarget(None);
-        r
+        r.map(|_| true)
     }
 }

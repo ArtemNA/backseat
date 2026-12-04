@@ -1965,7 +1965,10 @@ unsafe fn run(
                 notice = crate::badge::Badge::new(&pdevice, scale).map_err(|e| eprintln!("notice: {e}")).ok();
             }
             if let Some(n) = notice.as_mut() {
-                let _ = n.draw_row(&back, size, &text, false, row, true);
+                // Logged once each time it comes, when really drawn (tests: on the picture).
+                if n.draw_row(&back, size, &text, false, row, true).unwrap_or(false) && drawn_notice.as_ref().is_none_or(|(t, _)| t.is_empty()) {
+                    eprintln!("video: notice drawn in {}x{} row {row}", size.0, size.1);
+                }
             }
         }
         let frame_look = controls_of(hwnd);

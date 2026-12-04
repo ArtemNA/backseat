@@ -26,6 +26,11 @@ pub struct ChatPanel {
     pub conv: Option<String>,
     pub input: Entity<TextareaState>,
     scroll: ScrollHandle,
+    /// The messages' list takes the focus after a drag selected text in it: Ctrl+C then goes
+    /// up from it to the window's Copy (gpui-base's Root), which copies the selection. With
+    /// nothing focused it reached nothing (review 2026-12-04); in the message box it is the
+    /// box's own Copy.
+    list_focus: FocusHandle,
     /// `chats::chat_gen` when read last.
     seen: u64,
     /// `chats::chat_file_gen` when the files' states were read.
@@ -100,7 +105,7 @@ impl ChatPanel {
             }
         });
         let open = settings().get("chat.open").and_then(|v| v.as_bool()).unwrap_or(true);
-        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, follow: true, last_max: px(0.), last_off: px(0.), reported: String::new(), placeholder: String::new(), files: HashMap::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], lightbox: None, img_cache: None, dims: Default::default(), parsed: Default::default(), _sub }
+        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), list_focus: cx.focus_handle(), seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, follow: true, last_max: px(0.), last_off: px(0.), reported: String::new(), placeholder: String::new(), files: HashMap::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], lightbox: None, img_cache: None, dims: Default::default(), parsed: Default::default(), _sub }
     }
 
     /// The chat on screen.
@@ -633,6 +638,9 @@ impl Shell {
             .flex()
             .flex_col()
             .child(crate::scroll_y(list, &p.scroll).flex_1())
+            // Where the focus goes after a drag selected text (`list_focus`): nothing to press,
+            // so a click never takes the focus from the message box (on the list it did).
+            .child(div().absolute().size_0().track_focus(&p.list_focus))
             .when_some(notice, |d, n| d.child(div().mx_4().mb_1().px_3().py_1p5().rounded_md().bg(rgb(0x3a3220)).text_xs().text_color(rgb(0xf0d48a)).child(n)))
             .when(p.preparing > 0, |d| d.child(div().mx_4().mb_1().text_xs().text_color(rgb(color::muted())).child(tf("chat.preparing", &[("n", &p.preparing)]))))
             // A file dropped anywhere on the chat waits over the box (Enter sends it).
@@ -807,7 +815,7 @@ impl Shell {
                 }
             })).into_any_element();
         }
-        div().min_w_0().text_color(rgb(color::text())).child(crate::seltext::ChatText::new(SharedString::from(format!("t-{id}-{bi}")), text, hl, tint(color::accent(), 0.35)).order(order).on_click(ranges, move |i, _, cx| {
+        div().min_w_0().text_color(rgb(color::text())).child(crate::seltext::ChatText::new(SharedString::from(format!("t-{id}-{bi}")), text, hl, tint(color::accent(), 0.35)).order(order).focus_on_select(self.chat.list_focus.clone()).on_click(ranges, move |i, _, cx| {
             let (_, link, key) = clicks[i].clone();
             match link {
                 Some(u) => open_link(&u, cx),
@@ -1311,7 +1319,11 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                 let _ = this.update_in(cx, |s, window, cx| {
                     let sel = gpui_kit::base::TextSelection::selected_text(window, cx);
                     let boxed = s.chat.input.read(cx).focus_handle(cx).is_focused(window);
-                    eprintln!("test: chat selected {sel:?} box focused {boxed}");
+                    // Whether Ctrl+C reaches the window's Copy (Root's, which copies the
+                    // selection) from where the focus is now; pressing it would touch the
+                    // user's clipboard.
+                    let copy = window.is_action_available(&gpui_kit::base::input::Copy, cx);
+                    eprintln!("test: chat selected {sel:?} box focused {boxed} copy {copy}");
                 });
                 continue;
             }
