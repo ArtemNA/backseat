@@ -208,6 +208,10 @@ pub struct WindowInfo {
     pub fullscreen: bool,
     /// Set by the caller that classifies windows (backseat-core's `games`); false here.
     pub game: bool,
+    /// A game the others may see (in a library or marked; not a full-screen guess). Set with
+    /// `game`; not in the API's JSON.
+    #[serde(skip)]
+    pub shown: bool,
     pub minimized: bool,
     /// Client area in pixels (0 while minimized), to suggest a streaming resolution.
     pub width: u32,
@@ -312,6 +316,7 @@ pub fn windows() -> Vec<WindowInfo> {
             path: full_path,
             fullscreen: !minimized && covers_monitor(h),
             game: false,
+            shown: false,
             minimized,
             width: (rc.right - rc.left).max(0) as u32,
             height: (rc.bottom - rc.top).max(0) as u32,

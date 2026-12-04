@@ -94,6 +94,7 @@ pub fn reason(path: &str, exe: &str, fullscreen: bool, marks: &Marks) -> Option<
 pub fn classify(windows: &mut Vec<WindowInfo>, marks: &Marks) {
     for w in windows.iter_mut() {
         w.game = reason(&w.path, &w.exe, w.fullscreen, marks).is_some();
+        w.shown = shown_to_others(w, marks);
     }
     windows.sort_by_key(|w| !w.game);
 }
@@ -151,7 +152,7 @@ mod tests {
     use super::*;
 
     fn win(hwnd: u64, exe: &str, path: &str, fullscreen: bool, minimized: bool) -> WindowInfo {
-        WindowInfo { hwnd, title: exe.into(), pid: 1, exe: exe.into(), path: path.into(), fullscreen, game: false, minimized, width: 1920, height: 1080 }
+        WindowInfo { hwnd, title: exe.into(), pid: 1, exe: exe.into(), path: path.into(), fullscreen, game: false, shown: false, minimized, width: 1920, height: 1080 }
     }
 
     #[test]

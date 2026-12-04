@@ -61,6 +61,8 @@ struct Src {
     /// A window's program, and whether it counts as a game (`core::games`).
     exe: String,
     game: bool,
+    /// A game the others may see (in a library or marked), not a full-screen guess.
+    shown: bool,
 }
 
 pub struct GoLiveState {
@@ -438,7 +440,7 @@ impl Shell {
         let Some(g) = &self.dialogs.golive else { return vec![] };
         let Some(s) = &g.sources else { return vec![] };
         if g.screen {
-            let mut v: Vec<Src> = s.monitors.iter().map(|m| Src { id: m.handle, title: format!("{}{}", m.name.trim_start_matches(r"\\.\"), if m.primary { format!(" · {}", t("golive.primary")) } else { String::new() }), sub: format!("{}×{}", m.width, m.height), minimized: false, pid: None, height: m.height as i32, rect: Some((m.x, m.y, m.width, m.height)), primary: m.primary, exe: String::new(), game: false }).collect();
+            let mut v: Vec<Src> = s.monitors.iter().map(|m| Src { id: m.handle, title: format!("{}{}", m.name.trim_start_matches(r"\\.\"), if m.primary { format!(" · {}", t("golive.primary")) } else { String::new() }), sub: format!("{}×{}", m.width, m.height), minimized: false, pid: None, height: m.height as i32, rect: Some((m.x, m.y, m.width, m.height)), primary: m.primary, exe: String::new(), game: false, shown: false }).collect();
             // As Windows lays them out: left to right, then top to bottom.
             v.sort_by_key(|x| x.rect.map(|r| (r.0, r.1)));
             v
@@ -446,7 +448,7 @@ impl Shell {
             // Games first, as `core::sources` put them, each marked.
             s.windows
                 .iter()
-                .map(|w| Src { id: w.hwnd, title: w.title.clone(), sub: if w.game { format!("{} · {}", t("golive.game"), w.exe) } else { w.exe.clone() }, minimized: w.minimized, pid: Some(w.pid), height: w.height as i32, rect: None, primary: false, exe: w.exe.clone(), game: w.game })
+                .map(|w| Src { id: w.hwnd, title: w.title.clone(), sub: if w.game { format!("{} · {}", t("golive.game"), w.exe) } else { w.exe.clone() }, minimized: w.minimized, pid: Some(w.pid), height: w.height as i32, rect: None, primary: false, exe: w.exe.clone(), game: w.game, shown: w.shown })
                 .collect()
         }
     }
@@ -698,17 +700,28 @@ impl Shell {
         // The picked window's program: a game or not, as the user says (kept by its name).
         let game_mark: Option<AnyElement> = (!screen).then(|| list.iter().find(|x| Some(x.id) == g.pick).filter(|x| !x.exe.is_empty())).flatten().map(|x| {
             let exe = x.exe.clone();
-            Checkbox::new("golive-game")
-                .cursor_pointer()
-                .label(tf("golive.is_game", &[("exe", &exe)]))
-                .checked(x.game)
-                .on_click(cx.listener(move |s, v: &bool, _, cx| {
-                    set_setting("games", core::games::Marks::from_settings(&settings()).with(&exe, Some(*v)));
-                    if let Some(g) = s.dialogs.golive.as_mut() {
-                        g.sources = Some(core::sources());
-                    }
-                    cx.notify();
-                }))
+            // Ticked: a game the others may see (in a library or marked). A guess from a window
+            // over its whole monitor is not ticked (it showed ticked and was never shown to
+            // the others, 2026-12-04): a note says a tick makes it one.
+            let guess = x.game && !x.shown;
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    Checkbox::new("golive-game")
+                        .cursor_pointer()
+                        .label(tf("golive.is_game", &[("exe", &exe)]))
+                        .checked(x.shown)
+                        .on_click(cx.listener(move |s, v: &bool, _, cx| {
+                            set_setting("games", core::games::Marks::from_settings(&settings()).with(&exe, Some(*v)));
+                            if let Some(g) = s.dialogs.golive.as_mut() {
+                                g.sources = Some(core::sources());
+                            }
+                            cx.notify();
+                        })),
+                )
+                .when(guess, |d| d.child(div().pl_6().text_xs().text_color(rgb(color::muted())).child(t("golive.guess_hint"))))
                 .into_any_element()
         });
         // The monitors as Windows lays them out, to scale (side by side, one above another);
@@ -1628,6 +1641,23 @@ pub fn test_dialogs(window: &mut Window, cx: &mut Context<Shell>) {
     let show = std::env::var("STREAMER_APP_TEST_SETTINGS").ok();
     // STREAMER_APP_TEST_QUICK_LIVE=<secs>: that long after connecting, the game bar's stream button.
     let quick = std::env::var("STREAMER_APP_TEST_QUICK_LIVE").ok().and_then(|v| v.parse::<u64>().ok());
+    // STREAMER_APP_TEST_MARK_GAME=<secs>: that long after connecting, the game bar's "This is a
+    // game" (the same call as its click).
+    let mark = std::env::var("STREAMER_APP_TEST_MARK_GAME").ok().and_then(|v| v.parse::<u64>().ok());
+    if let Some(secs) = mark {
+        cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+            let ex = cx.background_executor().clone();
+            for _ in 0..120 {
+                if this.update(cx, |s, _| s.snap.connected).unwrap_or(false) {
+                    break;
+                }
+                ex.timer(Duration::from_millis(250)).await;
+            }
+            ex.timer(Duration::from_secs(secs)).await;
+            let _ = this.update(cx, |s, cx| s.mark_game(cx));
+        })
+        .detach();
+    }
     if prefs.is_none() && golive.is_none() && change.is_none() && show.is_none() && quick.is_none() {
         return;
     }

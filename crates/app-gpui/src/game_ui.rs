@@ -30,7 +30,31 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .child(div().id("game-name").truncate().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(g.name.clone()))
-                        .child(
+                        // A guess (a window over its whole monitor): not shown to the others
+                        // until its user says it is a game (2026-12-04).
+                        .when(!g.shown, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .child(div().text_color(rgb(color::muted())).child(t("game.guess")))
+                                    .child(
+                                        div()
+                                            .id("game-mark")
+                                            .px_1p5()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .bg(rgb(color::accent()))
+                                            .text_color(rgb(color::bright()))
+                                            .hover(|s| s.opacity(0.85))
+                                            .child(t("game.mark"))
+                                            .on_click(cx.listener(|s, _, _, cx| s.mark_game(cx))),
+                                    ),
+                            )
+                        })
+                        .when(g.shown, |d| d.child(
                             div()
                                 .id("game-share")
                                 .flex()
@@ -46,11 +70,28 @@ impl Shell {
                                     s.game_menu = Some(e.position);
                                     cx.notify();
                                 })),
-                        ),
+                        )),
                 )
                 .when(connected && !live, |d| d.child(icon_button("game-stream", "icons/screen-share.svg", t("game.stream"), color::bright()).on_click(cx.listener(|s, _, w, cx| s.quick_live(w, cx)))))
                 .into_any_element(),
         )
+    }
+
+    /// "This is a game" on the bar: the game's program marked a game, as the go-live
+    /// dialog's tick does; from now on it may be shown to the others.
+    pub fn mark_game(&mut self, cx: &mut Context<Self>) {
+        let Some(g) = self.snap.game.clone() else { return };
+        if g.exe.is_empty() {
+            return;
+        }
+        // STREAMER_DEBUG_MARK_NOTHING: the click marks nothing (the spoiled variant for the gate).
+        if std::env::var_os("STREAMER_DEBUG_MARK_NOTHING").is_none() {
+            crate::set_setting("games", core::games::Marks::from_settings(&settings()).with(&g.exe, Some(true)));
+        }
+        if core::testing() {
+            eprintln!("test: game marked {}", g.exe);
+        }
+        self.tick(cx);
     }
 
     /// Where the game is shown: every saved room, and a direct connection while one is open.

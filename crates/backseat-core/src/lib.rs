@@ -360,6 +360,11 @@ pub struct GameNow {
     /// Its window, to stream it.
     pub hwnd: u64,
     pub name: String,
+    /// Its program ("game.exe"), to mark it a game.
+    pub exe: String,
+    /// May be shown to the others at all: in a game library or marked a game; a guess (a
+    /// window over its whole monitor) is not (`games::shown_to_others`).
+    pub shown: bool,
     /// Shown to the others in the open room.
     pub shared: bool,
 }
@@ -1027,17 +1032,18 @@ fn mark_away(app: &App) {
 
 /// The game being played (its window, its name, whether the others may see it:
 /// `games::shown_to_others`), looked up at most every 2 s (the windows are listed for it).
-fn current_game(marks: &games::Marks) -> Option<(u64, String, bool)> {
-    static CACHE: Mutex<Option<(std::time::Instant, Option<(u64, String, bool)>)>> = Mutex::new(None);
+fn current_game(marks: &games::Marks) -> Option<(u64, String, bool, String)> {
+    static CACHE: Mutex<Option<(std::time::Instant, Option<(u64, String, bool, String)>, games::Marks)>> = Mutex::new(None);
     let mut c = CACHE.lock().unwrap();
-    if let Some((at, g)) = c.as_ref() {
-        if at.elapsed() < std::time::Duration::from_secs(2) {
+    // Kept 2 s, unless the marks changed meanwhile ("This is a game" shows at once).
+    if let Some((at, g, m)) = c.as_ref() {
+        if at.elapsed() < std::time::Duration::from_secs(2) && m == marks {
             return g.clone();
         }
     }
     let s = sources();
-    let g = games::main_game(&s.windows).map(|w| (w.hwnd, games::name_of(w), games::shown_to_others(w, marks)));
-    *c = Some((std::time::Instant::now(), g.clone()));
+    let g = games::main_game(&s.windows).map(|w| (w.hwnd, games::name_of(w), games::shown_to_others(w, marks), w.exe.clone()));
+    *c = Some((std::time::Instant::now(), g.clone(), marks.clone()));
     g
 }
 
@@ -1058,7 +1064,7 @@ fn mark_game(app: &App) -> Option<GameNow> {
     for s in all {
         s.set_game(game.as_ref().filter(|g| !spoil && g.2 && games::shared_in(&settings, &s.room)).map(|g| g.1.clone()));
     }
-    game.map(|(hwnd, name, shown)| GameNow { hwnd, name, shared: shown && open.as_ref().is_some_and(|s| games::shared_in(&settings, &s.room)) })
+    game.map(|(hwnd, name, shown, exe)| GameNow { hwnd, name, exe, shown, shared: shown && open.as_ref().is_some_and(|s| games::shared_in(&settings, &s.room)) })
 }
 
 fn snapshot_with(app: &App, take: bool) -> Snapshot {
@@ -1796,7 +1802,7 @@ static DEV_LIVE_WINDOW: Mutex<Option<u64>> = Mutex::new(None);
 /// active; they stream the test pattern), else one "Test game window" (id 0).
 fn dev_windows() -> Vec<media::platform::WindowInfo> {
     let Ok(v) = std::env::var("STREAMER_APP_DEV_WINDOWS") else {
-        return vec![media::platform::WindowInfo { hwnd: 0, title: "Test game window".into(), pid: 0, exe: "game.exe".into(), path: String::new(), fullscreen: false, game: false, minimized: false, width: 2560, height: 1440 }];
+        return vec![media::platform::WindowInfo { hwnd: 0, title: "Test game window".into(), pid: 0, exe: "game.exe".into(), path: String::new(), fullscreen: false, game: false, shown: false, minimized: false, width: 2560, height: 1440 }];
     };
     v.split(';')
         .filter(|x| !x.trim().is_empty())
@@ -1813,6 +1819,7 @@ fn dev_windows() -> Vec<media::platform::WindowInfo> {
                 path: get(2),
                 fullscreen: get(3) == "1",
                 game: false,
+                shown: false,
                 minimized: get(4) == "1",
                 width: 1920,
                 height: 1080,
