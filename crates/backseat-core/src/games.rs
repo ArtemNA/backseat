@@ -112,6 +112,13 @@ pub fn shared_in(settings: &serde_json::Map<String, serde_json::Value>, room: &s
     settings.get("game_share").and_then(|m| m.get(room)).and_then(|v| v.as_bool()).unwrap_or_else(|| protocol::temp::ends(room).is_none())
 }
 
+/// Whether what we play is shown at all: the settings' `"game_status"` (on unless set off).
+/// Off, nothing is told to any room, whatever each room's own choice (`shared_in`; the user's
+/// decision 2026-12-04). STREAMER_DEBUG_STATUS_IGNORED: always on (the spoiled variant).
+pub fn status_on(settings: &serde_json::Map<String, serde_json::Value>) -> bool {
+    std::env::var_os("STREAMER_DEBUG_STATUS_IGNORED").is_some() || settings.get("game_status").and_then(|v| v.as_bool()).unwrap_or(true)
+}
+
 /// The name the others see: the game's folder in its library ("Elden Ring" for
 /// `...\steamapps\common\Elden Ring\Game\eldenring.exe`), else the program's name without
 /// ".exe". Not the window's title: it may be anything (a document's name in a full-screen
@@ -226,6 +233,23 @@ mod tests {
         let mut v = vec![win(7, "Code.exe", r"C:\VS Code\Code.exe", false, false)];
         classify(&mut v, &none);
         assert!(main_game(&v).is_none());
+    }
+
+    #[test]
+    fn the_status_switch_and_temporary_rooms() {
+        let mut s = serde_json::Map::new();
+        assert!(status_on(&s));
+        s.insert("game_status".into(), serde_json::json!(false));
+        assert!(!status_on(&s));
+        // A temporary room (it may be open to anyone with the link): not shared unless chosen.
+        let until = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 3600;
+        let temp = protocol::temp::encode(protocol::temp::Parts { nonce: 7, ends: until, mac: 1 });
+        assert!(protocol::temp::ends(&temp).is_some(), "{temp} is not a temporary code");
+        assert!(!shared_in(&serde_json::Map::new(), &temp));
+        assert!(shared_in(&serde_json::Map::new(), "K7M2Q9XR4TBA"));
+        // A lasting signed room (the owner's, as the public one): ordinary, shared.
+        let lasting = protocol::temp::encode(protocol::temp::Parts { nonce: 7, ends: protocol::temp::FOREVER, mac: 1 });
+        assert!(shared_in(&serde_json::Map::new(), &lasting));
     }
 
     #[test]

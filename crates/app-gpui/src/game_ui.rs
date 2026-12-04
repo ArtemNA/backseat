@@ -54,7 +54,9 @@ impl Shell {
                                     ),
                             )
                         })
-                        .when(g.shown, |d| d.child(
+                        // The settings' switch off: hidden everywhere, no room menu.
+                        .when(g.shown && !g.status, |d| d.child(div().id("game-status-off").text_xs().text_color(rgb(color::muted())).child(t("game.status_off"))))
+                        .when(g.shown && g.status, |d| d.child(
                             div()
                                 .id("game-share")
                                 .flex()
@@ -90,6 +92,15 @@ impl Shell {
         }
         if core::testing() {
             eprintln!("test: game marked {}", g.exe);
+        }
+        self.tick(cx);
+    }
+
+    /// The settings' "Show what I play": off, the game is told to no room at all.
+    pub fn set_game_status(&mut self, on: bool, cx: &mut Context<Self>) {
+        crate::set_setting("game_status", serde_json::Value::Bool(on));
+        if core::testing() {
+            eprintln!("test: game status {}", if on { "on" } else { "off" });
         }
         self.tick(cx);
     }

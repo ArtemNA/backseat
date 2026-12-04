@@ -1332,6 +1332,10 @@ impl Shell {
                     s.set_tray(*v);
                     cx.notify();
                 })))
+                .child(Checkbox::new("set-game-status").cursor_pointer().label(t("set.game_status")).checked(core::games::status_on(&settings())).on_click(cx.listener(|s, v: &bool, _, cx| {
+                    s.set_game_status(*v, cx);
+                    cx.notify();
+                })))
                 .child(Checkbox::new("set-files-full").cursor_pointer().label(t("set.files_full")).checked(settings().get("chat.files_full").and_then(|v| v.as_bool()).unwrap_or(false)).on_click(cx.listener(|_, v: &bool, _, cx| {
                     set_setting("chat.files_full", serde_json::Value::Bool(*v));
                     cx.notify();
@@ -1644,6 +1648,22 @@ pub fn test_dialogs(window: &mut Window, cx: &mut Context<Shell>) {
     // STREAMER_APP_TEST_MARK_GAME=<secs>: that long after connecting, the game bar's "This is a
     // game" (the same call as its click).
     let mark = std::env::var("STREAMER_APP_TEST_MARK_GAME").ok().and_then(|v| v.parse::<u64>().ok());
+    // STREAMER_APP_TEST_STATUS_OFF=<secs>: that long after connecting, the settings' "Show what
+    // I play" turned off (the same call as its click).
+    if let Some(secs) = std::env::var("STREAMER_APP_TEST_STATUS_OFF").ok().and_then(|v| v.parse::<u64>().ok()) {
+        cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+            let ex = cx.background_executor().clone();
+            for _ in 0..120 {
+                if this.update(cx, |s, _| s.snap.connected).unwrap_or(false) {
+                    break;
+                }
+                ex.timer(Duration::from_millis(250)).await;
+            }
+            ex.timer(Duration::from_secs(secs)).await;
+            let _ = this.update(cx, |s, cx| s.set_game_status(false, cx));
+        })
+        .detach();
+    }
     if let Some(secs) = mark {
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let ex = cx.background_executor().clone();
