@@ -569,6 +569,127 @@ pub fn watch_queue_drops(queue: &gst::Element, name: String) {
     });
 }
 
+/// Speech the microphone's own processing removed (2026-12-04: a friend heard the voice cut
+/// now and then while the network and his output were clean). The sound is compared in 200 ms
+/// windows at three points: as captured, after the echo canceller (webrtcdsp: echo, noise,
+/// gain) and as sent (after the denoiser). A window with speech at the microphone (over
+/// `SPEECH_DB`) that comes out more than `CUT_DB` quieter from a stage was cut by it.
+pub struct MicCuts {
+    stages: [MicStage; 3],
+    /// Samples the denoiser holds back (its output is that much later): skipped once at the
+    /// last point so its windows line up with the others.
+    skip: usize,
+    speech: u32,
+    windows: u32,
+    cut_dsp: u32,
+    cut_denoiser: u32,
+    /// When the cuts of this minute were (first few).
+    when: Vec<Instant>,
+}
+
+#[derive(Default)]
+struct MicStage {
+    sum: f64,
+    n: usize,
+    done: std::collections::VecDeque<f64>,
+}
+
+impl MicCuts {
+    pub const WINDOW: usize = 9600;
+    pub const SPEECH_DB: f64 = -45.0;
+    pub const CUT_DB: f64 = 25.0;
+
+    pub fn new(denoiser_delay: usize) -> Self {
+        Self { stages: Default::default(), skip: denoiser_delay, speech: 0, windows: 0, cut_dsp: 0, cut_denoiser: 0, when: Vec::new() }
+    }
+
+    /// S16LE mono at `stage` (0: captured, 1: after the canceller, 2: as sent).
+    pub fn feed(&mut self, stage: usize, bytes: &[u8], now: Instant) {
+        let mut start = 0;
+        if stage == 2 && self.skip > 0 {
+            start = self.skip.min(bytes.len() / 2);
+            self.skip -= start;
+        }
+        let st = &mut self.stages[stage];
+        for v in bytes[start * 2..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f64 / 32768.0) {
+            st.sum += v * v;
+            st.n += 1;
+            if st.n == Self::WINDOW {
+                st.done.push_back(10.0 * (st.sum / Self::WINDOW as f64).max(1e-12).log10());
+                st.sum = 0.0;
+                st.n = 0;
+            }
+        }
+        while self.stages.iter().all(|s| !s.done.is_empty()) {
+            let [r, a, o] = [0, 1, 2].map(|i| self.stages[i].done.pop_front().unwrap());
+            self.windows += 1;
+            if r < Self::SPEECH_DB {
+                continue;
+            }
+            self.speech += 1;
+            let cut = if a < r - Self::CUT_DB {
+                self.cut_dsp += 1;
+                true
+            } else if o < a - Self::CUT_DB {
+                self.cut_denoiser += 1;
+                true
+            } else {
+                false
+            };
+            if cut && self.when.len() < 8 {
+                self.when.push(now);
+            }
+        }
+    }
+
+    /// The minute's line (None without speech), and the counts start over.
+    pub fn take_line(&mut self, now: Instant) -> Option<String> {
+        let line = (self.speech > 0).then(|| {
+            let when = self.when.iter().map(|t| format!("-{}s", now.duration_since(*t).as_secs())).collect::<Vec<_>>().join(" ");
+            format!(
+                "diag mic, last minute: speech in {} of {} 200-ms windows; cut by the echo/noise processing {}, by the denoiser {}{}",
+                self.speech,
+                self.windows,
+                self.cut_dsp,
+                self.cut_denoiser,
+                if when.is_empty() { String::new() } else { format!(" (at {when})") }
+            )
+        });
+        self.speech = 0;
+        self.windows = 0;
+        self.cut_dsp = 0;
+        self.cut_denoiser = 0;
+        self.when.clear();
+        line
+    }
+}
+
+/// `MicCuts` on the microphone's chain: `captured` (before the canceller), `after_dsp` (after
+/// it) and `sent` (after the denoiser; the same as `after_dsp` without one), logged once a
+/// minute when there was speech.
+pub fn watch_mic_cuts(captured: &gst::Pad, after_dsp: &gst::Pad, sent: &gst::Pad, denoiser_delay: usize) {
+    if off() {
+        return;
+    }
+    let st = Arc::new(Mutex::new((MicCuts::new(denoiser_delay), Instant::now())));
+    for (stage, pad) in [captured, after_dsp, sent].into_iter().enumerate() {
+        let st = st.clone();
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            let Some(m) = info.buffer().and_then(|b| b.map_readable().ok()) else { return gst::PadProbeReturn::Ok };
+            let now = Instant::now();
+            let mut g = st.lock().unwrap();
+            g.0.feed(stage, m.as_slice(), now);
+            if stage == 0 && now.duration_since(g.1) >= Duration::from_secs(60) {
+                g.1 = now;
+                if let Some(line) = g.0.take_line(now) {
+                    eprintln!("{line}");
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,5 +744,36 @@ mod tests {
         let t = s.take();
         assert_eq!((t.buffers, t.gaps, t.overlaps, t.disconts), (13, 1, 1, 1));
         assert_eq!(s.feed(Some(126 * MS), Some(10 * MS), false), None, "the next minute goes on from the last buffer");
+    }
+}
+
+#[cfg(test)]
+mod mic_cut_tests {
+    use super::MicCuts;
+    use std::time::Instant;
+
+    /// 200 ms of a tone at `db` dBFS (RMS), S16LE mono.
+    fn win(db: f64) -> Vec<u8> {
+        let amp = 10f64.powf(db / 20.0) * 2f64.sqrt() * 32767.0;
+        (0..MicCuts::WINDOW).flat_map(|i| ((amp * (i as f64 * 0.0577).sin()) as i16).to_le_bytes()).collect()
+    }
+
+    /// Speech that comes out of a stage 30 dB quieter is a cut by that stage; 10 dB quieter
+    /// (noise suppression on speech) and quiet windows are not; the denoiser's delay is
+    /// skipped at the last point; the counts start over after the line.
+    #[test]
+    fn cuts_are_counted_by_stage() {
+        let now = Instant::now();
+        let mut m = MicCuts::new(1440);
+        m.feed(2, &vec![0u8; 1440 * 2], now);
+        // (captured, after the canceller, sent) per window. The denoiser's cut comes right after a loud window: without the skip its window would hold 30 ms of that one.
+        for (r, a, o) in [(-30.0, -28.0, -29.0), (-30.0, -29.0, -60.0), (-30.0, -62.0, -62.0), (-30.0, -40.0, -42.0), (-70.0, -90.0, -90.0)] {
+            m.feed(0, &win(r), now);
+            m.feed(1, &win(a), now);
+            m.feed(2, &win(o), now);
+        }
+        let line = m.take_line(now).unwrap();
+        assert!(line.contains("speech in 4 of 5 200-ms windows; cut by the echo/noise processing 1, by the denoiser 1 (at -0s -0s)"), "{line}");
+        assert_eq!(m.take_line(now), None, "the next minute starts from nothing");
     }
 }

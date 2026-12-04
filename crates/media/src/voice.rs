@@ -668,6 +668,12 @@ impl Voice {
         });
         let raw_level = Arc::new(Level::default());
         raw_level.watch(&inp[4].static_pad("sink").unwrap());
+        // For the log: breaks in what the microphone gives, and speech its processing removed
+        // (captured, after webrtcdsp, as sent). The denoiser's output runs 1440 samples (30 ms)
+        // behind (`denoise`: fft 960 - hop 480 + 2 hops of lookahead).
+        crate::diag::watch_ts(&inp[4].static_pad("sink").unwrap(), "microphone capture".into());
+        let denoiser_delay = if inp.len() - 3 > 4 { 1440 } else { 0 };
+        crate::diag::watch_mic_cuts(&inp[4].static_pad("sink").unwrap(), &inp[4].static_pad("src").unwrap(), &inp[inp.len() - 3].static_pad("src").unwrap(), denoiser_delay);
 
         // The echo probe is in the output from its start (`Playback::new`). A probe put in only
         // for the voice (to avoid the backlog below) cancelled nothing in the gate, cause not
