@@ -23,14 +23,29 @@ fn recording() -> bool {
 }
 
 thread_local! {
-    static PAINTED: std::cell::RefCell<Vec<(SharedString, TextLayout)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PAINTED: std::cell::RefCell<Vec<(SharedString, TextLayout, Vec<Range<usize>>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Tests only: the selected text as last painted (the highlight on screen), paragraphs joined
+/// by new lines in their order on screen.
+pub fn test_painted() -> String {
+    PAINTED.with(|p| {
+        let p = p.borrow();
+        let mut parts: Vec<(Pixels, String)> = p
+            .iter()
+            .filter(|(_, _, r)| r.iter().any(|r| !r.is_empty()))
+            .map(|(t, l, r)| (l.bounds().top(), r.iter().filter(|r| !r.is_empty()).map(|r| t[r.clone()].to_string()).collect::<String>()))
+            .collect();
+        parts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        parts.into_iter().map(|(_, s)| s).collect::<Vec<_>>().join("\n")
+    })
 }
 
 /// Tests only: the window points of the start and the end of `sub` in a paragraph painted
 /// last (the middle of its line's height), if one holds it.
 pub fn test_span(sub: &str) -> Option<(Point<Pixels>, Point<Pixels>)> {
     PAINTED.with(|p| {
-        p.borrow().iter().rev().find_map(|(text, layout)| {
+        p.borrow().iter().rev().find_map(|(text, layout, _)| {
             let start = text.find(sub)?;
             let half = layout.line_height() / 2.0;
             let a = layout.position_for_index(start)?;
@@ -48,6 +63,29 @@ pub struct ChatText {
     on_click: Option<OnClick>,
     color: Hsla,
     order: u64,
+    /// The link of each clickable range (None: a spoiler), told to the message's right-click
+    /// menu (`take_right_link`).
+    links: Vec<Option<String>>,
+}
+
+thread_local! {
+    /// Where a left press on a link or a spoiler was (a shaky click there keeps the focus:
+    /// `focus_after_drag`).
+    static LINK_PRESS: std::cell::Cell<Option<Point<Pixels>>> = const { std::cell::Cell::new(None) };
+    static RIGHT_LINK: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The link under the last right press on a chat text, if any (taken: read once).
+pub fn take_right_link() -> Option<String> {
+    RIGHT_LINK.with(|l| l.borrow_mut().take())
+}
+
+/// How far (px) the pointer may move between the press and the release on a link and it is
+/// still a click: a hand that shook selected a letter or two and the link did not open
+/// (2026-12-04). STREAMER_DEBUG_LINK_NO_SLOP: none (the spoiled variant).
+fn slop() -> Pixels {
+    static NONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *NONE.get_or_init(|| std::env::var_os("STREAMER_DEBUG_LINK_NO_SLOP").is_some()) { px(0.) } else { px(8.) }
 }
 
 /// What this paragraph keeps between frames: its part in the window's selection, and a press
@@ -55,13 +93,17 @@ pub struct ChatText {
 #[derive(Clone)]
 pub struct Kept {
     handle: TextSelectionHandle,
-    press: Rc<std::cell::Cell<Option<Option<usize>>>>,
+    press: Rc<std::cell::Cell<Option<(Option<usize>, Point<Pixels>)>>>,
+    /// The window drawn anew when this paragraph's part of the selection changes. Without it
+    /// the highlight followed a drag only when something else redrew the window: 0.2-0.3 s
+    /// late, or only at the release (2026-12-04).
+    _refresh: Option<Rc<Subscription>>,
 }
 
 impl ChatText {
     pub fn new(id: impl Into<ElementId>, text: impl Into<SharedString>, highlights: Vec<(Range<usize>, HighlightStyle)>, color: Hsla) -> Self {
         let text = text.into();
-        Self { id: id.into(), styled: StyledText::new(text.clone()).with_highlights(highlights), text, clicks: vec![], on_click: None, color, order: 0 }
+        Self { id: id.into(), styled: StyledText::new(text.clone()).with_highlights(highlights), text, clicks: vec![], on_click: None, color, order: 0, links: vec![] }
     }
 
     /// Its place among the window's selectable texts (a selection from one to another takes
@@ -72,6 +114,12 @@ impl ChatText {
     pub fn order(mut self, order: u64) -> Self {
         static ONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         self.order = if *ONE.get_or_init(|| std::env::var_os("STREAMER_DEBUG_TEXT_ONE_ORDER").is_some()) { 0 } else { order };
+        self
+    }
+
+    /// The link of each range given to `on_click` (None: not a link).
+    pub fn links(mut self, links: Vec<Option<String>>) -> Self {
+        self.links = links;
         self
     }
 
@@ -127,8 +175,15 @@ impl Element for ChatText {
     }
 
     fn request_layout(&mut self, global_id: Option<&GlobalElementId>, inspector_id: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, Self::RequestLayoutState) {
-        let handle = window.with_element_state(global_id.expect("ChatText has an id"), |kept: Option<Kept>, _| {
-            let kept = kept.unwrap_or_else(|| Kept { handle: TextSelectionHandle::new(self.text.clone(), cx), press: Rc::default() });
+        // STREAMER_DEBUG_SELECT_NO_REFRESH: no redraw on a change (the spoiled variant).
+        static NO_REFRESH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let no_refresh = *NO_REFRESH.get_or_init(|| std::env::var_os("STREAMER_DEBUG_SELECT_NO_REFRESH").is_some());
+        let handle = window.with_element_state(global_id.expect("ChatText has an id"), |kept: Option<Kept>, window| {
+            let kept = kept.unwrap_or_else(|| {
+                let handle = TextSelectionHandle::new(self.text.clone(), cx);
+                let refresh = (!no_refresh).then(|| Rc::new(handle.refresh_window_on_change(window, cx)));
+                Kept { handle, press: Rc::default(), _refresh: refresh }
+            });
             (kept.clone(), kept)
         });
         let (layout_id, ()) = self.styled.request_layout(global_id, inspector_id, window, cx);
@@ -147,31 +202,46 @@ impl Element for ChatText {
     fn paint(&mut self, global_id: Option<&GlobalElementId>, inspector_id: Option<&InspectorElementId>, bounds: Bounds<Pixels>, kept: &mut Self::RequestLayoutState, hitbox: &mut Self::PrepaintState, window: &mut Window, cx: &mut App) {
         let handle = &kept.handle;
         let layout = self.styled.layout().clone();
+        let projection = handle.update_runs(&[TextSelectionRun::new(self.text.clone(), layout.clone(), bounds)], cx);
         if recording() {
+            let ranges: Vec<Range<usize>> = projection.ranges().iter().flatten().cloned().collect();
             PAINTED.with(|p| {
                 let mut p = p.borrow_mut();
-                p.retain(|(t, _)| *t != self.text);
-                p.push((self.text.clone(), layout.clone()));
+                p.retain(|(t, _, _)| *t != self.text);
+                p.push((self.text.clone(), layout.clone(), ranges));
                 if p.len() > 200 {
                     p.remove(0);
                 }
             });
         }
-        let projection = handle.update_runs(&[TextSelectionRun::new(self.text.clone(), layout.clone(), bounds)], cx);
         for range in projection.ranges().iter().flatten().cloned() {
             Self::paint_selection(&layout, range, self.color, window);
         }
         self.styled.paint(global_id, inspector_id, bounds, &mut (), &mut (), window, cx);
-        if self.on_click.is_some() && hitbox.is_hovered(window) && Self::hit(&layout, &self.clicks, window.mouse_position()).is_some() {
-            window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+        // A hand over a link or a spoiler, the text cursor over the rest (it can be selected).
+        if hitbox.is_hovered(window) {
+            let on_link = self.on_click.is_some() && Self::hit(&layout, &self.clicks, window.mouse_position()).is_some();
+            window.set_cursor_style(if on_link { CursorStyle::PointingHand } else { CursorStyle::IBeam }, hitbox);
         }
         // A press here: on which clickable range, if any (seen before the selection's own
         // handling, which may stop it).
         let (press, clicks, hb) = (kept.press.clone(), self.clicks.clone(), hitbox.clone());
         let at = layout.clone();
+        let links = self.links.clone();
         window.on_mouse_event(move |e: &MouseDownEvent, phase, window, _| {
-            if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
-                press.set(hb.is_hovered(window).then(|| Self::hit(&at, &clicks, e.position)));
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            if e.button == MouseButton::Left {
+                let hit = hb.is_hovered(window).then(|| Self::hit(&at, &clicks, e.position));
+                // (Taken at the release: a press on no text finds it empty.)
+                if let Some(h) = hit {
+                    LINK_PRESS.with(|l| l.set(h.map(|_| e.position)));
+                }
+                press.set(hit.map(|h| (h, e.position)));
+            } else if e.button == MouseButton::Right && hb.is_hovered(window) {
+                let link = Self::hit(&at, &clicks, e.position).and_then(|i| links.get(i).cloned().flatten());
+                RIGHT_LINK.with(|l| *l.borrow_mut() = link);
             }
         });
         let (press, clicks, hb, on_click) = (kept.press.clone(), self.clicks.clone(), hitbox.clone(), self.on_click.clone());
@@ -180,10 +250,16 @@ impl Element for ChatText {
                 return;
             }
             // Only a press that began in this paragraph.
-            let Some(pressed) = press.take() else { return };
-            // A drag that selected something is no click (the focus: `focus_after_drag`).
+            let Some((pressed, from)) = press.take() else { return };
+            // A drag that selected something is no click (the focus: `focus_after_drag`),
+            // unless it began and ended on the same link within a few px: a shaky click.
             if !TextSelection::selected_text(window, cx).is_empty() {
-                return;
+                let moved = (e.position.x - from.x).abs().max((e.position.y - from.y).abs());
+                let shaky = pressed.is_some() && moved < slop() && Self::hit(&layout, &clicks, e.position) == pressed;
+                if !shaky {
+                    return;
+                }
+                TextSelection::clear(window, cx);
             }
             // A click: pressed and let go on the same clickable range, as InteractiveText did.
             if let (Some(i), Some(f)) = (pressed, on_click.as_ref()) {
@@ -217,6 +293,12 @@ pub fn focus_after_drag(area: Bounds<Pixels>, focus: FocusHandle, pressed: Rc<st
     window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
         if phase != DispatchPhase::Capture || e.button != MouseButton::Left || !pressed.take() {
             return;
+        }
+        // A shaky click on a link: a click (`ChatText`), the focus stays.
+        if let Some(from) = LINK_PRESS.with(|l| l.take()) {
+            if (e.position.x - from.x).abs().max((e.position.y - from.y).abs()) < slop() {
+                return;
+            }
         }
         if !TextSelection::selected_text(window, cx).is_empty() {
             take(window, cx);

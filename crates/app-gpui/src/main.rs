@@ -1281,6 +1281,7 @@ impl Render for Shell {
         let dialog = self.render_dialog(cx);
         let menu = self.render_room_menu(cx);
         let voice_menu = self.render_voice_menu(cx);
+        let msg_menu = self.render_msg_menu(window, cx);
         let game_menu = self.render_game_menu(window, cx);
         let lightbox = self.render_lightbox(cx);
         // A tip whose icon is gone (the member left, or the connection is up the usual way
@@ -1343,6 +1344,7 @@ impl Render for Shell {
             ))
             .children(menu)
             .children(voice_menu)
+            .children(msg_menu)
             .children(game_menu)
             .children(lightbox)
             .children(link_tip)

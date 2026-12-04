@@ -19,6 +19,19 @@ use std::time::{Duration, Instant};
 /// Messages shown (the newest).
 const SHOWN: usize = 300;
 
+/// A message's right-click menu: what was selected when it opened, the link under the
+/// pointer, and the message.
+#[derive(Clone)]
+pub struct MsgMenu {
+    at: Point<Pixels>,
+    selected: String,
+    link: Option<String>,
+    name: String,
+    author: String,
+    mine: bool,
+    text: String,
+}
+
 pub struct ChatPanel {
     pub open: bool,
     /// The room it shows, and the chat in it.
@@ -33,6 +46,8 @@ pub struct ChatPanel {
     list_focus: FocusHandle,
     /// A left press began over the messages (`seltext::focus_after_drag`).
     list_pressed: std::rc::Rc<std::cell::Cell<bool>>,
+    /// A message's right-click menu.
+    pub menu: Option<MsgMenu>,
     /// `chats::chat_gen` when read last.
     seen: u64,
     /// `chats::chat_file_gen` when the files' states were read.
@@ -107,7 +122,7 @@ impl ChatPanel {
             }
         });
         let open = settings().get("chat.open").and_then(|v| v.as_bool()).unwrap_or(true);
-        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), list_focus: cx.focus_handle(), list_pressed: Default::default(), seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, follow: true, last_max: px(0.), last_off: px(0.), reported: String::new(), placeholder: String::new(), files: HashMap::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], lightbox: None, img_cache: None, dims: Default::default(), parsed: Default::default(), _sub }
+        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, follow: true, last_max: px(0.), last_off: px(0.), reported: String::new(), placeholder: String::new(), files: HashMap::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], lightbox: None, img_cache: None, dims: Default::default(), parsed: Default::default(), _sub }
     }
 
     /// The chat on screen.
@@ -472,6 +487,151 @@ impl Shell {
         cx.notify();
     }
 
+    /// A message's right-click menu, at the pointer: the selection as it is (a right press
+    /// keeps it), the link under the pointer.
+    fn open_msg_menu(&mut self, mut m: MsgMenu, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        m.at = at;
+        m.selected = gpui_kit::base::TextSelection::selected_text(window, cx).trim().to_string();
+        m.link = crate::seltext::take_right_link();
+        self.chat.menu = Some(m);
+        cx.notify();
+    }
+
+    /// The menu's items: (key, label).
+    fn msg_menu_items(&self, m: &MsgMenu) -> Vec<(&'static str, SharedString)> {
+        let mut items = vec![];
+        if !m.selected.is_empty() {
+            items.push(("copy", t("chat.copy")));
+        } else if !m.text.trim().is_empty() {
+            items.push(("copy_text", t("chat.menu_copy_text")));
+        }
+        if m.link.is_some() {
+            items.push(("copy_link", t("chat.menu_copy_link")));
+        }
+        items.push(("reply", t("chat.menu_reply")));
+        // Privately, from the room's chat, to someone here now.
+        if !m.mine && self.chat.conv.is_none() && self.chat.peers.iter().any(|(_, k, _)| *k == m.author) {
+            items.push(("dm", t("chat.menu_dm")));
+        }
+        items
+    }
+
+    pub fn msg_menu_pick(&mut self, what: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(m) = self.chat.menu.take() else { return };
+        match what {
+            "copy" => self.copy("menu:sel".into(), m.selected, cx),
+            "copy_text" => self.copy("menu:text".into(), m.text, cx),
+            "copy_link" => {
+                if let Some(l) = m.link {
+                    self.copy("menu:link".into(), l, cx)
+                }
+            }
+            "reply" => {
+                // The selection (or the message) quoted in the box, its author first, the
+                // cursor after it.
+                let src = if m.selected.is_empty() { m.text.as_str() } else { m.selected.as_str() };
+                let mut lines: Vec<String> = src.lines().map(|l| l.trim_end().to_string()).filter(|l| !l.is_empty()).take(3).collect();
+                for l in &mut lines {
+                    if l.chars().count() > 120 {
+                        *l = l.chars().take(120).collect::<String>() + "…";
+                    }
+                }
+                let mut quote = String::new();
+                for (i, l) in lines.iter().enumerate() {
+                    if i == 0 {
+                        quote.push_str(&format!("> {}: {l}\n", m.name));
+                    } else {
+                        quote.push_str(&format!("> {l}\n"));
+                    }
+                }
+                let cur = self.chat.input.read(cx).value().to_string();
+                let text = if cur.is_empty() || cur.ends_with('\n') { format!("{cur}{quote}") } else { format!("{cur}\n{quote}") };
+                self.chat.input.update(cx, |i, cx| {
+                    i.set_value(String::new(), window, cx);
+                    i.insert(text, window, cx);
+                    i.focus(window, cx);
+                });
+            }
+            "dm" => {
+                if let Some(c) = chats::chat_dm(&m.author) {
+                    self.open_conv(Some(c), window, cx);
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    pub fn render_msg_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let m = self.chat.menu.clone()?;
+        let items = self.msg_menu_items(&m);
+        // Kept inside the window.
+        let size = window.viewport_size();
+        let (w, h) = (px(220.), px(12. + 34. * items.len() as f32));
+        let at = point(m.at.x.min(size.width - w - px(4.)).max(px(0.)), m.at.y.min(size.height - h - px(4.)).max(px(0.)));
+        let close = |this: &mut Shell, cx: &mut Context<Shell>| {
+            this.chat.menu = None;
+            cx.notify();
+        };
+        Some(
+            div()
+                .id("msg-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| close(this, cx)))
+                .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| close(this, cx)))
+                .child(
+                    div()
+                        .id("msg-menu")
+                        .absolute()
+                        .left(at.x)
+                        .top(at.y)
+                        .w(w)
+                        .p_1p5()
+                        .rounded_lg()
+                        .bg(rgb(color::popup()))
+                        .border_1()
+                        .border_color(rgb(color::line()))
+                        .flex()
+                        .flex_col()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .children(items.into_iter().map(|(key, label)| {
+                            div()
+                                .id(SharedString::from(format!("msg-menu-{key}")))
+                                .px_3()
+                                .py_1p5()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .text_color(rgb(color::text()))
+                                .hover(|s| s.bg(rgb(0x3b6fd8)).text_color(rgb(color::bright())))
+                                .child(label)
+                                .on_click(cx.listener(move |this, _, window, cx| this.msg_menu_pick(key, window, cx)))
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// A key typed while the messages hold the focus (after a drag selected text): a letter
+    /// goes to the message box, which takes the focus back; Ctrl+C and the rest stay here.
+    /// STREAMER_DEBUG_NO_TYPE_TO_BOX: the letter goes nowhere, as before (the spoiled variant).
+    fn type_after_select(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if std::env::var_os("STREAMER_DEBUG_NO_TYPE_TO_BOX").is_some() {
+            return;
+        }
+        let k = &e.keystroke;
+        if k.modifiers.control || k.modifiers.alt || k.modifiers.platform || k.modifiers.function {
+            return;
+        }
+        let Some(ch) = k.key_char.clone().filter(|c| !c.is_empty() && !c.chars().any(char::is_control)) else { return };
+        cx.stop_propagation();
+        self.chat.input.update(cx, |i, cx| {
+            i.focus(window, cx);
+            i.insert(ch, window, cx);
+        });
+    }
+
     fn copy(&mut self, key: String, text: String, cx: &mut Context<Self>) {
         // Tests (a crutch, on purpose): the clipboard is the user's, shared with their desktop;
         // a test run writes what would be copied to its log instead.
@@ -645,7 +805,7 @@ impl Shell {
             }))
             // Where the focus goes after a drag selected text (`list_focus`): nothing to press,
             // so a click never takes the focus from the message box (on the list it did).
-            .child(div().absolute().size_0().track_focus(&p.list_focus))
+            .child(div().absolute().size_0().track_focus(&p.list_focus).on_key_down(cx.listener(|s, e: &KeyDownEvent, window, cx| s.type_after_select(e, window, cx))))
             .when_some(notice, |d, n| d.child(div().mx_4().mb_1().px_3().py_1p5().rounded_md().bg(rgb(0x3a3220)).text_xs().text_color(rgb(0xf0d48a)).child(n)))
             .when(p.preparing > 0, |d| d.child(div().mx_4().mb_1().text_xs().text_color(rgb(color::muted())).child(tf("chat.preparing", &[("n", &p.preparing)]))))
             // A file dropped anywhere on the chat waits over the box (Enter sends it).
@@ -720,7 +880,7 @@ impl Shell {
             body = body.child(match b {
                 Block::Para(spans) => self.spans(&m.id, bi, (ix * 1000 + bi) as u64, spans, shell.clone()).into_any_element(),
                 Block::Quote(spans) => div().flex().gap_2().child(div().w(px(4.)).flex_none().rounded_sm().bg(rgb(color::strong()))).child(div().flex_1().min_w_0().child(self.spans(&m.id, bi, (ix * 1000 + bi) as u64, spans, shell.clone()))).into_any_element(),
-                Block::Code { lang, code } => self.code_block(&m.id, bi, lang, code, cx).into_any_element(),
+                Block::Code { lang, code } => self.code_block(&m.id, bi, (ix * 1000 + bi) as u64, lang, code, cx).into_any_element(),
             });
         }
         for (ei, e) in m.embeds.iter().enumerate() {
@@ -730,6 +890,7 @@ impl Shell {
             body = body.child(self.file_card(m, f, cx));
         }
         // (Copying is on code blocks only: a whole message's copy button was clutter.)
+        let menu = MsgMenu { at: point(px(0.), px(0.)), selected: String::new(), link: None, name: m.name.clone(), author: m.author.clone(), mine: m.mine, text: m.text.clone() };
         let status = m.mine.then(|| if m.delivered > 0 { tf("chat.delivered", &[("n", &m.delivered)]).to_string() } else { t("chat.sent").to_string() });
         div()
             .id(SharedString::from(format!("m-{}", m.id)))
@@ -742,6 +903,7 @@ impl Shell {
             // Ours stand apart: a faint tint and a line in the accent colour on the left.
             .when(m.mine, |d| d.bg(tint(color::accent(), 0.07)).border_l_2().border_color(tint(color::accent(), 0.6)))
             .hover(|s| s.bg(rgb(color::soft())))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |s, e: &MouseDownEvent, window, cx| s.open_msg_menu(menu.clone(), e.position, window, cx)))
             .flex()
             .gap_3()
             .child(if head { crate::avatar(&m.name).into_any_element() } else { div().w_8().flex_none().into_any_element() })
@@ -802,6 +964,7 @@ impl Shell {
             }
         }
         let ranges: Vec<_> = clicks.iter().map(|c| c.0.clone()).collect();
+        let links: Vec<_> = clicks.iter().map(|c| c.1.clone()).collect();
         let id_s = id.to_string();
         // Selectable (copied with Ctrl+C), links and spoilers still clicked (`seltext`).
         // STREAMER_DEBUG_TEXT_UNSELECTABLE: InteractiveText, as before (the spoiled variant).
@@ -820,7 +983,7 @@ impl Shell {
                 }
             })).into_any_element();
         }
-        div().min_w_0().text_color(rgb(color::text())).child(crate::seltext::ChatText::new(SharedString::from(format!("t-{id}-{bi}")), text, hl, tint(color::accent(), 0.35)).order(order).on_click(ranges, move |i, _, cx| {
+        div().min_w_0().text_color(rgb(color::text())).child(crate::seltext::ChatText::new(SharedString::from(format!("t-{id}-{bi}")), text, hl, tint(color::accent(), 0.35)).order(order).links(links).on_click(ranges, move |i, _, cx| {
             let (_, link, key) = clicks[i].clone();
             match link {
                 Some(u) => open_link(&u, cx),
@@ -835,7 +998,7 @@ impl Shell {
         .into_any_element()
     }
 
-    fn code_block(&self, id: &str, bi: usize, lang: &str, code: &str, cx: &mut Context<Self>) -> impl IntoElement {
+    fn code_block(&self, id: &str, bi: usize, order: u64, lang: &str, code: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let key = format!("code:{id}:{bi}");
         let copied = self.was_copied(&key);
         let code_s = code.to_string();
@@ -876,7 +1039,15 @@ impl Shell {
                             .on_click(cx.listener(move |s, _, _, cx| s.copy(key.clone(), code_s.clone(), cx))),
                     ),
             )
-            .child(div().id(SharedString::from(format!("code-{id}-{bi}"))).overflow_x_scroll().px_3().pb_2().pt_0p5().font_family("Consolas").text_size(px(13.)).text_color(rgb(0xdbdee1)).children(lines.into_iter().map(|l| div().whitespace_nowrap().child(l))))
+            .child(div().id(SharedString::from(format!("code-{id}-{bi}"))).overflow_x_scroll().px_3().pb_2().pt_0p5().font_family("Consolas").text_size(px(13.)).text_color(rgb(0xdbdee1)).children(lines.into_iter().enumerate().map(|(li, l)| {
+                // Each line selectable (a part of the code copied with Ctrl+C), as the text.
+                // STREAMER_DEBUG_CODE_UNSELECTABLE: plain lines, as before (the spoiled variant).
+                if std::env::var_os("STREAMER_DEBUG_CODE_UNSELECTABLE").is_some() {
+                    div().whitespace_nowrap().child(l).into_any_element()
+                } else {
+                    div().whitespace_nowrap().child(crate::seltext::ChatText::new(SharedString::from(format!("c-{id}-{bi}-{li}")), l, vec![], tint(color::accent(), 0.35)).order(order)).into_any_element()
+                }
+            })))
     }
 
     /// A file in a message: a picture shows once it is here; every file has its card (name,
@@ -1295,9 +1466,59 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
             // its end and let go (as a drag does), the message box focused first; "click|text":
             // pressed and let go at its middle (a link: opened, logged in tests). Then logs what
             // is selected and whether the box kept the focus (Ctrl+C would go to it).
+            // "menu|text": a right press and release on the middle of that text: the menu's
+            // items logged. "pick|key": that item of the open menu (then the box's text).
+            // "type|c": a letter typed where the focus is (after a drag: the messages).
+            if action == "menu" {
+                let Some((a, b)) = crate::seltext::test_span(&arg) else {
+                    eprintln!("test: chat no text {arg:?} on screen");
+                    continue;
+                };
+                let at = point((a.x + b.x) / 2.0, a.y);
+                for e in [
+                    PlatformInput::MouseMove(MouseMoveEvent { position: at, pressed_button: None, modifiers: Modifiers::default() }),
+                    PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Right, position: at, modifiers: Modifiers::default(), click_count: 1, first_mouse: false }),
+                    PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Right, position: at, modifiers: Modifiers::default(), click_count: 1 }),
+                ] {
+                    let _ = cx.update(|window, cx| {
+                        window.dispatch_event(e, cx);
+                    });
+                    executor.timer(Duration::from_millis(60)).await;
+                }
+                let _ = this.update_in(cx, |s, window, cx| {
+                    let sel = gpui_kit::base::TextSelection::selected_text(window, cx);
+                    match s.chat.menu.clone() {
+                        Some(m) => {
+                            let items: Vec<&str> = s.msg_menu_items(&m).into_iter().map(|(k, _)| k).collect();
+                            eprintln!("test: chat menu {items:?} selected {:?} link {:?} still selected {:?}", m.selected, m.link, sel);
+                        }
+                        None => eprintln!("test: chat menu none"),
+                    }
+                });
+                continue;
+            }
+            if action == "pick" || action == "type" {
+                if action == "type" {
+                    let e = PlatformInput::KeyDown(KeyDownEvent { keystroke: Keystroke { modifiers: Modifiers::default(), key: arg.to_lowercase(), key_char: Some(arg.clone()) }, is_held: false, prefer_character_input: false });
+                    let _ = cx.update(|window, cx| {
+                        window.dispatch_event(e, cx);
+                    });
+                } else {
+                    let _ = this.update_in(cx, |s, window, cx| s.msg_menu_pick(&arg, window, cx));
+                }
+                executor.timer(Duration::from_millis(150)).await;
+                let _ = this.update_in(cx, |s, window, cx| {
+                    let i = s.chat.input.read(cx);
+                    let boxed = i.focus_handle(cx).is_focused(window);
+                    eprintln!("test: chat {action} {arg} box {:?} focused {boxed} menu {}", i.value().to_string(), s.chat.menu.is_some());
+                });
+                continue;
+            }
             if action == "select" || action == "click" {
                 // "select|A|B": from the start of A to the end of B (another paragraph or message).
                 // "select|<A|B": pressed 40 px left of A (beside the text, not on it).
+                // "click|~text": a shaky click: let go 6 px to the right of where it was pressed.
+                let (shaky, arg) = match arg.strip_prefix('~') { Some(a) => (true, a.to_string()), None => (false, arg.clone()) };
                 let (first, last) = arg.split_once('|').unwrap_or((arg.as_str(), arg.as_str()));
                 let (beside, first) = match first.strip_prefix('<') { Some(f) => (true, f), None => (false, first) };
                 let last = if last == arg.as_str() { first } else { last };
@@ -1308,25 +1529,42 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                 if beside {
                     a.x -= px(40.);
                 }
-                let (from, to) = if action == "select" { (a, b) } else { let m = point((a.x + b.x) / 2.0, a.y); (m, m) };
+                let (from, to) = if action == "select" { (a, b) } else { let m = point((a.x + b.x) / 2.0, a.y); (m, if shaky { point(m.x + px(6.), m.y) } else { m }) };
                 let _ = this.update_in(cx, |s, window, cx| s.chat.input.update(cx, |i, cx| i.focus(window, cx)));
                 executor.timer(Duration::from_millis(150)).await;
                 let ev = [
                     PlatformInput::MouseMove(MouseMoveEvent { position: from, pressed_button: None, modifiers: Modifiers::default() }),
                     PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: from, modifiers: Modifiers::default(), click_count: 1, first_mouse: false }),
-                    PlatformInput::MouseMove(MouseMoveEvent { position: point((from.x + to.x) / 2.0, to.y), pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default() }),
+                    PlatformInput::MouseMove(MouseMoveEvent { position: point(to.x - (to.x - from.x) / 4.0, to.y), pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default() }),
                     PlatformInput::MouseMove(MouseMoveEvent { position: to, pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default() }),
                     PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: to, modifiers: Modifiers::default(), click_count: 1 }),
                 ];
-                for e in ev {
+                for (i, e) in ev.into_iter().enumerate() {
                     // Through the window, outside of an update of the shell (its handlers update it).
+                    // No refresh asked here: what the app itself redraws is what a user sees.
                     let _ = cx.update(|window, cx| {
                         window.dispatch_event(e, cx);
-                        window.refresh();
                     });
+                    // How soon the highlight changes after a move while held (2 ms steps).
+                    if i >= 2 && action == "select" {
+                        let (t, before) = (std::time::Instant::now(), crate::seltext::test_painted());
+                        while t.elapsed() < Duration::from_millis(300) && crate::seltext::test_painted() == before {
+                            executor.timer(Duration::from_millis(2)).await;
+                        }
+                        eprintln!("test: chat highlight after move {i} in {} ms", t.elapsed().as_millis());
+                    }
                     executor.timer(Duration::from_millis(80)).await;
+                    // Still held, 80 ms after the pointer reached the end: what the highlight
+                    // shows while dragging (it followed the pointer only now and then).
+                    if i == 3 && action == "select" {
+                        eprintln!("test: chat drag painted {:?}", crate::seltext::test_painted());
+                    }
                 }
-                executor.timer(Duration::from_millis(200)).await;
+                // What the highlight shows 100 ms after the release (the window idle otherwise:
+                // a frame every 16 ms when the selection asks for one).
+                executor.timer(Duration::from_millis(100)).await;
+                eprintln!("test: chat painted {:?}", crate::seltext::test_painted());
+                executor.timer(Duration::from_millis(100)).await;
                 let _ = this.update_in(cx, |s, window, cx| {
                     let sel = gpui_kit::base::TextSelection::selected_text(window, cx);
                     let boxed = s.chat.input.read(cx).focus_handle(cx).is_focused(window);
