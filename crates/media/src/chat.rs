@@ -57,6 +57,12 @@ const HOLE_PAIR_DIRECT_WITHIN: Duration = Duration::from_secs(6);
 fn hole_first() -> bool {
     std::env::var_os("STREAMER_DEBUG_LINK_NO_HOLE_FIRST").is_none()
 }
+
+/// STREAMER_DEBUG_LINK_NO_EARLY: the pair's first link has its direct try alone, as before
+/// (the spoiled variant; STREAMER_DEBUG_PUNCH_NO_EARLY turns off every early punch).
+fn early_on() -> bool {
+    std::env::var_os("STREAMER_DEBUG_LINK_NO_EARLY").is_none()
+}
 /// What a keepalive is, on the chat channel (application messages never take this form).
 const KA: &str = "ka";
 
@@ -858,9 +864,56 @@ impl ChatLinks {
             });
             webrtc.emit_by_name::<()>("create-offer", &[&None::<gst::Structure>, &promise]);
         }
+        // The pair's first link in this run, the one connection: the NAT kinds are told at once
+        // (`Puncher::punch_early`, about a second) and a hole is punched beside the direct try
+        // only when one side keeps ports and the other changes them; other pairs keep the
+        // direct try alone. Such a pair waited 20 s for its direct try at every start
+        // (2026-12-04/05).
+        let early = unified && link.hole.is_none() && early_on() && !self.last_up.lock().unwrap().contains_key(&id) && !self.needs_hole.lock().unwrap().contains(&id);
+        let w_early = webrtc.clone();
         links.insert(id, link);
         eprintln!("chat: connecting with {id} ({}{})", if offerer { "offering" } else { "answering" }, if unified { ", the one connection" } else { "" });
+        if early {
+            let me = self.me_weak.get().cloned().unwrap_or_default();
+            std::thread::spawn(move || {
+                if let Some(c) = me.upgrade() {
+                    c.early_punch(id, w_early, offerer);
+                }
+            });
+        }
         Ok(())
+    }
+
+    /// The early punch of the pair's first link `w` (see `add`): with a hole, the link is made
+    /// anew on it (the offering side, once the other said its hole is ready; the other keeps its
+    /// hole for that new link). Without one the direct try goes on, and its failure is handled
+    /// as before (`failed`).
+    fn early_punch(&self, id: PeerId, w: gst::Element, offerer: bool) {
+        let started = Instant::now();
+        let puncher = self.puncher.clone();
+        let hole = match puncher.punch_early(id, "chat") {
+            Ok(Some(h)) => h,
+            _ => return,
+        };
+        let current = |c: &ChatLinks| c.links.lock().unwrap().get(&id).is_some_and(|l| l.webrtc == w && !l.was_open.load(Ordering::SeqCst));
+        if !current(self) || self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        // It counts as the minute's chat punch (`CHAT_PUNCHED`).
+        *CHAT_PUNCHED.lock().unwrap() = Some(Instant::now());
+        self.pinned.lock().unwrap().insert(id, (hole, Instant::now()));
+        self.needs_hole.lock().unwrap().insert(id);
+        if offerer {
+            if !puncher.wait_done(id, "chat", started, Duration::from_secs(8)) {
+                eprintln!("chat: {id} did not say its early hole is ready; making the link anew anyway");
+            }
+            if current(self) && !self.stopped.load(Ordering::SeqCst) {
+                eprintln!("chat: making the link with {id} on the early hole");
+                self.reconnect(id);
+            }
+        } else {
+            puncher.send_done(id, "chat");
+        }
     }
 
     /// The link `w` with `id` failed: never came up (`was_up` false: a hole is punched first
