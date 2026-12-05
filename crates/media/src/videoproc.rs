@@ -1097,6 +1097,16 @@ fn child_main() -> i32 {
     }
     // A fault here ends this process quietly: no "stopped working" box (the app restarts it).
     unsafe { SetErrorMode(0x0001 | 0x0002) };
+    // One step above ordinary programs (a game), as Chromium's and Discord's GPU process, where
+    // their video is decoded and shown (2026-12-05): a busy machine takes its time from the
+    // game first, and frames are shown on time. Not MMCSS: its work is heavier than the
+    // sound's. STREAMER_DEBUG_VIDEO_NORMAL_PRIORITY: normal (the comparison).
+    if std::env::var_os("STREAMER_DEBUG_VIDEO_NORMAL_PRIORITY").is_none() {
+        use windows::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS};
+        if let Err(e) = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) } {
+            eprintln!("video process: not above normal priority: {e}");
+        }
+    }
     // The link to the app is our stdout; anything else printed goes to stderr (the log).
     // C code (GStreamer, plugins, drivers) prints through the C runtime's descriptor 1, which
     // still is the pipe: the link takes a copy of it, and descriptor 1 becomes stderr
