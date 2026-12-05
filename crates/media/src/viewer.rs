@@ -1446,8 +1446,10 @@ fn add_audio(
     // With sync the sink follows the stream timing and corrects clock drift between the
     // machines; without it audio piles up in front of the device (stage 1 on macOS: ~300 ms).
     sink.set_property("sync", audio_sync);
+    // The device's default period, not its shortest (`playback::low_latency`: a 2 ms period on a
+    // listener's device cost ~2 ms of every 10 ms).
     if sink.has_property("low-latency") {
-        sink.set_property("low-latency", true);
+        sink.set_property("low-latency", crate::playback::low_latency());
     }
     // Tests only: STREAMER_DEBUG_SINK_SESSION_MUTE mutes the device session, not the samples:
     // the sink still times and aligns every buffer as when heard (a muted volume element sends

@@ -88,12 +88,43 @@ fn main() {
             "--leave-after" => leave_after = val.parse().unwrap_or(0),
             "--rejoin-at" => rejoin_at = val.parse().unwrap_or(0),
             "--stun" => cfg.ice = IceConfig { stun: (val != "none").then_some(val), turn: None, pinned: None },
+            // The microphone's processing, as the app's settings set it: a comma list of
+            // "echo", "agc", "dfn", "ns=<level>" (on), the rest off; "none": all off.
+            "--dsp" => {
+                let on: Vec<&str> = val.split(',').map(str::trim).collect();
+                cfg.dsp.echo_cancel = on.contains(&"echo");
+                cfg.dsp.auto_gain = on.contains(&"agc");
+                cfg.dsp.deepfilter = on.contains(&"dfn");
+                cfg.dsp.noise = on.iter().find_map(|x| x.strip_prefix("ns=")).map(str::to_string);
+            }
             _ => {
                 eprintln!("unknown {key}\n{USAGE}");
                 std::process::exit(2);
             }
         }
         i += 2;
+    }
+    // Tests only: STREAMER_DEBUG_VOICE_OUTPUT=<part of a device name>: plays on that output
+    // device (a silent virtual one, so a process loopback can record our output unheard).
+    if let Ok(want) = std::env::var("STREAMER_DEBUG_VOICE_OUTPUT") {
+        let want = want.to_lowercase();
+        match media::playback::devices(false).into_iter().find(|d| d.name.to_lowercase().contains(&want)) {
+            Some(d) => {
+                eprintln!("voicechat: test: output {}", d.name);
+                media::playback::set_device(Some(d.id));
+            }
+            None => eprintln!("voicechat: test: no output named like {want}"),
+        }
+    }
+    // Tests only: STREAMER_DEBUG_DIAG_RECORD_AT=<s>: the diagnostic recording starts that long
+    // after the start (as the settings' button does).
+    if let Some(at) = std::env::var("STREAMER_DEBUG_DIAG_RECORD_AT").ok().and_then(|v| v.parse::<u64>().ok()) {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(at));
+            if let Err(e) = media::diagrec::start(|r| eprintln!("test: diag recording ended: {}", if r.is_ok() { "ok" } else { "failed" })) {
+                eprintln!("test: diag recording: {e}");
+            }
+        });
     }
     let joined = match (direct.as_deref(), direct_dir.as_deref(), server.as_deref()) {
         (Some(role), Some(dir), _) => direct_session(role, std::path::Path::new(dir), &name, &cfg.ice, accept_delay),

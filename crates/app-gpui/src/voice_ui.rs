@@ -138,6 +138,9 @@ pub fn level_meter(level: Option<f64>) -> Option<Div> {
 
 pub fn apply_settings(c: &std::sync::Arc<core::App>) {
     core::refresh_audio_devices();
+    // Off unless chosen. Takes effect when the speakers' output
+    // is made: at the next start.
+    media::playback::set_compatible_output(settings().get("voiceCompatOutput").and_then(|v| v.as_bool()).unwrap_or(false));
     let s = saved();
     eprintln!("voice settings: mic {} speakers {} push-to-talk {:?} sounds {}/{}", if s.mic.is_some() { "chosen" } else { "default" }, if s.speakers.is_some() { "chosen" } else { "default" }, s.ptt_key, s.event_sounds, s.ptt_sounds);
     core::set_voice_settings(c, s);

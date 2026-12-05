@@ -565,7 +565,11 @@ impl Voice {
         let dsp = make("webrtcdsp")?;
         dsp.set_property("probe", ECHO_PROBE);
         dsp.set_property("echo-cancel", cfg.dsp.echo_cancel && std::env::var_os("STREAMER_DEBUG_VOICE_NO_AEC").is_none());
-        let tested = cfg.test_tone.is_some() || room;
+        // Tests only: STREAMER_DEBUG_VOICE_FILE_AS_MIC with STREAMER_DEBUG_VOICE_FILE: the file
+        // is processed as a microphone is (gain control, noise suppression, the denoiser as
+        // set), not as a test tone.
+        let file_as_mic = std::env::var_os("STREAMER_DEBUG_VOICE_FILE").is_some() && std::env::var_os("STREAMER_DEBUG_VOICE_FILE_AS_MIC").is_some();
+        let tested = (cfg.test_tone.is_some() && !file_as_mic) || room;
         cfg.dsp.apply(&dsp, tested);
         // STREAMER_DEBUG_VOICE_DENOISE_TONE: the denoiser stays on for a test tone (which it
         // takes for noise and removes): proves it runs in the live microphone pipeline.

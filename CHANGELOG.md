@@ -2,6 +2,18 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.4.0-beta.5
+
+Fixes for 0.4.0-beta.4. Works with friends on 0.3 and earlier 0.4 betas.
+
+- **A friend behind a strict NAT connects in about 2 s on the first try**, not after 20 s. The first connection of the session now learns both NAT kinds at once and, only when one side needs a hole punched, punches it next to the direct try. Friends who connect directly are not touched.
+- **Possible fix for a crackle in voice** heard by some friends: Backseat no longer asks the sound card for its shortest buffer (the "low latency" mode). On some devices (seen with a 96 kHz, 8-channel virtual device with a 2 ms period) that left a short hole every 10 ms. Not yet confirmed on the PC where it happened.
+- **"Compatible sound output (bigger buffer)"** in the voice settings: a longer buffer (100 ms instead of 40) for devices that still crackle; voices come about 50 ms later; takes effect after a restart.
+- **"Record 30 s for diagnosis"** in the voice settings: 30 s of Backseat's own mix, what Backseat hands to Windows and what the output device plays in all (other programs too), with a check of each for the crackle, kept next to the logs for a day and sent with them. Only the last recording is kept.
+- **Files are less held back while streaming, watching or in voice:** files up to 8 MB go at full speed (within 8 MB per 10 s in all); with no upload limit set, uploads go at 2 MB/s (1 MB/s while you stream) instead of 512 KB/s.
+- **A watched stream stays smoother on a busy PC:** the video window runs at a higher priority, as browsers and Discord do for their video. In a test with the CPU busy, the worst second went from 46–52 to 56 fps.
+- "Show in folder" for a downloaded file selects it in its folder again (it opened Documents).
+
 ## 0.4.0-beta.4
 
 Fixes for 0.4.0-beta.3. Works with friends on 0.3 and earlier 0.4 betas.

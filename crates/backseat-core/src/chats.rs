@@ -539,7 +539,23 @@ pub fn chat_uploads(room: &str, file_id: &str) -> Vec<(String, u64, u64)> {
 
 /// Shows a file in Explorer (selected), never opens it.
 pub fn reveal(path: &std::path::Path) -> Result<(), String> {
-    std::process::Command::new("explorer.exe").arg(format!("/select,{}", path.display())).spawn().map(|_| ()).map_err(|e| e.to_string())
+    let mut cmd = std::process::Command::new("explorer.exe");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.raw_arg(select_arg(path));
+    }
+    #[cfg(not(windows))]
+    cmd.arg(path);
+    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Explorer's argument to show `path` selected: `/select,"<path>"`, the quotes around the path
+/// only. Given as one argument with a space in the path, it was quoted whole
+/// (`"/select,...Recording 2026...mp3"`), which Explorer does not take: it opened Documents
+/// instead (2026-12-05).
+fn select_arg(path: &std::path::Path) -> String {
+    format!("/select,\"{}\"", path.display())
 }
 /// File limits while streaming, watching or in voice, so files never crowd out the sound and
 /// the picture: `up` for all uploads together, `down` for each download (bytes a second, 0:
@@ -562,8 +578,9 @@ pub fn set_caps(up: u64, down: u64) {
 
 /// The limits for the state the app is in: streaming (`live_up_mbit`: what the stream sends),
 /// watching or in voice holds uploads to a quarter of the upload left over (the settings'
-/// upload limit less the stream; at least 256 KB/s), or to 2 MB/s with no limit set (512 KB/s
-/// until 2026-12-05: too slow, the user's call);
+/// upload limit less the stream; at least 256 KB/s); with no limit set, to 1 MB/s while live
+/// (the upload carries the stream already) and 2 MB/s when watching or in voice (512 KB/s
+/// until 2026-12-05: too slow; the user's call, after review);
 /// watching or in voice holds each download to 2 MB/s. `full`: no limits (the setting).
 /// Watching held uploads too since 2026-12-01: a viewer's file to the streamer went as fast as
 /// it could, over the same path as the stream's repair requests and the voice (review).
@@ -579,7 +596,7 @@ pub fn file_caps(live_up_mbit: Option<f64>, watching: bool, voice: bool, upload_
         if upload_limit_mbit > 0.0 {
             let spare = (upload_limit_mbit - live_up_mbit.unwrap_or(0.0) - 0.1).max(0.0);
             ((spare * 125_000.0 * 0.25) as u64).max(256 * 1024)
-        } else if old {
+        } else if old || live_up_mbit.is_some() {
             MB
         } else {
             2 * MB
@@ -602,6 +619,16 @@ pub fn chat_upload_limited(room: &str, file_id: &str) -> bool {
 }
 
 #[cfg(test)]
+mod reveal_tests {
+    /// The quotes go around the path only, so a name with spaces is selected, not Documents.
+    #[test]
+    fn select_quotes_the_path_only() {
+        let p = std::path::Path::new(r"C:\Users\x\Downloads\Backseat\ROOM\My clip 01.mp3");
+        assert_eq!(super::select_arg(p), r#"/select,"C:\Users\x\Downloads\Backseat\ROOM\My clip 01.mp3""#);
+    }
+}
+
+#[cfg(test)]
 mod caps_tests {
     use super::file_caps;
 
@@ -609,7 +636,8 @@ mod caps_tests {
     fn limits_follow_what_the_app_does() {
         let mb = 1024 * 1024;
         assert_eq!(file_caps(None, false, false, 0.0, false), (0, 0), "nothing going on");
-        assert_eq!(file_caps(Some(8.0), false, false, 0.0, false), (2 * mb, 0), "live, no upload limit known");
+        assert_eq!(file_caps(Some(8.0), false, false, 0.0, false), (mb, 0), "live, no upload limit known: 1 MB/s");
+        assert_eq!(file_caps(Some(8.0), true, true, 0.0, false).0, mb, "live and watching or in voice: still 1 MB/s");
         // 40 Mbit/s upload, 8 for the stream: a quarter of 31.9 Mbit/s, about 1 MB/s.
         assert_eq!(file_caps(Some(8.0), false, false, 40.0, false).0, 996_875);
         assert_eq!(file_caps(Some(15.0), false, false, 16.0, false).0, 256 * 1024, "at least 256 KB/s");

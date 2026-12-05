@@ -1495,6 +1495,35 @@ impl Shell {
                     .gap_1()
                     .child(check("set-stream-echo", t("voice.stream_echo"), "voiceStreamEcho", false, cx))
                     .child(small(t("voice.stream_echo_hint")));
+                // A crackle heard on one machine (2026-12-05): an output that may help, and a
+                // recording of what is played, to find where it comes from (`media::diagrec`).
+                let left = media::diagrec::running();
+                let diag_status = match (left, media::diagrec::last()) {
+                    (Some(s), _) => Some((tf("voice.diag_recording", &[("s", &s.to_string())]).to_string(), false)),
+                    (None, Some(Ok(r))) => Some((tf("voice.diag_done", &[("r", &r)]).to_string(), false)),
+                    (None, Some(Err(e))) => Some((tf("voice.diag_failed", &[("e", &e)]).to_string(), true)),
+                    (None, None) => None,
+                };
+                let diag_col = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(check("set-voice-compat", t("voice.compat_output"), "voiceCompatOutput", false, cx))
+                    .child(small(t("voice.compat_output_hint")))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(Button::new("diag-record").cursor_pointer().small().label(t("voice.diag_record")).disabled(left.is_some()).on_click(cx.listener(|_, _, _, cx| {
+                                if let Err(e) = media::diagrec::start(|_| {}) {
+                                    eprintln!("diag recording: {e}");
+                                }
+                                cx.notify();
+                            })))
+                            .child(div().flex_1().min_w_0().child(small(t("voice.diag_hint")))),
+                    )
+                    .when_some(diag_status, |d, (text, bad)| d.child(div().text_xs().text_color(rgb(if bad { 0xff8a8f } else { color::muted() })).child(text)));
                 div()
                     .flex()
                     .flex_col()
@@ -1506,6 +1535,8 @@ impl Shell {
                     .child(two(mode.into_any_element(), processing.into_any_element()))
                     .child(group(t("voice.group_sounds")))
                     .child(two(sounds_col.into_any_element(), echo_col.into_any_element()))
+                    .child(group(t("voice.group_diag")))
+                    .child(diag_col)
                     .into_any_element()
             }
             SetTab::Remote => self.render_api_settings(cx),

@@ -32,19 +32,61 @@ fn no_caps() -> bool {
     std::env::var_os("STREAMER_DEBUG_CHAT_NO_CAPS").is_some()
 }
 
-/// Files up to this size go at full speed, limits or not: a few seconds of a burst that the
-/// stream and the voice ride out (user's call 2026-12-05: "small ones without a limit"; held
-/// to 512 KB/s, a screenshot took seconds). Both sides decide it by the file's size, each for
-/// its own limit. STREAMER_DEBUG_FILES_SMALL_CAPPED: small files are held too (the spoiled
+/// Files up to this size go at full speed, limits or not (user's call 2026-12-05: "small ones
+/// without a limit"; held to 512 KB/s, a screenshot took seconds): the receiver asks for no
+/// limit, and the sender sends it past its own limit while the burst budget lasts
+/// (`BURST_BUDGET`). STREAMER_DEBUG_FILES_SMALL_CAPPED: small files are held too (the spoiled
 /// variant).
 pub const FULL_SPEED_UP_TO: u64 = 8 * 1024 * 1024;
 
+/// What all our small-file uploads together may send past our limit in `BURST_WINDOW`; past it
+/// they are held as any other (user's call 2026-12-05, review: one screenshot fetched by three
+/// viewers at once sent 3 x 8 MB at full speed beside the stream). The receiver's side has no
+/// such budget: its limit is for its own downlink. STREAMER_DEBUG_FILES_NO_BURST_BUDGET: no
+/// budget (every small file at full speed, the spoiled variant).
+pub const BURST_BUDGET: u64 = 8 * 1024 * 1024;
+const BURST_WINDOW: Duration = Duration::from_secs(10);
+
 impl Files {
-    /// Whether a file of size bytes goes at full speed (FULL_SPEED_UP_TO, or the test's own).
+    /// Whether a file of `size` bytes is small (`FULL_SPEED_UP_TO`, or the test's own).
     fn small(&self, size: u64) -> bool {
         let v = self.full_up_to.load(Ordering::SeqCst);
         let up_to = if v == 0 { FULL_SPEED_UP_TO } else { v - 1 };
         size <= up_to && std::env::var_os("STREAMER_DEBUG_FILES_SMALL_CAPPED").is_none()
+    }
+}
+
+/// The burst budget of our small-file uploads (`BURST_BUDGET` in `BURST_WINDOW`).
+#[derive(Default)]
+struct Burst {
+    /// When this window began, and the small-file bytes sent past our limit in it.
+    win: Mutex<(Option<Instant>, u64)>,
+    /// Tests only: another budget, plus one (0: `BURST_BUDGET`).
+    budget: AtomicU64,
+}
+
+impl Burst {
+    /// Whether the budget has bytes left in this window.
+    fn left(&self) -> bool {
+        if std::env::var_os("STREAMER_DEBUG_FILES_NO_BURST_BUDGET").is_some() {
+            return true;
+        }
+        let v = self.budget.load(Ordering::SeqCst);
+        let budget = if v == 0 { BURST_BUDGET } else { v - 1 };
+        let mut w = self.win.lock().unwrap();
+        if w.0.is_none_or(|t| t.elapsed() >= BURST_WINDOW) {
+            *w = (Some(Instant::now()), 0);
+        }
+        w.1 < budget
+    }
+
+    /// `n` bytes of a small file went out at full speed.
+    fn spent(&self, n: u64) {
+        let mut w = self.win.lock().unwrap();
+        if w.0.is_none() {
+            w.0 = Some(Instant::now());
+        }
+        w.1 += n;
     }
 }
 
@@ -120,6 +162,8 @@ pub struct Files {
     ups_live: Arc<AtomicU64>,
     /// Tests only: another size up to which files go at full speed, plus one (0: the default).
     full_up_to: AtomicU64,
+    /// The burst budget of our small-file uploads.
+    burst: Arc<Burst>,
 }
 
 /// Our uploads at once to one member, and to everyone (`on_fget`); past them the asker is told
@@ -269,7 +313,13 @@ impl Engine {
     /// Tests only: files up to ytes go at full speed (instead of FULL_SPEED_UP_TO).
     #[cfg(test)]
     fn set_full_speed_up_to(&self, bytes: u64) {
-        self.files.full_up_to.store(bytes + 1, Ordering::SeqCst);
+        self.files.full_up_to.store(bytes.saturating_add(1), Ordering::SeqCst);
+    }
+
+    /// Tests only: another burst budget (instead of `BURST_BUDGET`).
+    #[cfg(test)]
+    fn set_burst_budget(&self, bytes: u64) {
+        self.files.burst.budget.store(bytes.saturating_add(1), Ordering::SeqCst);
     }
 
     /// A file sent and taken at full speed, limits or not (the user's "full speed").
@@ -471,8 +521,16 @@ impl Engine {
         // What this upload may send now: the asker's limit, ours (shared by our limited uploads,
         // none for a file sent at full speed), and the test rate, whichever is least.
         let (caps, forced, fid, is_small) = (self.files.caps.clone(), self.files.forced.clone(), file_id.clone(), self.files.small(l.size));
+        // A small file past our limit only while the shared burst budget lasts.
+        let (burst, burst2) = (self.files.burst.clone(), self.files.burst.clone());
+        let past_limit = std::sync::Arc::new(AtomicBool::new(false));
+        let past_limit2 = past_limit.clone();
         let rate_now = move |active: u64| -> (u64, bool) {
-            let own = if no_caps() || is_small || forced.lock().unwrap().contains(&fid) { 0 } else { caps.lock().unwrap().0 / active.max(1) };
+            let free = no_caps() || forced.lock().unwrap().contains(&fid);
+            // Only while a limit of ours is on: with none, nothing is spent.
+            let burst_now = !free && is_small && caps.lock().unwrap().0 > 0 && burst.left();
+            past_limit.store(burst_now, Ordering::SeqCst);
+            let own = if free || burst_now { 0 } else { caps.lock().unwrap().0 / active.max(1) };
             let r = recv.load(Ordering::SeqCst);
             let b = base.load(Ordering::SeqCst);
             let limited = own > 0 || r > 0;
@@ -489,6 +547,10 @@ impl Engine {
                     let (r, lim) = rate_now(ups_live.load(Ordering::SeqCst));
                     limited.store(lim, Ordering::SeqCst);
                     r
+                }, &|n| {
+                    if past_limit2.load(Ordering::SeqCst) {
+                        burst2.spent(n);
+                    }
                 }, &stop, &|sent| events(Event::Upload { file_id: file_id.clone(), peer, sent, size: l.size }));
                 ups_live.fetch_sub(1, Ordering::SeqCst);
                 // Over: no longer held under a limit (the "full speed" button stayed on a file
@@ -677,9 +739,10 @@ impl Engine {
 }
 
 /// Sends a file's bytes from `offset` until done, stopped, or the channel goes; the bytes
-/// sent (the offset reached).
+/// sent (the offset reached). `sent_now`: told the bytes of each piece as it goes out (the
+/// burst budget counts them).
 #[allow(clippy::too_many_arguments)]
-fn upload(link: &dyn DataLink, peer: PeerId, xfer: u64, path: &Path, offset: u64, size: u64, rate: &dyn Fn() -> u64, stop: &AtomicBool, progress: &dyn Fn(u64)) -> u64 {
+fn upload(link: &dyn DataLink, peer: PeerId, xfer: u64, path: &Path, offset: u64, size: u64, rate: &dyn Fn() -> u64, sent_now: &dyn Fn(u64), stop: &AtomicBool, progress: &dyn Fn(u64)) -> u64 {
     let Ok(mut f) = std::fs::File::open(path) else { return offset };
     if f.seek(SeekFrom::Start(offset)).is_err() {
         return offset;
@@ -724,6 +787,7 @@ fn upload(link: &dyn DataLink, peer: PeerId, xfer: u64, path: &Path, offset: u64
         if !link.send_data(peer, piece(xfer, sent, &buf[..n])) {
             break;
         }
+        sent_now(n as u64);
         sent += n as u64;
         if told.elapsed() >= TELL_EVERY || sent == size {
             told = Instant::now();
@@ -1003,6 +1067,24 @@ mod tests {
         eprintln!("1 MB under 512 KB/s both ways: as a small file {small:.2} s, over the small size {big:.2} s");
         assert!(small < 0.3, "small file {small}");
         assert!((1.6..3.0).contains(&big), "over the small size {big}");
+    }
+
+    /// Small files past the sender's limit share one burst budget: with 512 KB of it, a 1 MB
+    /// small file sends its first 512 KB at once and the rest at the limit (512 KB/s, about
+    /// 1 s); the next one in the same window is held all the way (about 2 s).
+    #[test]
+    fn small_files_share_a_burst_budget() {
+        let p = Pair::new();
+        p.link();
+        assert!(p.pump(|| p.e[1].peers().len() == 1, || {}));
+        let mb = 1024 * 1024;
+        p.e[0].set_burst_budget(mb as u64 / 2);
+        p.e[0].set_file_caps(mb as u64 / 2, 0);
+        let first = timed(&p, mb, |_| {});
+        let second = timed(&p, mb, |_| {});
+        eprintln!("1 MB small files, 512 KB/s limit, 512 KB budget: first {first:.2} s, second {second:.2} s");
+        assert!((0.7..1.5).contains(&first), "first {first}");
+        assert!((1.6..3.0).contains(&second), "second {second}");
     }
 
     #[test]

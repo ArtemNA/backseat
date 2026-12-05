@@ -29,6 +29,7 @@ pub mod voice;
 pub mod mictest;
 pub mod denoise;
 pub mod diag;
+pub mod diagrec;
 pub mod fec;
 pub mod punch;
 pub mod udplink;

@@ -64,6 +64,60 @@ pub fn get() -> Result<Arc<Playback>, String> {
     Ok(SHARED.get_or_init(|| p).clone())
 }
 
+/// "Compatible output": the speakers' sink with a bigger buffer (100 ms) and period (20 ms)
+/// instead of 40/10 ms, for a machine whose output still crackles (2026-12-05: a listener heard
+/// ~2 ms of near silence every 10 ms). Read when the speakers' sink is made (the app's start; a
+/// change takes effect after a restart).
+static COMPAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_compatible_output(on: bool) {
+    COMPAT.store(on, Ordering::SeqCst);
+}
+
+/// Whether a speakers' sink takes its device's shortest period (wasapi2sink "low-latency":
+/// IAudioClient3 at the engine's minimum period). Off since 2026-12-05 (the user's call): on a
+/// listener's SteelSeries Sonar device (96 kHz, minimum period 2 ms) the voice lost ~2 ms of every
+/// 10 ms, a crackle; the default period is 10 ms, as other voice apps use.
+/// STREAMER_DEBUG_PLAYBACK_LOW_LATENCY: on, as before (comparisons).
+pub fn low_latency() -> bool {
+    std::env::var_os("STREAMER_DEBUG_PLAYBACK_LOW_LATENCY").is_some()
+}
+
+/// What the shared mixer hands to the speakers' branch, for `dur`: the left channel (S16, 48
+/// kHz), sent once collected (`diagrec`). Err when the output does not run.
+pub fn tap_mixer(dur: std::time::Duration) -> Result<std::sync::mpsc::Receiver<Vec<i16>>, String> {
+    let p = SHARED.get().ok_or("the sound output does not run (join voice or watch a stream)")?;
+    let mixer = p.pipeline.by_name("pmix").ok_or("no mixer")?;
+    let pad = mixer.static_pad("src").ok_or("no mixer pad")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Room for it all at once: no growing copies on the mixer's (Pro Audio) thread.
+    let cap = 48_000 * (dur.as_secs() as usize + 1);
+    // What came, since when, and where it goes when done.
+    type Tap = (Vec<i16>, Option<std::time::Instant>, Option<std::sync::mpsc::Sender<Vec<i16>>>);
+    // Reserved at the first piece: none held if no sound ever comes (review 2026-12-05).
+    let state: Mutex<Tap> = Mutex::new((Vec::new(), None, Some(tx)));
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        let mut s = state.lock().unwrap();
+        if s.0.capacity() == 0 {
+            s.0.reserve(cap);
+        }
+        let start = *s.1.get_or_insert_with(std::time::Instant::now);
+        if let Some(m) = info.buffer().and_then(|b| b.map_readable().ok()) {
+            // Interleaved S16 stereo (`caps`): the left channel.
+            s.0.extend(m.as_slice().chunks_exact(4).map(|c| i16::from_le_bytes([c[0], c[1]])));
+        }
+        if start.elapsed() >= dur {
+            let v = std::mem::take(&mut s.0);
+            if let Some(tx) = s.2.take() {
+                let _ = tx.send(v);
+            }
+            return gst::PadProbeReturn::Remove;
+        }
+        gst::PadProbeReturn::Ok
+    });
+    Ok(rx)
+}
+
 /// The speakers to play on (a device id from `devices`), None for the system's default.
 /// Takes effect at once if the output already runs, and for the streams' own outputs.
 pub fn set_device(id: Option<String>) {
@@ -294,13 +348,23 @@ fn sink_for_inner(silent: bool, device: &Option<String>) -> Result<gst::Element,
     }
     let s = gst::ElementFactory::make(crate::platform::audio_sink()).name("pout").build().map_err(|e| e.to_string())?;
     crate::diag::watch_output_format(&s, "playback");
+    // Tests only: STREAMER_DEBUG_PLAYBACK_LOW_LATENCY: the device's shortest period (low_latency);
+    // STREAMER_DEBUG_PLAYBACK_BUFFER_MS="<buffer>,<period>": other buffer and period (ms).
+    let compat = COMPAT.load(Ordering::SeqCst);
+    if compat {
+        eprintln!("playback: compatible output (100 ms buffer, 20 ms period)");
+    }
     if s.has_property("low-latency") {
-        s.set_property("low-latency", true);
+        s.set_property("low-latency", low_latency() && !compat);
     }
     if s.has_property("buffer-time") {
         // As the viewer's own sink had: a small device buffer, latency before gap-free audio.
-        s.set_property("buffer-time", 40_000i64);
-        s.set_property("latency-time", 10_000i64);
+        let (buf, per) = std::env::var("STREAMER_DEBUG_PLAYBACK_BUFFER_MS")
+            .ok()
+            .and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.trim().parse::<i64>().ok()?, b.trim().parse::<i64>().ok()?))))
+            .unwrap_or(if compat { (100, 20) } else { (40, 10) });
+        s.set_property("buffer-time", buf * 1000);
+        s.set_property("latency-time", per * 1000);
     }
     if let (Some(d), true) = (device, s.has_property("device")) {
         s.set_property("device", d);
@@ -355,7 +419,49 @@ impl Playback {
         let pcaps = filter(caps());
         pcaps.set_property("name", "pcaps");
         let probe = gst::ElementFactory::make("webrtcechoprobe").name(ECHO_PROBE).build().map_err(|e| format!("webrtcechoprobe: {e}"))?;
-        let chain = [silence, filter(caps()), hold, mixer.clone(), pcaps, probe, tee, mk("audioconvert")?, mk("audioresample")?, sink_for(silent, &device)?];
+        // Tests only: STREAMER_DEBUG_PLAYBACK_FORMAT="<format>,<channels>" (e.g. "F32LE,8", as a
+        // listener's 7.1 device took): the sink is handed that format, as such a device makes
+        // it negotiate (a crackle found there, 2026-12-05).
+        let forced = std::env::var("STREAMER_DEBUG_PLAYBACK_FORMAT").ok().and_then(|v| {
+            let (f, c) = v.split_once(',')?;
+            let ch: i32 = c.trim().parse().ok()?;
+            let mut b = gst::Caps::builder("audio/x-raw").field("format", f.trim()).field("rate", 48_000i32).field("channels", ch).field("layout", "interleaved");
+            if ch > 2 {
+                // 7.1 and the like: the first channels of FL FR FC LFE RL RR SL SR.
+                let mask: u64 = [0x1u64, 0x2, 0x4, 0x8, 0x10, 0x20, 0x200, 0x400].iter().take(ch as usize).fold(0, |a, b| a | b);
+                b = b.field("channel-mask", gst::Bitmask::new(mask));
+            }
+            eprintln!("playback: test: the sink gets {f} {ch} channels");
+            Some(filter(b.build()))
+        });
+        let conv = mk("audioconvert")?;
+        // Tests only: STREAMER_DEBUG_PLAYBACK_HOLES: after the mixer (and its tap), 2 ms of every
+        // 10 ms taken down 23 dB, as a listener heard (2026-12-05): the diagnostic recording
+        // must show them in what the process and the device play, not in the mixer's.
+        if std::env::var_os("STREAMER_DEBUG_PLAYBACK_HOLES").is_some() {
+            let n = std::sync::atomic::AtomicU64::new(0);
+            conv.static_pad("sink").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(gst::PadProbeData::Buffer(ref mut b)) = info.data {
+                    let b = b.make_mut();
+                    if let Ok(mut m) = b.map_writable() {
+                        // S16 stereo (`caps`).
+                        for f in m.as_mut_slice().chunks_exact_mut(4) {
+                            let i = n.fetch_add(1, Ordering::Relaxed) % 480;
+                            if (92..=185).contains(&i) {
+                                for c in f.chunks_exact_mut(2) {
+                                    let v = (i16::from_le_bytes([c[0], c[1]]) as f32 * 0.07) as i16;
+                                    c.copy_from_slice(&v.to_le_bytes());
+                                }
+                            }
+                        }
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
+        let mut chain = vec![silence, filter(caps()), hold, mixer.clone(), pcaps, probe, tee, conv, mk("audioresample")?];
+        chain.extend(forced);
+        chain.push(sink_for(silent, &device)?);
         pipeline.add_many(&chain).map_err(|e| e.to_string())?;
         gst::Element::link_many(&chain[..3]).map_err(|e| e.to_string())?;
         chain[2].link(&mixer).map_err(|e| e.to_string())?;

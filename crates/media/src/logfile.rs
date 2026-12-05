@@ -23,10 +23,16 @@ pub fn dir() -> PathBuf {
 /// Its size. STREAMER_DEBUG_LOGS_EMPTY: nothing in it (the gate's spoiled variant).
 pub fn bundle(out: &std::path::Path) -> std::io::Result<u64> {
     fn add<W: std::io::Write>(tar: &mut tar::Builder<W>, dir: PathBuf, prefix: &str, newest: usize) -> std::io::Result<()> {
-        let mut files: Vec<std::fs::DirEntry> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.path().is_file()).collect();
+        // Finished files only (a diagnostic recording is written as .tmp, then renamed).
+        let mut files: Vec<std::fs::DirEntry> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.path().is_file() && e.path().extension().is_none_or(|x| x != "tmp")).collect();
         files.sort_by_key(|e| std::cmp::Reverse(e.metadata().and_then(|m| m.modified()).ok()));
         for e in files.into_iter().take(newest) {
-            tar.append_path_with_name(e.path(), format!("{prefix}/{}", e.file_name().to_string_lossy()))?;
+            let r = tar.append_path_with_name(e.path(), format!("{prefix}/{}", e.file_name().to_string_lossy()));
+            // A recording deleted meanwhile (a new one started) is left out, not the whole bundle
+            // (review 2026-12-05); the logs and crash records stop it as before.
+            if r.is_err() && prefix != "diag" {
+                r?;
+            }
         }
         Ok(())
     }
@@ -38,6 +44,18 @@ pub fn bundle(out: &std::path::Path) -> std::io::Result<u64> {
     if std::env::var_os("STREAMER_DEBUG_LOGS_EMPTY").is_none() {
         add(&mut tar, dir(), "logs", 3)?;
         add(&mut tar, crate::crash::dir(), "crashes", 5)?;
+        // The last diagnostic recording (its files: `diagrec`, which keeps only the newest), only
+        // when made within a day: it holds all the speakers played, and older ones went out with
+        // any later bundle (review 2026-12-05).
+        let fresh = std::fs::read_dir(crate::diagrec::dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.metadata().and_then(|m| m.modified()).ok())
+            .any(|t| t.elapsed().is_ok_and(|a| a < std::time::Duration::from_secs(24 * 3600)));
+        if fresh {
+            add(&mut tar, crate::diagrec::dir(), "diag", 3)?;
+        }
     }
     tar.into_inner()?.finish()?;
     Ok(std::fs::metadata(out)?.len())

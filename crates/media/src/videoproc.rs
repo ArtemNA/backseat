@@ -1087,6 +1087,28 @@ pub fn run_if_asked() {
     std::process::exit(2);
 }
 
+/// The video process one step above ordinary programs (a game), as Chromium's and Discord's GPU
+/// process, where their video is decoded and shown (2026-12-05): a busy machine takes its time
+/// from the game first, and frames are shown on time. Not MMCSS: its work is heavier than the
+/// sound's. Back to normal while decoding on the CPU (`cpu_decode`, dav1d: several cores at
+/// 1440p60, which must not outrank a game; review 2026-12-05).
+/// STREAMER_DEBUG_VIDEO_NORMAL_PRIORITY: always normal (the comparison).
+#[cfg(windows)]
+fn set_priority(cpu_decode: bool) {
+    use windows::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS};
+    let above = !cpu_decode && std::env::var_os("STREAMER_DEBUG_VIDEO_NORMAL_PRIORITY").is_none();
+    let class = if above { ABOVE_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS };
+    match unsafe { SetPriorityClass(GetCurrentProcess(), class) } {
+        Ok(()) if cpu_decode => eprintln!("video process: decoding on the CPU; normal priority"),
+        Ok(()) => {}
+        Err(e) => eprintln!("video process: priority not set: {e}"),
+    }
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+fn set_priority(_cpu_decode: bool) {}
+
 #[cfg(windows)]
 fn child_main() -> i32 {
     use std::os::windows::io::FromRawHandle;
@@ -1097,16 +1119,7 @@ fn child_main() -> i32 {
     }
     // A fault here ends this process quietly: no "stopped working" box (the app restarts it).
     unsafe { SetErrorMode(0x0001 | 0x0002) };
-    // One step above ordinary programs (a game), as Chromium's and Discord's GPU process, where
-    // their video is decoded and shown (2026-12-05): a busy machine takes its time from the
-    // game first, and frames are shown on time. Not MMCSS: its work is heavier than the
-    // sound's. STREAMER_DEBUG_VIDEO_NORMAL_PRIORITY: normal (the comparison).
-    if std::env::var_os("STREAMER_DEBUG_VIDEO_NORMAL_PRIORITY").is_none() {
-        use windows::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS};
-        if let Err(e) = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) } {
-            eprintln!("video process: not above normal priority: {e}");
-        }
-    }
+    set_priority(false);
     // The link to the app is our stdout; anything else printed goes to stderr (the log).
     // C code (GStreamer, plugins, drivers) prints through the C runtime's descriptor 1, which
     // still is the pipe: the link takes a copy of it, and descriptor 1 becomes stderr
@@ -1289,6 +1302,7 @@ impl ChildVideo {
         let parse = crate::viewer::make(&format!("{codec}parse"))?;
         let mut chain: Vec<gst::Element> = vec![src.clone().upcast(), parse.clone()];
         let dec = crate::viewer::make(decoder)?;
+        set_priority(decoder == "dav1ddec");
         if decoder == "dav1ddec" {
             dec.set_property_from_str("max-frame-delay", "1");
             dec.set_property_from_str("inloop-filters", "deblock+cdef+restoration");

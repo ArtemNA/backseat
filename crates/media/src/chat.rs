@@ -899,21 +899,67 @@ impl ChatLinks {
         if !current(self) || self.stopped.load(Ordering::SeqCst) {
             return;
         }
-        // It counts as the minute's chat punch (`CHAT_PUNCHED`).
-        *CHAT_PUNCHED.lock().unwrap() = Some(Instant::now());
+        // Not the minute's chat punch (`CHAT_PUNCHED`): with it taken, a failure of this first
+        // link waited up to a minute for its own punch (review 2026-12-05).
         self.pinned.lock().unwrap().insert(id, (hole, Instant::now()));
         self.needs_hole.lock().unwrap().insert(id);
         if offerer {
-            if !puncher.wait_done(id, "chat", started, Duration::from_secs(8)) {
-                eprintln!("chat: {id} did not say its early hole is ready; making the link anew anyway");
-            }
-            if current(self) && !self.stopped.load(Ordering::SeqCst) {
-                eprintln!("chat: making the link with {id} on the early hole");
-                self.reconnect(id);
+            // Their hole is ready, or they said they got none (their failure's punch info): no
+            // longer than 8 s, as the voice's and the stream's early punch.
+            let t = Instant::now();
+            let ready = loop {
+                if puncher.wait_done(id, "chat", started, Duration::from_millis(200)) {
+                    break true;
+                }
+                if puncher.failure_info_since(id, "chat", started) || t.elapsed() >= Duration::from_secs(8) || !current(self) {
+                    break false;
+                }
+            };
+            // Only on both holes: theirs did not come through (only ours did), so a link on ours
+            // alone fails as the direct try does, and each such link cost one more 20 s wait
+            // (chat-punch-gate -DropEarly, review 2026-12-05). The direct try goes on, and its
+            // failure punches anew on both sides.
+            if !ready {
+                eprintln!("chat: {id} did not say its early hole is ready; the direct try goes on");
+                self.pinned.lock().unwrap().remove(&id);
+            } else if !self.stopped.load(Ordering::SeqCst) && self.reconnect_unopened(id, &w) {
+                eprintln!("chat: the link with {id} made anew on the early hole");
             }
         } else {
             puncher.send_done(id, "chat");
         }
+    }
+
+    /// `reconnect`, only while the link with `id` is still `w` and never opened (one that
+    /// opened directly meanwhile is kept: it was torn down right after opening, review
+    /// 2026-12-05). The check and the taking out are under one lock.
+    fn reconnect_unopened(&self, id: PeerId, w: &gst::Element) -> bool {
+        if self.stopped.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.remaking.lock().unwrap().insert(id);
+        let taken = {
+            let mut links = self.links.lock().unwrap();
+            if links.get(&id).is_some_and(|l| &l.webrtc == w && !l.was_open.load(Ordering::SeqCst)) {
+                links.remove(&id)
+            } else {
+                None
+            }
+        };
+        let Some(l) = taken else {
+            self.remaking.lock().unwrap().remove(&id);
+            return false;
+        };
+        eprintln!("chat: making the link with {id} anew");
+        self.detach(id, &l);
+        l.stop();
+        self.closed(id, &l);
+        l.forget();
+        eprintln!("chat: link with {id} closed");
+        self.out(id).send("hi", "join");
+        self.connect(id);
+        self.remaking.lock().unwrap().remove(&id);
+        true
     }
 
     /// The link `w` with `id` failed: never came up (`was_up` false: a hole is punched first
