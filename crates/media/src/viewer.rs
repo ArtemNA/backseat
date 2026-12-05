@@ -1435,6 +1435,20 @@ fn add_audio(
     // see change. The stream keeps coming, so unmuting is instant and stays in sync.
     let volume = make("volume")?;
     volume.set_property("name", AUDIO_VOLUME);
+    // Muted, the volume element marks its zeroed buffers as gaps; the speakers then took them
+    // faster than their time, the wait before them ran dry and cut ~85 % of the sound
+    // (2026-12-05), and after unmuting the sound came ~60 ms late for seconds. Plain silence
+    // instead. STREAMER_DEBUG_STREAM_MUTE_GAP: gaps, as before.
+    if std::env::var_os("STREAMER_DEBUG_STREAM_MUTE_GAP").is_none() {
+        volume.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, |_, info| {
+            if let Some(gst::PadProbeData::Buffer(b)) = &mut info.data {
+                if b.flags().contains(gst::BufferFlags::GAP) {
+                    b.make_mut().unset_flags(gst::BufferFlags::GAP);
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
     // The stream's sound threads in Windows' Pro Audio class, as the voice's: the jitter
     // buffer's (it pushes into the depayloader) with the decoder, and what waits before the
     // speakers. Not the video's: its work is heavy and must not get ahead of a game.
@@ -1584,6 +1598,41 @@ fn add_audio(
     }
     if let (Some(s), true) = (&own_sink, std::env::var_os("STREAMER_DEBUG_AUDIO_SINK_PROBE").is_some()) {
         debug_sink_probe(pipeline, &decoder, s);
+    }
+    // Tests only: STREAMER_DEBUG_STREAM_MUTE_AT="<a>,<b>": the stream's volume muted at a s and
+    // unmuted at b s after its sound branch is made, as the mute button does.
+    if let Some((a, b)) = std::env::var("STREAMER_DEBUG_STREAM_MUTE_AT").ok().and_then(|v| {
+        let (a, b) = v.split_once(',')?;
+        Some((a.trim().parse::<u64>().ok()?, b.trim().parse::<u64>().ok()?))
+    }) {
+        // The loudest sample after the volume, once a second (0 while muted).
+        let peak = Arc::new(std::sync::atomic::AtomicI32::new(-1));
+        let p2 = peak.clone();
+        if let Some(v) = pipeline.by_name(AUDIO_VOLUME) {
+            v.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(m) = info.buffer().and_then(|b| b.map_readable().ok()) {
+                    let max = m.as_slice().as_chunks::<2>().0.iter().map(|s| (i16::from_le_bytes(*s) as i32).abs()).max().unwrap_or(0);
+                    p2.fetch_max(max, Ordering::Relaxed);
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
+        let pw2 = pipeline.downgrade();
+        let _ = std::thread::Builder::new().name("test-peak".into()).spawn(move || {
+            while pw2.upgrade().is_some() {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                eprintln!("viewer: test: peak after the volume {}", peak.swap(-1, Ordering::Relaxed));
+            }
+        });
+        let pw = pipeline.downgrade();
+        let _ = std::thread::Builder::new().name("test-mute".into()).spawn(move || {
+            for (at, on) in [(a, true), (b.saturating_sub(a), false)] {
+                std::thread::sleep(std::time::Duration::from_secs(at));
+                let Some(v) = pw.upgrade().and_then(|p| p.by_name(AUDIO_VOLUME)) else { return };
+                v.set_property("mute", on);
+                eprintln!("viewer: test: stream sound muted {on}");
+            }
+        });
     }
     measure(&depay, &decoder, 48_000, clock, started, None, stats.audio_latency.clone());
     eprintln!(
