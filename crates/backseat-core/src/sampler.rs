@@ -118,6 +118,8 @@ struct Inner {
     drops: HashMap<u64, (u64, u64, u64)>,
     /// Per watch: video bytes, packets received and lost at the last sample.
     net: HashMap<u64, media::viewer::NetCounters>,
+    /// Per watch: the last latency measured and the seconds since with no frame shown.
+    latency: HashMap<u64, (f64, u32)>,
     /// Per viewer of our stream: bytes sent at the last sample.
     sent: HashMap<u64, (u64, Instant)>,
     marker: Marker,
@@ -184,7 +186,7 @@ fn overlay_text(w: &WatchStats) -> String {
     let quality = w.quality.as_deref().unwrap_or("streamer's quality");
     let codec = if w.codec.is_empty() { String::new() } else { format!(" · {}", w.codec) };
     format!(
-        "{quality}{codec}\n{:.0} fps shown / {:.0} received\n{:.1} Mbit/s   loss {:.1}%\nlatency {:.0} ms   ping {:.0} ms\nframe gap p99 {:.1} ms   Shift+F3 hides",
+        "{quality}{codec}\n{:.0} fps shown / {:.0} received\n{:.1} Mbit/s   loss {:.1}%\nlatency {:.0} ms   server ping {:.0} ms\nframe gap p99 {:.1} ms   Shift+F3 hides",
         w.shown_fps, w.received_fps, w.mbit, w.loss_pct, w.latency_ms, w.ping_ms, w.gap_p99_ms
     )
 }
@@ -288,6 +290,13 @@ fn sample(inner: &Mutex<Inner>) {
             i.net.insert(w.streamer, n);
         }
         seen.push(w.streamer);
+        // A second or two with no frame shown keeps the last value; longer, 0 (the picture stands).
+        let (latency_ms, empty) = match (lat.is_empty(), i.latency.get(&w.streamer).copied()) {
+            (false, _) => (lat.ms(0.5), 0),
+            (true, Some((v, n))) if n < 3 => (v, n + 1),
+            (true, _) => (0.0, 3),
+        };
+        i.latency.insert(w.streamer, (latency_ms, empty));
         let st = w.viewer.window.as_ref().map(|x| x.state()).unwrap_or_default();
         watches.push(WatchStats {
             mbit,
@@ -313,7 +322,7 @@ fn sample(inner: &Mutex<Inner>) {
             drop_late: (frames - f0).saturating_sub(pulled) as f64 / dt,
             drop_queue: drops.1.saturating_sub(d0.1) as f64 / dt,
             drop_busy: drops.2.saturating_sub(d0.2) as f64 / dt,
-            latency_ms: if lat.is_empty() { 0.0 } else { lat.ms(0.5) },
+            latency_ms,
             window_closed: w.viewer.window_closed(),
             quality: w.quality.lock().unwrap().clone(),
             fullscreen: w.viewer.window.as_ref().map(|x| x.state().fullscreen).unwrap_or(false),
@@ -327,6 +336,7 @@ fn sample(inner: &Mutex<Inner>) {
         i.last.retain(|k, _| seen.contains(k));
         i.drops.retain(|k, _| seen.contains(k));
         i.net.retain(|k, _| seen.contains(k));
+        i.latency.retain(|k, _| seen.contains(k));
     }
     let names: HashMap<u64, String> = s.peers().into_iter().map(|p| (p.id, p.name)).collect();
     for w in s.watching() {

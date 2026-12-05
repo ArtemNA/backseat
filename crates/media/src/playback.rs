@@ -82,6 +82,14 @@ pub fn set_compatible_output(on: bool) {
 pub fn low_latency() -> bool {
     std::env::var_os("STREAMER_DEBUG_PLAYBACK_LOW_LATENCY").is_some()
 }
+/// Whether captures (the microphone, the system's and a program's sound for a stream) take
+/// their device's shortest period (wasapi2src "low-latency"). Off since 2026-12-05, as for the
+/// speakers (`low_latency`): a listener's output device with a 2 ms minimum period lost ~2 ms of
+/// every 10 ms, and a capture of such a device (a microphone on it, a stream's loopback) could
+/// too; the default 10 ms period costs at most ~8 ms. STREAMER_DEBUG_CAPTURE_LOW_LATENCY: on.
+pub fn capture_low_latency() -> bool {
+    std::env::var_os("STREAMER_DEBUG_CAPTURE_LOW_LATENCY").is_some()
+}
 
 /// What the shared mixer hands to the speakers' branch, for `dur`: the left channel (S16, 48
 /// kHz), sent once collected (`diagrec`). Err when the output does not run.

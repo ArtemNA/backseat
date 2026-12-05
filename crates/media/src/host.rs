@@ -407,7 +407,7 @@ fn system_sound(exclude: &[String]) -> Result<gst::Element, String> {
         } else {
             let src = mk("wasapi2src")?;
             src.set_property("loopback", true);
-            src.set_property("low-latency", true);
+            src.set_property("low-latency", crate::playback::capture_low_latency());
             src.set_property("loopback-target-pid", if is_fake { std::process::id() } else { app.pid });
             src.set_property_from_str("loopback-mode", "include-process-tree");
             // Not the pipeline's clock: a program's capture leaves when the program ends (or
@@ -1026,7 +1026,7 @@ fn audio_source(cfg: &HostConfig) -> Result<gst::Element, String> {
             let src = gst::ElementFactory::make("wasapi2src")
                 .name("audiosrc")
                 .property("loopback", true)
-                .property("low-latency", true)
+                .property("low-latency", crate::playback::capture_low_latency())
                 .build()
                 .map_err(|e| format!("system audio capture unavailable: {e}"))?;
             if !src.has_property("loopback-mode") {

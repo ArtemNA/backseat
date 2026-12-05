@@ -553,7 +553,7 @@ impl Voice {
             None => {
                 let s = make("wasapi2src")?;
                 if s.has_property("low-latency") {
-                    s.set_property("low-latency", true);
+                    s.set_property("low-latency", crate::playback::capture_low_latency());
                 }
                 if let (Some(d), true) = (&cfg.mic, s.has_property("device")) {
                     s.set_property("device", d);

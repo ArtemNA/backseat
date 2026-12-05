@@ -1214,7 +1214,12 @@ pub struct RenderStats {
     pub max_lock_us: AtomicU64,
     /// Turns of the loop: stands still while it hangs (the app's watchdog reads it).
     pub loops: AtomicU64,
+    /// Frames shown since the last report: (pts, `videolink::qpc_ns` when Present returned),
+    /// for the delay from capture to the screen. At most `SHOWN_KEPT`.
+    pub shown: Mutex<Vec<(u64, u64)>>,
 }
+
+pub const SHOWN_KEPT: usize = 240;
 
 struct Send_<T>(T);
 unsafe impl<T> Send for Send_<T> {}
@@ -1817,6 +1822,7 @@ unsafe fn run(
         };
         let (Some(buffer), Some(frame)) = (sample.buffer(), frame_size(&sample)) else { continue };
         stats.pulled.fetch_add(1, Ordering::Relaxed);
+        let shown_pts = buffer.pts().map(|p| p.nseconds());
         // Tests only: STREAMER_DEBUG_FIRST_FRAME_AFTER_MS holds the picture back that long, as a
         // slow network would (to see what shows before the first frame).
         {
@@ -2021,6 +2027,12 @@ unsafe fn run(
             stats.still_drawing.fetch_add(1, Ordering::Relaxed);
         } else {
             let n = stats.presented.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some(p) = shown_pts {
+                let mut s = stats.shown.lock().unwrap();
+                if s.len() < SHOWN_KEPT {
+                    s.push((p, crate::videolink::qpc_ns()));
+                }
+            }
             debug_crash(n);
             if let Some(st) = WINDOWS.lock().unwrap().get_mut(&(hwnd.0 as isize)) {
                 st.video = true;

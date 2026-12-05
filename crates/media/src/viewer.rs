@@ -1281,6 +1281,54 @@ fn add_remote_video(
     Ok(())
 }
 
+/// How late a frame came, against the quickest the path gave lately: (arrival here - its time at
+/// the host), the least over the last `PATH_WINDOW`, in buckets. Both clocks are only compared
+/// with themselves, so no clock sync is needed; a slow drift between them is followed by the
+/// window. A frame time that goes back or jumps over a second (a link made anew, another layer,
+/// the RTP clock's wrap) starts the path anew.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct FramePath {
+    epoch: Instant,
+    /// (bucket start, least arrival - frame time in the bucket, ns).
+    least: std::collections::VecDeque<(Instant, i64)>,
+    last: Option<u64>,
+    /// How late the last frame with a time was (ms): a frame without one is taken as that late.
+    last_late: f64,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+const PATH_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
+#[cfg_attr(not(windows), allow(dead_code))]
+const PATH_BUCKET: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl FramePath {
+    fn new(epoch: Instant) -> Self {
+        Self { epoch, least: Default::default(), last: None, last_late: 0.0 }
+    }
+
+    /// A frame with host time `t` (ns) came `now`: how late it is (ms, 0 or more).
+    fn late_ms(&mut self, now: Instant, t: u64) -> f64 {
+        // Back by over a second: another time base. A jump forward needs nothing (the least
+        // follows it down at once), nor does a frame a little older than the last.
+        if self.last.is_some_and(|l| t.saturating_add(1_000_000_000) < l) {
+            self.least.clear();
+        }
+        self.last = Some(t);
+        let d = now.saturating_duration_since(self.epoch).as_nanos() as i64 - t as i64;
+        while self.least.front().is_some_and(|(b, _)| now.saturating_duration_since(*b) > PATH_WINDOW) {
+            self.least.pop_front();
+        }
+        match self.least.back_mut() {
+            Some((b, m)) if now.saturating_duration_since(*b) < PATH_BUCKET => *m = (*m).min(d),
+            _ => self.least.push_back((now, d)),
+        }
+        let base = self.least.iter().map(|(_, m)| *m).min().unwrap_or(d);
+        self.last_late = (d - base).max(0) as f64 / 1e6;
+        self.last_late
+    }
+}
+
 /// Holds the compressed frames for the video process as long as the sound waits more than
 /// usual (`Audio::video_wait`), so picture and sound stay together while the sound keeps a
 /// reserve for a network that holds it back (2026-12-01, the user's: "video with the sound").
@@ -1292,6 +1340,9 @@ fn add_remote_video(
 struct VideoDelay {
     want: Arc<AtomicU64>,
     off: bool,
+    /// Frames timed by arrival (STREAMER_DEBUG_VIDEO_ARRIVAL_PACE), not by their own time.
+    arrival: bool,
+    path: Mutex<FramePath>,
     /// (the wait applied, when, the last frame's due time), and the frames waiting.
     state: Mutex<(f64, Instant, Instant)>,
     pending: Arc<std::sync::atomic::AtomicUsize>,
@@ -1299,6 +1350,17 @@ struct VideoDelay {
     remote: std::sync::Weak<crate::videoproc::Remote>,
     /// The most the frames waited over the last second (ms), logged.
     most: Arc<AtomicU64>,
+    /// Frames that came over 20 ms later than the wait covers (a stall seen), and the latest of
+    /// them (ms past the wait), logged: whether the reserve is enough.
+    uncovered: Arc<(AtomicU64, AtomicU64, AtomicU64)>,
+    /// The last frame was one of those: a run of them is one stall.
+    in_stall: std::sync::atomic::AtomicBool,
+    /// With no sound (none shared, or it stopped): the picture's own reserve, from its frames'
+    /// lateness by the sound's rule (`playout::Reserve`); the most late frame of the hold now
+    /// passing (ms) and since when frames are late. STREAMER_DEBUG_VIDEO_NO_OWN_RESERVE: none
+    /// (the spoiled variant).
+    own: Mutex<(crate::playout::Reserve, f64, Option<Instant>)>,
+    no_own: bool,
 }
 
 #[cfg(windows)]
@@ -1309,26 +1371,81 @@ impl VideoDelay {
         let most = Arc::new(AtomicU64::new(0));
         // Tests: STREAMER_DEBUG_STREAM_WAIT_SECS, the period of the line below (and the sound's).
         let period = std::env::var("STREAMER_DEBUG_STREAM_WAIT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60u64);
-        let (m, w) = (most.clone(), Arc::downgrade(&want));
+        let uncovered: Arc<(AtomicU64, AtomicU64, AtomicU64)> = Arc::default();
+        let (m, w, u) = (most.clone(), Arc::downgrade(&want), uncovered.clone());
         let _ = std::thread::Builder::new().name("video-wait-log".into()).spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(period));
             if w.upgrade().is_none() {
                 return;
             }
-            eprintln!("viewer: video waited up to {} ms for the sound over the last {period} s", m.swap(0, Ordering::Relaxed));
+            eprintln!(
+                "viewer: video waited up to {} ms for the sound over the last {period} s; {} stalls it did not cover ({} frames, by up to {} ms)",
+                m.swap(0, Ordering::Relaxed),
+                u.2.swap(0, Ordering::Relaxed),
+                u.0.swap(0, Ordering::Relaxed),
+                u.1.swap(0, Ordering::Relaxed)
+            );
         });
-        Self { want, off, state: Mutex::new((0.0, now, now)), pending: Arc::default(), tx: Mutex::new(None), remote, most }
+        let arrival = std::env::var_os("STREAMER_DEBUG_VIDEO_ARRIVAL_PACE").is_some();
+        Self { want, off, arrival, path: Mutex::new(FramePath::new(now)), state: Mutex::new((0.0, now, now)), pending: Arc::default(), tx: Mutex::new(None), remote, most, uncovered, in_stall: Default::default(), own: Default::default(), no_own: std::env::var_os("STREAMER_DEBUG_VIDEO_NO_OWN_RESERVE").is_some() }
     }
 
     fn push(&self, remote: &crate::videoproc::Remote, f: crate::videolink::Frame) {
         let now = Instant::now();
-        let want = if self.off { 0.0 } else { self.want.load(Ordering::Relaxed) as f64 };
+        // By the frame's own time, not its arrival: a frame held on the way waits that much
+        // less, so a burst after a hold goes out spaced as it was captured (a hold shorter than
+        // the wait is not seen). By arrival, every hold froze the picture and then jumped,
+        // whatever the wait (2026-12-05). STREAMER_DEBUG_VIDEO_ARRIVAL_PACE: by arrival, as
+        // before (the spoiled variant).
+        let late_ms = match (self.arrival, f.sent_host) {
+            (true, _) => 0.0,
+            (false, Some(c)) => self.path.lock().unwrap().late_ms(now, c),
+            (false, None) => self.path.lock().unwrap().last_late,
+        };
+        let raw = self.want.load(Ordering::Relaxed);
+        // With the sound: exactly its wait (picture and sound together). Without: the picture's
+        // own reserve, learnt from the holds its frames show (the latest frame of each).
+        let want = if self.off || raw == crate::playout::SOUND_UNPACED {
+            0.0
+        } else if crate::playout::sound_alive(raw) || self.arrival || self.no_own {
+            // What it learnt with no sound goes (the start's frames, a stop long ago).
+            if !self.no_own {
+                *self.own.lock().unwrap() = Default::default();
+            }
+            crate::playout::fresh_wait(raw) as f64
+        } else {
+            // A hold: frames late by over 20 ms, then on time again; how long it held is the
+            // most late of them (the first one captured in it waited it all, as the sound's gap
+            // does). A run over a second is the path itself getting slower, not a hold.
+            let mut o = self.own.lock().unwrap();
+            if late_ms > 20.0 {
+                o.1 = o.1.max(late_ms);
+                o.2.get_or_insert(now);
+            } else if let Some(since) = o.2.take() {
+                let hold = std::mem::take(&mut o.1) as u64;
+                if now.duration_since(since) <= std::time::Duration::from_secs(1) {
+                    o.0.note_gap(hold, now);
+                }
+            }
+            o.0.target(crate::playout::TARGET_MS, now).saturating_sub(crate::playout::TARGET_MS) as f64
+        };
         let due = {
             let mut s = self.state.lock().unwrap();
             let passed = now.duration_since(s.1).as_secs_f64() * 1000.0;
             s.0 = if want >= s.0 { want } else { want.max(s.0 - passed / 10.0) };
             s.1 = now;
-            let due = (now + std::time::Duration::from_micros((s.0 * 1000.0) as u64)).max(s.2);
+            let uncovered = !self.arrival && late_ms > s.0 + 20.0;
+            if uncovered {
+                self.uncovered.0.fetch_add(1, Ordering::Relaxed);
+                self.uncovered.1.fetch_max((late_ms - s.0) as u64, Ordering::Relaxed);
+            }
+            if uncovered && !self.in_stall.swap(true, Ordering::Relaxed) {
+                self.uncovered.2.fetch_add(1, Ordering::Relaxed);
+            } else if !uncovered {
+                self.in_stall.store(false, Ordering::Relaxed);
+            }
+            let wait = (s.0 - late_ms).max(0.0);
+            let due = (now + std::time::Duration::from_micros((wait * 1000.0) as u64)).max(s.2);
             s.2 = due;
             due
         };
@@ -1440,9 +1557,12 @@ fn add_audio(
     // (2026-12-05), and after unmuting the sound came ~60 ms late for seconds. Plain silence
     // instead. STREAMER_DEBUG_STREAM_MUTE_GAP: gaps, as before.
     if std::env::var_os("STREAMER_DEBUG_STREAM_MUTE_GAP").is_none() {
-        volume.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, |_, info| {
+        // Only the volume's own zeroed buffers (muted or at 0); a gap from upstream passes as one.
+        let vw = volume.downgrade();
+        volume.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, info| {
             if let Some(gst::PadProbeData::Buffer(b)) = &mut info.data {
-                if b.flags().contains(gst::BufferFlags::GAP) {
+                let silenced = || vw.upgrade().is_some_and(|v| v.property::<bool>("mute") || v.property::<f64>("volume") == 0.0);
+                if b.flags().contains(gst::BufferFlags::GAP) && silenced() {
                     b.make_mut().unset_flags(gst::BufferFlags::GAP);
                 }
             }
@@ -1534,6 +1654,10 @@ fn add_audio(
             s.set_property("device", d);
         }
     }
+    // A sound with no wait before the speakers: the picture waits for nothing and keeps no
+    // reserve of its own (see `playout::SOUND_UNPACED`). `wait_queue` sets the wait otherwise.
+    let paced = shared_tail.is_none() && audio_sync && !debug_level && crate::playout::on();
+    audio.video_wait.store(if paced { 0 } else { crate::playout::SOUND_UNPACED }, Ordering::Relaxed);
     let chain = if let Some((tail, input)) = shared_tail {
         *audio.output.lock().unwrap() = Some(input);
         let mut c = vec![depay.clone(), decoder.clone(), make("audioconvert")?, volume];
@@ -1543,7 +1667,7 @@ fn add_audio(
         let mut c = vec![depay.clone(), decoder.clone(), make("audioconvert")?];
         // Waits before the speakers, stamped as it leaves (crate::playout), when played in
         // time (with `audio_sync`, as on Windows) and not only measured.
-        if audio_sync && !debug_level && crate::playout::on() {
+        if paced {
             c.push(crate::playout::wait_queue(pipeline, audio.video_wait.clone()));
         }
         c.push(volume);
@@ -1874,4 +1998,53 @@ fn measure_in(depay: &gst::Element, clock_rate: u64, clock: &HostClock, started:
         gst::PadProbeReturn::Ok
     });
     by_pts
+}
+
+#[cfg(test)]
+mod frame_path_tests {
+    use super::FramePath;
+    use std::time::{Duration, Instant};
+
+    const MS: u64 = 1_000_000;
+
+    /// Frames 16 ms apart arrive on time, then a hold lets ten out at once, the last 150 ms late:
+    /// each is as late as it was held (the first 294 ms); after a jump of the frame time (a link made anew) none is late.
+    #[test]
+    fn late_by_the_hold() {
+        let t0 = Instant::now();
+        let mut p = FramePath::new(t0);
+        let base = 5_000 * MS;
+        for i in 0..60u64 {
+            let l = p.late_ms(t0 + Duration::from_millis(20 + i * 16), base + i * 16 * MS);
+            assert!(l < 0.5, "on time: {l}");
+        }
+        // Frames 60..69 were captured during the hold and all arrive at its end.
+        let end = t0 + Duration::from_millis(20 + 69 * 16 + 150);
+        let first = p.late_ms(end, base + 60 * 16 * MS);
+        let last = p.late_ms(end, base + 69 * 16 * MS);
+        assert!((first - 294.0).abs() < 1.0, "the first held frame: {first}");
+        assert!((last - 150.0).abs() < 1.0, "the last held frame: {last}");
+        let jumped = p.late_ms(end + Duration::from_millis(16), base + 90_000 * MS);
+        assert!(jumped < 0.5, "a jump forward: {jumped}");
+        // Back by 10 s (another time base: the RTP clock's wrap, a stream begun anew): not late.
+        let back = p.late_ms(end + Duration::from_millis(32), base + 80_000 * MS);
+        assert!(back < 0.5, "a jump back: {back}");
+        // A little older than the last (out of order): only as late as that, no new start.
+        let older = p.late_ms(end + Duration::from_millis(48), base + 80_000 * MS - 30 * MS);
+        assert!((older - 46.0).abs() < 1.0, "out of order by 30 ms, 16 ms on: {older}");
+    }
+
+    /// After more than the window with no frame, the path is learnt anew: a slower path then is no
+    /// lateness.
+    #[test]
+    fn window_forgets() {
+        let t0 = Instant::now();
+        let mut p = FramePath::new(t0);
+        for i in 0..30u64 {
+            assert!(p.late_ms(t0 + Duration::from_millis(20 + i * 16), i * 16 * MS) < 0.5);
+        }
+        // 4 s with nothing, then 200 ms slower.
+        let l = p.late_ms(t0 + Duration::from_millis(20 + 30 * 16 + 4000 + 200), (30 * 16 + 4000) * MS);
+        assert!(l < 0.5, "a window later: {l}");
+    }
 }

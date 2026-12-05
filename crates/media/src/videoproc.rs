@@ -1487,13 +1487,40 @@ impl ChildVideo {
     /// Every 100 ms: what happened, for the app.
     fn reporter(&self) {
         let (out, acc, stats, closed, window, stop) = (self.out.clone(), self.acc.clone(), self.renderer.stats.clone(), self.renderer.closed.clone(), self.renderer.window, self.stop.clone());
+        let (sent, offset) = (self.sent.clone(), self.offset.clone());
+        // STREAMER_DEBUG_LATENCY_AT_DECODER: the delay up to the decoder, as before (shown frames
+        // added the time to the screen: the badge's "latency" is from the streamer's capture to
+        // this screen, 2026-12-05).
+        let at_decoder = std::env::var_os("STREAMER_DEBUG_LATENCY_AT_DECODER").is_some();
         std::thread::Builder::new()
             .name("video-report".into())
             .spawn(move || {
                 let mut last = (0u64, 0u64, 0u64, 0u64);
+                let mut first_shown: Option<Instant> = None;
                 while !stop.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(100));
-                    let a = std::mem::take(&mut *acc.lock().unwrap());
+                    let mut a = std::mem::take(&mut *acc.lock().unwrap());
+                    let shown = std::mem::take(&mut *stats.shown.lock().unwrap());
+                    // Only frames shown, never mixed with the decoder's (a report with none shown has
+                    // none), and not in the first 3 s after the first one (as the decoder's were not).
+                    if !at_decoder {
+                        if first_shown.is_none() && !shown.is_empty() {
+                            first_shown = Some(Instant::now());
+                        }
+                        let warm = first_shown.is_some_and(|t| t.elapsed() >= Duration::from_secs(3));
+                        let o = offset.load(Ordering::Relaxed);
+                        let s = sent.lock().unwrap();
+                        a.latencies = shown
+                            .iter()
+                            .filter(|_| warm)
+                            .filter_map(|&(pts, qpc)| {
+                                let host = qpc as i64 + o;
+                                // The newest on a tie (a stream begun anew may reuse a time).
+                                let c = s.iter().rev().filter(|(p, _)| p.abs_diff(pts) <= 2_000_000).min_by_key(|(p, _)| p.abs_diff(pts)).map(|(_, c)| *c)?;
+                                (c != 0 && host > c as i64).then(|| host as u64 - c)
+                            })
+                            .collect();
+                    }
                     let st = window.state();
                     let (p, s, d, u) = (stats.presented.load(Ordering::Relaxed), stats.skipped.load(Ordering::Relaxed), stats.still_drawing.load(Ordering::Relaxed), stats.pulled.load(Ordering::Relaxed));
                     let m = FromVideo::Report {
