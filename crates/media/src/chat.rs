@@ -261,7 +261,9 @@ impl ChatLinks {
             let Some(c) = weak.upgrade() else { return };
             let found = c.links.lock().unwrap().get(&id).and_then(|l| {
                 let open = l.was_open.load(Ordering::SeqCst);
-                let quiet_on_hole = open && hole_first() && l.hole.is_some() && l.heard.lock().unwrap().elapsed() >= KEEPALIVE + Duration::from_secs(1);
+                // The pair, not this link: one side's hole may have been too old to use for its link.
+                let on_hole = l.hole.is_some() || c.needs_hole.lock().unwrap().contains(&id);
+                let quiet_on_hole = open && hole_first() && on_hole && l.heard.lock().unwrap().elapsed() >= KEEPALIVE + Duration::from_secs(1);
                 (!open || quiet_on_hole).then(|| (l.webrtc.clone(), open))
             });
             if let Some((w, open)) = found {
@@ -805,7 +807,8 @@ impl ChatLinks {
             let (me, this, was_open) = (self.me_weak.get().cloned().unwrap_or_default(), webrtc.downgrade(), link.was_open.clone());
             let full = std::env::var("STREAMER_DEBUG_ICE_TIMEOUT_SECS").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs).unwrap_or(OPEN_WITHIN);
             // A direct try with a member whose last link needed a hole: short (it fails anyway).
-            let hole_pair = ice.pinned.is_none() && hole_first() && self.needs_hole.lock().unwrap().contains(&id);
+            // Not with a TURN server: a relayed path may take longer than that to open.
+            let hole_pair = ice.pinned.is_none() && ice.turn.is_none() && hole_first() && self.needs_hole.lock().unwrap().contains(&id);
             let wait = if hole_pair { full.min(HOLE_PAIR_DIRECT_WITHIN) } else { full };
             if hole_pair {
                 eprintln!("chat: the last link with {id} needed a punched hole; this direct try gets {} s", wait.as_secs());
@@ -902,7 +905,8 @@ impl ChatLinks {
             // A link on a punched hole that broke: a new hole at once (the direct try between
             // such NATs fails; the old hole closed with the break). The other side joins in
             // (its hook in `new`), or punches when it sees the break itself.
-            let anew = was_up && on_hole && hole_first();
+            // The pair, not this link (one side's link may have had no hole of its own).
+            let anew = was_up && (on_hole || c.needs_hole.lock().unwrap().contains(&id)) && hole_first();
             if anew {
                 eprintln!("chat: the link with {id} went through a punched hole; punching anew at once");
             }

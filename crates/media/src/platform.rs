@@ -465,38 +465,121 @@ pub fn adapters_report() -> String {
     "unknown".into()
 }
 
+/// The calling thread's MMCSS registration: its handle (0: none), whether a try failed (not
+/// tried again until the thread leaves its task), and whether it was logged once.
+#[cfg(windows)]
+mod mmcss_state {
+    use std::cell::Cell;
+    thread_local! {
+        pub static HANDLE: Cell<isize> = const { Cell::new(0) };
+        pub static FAILED: Cell<bool> = const { Cell::new(false) };
+        pub static LOGGED: Cell<bool> = const { Cell::new(false) };
+    }
+}
+
 /// Puts the calling thread in Windows' "Pro Audio" class (MMCSS), as voice apps do: the
 /// scheduler runs it ahead of ordinary threads (a game's), so sound is not starved when the
-/// machine is busy. Once per thread; logged once per thread with `what`. Kept for the thread's
-/// life. STREAMER_DEBUG_NO_MMCSS: never (the comparison).
+/// machine is busy. Once per thread until `pro_audio_leave`; logged once per thread with
+/// `what`. Returns true when it was put in the class just now. STREAMER_DEBUG_NO_MMCSS: never
+/// (the comparison).
 #[cfg(windows)]
-pub fn pro_audio_thread(what: &str) {
-    use std::cell::Cell;
-    thread_local!(static DONE: Cell<bool> = const { Cell::new(false) });
-    if DONE.with(|d| d.replace(true)) {
-        return;
+pub fn pro_audio_thread(what: &str) -> bool {
+    use mmcss_state::*;
+    if HANDLE.with(|h| h.get()) != 0 || FAILED.with(|f| f.get()) {
+        return false;
     }
     if std::env::var_os("STREAMER_DEBUG_NO_MMCSS").is_some() {
-        return;
+        FAILED.with(|f| f.set(true));
+        return false;
     }
     let mut index = 0u32;
     let r = unsafe { windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW(windows::core::w!("Pro Audio"), &mut index) };
-    let name = std::thread::current().name().map(str::to_owned).unwrap_or_else(|| format!("{:?}", std::thread::current().id()));
+    let log = !LOGGED.with(|l| l.replace(true));
+    let name = || std::thread::current().name().map(str::to_owned).unwrap_or_else(|| format!("{:?}", std::thread::current().id()));
     match r {
-        Ok(_) => eprintln!("mmcss: {what} ({name}) runs as Pro Audio (task {index})"),
-        Err(e) => eprintln!("mmcss: {what} ({name}) not put in Pro Audio: {e}"),
+        Ok(h) => {
+            HANDLE.with(|c| c.set(h.0 as isize));
+            if log {
+                eprintln!("mmcss: {what} ({}) runs as Pro Audio (task {index})", name());
+            }
+            true
+        }
+        Err(e) => {
+            FAILED.with(|f| f.set(true));
+            if log {
+                eprintln!("mmcss: {what} ({}) not put in Pro Audio: {e}", name());
+            }
+            false
+        }
     }
 }
 
 #[cfg(not(windows))]
-pub fn pro_audio_thread(_what: &str) {}
+pub fn pro_audio_thread(_what: &str) -> bool {
+    false
+}
 
-/// `pro_audio_thread` for whichever threads push buffers through `pad`.
+/// Takes the calling thread out of the Pro Audio class again. GStreamer's task threads are
+/// pooled: one that ran a sound task may run the video's next (a link made anew), and must not
+/// take a game's time for it (review 2026-12-05).
+#[cfg(windows)]
+pub fn pro_audio_leave() {
+    use mmcss_state::*;
+    FAILED.with(|f| f.set(false));
+    let h = HANDLE.with(|c| c.replace(0));
+    if h != 0 {
+        let r = unsafe { windows::Win32::System::Threading::AvRevertMmThreadCharacteristics(windows::Win32::Foundation::HANDLE(h as *mut std::ffi::c_void)) };
+        // Tests only: STREAMER_DEBUG_MMCSS_LEAVE_LOG says each thread taken out of the class.
+        if std::env::var_os("STREAMER_DEBUG_MMCSS_LEAVE_LOG").is_some() {
+            eprintln!("mmcss: {:?} left Pro Audio ({r:?})", std::thread::current().id());
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn pro_audio_leave() {}
+
+/// `pro_audio_thread` for whichever threads push buffers through `pad` (one probe per pad,
+/// however often it is asked for). The thread is taken out of the class when its task leaves
+/// it (the pipeline's "stream-status" leave, posted from that thread: `leave_on_bus`).
 pub fn pro_audio_pad(pad: &gst::Pad, what: &'static str) {
     use gst::prelude::*;
-    pad.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST, move |_, _| {
-        pro_audio_thread(what);
+    const MARK: &str = "backseat-pro-audio";
+    // SAFETY: the mark is only ever set and read as `bool` here.
+    if unsafe { pad.data::<bool>(MARK) }.is_some() {
+        return;
+    }
+    unsafe { pad.set_data(MARK, true) };
+    pad.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST, move |pad, _| {
+        if pro_audio_thread(what) {
+            leave_on_bus(pad);
+        }
         gst::PadProbeReturn::Ok
+    });
+}
+
+/// Hooks the bus of the pipeline `pad` is in, once: a task leaving its thread there takes the
+/// thread out of the Pro Audio class (a sync handler runs in the thread that posts).
+fn leave_on_bus(pad: &gst::Pad) {
+    use gst::prelude::*;
+    const MARK: &str = "backseat-pro-audio-leave";
+    let Some(mut top) = pad.parent_element() else { return };
+    while let Some(p) = top.parent().and_then(|p| p.downcast::<gst::Element>().ok()) {
+        top = p;
+    }
+    let Some(bus) = top.bus() else { return };
+    // SAFETY: the mark is only ever set and read as `bool` here.
+    if unsafe { bus.data::<bool>(MARK) }.is_some() {
+        return;
+    }
+    unsafe { bus.set_data(MARK, true) };
+    bus.set_sync_handler(|_, msg| {
+        if let gst::MessageView::StreamStatus(s) = msg.view() {
+            if s.get().0 == gst::StreamStatusType::Leave {
+                pro_audio_leave();
+            }
+        }
+        gst::BusSyncReply::Pass
     });
 }
 
