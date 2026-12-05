@@ -2,6 +2,18 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.4.0-beta.6
+
+Fixes for 0.4.0-beta.5. Works with friends on 0.3 and earlier 0.4 betas.
+
+- **A watched stream no longer freezes and jumps when the streamer's network holds it back for a moment** (Wi-Fi often does, for 0.1-0.3 s). Frames are now shown at the pace they were captured, not as they arrive, so a hold shorter than the reserve is not seen at all. In a test with 150 ms and 300 ms holds: no pause over 18-26 ms between frames, where beta 5 stood still 152 and 306 ms at each.
+- **The reserve against such holds goes up to 0.4 s** (was 0.2 s). It grows only on a network that keeps holding the stream back and comes back down to 0.02 s once the holds stop for 2 minutes. The picture and the sound wait together and stay in sync.
+- **A stream that shares no sound is protected too:** the picture keeps its own reserve, learnt from the holds its frames show, by the same rule.
+- **Possible fix for a crackle in what you send:** the microphone and the sound captured for your stream no longer ask the device for its shortest buffer either (as the speakers since beta 5); at most about 8 ms more delay.
+- **"latency" in the stream's details (Shift+F3) is now from the streamer's capture to your screen**, including that reserve. "ping" is now called "server ping": it is the time to the server, not to the streamer.
+- **A muted stream comes back at once, in time.** While muted, its sound was mostly thrown away on the way, and after unmuting it came about 60 ms late for a few seconds.
+- **At the start of watching, the sound catches up with the picture in about 2 s**, not 10-16 s.
+
 ## 0.4.0-beta.5
 
 Fixes for 0.4.0-beta.4. Works with friends on 0.3 and earlier 0.4 betas.
