@@ -562,7 +562,8 @@ pub fn set_caps(up: u64, down: u64) {
 
 /// The limits for the state the app is in: streaming (`live_up_mbit`: what the stream sends),
 /// watching or in voice holds uploads to a quarter of the upload left over (the settings'
-/// upload limit less the stream; at least 256 KB/s), or to 512 KB/s with no limit set;
+/// upload limit less the stream; at least 256 KB/s), or to 2 MB/s with no limit set (512 KB/s
+/// until 2026-12-05: too slow, the user's call);
 /// watching or in voice holds each download to 2 MB/s. `full`: no limits (the setting).
 /// Watching held uploads too since 2026-12-01: a viewer's file to the streamer went as fast as
 /// it could, over the same path as the stream's repair requests and the voice (review).
@@ -581,7 +582,7 @@ pub fn file_caps(live_up_mbit: Option<f64>, watching: bool, voice: bool, upload_
         } else if old {
             MB
         } else {
-            MB / 2
+            2 * MB
         }
     } else {
         0
@@ -608,13 +609,13 @@ mod caps_tests {
     fn limits_follow_what_the_app_does() {
         let mb = 1024 * 1024;
         assert_eq!(file_caps(None, false, false, 0.0, false), (0, 0), "nothing going on");
-        assert_eq!(file_caps(Some(8.0), false, false, 0.0, false), (mb / 2, 0), "live, no upload limit known");
+        assert_eq!(file_caps(Some(8.0), false, false, 0.0, false), (2 * mb, 0), "live, no upload limit known");
         // 40 Mbit/s upload, 8 for the stream: a quarter of 31.9 Mbit/s, about 1 MB/s.
         assert_eq!(file_caps(Some(8.0), false, false, 40.0, false).0, 996_875);
         assert_eq!(file_caps(Some(15.0), false, false, 16.0, false).0, 256 * 1024, "at least 256 KB/s");
-        assert_eq!(file_caps(None, true, false, 0.0, false), (mb / 2, 2 * mb), "watching: uploads held too");
+        assert_eq!(file_caps(None, true, false, 0.0, false), (2 * mb, 2 * mb), "watching: uploads held too");
         assert_eq!(file_caps(None, true, false, 40.0, false).0, 1_246_875, "watching, 40 Mbit/s upload: a quarter");
-        assert_eq!(file_caps(None, false, true, 0.0, false), (mb / 2, 2 * mb), "in voice: both");
+        assert_eq!(file_caps(None, false, true, 0.0, false), (2 * mb, 2 * mb), "in voice: both");
         assert_eq!(file_caps(Some(8.0), true, true, 40.0, true), (0, 0), "full speed set");
     }
 }

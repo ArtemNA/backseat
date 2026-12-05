@@ -32,6 +32,22 @@ fn no_caps() -> bool {
     std::env::var_os("STREAMER_DEBUG_CHAT_NO_CAPS").is_some()
 }
 
+/// Files up to this size go at full speed, limits or not: a few seconds of a burst that the
+/// stream and the voice ride out (user's call 2026-12-05: "small ones without a limit"; held
+/// to 512 KB/s, a screenshot took seconds). Both sides decide it by the file's size, each for
+/// its own limit. STREAMER_DEBUG_FILES_SMALL_CAPPED: small files are held too (the spoiled
+/// variant).
+pub const FULL_SPEED_UP_TO: u64 = 8 * 1024 * 1024;
+
+impl Files {
+    /// Whether a file of size bytes goes at full speed (FULL_SPEED_UP_TO, or the test's own).
+    fn small(&self, size: u64) -> bool {
+        let v = self.full_up_to.load(Ordering::SeqCst);
+        let up_to = if v == 0 { FULL_SPEED_UP_TO } else { v - 1 };
+        size <= up_to && std::env::var_os("STREAMER_DEBUG_FILES_SMALL_CAPPED").is_none()
+    }
+}
+
 /// A piece's file bytes.
 pub const CHUNK: usize = 32 * 1024;
 const HEADER: usize = 16;
@@ -102,6 +118,8 @@ pub struct Files {
     forced: Arc<Mutex<HashSet<String>>>,
     /// Uploads running now (our limit is shared among them).
     ups_live: Arc<AtomicU64>,
+    /// Tests only: another size up to which files go at full speed, plus one (0: the default).
+    full_up_to: AtomicU64,
 }
 
 /// Our uploads at once to one member, and to everyone (`on_fget`); past them the asker is told
@@ -222,9 +240,9 @@ impl Engine {
         }
     }
 
-    /// The limit to ask of a download's sender now.
-    fn down_cap(&self, file_id: &str) -> u64 {
-        if no_caps() || self.files.forced.lock().unwrap().contains(file_id) {
+    /// The limit to ask of a download's sender now (a file of `size` bytes).
+    fn down_cap(&self, file_id: &str, size: u64) -> u64 {
+        if no_caps() || self.files.small(size) || self.files.forced.lock().unwrap().contains(file_id) {
             0
         } else {
             self.files.caps.lock().unwrap().1
@@ -236,7 +254,7 @@ impl Engine {
         {
             let mut downs = self.files.downs.lock().unwrap();
             for (id, d) in downs.iter_mut() {
-                let want = if self.files.forced.lock().unwrap().contains(id) { 0 } else { self.files.caps.lock().unwrap().1 };
+                let want = self.down_cap(id, d.file.size);
                 if let (Some(p), true) = (d.peer, d.asked != want) {
                     d.asked = want;
                     tell.push((p, d.xfer, want));
@@ -246,6 +264,12 @@ impl Engine {
         for (p, xfer, rate) in tell {
             (self.send)(p, &crate::engine::frame_frate(xfer, rate));
         }
+    }
+
+    /// Tests only: files up to ytes go at full speed (instead of FULL_SPEED_UP_TO).
+    #[cfg(test)]
+    fn set_full_speed_up_to(&self, bytes: u64) {
+        self.files.full_up_to.store(bytes + 1, Ordering::SeqCst);
     }
 
     /// A file sent and taken at full speed, limits or not (the user's "full speed").
@@ -360,7 +384,7 @@ impl Engine {
             self.tell_file(file_id);
             return;
         };
-        let (xfer, offset, stop_old) = {
+        let (xfer, offset, stop_old, rate) = {
             let mut downs = self.files.downs.lock().unwrap();
             let Some(d) = downs.get_mut(file_id) else { return };
             // Asked again while a request runs (a retry and the owner's return at once): the
@@ -371,16 +395,15 @@ impl Engine {
             d.xfer = new_xfer();
             d.peer = Some(peer);
             d.since = (Instant::now(), d.received);
-            d.asked = if self.files.forced.lock().unwrap().contains(file_id) { 0 } else { self.files.caps.lock().unwrap().1 };
+            d.asked = self.down_cap(file_id, d.file.size);
             d.state = FileState::Downloading { received: d.received, size: d.file.size, bps: 0, limited: d.asked > 0 };
             // Tests only: STREAMER_DEBUG_CHAT_NO_RESUME: asked from the start again (the spoiled
             // variant: the pieces then never fit what is here).
-            (d.xfer, if std::env::var_os("STREAMER_DEBUG_CHAT_NO_RESUME").is_some() { 0 } else { d.received }, stop_old)
+            (d.xfer, if std::env::var_os("STREAMER_DEBUG_CHAT_NO_RESUME").is_some() { 0 } else { d.received }, stop_old, d.asked)
         };
         if let Some((old, x)) = stop_old {
             (self.send)(old, &crate::engine::frame_fstop(x));
         }
-        let rate = self.down_cap(file_id);
         eprintln!("chat: asking for file {} from byte {offset}{}", &file_id[..8.min(file_id.len())], if rate > 0 { format!(", at most {} KB/s", rate / 1024) } else { String::new() });
         (self.send)(peer, &crate::engine::frame_fget(file_id, xfer, offset, rate));
         self.tell_file(file_id);
@@ -447,9 +470,9 @@ impl Engine {
         let (base, events, file_id) = (self.files.rate.clone(), self.events.clone(), file_id.to_string());
         // What this upload may send now: the asker's limit, ours (shared by our limited uploads,
         // none for a file sent at full speed), and the test rate, whichever is least.
-        let (caps, forced, fid) = (self.files.caps.clone(), self.files.forced.clone(), file_id.clone());
+        let (caps, forced, fid, is_small) = (self.files.caps.clone(), self.files.forced.clone(), file_id.clone(), self.files.small(l.size));
         let rate_now = move |active: u64| -> (u64, bool) {
-            let own = if no_caps() || forced.lock().unwrap().contains(&fid) { 0 } else { caps.lock().unwrap().0 / active.max(1) };
+            let own = if no_caps() || is_small || forced.lock().unwrap().contains(&fid) { 0 } else { caps.lock().unwrap().0 / active.max(1) };
             let r = recv.load(Ordering::SeqCst);
             let b = base.load(Ordering::SeqCst);
             let limited = own > 0 || r > 0;
@@ -963,11 +986,33 @@ mod tests {
         t.elapsed().as_secs_f64()
     }
 
+    /// A small file goes at full speed under both sides' limits (`FULL_SPEED_UP_TO`); one over
+    /// the size (here 512 KB, for a short test) is held as before.
+    #[test]
+    fn small_files_go_at_full_speed() {
+        let p = Pair::new();
+        p.link();
+        assert!(p.pump(|| p.e[1].peers().len() == 1, || {}));
+        let mb = 1024 * 1024;
+        p.e[0].set_file_caps(mb as u64 / 2, 0);
+        p.e[1].set_file_caps(0, mb as u64 / 2);
+        let small = timed(&p, mb, |_| {});
+        p.e[0].set_full_speed_up_to(mb as u64 / 2);
+        p.e[1].set_full_speed_up_to(mb as u64 / 2);
+        let big = timed(&p, mb, |_| {});
+        eprintln!("1 MB under 512 KB/s both ways: as a small file {small:.2} s, over the small size {big:.2} s");
+        assert!(small < 0.3, "small file {small}");
+        assert!((1.6..3.0).contains(&big), "over the small size {big}");
+    }
+
     #[test]
     fn limits_hold_and_full_speed_lifts_them() {
         let p = Pair::new();
         p.link();
         assert!(p.pump(|| p.e[1].peers().len() == 1, || {}));
+        // 1 MB files here: none counts as small.
+        p.e[0].set_full_speed_up_to(0);
+        p.e[1].set_full_speed_up_to(0);
         let mb = 1024 * 1024;
         let free = timed(&p, mb, |_| {});
         // The sender's limit (streaming): 2 MB/s for 1 MB, about 0.5 s.
