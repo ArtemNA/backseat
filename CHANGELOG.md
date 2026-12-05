@@ -2,6 +2,17 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.4.0-beta.4
+
+Fixes for 0.4.0-beta.3. Works with friends on 0.3 and earlier 0.4 betas.
+
+- **After a network drop, a friend behind a strict NAT is back in seconds**, not about a minute. A connection that needed a hole punched through the NAT now punches a new one at once when it breaks, instead of first trying for 20 s a direct connection that cannot work.
+- **Voice and the stream's sound get priority on a busy PC** (Windows' "Pro Audio" class, as other voice apps use). In a test with the receiving PC's cores busy, voice lost under 0.1 s of sound a minute instead of about 1 s.
+- **Chat:** the selection follows the mouse at once; a right click on a message copies it or its link, replies with the selection quoted, or opens a private message; lines of code blocks can be selected; a shaky click on a link opens it.
+- **An error or "reconnecting" floats over the chat** instead of a line that pushed the videos and the chat down and back.
+- **The stream studio in a narrow window** wraps its tiles instead of cutting them off.
+- The log says more to find sound and picture problems: once a minute while in voice or a stream, how busy the PC and Backseat are, how much speech the microphone's processing took out, and why frames of a watched stream were not shown.
+
 ## 0.4.0-beta.3
 
 Fixes for 0.4.0-beta.2. Works with friends on 0.3 and earlier 0.4 betas.
