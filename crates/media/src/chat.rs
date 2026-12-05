@@ -46,6 +46,17 @@ const AGAIN_AFTER: Duration = Duration::from_secs(3);
 const OPEN_WITHIN: Duration = Duration::from_secs(20);
 /// A link open this lately is tried again without waits when it breaks (`failed`).
 const RECENT_UP: Duration = Duration::from_secs(300);
+/// The direct try's time to open when the last open link with that member needed a punched
+/// hole (`ChatLinks::needs_hole`): such a pair's direct try fails (a NAT that keeps ports and
+/// one that changes them), and each of its 20 s was a 20 s longer break (2026-12-04: every
+/// join and break of the user and the friend took 20 s before the punch, 57 s in all once).
+const HOLE_PAIR_DIRECT_WITHIN: Duration = Duration::from_secs(6);
+
+/// STREAMER_DEBUG_LINK_NO_HOLE_FIRST: a link that needed a hole is tried directly first again
+/// when it breaks, with the full 20 s (the 0.4.0-beta.3 way, the spoiled variant).
+fn hole_first() -> bool {
+    std::env::var_os("STREAMER_DEBUG_LINK_NO_HOLE_FIRST").is_none()
+}
 /// What a keepalive is, on the chat channel (application messages never take this form).
 const KA: &str = "ka";
 
@@ -212,6 +223,10 @@ pub struct ChatLinks {
     /// Members whose link `reconnect` is making anew (between taking the old one out and
     /// putting the new one in): their "hi" makes no link of its own meanwhile.
     remaking: Mutex<std::collections::HashSet<PeerId>>,
+    /// Members whose last open link went through a punched hole: when it breaks, a hole is
+    /// punched at once (no direct try first), and a new link's direct try gets
+    /// HOLE_PAIR_DIRECT_WITHIN.
+    needs_hole: Mutex<std::collections::HashSet<PeerId>>,
 }
 
 /// Tests only: STREAMER_DEBUG_CHAT_KILL_AT=<s>: that many seconds after the links started,
@@ -236,16 +251,22 @@ fn no_reconnect() -> bool {
 impl ChatLinks {
     pub fn new(me: PeerId, ice: IceConfig, puncher: Arc<Puncher>, out: impl Fn(PeerId) -> Arc<dyn Outbox> + Send + Sync + 'static) -> Arc<Self> {
         let _ = epoch();
-        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), kinds: Mutex::default(), told: Mutex::default(), peers: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), on_data: Arc::default(), stopped: AtomicBool::new(false), me_weak: Default::default(), tries: Mutex::default(), last_up: Mutex::default(), remaking: Mutex::default() });
+        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), kinds: Mutex::default(), told: Mutex::default(), peers: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), on_data: Arc::default(), stopped: AtomicBool::new(false), me_weak: Default::default(), tries: Mutex::default(), last_up: Mutex::default(), remaking: Mutex::default(), needs_hole: Mutex::default() });
         let _ = c.me_weak.set(Arc::downgrade(&c));
-        // The other side started punching for our link (its failure came first): join in.
+        // The other side started punching for our link (its failure came first): join in. Also
+        // for an open link on a punched hole that went quiet (its break, seen there first: it
+        // punches at once, `failed`), not only for one that never opened.
         let weak = Arc::downgrade(&c);
         c.puncher.on_info("chat", move |id, _| {
             let Some(c) = weak.upgrade() else { return };
-            let found = c.links.lock().unwrap().get(&id).filter(|l| !l.was_open.load(Ordering::SeqCst)).map(|l| l.webrtc.clone());
-            if let Some(w) = found {
-                eprintln!("chat: {id} started punching; joining in");
-                c.failed(id, w, false);
+            let found = c.links.lock().unwrap().get(&id).and_then(|l| {
+                let open = l.was_open.load(Ordering::SeqCst);
+                let quiet_on_hole = open && hole_first() && l.hole.is_some() && l.heard.lock().unwrap().elapsed() >= KEEPALIVE + Duration::from_secs(1);
+                (!open || quiet_on_hole).then(|| (l.webrtc.clone(), open))
+            });
+            if let Some((w, open)) = found {
+                eprintln!("chat: {id} started punching; joining in{}", if open { " (our link on a hole went quiet too)" } else { "" });
+                c.failed(id, w, open);
             }
         });
         let weak = Arc::downgrade(&c);
@@ -509,7 +530,7 @@ impl ChatLinks {
                     }
                     continue;
                 }
-                up.push(*id);
+                up.push((*id, l.hole.is_some()));
                 if l.sent.lock().unwrap().elapsed() >= KEEPALIVE {
                     if let Some(ch) = l.chat.lock().unwrap().clone() {
                         *l.sent.lock().unwrap() = Instant::now();
@@ -531,10 +552,15 @@ impl ChatLinks {
         // link broke after being up: one that came back later waited up to 5 minutes, review
         // 2026-12-02).
         if !up.is_empty() {
-            let (mut t, mut u) = (self.tries.lock().unwrap(), self.last_up.lock().unwrap());
-            for id in up {
+            let (mut t, mut u, mut h) = (self.tries.lock().unwrap(), self.last_up.lock().unwrap(), self.needs_hole.lock().unwrap());
+            for (id, on_hole) in up {
                 t.remove(&id);
                 u.insert(id, Instant::now());
+                if on_hole {
+                    h.insert(id);
+                } else {
+                    h.remove(&id);
+                }
             }
         }
         for (id, w) in dead {
@@ -777,7 +803,13 @@ impl ChatLinks {
         // the answerer's side too).
         {
             let (me, this, was_open) = (self.me_weak.get().cloned().unwrap_or_default(), webrtc.downgrade(), link.was_open.clone());
-            let wait = std::env::var("STREAMER_DEBUG_ICE_TIMEOUT_SECS").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs).unwrap_or(OPEN_WITHIN);
+            let full = std::env::var("STREAMER_DEBUG_ICE_TIMEOUT_SECS").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs).unwrap_or(OPEN_WITHIN);
+            // A direct try with a member whose last link needed a hole: short (it fails anyway).
+            let hole_pair = ice.pinned.is_none() && hole_first() && self.needs_hole.lock().unwrap().contains(&id);
+            let wait = if hole_pair { full.min(HOLE_PAIR_DIRECT_WITHIN) } else { full };
+            if hole_pair {
+                eprintln!("chat: the last link with {id} needed a punched hole; this direct try gets {} s", wait.as_secs());
+            }
             std::thread::spawn(move || {
                 std::thread::sleep(wait);
                 if let (false, Some(c), Some(w)) = (was_open.load(Ordering::SeqCst), me.upgrade(), this.upgrade()) {
@@ -835,8 +867,8 @@ impl ChatLinks {
         let Some(me) = self.me_weak.get().cloned() else { return };
         std::thread::spawn(move || {
             let Some(c) = me.upgrade() else { return };
-            let found = c.links.lock().unwrap().get(&id).filter(|l| l.webrtc == w).map(|l| (l.handled.clone(), l.offerer));
-            let Some((handled, offerer)) = found else { return };
+            let found = c.links.lock().unwrap().get(&id).filter(|l| l.webrtc == w).map(|l| (l.handled.clone(), l.offerer, l.hole.is_some()));
+            let Some((handled, offerer, on_hole)) = found else { return };
             if handled.swap(true, Ordering::SeqCst) || no_reconnect() {
                 return;
             }
@@ -867,7 +899,14 @@ impl ChatLinks {
                 }
             }
             let Some(c) = me.upgrade() else { return };
-            let punch = !was_up && std::env::var_os("STREAMER_DEBUG_PUNCH_OFF").is_none();
+            // A link on a punched hole that broke: a new hole at once (the direct try between
+            // such NATs fails; the old hole closed with the break). The other side joins in
+            // (its hook in `new`), or punches when it sees the break itself.
+            let anew = was_up && on_hole && hole_first();
+            if anew {
+                eprintln!("chat: the link with {id} went through a punched hole; punching anew at once");
+            }
+            let punch = (!was_up || anew) && std::env::var_os("STREAMER_DEBUG_PUNCH_OFF").is_none();
             if punch {
                 // One chat punch a minute in the whole process (see CHAT_PUNCHED).
                 // The one-a-minute rule is for background links; one lately open punches now
