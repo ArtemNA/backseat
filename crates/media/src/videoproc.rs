@@ -151,6 +151,12 @@ impl VideoWindow {
             Self::Remote(r) => r.command_if_changed(ToVideo::Notice { text: text.into() }),
         }
     }
+    pub fn set_chat(&self, lines: &[(String, String)]) {
+        match self {
+            Self::Local(w) => w.set_chat(lines),
+            Self::Remote(r) => r.command_if_changed(ToVideo::Chat { lines: lines.to_vec() }),
+        }
+    }
     pub fn set_status(&self, text: &str) {
         match self {
             Self::Local(w) => w.set_status(text),
@@ -195,6 +201,7 @@ struct Desired {
     badge: bool,
     badge_info: Option<(String, bool)>,
     notice: String,
+    chat: Vec<(String, String)>,
     status: String,
     overlay_text: String,
     audio: (bool, f32),
@@ -209,7 +216,7 @@ static BADGE: AtomicBool = AtomicBool::new(true);
 
 fn set_all(f: impl Fn(&mut Desired)) {
     let all: Vec<Arc<Remote>> = ALL.lock().unwrap().iter().filter_map(Weak::upgrade).collect();
-    let probe = &mut Desired { overlay: OVERLAY.load(Ordering::SeqCst), badge: BADGE.load(Ordering::SeqCst), ..Default::default() };
+    let probe = &mut Desired { overlay: OVERLAY.load(Ordering::SeqCst) || std::env::var_os("STREAMER_OVERLAY").is_some(), badge: BADGE.load(Ordering::SeqCst), ..Default::default() };
     f(probe);
     OVERLAY.store(probe.overlay, Ordering::SeqCst);
     BADGE.store(probe.badge, Ordering::SeqCst);
@@ -334,7 +341,7 @@ impl Remote {
     /// Starts a video process with its window (loader until frames come).
     pub fn start(parent: isize, title: &str, sink: StatsSink) -> Arc<Remote> {
         let r = Arc::new_cyclic(|me| Remote {
-            desired: Mutex::new(Desired { parent, title: title.into(), overlay: OVERLAY.load(Ordering::SeqCst), badge: BADGE.load(Ordering::SeqCst), audio: (false, 1.0), ..Default::default() }),
+            desired: Mutex::new(Desired { parent, title: title.into(), overlay: OVERLAY.load(Ordering::SeqCst) || std::env::var_os("STREAMER_OVERLAY").is_some(), badge: BADGE.load(Ordering::SeqCst), audio: (false, 1.0), ..Default::default() }),
             child: Mutex::new(None),
             state: Mutex::new(WindowStateMsg { alive: true, embedded: parent != 0, ..Default::default() }),
             closed: Arc::default(),
@@ -470,6 +477,7 @@ impl Remote {
                 ToVideo::Title { text } => d.title = text.clone(),
                 ToVideo::BadgeInfo { text, ok } => d.badge_info = Some((text.clone(), *ok)),
                 ToVideo::Notice { text } => d.notice = text.clone(),
+            ToVideo::Chat { lines } => d.chat = lines.clone(),
                 ToVideo::Status { text } => d.status = text.clone(),
                 ToVideo::OverlayText { text } => d.overlay_text = text.clone(),
                 ToVideo::Audio { muted, volume } => d.audio = (*muted, *volume),
@@ -501,6 +509,7 @@ impl Remote {
             match &m {
                 ToVideo::BadgeInfo { text, ok } => d.badge_info.as_ref() == Some(&(text.clone(), *ok)),
                 ToVideo::Notice { text } => &d.notice == text,
+                ToVideo::Chat { lines } => &d.chat == lines,
                 ToVideo::Status { text } => &d.status == text,
                 ToVideo::OverlayText { text } => &d.overlay_text == text,
                 _ => false,
@@ -645,6 +654,9 @@ impl Remote {
         if !d.notice.is_empty() {
             first.push(ToVideo::Notice { text: d.notice });
         }
+        if !d.chat.is_empty() {
+            first.push(ToVideo::Chat { lines: d.chat });
+        }
         if !d.status.is_empty() {
             first.push(ToVideo::Status { text: d.status });
         }
@@ -701,7 +713,10 @@ impl Remote {
 
     fn on_message(&self, m: FromVideo) {
         match m {
-            FromVideo::Report { state, closed, frames, intervals, latencies, presented, skipped, still_drawing, pulled, max_present_us, max_lock_us, size, loops } => {
+            FromVideo::Report { state, closed, frames, intervals, latencies, presented, skipped, still_drawing, pulled, max_present_us, max_lock_us, size, loops, clicks, moves, theater_keys } => {
+                self.render.clicks.fetch_add(clicks, Ordering::Relaxed);
+                self.render.moves.fetch_add(moves, Ordering::Relaxed);
+                self.render.theater_keys.fetch_add(theater_keys, Ordering::Relaxed);
                 {
                     let mut h = self.health.lock().unwrap();
                     // Its first report: the decoder is only now built (or being built), so its
@@ -1477,6 +1492,7 @@ impl ChildVideo {
             }
             ToVideo::BadgeInfo { text, ok } => w.set_badge_info(&text, ok),
             ToVideo::Notice { text } => w.set_notice(&text),
+            ToVideo::Chat { lines } => w.set_chat(&lines),
             ToVideo::Status { text } => w.set_status(&text),
             ToVideo::PlaceAgain => w.place_again(),
             ToVideo::Audio { muted, volume } => *self.audio.lock().unwrap() = (muted, volume),
@@ -1537,6 +1553,9 @@ impl ChildVideo {
                         max_lock_us: stats.max_lock_us.swap(0, Ordering::Relaxed),
                         size: a.size,
                         loops: stats.loops.load(Ordering::Relaxed) + crate::present::ticks(),
+                        clicks: stats.clicks.swap(0, Ordering::Relaxed),
+                        moves: stats.moves.swap(0, Ordering::Relaxed),
+                        theater_keys: stats.theater_keys.swap(0, Ordering::Relaxed),
                     };
                     last = (p, s, d, u);
                     if videolink::write_json(&mut *out.lock().unwrap(), &m).is_err() {

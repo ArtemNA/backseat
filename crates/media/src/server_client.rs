@@ -143,7 +143,9 @@ enum End {
 /// the server freed our place after its 20 s and we learned of it only then.
 const SILENT_FOR: Duration = Duration::from_secs(6);
 
-fn pump(ws: &mut Ws, out_rx: &mpsc::Receiver<ClientMsg>, in_tx: &mpsc::Sender<ServerMsg>, break_at: &mut Option<Instant>, keep_place: &std::sync::atomic::AtomicBool, stall: &mut Option<(Instant, Instant)>) -> End {
+fn pump(ws: &mut Ws, out_rx: &mpsc::Receiver<ClientMsg>, in_tx: &mpsc::Sender<ServerMsg>, break_at: &mut Option<Instant>, keep_place: &std::sync::atomic::AtomicBool, stall: &mut Option<(Instant, Instant)>, rtt_ms: &std::sync::atomic::AtomicU64) -> End {
+    // Our last ping's time: its pong gives the round trip to the server (or its proxy).
+    let mut ping_at: Option<Instant> = None;
     let mut alive = Instant::now() - Duration::from_secs(1);
     let mut heard = Instant::now();
     let watchdog = std::env::var_os("STREAMER_DEBUG_NO_WATCHDOG").is_none();
@@ -201,6 +203,10 @@ fn pump(ws: &mut Ws, out_rx: &mpsc::Receiver<ClientMsg>, in_tx: &mpsc::Sender<Se
                     eprintln!("signaling: send failed: {e}");
                     return End::Broken;
                 }
+                // The oldest unanswered one (pongs answer in order); one never answered is let go.
+                if ping_at.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+                    ping_at = Some(Instant::now());
+                }
             }
         }
         loop {
@@ -249,6 +255,13 @@ fn pump(ws: &mut Ws, out_rx: &mpsc::Receiver<ClientMsg>, in_tx: &mpsc::Sender<Se
                 return End::Broken;
             }
             Ok(Message::Ping(_)) if ignore_server_pings => {}
+            Ok(Message::Pong(_)) => {
+                heard = Instant::now();
+                // STREAMER_DEBUG_NO_SERVER_RTT: never measured (the spoiled variant).
+                if let Some(at) = ping_at.take().filter(|_| std::env::var_os("STREAMER_DEBUG_NO_SERVER_RTT").is_none()) {
+                    rtt_ms.store(at.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             // Pongs to our pings, pings from the server: the link carries.
             Ok(_) => heard = Instant::now(),
             // On Windows a read that times out can also report ERROR_IO_PENDING (997);
@@ -282,6 +295,8 @@ pub struct ServerClient {
     pub resumed: bool,
     /// The connection broke and is being made again.
     pub reconnecting: Arc<std::sync::atomic::AtomicBool>,
+    /// The latest round trip to the server (ms; 0 before one), for the UI.
+    pub rtt_ms: Arc<std::sync::atomic::AtomicU64>,
     /// Set by `close_keeping_place`: the connection closes with no Leave.
     keep_place: Arc<std::sync::atomic::AtomicBool>,
     thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -317,6 +332,8 @@ impl ServerClient {
         let again_flag = reconnecting.clone();
         let keep_place = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let keep = keep_place.clone();
+        let rtt_ms: Arc<std::sync::atomic::AtomicU64> = Arc::default();
+        let rtt = rtt_ms.clone();
         let mut break_at = std::env::var("STREAMER_DEBUG_SIGNALING_BREAK_AT")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -329,7 +346,7 @@ impl ServerClient {
         let thread = std::thread::Builder::new()
             .name("signaling".into())
             .spawn(move || loop {
-                match pump(&mut ws, &out_rx, &in_tx, &mut break_at, &keep, &mut stall) {
+                match pump(&mut ws, &out_rx, &in_tx, &mut break_at, &keep, &mut stall, &rtt) {
                     End::Left | End::Gone => {
                         // What is still queued (our Leave, the close) goes out before the
                         // socket does: it does not block, so the last sends may have waited.
@@ -376,14 +393,14 @@ impl ServerClient {
             })
             .unwrap();
         let resume = w.token.clone().map(|token| Resume { id, token });
-        Ok((Arc::new(Self { out: out_tx, id, peers: w.peers, title: w.title, resume, resumed, reconnecting, keep_place, thread: std::sync::Mutex::new(Some(thread)) }), in_rx))
+        Ok((Arc::new(Self { out: out_tx, id, peers: w.peers, title: w.title, resume, resumed, reconnecting, rtt_ms, keep_place, thread: std::sync::Mutex::new(Some(thread)) }), in_rx))
     }
 
     /// A client with no server, for a direct session: what it is asked to send comes out of
     /// the returned receiver, for the direct link to carry.
     pub fn local(id: PeerId, peers: Vec<PeerInfo>) -> (Arc<Self>, mpsc::Receiver<ClientMsg>) {
         let (out, rx) = mpsc::channel();
-        (Arc::new(Self { out, id, peers, title: None, resume: None, resumed: false, reconnecting: Arc::default(), keep_place: Arc::default(), thread: std::sync::Mutex::new(None) }), rx)
+        (Arc::new(Self { out, id, peers, title: None, resume: None, resumed: false, reconnecting: Arc::default(), rtt_ms: Arc::default(), keep_place: Arc::default(), thread: std::sync::Mutex::new(None) }), rx)
     }
 
     /// Closes the connection with no Leave: the server keeps our place for a while, and we

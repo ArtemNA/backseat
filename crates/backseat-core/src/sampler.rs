@@ -56,6 +56,16 @@ pub struct WatchStats {
     /// The connection with the streamer: "connecting", "punching" (through the NAT),
     /// "punched" (up through a punched hole) or "direct".
     pub link: &'static str,
+    /// Of latency_ms: the way (capture to arrival here, network and jitter buffer), and the
+    /// reserve the picture waits now against holds on the network (ms).
+    pub road_ms: f64,
+    pub reserve_ms: f64,
+    /// Over the last minute: holds on the way, and of them those the reserve did not cover
+    /// (the picture stood).
+    pub holds_min: u64,
+    pub stalls_min: u64,
+    /// The latest round trip of the clock ping through the signaling server (ms), 0 before one.
+    pub server_ms: f64,
 }
 
 /// A connection's state as the UI and the local API name it.
@@ -121,6 +131,10 @@ struct Inner {
     net: HashMap<u64, media::viewer::NetCounters>,
     /// Per watch: the last latency measured and the seconds since with no frame shown.
     latency: HashMap<u64, (f64, u32)>,
+    /// Per watch: (when, holds so far, stalls so far), each second over the last minute.
+    holds: HashMap<u64, std::collections::VecDeque<(Instant, u64, u64)>>,
+    /// Per watch: the last road measured (ms).
+    road: HashMap<u64, f64>,
     /// Per viewer of our stream: bytes sent at the last sample.
     sent: HashMap<u64, (u64, Instant)>,
     marker: Marker,
@@ -182,21 +196,77 @@ impl Sampler {
     }
 }
 
-/// The video window's diagnostic overlay, in English like other technical readouts.
-fn overlay_text(w: &WatchStats) -> String {
-    let quality = w.quality.as_deref().unwrap_or("streamer's quality");
-    let codec = if w.codec.is_empty() { String::new() } else { format!(" · {}", w.codec) };
-    format!(
-        "{quality}{codec}\n{:.0} fps shown / {:.0} received\n{:.1} Mbit/s   loss {:.1}%\nlatency {:.0} ms   ping {:.0} ms\nframe gap p99 {:.1} ms   Shift+F3 hides",
-        w.shown_fps, w.received_fps, w.mbit, w.loss_pct, w.latency_ms, w.ping_ms, w.gap_p99_ms
-    )
+/// Seconds as said in `lang`: "0.23 s", "0,23 с".
+fn secs(lang: &str, ms: f64) -> String {
+    let v = format!("{:.2}", ms / 1000.0);
+    match lang {
+        "uk" | "ru" => format!("{} с", v.replace('.', ",")),
+        _ => format!("{v} s"),
+    }
 }
 
-/// The badge's line, "1080p60 · 12.4 Mbit/s · AV1", and whether all is well (the dot).
-/// Modes are 30 or 60 fps: within a few frames of one (58 of 60 is normal) the mode is named;
-/// further off, the frames shown are ("1080p · 48 fps") and the dot turns amber, as it does
-/// at 2% packets lost or more. Empty before the first frame.
-fn badge_line(size: Option<(u32, u32)>, w: &WatchStats, codec: &str) -> (String, bool) {
+/// The stream's details (Shift+F3) in plain words, as lines for the video window's panel
+/// (`media::overlay`): "T" a title and a hint, "L" a label, "V" a big value, "S" the delay's
+/// parts as a bar (way, reserve, show) with their names, "N" a note, "R" a label and a value;
+/// fields apart by tabs.
+fn overlay_text(w: &WatchStats, name: &str, lang: &str) -> String {
+    let uk = lang == "uk";
+    let ru = lang == "ru";
+    let tr = |en: &str, u: &str, r: &str| if uk { u.to_string() } else if ru { r.to_string() } else { en.to_string() };
+    let ms = |v: f64| format!("{v:.0} {}", tr("ms", "мс", "мс"));
+    let name = if name.is_empty() { tr("the streamer", "стрімера", "стримера") } else { name.to_string() };
+    let mut l = vec![format!("T\t{}\t{}", tr("Stream details", "Деталі стріму", "Детали стрима"), tr("Shift+F3 hides", "Shift+F3 — сховати", "Shift+F3 — скрыть"))];
+    l.push(format!("L\t{}", tr(&format!("From {name}'s screen to yours"), &format!("Від екрана {name} до твого"), &format!("От экрана {name} до твоего"))));
+    if w.latency_ms > 0.0 {
+        l.push(format!("V\t{}", secs(lang, w.latency_ms)));
+        // The parts: the way here, the reserve, the rest (unpack and show); each at least 0.
+        let road = w.road_ms.clamp(0.0, w.latency_ms);
+        let reserve = w.reserve_ms.clamp(0.0, w.latency_ms - road);
+        let show = (w.latency_ms - road - reserve).max(0.0);
+        l.push(format!(
+            "S\t{road:.0}\t{reserve:.0}\t{show:.0}\t{}\t{}\t{}",
+            tr(&format!("way {}", ms(road)), &format!("дорога {}", ms(road)), &format!("дорога {}", ms(road))),
+            tr(&format!("reserve against stutter {}", ms(reserve)), &format!("запас проти ривків {}", ms(reserve)), &format!("запас против рывков {}", ms(reserve))),
+            tr(&format!("unpack and show {}", ms(show)), &format!("розпакувати й показати {}", ms(show)), &format!("распаковать и показать {}", ms(show)))
+        ));
+        l.push(format!("N\t{}", tr(
+            &format!("The reserve grows when {name}'s network holds frames back (Wi-Fi) and comes down by itself when all is even."),
+            &format!("Запас росте, коли мережа {name} притримує кадри (Wi-Fi), і сам спадає, коли все рівно."),
+            &format!("Запас растёт, когда сеть {name} придерживает кадры (Wi-Fi), и сам спадает, когда всё ровно."),
+        )));
+    } else {
+        l.push(format!("V\t{}", tr("measuring…", "міряю…", "измеряю…")));
+    }
+    let source = if (w.received_fps - 60.0).abs() <= 4.0 { 60.0 } else if (w.received_fps - 30.0).abs() <= 3.0 { 30.0 } else { w.received_fps.round() };
+    l.push(format!("R\t{}\t{}", tr("Smoothness", "Плавність", "Плавность"), tr(&format!("{:.0} of {source:.0} frames", w.shown_fps.min(source)), &format!("{:.0} з {source:.0} кадрів", w.shown_fps.min(source)), &format!("{:.0} из {source:.0} кадров", w.shown_fps.min(source)))));
+    let quality = w.quality.as_deref().map(|q| q.to_string()).unwrap_or_else(|| tr("streamer's", "як у стрімера", "как у стримера"));
+    let codec = if w.codec.is_empty() { String::new() } else { format!(" · {}", w.codec) };
+    l.push(format!("R\t{}\t{quality} · {:.1} {}{codec}", tr("Quality", "Якість", "Качество"), w.mbit, tr("Mbit/s", "Мбіт/с", "Мбит/с")));
+    l.push(format!("R\t{}\t{:.1} %", tr("Lost on the way", "Втрати по дорозі", "Потери по дороге"), w.loss_pct));
+    l.push(format!(
+        "R\t{}\t{}",
+        tr("Freezes in a minute", "Застигання за хвилину", "Застывания за минуту"),
+        tr(&format!("{} (the reserve covered {})", w.stalls_min, w.holds_min.saturating_sub(w.stalls_min)), &format!("{} (запас покрив {})", w.stalls_min, w.holds_min.saturating_sub(w.stalls_min)), &format!("{} (запас покрыл {})", w.stalls_min, w.holds_min.saturating_sub(w.stalls_min)))
+    ));
+    let how = match w.link {
+        "direct" => tr("direct", "напряму", "напрямую"),
+        "punched" => tr("through a punched hole", "через пробиту діру", "через пробитую дыру"),
+        _ => String::new(),
+    };
+    if w.ping_ms > 0.0 {
+        l.push(format!("R\t{}\t{}{}", tr(&format!("Ping to {name}"), &format!("Пінг до {name}"), &format!("Пинг до {name}")), ms(w.ping_ms), if how.is_empty() { String::new() } else { format!(" · {how}") }));
+    }
+    if w.server_ms > 0.0 {
+        l.push(format!("R\t{}\t{} {}", tr("Through the server", "Через сервер", "Через сервер"), ms(w.server_ms), tr("(does not affect the stream)", "(на стрім не впливає)", "(на стрим не влияет)")));
+    }
+    l.join("\n")
+}
+
+/// The badge's line, "0.23 s · 60 fps · 1440p" (what reaches you how late, how smooth, how
+/// sharp), and whether all is well (the dot). Modes are 30 or 60 fps: within a few frames of
+/// one (58 of 60 is normal) the mode's rate is named; further off, the frames shown are and
+/// the dot turns amber, as it does at 2% packets lost or more. Empty before the first frame.
+fn badge_line(size: Option<(u32, u32)>, w: &WatchStats, _codec: &str) -> (String, bool) {
     let Some((_, h)) = size else { return (String::new(), true) };
     if w.received_fps <= 0.0 {
         return (String::new(), true);
@@ -211,23 +281,15 @@ fn badge_line(size: Option<(u32, u32)>, w: &WatchStats, codec: &str) -> (String,
         None
     };
     let lang = UI_LANG.lock().unwrap().clone();
-    let unit = match lang.as_str() {
-        "uk" => "Мбіт/с",
-        "ru" => "Мбит/с",
-        _ => "Mbit/s",
-    };
-    let quality = match mode {
-        Some(m) => format!("{h}p{m}"),
-        None => format!("{h}p{sep}{fps:.0} fps"),
-    };
-    let mut text = format!("{quality}{sep}{:.1} {unit}", w.mbit);
-    if !codec.is_empty() {
+    let rate = mode.map(|m| m as f64).unwrap_or(fps);
+    let mut text = String::new();
+    if w.latency_ms > 0.0 {
+        text.push_str(&secs(&lang, w.latency_ms));
         text.push_str(sep);
-        text.push_str(codec);
     }
+    text.push_str(&format!("{rate:.0} fps{sep}{h}p"));
     (text, mode.is_some() && w.loss_pct < 2.0)
 }
-
 /// The UI language ("en", "uk", "ru"), set by the webview; for text drawn natively.
 pub static UI_LANG: Mutex<String> = Mutex::new(String::new());
 
@@ -275,6 +337,8 @@ fn sample(inner: &Mutex<Inner>) {
         let shown = report.as_ref().map(|r| r.presented).unwrap_or(0);
         let drops = report.as_ref().map(|r| (r.pulled, r.skipped.saturating_sub(r.still_drawing), r.still_drawing)).unwrap_or_default();
         let lat = w.viewer.stats.video_latency.take();
+        let road = w.viewer.stats.video_before_decoder.take();
+        let (holds, stalls) = (w.viewer.stats.video_holds.load(Ordering::Relaxed), w.viewer.stats.video_stalls.load(Ordering::Relaxed));
         let gaps = w.viewer.stats.frame_interval.take();
         let net = w.viewer.net();
         let mut i = inner.lock().unwrap();
@@ -298,11 +362,27 @@ fn sample(inner: &Mutex<Inner>) {
             (true, _) => (0.0, 3),
         };
         i.latency.insert(w.streamer, (latency_ms, empty));
+        // STREAMER_DEBUG_ROAD_ZERO: the way never measured (the spoiled variant).
+        let road = if std::env::var_os("STREAMER_DEBUG_ROAD_ZERO").is_some() { media::stats::Series::default().take() } else { road };
+        let road_ms = if road.is_empty() { i.road.get(&w.streamer).copied().unwrap_or(0.0) } else { road.ms(0.5) };
+        i.road.insert(w.streamer, road_ms);
+        let h = i.holds.entry(w.streamer).or_default();
+        h.push_back((now, holds, stalls));
+        while h.front().is_some_and(|(t, _, _)| now.duration_since(*t) > Duration::from_secs(60)) {
+            h.pop_front();
+        }
+        let (_, h0, s0) = *h.front().unwrap();
+        let (holds_min, stalls_min) = (holds - h0, stalls - s0);
         let st = w.viewer.window.as_ref().map(|x| x.state()).unwrap_or_default();
         watches.push(WatchStats {
             mbit,
             loss_pct,
             ping_ms: w.clock.best_rtt_ns().map(|n| n as f64 / 1e6).unwrap_or(0.0),
+            server_ms: w.clock.server_rtt_ns().map(|n| n as f64 / 1e6).unwrap_or(0.0),
+            road_ms,
+            reserve_ms: w.viewer.stats.video_reserve_ms.load(Ordering::Relaxed) as f64,
+            holds_min,
+            stalls_min,
             overlay: st.overlay,
             badge: st.badge,
             embedded: st.embedded,
@@ -338,6 +418,8 @@ fn sample(inner: &Mutex<Inner>) {
         i.drops.retain(|k, _| seen.contains(k));
         i.net.retain(|k, _| seen.contains(k));
         i.latency.retain(|k, _| seen.contains(k));
+        i.holds.retain(|k, _| seen.contains(k));
+        i.road.retain(|k, _| seen.contains(k));
     }
     let names: HashMap<u64, String> = s.peers().into_iter().map(|p| (p.id, p.name)).collect();
     for w in s.watching() {
@@ -357,12 +439,20 @@ fn sample(inner: &Mutex<Inner>) {
         }
         let Some(st) = watches.iter().find(|x| x.streamer == w.streamer) else { continue };
         if let (Some(win), true) = (&w.viewer.window, st.overlay) {
-            win.set_overlay_text(&overlay_text(st));
+            let text = overlay_text(st, names.get(&w.streamer).map(|n| n.as_str()).unwrap_or(""), &UI_LANG.lock().unwrap().clone());
+            // Tests: STREAMER_DEBUG_DETAILS_LOG, the details (and the badge) each second.
+            if std::env::var_os("STREAMER_DEBUG_DETAILS_LOG").is_some() {
+                eprintln!("details: {}", text.replace('\n', " ¦ ").replace('\t', "|"));
+            }
+            win.set_overlay_text(&text);
         }
         if let (Some(win), true) = (&w.viewer.window, st.badge) {
             let codec = w.viewer.video_codec.lock().unwrap().as_ref().map(|(c, _)| c.clone()).unwrap_or_default();
             let size = *w.viewer.stats.video_size.lock().unwrap();
             let (text, ok) = badge_line(size, st, &codec);
+            if std::env::var_os("STREAMER_DEBUG_DETAILS_LOG").is_some() {
+                eprintln!("badge: {text}");
+            }
             win.set_badge_info(&text, ok);
         }
     }

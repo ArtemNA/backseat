@@ -42,6 +42,8 @@ mod loader;
 #[cfg(windows)]
 mod badge;
 #[cfg(windows)]
+mod chatover;
+#[cfg(windows)]
 mod scaler;
 #[cfg(windows)]
 mod overlay;

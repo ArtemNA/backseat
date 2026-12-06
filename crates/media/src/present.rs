@@ -191,6 +191,16 @@ impl Window {
         }
     }
 
+    /// The room's newest messages over the video, oldest first (the stream-first layout); empty:
+    /// none. Drawn with the next frame or, with none coming, over the last one.
+    pub fn set_chat(&self, lines: &[(String, String)]) {
+        if let Some(st) = WINDOWS.lock().unwrap().get_mut(&self.hwnd) {
+            if st.chat != lines {
+                st.chat = lines.to_vec();
+            }
+        }
+    }
+
     /// A line shown in the middle of the window until the first frame ("Connecting...");
     /// empty clears it.
     pub fn set_status(&self, text: &str) {
@@ -235,6 +245,7 @@ struct WinState {
     /// A frame was shown: the loader stops.
     video: bool,
     closed: Arc<AtomicBool>,
+    stats: Arc<RenderStats>,
     /// Placement and style before fullscreen, while fullscreen.
     fullscreen: Option<(WINDOWPLACEMENT, i32)>,
     topmost: bool,
@@ -247,6 +258,8 @@ struct WinState {
     badge_ok: bool,
     /// See `Window::set_notice`.
     notice: String,
+    /// See `Window::set_chat`.
+    chat: Vec<(String, String)>,
     /// Shown before the first frame; see `Window::set_status`.
     status: String,
     /// The app's main window when the video lives inside it, else 0 (own window).
@@ -604,6 +617,11 @@ fn notice_of(hwnd: HWND) -> Option<(String, u32)> {
     (!st.notice.is_empty()).then(|| (st.notice.clone(), (st.badge && !st.badge_text.is_empty()) as u32))
 }
 
+/// The chat lines over the video (`Window::set_chat`).
+fn chat_of(hwnd: HWND) -> Vec<(String, String)> {
+    WINDOWS.lock().unwrap().get(&(hwnd.0 as isize)).map(|st| st.chat.clone()).unwrap_or_default()
+}
+
 /// The overlay text and its version while the overlay is on.
 fn overlay_of(hwnd: HWND) -> Option<(u64, String)> {
     let map = WINDOWS.lock().unwrap();
@@ -626,6 +644,14 @@ pub fn default_parent() -> isize {
 /// Puts the window where WinState says: a child of the app's main window at its slot,
 /// or a window of its own. Never holds the state lock while calling into Win32, since
 /// those calls can send messages back to this window.
+/// Counts a mouse move over the picture (RenderStats::moves); never handles it (false).
+fn count_move(hwnd: HWND) -> bool {
+    if let Some(st) = WINDOWS.lock().unwrap().get(&(hwnd.0 as isize)) {
+        st.stats.moves.fetch_add(1, Ordering::Relaxed);
+    }
+    false
+}
+
 unsafe fn apply_place(hwnd: HWND) {
     let (parent, slot, popped, hidden, fs) = {
         let map = WINDOWS.lock().unwrap();
@@ -1217,6 +1243,11 @@ pub struct RenderStats {
     /// Frames shown since the last report: (pts, `videolink::qpc_ns` when Present returned),
     /// for the delay from capture to the screen. At most `SHOWN_KEPT`.
     pub shown: Mutex<Vec<(u64, u64)>>,
+    /// Clicks on the picture inside the app's window (the app highlights that stream).
+    pub clicks: AtomicU64,
+    /// Mouse moves over the picture, and presses of T (theater mode, the app's key) in it.
+    pub moves: AtomicU64,
+    pub theater_keys: AtomicU64,
 }
 
 pub const SHOWN_KEPT: usize = 240;
@@ -1311,12 +1342,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESUL
             // The hand over the panel's buttons and volume bar, as over the app's own buttons;
             // over the zoomed picture, the arrows of a drag.
             WM_SETCURSOR if (l.0 & 0xFFFF) as u32 == HTCLIENT && (controls_cursor(hwnd) || pan_cursor(hwnd)) => LRESULT(1),
+            // Counted for the app (its theater shows the other streams on a move), then as before.
+            WM_MOUSEMOVE if count_move(hwnd) => LRESULT(0),
             WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_LBUTTONUP if controls_mouse(hwnd, msg, w, l) => LRESULT(0),
             WM_MOUSEMOVE | WM_LBUTTONUP if pan_mouse(hwnd, msg, l) => LRESULT(0),
             WM_MOUSEMOVE | WM_LBUTTONUP => DefWindowProcW(hwnd, msg, w, l),
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if controls_mouse(hwnd, msg, w, l) => LRESULT(0),
             WM_LBUTTONDOWN => {
                 // Inside the main window, a click gives the video the keys (F11, Esc, F3).
+                if let Some(st) = WINDOWS.lock().unwrap().get(&(hwnd.0 as isize)) {
+                    st.stats.clicks.fetch_add(1, Ordering::Relaxed);
+                }
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(hwnd));
                 // Zoomed in: the picture can be dragged.
                 pan_down(hwnd, l);
@@ -1345,6 +1381,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESUL
                     set_overlay_all(hwnd.0 as isize, !overlay);
                 } else {
                     set_badge_all(hwnd.0 as isize, !badge);
+                }
+                LRESULT(0)
+            }
+            // T: the app's theater mode (it reads the count).
+            WM_KEYDOWN if w.0 == 0x54 => {
+                if let Some(st) = WINDOWS.lock().unwrap().get(&(hwnd.0 as isize)) {
+                    st.stats.theater_keys.fetch_add(1, Ordering::Relaxed);
                 }
                 LRESULT(0)
             }
@@ -1580,6 +1623,7 @@ unsafe fn run(
         hwnd.0 as isize,
         WinState {
             closed,
+            stats: stats.clone(),
             fullscreen: None,
             topmost: false,
             overlay: overlay_on,
@@ -1589,6 +1633,7 @@ unsafe fn run(
             badge_text: String::new(),
             badge_ok: true,
             notice: String::new(),
+            chat: Vec::new(),
             status: String::new(),
             video: false,
             parent,
@@ -1641,6 +1686,9 @@ unsafe fn run(
     let mut overlay: Option<crate::overlay::Overlay> = None;
     let mut badge: Option<crate::badge::Badge> = None;
     let mut notice: Option<crate::badge::Badge> = None;
+    let mut chat_over: Option<crate::chatover::ChatOver> = None;
+    // The chat lines as last drawn (see `drawn_notice`).
+    let mut drawn_chat: Vec<(String, String)> = Vec::new();
     let mut controls: Option<crate::controls::Controls> = None;
     let mut drawn_look: Option<crate::controls::Look> = None;
     // The notice as last drawn: one changed with no frame coming is drawn over the last frame
@@ -1774,7 +1822,8 @@ unsafe fn run(
             let client = client_size(hwnd);
             let resized = !stretch && !no_fit && first_frame && client.0 > 0 && client.1 > 0 && client != size;
             let note = notice_of(hwnd);
-            if (!old_way && look != drawn_look) || resized || note != drawn_notice {
+            let chat = chat_of(hwnd);
+            if (!old_way && look != drawn_look) || resized || note != drawn_notice || chat != drawn_chat {
                 if let (Some(sc), Some(prev)) = (&swapchain, &last) {
                     if resized {
                         if let Err(e) = sc.ResizeBuffers(0, client.0, client.1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(swap_flags as i32)) {
@@ -1804,6 +1853,15 @@ unsafe fn run(
                                 let _ = n.draw_row(&back, size, text, false, *row, true);
                             }
                         }
+                        if !chat.is_empty() {
+                            let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+                            if chat_over.as_ref().is_none_or(|c| c.scale() != scale) {
+                                chat_over = crate::chatover::ChatOver::new(&pdevice, scale).map_err(|e| eprintln!("chat over: {e}")).ok();
+                            }
+                            if let Some(c) = chat_over.as_mut() {
+                                let _ = c.draw(&back, size, &chat);
+                            }
+                        }
                         if let (Some(l), Some(c)) = (look, controls.as_mut()) {
                             c.draw(&pcontext, &back, size, l);
                         }
@@ -1814,6 +1872,10 @@ unsafe fn run(
                             }
                             drawn_look = look;
                             drawn_notice = note;
+                            if drawn_chat.len() != chat.len() {
+                                eprintln!("video: chat over the picture, {} lines", chat.len());
+                            }
+                            drawn_chat = chat;
                         }
                     }
                 }
@@ -1983,6 +2045,16 @@ unsafe fn run(
                 }
             }
         }
+        let frame_chat = chat_of(hwnd);
+        if !frame_chat.is_empty() {
+            let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+            if chat_over.as_ref().is_none_or(|c| c.scale() != scale) {
+                chat_over = crate::chatover::ChatOver::new(&pdevice, scale).map_err(|e| eprintln!("chat over: {e}")).ok();
+            }
+            if let Some(c) = chat_over.as_mut() {
+                let _ = c.draw(&back, size, &frame_chat);
+            }
+        }
         let frame_look = controls_of(hwnd);
         if let Some(look) = frame_look {
             let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
@@ -2010,6 +2082,10 @@ unsafe fn run(
         }
         if hr != DXGI_ERROR_WAS_STILL_DRAWING {
             drawn_notice = frame_notice;
+            if drawn_chat.len() != frame_chat.len() {
+                eprintln!("video: chat over the picture, {} lines", frame_chat.len());
+            }
+            drawn_chat = frame_chat;
         }
         if hr != DXGI_ERROR_WAS_STILL_DRAWING && frame_look != drawn_look {
             if frame_look.is_some() {

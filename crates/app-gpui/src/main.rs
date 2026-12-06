@@ -17,6 +17,8 @@ mod join;
 mod room;
 mod testing;
 mod voice_ui;
+mod mylink;
+mod theater;
 mod game_ui;
 mod tray;
 mod autostart;
@@ -149,6 +151,11 @@ struct Shell {
     voice_menu: Option<voice_ui::VoiceMenu>,
     /// The menu of where the game we play is shown, at this point (`game_ui`).
     game_menu: Option<Point<Pixels>>,
+    /// "My connection" opened from the line under our name, at this point (mylink); what
+    /// it shows, read in the tick at most once a second.
+    link_menu: Option<Point<Pixels>>,
+    link_at: Option<std::time::Instant>,
+    my_link: core::MyLink,
     /// The tip of a voice member's connection icon under the pointer: its text and where the
     /// pointer is (drawn to the pointer's left, inside the side panel: a tooltip's usual place,
     /// to the right, is under the video window there).
@@ -169,6 +176,9 @@ struct Shell {
     layout: layout::Layout,
     /// Where we stream, sit in voice and watch (`refresh_activity`, each tick).
     act: layout::Activity,
+    /// When each of the open chat's messages first showed here (the chat over the stream:
+    /// `Shell::overlay_chat`).
+    over_seen: std::collections::HashMap<String, std::time::Instant>,
     /// Search over the messages (`search_ui`).
     search: search_ui::SearchPanel,
 }
@@ -228,7 +238,7 @@ impl Shell {
         let join = join::Join::new(window, cx);
         let chat = chat_ui::ChatPanel::new(window, cx);
         let search = search_ui::SearchPanel::new(window, cx);
-        let mut shell = Shell { core, notice_hold: Default::default(), snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, voice_menu: None, game_menu: None, link_tip: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), search };
+        let mut shell = Shell { core, notice_hold: Default::default(), snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, voice_menu: None, link_menu: None, link_at: None, my_link: Default::default(), game_menu: None, link_tip: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), over_seen: Default::default(), search };
         voice_ui::apply_settings(&shell.core);
         shell.keep_rooms();
         // Streams start with the sound as it was last left (muted stays muted after a restart).
@@ -349,6 +359,9 @@ impl Shell {
         let full = settings().get("chat.files_full").and_then(|v| v.as_bool()).unwrap_or(false);
         let (up, down) = core::chats::file_caps(self.snap.live.as_ref().map(|l| l.upload_mbit), !self.snap.watches.is_empty(), self.snap.voice.joined, room::settings_upload_limit(), full);
         core::chats::set_caps(up, down);
+        // The highlighted stream of several: a click on its picture; its sound at its volume.
+        self.sync_stage_focus();
+        self.refresh_link();
         // A video window that shows fewer frames than come: said over that video (under its
         // badge), not in a line over the videos that came and went and moved them (2026-12-04).
         // STREAMER_DEBUG_NOTICE_LINE: in the line, as before (the spoiled variant).
@@ -378,6 +391,8 @@ impl Shell {
                 None => notices,
             };
             core::video_notices(&self.core, &notices);
+            let (main, lines) = self.overlay_chat();
+            core::video_chat(&self.core, main, &lines);
         }
         if let Some(n) = self.snap.notice.clone() {
             let (kind, rest) = n.split_once(':').unwrap_or((n.as_str(), ""));
@@ -1291,6 +1306,8 @@ impl Render for Shell {
         let voice_menu = self.render_voice_menu(cx);
         let msg_menu = self.render_msg_menu(window, cx);
         let game_menu = self.render_game_menu(window, cx);
+        let link_menu = self.render_link_menu(window, cx);
+        let theater = self.theater_on();
         let lightbox = self.render_lightbox(cx);
         // A tip whose icon is gone (the member left, or the connection is up the usual way
         // now, or another room): no pointer leaves it, so it goes here.
@@ -1331,8 +1348,10 @@ impl Render for Shell {
             .text_color(rgb(color::text()))
             .bg(rgb(color::main()))
             .children(self.update_bar(cx))
-            .when(self.narrow(), |d| d.child(self.narrow_body(window, cx)))
-            .when(!self.narrow(), |d| d.child(
+            // Theater mode: the highlighted stream on the whole window, nothing else.
+            .when(theater, |d| d.child(self.theater_view(cx)))
+            .when(!theater && self.narrow(), |d| d.child(self.narrow_body(window, cx)))
+            .when(!theater && !self.narrow(), |d| d.child(
                 div()
                     .flex()
                     .flex_1()
@@ -1358,12 +1377,15 @@ impl Render for Shell {
                     })
                     // Search results in place of the people (on Home too).
                     .when(self.search.open && (self.chat.home || self.snap.connected) && !self.joining && core::chats::enabled(), |d| d.child(self.search_column(cx)))
-                    .when(!self.search.open && !self.chat.home && self.snap.connected && !self.joining && self.people_shown() && self.snap.direct.is_none() && core::chats::enabled(), |d| d.child(self.col_edge("people-edge", 1, cx)).child(self.people_column(cx))),
+                    // Stream-first with its history open: the chat in place of the people.
+                    .when(!self.search.open && self.stream_first() && self.layout.history, |d| d.child(self.col_edge("history-edge", 2, cx)).child(self.history_column(window, cx)))
+                    .when(!self.search.open && !self.chat.home && self.snap.connected && !self.joining && self.people_shown() && self.snap.direct.is_none() && core::chats::enabled() && !(self.stream_first() && self.layout.history), |d| d.child(self.col_edge("people-edge", 1, cx)).child(self.people_column(cx))),
             ))
             .children(menu)
             .children(voice_menu)
             .children(msg_menu)
             .children(game_menu)
+            .children(link_menu)
             .children(lightbox)
             .children(link_tip)
             .children(dialog)

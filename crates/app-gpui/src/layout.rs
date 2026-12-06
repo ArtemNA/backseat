@@ -24,6 +24,7 @@ const MINI_H: f32 = 260.;
 /// The side panel's and the people column's widths, at the least and at the most (px).
 pub const SIDE_W: (f32, f32) = (200., 380.);
 pub const PEOPLE_W: (f32, f32) = (180., 360.);
+pub const HISTORY_W: (f32, f32) = (260., 560.);
 
 pub struct Layout {
     /// The people column shows.
@@ -49,6 +50,26 @@ pub struct Layout {
     /// The side panel's and the people column's widths (px), as last dragged.
     pub side_w: f32,
     pub people_w: f32,
+    /// The stream-first layout's chat history column shows (else only the message box under the
+    /// streams), and its width (px).
+    pub history: bool,
+    pub history_w: f32,
+    /// How several watched streams share the stage: 0 by their number (2 side by side, 3 one
+    /// large and two small, 4 a 2x2 grid), 1 all in a row, 2 the highlighted one large, 3 a grid.
+    pub arrange: u8,
+    /// The watched stream picked last (its bar, or a click on its picture): highlighted, its
+    /// sound at its volume, the others' quieter.
+    pub focus: Option<u64>,
+    /// What was done on each watched picture, as last read (`sync_stage_focus`).
+    clicks: std::collections::HashMap<u64, core::VideoInput>,
+    /// Theater mode (T, or its button): the highlighted stream on the whole window.
+    pub theater: bool,
+    /// The mouse last moved over the theater's picture (its other streams show for a while).
+    pub stirred: Option<std::time::Instant>,
+    /// The stream the theater showed big at its last draw.
+    pub theater_main: Option<u64>,
+    /// The highlight and the watches it was last sent for.
+    focus_sent: Option<(Option<u64>, Vec<u64>)>,
     /// A drag of a column's edge: (which: 0 the side panel, 1 the people), pointer x at its
     /// start, the width then.
     col_drag: Option<(u8, f32, f32)>,
@@ -71,6 +92,15 @@ impl Default for Layout {
             side_w: s.get("layout.side_w").and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(240.).clamp(SIDE_W.0, SIDE_W.1),
             people_w: s.get("layout.people_w").and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(220.).clamp(PEOPLE_W.0, PEOPLE_W.1),
             col_drag: None,
+            history: s.get("layout.history").and_then(|v| v.as_bool()).unwrap_or(false),
+            history_w: s.get("layout.history_w").and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(340.).clamp(HISTORY_W.0, HISTORY_W.1),
+            arrange: s.get("layout.arrange").and_then(|v| v.as_u64()).map(|v| v.min(3) as u8).unwrap_or(0),
+            focus: None,
+            clicks: Default::default(),
+            focus_sent: None,
+            theater: false,
+            stirred: None,
+            theater_main: None,
         }
     }
 }
@@ -442,6 +472,8 @@ impl Shell {
                     div().id("live-time").truncate().text_xs().text_color(rgb(0xff9aa0)).child(format!("● {}", crate::room::clock(l.since_secs))).tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx)).into_any_element()
                 }
                 None if live => div().truncate().text_xs().text_color(rgb(0xff9aa0)).child("● LIVE").into_any_element(),
+                // In a room: how our connection stands (a click: everyone's, "My connection").
+                None if self.snap.connected => self.link_line(cx).into_any_element(),
                 None => div().truncate().text_xs().text_color(rgb(color::muted())).child(t("room.not_live")).into_any_element(),
             }))
             .child(icon_button("settings-btn", "icons/settings.svg", t("set.open"), color::bright()).on_click(cx.listener(|s, _, w, cx| s.open_settings(crate::dialogs::SetTab::General, w, cx))))
@@ -676,7 +708,7 @@ impl Shell {
                         s.tick(cx);
                     })))
             });
-            let body = crate::scroll_y(div().id("below").overflow_y_scroll().track_scroll(&self.room.below).child(div().px_4().py_4().flex().flex_col().gap_4().children(buttons).when_some(line, |d, (text, bg, fg)| d.child(div().p_3().rounded_md().bg(rgb(bg)).text_color(rgb(fg)).child(text))).child(self.live_panel(&l))), &self.room.below).flex_1().min_h_0();
+            let body = crate::scroll_y(div().id("below").overflow_y_scroll().track_scroll(&self.room.below).child(div().px_4().py_4().flex().flex_col().gap_4().children(buttons).when_some(line, |d, (text, bg, fg)| d.child(div().p_3().rounded_md().bg(rgb(bg)).text_color(rgb(fg)).child(text))).child(self.live_panel(&l, cx))), &self.room.below).flex_1().min_h_0();
             return div().flex_1().h_full().min_w_0().bg(rgb(color::main())).flex().flex_col().child(header).child(body).into_any_element();
         }
         // The stage's height: as dragged, but the chat keeps at least CHAT_MIN.
@@ -686,7 +718,9 @@ impl Shell {
         let folded = self.layout.stage_folded;
         // The chat folded: the streams take the height (not in a narrow window).
         // STREAMER_DEBUG_NO_CHAT_FOLD: never (the width gate's spoiled variant).
-        let chat_folded = self.layout.chat_folded && !watched.is_empty() && !narrow && !folded && std::env::var_os("STREAMER_DEBUG_NO_CHAT_FOLD").is_none();
+        let ye = self.stream_first();
+        let history = ye && self.layout.history;
+        let chat_folded = !ye && self.layout.chat_folded && !watched.is_empty() && !narrow && !folded && std::env::var_os("STREAMER_DEBUG_NO_CHAT_FOLD").is_none();
         let names = watched.iter().map(|p| p.name.clone()).collect::<Vec<_>>().join(", ");
         let fps = watched.first().and_then(|p| self.snap.watches.iter().find(|w| w.streamer == p.id)).map(|w| w.shown_fps);
         let stage = (!watched.is_empty()).then(|| {
@@ -721,6 +755,9 @@ impl Shell {
                     .child(div().text_color(rgb(color::muted())).child("▼"))
                     .on_click(cx.listener(|s, _, _, cx| s.fold_stage(false, cx)))
                     .into_any_element()
+            } else if ye {
+                // Stream-first: the streams take the middle, no edge to drag.
+                div().flex_1().min_h_0().flex().flex_col().child(self.stage(&watched, cx)).into_any_element()
             } else {
                 div()
                     .when(chat_folded, |d| d.flex_1().min_h_0())
@@ -758,8 +795,42 @@ impl Shell {
                     .into_any_element()
             }
         });
-        let also = self.also_live(&others, cx);
-        let chat = if chat_folded {
+        // Stream-first: who else is live shows in the side panel's list, not over the streams.
+        let also = self.also_live(&others, cx).filter(|_| !ye);
+        let chat = if ye {
+            if history {
+                // The chat is in its column on the right.
+                div().into_any_element()
+            } else {
+                let unread = chats::chat_unread_rooms().get(&self.snap.room).copied().unwrap_or(0);
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_end()
+                    .child(div().flex_1().min_w_0().child(self.chat_composer(window, cx)))
+                    .child(
+                        div()
+                            .id("history-open")
+                            .flex_none()
+                            .mr_4()
+                            .mb_4()
+                            .h(px(40.))
+                            .px_3()
+                            .rounded_lg()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .bg(rgb(color::input()))
+                            .text_color(rgb(color::text()))
+                            .hover(|s| s.bg(rgb(color::hover())).text_color(rgb(color::bright())))
+                            .child(format!("{} ▸", t("lay.history")))
+                            .when(unread > 0, |d| d.child(badge(unread)))
+                            .on_click(cx.listener(|s, _, _, cx| s.set_history(true, cx))),
+                    )
+                    .into_any_element()
+            }
+        } else if chat_folded {
             // One line at the bottom: what is new there; a click unfolds it.
             let unread = chats::chat_unread_rooms().get(&self.snap.room).copied().unwrap_or(0);
             div()
@@ -993,7 +1064,11 @@ impl Shell {
     /// The edge between two columns: dragged sideways to size the side panel (`which` 0) or
     /// the people column (1). The drag itself is followed over the whole window (`drag_col`).
     pub fn col_edge(&self, id: &'static str, which: u8, cx: &mut Context<Self>) -> Stateful<Div> {
-        let w = if which == 0 { self.layout.side_w } else { self.layout.people_w };
+        let w = match which {
+            0 => self.layout.side_w,
+            1 => self.layout.people_w,
+            _ => self.layout.history_w,
+        };
         let on = self.layout.col_drag.is_some_and(|d| d.0 == which);
         div()
             .id(id)
@@ -1022,10 +1097,10 @@ impl Shell {
             cx.notify();
             return false;
         }
-        if which == 0 {
-            self.layout.side_w = (w0 + x - x0).clamp(SIDE_W.0, SIDE_W.1);
-        } else {
-            self.layout.people_w = (w0 - (x - x0)).clamp(PEOPLE_W.0, PEOPLE_W.1);
+        match which {
+            0 => self.layout.side_w = (w0 + x - x0).clamp(SIDE_W.0, SIDE_W.1),
+            1 => self.layout.people_w = (w0 - (x - x0)).clamp(PEOPLE_W.0, PEOPLE_W.1),
+            _ => self.layout.history_w = (w0 - (x - x0)).clamp(HISTORY_W.0, HISTORY_W.1),
         }
         cx.notify();
         true
@@ -1033,9 +1108,158 @@ impl Shell {
 
     pub fn end_col_drag(&mut self) {
         if let Some((which, _, _)) = self.layout.col_drag.take() {
-            let (key, w) = if which == 0 { ("layout.side_w", self.layout.side_w) } else { ("layout.people_w", self.layout.people_w) };
+            let (key, w) = match which {
+                0 => ("layout.side_w", self.layout.side_w),
+                1 => ("layout.people_w", self.layout.people_w),
+                _ => ("layout.history_w", self.layout.history_w),
+            };
             set_setting(key, serde_json::Value::from(w as f64));
         }
+    }
+
+    /// The stream-first layout (Є, 2026-12-06): streams watched here fill the middle, under them
+    /// only the message box and "Chat history"; the history opens as a column on the right.
+    /// A wide or medium window in a room, not on Home, the studio or a folded stage.
+    /// STREAMER_DEBUG_OLD_LAYOUT: never (the chat under the stage, as before).
+    pub fn stream_first(&self) -> bool {
+        let me = self.snap.me;
+        !self.narrow()
+            && !self.chat.home
+            && self.snap.connected
+            && !(self.layout.studio && self.snap.live.is_some())
+            && !self.layout.stage_folded
+            && core::chats::enabled()
+            && self.snap.peers.iter().any(|p| p.streaming && p.id != me && p.watching)
+            && std::env::var_os("STREAMER_DEBUG_OLD_LAYOUT").is_none()
+    }
+
+    /// The chat over the main stream (the stream-first layout with its history closed): the
+    /// room's messages that came in the last `OVER_SECS`, three at most, oldest first, and the
+    /// streamer whose video shows them (the first watched). Timed by when each showed here, not
+    /// by its author's clock; ones written over two minutes ago (history loaded) never show.
+    /// From the chat as it is: no lock or wait here. STREAMER_DEBUG_NO_CHAT_OVER: none.
+    pub fn overlay_chat(&mut self) -> (Option<u64>, Vec<(String, String)>) {
+        const OVER_SECS: u64 = 10;
+        let now = std::time::Instant::now();
+        let room = chat::room_conv(&self.chat.room);
+        let shown = self.stream_first() && !self.layout.history && self.chat.current() == room && std::env::var_os("STREAMER_DEBUG_NO_CHAT_OVER").is_none();
+        for m in &self.chat.msgs {
+            self.over_seen.entry(m.id.clone()).or_insert(now);
+        }
+        let ids: std::collections::HashSet<&str> = self.chat.msgs.iter().map(|m| m.id.as_str()).collect();
+        self.over_seen.retain(|id, _| ids.contains(id.as_str()));
+        if !shown {
+            return (None, vec![]);
+        }
+        let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+        let mut lines: Vec<(String, String)> = self
+            .chat
+            .msgs
+            .iter()
+            .rev()
+            .filter(|m| self.over_seen.get(&m.id).is_some_and(|t| now.duration_since(*t).as_secs() < OVER_SECS) && (now_ms - m.ts).abs() < 120_000)
+            .take(3)
+            .map(|m| {
+                let text = if m.text.trim().is_empty() { m.files.iter().map(|f| f.name.clone()).collect::<Vec<_>>().join(", ") } else { m.text.clone() };
+                (m.name.clone(), text)
+            })
+            .collect();
+        lines.reverse();
+        let main = self.stage_focus();
+        (main, lines)
+    }
+
+    /// The watched stream highlighted on the stage: the one picked last while still watched,
+    /// else the first.
+    pub fn stage_focus(&self) -> Option<u64> {
+        let me = self.snap.me;
+        let watched = || self.snap.peers.iter().filter(|p| p.streaming && p.id != me && p.watching);
+        self.layout.focus.filter(|f| watched().any(|p| p.id == *f)).or_else(|| watched().next().map(|p| p.id))
+    }
+
+    /// Picks the highlighted stream (a bar's click; a click on a picture comes through
+    /// `sync_stage_focus`).
+    pub fn set_stage_focus(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.layout.focus != Some(id) {
+            self.layout.focus = Some(id);
+            self.sync_stage_focus();
+            cx.notify();
+        }
+    }
+
+    /// Each tick: a click on a watched picture highlights that stream; the highlighted one's
+    /// sound at its volume, the others' quieter. Sent only on a change (of the highlight or
+    /// of the watches: a new watch starts at its full volume).
+    pub fn sync_stage_focus(&mut self) {
+        let input = core::video_input(&self.core);
+        for i in &input {
+            let Some(seen) = self.layout.clicks.insert(i.streamer, *i) else { continue };
+            if seen.clicks < i.clicks {
+                self.layout.focus = Some(i.streamer);
+            }
+            if seen.moves < i.moves {
+                self.layout.stirred = Some(std::time::Instant::now());
+            }
+            // T in a video: theater mode on or off, as T in the app.
+            if seen.theater_keys < i.theater_keys {
+                self.layout.theater = !self.layout.theater;
+                if std::env::var_os("STREAMER_APP_TEST_GPUI").is_some() {
+                    eprintln!("theater: {} (T in a video)", if self.layout.theater { "on" } else { "off" });
+                }
+                self.layout.stirred = Some(std::time::Instant::now());
+            }
+        }
+        self.layout.clicks.retain(|id, _| input.iter().any(|w| w.streamer == *id));
+        let focus = self.stage_focus();
+        let mut ids: Vec<u64> = input.iter().map(|w| w.streamer).collect();
+        ids.sort_unstable();
+        let key = (focus, ids);
+        if self.layout.focus_sent.as_ref() != Some(&key) {
+            core::stage_focus(&self.core, focus);
+            if std::env::var_os("STREAMER_APP_TEST_GPUI").is_some() {
+                eprintln!("stage: highlighted {:?} of {:?}", key.0, key.1);
+            }
+            self.layout.focus_sent = Some(key);
+        }
+    }
+
+    /// Sets how several watched streams share the stage (kept in the settings).
+    pub fn set_arrange(&mut self, a: u8, cx: &mut Context<Self>) {
+        self.layout.arrange = a;
+        set_setting("layout.arrange", serde_json::Value::from(a));
+        cx.notify();
+    }
+
+    pub fn set_history(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.layout.history = on;
+        set_setting("layout.history", serde_json::Value::Bool(on));
+        cx.notify();
+    }
+
+    /// The chat history column of the stream-first layout: its title with "Hide", the chat.
+    pub fn history_column(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let body = self.chat_body(window, cx);
+        div()
+            .id("history")
+            .w(px(self.layout.history_w))
+            .h_full()
+            .flex_none()
+            .bg(rgb(color::side()))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h_12()
+                    .flex_none()
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(rgb(color::line()))
+                    .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(format!("# {}", t("chat.room"))))
+                    .child(fold_button("history-hide", format!("◂ {}", t("lay.history_hide")), cx).on_click(cx.listener(|s, _, _, cx| s.set_history(false, cx)))),
+            )
+            .child(body)
     }
 
     fn end_drag(&mut self) {

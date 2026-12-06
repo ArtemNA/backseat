@@ -62,6 +62,8 @@ pub struct Room {
     /// Our own stream's small picture, while the window is in front (`sync_preview`).
     pub preview: Option<std::sync::Arc<RenderImage>>,
     pub preview_on: bool,
+    /// The preview shown big (a click on it), from a larger picture (core::set_preview_big).
+    pub preview_big: bool,
 }
 
 fn mbit(kbit: u32) -> String {
@@ -257,7 +259,7 @@ impl Shell {
         let list_open = gpui_kit::component::GlobalState::is_in_deferred_context(cx) && std::env::var_os("STREAMER_DEBUG_LISTS_UNDER_VIDEO").is_none();
         // Our own popups too (a member's volume, a room's menu): drawn in the main window,
         // under the video windows as the lists were.
-        let menu_open = (self.voice_menu.is_some() || self.room_menu.is_some()) && std::env::var_os("STREAMER_DEBUG_LISTS_UNDER_VIDEO").is_none();
+        let menu_open = (self.voice_menu.is_some() || self.room_menu.is_some() || self.link_menu.is_some()) && std::env::var_os("STREAMER_DEBUG_LISTS_UNDER_VIDEO").is_none();
         // And while the middle shows no stage (Home, the studio, a folded stage).
         let hide = self.join_shown() || self.dialog_open() || list_open || menu_open || self.chat.picking || self.chat.lightbox.is_some() || (core::chats::enabled() && self.stage_hidden());
         let session = self.core.session.lock().unwrap().clone();
@@ -333,7 +335,7 @@ impl Shell {
                     card().flex().items_center().gap_2p5().pl_2().pr_2p5().py_2().child(crate::avatar(&p.name)).child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(p.name.clone())).child(Button::new(SharedString::from(format!("watch-{id}"))).cursor_pointer().primary().small().label(t("card.watch")).on_click(cx.listener(move |s, _, _, cx| s.watch_stream(id, cx))))
                 }))))
             })
-            .when_some(live.clone(), |d, l| d.child(self.live_panel(&l)))
+            .when_some(live.clone(), |d, l| d.child(self.live_panel(&l, cx)))
             .when(watched.is_empty() && others.is_empty() && live.is_none(), |d| d.child(div().py_10().flex().justify_center().text_color(rgb(color::muted())).child(t("room.none"))))
             // The spoiled variant for the watch gate's scroll check.
             .when(std::env::var_os("STREAMER_DEBUG_TALL_BELOW").is_some(), |d| d.child(div().flex_none().h(px(600.))));
@@ -380,21 +382,93 @@ impl Shell {
         row.children(chat_btn)
     }
 
-    /// Watched streams side by side: one, two in a row, or a 2×2 grid.
+    /// Watched streams on the stage. Several: by their number (2 side by side, 3 the
+    /// highlighted one large and two small, 4 a 2×2 grid) or as picked over them (all in a
+    /// row, the highlighted one large, a grid). The highlighted one is framed; its sound at
+    /// its volume, the others' quieter (`Shell::sync_stage_focus`).
     pub(crate) fn stage(&self, watched: &[PeerView], cx: &mut Context<Self>) -> impl IntoElement {
-        let tiles: Vec<AnyElement> = watched.iter().map(|p| self.tile(p, cx).into_any_element()).collect();
-        let mut rows: Vec<Vec<AnyElement>> = vec![];
-        let per_row = if tiles.len() == 1 { 1 } else { 2 };
-        for t in tiles {
-            if rows.last().is_none_or(|r| r.len() == per_row) {
-                rows.push(vec![]);
+        let n = watched.len();
+        let focus = self.stage_focus();
+        // 1 all in a row, 2 the highlighted one large, 3 a grid.
+        // STREAMER_DEBUG_STAGE_ROWS: rows of two whatever is picked, as before (the spoiled variant).
+        let arrange = match self.layout.arrange {
+            _ if std::env::var_os("STREAMER_DEBUG_STAGE_ROWS").is_some() => 3,
+            0 => match n {
+                0..=2 => 1,
+                3 => 2,
+                _ => 3,
+            },
+            a => a,
+        };
+        let framed = n > 1;
+        // Each tile's width (from the middle's width at the last draw): a narrow one gets a
+        // short bar (name, sound, stop), the lists and the rest would be cut off.
+        let room = (self.room.center.get().1 - 32.).max(0.);
+        let width = |big: bool| match arrange {
+            2 if n > 1 => (room - 12.) * if big { 0.75 } else { 0.25 },
+            1 => (room - 12. * (n as f32 - 1.)) / n.max(1) as f32,
+            _ if n > 1 => (room - 12.) / 2.,
+            _ => room,
+        };
+        let mut tiles: Vec<(u64, AnyElement)> = watched
+            .iter()
+            .map(|p| {
+                let on = Some(p.id) == focus;
+                (p.id, self.tile(p, framed && on, width(on) < 520., cx).into_any_element())
+            })
+            .collect();
+        let body = if arrange == 2 && n > 1 {
+            // The highlighted one first and large; the others in a column at its right.
+            let at = tiles.iter().position(|(id, _)| Some(*id) == focus).unwrap_or(0);
+            let (_, big) = tiles.remove(at);
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .gap_3()
+                .child(div().flex_grow(3.).flex_shrink(1.).flex_basis(px(0.)).min_w_0().flex().child(big))
+                .child(div().flex_grow(1.).flex_shrink(1.).flex_basis(px(0.)).min_w_0().flex().flex_col().gap_3().children(tiles.into_iter().map(|(_, t)| div().flex_1().min_h_0().flex().child(t))))
+        } else {
+            let per_row = if arrange == 1 { n.max(1) } else if n == 1 { 1 } else { 2 };
+            let mut rows: Vec<Vec<AnyElement>> = vec![];
+            for (_, t) in tiles {
+                if rows.last().is_none_or(|r| r.len() == per_row) {
+                    rows.push(vec![]);
+                }
+                rows.last_mut().unwrap().push(t);
             }
-            rows.last_mut().unwrap().push(t);
-        }
-        div().flex_1().min_h_0().px_4().pt_4().pb_2().flex().flex_col().gap_3().children(rows.into_iter().map(|r| div().flex_1().min_h_0().flex().gap_3().children(r)))
+            div().flex_1().min_h_0().flex().flex_col().gap_3().children(rows.into_iter().map(|r| div().flex_1().min_h_0().flex().gap_3().children(r)))
+        };
+        // How they share it: over the stage, only with several.
+        let picker = (n > 1).then(|| {
+            let opt = |a: u8, key: &'static str| {
+                let on = self.layout.arrange == a;
+                div()
+                    .id(SharedString::from(format!("arrange-{a}")))
+                    .px_2()
+                    .py(px(3.))
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(if on { color::bright() } else { color::muted() }))
+                    .when(on, |d| d.bg(rgb(color::input())))
+                    .hover(|d| d.text_color(rgb(color::bright())))
+                    .child(t(key))
+                    .on_click(cx.listener(move |s, _, _, cx| s.set_arrange(a, cx)))
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1())
+                .child(small_text(t("stage.arrange")))
+                .child(div().flex().gap(px(2.)).p(px(2.)).rounded_md().bg(rgb(color::side())).child(opt(0, "stage.auto")).child(opt(1, "stage.row")).child(opt(2, "stage.big")).child(opt(3, "stage.grid")))
+        });
+        div().flex_1().min_h_0().px_4().pt_4().pb_2().flex().flex_col().gap_2().children(picker).child(body)
     }
 
-    fn tile(&self, p: &PeerView, cx: &mut Context<Self>) -> impl IntoElement {
+    fn tile(&self, p: &PeerView, highlighted: bool, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let id = p.id;
         let w: WatchStats = self.snap.watches.iter().find(|w| w.streamer == id).cloned().unwrap_or_default();
         let core = self.core.clone();
@@ -436,12 +510,17 @@ impl Shell {
             })
         };
         card()
+            .id(SharedString::from(format!("tile-{id}")))
             .flex_1()
             .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
             .overflow_hidden()
+            // The highlighted one of several: framed (its sound at its volume). A click on its
+            // bar picks it; a click on its picture comes from the video window.
+            .when(highlighted, |d| d.border_2().border_color(rgb(color::accent())))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |s, _, _, cx| s.set_stage_focus(id, cx)))
             .child(
                 div()
                     .flex_1()
@@ -472,15 +551,25 @@ impl Shell {
                     .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(p.name.clone()))
                     .children(crate::link_badge(format!("watch-link-{id}"), w.link))
                     .child(div().flex_1().min_w_0().truncate().text_xs().whitespace_nowrap().text_color(rgb(if throttled { 0xf0b232 } else { color::muted() })).child(stat))
-                    .when_some(tile, |d, t| d.child(div().id(SharedString::from(format!("bar-mode-{id}"))).flex_shrink(1.).min_w(px(96.)).w(px(140.)).cursor_pointer().child(Select::new(&t.mode).small())).child(div().flex_shrink(1.).min_w(px(84.)).w(px(110.)).cursor_pointer().child(Select::new(&t.kbit).small())))
+                    .when_some(tile.filter(|_| !compact), |d, t| d.child(div().id(SharedString::from(format!("bar-mode-{id}"))).flex_shrink(1.).min_w(px(96.)).w(px(140.)).cursor_pointer().child(Select::new(&t.mode).small())).child(div().flex_shrink(1.).min_w(px(84.)).w(px(110.)).cursor_pointer().child(Select::new(&t.kbit).small())))
                     .child(Button::new(SharedString::from(format!("mute-{id}"))).cursor_pointer().small().icon(Icon::default().path(if w.muted { "icons/volume-x.svg" } else { "icons/volume-2.svg" })).tooltip(t(if w.muted { "tile.unmute" } else { "tile.mute" })).on_click(cx.listener(move |s, _, _, cx| {
                         let _ = core::set_muted(&s.core, id, !w.muted);
                         s.tick(cx);
                     })))
-                    .child(Button::new(SharedString::from(format!("stats-{id}"))).cursor_pointer().small().icon(Icon::default().path("icons/activity.svg")).tooltip(t("tile.stats")).when(w.overlay, |b| b.primary()).on_click(act(if w.overlay { "no_overlay" } else { "overlay" })))
+                    .when(!compact, |d| d.child(Button::new(SharedString::from(format!("stats-{id}"))).cursor_pointer().small().icon(Icon::default().path("icons/activity.svg")).tooltip(t("tile.stats")).when(w.overlay, |b| b.primary()).on_click(act(if w.overlay { "no_overlay" } else { "overlay" })))
                     .child(Button::new(SharedString::from(format!("pop-{id}"))).cursor_pointer().small().icon(Icon::default().path(if w.embedded { "icons/square-arrow-out-up-right.svg" } else { "icons/picture-in-picture.svg" })).tooltip(t(if w.embedded { "tile.popout" } else { "tile.popin" })).on_click(act(if w.embedded { "pop_out" } else { "pop_in" })))
-                    .child(Button::new(SharedString::from(format!("fs-{id}"))).cursor_pointer().small().icon(Icon::default().path("icons/maximize.svg")).tooltip(t("tile.fullscreen")).on_click(act("toggle_fullscreen")))
-                    .child(Button::new(SharedString::from(format!("stop-{id}"))).cursor_pointer().danger().small().label(t("card.stop")).on_click(cx.listener(move |s, _, _, cx| s.stop_watch(id, cx)))),
+                    .child(Button::new(SharedString::from(format!("fs-{id}"))).cursor_pointer().small().icon(Icon::default().path("icons/maximize.svg")).tooltip(t("tile.fullscreen")).on_click(act("toggle_fullscreen"))))
+                    // Theater mode with this stream.
+                    .when(!compact, |d| d.child(Button::new(SharedString::from(format!("theater-{id}"))).cursor_pointer().small().icon(Icon::default().path("icons/tv-minimal-play.svg")).tooltip(t("theater.enter")).on_click(cx.listener(move |s, _, _, cx| {
+                        s.set_stage_focus(id, cx);
+                        s.set_theater(true, cx);
+                    }))))
+                    // Narrow: the stop as an icon.
+                    .map(|d| {
+                        let stop = Button::new(SharedString::from(format!("stop-{id}"))).cursor_pointer().danger().small();
+                        let stop = if compact { stop.icon(Icon::default().path("icons/close.svg")).tooltip(t("card.stop")) } else { stop.label(t("card.stop")) };
+                        d.child(stop.on_click(cx.listener(move |s, _, _, cx| s.stop_watch(id, cx))))
+                    }),
             )
     }
 
@@ -509,21 +598,63 @@ impl Shell {
             return;
         }
         // Every time: a stream started again has a new host with its preview off.
+        // Tests: STREAMER_APP_TEST_PREVIEW_BIG opens the studio with the preview big once live.
+        if std::env::var_os("STREAMER_APP_TEST_PREVIEW_BIG").is_some() && !self.room.preview_big {
+            self.layout.studio = true;
+            self.room.preview_big = true;
+        }
         core::set_preview(&self.core, true);
+        // STREAMER_DEBUG_PREVIEW_NO_BIG: the picture stays small (the spoiled variant).
+        core::set_preview_big(&self.core, self.room.preview_big && std::env::var_os("STREAMER_DEBUG_PREVIEW_NO_BIG").is_none());
         if let Some((w, h, px)) = core::preview_frame(&self.core) {
             if let Some(buf) = image::RgbaImage::from_raw(w, h, px) {
                 let new = std::sync::Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
+                let size = self.room.preview.as_ref().map(|i| i.size(0));
+                if std::env::var_os("STREAMER_DEBUG_PREVIEW_LOG").is_some() && size.is_none_or(|s| (s.width.0 as u32, s.height.0 as u32) != (w, h)) {
+                    eprintln!("preview: {} picture {w}x{h}", if size.is_none() { "first" } else { "new size:" });
+                }
                 if let Some(old) = self.room.preview.replace(new) {
                     cx.drop_image(old, Some(window));
-                } else if std::env::var_os("STREAMER_DEBUG_PREVIEW_LOG").is_some() {
-                    eprintln!("preview: first picture {w}x{h}");
                 }
                 cx.notify();
             }
         }
     }
 
-    pub(crate) fn live_panel(&self, l: &LiveStats) -> impl IntoElement {
+    /// Our stream's preview big (a click on the small one) or small again.
+    pub fn set_preview_big(&mut self, big: bool, cx: &mut Context<Self>) {
+        self.room.preview_big = big;
+        core::set_preview_big(&self.core, big);
+        cx.notify();
+    }
+
+    /// Our stream's preview big: across the studio, 16:9, with "Smaller" and "Full screen" (the
+    /// app's window; the preview grows with it).
+    fn big_preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let w = (self.room.center.get().1 - 32.).max(320.);
+        let h = (w * 9. / 16.).min(720.);
+        card()
+            .p(px(8.))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(small_text(t("live.preview"))))
+                    .child(Button::new("preview-fullscreen").cursor_pointer().small().icon(Icon::default().path("icons/maximize.svg")).tooltip(t("tile.fullscreen")).on_click(cx.listener(|_, _, w, _| w.toggle_fullscreen())))
+                    .child(Button::new("preview-small").cursor_pointer().small().label(t("live.preview_small")).on_click(cx.listener(|s, _, _, cx| s.set_preview_big(false, cx)))),
+            )
+            .child(div().w_full().h(px(h)).rounded_md().bg(rgb(0x000000)).overflow_hidden().flex().items_center().justify_center().map(|d| match &self.room.preview {
+                Some(i) => d.child(img(i.clone()).w_full().h_full().object_fit(ObjectFit::Contain)),
+                None => d.child(div().px_3().text_sm().text_center().text_color(rgb(color::muted())).child(t("live.preview_paused"))),
+            }))
+    }
+
+    pub(crate) fn live_panel(&self, l: &LiveStats, cx: &mut Context<Self>) -> impl IntoElement {
+        let big = self.room.preview_big;
         let active: Vec<_> = l.layers.iter().filter(|x| !x.parked).collect();
         let fps = active.iter().map(|x| x.fps).fold(0.0, f64::max).round();
         let limit = settings_upload_limit();
@@ -552,13 +683,14 @@ impl Shell {
             .flex_col()
             .gap_4()
             .child(canvas(move |b, _, _| edge2.set((edge2.get().0, f32::from(b.right()))), |_, _, _, _| {}).absolute().inset_0())
+            .when(big, |d| d.child(self.big_preview(cx)))
             .child(
                 div()
                     .flex()
                     .when(wrap, |d| d.flex_wrap())
                     .gap_3()
                     .child(
-                        card().flex_none().p(px(8.)).flex().flex_col().gap_1p5().child(small_text(t("live.preview"))).child(
+                        card().id("preview-card").flex_none().p(px(8.)).flex().flex_col().gap_1p5().cursor_pointer().when(big, |d| d.hidden()).tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t("live.preview_big")).build(w, cx)).on_click(cx.listener(|s, _, _, cx| s.set_preview_big(true, cx))).child(small_text(t("live.preview"))).child(
                             div().w(px(224.)).h(px(126.)).rounded_md().bg(rgb(0x000000)).overflow_hidden().flex().items_center().justify_center().map(|d| match &self.room.preview {
                                 Some(i) => d.child(img(i.clone()).w_full().h_full().object_fit(ObjectFit::Contain)),
                                 None => d.child(div().px_3().text_xs().text_center().text_color(rgb(color::muted())).child(t("live.preview_paused"))),

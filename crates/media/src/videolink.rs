@@ -52,6 +52,8 @@ pub enum ToVideo {
     BadgeInfo { text: String, ok: bool },
     /// A notice over the video under the badge (`present::Window::set_notice`); empty: none.
     Notice { text: String },
+    /// The room's newest messages over the video (name, text), oldest first; empty: none.
+    Chat { lines: Vec<(String, String)> },
     Status { text: String },
     PlaceAgain,
     /// The stream's sound as the app has it, for the video window's own controls.
@@ -95,6 +97,14 @@ pub enum FromVideo {
         size: Option<(u32, u32)>,
         /// Turns of the presentation loop so far: stands still when it hangs.
         loops: u64,
+        /// Clicks on the picture since the last report (the app highlights that stream).
+        #[serde(default)]
+        clicks: u64,
+        /// Mouse moves over the picture, and T pressed in it (theater mode), since the last report.
+        #[serde(default)]
+        moves: u64,
+        #[serde(default)]
+        theater_keys: u64,
     },
     /// The video window's own sound controls were used.
     Audio { muted: Option<bool>, volume: Option<f32> },
@@ -288,7 +298,7 @@ mod tests {
         }
         assert_eq!(got_f, frames);
         assert_eq!(got_c, cmds);
-        let rep = FromVideo::Report { state: WindowStateMsg { embedded: true, alive: true, ..Default::default() }, closed: false, frames: 3, intervals: vec![1, 2], latencies: vec![9], presented: 3, skipped: 0, still_drawing: 0, pulled: 3, max_present_us: 10, max_lock_us: 2, size: Some((1920, 1080)), loops: 77 };
+        let rep = FromVideo::Report { state: WindowStateMsg { embedded: true, alive: true, ..Default::default() }, closed: false, frames: 3, intervals: vec![1, 2], latencies: vec![9], presented: 3, skipped: 0, still_drawing: 0, pulled: 3, max_present_us: 10, max_lock_us: 2, size: Some((1920, 1080)), loops: 77, clicks: 1, moves: 2, theater_keys: 1 };
         let mut b = Vec::new();
         write_json(&mut b, &rep).unwrap();
         assert!(matches!(read::<FromVideo>(&mut b.as_slice()).unwrap(), Some(Msg::Json(x)) if x == rep));

@@ -721,6 +721,67 @@ pub fn peer_latency(app: &App, id: u64) -> Option<media::voice::PeerLatency> {
     voice_session(app).and_then(|s| s.voice()).and_then(|v| v.peer_latency(id))
 }
 
+/// One person in "My connection": how late their voice reaches us (ms, None before it is
+/// known), what of it waits before our mixer (their network held it), and the way.
+#[derive(Clone, Debug)]
+pub struct LinkPeer {
+    pub id: u64,
+    pub name: String,
+    pub voice_ms: Option<f64>,
+    pub held_ms: f64,
+    /// "direct", "punched", "connecting", "punching".
+    pub path: &'static str,
+}
+
+/// "My connection": everyone in voice with us, what we send and get, the server's round trip.
+#[derive(Clone, Debug, Default)]
+pub struct MyLink {
+    pub peers: Vec<LinkPeer>,
+    /// Live: what we send now (Mbit/s).
+    pub up_mbit: Option<f64>,
+    /// What our watches bring (Mbit/s).
+    pub down_mbit: f64,
+    pub server_ms: Option<u64>,
+}
+
+impl MyLink {
+    /// All is well: everyone's voice within 300 ms and no watch losing or standing.
+    pub fn good(&self, watches: &[sampler::WatchStats]) -> bool {
+        self.peers.iter().all(|p| p.voice_ms.is_none_or(|v| v < 300.0)) && watches.iter().all(|w| w.loss_pct < 2.0 && w.stalls_min == 0)
+    }
+}
+
+/// Reads "My connection" (short locks: the sessions', the voice's latency table).
+pub fn my_link(app: &App, watches: &[sampler::WatchStats]) -> MyLink {
+    let mut l = MyLink { down_mbit: watches.iter().map(|w| w.mbit).sum(), ..Default::default() };
+    l.up_mbit = app.sampler.live().map(|x| x.upload_mbit);
+    l.server_ms = app.session.lock().unwrap().clone().and_then(|s| s.server_rtt_ms());
+    let Some(s) = voice_session(app) else { return l };
+    let Some(v) = s.voice() else { return l };
+    let names: std::collections::HashMap<u64, String> = s.peers().into_iter().map(|p| (p.id, p.name)).collect();
+    let view = voice_view(app);
+    for id in view.members.iter().copied().filter(|id| *id != s.id) {
+        let lat = v.peer_latency(id);
+        let path = if view.connecting.contains(&id) {
+            "connecting"
+        } else if view.punching.contains(&id) {
+            "punching"
+        } else if view.punched.contains(&id) {
+            "punched"
+        } else {
+            "direct"
+        };
+        l.peers.push(LinkPeer {
+            id,
+            name: names.get(&id).cloned().unwrap_or_default(),
+            voice_ms: lat.filter(|x| x.theirs.is_some() && x.network.is_some()).map(|x| x.total()),
+            held_ms: lat.map(|x| x.buffer).unwrap_or(0.0),
+            path,
+        });
+    }
+    l
+}
+
 pub fn peer_muted(app: &App, id: u64) -> bool {
     voice_session(app).and_then(|s| s.voice()).is_some_and(|v| v.peer_muted(id))
 }
@@ -1939,6 +2000,56 @@ pub fn video_notices(app: &App, notices: &[(u64, String)]) {
     }
 }
 
+/// The room's newest messages over the watched video of `main` (the stream-first layout); the
+/// others', and those of watches kept in background rooms, cleared. Only a change is sent.
+pub fn video_chat(app: &App, main: Option<u64>, lines: &[(String, String)]) {
+    let background: Vec<Arc<Session>> = app.background.lock().unwrap().iter().map(|(_, s)| s.clone()).collect();
+    for w in background.iter().flat_map(|s| s.watching()) {
+        if let Some(win) = &w.viewer.window {
+            win.set_chat(&[]);
+        }
+    }
+    let Some(s) = app.session.lock().unwrap().clone() else { return };
+    for w in s.watching() {
+        if let Some(win) = &w.viewer.window {
+            win.set_chat(if Some(w.streamer) == main { lines } else { &[] });
+        }
+    }
+}
+
+/// The highlighted one of several watched streams plays at its volume, the others quieter
+/// (`Viewer::set_ducked`); one watch, or none highlighted: all at their volume.
+/// STREAMER_DEBUG_NO_DUCK: never quieter (the spoiled variant).
+pub fn stage_focus(app: &App, focus: Option<u64>) {
+    let Some(s) = app.session.lock().unwrap().clone() else { return };
+    let watching = s.watching();
+    let many = watching.len() > 1 && std::env::var_os("STREAMER_DEBUG_NO_DUCK").is_none();
+    for w in &watching {
+        w.viewer.set_ducked(many && focus.is_some_and(|f| f != w.streamer));
+    }
+}
+
+/// What was done on each watched picture so far: clicks (the app highlights the stream
+/// clicked last), mouse moves and presses of T (its theater mode).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VideoInput {
+    pub streamer: u64,
+    pub clicks: u64,
+    pub moves: u64,
+    pub theater_keys: u64,
+}
+
+pub fn video_input(app: &App) -> Vec<VideoInput> {
+    let Some(s) = app.session.lock().unwrap().clone() else { return vec![] };
+    s.watching()
+        .iter()
+        .map(|w| {
+            let (moves, theater_keys) = w.viewer.moves_and_keys();
+            VideoInput { streamer: w.streamer, clicks: w.viewer.clicks(), moves, theater_keys }
+        })
+        .collect()
+}
+
 /// Hides all video inside the main window while a dialog is open over it.
 pub fn videos_hidden(app: &App, hidden: bool) {
     let Some(s) = app.session.lock().unwrap().clone() else { return };
@@ -2154,6 +2265,14 @@ pub fn set_preview(app: &App, on: bool) {
         if let Err(e) = h.set_preview(on) {
             eprintln!("preview: {e}");
         }
+    }
+}
+
+/// Our stream's preview shown big (960x540) or small (`Host::set_preview_big`).
+pub fn set_preview_big(app: &App, big: bool) {
+    let s = app.session.lock().unwrap().clone();
+    if let Some(h) = s.and_then(|s| s.host()) {
+        h.set_preview_big(big);
     }
 }
 

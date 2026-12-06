@@ -17,6 +17,8 @@ pub struct HostClock {
     offset_ns: Arc<AtomicI64>,
     best_rtt_ns: Arc<AtomicU64>,
     samples: Arc<Mutex<VecDeque<(u64, i64)>>>,
+    /// The latest round trip of a ping through the signaling server (u64::MAX: none yet).
+    server_rtt_ns: Arc<AtomicU64>,
 }
 
 impl Default for HostClock {
@@ -26,6 +28,7 @@ impl Default for HostClock {
             offset_ns: Arc::new(AtomicI64::new(0)),
             best_rtt_ns: Arc::new(AtomicU64::new(u64::MAX)),
             samples: Arc::default(),
+            server_rtt_ns: Arc::new(AtomicU64::new(u64::MAX)),
         }
     }
 }
@@ -64,6 +67,18 @@ impl HostClock {
     /// The latest round trip of the ping (through the signaling path, not the media one).
     pub fn last_rtt_ns(&self) -> Option<u64> {
         self.samples.lock().unwrap().back().map(|s| s.0)
+    }
+
+    pub fn note_server_rtt(&self, rtt: u64) {
+        self.server_rtt_ns.store(rtt, Ordering::Relaxed);
+    }
+
+    /// The latest round trip through the signaling server.
+    pub fn server_rtt_ns(&self) -> Option<u64> {
+        match self.server_rtt_ns.load(Ordering::Relaxed) {
+            u64::MAX => None,
+            v => Some(v),
+        }
     }
 
     pub fn best_rtt_ns(&self) -> Option<u64> {

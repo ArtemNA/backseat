@@ -88,12 +88,20 @@ impl SourceLost {
 struct Preview {
     sink: gst_app::AppSink,
     on: Arc<AtomicBool>,
+    /// Its size and rate (Host::set_preview_big).
+    size: gst::Element,
+    rate: gst::Element,
+    big: AtomicBool,
 }
 
 /// The preview's size (the picture keeps its shape inside, with black bars) and rate.
 pub const PREVIEW_W: u32 = 320;
 pub const PREVIEW_H: u32 = 180;
 const PREVIEW_FPS: u32 = 5;
+/// The preview shown big (`Host::set_preview_big`).
+const PREVIEW_BIG_W: u32 = 960;
+const PREVIEW_BIG_H: u32 = 540;
+const PREVIEW_BIG_FPS: u32 = 15;
 
 /// One encoder at one quality, fed from the shared capture.
 struct Layer {
@@ -1334,6 +1342,22 @@ impl Host {
         Ok(())
     }
 
+    /// The preview large (shown big in the app: 960x540, 15 a second) or small again. Only a
+    /// change renegotiates its size.
+    pub fn set_preview_big(&self, big: bool) {
+        let p = self.preview.lock().unwrap();
+        let Some(p) = p.as_ref() else { return };
+        if p.big.swap(big, Ordering::SeqCst) == big {
+            return;
+        }
+        let (w, h, fps) = if big { (PREVIEW_BIG_W, PREVIEW_BIG_H, PREVIEW_BIG_FPS) } else { (PREVIEW_W, PREVIEW_H, PREVIEW_FPS) };
+        if let Ok(c) = format!("video/x-raw(memory:D3D11Memory),format=BGRA,width={w},height={h}").parse::<gst::Caps>() {
+            p.size.set_property("caps", c);
+        }
+        p.rate.set_property("max-rate", fps as i32);
+        eprintln!("host: preview {w}x{h} at {fps} a second");
+    }
+
     /// The latest small picture since the last call: width, height and BGRA rows.
     pub fn preview_frame(&self) -> Option<(u32, u32, Vec<u8>)> {
         let p = self.preview.lock().unwrap();
@@ -1356,8 +1380,8 @@ impl Host {
     fn make_preview(&self) -> Result<Preview, String> {
         let desc = format!(
             "queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
-             videorate drop-only=true max-rate={PREVIEW_FPS} ! d3d11convert ! \
-             capsfilter caps=\"video/x-raw(memory:D3D11Memory),format=BGRA,width={PREVIEW_W},height={PREVIEW_H}\" ! \
+             videorate name=prate drop-only=true max-rate={PREVIEW_FPS} ! d3d11convert ! \
+             capsfilter name=psize caps=\"video/x-raw(memory:D3D11Memory),format=BGRA,width={PREVIEW_W},height={PREVIEW_H}\" ! \
              d3d11download ! capsfilter caps=\"video/x-raw,format=BGRA\" ! \
              appsink name=psink max-buffers=1 drop=true sync=false enable-last-sample=false"
         );
@@ -1374,7 +1398,8 @@ impl Host {
         // came back "flushing" and the capture tee stopped the capture for everyone.
         bin.sync_state_with_parent().map_err(|e| format!("preview: {e}"))?;
         feed.link(&bin.static_pad("sink").unwrap()).map_err(|e| format!("preview: {e}"))?;
-        Ok(Preview { sink, on })
+        let (size, rate) = (bin.by_name("psize").ok_or("preview: no size")?, bin.by_name("prate").ok_or("preview: no rate")?);
+        Ok(Preview { sink, on, size, rate, big: AtomicBool::new(false) })
     }
 
     /// The encoded width for a quality: its height times the source's shape, even, at most

@@ -1,0 +1,131 @@
+//! Theater mode (Ґ+, 2026-12-06): the highlighted stream on the whole window under a slim bar
+//! (its name, the other watched streams to switch to, "Exit"); a mouse move over the picture
+//! shows the others live, small, over its bottom for a few seconds (their own video windows,
+//! placed after the big one: on top of it). On and off with its button or T in a video (the
+//! video window counts the key: `Shell::sync_stage_focus`); no T in the app itself, where it
+//! is typed into the chat.
+
+use crate::i18n::t;
+use crate::{color, Shell};
+use backseat_core::{self as core, PeerView};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+/// How long the other streams show after the mouse moved over the picture.
+const STIR_SHOWN: std::time::Duration = std::time::Duration::from_secs(3);
+/// The other streams' size over the picture (px).
+const THUMB: (f32, f32) = (240., 135.);
+
+impl Shell {
+    /// Theater mode is on and there is a stream to show (it turns off with the last watch).
+    pub fn theater_on(&mut self) -> bool {
+        let me = self.snap.me;
+        let any = self.snap.connected && self.snap.peers.iter().any(|p| p.streaming && p.id != me && p.watching);
+        if self.layout.theater && !any {
+            self.layout.theater = false;
+        }
+        self.layout.theater && !self.narrow()
+    }
+
+    pub fn set_theater(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.layout.theater = on;
+        self.layout.stirred = Some(std::time::Instant::now());
+        if std::env::var_os("STREAMER_APP_TEST_GPUI").is_some() {
+            eprintln!("theater: {}", if on { "on" } else { "off" });
+        }
+        cx.notify();
+    }
+
+    /// A stream's video window placed over this box (physical px of the window's client area).
+    fn video_box(&self, id: u64) -> impl IntoElement {
+        let embedded = self.snap.watches.iter().find(|w| w.streamer == id).is_some_and(|w| w.embedded);
+        let (core, placed) = (self.core.clone(), self.room.placed.clone());
+        canvas(
+            move |b, window, _| {
+                let s = window.scale_factor();
+                let rect = (embedded && f32::from(b.size.width) > 4.0 && f32::from(b.size.height) > 4.0).then(|| {
+                    ((f32::from(b.origin.x) * s).round() as i32, (f32::from(b.origin.y) * s).round() as i32, (f32::from(b.size.width) * s).round() as i32, (f32::from(b.size.height) * s).round() as i32)
+                });
+                let mut placed = placed.borrow_mut();
+                if placed.get(&id) != Some(&rect) {
+                    core::video_place(&core, id, rect);
+                    placed.insert(id, rect);
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .size_full()
+    }
+
+    /// A watched stream not on screen now: its video window away.
+    fn video_away(&self, id: u64) {
+        let mut placed = self.room.placed.borrow_mut();
+        if placed.get(&id) != Some(&None) {
+            core::video_place(&self.core, id, None);
+            placed.insert(id, None);
+        }
+    }
+
+    pub fn theater_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let me = self.snap.me;
+        let watched: Vec<PeerView> = self.snap.peers.iter().filter(|p| p.streaming && p.id != me && p.watching).cloned().collect();
+        let focus = self.stage_focus().unwrap_or(0);
+        let main = watched.iter().find(|p| p.id == focus).cloned();
+        let others: Vec<PeerView> = watched.iter().filter(|p| p.id != focus).cloned().collect();
+        // Another stream big now: the others are placed again after it, so they lie on top.
+        if self.layout.theater_main != main.as_ref().map(|p| p.id) {
+            self.layout.theater_main = main.as_ref().map(|p| p.id);
+            let mut placed = self.room.placed.borrow_mut();
+            for p in &others {
+                placed.remove(&p.id);
+            }
+        }
+        let stirred = self.layout.stirred.is_some_and(|t| t.elapsed() < STIR_SHOWN) && std::env::var_os("STREAMER_DEBUG_THEATER_NO_THUMBS").is_none();
+        if !stirred {
+            for p in &others {
+                self.video_away(p.id);
+            }
+        }
+        let switch = |p: &PeerView, cx: &mut Context<Self>| {
+            let id = p.id;
+            div()
+                .id(SharedString::from(format!("theater-to-{id}")))
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .text_sm()
+                .text_color(rgb(color::muted()))
+                .hover(|d| d.bg(rgb(color::hover())).text_color(rgb(color::bright())))
+                .child(p.name.clone())
+                .on_click(cx.listener(move |s, _, _, cx| s.set_stage_focus(id, cx)))
+        };
+        let bar = div()
+            .h(px(40.))
+            .flex_none()
+            .px_3()
+            .flex()
+            .items_center()
+            .gap_2()
+            .bg(rgb(color::side()))
+            .child(div().px_1p5().rounded_sm().bg(rgb(color::live())).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child("LIVE"))
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(main.as_ref().map(|p| p.name.clone()).unwrap_or_default()))
+            .child(div().w(px(1.)).h(px(18.)).bg(rgb(color::line())))
+            .children(others.iter().map(|p| switch(p, cx)))
+            .child(div().flex_1())
+            .child(div().text_xs().text_color(rgb(color::quiet())).child(t("theater.hint")))
+            .child(Button::new("theater-exit").cursor_pointer().small().icon(Icon::default().path("icons/minimize.svg")).label(t("theater.exit")).on_click(cx.listener(|s, _, _, cx| s.set_theater(false, cx))));
+        let picture = div()
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .bg(rgb(0x000000))
+            .when_some(main.as_ref(), |d, p| d.child(self.video_box(p.id)))
+            .when(stirred && !others.is_empty(), |d| {
+                d.child(div().absolute().left_0().right_0().bottom(px(16.)).flex().justify_center().gap_3().children(others.iter().map(|p| div().w(px(THUMB.0)).h(px(THUMB.1)).child(self.video_box(p.id)))))
+            });
+        div().id("theater").size_full().flex().flex_col().child(bar).child(picture).into_any_element()
+    }
+}

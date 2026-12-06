@@ -35,7 +35,7 @@ pub struct MsgMenu {
 pub struct ChatPanel {
     pub open: bool,
     /// The room it shows, and the chat in it.
-    room: String,
+    pub(crate) room: String,
     pub conv: Option<String>,
     pub input: Entity<TextareaState>,
     scroll: ScrollHandle,
@@ -54,7 +54,7 @@ pub struct ChatPanel {
     file_seen: u64,
     convs: Vec<ChatConv>,
     peers: Vec<(u64, String, String)>,
-    msgs: Vec<MsgView>,
+    pub(crate) msgs: Vec<MsgView>,
     /// Spoilers shown (message id, span).
     revealed: HashSet<(String, usize)>,
     /// Preview pictures by message id and index.
@@ -706,8 +706,6 @@ impl Shell {
         let cur = p.current();
         let room_conv = chat::room_conv(&p.room);
         let private = cur != room_conv;
-        let dm_name = p.dms.iter().find(|d| d.conv == cur).map(|d| d.name.clone()).or_else(|| p.convs.iter().find(|c| c.conv == cur).map(|c| c.name.clone())).unwrap_or_default();
-        let title = if private { format!("@{dm_name}") } else { format!("# {}", t("chat.room")) };
         let me_weak = cx.entity().downgrade();
         // The messages are the scrolled element's own children (one each), so the "new" line
         // can be scrolled to by its message's index.
@@ -778,19 +776,7 @@ impl Shell {
         if p.msgs.is_empty() {
             list = list.child(div().px_4().py_6().text_color(rgb(color::muted())).text_center().child(if private { t("chat.empty_dm") } else { t("chat.empty") }));
         }
-        let can_send = if private {
-            p.dm_online() || (self.snap.direct.is_some() && !p.peers.is_empty())
-        } else {
-            !p.peers.is_empty()
-        };
-        let notice = p.error.clone().or_else(|| (!can_send).then(|| t("chat.nobody").to_string()));
-        let placeholder = tf("chat.write", &[("to", &title)]).to_string();
-        // The placeholder follows the chat (a value set each draw only when it changed).
-        if p.placeholder != placeholder {
-            let ph = placeholder.clone();
-            self.chat.input.update(cx, |i, cx| i.set_placeholder(ph, window, cx));
-            self.chat.placeholder = placeholder;
-        }
+        let composer = self.chat_composer(window, cx);
         let p = &self.chat;
         div()
             .id("chat")
@@ -806,11 +792,42 @@ impl Shell {
             // Where the focus goes after a drag selected text (`list_focus`): nothing to press,
             // so a click never takes the focus from the message box (on the list it did).
             .child(div().absolute().size_0().track_focus(&p.list_focus).on_key_down(cx.listener(|s, e: &KeyDownEvent, window, cx| s.type_after_select(e, window, cx))))
-            .when_some(notice, |d, n| d.child(div().mx_4().mb_1().px_3().py_1p5().rounded_md().bg(rgb(0x3a3220)).text_xs().text_color(rgb(0xf0d48a)).child(n)))
-            .when(p.preparing > 0, |d| d.child(div().mx_4().mb_1().text_xs().text_color(rgb(color::muted())).child(tf("chat.preparing", &[("n", &p.preparing)]))))
             // A file dropped anywhere on the chat waits over the box (Enter sends it).
             .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(rgb(color::hover())))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, window, cx| s.attach_files(paths.paths().to_vec(), window, cx)))
+            .child(composer)
+            .into_any_element()
+    }
+
+    /// The chat's bottom: what stops sending, files being prepared or waiting, the message box.
+    /// Under the messages in the chat; alone under the streams in the stream-first layout (Є).
+    pub fn chat_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let p = &self.chat;
+        let cur = p.current();
+        let private = cur != chat::room_conv(&p.room);
+        let dm_name = p.dms.iter().find(|d| d.conv == cur).map(|d| d.name.clone()).or_else(|| p.convs.iter().find(|c| c.conv == cur).map(|c| c.name.clone())).unwrap_or_default();
+        let title = if private { format!("@{dm_name}") } else { format!("# {}", t("chat.room")) };
+        let can_send = if private {
+            p.dm_online() || (self.snap.direct.is_some() && !p.peers.is_empty())
+        } else {
+            !p.peers.is_empty()
+        };
+        let notice = p.error.clone().or_else(|| (!can_send).then(|| t("chat.nobody").to_string()));
+        let placeholder = tf("chat.write", &[("to", &title)]).to_string();
+        // The placeholder follows the chat (a value set each draw only when it changed).
+        let changed = p.placeholder != placeholder;
+        if changed {
+            let ph = placeholder.clone();
+            self.chat.input.update(cx, |i, cx| i.set_placeholder(ph, window, cx));
+            self.chat.placeholder = placeholder;
+        }
+        let p = &self.chat;
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .when_some(notice, |d, n| d.child(div().mx_4().mb_1().px_3().py_1p5().rounded_md().bg(rgb(0x3a3220)).text_xs().text_color(rgb(0xf0d48a)).child(n)))
+            .when(p.preparing > 0, |d| d.child(div().mx_4().mb_1().text_xs().text_color(rgb(color::muted())).child(tf("chat.preparing", &[("n", &p.preparing)]))))
             .when(!p.pending.is_empty(), |d| {
                 d.child(div().mx_4().mb_1().flex().flex_wrap().gap_2().children(p.pending.iter().enumerate().map(|(i, path)| {
                     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -866,9 +883,7 @@ impl Shell {
                     })))
                     .child(crate::icon_button("chat-send", "icons/send.svg", t("chat.send"), color::bright()).mb_1().when(p.sending, |d| d.opacity(0.5)).on_click(cx.listener(|s, _, w, cx| s.send_chat(w, cx)))),
             )
-            .into_any_element()
     }
-
     fn message(&self, ix: usize, m: &MsgView, head: bool, shell: WeakEntity<Shell>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let _ = window;
         let group: SharedString = format!("msg-{}", m.id).into();

@@ -28,6 +28,13 @@ pub struct ViewerStats {
     pub transit: Arc<Mutex<Vec<Series>>>,
     /// The decoded video's size (the stream's own, before fitting to the window).
     pub video_size: Arc<Mutex<Option<(u32, u32)>>>,
+    /// How long the picture waits now on top of its usual way (ms): its reserve against
+    /// holds on the network (VideoDelay).
+    pub video_reserve_ms: Arc<AtomicU64>,
+    /// Holds on the way (frames over 20 ms late, a run is one) so far, and of them those the
+    /// reserve did not cover (the picture stood).
+    pub video_holds: Arc<AtomicU64>,
+    pub video_stalls: Arc<AtomicU64>,
 }
 
 /// Keeps transit values positive for `Series`.
@@ -745,6 +752,31 @@ impl Viewer {
         self.audio.volume.load(Ordering::SeqCst) as f32 / 100.0
     }
 
+    /// Clicks on the picture in the app's window so far (the app highlights that stream).
+    pub fn clicks(&self) -> u64 {
+        #[cfg(windows)]
+        return self.render.clicks.load(Ordering::Relaxed);
+        #[cfg(not(windows))]
+        0
+    }
+
+    /// Mouse moves over the picture, and T pressed in it, so far (the app's theater mode).
+    pub fn moves_and_keys(&self) -> (u64, u64) {
+        #[cfg(windows)]
+        return (self.render.moves.load(Ordering::Relaxed), self.render.theater_keys.load(Ordering::Relaxed));
+        #[cfg(not(windows))]
+        (0, 0)
+    }
+
+    /// Quieter while another watched stream is the highlighted one (DUCKED), without
+    /// touching the user's own volume (kept for new watches).
+    pub fn set_ducked(&self, on: bool) {
+        if self.audio.ducked.swap(on, Ordering::SeqCst) != on {
+            self.audio.apply(&self.pipeline);
+            eprintln!("viewer: stream sound {}", if on { "quieter (another stream highlighted)" } else { "back to its volume" });
+        }
+    }
+
     pub fn window_closed(&self) -> bool {
         #[cfg(windows)]
         return self.window_closed.load(Ordering::Relaxed);
@@ -786,7 +818,10 @@ impl Viewer {
                 }
             },
             "pong" => {
-                clock.on_pong(payload);
+                // Through the signaling server: its round trip, for the stream's details.
+                if let Some(rtt) = clock.on_pong(payload) {
+                    clock.note_server_rtt(rtt);
+                }
             }
             _ => {}
         }
@@ -1199,7 +1234,7 @@ fn add_remote_video(
     let drop_keys = std::env::var("STREAMER_DEBUG_VP_DROP_KEYS_SECS").ok().and_then(|v| v.parse::<u64>().ok());
     let (dbg_timing, dbg_delta, av1_by_flag) = (std::env::var_os("STREAMER_DEBUG_VP_TIMING").is_some(), std::env::var_os("STREAMER_DEBUG_VP_DELTA").is_some(), std::env::var_os("STREAMER_DEBUG_VP_AV1_FLAGS").is_some());
     let caps_sent = Mutex::new(String::new());
-    let delay = VideoDelay::new(Arc::downgrade(remote), video_wait);
+    let delay = VideoDelay::new(Arc::downgrade(remote), video_wait, stats);
     sink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
             .new_sample(move |s| {
@@ -1361,11 +1396,17 @@ struct VideoDelay {
     /// (the spoiled variant).
     own: Mutex<(crate::playout::Reserve, f64, Option<Instant>)>,
     no_own: bool,
+    /// The wait applied now (ms), and the holds and stalls so far, for the stream's details.
+    reserve_now: Arc<AtomicU64>,
+    holds: Arc<AtomicU64>,
+    stalls: Arc<AtomicU64>,
+    /// The last frame was over 20 ms late: a run of them is one hold.
+    in_hold: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(windows)]
 impl VideoDelay {
-    fn new(remote: std::sync::Weak<crate::videoproc::Remote>, want: Arc<AtomicU64>) -> Self {
+    fn new(remote: std::sync::Weak<crate::videoproc::Remote>, want: Arc<AtomicU64>, stats: &ViewerStats) -> Self {
         let now = Instant::now();
         let off = std::env::var_os("STREAMER_DEBUG_VIDEO_NO_WAIT").is_some();
         let most = Arc::new(AtomicU64::new(0));
@@ -1387,7 +1428,7 @@ impl VideoDelay {
             );
         });
         let arrival = std::env::var_os("STREAMER_DEBUG_VIDEO_ARRIVAL_PACE").is_some();
-        Self { want, off, arrival, path: Mutex::new(FramePath::new(now)), state: Mutex::new((0.0, now, now)), pending: Arc::default(), tx: Mutex::new(None), remote, most, uncovered, in_stall: Default::default(), own: Default::default(), no_own: std::env::var_os("STREAMER_DEBUG_VIDEO_NO_OWN_RESERVE").is_some() }
+        Self { want, off, arrival, path: Mutex::new(FramePath::new(now)), state: Mutex::new((0.0, now, now)), pending: Arc::default(), tx: Mutex::new(None), remote, most, uncovered, in_stall: Default::default(), own: Default::default(), no_own: std::env::var_os("STREAMER_DEBUG_VIDEO_NO_OWN_RESERVE").is_some(), reserve_now: stats.video_reserve_ms.clone(), holds: stats.video_holds.clone(), stalls: stats.video_stalls.clone(), in_hold: Default::default() }
     }
 
     fn push(&self, remote: &crate::videoproc::Remote, f: crate::videolink::Frame) {
@@ -1441,9 +1482,15 @@ impl VideoDelay {
             }
             if uncovered && !self.in_stall.swap(true, Ordering::Relaxed) {
                 self.uncovered.2.fetch_add(1, Ordering::Relaxed);
+                self.stalls.fetch_add(1, Ordering::Relaxed);
             } else if !uncovered {
                 self.in_stall.store(false, Ordering::Relaxed);
             }
+            let held = !self.arrival && late_ms > 20.0;
+            if self.in_hold.swap(held, Ordering::Relaxed) != held && held {
+                self.holds.fetch_add(1, Ordering::Relaxed);
+            }
+            self.reserve_now.store(s.0.round() as u64, Ordering::Relaxed);
             let wait = (s.0 - late_ms).max(0.0);
             let due = (now + std::time::Duration::from_micros((wait * 1000.0) as u64)).max(s.2);
             s.2 = due;
@@ -1483,6 +1530,8 @@ const AUDIO_VOLUME: &str = "avolume";
 struct Audio {
     muted: std::sync::atomic::AtomicBool,
     volume: std::sync::atomic::AtomicU32,
+    /// Another watched stream is the highlighted one: this one plays at DUCKED.
+    ducked: std::sync::atomic::AtomicBool,
     /// The stream's input of the shared output (Windows), kept while the branch lives.
     output: Mutex<Option<Arc<crate::playback::Input>>>,
     /// How much longer than usual the sound waits before the speakers now (ms, its reserve
@@ -1495,9 +1544,12 @@ impl Default for Audio {
     /// As the user last left a stream's sound (kept between runs by the app).
     fn default() -> Self {
         let (muted, volume) = *SOUND.lock().unwrap();
-        Self { muted: muted.into(), volume: volume.into(), output: Mutex::new(None), video_wait: Arc::default() }
+        Self { muted: muted.into(), volume: volume.into(), ducked: false.into(), output: Mutex::new(None), video_wait: Arc::default() }
     }
 }
+
+/// The share of its volume a watched stream plays at while another is highlighted.
+const DUCKED: f64 = 0.25;
 
 /// A new watch's sound: muted, volume in percent. The last change on any stream (2026-11-23:
 /// muted once, every stream should stay muted, also after a restart).
@@ -1525,7 +1577,8 @@ impl Audio {
     fn apply(&self, pipeline: &gst::Pipeline) {
         if let Some(v) = pipeline.by_name(AUDIO_VOLUME) {
             v.set_property("mute", self.muted.load(Ordering::SeqCst) || std::env::var_os("STREAMER_DEBUG_AUDIO_SINK_PROBE").is_some());
-            v.set_property("volume", self.volume.load(Ordering::SeqCst) as f64 / 100.0);
+            let duck = if self.ducked.load(Ordering::SeqCst) { DUCKED } else { 1.0 };
+            v.set_property("volume", self.volume.load(Ordering::SeqCst) as f64 / 100.0 * duck);
         }
     }
 }
@@ -1576,7 +1629,7 @@ fn add_audio(
     crate::platform::pro_audio_pad(&volume.static_pad("sink").unwrap(), "stream sound to the speakers");
     // STREAMER_DEBUG_AUDIO_SINK_PROBE: muted from the first sample, nothing is heard.
     volume.set_property("mute", audio.muted.load(Ordering::SeqCst) || std::env::var_os("STREAMER_DEBUG_AUDIO_SINK_PROBE").is_some());
-    volume.set_property("volume", audio.volume.load(Ordering::SeqCst) as f64 / 100.0);
+    volume.set_property("volume", audio.volume.load(Ordering::SeqCst) as f64 / 100.0 * if audio.ducked.load(Ordering::SeqCst) { DUCKED } else { 1.0 });
     // With sync the sink follows the stream timing and corrects clock drift between the
     // machines; without it audio piles up in front of the device (stage 1 on macOS: ~300 ms).
     sink.set_property("sync", audio_sync);

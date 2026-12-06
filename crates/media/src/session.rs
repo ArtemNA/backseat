@@ -362,6 +362,12 @@ impl Session {
         self.client.reconnecting.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// The latest round trip to the signaling server (ms), None before one (and in a direct
+    /// session, which has no server).
+    pub fn server_rtt_ms(&self) -> Option<u64> {
+        Some(self.client.rtt_ms.load(std::sync::atomic::Ordering::Relaxed)).filter(|v| *v > 0)
+    }
+
     pub fn resume(&self) -> Option<Resume> {
         self.client.resume.clone()
     }
