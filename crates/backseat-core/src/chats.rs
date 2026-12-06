@@ -331,6 +331,8 @@ pub fn chat_convs(room: &str) -> Vec<ChatConv> {
     let Some((e, alive)) = engine(room) else { return vec![] };
     let me = e.my_key().to_string();
     let peers = if alive { e.peers() } else { vec![] };
+    let history = e.history_convs();
+    name_from_history(&e, &history, &me);
     let st = state().lock().unwrap();
     // A private chat's are kept under no room (`""`): the same in every room it shows in.
     let unread = |c: &str| st.unread.get(&(if c.starts_with("dm:") { String::new() } else { room.to_string() }, c.to_string())).copied().unwrap_or(0);
@@ -339,7 +341,7 @@ pub fn chat_convs(room: &str) -> Vec<ChatConv> {
     let direct = room_conv.starts_with("room:direct-");
     let mut out = if direct { vec![] } else { vec![ChatConv { conv: room_conv.clone(), name: String::new(), key: None, unread: unread(&room_conv), online: !peers.is_empty() }] };
     let mut seen = std::collections::HashSet::new();
-    for c in e.history_convs() {
+    for c in history {
         if let Some((a, b)) = chat::dm_keys(&c) {
             let other = if a == me { b } else { a }.to_string();
             seen.insert(other.clone());
@@ -429,6 +431,35 @@ pub struct DmItem {
     pub history: bool,
 }
 
+/// Names for the other person of private chats not yet named in this run, from their last kept
+/// message there: names were learnt only from messages and members coming, so after a restart a
+/// chat with someone offline showed their key (2026-12-06). Once per person (then in `names`).
+/// STREAMER_DEBUG_CHAT_NO_KEPT_NAMES: as before (the spoiled variant).
+fn name_from_history(e: &Engine, convs: &[String], me: &str) {
+    if std::env::var_os("STREAMER_DEBUG_CHAT_NO_KEPT_NAMES").is_some() {
+        return;
+    }
+    let missing: Vec<(String, String)> = {
+        let st = state().lock().unwrap();
+        convs
+            .iter()
+            .filter_map(|c| {
+                let (a, b) = chat::dm_keys(c)?;
+                let other = if a == me { b } else { a };
+                (!st.names.contains_key(other)).then(|| (c.clone(), other.to_string()))
+            })
+            .collect()
+    };
+    for (c, other) in missing {
+        // The newest of theirs among the last 200 (a long one-sided run can leave none: then
+        // the key, as before, until they write or come).
+        let name = e.history(&c, None, 200).into_iter().rev().find(|m| m.author == other && !m.name.is_empty()).map(|m| m.name);
+        if let Some(n) = name {
+            state().lock().unwrap().names.entry(other).or_insert(n);
+        }
+    }
+}
+
 /// Every private chat: those with history (newest first), then people online in a shared
 /// room with none yet.
 pub fn chat_dms() -> Vec<DmItem> {
@@ -444,6 +475,9 @@ pub fn chat_dms() -> Vec<DmItem> {
         }
     }
     let convs = engines.first().map(|(_, e, _)| e.history_convs()).unwrap_or_default();
+    if let Some((_, e, _)) = engines.first() {
+        name_from_history(e, &convs, &me);
+    }
     let st = state().lock().unwrap();
     let mut out = vec![];
     let mut listed = std::collections::HashSet::new();
@@ -661,5 +695,29 @@ mod auto_tests {
         assert!(!auto_picture(&f("x.png.exe", "image/png"), false));
         // The spoiled variant takes the sender's word.
         assert!(auto_picture(&f("setup.exe", "image/png"), true));
+    }
+}
+
+#[cfg(test)]
+mod kept_name_tests {
+    use super::{name_from_history, state};
+    use chat::{dm_conv, ChatStore, Engine, Identity, SqliteStore};
+
+    /// After a restart nobody's name is known; a private chat's other person gets theirs from
+    /// their last kept message (the newest of theirs), not their key.
+    #[test]
+    fn a_private_chat_keeps_its_name() {
+        let (me, them) = (Identity::generate(), Identity::generate());
+        let conv = dm_conv(&me.public(), &them.public());
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        let mut store = SqliteStore::memory().unwrap();
+        store.add(&them.write(&conv, "Olena", now - 3_000, "hi", None, vec![])).unwrap();
+        store.add(&me.write(&conv, "Me", now - 2_000, "hello", None, vec![])).unwrap();
+        store.add(&them.write(&conv, "Olena K", now - 1_000, "renamed", None, vec![])).unwrap();
+        let key = me.public();
+        let e = Engine::new(me, "Me", "room:test".into(), Box::new(store), |_, _| {}, |_| {});
+        state().lock().unwrap().names.remove(&them.public());
+        name_from_history(&e, &[conv], &key);
+        assert_eq!(state().lock().unwrap().names.get(&them.public()).map(String::as_str), Some("Olena K"), "the newest name of theirs");
     }
 }
