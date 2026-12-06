@@ -122,8 +122,10 @@ impl Overlay {
         self.dc.BeginDraw();
         // Opaque: the box is copied over the video, there is no blending.
         self.dc.Clear(Some(&D2D1_COLOR_F { r: 0.07, g: 0.08, b: 0.09, a: 1.0 }));
-        let (bw, bh) = if text.contains('\t') { self.panel(text)? } else { self.plain(text)? };
+        // EndDraw whatever the drawing did: a BeginDraw left open broke every later one.
+        let drawn = if text.contains('\t') { self.panel(text) } else { self.plain(text) };
         self.dc.EndDraw(None, None)?;
+        let (bw, bh) = drawn?;
         self.drawn = version;
         self.box_size = ((bw + 2.0 * PAD * s).min(MAX_W * s).ceil() as u32, (bh + 2.0 * PAD * s).min(MAX_H * s).ceil() as u32);
         Ok(())

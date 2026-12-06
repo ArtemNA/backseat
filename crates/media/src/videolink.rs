@@ -38,7 +38,12 @@ pub enum ToVideo {
     Start { parent: isize, title: String },
     /// The compressed stream's caps and the decoder for it; again when they change.
     Stream { caps: String, decoder: String },
-    Place { rect: Option<(i32, i32, i32, i32)> },
+    /// `under`: below the other videos (the theater's big one, under its small ones).
+    Place {
+        rect: Option<(i32, i32, i32, i32)>,
+        #[serde(default)]
+        under: bool,
+    },
     Hidden { on: bool },
     Popped { on: bool },
     Fullscreen { on: bool },
@@ -278,7 +283,7 @@ mod tests {
         let cmds = vec![
             ToVideo::Start { parent: 123456, title: "Стрім — ü ✓".into() },
             ToVideo::Stream { caps: "video/x-av1, stream-format=(string)obu-stream".into(), decoder: "d3d11av1dec".into() },
-            ToVideo::Place { rect: Some((1, 2, 300, 200)) },
+            ToVideo::Place { rect: Some((1, 2, 300, 200)), under: true },
             ToVideo::Audio { muted: true, volume: 0.5 },
             ToVideo::Close,
         ];

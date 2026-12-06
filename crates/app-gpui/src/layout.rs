@@ -1150,7 +1150,10 @@ impl Shell {
         }
         // Kept for a while across a switch of conversation (back again, they are not new), let
         // go after 5 minutes (a message is shown for at most 2).
-        self.over_seen.retain(|_, t| now.duration_since(*t) < std::time::Duration::from_secs(300));
+        // Those of the open conversation stay (let go and seen again, one from a clock some
+        // minutes ahead came back over the stream).
+        let open: std::collections::HashSet<&str> = self.chat.msgs.iter().map(|m| m.id.as_str()).collect();
+        self.over_seen.retain(|id, t| open.contains(id.as_str()) || now.duration_since(*t) < std::time::Duration::from_secs(300));
         if !shown {
             return (None, vec![]);
         }
@@ -1216,7 +1219,8 @@ impl Shell {
             if seen.clicks < i.clicks {
                 self.layout.focus = Some(i.streamer);
             }
-            if seen.moves < i.moves {
+            // Moves matter only in theater (elsewhere they woke the window every 150 ms).
+            if seen.moves < i.moves && self.layout.theater {
                 self.layout.stirred = Some(std::time::Instant::now());
             }
             presses += i.theater_keys.saturating_sub(seen.theater_keys);

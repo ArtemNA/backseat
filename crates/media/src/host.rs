@@ -1342,10 +1342,11 @@ impl Host {
         Ok(())
     }
 
-    /// The preview large (shown big in the app: 960x540, 15 a second) or small again. Only a
+    /// The preview large (shown big in the app: 960x540, 8 a second) or small again. Only a
     /// change renegotiates its size.
     pub fn set_preview_big(&self, big: bool) {
-        let p = self.preview.lock().unwrap();
+        // Not waited for: the preview's thread may be starting it (`set_preview`); asked again.
+        let Ok(p) = self.preview.try_lock() else { return };
         let Some(p) = p.as_ref() else { return };
         if p.big.swap(big, Ordering::SeqCst) == big {
             return;
@@ -1360,7 +1361,8 @@ impl Host {
 
     /// The latest small picture since the last call: width, height and BGRA rows.
     pub fn preview_frame(&self) -> Option<(u32, u32, Vec<u8>)> {
-        let p = self.preview.lock().unwrap();
+        // Not waited for (see `set_preview_big`): the next call takes the picture.
+        let Ok(p) = self.preview.try_lock() else { return None };
         let p = p.as_ref().filter(|p| p.on.load(Ordering::Relaxed))?;
         let sample = p.sink.try_pull_sample(gst::ClockTime::ZERO)?;
         let s = sample.caps()?.structure(0)?;

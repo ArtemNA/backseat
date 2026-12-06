@@ -1096,41 +1096,41 @@ fn mark_away(app: &App) {
 }
 
 /// The game being played (its window, its name, whether the others may see it:
-/// `games::shown_to_others`), looked up at most every 2 s (the windows are listed for it).
+/// `games::shown_to_others`). The windows are listed every 2 s on a thread of their own (the
+/// listing opens every window's process: milliseconds to tens of them with a game running,
+/// on the thread that draws, 2026-12-06); this reads the last list, classified with the
+/// marks now ("This is a game" shows at once). Before the first list: none.
+/// STREAMER_DEBUG_GAME_LIST_SYNC: listed here, on the caller's thread, as before (the spoiled
+/// variant).
 fn current_game(marks: &games::Marks) -> Option<(u64, String, bool, String)> {
-    static CACHE: Mutex<Option<(std::time::Instant, Option<(u64, String, bool, String)>, games::Marks)>> = Mutex::new(None);
-    // STREAMER_DEBUG_GAME_LIST_LOCKED: the lock held over the listing, as before (the spoiled
-    // variant).
-    let held = std::env::var_os("STREAMER_DEBUG_GAME_LIST_LOCKED").map(|_| CACHE.lock().unwrap());
-    // Kept 2 s, unless the marks changed meanwhile ("This is a game" shows at once).
-    let fresh = |c: &Option<(std::time::Instant, Option<(u64, String, bool, String)>, games::Marks)>| {
-        c.as_ref().filter(|(at, _, m)| at.elapsed() < std::time::Duration::from_secs(2) && m == marks).map(|(_, g, _)| g.clone())
+    static LIST: Mutex<Option<(std::time::Instant, Vec<media::platform::WindowInfo>)>> = Mutex::new(None);
+    static LISTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let list = || {
+        // STREAMER_DEBUG_GAME_LIST_SLOW_MS: a slower listing (tests).
+        if let Some(ms) = std::env::var("STREAMER_DEBUG_GAME_LIST_SLOW_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+        let windows = sources().windows;
+        *LIST.lock().unwrap() = Some((std::time::Instant::now(), windows));
     };
-    let cached = match &held {
-        Some(c) => fresh(c),
-        None => fresh(&CACHE.lock().unwrap()),
-    };
-    if let Some(g) = cached {
-        return g;
+    let stale = LIST.lock().unwrap().as_ref().is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_secs(2));
+    if stale {
+        if std::env::var_os("STREAMER_DEBUG_GAME_LIST_SYNC").is_some() {
+            list();
+        } else if !LISTING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let spawned = std::thread::Builder::new().name("game-list".into()).spawn(move || {
+                list();
+                LISTING.store(false, std::sync::atomic::Ordering::SeqCst);
+            });
+            if spawned.is_err() {
+                LISTING.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
     }
-    // The windows listed with the lock let go: the UI thread (its tick) never waits behind
-    // another thread's listing (the local API's; the hang of 2026-12-04). Two listings at
-    // once each store theirs, the later one stays.
-    // STREAMER_DEBUG_GAME_LIST_SLOW_MS: a slower listing (tests: the hang gate's race made
-    // wide; the listing itself takes milliseconds).
-    if let Some(ms) = std::env::var("STREAMER_DEBUG_GAME_LIST_SLOW_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
-        std::thread::sleep(std::time::Duration::from_millis(ms));
-    }
-    let s = sources();
-    let g = games::main_game(&s.windows).map(|w| (w.hwnd, games::name_of(w), games::shown_to_others(w, marks), w.exe.clone()));
-    let entry = Some((std::time::Instant::now(), g.clone(), marks.clone()));
-    match held {
-        Some(mut c) => *c = entry,
-        None => *CACHE.lock().unwrap() = entry,
-    }
-    g
+    let mut windows = LIST.lock().unwrap().as_ref().map(|(_, w)| w.clone()).unwrap_or_default();
+    games::classify(&mut windows, marks);
+    games::main_game(&windows).map(|w| (w.hwnd, games::name_of(w), games::shown_to_others(w, marks), w.exe.clone()))
 }
-
 /// Tells each room (the open one and those in the background) the game we play where we
 /// share it (`games::shared_in`) and it may be shown (`games::shown_to_others`), else none.
 /// Only changes are sent (`Session::set_game`).
@@ -1947,8 +1947,14 @@ pub fn video_place(app: &App, streamer: u64, rect: Option<(i32, i32, i32, i32)>)
     if std::env::var_os("STREAMER_DEBUG_PLACE").is_some() {
         eprintln!("video_place {streamer} {rect:?}");
     }
+    video_place_z(app, streamer, rect, false);
+}
+
+/// As `video_place`; `under`: below the other videos (the theater's big one, under its small
+/// ones, whatever order their processes place them in).
+pub fn video_place_z(app: &App, streamer: u64, rect: Option<(i32, i32, i32, i32)>, under: bool) {
     let Some(w) = video_window(app, streamer) else { return };
-    w.place(rect);
+    w.place_z(rect, under);
 }
 
 static STREAM_SOUND_CHANGED: Mutex<Option<(bool, u32)>> = Mutex::new(None);
@@ -2261,13 +2267,37 @@ mod own_end_tests {
 
 /// The streamer's own small picture: on while the window is in front, off otherwise.
 /// Not live: nothing to do.
+/// Our stream's preview on or off. Done on a thread of its own, the latest wish only: before
+/// the first viewer turning it on starts the capture (and off stops it), which takes up to
+/// hundreds of ms; the window asks every 150 ms and never waits for it.
+/// STREAMER_DEBUG_PREVIEW_SYNC: done on the caller's thread, as before (the spoiled variant).
 pub fn set_preview(app: &App, on: bool) {
     let s = app.session.lock().unwrap().clone();
-    if let Some(h) = s.and_then(|s| s.host()) {
+    let Some(h) = s.and_then(|s| s.host()) else { return };
+    if std::env::var_os("STREAMER_DEBUG_PREVIEW_SYNC").is_some() {
         if let Err(e) = h.set_preview(on) {
             eprintln!("preview: {e}");
         }
+        return;
     }
+    static WORKER: Mutex<Option<std::sync::mpsc::Sender<(Arc<media::host::Host>, bool)>>> = Mutex::new(None);
+    let mut w = WORKER.lock().unwrap();
+    let tx = w.get_or_insert_with(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(Arc<media::host::Host>, bool)>();
+        let _ = std::thread::Builder::new().name("preview".into()).spawn(move || {
+            while let Ok(mut job) = rx.recv() {
+                // Only the latest wish counts.
+                while let Ok(next) = rx.try_recv() {
+                    job = next;
+                }
+                if let Err(e) = job.0.set_preview(job.1) {
+                    eprintln!("preview: {e}");
+                }
+            }
+        });
+        tx
+    });
+    let _ = tx.send((h, on));
 }
 
 /// Our stream's preview shown big (960x540) or small (`Host::set_preview_big`).

@@ -77,9 +77,14 @@ impl VideoWindow {
         }
     }
     pub fn place(&self, rect: Option<(i32, i32, i32, i32)>) {
+        self.place_z(rect, false);
+    }
+
+    /// As `place`; `under`: below the other videos instead of on top of them.
+    pub fn place_z(&self, rect: Option<(i32, i32, i32, i32)>, under: bool) {
         match self {
-            Self::Local(w) => w.place(rect),
-            Self::Remote(r) => r.command(ToVideo::Place { rect }),
+            Self::Local(w) => w.place_z(rect, under),
+            Self::Remote(r) => r.command(ToVideo::Place { rect, under }),
         }
     }
     pub fn set_popped(&self, on: bool) {
@@ -193,6 +198,7 @@ struct Desired {
     title: String,
     stream: Option<(String, String)>,
     place: Option<(i32, i32, i32, i32)>,
+    place_under: bool,
     hidden: bool,
     popped: bool,
     topmost: bool,
@@ -467,7 +473,7 @@ impl Remote {
         {
             let mut d = self.desired.lock().unwrap();
             match &m {
-                ToVideo::Place { rect } => d.place = *rect,
+                ToVideo::Place { rect, under } => (d.place, d.place_under) = (*rect, *under),
                 ToVideo::Hidden { on } => d.hidden = *on,
                 ToVideo::Popped { on } => d.popped = *on,
                 ToVideo::Topmost { on } => d.topmost = *on,
@@ -663,7 +669,7 @@ impl Remote {
         if !d.overlay_text.is_empty() {
             first.push(ToVideo::OverlayText { text: d.overlay_text });
         }
-        first.push(ToVideo::Place { rect: d.place });
+        first.push(ToVideo::Place { rect: d.place, under: d.place_under });
         if d.popped {
             allow_foreground(pid);
             first.push(ToVideo::Popped { on: true });
@@ -1469,7 +1475,7 @@ impl ChildVideo {
                     std::process::exit(3);
                 }
             }
-            ToVideo::Place { rect } => w.place(rect),
+            ToVideo::Place { rect, under } => w.place_z(rect, under),
             ToVideo::Hidden { on } => w.set_hidden(on),
             ToVideo::Popped { on } => w.set_popped(on),
             // As it comes: the window's own state lags the posted switch, and the switch does

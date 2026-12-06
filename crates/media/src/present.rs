@@ -100,7 +100,17 @@ impl Window {
     /// Where the video goes inside the app's main window, in its client pixels; None
     /// hides it (no slot on screen).
     pub fn place(&self, rect: Option<(i32, i32, i32, i32)>) {
-        self.update(|st| st.slot = rect.map(|(x, y, w, h)| RECT { left: x, top: y, right: x + w, bottom: y + h }));
+        self.place_z(rect, false);
+    }
+
+    /// As `place`; `under`: below the other videos (each video is placed by its own process,
+    /// in no set order: on top of them by order of placing, the theater's big one sometimes
+    /// came last and covered its small ones).
+    pub fn place_z(&self, rect: Option<(i32, i32, i32, i32)>, under: bool) {
+        self.update(|st| {
+            st.slot = rect.map(|(x, y, w, h)| RECT { left: x, top: y, right: x + w, bottom: y + h });
+            st.under = under;
+        });
     }
 
     /// Takes the video out into a window of its own, or puts it back into the app.
@@ -268,6 +278,8 @@ struct WinState {
     parent: isize,
     /// Its place in the parent's client area; None: not on screen.
     slot: Option<RECT>,
+    /// Below the other videos (`Window::place_z`).
+    under: bool,
     /// Out in a window of its own, by the user's choice.
     popped: bool,
     /// Hidden for a dialog.
@@ -662,10 +674,10 @@ fn count_move(hwnd: HWND, at: isize) -> bool {
 /// or a window of its own. Never holds the state lock while calling into Win32, since
 /// those calls can send messages back to this window.
 unsafe fn apply_place(hwnd: HWND) {
-    let (parent, slot, popped, hidden, fs) = {
+    let (parent, slot, popped, hidden, fs, under) = {
         let map = WINDOWS.lock().unwrap();
         let Some(st) = map.get(&(hwnd.0 as isize)) else { return };
-        (st.parent, st.slot, st.popped, st.hidden, st.fullscreen.is_some())
+        (st.parent, st.slot, st.popped, st.hidden, st.fullscreen.is_some(), st.under)
     };
     if parent == 0 || fs {
         return;
@@ -695,7 +707,8 @@ unsafe fn apply_place(hwnd: HWND) {
             Some(r) if !hidden && r.right > r.left && r.bottom > r.top => {
                 let _ = SetWindowPos(
                     hwnd,
-                    Some(HWND_TOP),
+                    // STREAMER_DEBUG_PLACE_NO_UNDER: always on top (the spoiled variant).
+                    Some(if under && std::env::var_os("STREAMER_DEBUG_PLACE_NO_UNDER").is_none() { HWND_BOTTOM } else { HWND_TOP }),
                     r.left,
                     r.top,
                     r.right - r.left,
@@ -1359,7 +1372,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESUL
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if controls_mouse(hwnd, msg, w, l) => LRESULT(0),
             WM_LBUTTONDOWN => {
                 // Inside the main window, a click gives the video the keys (F11, Esc, F3).
-                if let Some(st) = WINDOWS.lock().unwrap().get(&(hwnd.0 as isize)) {
+                // Only inside the app's window (as T): a popped-out one highlighted in theater left
+                // its big place black.
+                if let Some(st) = WINDOWS.lock().unwrap().get(&(hwnd.0 as isize)).filter(|st| st.parent != 0 && !st.popped && st.fullscreen.is_none()) {
                     st.stats.clicks.fetch_add(1, Ordering::Relaxed);
                 }
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(hwnd));
@@ -1399,7 +1414,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESUL
             WM_KEYDOWN if w.0 == 0x54 => {
                 // STREAMER_DEBUG_T_REPEATS: repeats counted too (the spoiled variant).
                 let repeat = (l.0 >> 30) & 1 != 0 && std::env::var_os("STREAMER_DEBUG_T_REPEATS").is_none();
-                if let Some(st) = WINDOWS.lock().unwrap().get(&(hwnd.0 as isize)).filter(|st| !repeat && st.parent != 0 && !st.popped && st.fullscreen.is_none()) {
+                if let Some(st) = WINDOWS.lock().unwrap().get(&(hwnd.0 as isize)).filter(|st| !repeat && st.parent != 0 && !st.popped && !st.hidden && st.fullscreen.is_none()) {
                     st.stats.theater_keys.fetch_add(1, Ordering::Relaxed);
                 }
                 LRESULT(0)
@@ -1652,6 +1667,7 @@ unsafe fn run(
             video: false,
             parent,
             slot: None,
+            under: false,
             popped: false,
             hidden: false,
             fs_from_embedded: false,

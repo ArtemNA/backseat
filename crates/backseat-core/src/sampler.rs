@@ -341,6 +341,8 @@ fn sample(inner: &Mutex<Inner>) {
         let (holds, stalls) = (w.viewer.stats.video_holds.load(Ordering::Relaxed), w.viewer.stats.video_stalls.load(Ordering::Relaxed));
         let gaps = w.viewer.stats.frame_interval.take();
         let net = w.viewer.net();
+        // Reads webrtcbin's state (its own lock, held while it negotiates): before ours.
+        let link = link_name(w.viewer.link());
         let mut i = inner.lock().unwrap();
         let (f0, p0, t0) = i.last.get(&w.streamer).copied().unwrap_or((frames, shown, now));
         let dt = now.duration_since(t0).as_secs_f64().max(0.001);
@@ -390,7 +392,7 @@ fn sample(inner: &Mutex<Inner>) {
             embedded: st.embedded,
             popped: w.viewer.window.is_some() && !st.embedded,
             muted: w.viewer.muted(),
-            link: link_name(w.viewer.link()),
+            link,
             codec: w
                 .viewer
                 .video_codec
@@ -526,10 +528,12 @@ fn sample(inner: &Mutex<Inner>) {
             .collect();
         let rate: HashMap<String, f64> = layers.iter().map(|l| (l.quality.clone(), l.mbit)).collect();
         let layer_of: HashMap<u64, String> = h.viewer_layers().into_iter().map(|(id, q)| (id, q.to_string())).collect();
-        let mut i = inner.lock().unwrap();
+        // Asked before the lock: get-stats waits on each viewer's webrtcbin, and the window
+        // reads this lock every second (it froze while a connection was busy).
         let links = h.viewer_links();
-        let viewers: Vec<ViewerRow> = h
-            .viewer_quality()
+        let qs = h.viewer_quality();
+        let mut i = inner.lock().unwrap();
+        let viewers: Vec<ViewerRow> = qs
             .iter()
             .map(|q| ViewerRow {
                 link: links.iter().find(|(id, _)| *id == q.id).map(|(_, l)| link_name(*l)).unwrap_or("connecting"),
@@ -555,7 +559,6 @@ fn sample(inner: &Mutex<Inner>) {
         let upload_mbit = if std::env::var_os("STREAMER_DEBUG_UPLOAD_PER_LAYER").is_some() {
             rate.values().sum()
         } else {
-            let qs = h.viewer_quality();
             let mut total = 0.0;
             for q in &qs {
                 let (b0, t0) = i.sent.get(&q.id).copied().unwrap_or((q.bytes_sent, now));
@@ -588,6 +591,7 @@ fn sample(inner: &Mutex<Inner>) {
             i.minute = Some(now);
         }
         let since = *i.live_since.get_or_insert(now);
+        drop(i);
         h.housekeeping();
         if std::env::var_os("STREAMER_APP_DEBUG_STATS").is_some() {
             eprintln!(

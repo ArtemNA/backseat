@@ -64,6 +64,8 @@ pub struct Room {
     pub preview_on: bool,
     /// The preview shown big (a click on it), from a larger picture (core::set_preview_big).
     pub preview_big: bool,
+    /// When the studio's panel (where the preview shows) was last drawn.
+    pub panel_seen: std::cell::Cell<Option<std::time::Instant>>,
 }
 
 fn mbit(kbit: u32) -> String {
@@ -577,10 +579,25 @@ impl Shell {
     /// (a window behind the game costs nothing), about 5 times a second. Each picture
     /// replaces the last in the GPU atlas.
     pub fn sync_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Tests: STREAMER_APP_TEST_PREVIEW_BIG opens the studio with the preview big once live.
+        if std::env::var_os("STREAMER_APP_TEST_PREVIEW_BIG").is_some() && self.snap.live.is_some() && !self.room.preview_big {
+            self.layout.studio = true;
+            self.room.preview_big = true;
+        }
+        // Tests: STREAMER_APP_TEST_PREVIEW_TOGGLE, big and small by turns every 3 s.
+        if std::env::var_os("STREAMER_APP_TEST_PREVIEW_TOGGLE").is_some() {
+            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            self.layout.studio = true;
+            self.room.preview_big = (START.get_or_init(std::time::Instant::now).elapsed().as_secs() / 3) % 2 == 0;
+        }
         // STREAMER_DEBUG_PREVIEW_ALWAYS: also while the window is behind (the spoiled variant).
         let front = window.is_window_active() || std::env::var_os("STREAMER_DEBUG_PREVIEW_ALWAYS").is_some();
         // With no viewer yet the preview starts the capture itself (`Host::set_preview`).
-        let want = self.snap.live.is_some() && front;
+        // Only while it is on screen (the studio's panel drawn in the last 1.5 s): elsewhere (Home,
+        // another room, the chat) nobody sees it, and before the first viewer it alone keeps the
+        // capture running. STREAMER_DEBUG_PREVIEW_UNSEEN: whether seen or not, as before.
+        let seen = self.room.panel_seen.get().is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500)) || std::env::var_os("STREAMER_DEBUG_PREVIEW_UNSEEN").is_some();
+        let want = self.snap.live.is_some() && front && seen;
         if want != self.room.preview_on {
             self.room.preview_on = want;
             if std::env::var_os("STREAMER_DEBUG_PREVIEW_LOG").is_some() {
@@ -598,17 +615,6 @@ impl Shell {
             return;
         }
         // Every time: a stream started again has a new host with its preview off.
-        // Tests: STREAMER_APP_TEST_PREVIEW_BIG opens the studio with the preview big once live.
-        if std::env::var_os("STREAMER_APP_TEST_PREVIEW_BIG").is_some() && !self.room.preview_big {
-            self.layout.studio = true;
-            self.room.preview_big = true;
-        }
-        // Tests: STREAMER_APP_TEST_PREVIEW_TOGGLE, big and small by turns every 3 s.
-        if std::env::var_os("STREAMER_APP_TEST_PREVIEW_TOGGLE").is_some() {
-            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-            self.layout.studio = true;
-            self.room.preview_big = (START.get_or_init(std::time::Instant::now).elapsed().as_secs() / 3) % 2 == 0;
-        }
         core::set_preview(&self.core, true);
         // STREAMER_DEBUG_PREVIEW_NO_BIG: the picture stays small (the spoiled variant).
         // Big only while it shows (the studio open): elsewhere nobody sees it.
@@ -662,6 +668,7 @@ impl Shell {
 
     pub(crate) fn live_panel(&self, l: &LiveStats, cx: &mut Context<Self>) -> impl IntoElement {
         let big = self.room.preview_big;
+        self.room.panel_seen.set(Some(std::time::Instant::now()));
         let active: Vec<_> = l.layers.iter().filter(|x| !x.parked).collect();
         let fps = active.iter().map(|x| x.fps).fold(0.0, f64::max).round();
         let limit = settings_upload_limit();
