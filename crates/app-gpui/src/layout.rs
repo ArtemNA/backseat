@@ -1135,7 +1135,7 @@ impl Shell {
 
     /// The chat over the main stream (the stream-first layout with its history closed): the
     /// room's messages that came in the last `OVER_SECS`, three at most, oldest first, and the
-    /// streamer whose video shows them (the first watched). Timed by when each showed here, not
+    /// streamer whose video shows them (the highlighted one). Timed by when each showed here, not
     /// by its author's clock; ones written over two minutes ago (history loaded) never show.
     /// From the chat as it is: no lock or wait here. STREAMER_DEBUG_NO_CHAT_OVER: none.
     pub fn overlay_chat(&mut self) -> (Option<u64>, Vec<(String, String)>) {
@@ -1143,11 +1143,14 @@ impl Shell {
         let now = std::time::Instant::now();
         let room = chat::room_conv(&self.chat.room);
         let shown = self.stream_first() && !self.layout.history && self.chat.current() == room && std::env::var_os("STREAMER_DEBUG_NO_CHAT_OVER").is_none();
+        // Every message of the open conversation, shown over the stream or not (seen in the
+        // history column, it is not new when the column closes).
         for m in &self.chat.msgs {
             self.over_seen.entry(m.id.clone()).or_insert(now);
         }
-        let ids: std::collections::HashSet<&str> = self.chat.msgs.iter().map(|m| m.id.as_str()).collect();
-        self.over_seen.retain(|id, _| ids.contains(id.as_str()));
+        // Kept for a while across a switch of conversation (back again, they are not new), let
+        // go after 5 minutes (a message is shown for at most 2).
+        self.over_seen.retain(|_, t| now.duration_since(*t) < std::time::Duration::from_secs(300));
         if !shown {
             return (None, vec![]);
         }
@@ -1178,8 +1181,10 @@ impl Shell {
     }
 
     /// Picks the highlighted stream (a bar's click; a click on a picture comes through
-    /// `sync_stage_focus`).
+    /// `sync_stage_focus`). Clicks on pictures before this one are taken in first, so they do
+    /// not win over it.
     pub fn set_stage_focus(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.sync_stage_focus();
         if self.layout.focus != Some(id) {
             self.layout.focus = Some(id);
             self.sync_stage_focus();
@@ -1187,11 +1192,25 @@ impl Shell {
         }
     }
 
-    /// Each tick: a click on a watched picture highlights that stream; the highlighted one's
-    /// sound at its volume, the others' quieter. Sent only on a change (of the highlight or
-    /// of the watches: a new watch starts at its full volume).
+    /// Every 150 ms: what was done on the pictures (`sync_stage_focus`), and a redraw when it
+    /// changed something or the theater's other streams are to show or go.
+    pub fn poll_video_input(&mut self, cx: &mut Context<Self>) {
+        let before = (self.layout.focus, self.layout.theater, self.layout.stirred);
+        self.sync_stage_focus();
+        let stirring = self.layout.theater && self.layout.stirred.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(4));
+        if before != (self.layout.focus, self.layout.theater, self.layout.stirred) || stirring {
+            cx.notify();
+        }
+    }
+
+    /// A click on a watched picture highlights that stream (the newest click of a tick: the
+    /// last stream in the list with one); the highlighted one's sound at its volume, the
+    /// others' quieter. Sent only on a change (of the highlight or of the watches: a new
+    /// watch starts at its full volume). T in the pictures: theater on or off, once per press
+    /// (an odd count of them since the last look turns it over).
     pub fn sync_stage_focus(&mut self) {
         let input = core::video_input(&self.core);
+        let mut presses = 0;
         for i in &input {
             let Some(seen) = self.layout.clicks.insert(i.streamer, *i) else { continue };
             if seen.clicks < i.clicks {
@@ -1200,14 +1219,14 @@ impl Shell {
             if seen.moves < i.moves {
                 self.layout.stirred = Some(std::time::Instant::now());
             }
-            // T in a video: theater mode on or off, as T in the app.
-            if seen.theater_keys < i.theater_keys {
-                self.layout.theater = !self.layout.theater;
-                if std::env::var_os("STREAMER_APP_TEST_GPUI").is_some() {
-                    eprintln!("theater: {} (T in a video)", if self.layout.theater { "on" } else { "off" });
-                }
-                self.layout.stirred = Some(std::time::Instant::now());
+            presses += i.theater_keys.saturating_sub(seen.theater_keys);
+        }
+        if presses % 2 == 1 {
+            self.layout.theater = !self.layout.theater;
+            if std::env::var_os("STREAMER_APP_TEST_GPUI").is_some() {
+                eprintln!("theater: {} (T in a video)", if self.layout.theater { "on" } else { "off" });
             }
+            self.layout.stirred = Some(std::time::Instant::now());
         }
         self.layout.clicks.retain(|id, _| input.iter().any(|w| w.streamer == *id));
         let focus = self.stage_focus();
@@ -1222,7 +1241,6 @@ impl Shell {
             self.layout.focus_sent = Some(key);
         }
     }
-
     /// Sets how several watched streams share the stage (kept in the settings).
     pub fn set_arrange(&mut self, a: u8, cx: &mut Context<Self>) {
         self.layout.arrange = a;

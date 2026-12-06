@@ -372,13 +372,15 @@ fn sample(inner: &Mutex<Inner>) {
             h.pop_front();
         }
         let (_, h0, s0) = *h.front().unwrap();
-        let (holds_min, stalls_min) = (holds - h0, stalls - s0);
+        // A new watch of the same streamer within a second starts its counts at 0 again.
+        let (holds_min, stalls_min) = (holds.saturating_sub(h0), stalls.saturating_sub(s0));
         let st = w.viewer.window.as_ref().map(|x| x.state()).unwrap_or_default();
         watches.push(WatchStats {
             mbit,
             loss_pct,
             ping_ms: w.clock.best_rtt_ns().map(|n| n as f64 / 1e6).unwrap_or(0.0),
-            server_ms: w.clock.server_rtt_ns().map(|n| n as f64 / 1e6).unwrap_or(0.0),
+            // A direct session has no server: its "server" pings go over the direct link.
+            server_ms: w.clock.server_rtt_ns().filter(|_| !s.direct).map(|n| n as f64 / 1e6).unwrap_or(0.0),
             road_ms,
             reserve_ms: w.viewer.stats.video_reserve_ms.load(Ordering::Relaxed) as f64,
             holds_min,
@@ -398,9 +400,9 @@ fn sample(inner: &Mutex<Inner>) {
                 .map(|(c, dec)| if dec == "dav1ddec" { format!("{c} · CPU (dav1d)") } else { format!("{c} · GPU") })
                 .unwrap_or_default(),
             streamer: w.streamer,
-            received_fps: (frames - f0) as f64 / dt,
+            received_fps: frames.saturating_sub(f0) as f64 / dt,
             shown_fps: (shown.saturating_sub(p0)) as f64 / dt,
-            drop_late: (frames - f0).saturating_sub(pulled) as f64 / dt,
+            drop_late: frames.saturating_sub(f0).saturating_sub(pulled) as f64 / dt,
             drop_queue: drops.1.saturating_sub(d0.1) as f64 / dt,
             drop_busy: drops.2.saturating_sub(d0.2) as f64 / dt,
             latency_ms,

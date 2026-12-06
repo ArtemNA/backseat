@@ -1817,6 +1817,9 @@ fn add_audio(
             }
         });
     }
+    // Once more, now that the volume is in the pipeline: a mute, a volume or the stage's
+    // quieter set while the branch was made found no element to act on.
+    audio.apply(pipeline);
     measure(&depay, &decoder, 48_000, clock, started, None, stats.audio_latency.clone());
     eprintln!(
         "viewer: sound branch ready ({}, sync {audio_sync}, {} at {}%{})",

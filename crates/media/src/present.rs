@@ -246,6 +246,8 @@ struct WinState {
     video: bool,
     closed: Arc<AtomicBool>,
     stats: Arc<RenderStats>,
+    /// Where the pointer was at the last mouse move counted (`count_move`).
+    last_move: Option<isize>,
     /// Placement and style before fullscreen, while fullscreen.
     fullscreen: Option<(WINDOWPLACEMENT, i32)>,
     topmost: bool,
@@ -641,17 +643,24 @@ pub fn default_parent() -> isize {
     DEFAULT_PARENT.load(Ordering::SeqCst)
 }
 
-/// Puts the window where WinState says: a child of the app's main window at its slot,
-/// or a window of its own. Never holds the state lock while calling into Win32, since
-/// those calls can send messages back to this window.
-/// Counts a mouse move over the picture (RenderStats::moves); never handles it (false).
-fn count_move(hwnd: HWND) -> bool {
-    if let Some(st) = WINDOWS.lock().unwrap().get(&(hwnd.0 as isize)) {
-        st.stats.moves.fetch_add(1, Ordering::Relaxed);
+/// Counts a mouse move over the picture (`RenderStats::moves`) when the pointer is somewhere
+/// else than at the last one: Windows also sends WM_MOUSEMOVE to the window under a pointer
+/// that stood still when windows are shown, hidden or moved (the theater's other streams
+/// going away would bring them back). Never handles it (false).
+fn count_move(hwnd: HWND, at: isize) -> bool {
+    if let Some(st) = WINDOWS.lock().unwrap().get_mut(&(hwnd.0 as isize)) {
+        // STREAMER_DEBUG_COUNT_EVERY_MOVE: each one counted (the spoiled variant).
+        if st.last_move != Some(at) || std::env::var_os("STREAMER_DEBUG_COUNT_EVERY_MOVE").is_some() {
+            st.last_move = Some(at);
+            st.stats.moves.fetch_add(1, Ordering::Relaxed);
+        }
     }
     false
 }
 
+/// Puts the window where WinState says: a child of the app's main window at its slot,
+/// or a window of its own. Never holds the state lock while calling into Win32, since
+/// those calls can send messages back to this window.
 unsafe fn apply_place(hwnd: HWND) {
     let (parent, slot, popped, hidden, fs) = {
         let map = WINDOWS.lock().unwrap();
@@ -1343,7 +1352,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESUL
             // over the zoomed picture, the arrows of a drag.
             WM_SETCURSOR if (l.0 & 0xFFFF) as u32 == HTCLIENT && (controls_cursor(hwnd) || pan_cursor(hwnd)) => LRESULT(1),
             // Counted for the app (its theater shows the other streams on a move), then as before.
-            WM_MOUSEMOVE if count_move(hwnd) => LRESULT(0),
+            WM_MOUSEMOVE if count_move(hwnd, l.0) => LRESULT(0),
             WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_LBUTTONUP if controls_mouse(hwnd, msg, w, l) => LRESULT(0),
             WM_MOUSEMOVE | WM_LBUTTONUP if pan_mouse(hwnd, msg, l) => LRESULT(0),
             WM_MOUSEMOVE | WM_LBUTTONUP => DefWindowProcW(hwnd, msg, w, l),
@@ -1385,8 +1394,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESUL
                 LRESULT(0)
             }
             // T: the app's theater mode (it reads the count).
+            // Not a key held down (its repeats), and only inside the app's window: popped out or
+            // full screen, the app's theater would show a stream that is not in it.
             WM_KEYDOWN if w.0 == 0x54 => {
-                if let Some(st) = WINDOWS.lock().unwrap().get(&(hwnd.0 as isize)) {
+                // STREAMER_DEBUG_T_REPEATS: repeats counted too (the spoiled variant).
+                let repeat = (l.0 >> 30) & 1 != 0 && std::env::var_os("STREAMER_DEBUG_T_REPEATS").is_none();
+                if let Some(st) = WINDOWS.lock().unwrap().get(&(hwnd.0 as isize)).filter(|st| !repeat && st.parent != 0 && !st.popped && st.fullscreen.is_none()) {
                     st.stats.theater_keys.fetch_add(1, Ordering::Relaxed);
                 }
                 LRESULT(0)
@@ -1624,6 +1637,7 @@ unsafe fn run(
         WinState {
             closed,
             stats: stats.clone(),
+            last_move: None,
             fullscreen: None,
             topmost: false,
             overlay: overlay_on,

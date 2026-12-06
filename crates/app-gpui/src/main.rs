@@ -294,6 +294,8 @@ impl Shell {
             cx.background_executor().timer(Duration::from_millis(150)).await;
             let alive = this.update_in(cx, |s, window, cx| {
                 s.sync_preview(window, cx);
+                // Clicks, mouse moves and T in the videos: at once, not with the 1 s tick.
+                s.poll_video_input(cx);
                 // A stream's sound changed (here or in its video window): saved for the next ones.
                 if let Some((muted, volume)) = core::take_stream_sound_change() {
                     set_setting("watch.muted", serde_json::Value::Bool(muted));
@@ -1395,7 +1397,7 @@ impl Render for Shell {
 
 // Icons (lucide): gpui-kit's default set for its components, plus the few this app uses that
 // the default set leaves out. Only these are in the exe, not the whole catalog.
-gpui_kit::assets::icon_assets!(ExtraIcons, [UserPlus, LogOut, Volume2, VolumeX, SquareArrowOutUpRight, PictureInPicture, Maximize, Plus, Settings, Monitor, Mic, MicOff, Headphones, HeadphoneOff, PhoneOff, Zap, Link2, MessageSquare, Send, AtSign, Play, Paperclip, File, Image, Users, SlidersHorizontal, MonitorOff, Activity, Gamepad2, ScreenShare, FolderOpen]);
+gpui_kit::assets::icon_assets!(ExtraIcons, [UserPlus, LogOut, Volume2, VolumeX, SquareArrowOutUpRight, PictureInPicture, Maximize, Plus, Settings, Monitor, Mic, MicOff, Headphones, HeadphoneOff, PhoneOff, Zap, Link2, MessageSquare, Send, AtSign, Play, Paperclip, File, Image, Users, SlidersHorizontal, MonitorOff, Activity, Gamepad2, ScreenShare, FolderOpen, TvMinimalPlay, Minimize]);
 
 struct AppAssets;
 

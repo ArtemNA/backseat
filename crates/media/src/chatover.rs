@@ -74,10 +74,11 @@ impl ChatOver {
     /// `lines`, oldest first, from the bottom left of `back` (`size` pixels) upwards; none in a
     /// window too small for them.
     pub unsafe fn draw(&mut self, back: &ID3D11Texture2D, size: (u32, u32), lines: &[(String, String)]) -> Result<()> {
-        // Layouts of lines no longer shown go.
-        self.laid.retain(|(t, ..)| lines.contains(t));
         let s = self.scale;
         let max_w = (MAX_W * s).min(size.0 as f32 * 0.5 - 2.0 * PAD_X * s).floor();
+        // Layouts of lines no longer shown go, and those for another width (a window being
+        // resized laid them out anew at each size).
+        self.laid.retain(|(t, mw, ..)| *mw == max_w && lines.contains(t));
         if lines.is_empty() || max_w < 80.0 * s || size.1 as f32 <= (BOTTOM + MARGIN) * s {
             return Ok(());
         }

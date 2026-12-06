@@ -146,6 +146,8 @@ const SILENT_FOR: Duration = Duration::from_secs(6);
 fn pump(ws: &mut Ws, out_rx: &mpsc::Receiver<ClientMsg>, in_tx: &mpsc::Sender<ServerMsg>, break_at: &mut Option<Instant>, keep_place: &std::sync::atomic::AtomicBool, stall: &mut Option<(Instant, Instant)>, rtt_ms: &std::sync::atomic::AtomicU64) -> End {
     // Our last ping's time: its pong gives the round trip to the server (or its proxy).
     let mut ping_at: Option<Instant> = None;
+    // A new connection: the last one's round trip says nothing about it.
+    rtt_ms.store(0, std::sync::atomic::Ordering::Relaxed);
     let mut alive = Instant::now() - Duration::from_secs(1);
     let mut heard = Instant::now();
     let watchdog = std::env::var_os("STREAMER_DEBUG_NO_WATCHDOG").is_none();
@@ -259,7 +261,7 @@ fn pump(ws: &mut Ws, out_rx: &mpsc::Receiver<ClientMsg>, in_tx: &mpsc::Sender<Se
                 heard = Instant::now();
                 // STREAMER_DEBUG_NO_SERVER_RTT: never measured (the spoiled variant).
                 if let Some(at) = ping_at.take().filter(|_| std::env::var_os("STREAMER_DEBUG_NO_SERVER_RTT").is_none()) {
-                    rtt_ms.store(at.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+                    rtt_ms.store((at.elapsed().as_millis() as u64).max(1), std::sync::atomic::Ordering::Relaxed);
                 }
             }
             // Pongs to our pings, pings from the server: the link carries.

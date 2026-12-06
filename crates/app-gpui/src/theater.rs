@@ -39,7 +39,9 @@ impl Shell {
     }
 
     /// A stream's video window placed over this box (physical px of the window's client area).
-    fn video_box(&self, id: u64) -> impl IntoElement {
+    /// Placed anew, it lies on top: the windows of `above` are then placed again after it (the
+    /// small ones over the big one, drawn after it).
+    fn video_box(&self, id: u64, above: Vec<u64>) -> impl IntoElement {
         let embedded = self.snap.watches.iter().find(|w| w.streamer == id).is_some_and(|w| w.embedded);
         let (core, placed) = (self.core.clone(), self.room.placed.clone());
         canvas(
@@ -52,6 +54,9 @@ impl Shell {
                 if placed.get(&id) != Some(&rect) {
                     core::video_place(&core, id, rect);
                     placed.insert(id, rect);
+                    for a in &above {
+                        placed.remove(a);
+                    }
                 }
             },
             |_, _, _, _| {},
@@ -122,9 +127,9 @@ impl Shell {
             .min_h_0()
             .relative()
             .bg(rgb(0x000000))
-            .when_some(main.as_ref(), |d, p| d.child(self.video_box(p.id)))
+            .when_some(main.as_ref(), |d, p| d.child(self.video_box(p.id, if stirred { others.iter().map(|o| o.id).collect() } else { vec![] })))
             .when(stirred && !others.is_empty(), |d| {
-                d.child(div().absolute().left_0().right_0().bottom(px(16.)).flex().justify_center().gap_3().children(others.iter().map(|p| div().w(px(THUMB.0)).h(px(THUMB.1)).child(self.video_box(p.id)))))
+                d.child(div().absolute().left_0().right_0().bottom(px(16.)).flex().justify_center().gap_3().children(others.iter().map(|p| div().w(px(THUMB.0)).h(px(THUMB.1)).child(self.video_box(p.id, vec![])))))
             });
         div().id("theater").size_full().flex().flex_col().child(bar).child(picture).into_any_element()
     }

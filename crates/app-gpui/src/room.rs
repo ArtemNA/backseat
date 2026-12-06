@@ -261,7 +261,7 @@ impl Shell {
         // under the video windows as the lists were.
         let menu_open = (self.voice_menu.is_some() || self.room_menu.is_some() || self.link_menu.is_some()) && std::env::var_os("STREAMER_DEBUG_LISTS_UNDER_VIDEO").is_none();
         // And while the middle shows no stage (Home, the studio, a folded stage).
-        let hide = self.join_shown() || self.dialog_open() || list_open || menu_open || self.chat.picking || self.chat.lightbox.is_some() || (core::chats::enabled() && self.stage_hidden());
+        let hide = self.join_shown() || self.dialog_open() || list_open || menu_open || self.chat.picking || self.chat.lightbox.is_some() || (core::chats::enabled() && self.stage_hidden() && !(self.layout.theater && !self.narrow()));
         let session = self.core.session.lock().unwrap().clone();
         // By identity: a stopped watch and a new one of the same streamer differ.
         let mut watches: Vec<usize> = session.map(|s| s.watching().iter().map(|w| std::sync::Arc::as_ptr(w) as usize).collect()).unwrap_or_default();
@@ -603,9 +603,16 @@ impl Shell {
             self.layout.studio = true;
             self.room.preview_big = true;
         }
+        // Tests: STREAMER_APP_TEST_PREVIEW_TOGGLE, big and small by turns every 3 s.
+        if std::env::var_os("STREAMER_APP_TEST_PREVIEW_TOGGLE").is_some() {
+            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            self.layout.studio = true;
+            self.room.preview_big = (START.get_or_init(std::time::Instant::now).elapsed().as_secs() / 3) % 2 == 0;
+        }
         core::set_preview(&self.core, true);
         // STREAMER_DEBUG_PREVIEW_NO_BIG: the picture stays small (the spoiled variant).
-        core::set_preview_big(&self.core, self.room.preview_big && std::env::var_os("STREAMER_DEBUG_PREVIEW_NO_BIG").is_none());
+        // Big only while it shows (the studio open): elsewhere nobody sees it.
+        core::set_preview_big(&self.core, self.room.preview_big && self.layout.studio && std::env::var_os("STREAMER_DEBUG_PREVIEW_NO_BIG").is_none());
         if let Some((w, h, px)) = core::preview_frame(&self.core) {
             if let Some(buf) = image::RgbaImage::from_raw(w, h, px) {
                 let new = std::sync::Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));

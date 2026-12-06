@@ -101,7 +101,7 @@ const PREVIEW_FPS: u32 = 5;
 /// The preview shown big (`Host::set_preview_big`).
 const PREVIEW_BIG_W: u32 = 960;
 const PREVIEW_BIG_H: u32 = 540;
-const PREVIEW_BIG_FPS: u32 = 15;
+const PREVIEW_BIG_FPS: u32 = 8;
 
 /// One encoder at one quality, fed from the shared capture.
 struct Layer {

@@ -758,18 +758,20 @@ pub fn my_link(app: &App, watches: &[sampler::WatchStats]) -> MyLink {
     l.server_ms = app.session.lock().unwrap().clone().and_then(|s| s.server_rtt_ms());
     let Some(s) = voice_session(app) else { return l };
     let Some(v) = s.voice() else { return l };
+    // All from the voice's own session (it may be a room in the background, not the open one).
     let names: std::collections::HashMap<u64, String> = s.peers().into_iter().map(|p| (p.id, p.name)).collect();
-    let view = voice_view(app);
-    for id in view.members.iter().copied().filter(|id| *id != s.id) {
+    let links = v.links();
+    let mut members = s.voice_members();
+    members.sort_unstable();
+    members.dedup();
+    for id in members.into_iter().filter(|id| *id != s.id) {
+        use media::voice::Link;
         let lat = v.peer_latency(id);
-        let path = if view.connecting.contains(&id) {
-            "connecting"
-        } else if view.punching.contains(&id) {
-            "punching"
-        } else if view.punched.contains(&id) {
-            "punched"
-        } else {
-            "direct"
+        let path = match links.iter().find(|(p, _)| *p == id).map(|(_, l)| *l) {
+            None | Some(Link::Connecting) => "connecting",
+            Some(Link::Punching) => "punching",
+            Some(Link::Punched) => "punched",
+            Some(Link::Direct) => "direct",
         };
         l.peers.push(LinkPeer {
             id,
