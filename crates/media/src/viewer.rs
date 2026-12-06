@@ -1655,9 +1655,12 @@ fn add_audio(
         }
     }
     // A sound with no wait before the speakers: the picture waits for nothing and keeps no
-    // reserve of its own (see `playout::SOUND_UNPACED`). `wait_queue` sets the wait otherwise.
+    // reserve of its own (see `playout::SOUND_UNPACED`), once its branch is linked (a branch that
+    // failed to build leaves the picture its own reserve). `wait_queue` sets the wait otherwise.
     let paced = shared_tail.is_none() && audio_sync && !debug_level && crate::playout::on();
-    audio.video_wait.store(if paced { 0 } else { crate::playout::SOUND_UNPACED }, Ordering::Relaxed);
+    if paced {
+        audio.video_wait.store(0, Ordering::Relaxed);
+    }
     let chain = if let Some((tail, input)) = shared_tail {
         *audio.output.lock().unwrap() = Some(input);
         let mut c = vec![depay.clone(), decoder.clone(), make("audioconvert")?, volume];
@@ -1683,6 +1686,9 @@ fn add_audio(
         c
     };
     link_branch(pipeline, pad, &chain)?;
+    if !paced {
+        audio.video_wait.store(crate::playout::SOUND_UNPACED, Ordering::Relaxed);
+    }
     if let (Some(s), true) = (&own_sink, follow) {
         crate::playback::follow_new(s, &set_to);
     }

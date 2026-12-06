@@ -61,6 +61,12 @@ const HOLD_MS: u64 = 40;
 const OUTAGE_MS: u64 = 1000;
 const RESERVE_WINDOW: Duration = Duration::from_secs(120);
 
+/// `RESERVE_WINDOW`; tests: STREAMER_DEBUG_STREAM_RESERVE_WINDOW_SECS, another.
+fn reserve_window() -> Duration {
+    static W: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *W.get_or_init(|| std::env::var("STREAMER_DEBUG_STREAM_RESERVE_WINDOW_SECS").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs).unwrap_or(RESERVE_WINDOW))
+}
+
 /// How far over the wait kept the wait may go before it is played out faster. 100 ms on top of
 /// a 200 ms reserve kept the sound 0.2-0.3 s late, 0.44 s at peaks (stream-drift-gate with
 /// holds, 2026-12-01; the user's limit: 0.1-0.2 s). STREAMER_DEBUG_STREAM_LOOSE: 100 ms, no cut
@@ -103,7 +109,7 @@ impl Reserve {
     }
 
     pub fn target(&mut self, base: u64, now: std::time::Instant) -> u64 {
-        while self.holds.front().is_some_and(|(t, _)| now.duration_since(*t) > RESERVE_WINDOW) {
+        while self.holds.front().is_some_and(|(t, _)| now.duration_since(*t) > reserve_window()) {
             self.holds.pop_front();
         }
         let mut v: Vec<u64> = self.holds.iter().map(|h| h.1).collect();
@@ -276,6 +282,19 @@ fn tenths_now() -> u64 {
     EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 / 100 + 1
 }
 
+/// How long the picture waits (before the target is taken off): the reserve kept, or the sound's
+/// own wait while it is over that (a reserve that came down: the sound plays its surplus out only
+/// once its window sees it, up to 5 s on, and faster; the picture went straight down and ran up to
+/// ~0.3 s ahead of the sound for seconds, 2026-12-06). Under the reserve (the queue ran dry in a
+/// hold, the frames were held too) the reserve. STREAMER_DEBUG_VIDEO_WAIT_KEEP: the reserve only.
+pub fn picture_wait(keep: u64, sound_wait: u64) -> u64 {
+    static KEEP_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *KEEP_ONLY.get_or_init(|| std::env::var_os("STREAMER_DEBUG_VIDEO_WAIT_KEEP").is_some()) {
+        return keep;
+    }
+    keep.max(sound_wait)
+}
+
 /// Whether the stream's sound goes through the wait (off: STREAMER_DEBUG_STREAM_NO_PLAYOUT,
 /// the old way, for A/B and the spoiled run of the gates).
 pub fn on() -> bool {
@@ -362,6 +381,9 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
     // The wait of each piece played, summed, and how many: its mean in the report.
     let mean = Arc::new(Mutex::new((0u64, 0u64)));
     let mean2 = mean.clone();
+    // The sound's wait, smoothed over ~200 ms: the picture waits as much while the sound plays a
+    // surplus out (picture_wait).
+    let smooth = Mutex::new(0f64);
     out.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
         let Some(p) = pw.upgrade() else { return gst::PadProbeReturn::Ok };
         let (Some(clock), Some(base)) = (p.clock(), p.base_time()) else { return gst::PadProbeReturn::Ok };
@@ -376,7 +398,15 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
             .unwrap_or(0);
         let keep = if fixed { target } else { reserve.lock().unwrap().target(target, std::time::Instant::now()) };
         let after_gap = !loose() && last_gap.lock().unwrap().is_some_and(|t| t.elapsed() < AFTER_GAP);
-        video_wait.store(pack_wait(keep.saturating_sub(target)), std::sync::atomic::Ordering::Relaxed);
+        let smoothed = {
+            let mut s = smooth.lock().unwrap();
+            *s += (level as f64 - *s) * (piece as f64 / 200.0).min(1.0);
+            // Not over the wait now: a cut takes the sound down at once (the picture must not rise
+            // on the average's lag, then come down slowly behind it), and a moment's spike is not
+            // followed either.
+            (*s as u64).min(level)
+        };
+        video_wait.store(pack_wait(picture_wait(keep, smoothed).saturating_sub(target)), std::sync::atomic::Ordering::Relaxed);
         // STREAMER_DEBUG_STREAM_NO_CUT: nothing is cut (the spoiled variant: the wait grows).
         let cut = !no_cut && {
             let mut pol = policy.lock().unwrap();
