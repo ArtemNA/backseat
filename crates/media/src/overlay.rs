@@ -58,6 +58,8 @@ pub struct Overlay {
     /// Tests: the frame was saved (`STREAMER_DEBUG_OVERLAY_DUMP`), and since when it is drawn.
     dumped: bool,
     dump_from: Option<std::time::Instant>,
+    /// Drawing on the frame failed and was said (once).
+    failed_said: bool,
 }
 
 /// Tests: the back buffer saved as a 32-bit BMP.
@@ -147,7 +149,7 @@ impl Overlay {
         let muted = brush(0.62, 0.64, 0.70)?;
         let parts = [brush(PARTS[0].0, PARTS[0].1, PARTS[0].2)?, brush(PARTS[1].0, PARTS[1].1, PARTS[1].2)?, brush(PARTS[2].0, PARTS[2].1, PARTS[2].2)?];
         let shade = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.07, g: 0.08, b: 0.09, a: BOX_ALPHA }, None)?;
-        Ok(Self { dc, bitmap, shade, dwrite, fmt, text, muted, parts, scale, drawn: u64::MAX, box_size: (0, 0), dumped: false, dump_from: None })
+        Ok(Self { dc, bitmap, shade, dwrite, fmt, text, muted, parts, scale, drawn: u64::MAX, box_size: (0, 0), dumped: false, dump_from: None, failed_said: false })
     }
 
     pub fn scale(&self) -> f32 {
@@ -287,8 +289,18 @@ impl Overlay {
             bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
             colorContext: std::mem::ManuallyDrop::new(None),
         };
-        let Ok(surface) = back.cast::<IDXGISurface>() else { return };
-        let Ok(target) = self.dc.CreateBitmapFromDxgiSurface(&surface, Some(&props)) else { return };
+        let target = back.cast::<IDXGISurface>().and_then(|surface| self.dc.CreateBitmapFromDxgiSurface(&surface, Some(&props)));
+        let target = match target {
+            Ok(t) => t,
+            Err(e) => {
+                // Said once (each frame would fill the log): the panel is not drawn then.
+                if !self.failed_said {
+                    self.failed_said = true;
+                    eprintln!("overlay: cannot draw on this frame's buffer: {e}");
+                }
+                return;
+            }
+        };
         self.dc.SetTarget(&target);
         self.dc.BeginDraw();
         let dest = D2D_RECT_F { left: m, top: m, right: m + w, bottom: m + h };

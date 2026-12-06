@@ -435,9 +435,28 @@ pub fn test_watch_ui(window: &mut Window, cx: &mut Context<Shell>) {
             }
         });
         ex.timer(Duration::from_secs(6)).await;
-        let _ = this.update(cx, |s, cx| {
+        // Its "Rename", clicked in the menu's window: the field must have the keyboard in the
+        // main window.
+        let _ = this.update(cx, |s, cx| s.test_rename_in_menu_window(cx));
+        ex.timer(Duration::from_millis(1500)).await;
+        let _ = this.update_in(cx, |s, window, cx| {
+            eprintln!("test: watch ui rename field focused {:?}", s.rename_focused(window, cx));
+            s.close_dialog(cx);
             s.close_menus(cx);
             eprintln!("test: watch ui menu closed");
+        });
+        // The game's sharing menu (opens up from the bar at the bottom left, wider than the
+        // side panel): over the video too.
+        ex.timer(Duration::from_secs(4)).await;
+        let _ = this.update(cx, |s, cx| {
+            s.game_menu = Some(point(px(150.), px(700.)));
+            eprintln!("test: watch ui game menu open");
+            cx.notify();
+        });
+        ex.timer(Duration::from_secs(5)).await;
+        let _ = this.update(cx, |s, cx| {
+            s.close_menus(cx);
+            eprintln!("test: watch ui game menu closed");
         });
     })
     .detach();

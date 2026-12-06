@@ -997,6 +997,11 @@ impl Shell {
         card.into_any_element()
     }
 
+    /// Tests: whether the rename's field has the keyboard in `window`.
+    pub(crate) fn rename_focused(&self, window: &Window, cx: &App) -> Option<bool> {
+        self.dialogs.rename.as_ref().map(|(_, name)| name.focus_handle(cx).is_focused(window))
+    }
+
     pub fn open_rename(&mut self, r: crate::Room, window: &mut Window, cx: &mut Context<Self>) {
         let name = cx.new(|cx| InputState::new(window, cx).default_value(r.name.clone()));
         name.focus_handle(cx).focus(window, cx);

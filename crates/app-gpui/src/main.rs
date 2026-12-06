@@ -633,10 +633,7 @@ impl Shell {
                             this.room_menu = None;
                             this.copy_invite(&r2, cx);
                         })))
-                        .child(item("rm-rename", t("rooms.rename"), false).on_click(cx.listener(move |this, _, w, cx| {
-                            this.room_menu = None;
-                            this.open_rename(r3.clone(), w, cx);
-                        })))
+                        .child(item("rm-rename", t("rooms.rename"), false).on_click(cx.listener(move |this, _, w, cx| this.rename_from_menu(r3.clone(), w, cx))))
                         .child(item("rm-remove", t("rooms.remove"), true).on_click(cx.listener(move |this, _, _, cx| {
                             this.room_menu = None;
                             this.forget_room(&r4);
@@ -1356,7 +1353,7 @@ impl Render for Shell {
         let menu = if inline { self.render_room_menu(cx) } else { None };
         let voice_menu = if inline { self.render_voice_menu(cx) } else { None };
         let msg_menu = self.render_msg_menu(window, cx);
-        let game_menu = self.render_game_menu(window, cx);
+        let game_menu = if inline { self.render_game_menu(window, cx) } else { None };
         let link_menu = if inline { self.render_link_menu(window, cx) } else { None };
         let theater = self.theater_on();
         let lightbox = self.render_lightbox(cx);

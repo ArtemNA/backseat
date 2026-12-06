@@ -1174,7 +1174,9 @@ impl Shell {
         // shows only over the picture). STREAMER_DEBUG_THEATER_NO_CHAT_OVER: not in theater with the
         // history kept open, as before (the spoiled variant).
         let theater = self.layout.theater && !self.narrow() && (!self.layout.history || std::env::var_os("STREAMER_DEBUG_THEATER_NO_CHAT_OVER").is_none());
-        let shown = self.stream_first() && (!self.layout.history || theater) && self.chat.current() == room && std::env::var_os("STREAMER_DEBUG_NO_CHAT_OVER").is_none();
+        // Theater shows them whatever the layout under it (a folded stage too).
+        let theater_on = self.layout.theater && !self.narrow() && self.snap.connected;
+        let shown = ((theater_on && theater) || (self.stream_first() && !self.layout.history)) && self.chat.current() == room && std::env::var_os("STREAMER_DEBUG_NO_CHAT_OVER").is_none();
         // Every message of the open conversation, shown over the stream or not (seen in the
         // history column, it is not new when the column closes).
         for m in &self.chat.msgs {

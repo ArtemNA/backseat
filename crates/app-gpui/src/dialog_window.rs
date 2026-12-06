@@ -99,7 +99,7 @@ impl Render for DialogView {
             s.update(cx, |s, cx| match kind {
                 Shows::Dialog(_) => s.render_dialog(cx),
                 // One menu is open at a time; each draws its own see-through backdrop.
-                Shows::Menu => s.render_voice_menu(cx).or_else(|| s.render_room_menu(cx)).or_else(|| s.render_link_menu(window, cx)),
+                Shows::Menu => s.render_voice_menu(cx).or_else(|| s.render_room_menu(cx)).or_else(|| s.render_link_menu(window, cx)).or_else(|| s.render_game_menu(window, cx)),
             })
         });
         // Nothing focused in the window (just opened, or the field that had it made again):
@@ -130,6 +130,14 @@ impl Shell {
     /// Opens, swaps or closes the dialog's own window to match the dialog open now. Called at
     /// each draw of the main window; the window work itself runs right after the draw.
     pub(crate) fn sync_dialog_window(&mut self, cx: &mut Context<Self>) {
+        // A dialog open: no menu of ours over it (it would show nowhere, then come back when
+        // the dialog closed).
+        if self.dialogs.open.is_some() && self.menu_open() {
+            self.voice_menu = None;
+            self.room_menu = None;
+            self.link_menu = None;
+            self.game_menu = None;
+        }
         // Closed: the next one may try its own window again.
         if self.dialogs.open.is_none() && !self.menu_open() {
             FALLBACK.store(false, Ordering::SeqCst);
@@ -197,9 +205,9 @@ impl Shell {
         self.dialogs.open.filter(|k| windowed(*k)).map(Shows::Dialog).or_else(|| (self.dialogs.open.is_none() && self.menu_open() && menus_windowed()).then_some(Shows::Menu))
     }
 
-    /// A menu of ours is open (a voice member's, a room's, my link's).
+    /// A menu of ours is open (a voice member's, a room's, my link's, the game's sharing).
     pub(crate) fn menu_open(&self) -> bool {
-        self.voice_menu.is_some() || self.room_menu.is_some() || self.link_menu.is_some()
+        self.voice_menu.is_some() || self.room_menu.is_some() || self.link_menu.is_some() || self.game_menu.is_some()
     }
 
     /// Our menus are drawn in the main window itself (under the videos: they hide).
@@ -207,10 +215,51 @@ impl Shell {
         !menus_windowed()
     }
 
+    /// Runs `f` with the main window, right after this update: a menu's item that opens
+    /// something with a field or focus (rename, a private chat) is clicked in the menu's own
+    /// window, which goes as the menu closes; made for it, the field took no typing.
+    /// STREAMER_DEBUG_MENU_ACTS_IN_ITS_WINDOW: with the window clicked in, as before (spoiled).
+    pub(crate) fn in_main_window(&mut self, window: &mut Window, cx: &mut Context<Self>, f: impl FnOnce(&mut Shell, &mut Window, &mut Context<Shell>) + 'static) {
+        let main = self.main_win.filter(|_| std::env::var_os("STREAMER_DEBUG_MENU_ACTS_IN_ITS_WINDOW").is_none());
+        let Some(main) = main.filter(|m| *m != window.window_handle()) else {
+            f(self, window, cx);
+            return;
+        };
+        let me = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = main.update(cx, |_, window, cx| {
+                let _ = me.update(cx, |s, cx| f(s, window, cx));
+            });
+        });
+    }
+
+    /// The room menu's "Rename": the menu closes, the rename opens in the main window.
+    pub(crate) fn rename_from_menu(&mut self, r: crate::Room, window: &mut Window, cx: &mut Context<Self>) {
+        self.room_menu = None;
+        cx.notify();
+        self.in_main_window(window, cx, move |s, w, cx| s.open_rename(r, w, cx));
+    }
+
+    /// Tests: the room menu's "Rename" as clicked in the menu's own window (open now).
+    pub(crate) fn test_rename_in_menu_window(&mut self, cx: &mut Context<Self>) {
+        let (Some(d), Some((r, _))) = (self.dialog_win.as_ref(), self.room_menu.clone()) else {
+            eprintln!("test: no menu window to rename from");
+            return;
+        };
+        let handle = d.handle;
+        let me = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, w, cx| {
+                let _ = me.update(cx, |s, cx| s.rename_from_menu(r, w, cx));
+            });
+        });
+    }
+
     pub(crate) fn close_menus(&mut self, cx: &mut Context<Self>) {
         self.voice_menu = None;
         self.room_menu = None;
         self.link_menu = None;
+        self.game_menu = None;
         cx.notify();
     }
 

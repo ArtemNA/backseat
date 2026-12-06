@@ -398,7 +398,9 @@ impl Shell {
                                 .label(t("voice.write"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.voice_menu = None;
-                                    this.message_person(id, window, cx);
+                                    cx.notify();
+                                    // Its chat box focused in the main window (`in_main_window`).
+                                    this.in_main_window(window, cx, move |s, w, cx| s.message_person(id, w, cx));
                                 })),
                         ),
                 )

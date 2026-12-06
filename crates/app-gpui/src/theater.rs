@@ -142,6 +142,13 @@ impl Shell {
         // while) and "Chat history", which leaves theater for the room with its history open.
         // STREAMER_DEBUG_THEATER_NO_BOX: none, as before (the spoiled variant).
         let chat_room = backseat_core::chats::enabled() && std::env::var_os("STREAMER_DEBUG_THEATER_NO_BOX").is_none();
+        // Theater's box writes to the room (what is written there shows over the picture): a
+        // private chat open before goes back to the room's (not in a direct connection, whose
+        // chat is the private one).
+        if chat_room && self.snap.direct.is_none() && (self.chat.home || self.chat.conv.is_some()) {
+            self.chat.home = false;
+            self.chat.conv = None;
+        }
         let bottom = chat_room.then(|| {
             let unread = backseat_core::chats::chat_unread_rooms().get(&self.snap.room).copied().unwrap_or(0);
             div()
