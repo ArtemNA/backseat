@@ -1,6 +1,7 @@
 //! The stream's details panel in the video window (Shift+F3). The text is drawn with Direct2D
-//! into a small texture of its own, only when it changes (about once a second); every frame
-//! then gets a GPU copy of that texture into the corner of the back buffer. All of it runs on
+//! into a small see-through texture of its own, only when it changes (about once a second);
+//! every frame then gets a dark see-through rounded box in the corner of the back buffer and
+//! that texture over it (2026-12-06: it was an opaque square copy, cut at its bottom). All of it runs on
 //! the presentation device, which the decoder never waits for.
 //!
 //! The text comes as lines (`backseat_core::sampler`), fields apart by tabs: "T" a title and
@@ -18,7 +19,12 @@ use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
 
 /// The largest box, in pixels at 100% scale; the texture is made this big times the scale.
 const MAX_W: f32 = 380.0;
-const MAX_H: f32 = 460.0;
+const MAX_H: f32 = 720.0;
+/// Kept under the last line, besides the box's padding (at 100% scale).
+const BOTTOM_EXTRA: f32 = 4.0;
+/// The box's corners and how see-through it is.
+const RADIUS: f32 = 8.0;
+const BOX_ALPHA: f32 = 0.78;
 const PAD: f32 = 14.0;
 /// Distance from the window's corner, at 100% scale.
 const MARGIN: f32 = 12.0;
@@ -36,7 +42,10 @@ struct Formats {
 
 pub struct Overlay {
     dc: ID2D1DeviceContext,
-    tex: ID3D11Texture2D,
+    /// The texture as Direct2D draws into it and draws it from (it is kept alive by it).
+    bitmap: ID2D1Bitmap1,
+    /// The box's background.
+    shade: ID2D1SolidColorBrush,
     dwrite: IDWriteFactory,
     fmt: Formats,
     text: ID2D1SolidColorBrush,
@@ -46,6 +55,47 @@ pub struct Overlay {
     /// Version of the text now in the texture, and the size of the box drawn.
     drawn: u64,
     box_size: (u32, u32),
+    /// Tests: the frame was saved (`STREAMER_DEBUG_OVERLAY_DUMP`), and since when it is drawn.
+    dumped: bool,
+    dump_from: Option<std::time::Instant>,
+}
+
+/// Tests: the back buffer saved as a 32-bit BMP.
+unsafe fn dump(context: &ID3D11DeviceContext, back: &ID3D11Texture2D, size: (u32, u32), path: &std::path::Path) -> Result<()> {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    back.GetDesc(&mut desc);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+    desc.MiscFlags = 0;
+    let device = context.GetDevice()?;
+    let mut staging = None;
+    device.CreateTexture2D(&desc, None, Some(&mut staging))?;
+    let staging = staging.unwrap();
+    context.CopyResource(&staging, back);
+    let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+    context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+    let (w, h) = (size.0.min(desc.Width), size.1.min(desc.Height));
+    let mut out = Vec::with_capacity(54 + (w * h * 4) as usize);
+    let file = 54 + w * h * 4;
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&file.to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(-(h as i32)).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&[0; 24]);
+    for y in 0..h as usize {
+        let row = std::slice::from_raw_parts((map.pData as *const u8).add(y * map.RowPitch as usize), w as usize * 4);
+        out.extend_from_slice(row);
+    }
+    context.Unmap(&staging, 0);
+    std::fs::write(path, out).map_err(|e| windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32), e.to_string()))?;
+    eprintln!("overlay: frame saved {w}x{h}");
+    Ok(())
 }
 
 unsafe fn format(dwrite: &IDWriteFactory, family: windows::core::PCWSTR, weight: DWRITE_FONT_WEIGHT, size: f32) -> Result<IDWriteTextFormat> {
@@ -76,11 +126,13 @@ impl Overlay {
             pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
             dpiX: 96.0,
             dpiY: 96.0,
-            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            // Drawn into and then drawn from: no CANNOT_DRAW.
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
             colorContext: std::mem::ManuallyDrop::new(None),
         };
         let bitmap = dc.CreateBitmapFromDxgiSurface(&tex.cast::<IDXGISurface>()?, Some(&props))?;
-        dc.SetTarget(&bitmap);
+        // Over a see-through texture ClearType has nothing to blend with.
+        dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
         let s = scale;
         let fmt = Formats {
@@ -94,7 +146,8 @@ impl Overlay {
         let text = brush(0.95, 0.96, 0.97)?;
         let muted = brush(0.62, 0.64, 0.70)?;
         let parts = [brush(PARTS[0].0, PARTS[0].1, PARTS[0].2)?, brush(PARTS[1].0, PARTS[1].1, PARTS[1].2)?, brush(PARTS[2].0, PARTS[2].1, PARTS[2].2)?];
-        Ok(Self { dc, tex, dwrite, fmt, text, muted, parts, scale, drawn: u64::MAX, box_size: (0, 0) })
+        let shade = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.07, g: 0.08, b: 0.09, a: BOX_ALPHA }, None)?;
+        Ok(Self { dc, bitmap, shade, dwrite, fmt, text, muted, parts, scale, drawn: u64::MAX, box_size: (0, 0), dumped: false, dump_from: None })
     }
 
     pub fn scale(&self) -> f32 {
@@ -119,15 +172,18 @@ impl Overlay {
             return Ok(());
         }
         let s = self.scale;
+        self.dc.SetTarget(&self.bitmap);
         self.dc.BeginDraw();
-        // Opaque: the box is copied over the video, there is no blending.
-        self.dc.Clear(Some(&D2D1_COLOR_F { r: 0.07, g: 0.08, b: 0.09, a: 1.0 }));
+        // See-through: the box under it is drawn over the video at each frame.
+        self.dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
         // EndDraw whatever the drawing did: a BeginDraw left open broke every later one.
         let drawn = if text.contains('\t') { self.panel(text) } else { self.plain(text) };
-        self.dc.EndDraw(None, None)?;
+        let end = self.dc.EndDraw(None, None);
+        self.dc.SetTarget(None);
+        end?;
         let (bw, bh) = drawn?;
         self.drawn = version;
-        self.box_size = ((bw + 2.0 * PAD * s).min(MAX_W * s).ceil() as u32, (bh + 2.0 * PAD * s).min(MAX_H * s).ceil() as u32);
+        self.box_size = ((bw + 2.0 * PAD * s).min(MAX_W * s).ceil() as u32, (bh + (2.0 * PAD + BOTTOM_EXTRA) * s).min(MAX_H * s).ceil() as u32);
         Ok(())
     }
 
@@ -212,18 +268,46 @@ impl Overlay {
         Ok((inner, y - PAD * s))
     }
 
-    /// Puts the box into the top left corner of `back` (`size` pixels).
+    /// Puts the box into the top left corner of `back` (`size` pixels): a dark see-through
+    /// rounded box, the text over it.
     pub unsafe fn draw(&mut self, context: &ID3D11DeviceContext, back: &ID3D11Texture2D, size: (u32, u32), version: u64, text: &str) {
         if self.redraw(version, text).is_err() {
             return;
         }
-        let m = (MARGIN * self.scale) as u32;
-        let w = self.box_size.0.min(size.0.saturating_sub(m));
-        let h = self.box_size.1.min(size.1.saturating_sub(m));
-        if w == 0 || h == 0 {
+        let m = MARGIN * self.scale;
+        let w = (self.box_size.0 as f32).min(size.0 as f32 - 2.0 * m);
+        let h = (self.box_size.1 as f32).min(size.1 as f32 - 2.0 * m);
+        if w < 1.0 || h < 1.0 {
             return;
         }
-        let src = D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
-        context.CopySubresourceRegion(back, 0, m, m, 0, &self.tex, 0, Some(&src));
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        let Ok(surface) = back.cast::<IDXGISurface>() else { return };
+        let Ok(target) = self.dc.CreateBitmapFromDxgiSurface(&surface, Some(&props)) else { return };
+        self.dc.SetTarget(&target);
+        self.dc.BeginDraw();
+        let dest = D2D_RECT_F { left: m, top: m, right: m + w, bottom: m + h };
+        let r = self.scale * RADIUS;
+        self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: dest, radiusX: r, radiusY: r }, &self.shade);
+        let src = D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h };
+        self.dc.DrawBitmap(&self.bitmap, Some(&dest), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&src), None);
+        let _ = self.dc.EndDraw(None, None);
+        self.dc.SetTarget(None);
+        // Tests: STREAMER_DEBUG_OVERLAY_DUMP=<file.bmp>, the frame with the panel, once it has
+        // its text for 3 s (a picture of the window itself is black: the GPU draws it).
+        if let Some(path) = std::env::var_os("STREAMER_DEBUG_OVERLAY_DUMP") {
+            let since = *self.dump_from.get_or_insert_with(std::time::Instant::now);
+            if !self.dumped && since.elapsed() > std::time::Duration::from_secs(3) {
+                self.dumped = true;
+                if let Err(e) = dump(context, back, size, std::path::Path::new(&path)) {
+                    eprintln!("overlay: dump failed: {e}");
+                }
+            }
+        }
     }
 }

@@ -23,6 +23,12 @@ impl Shell {
     pub fn theater_on(&mut self) -> bool {
         let me = self.snap.me;
         let any = self.snap.connected && self.snap.peers.iter().any(|p| p.streaming && p.id != me && p.watching);
+        // Tests: STREAMER_APP_TEST_THEATER turns it on once there is a watch.
+        static TEST_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if any && std::env::var_os("STREAMER_APP_TEST_THEATER").is_some() && !TEST_ON.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.layout.theater = true;
+            eprintln!("theater: on (test)");
+        }
         if self.layout.theater && !any {
             self.layout.theater = false;
         }
@@ -74,7 +80,7 @@ impl Shell {
         }
     }
 
-    pub fn theater_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn theater_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let me = self.snap.me;
         let watched: Vec<PeerView> = self.snap.peers.iter().filter(|p| p.streaming && p.id != me && p.watching).cloned().collect();
         let focus = self.stage_focus().unwrap_or(0);
@@ -132,6 +138,48 @@ impl Shell {
             .when(stirred && !others.is_empty(), |d| {
                 d.child(div().absolute().left_0().right_0().bottom(px(16.)).flex().justify_center().gap_3().children(others.iter().map(|p| div().w(px(THUMB.0)).h(px(THUMB.1)).child(self.video_box(p.id, vec![], false)))))
             });
-        div().id("theater").size_full().flex().flex_col().child(bar).child(picture).into_any_element()
+        // Under the picture: the message box (what is written shows over the picture for a
+        // while) and "Chat history", which leaves theater for the room with its history open.
+        // STREAMER_DEBUG_THEATER_NO_BOX: none, as before (the spoiled variant).
+        let chat_room = backseat_core::chats::enabled() && std::env::var_os("STREAMER_DEBUG_THEATER_NO_BOX").is_none();
+        let bottom = chat_room.then(|| {
+            let unread = backseat_core::chats::chat_unread_rooms().get(&self.snap.room).copied().unwrap_or(0);
+            div()
+                .id("theater-chat")
+                .flex_none()
+                .bg(rgb(color::side()))
+                .pt_3()
+                .flex()
+                .items_end()
+                .child(div().flex_1().min_w_0().child(self.chat_composer(window, cx)))
+                .child(
+                    div()
+                        .id("theater-history")
+                        .flex_none()
+                        .mr_4()
+                        .mb_4()
+                        .h(px(40.))
+                        .px_3()
+                        .rounded_lg()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .bg(rgb(color::input()))
+                        .text_color(rgb(color::text()))
+                        .hover(|s| s.bg(rgb(color::hover())).text_color(rgb(color::bright())))
+                        .child(format!("{} ▸", t("lay.history")))
+                        .when(unread > 0, |d| d.child(div().px_1p5().rounded_full().bg(rgb(color::live())).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child(unread.to_string())))
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.set_theater(false, cx);
+                            s.set_history(true, cx);
+                        })),
+                )
+        });
+        if std::env::var_os("STREAMER_APP_TEST_GPUI").is_some() && bottom.is_some() && !self.layout.theater_box_said {
+            self.layout.theater_box_said = true;
+            eprintln!("theater: message box shown");
+        }
+        div().id("theater").size_full().flex().flex_col().child(bar).child(picture).children(bottom).into_any_element()
     }
 }

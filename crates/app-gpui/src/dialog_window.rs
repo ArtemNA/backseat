@@ -8,6 +8,9 @@
 //! Shell (`render_dialog`), so the controls work as they did.
 //! STREAMER_DEBUG_DIALOG_INLINE: in the main window, videos hidden, as before (the spoiled
 //! variant).
+//! Our menus (a voice member's volume and stats, a room's menu, my link's) go in the same kind
+//! of window, without the dim (2026-12-06: one opened over a watched stream hid it).
+//! STREAMER_DEBUG_MENU_INLINE: in the main window, videos hidden, as before.
 
 use crate::dialogs::Open;
 use crate::Shell;
@@ -20,11 +23,23 @@ static DIALOG_HWND: AtomicIsize = AtomicIsize::new(0);
 /// Its window could not be made this time: the dialog is drawn in the main window.
 static FALLBACK: AtomicBool = AtomicBool::new(false);
 
+/// What the window shows: a dialog, or our menus (whichever is open).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Shows {
+    Dialog(Open),
+    Menu,
+}
+
 /// The window and what it shows.
 pub struct DialogWin {
     handle: AnyWindowHandle,
-    kind: Open,
+    kind: Shows,
     hwnd: isize,
+}
+
+/// Our menus go in their own window (unless that window could not be made).
+pub fn menus_windowed() -> bool {
+    !FALLBACK.load(Ordering::SeqCst) && std::env::var_os("STREAMER_DEBUG_MENU_INLINE").is_none()
 }
 
 /// Dialogs that go in their own window (the rename stays in the main window: small, short).
@@ -60,6 +75,7 @@ static ACTIVATE: AtomicBool = AtomicBool::new(false);
 
 pub struct DialogView {
     shell: WeakEntity<Shell>,
+    kind: Shows,
     _sub: Subscription,
     /// Holds the keyboard when nothing in the card does: Esc reaches the window this way.
     focus: FocusHandle,
@@ -78,7 +94,14 @@ impl Render for DialogView {
                 eprintln!("dialog: drawn at {}x{}", drawn.0, drawn.1);
             }
         }
-        let card = self.shell.upgrade().and_then(|s| s.update(cx, |s, cx| s.render_dialog(cx)));
+        let kind = self.kind;
+        let card = self.shell.upgrade().and_then(|s| {
+            s.update(cx, |s, cx| match kind {
+                Shows::Dialog(_) => s.render_dialog(cx),
+                // One menu is open at a time; each draws its own see-through backdrop.
+                Shows::Menu => s.render_voice_menu(cx).or_else(|| s.render_room_menu(cx)).or_else(|| s.render_link_menu(window, cx)),
+            })
+        });
         // Nothing focused in the window (just opened, or the field that had it made again):
         // the window's own focus, so keys (Esc) have a way in.
         if window.focused(cx).is_none() {
@@ -88,11 +111,15 @@ impl Render for DialogView {
         div()
             .id("dialog-window")
             .track_focus(&self.focus)
+            .relative()
             .size_full()
             // Esc closes the dialog (a list open in it takes its Esc first).
             .on_key_down(move |e: &KeyDownEvent, _, cx| {
                 if e.keystroke.key == "escape" {
-                    let _ = shell.update(cx, |s, cx| s.close_dialog(cx));
+                    let _ = shell.update(cx, |s, cx| match kind {
+                        Shows::Dialog(_) => s.close_dialog(cx),
+                        Shows::Menu => s.close_menus(cx),
+                    });
                 }
             })
             .children(card)
@@ -104,10 +131,10 @@ impl Shell {
     /// each draw of the main window; the window work itself runs right after the draw.
     pub(crate) fn sync_dialog_window(&mut self, cx: &mut Context<Self>) {
         // Closed: the next one may try its own window again.
-        if self.dialogs.open.is_none() {
+        if self.dialogs.open.is_none() && !self.menu_open() {
             FALLBACK.store(false, Ordering::SeqCst);
         }
-        let want = self.dialogs.open.filter(|k| windowed(*k));
+        let want = self.window_wants();
         let have = self.dialog_win.as_ref().map(|d| d.kind);
         if want == have || self.dialog_win_busy {
             return;
@@ -128,7 +155,7 @@ impl Shell {
                 let _ = old.handle.update(cx, |_, window, _| window.remove_window());
             }
             // As it is now (closed or changed meanwhile: that one, or none).
-            let want = me.upgrade().and_then(|s| s.read(cx).dialogs.open).filter(|k| windowed(*k));
+            let want = me.upgrade().and_then(|s| s.read(cx).window_wants());
             let new = want.and_then(|kind| open(me.clone(), kind, cx));
             if want.is_some() && new.is_none() {
                 FALLBACK.store(true, Ordering::SeqCst);
@@ -165,6 +192,28 @@ impl Shell {
         });
     }
 
+    /// What the window is to show now: a dialog that goes in it, else an open menu of ours.
+    fn window_wants(&self) -> Option<Shows> {
+        self.dialogs.open.filter(|k| windowed(*k)).map(Shows::Dialog).or_else(|| (self.dialogs.open.is_none() && self.menu_open() && menus_windowed()).then_some(Shows::Menu))
+    }
+
+    /// A menu of ours is open (a voice member's, a room's, my link's).
+    pub(crate) fn menu_open(&self) -> bool {
+        self.voice_menu.is_some() || self.room_menu.is_some() || self.link_menu.is_some()
+    }
+
+    /// Our menus are drawn in the main window itself (under the videos: they hide).
+    pub(crate) fn menus_inline(&self) -> bool {
+        !menus_windowed()
+    }
+
+    pub(crate) fn close_menus(&mut self, cx: &mut Context<Self>) {
+        self.voice_menu = None;
+        self.room_menu = None;
+        self.link_menu = None;
+        cx.notify();
+    }
+
     /// Whether a dialog is drawn in the main window itself (under the videos: they hide).
     pub(crate) fn dialog_inline(&self) -> bool {
         self.dialogs.open.is_some_and(|k| !windowed(k))
@@ -180,15 +229,21 @@ impl Shell {
 
     /// Esc closes the dialog in its own window (the video's Esc binding takes the key first).
     pub(crate) fn esc_dialog(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.dialog_win.is_some() {
-            self.close_dialog(cx);
-            return true;
+        match self.dialog_win.as_ref().map(|d| d.kind) {
+            Some(Shows::Dialog(_)) => {
+                self.close_dialog(cx);
+                true
+            }
+            Some(Shows::Menu) => {
+                self.close_menus(cx);
+                true
+            }
+            None => false,
         }
-        false
     }
 }
 
-fn open(shell: WeakEntity<Shell>, kind: Open, cx: &mut App) -> Option<DialogWin> {
+fn open(shell: WeakEntity<Shell>, kind: Shows, cx: &mut App) -> Option<DialogWin> {
     // Its size at once: the main window's client area, in GPUI's logical pixels.
     let (x, y, w, h, scale) = main_client();
     let options = WindowOptions {
@@ -217,7 +272,10 @@ fn open(shell: WeakEntity<Shell>, kind: Open, cx: &mut App) -> Option<DialogWin>
         let closing = shell.clone();
         // Closed from outside (Alt+F4, Windows): the dialog closes; the sync then removes it.
         window.on_window_should_close(cx, move |_, cx| {
-            let _ = closing.update(cx, |s, cx| s.close_dialog(cx));
+            let _ = closing.update(cx, |s, cx| match kind {
+                Shows::Dialog(_) => s.close_dialog(cx),
+                Shows::Menu => s.close_menus(cx),
+            });
             false
         });
         cx.new(|cx| {
@@ -225,7 +283,7 @@ fn open(shell: WeakEntity<Shell>, kind: Open, cx: &mut App) -> Option<DialogWin>
                 Some(e) => cx.observe(&e, |_, _, cx| cx.notify()),
                 None => cx.observe_global::<gpui_kit::component::Theme>(|_, cx| cx.notify()),
             };
-            DialogView { shell: s, _sub: sub, focus: cx.focus_handle(), drawn: (0, 0) }
+            DialogView { shell: s, kind, _sub: sub, focus: cx.focus_handle(), drawn: (0, 0) }
         })
     });
     match opened {

@@ -361,6 +361,7 @@ impl Shell {
         testing::test_ui_stress(window, cx);
         testing::test_thumb_tabs(window, cx);
         testing::test_ui_actions(window, cx);
+        testing::test_watch_ui(window, cx);
         testing::test_settings_again(window, cx);
         testing::on_main(window, cx);
         shell.start_updates(cx);
@@ -578,7 +579,7 @@ impl Shell {
     }
 
     /// The rail's menu for a room: open it, copy its invite, change my name in it, remove it.
-    fn render_room_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn render_room_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (r, at) = self.room_menu.clone()?;
         let is_current = self.current.as_ref().is_some_and(|c| c.same(&r)) && self.snap.connected;
         let item = |id: &'static str, label: SharedString, danger: bool| {
@@ -1350,11 +1351,13 @@ impl Render for Shell {
         self.sync_dialog_window(cx);
         // In its own window (`dialog_window`) unless it is one drawn here.
         let dialog = if self.dialog_inline() { self.render_dialog(cx) } else { None };
-        let menu = self.render_room_menu(cx);
-        let voice_menu = self.render_voice_menu(cx);
+        // Our menus: in the dialogs' window over this one (`dialog_window`), unless inline.
+        let inline = self.menus_inline();
+        let menu = if inline { self.render_room_menu(cx) } else { None };
+        let voice_menu = if inline { self.render_voice_menu(cx) } else { None };
         let msg_menu = self.render_msg_menu(window, cx);
         let game_menu = self.render_game_menu(window, cx);
-        let link_menu = self.render_link_menu(window, cx);
+        let link_menu = if inline { self.render_link_menu(window, cx) } else { None };
         let theater = self.theater_on();
         let lightbox = self.render_lightbox(cx);
         // A tip whose icon is gone (the member left, or the connection is up the usual way
@@ -1397,7 +1400,7 @@ impl Render for Shell {
             .bg(rgb(color::main()))
             .children(self.update_bar(cx))
             // Theater mode: the highlighted stream on the whole window, nothing else.
-            .when(theater, |d| d.child(self.theater_view(cx)))
+            .when(theater, |d| d.child(self.theater_view(window, cx)))
             .when(!theater && self.narrow(), |d| d.child(self.narrow_body(window, cx)))
             .when(!theater && !self.narrow(), |d| d.child(
                 div()
@@ -1427,7 +1430,7 @@ impl Render for Shell {
                     .when(self.search.open && (self.chat.home || self.snap.connected) && !self.joining && core::chats::enabled(), |d| d.child(self.search_column(cx)))
                     // Stream-first with its history open: the chat in place of the people.
                     .when(!self.search.open && self.stream_first() && self.layout.history, |d| d.child(self.col_edge("history-edge", 2, cx)).child(self.history_column(window, cx)))
-                    .when(!self.search.open && !self.chat.home && self.snap.connected && !self.joining && self.people_shown() && self.snap.direct.is_none() && core::chats::enabled() && !(self.stream_first() && self.layout.history), |d| d.child(self.col_edge("people-edge", 1, cx)).child(self.people_column(cx))),
+                    .when(!self.search.open && !self.chat.home && self.snap.connected && !self.joining && self.people_shown() && self.snap.direct.is_none() && core::chats::enabled(), |d| d.child(self.col_edge("people-edge", 1, cx)).child(self.people_column(cx))),
             ))
             .children(menu)
             .children(voice_menu)
@@ -1503,6 +1506,34 @@ fn resize_after_restore(hwnd: isize) {
     }
     unsafe {
         let _ = SetWindowSubclass(HWND(hwnd as *mut _), Some(proc), 0x5153, 0);
+    }
+}
+
+/// A click in the main window (the chat's box, a button) takes the keyboard back from a video
+/// window: a click on a picture gives the video the keys (its own process: F11, Esc, T), and
+/// GPUI does not ask for them again, so the chat's box took no typing after it (2026-12-06).
+/// STREAMER_DEBUG_KEYS_STAY_IN_VIDEO: not (the spoiled variant).
+fn keys_back_on_click(hwnd: isize) {
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN};
+    unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+        unsafe {
+            if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) && GetFocus() != h {
+                if std::env::var_os("STREAMER_APP_TEST_GPUI").is_some() {
+                    eprintln!("window: keys back from a video window");
+                }
+                let _ = SetFocus(Some(h));
+            }
+            DefSubclassProc(h, msg, wp, lp)
+        }
+    }
+    if std::env::var_os("STREAMER_DEBUG_KEYS_STAY_IN_VIDEO").is_some() {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowSubclass(HWND(hwnd as *mut _), Some(proc), 0x5155, 0);
     }
 }
 
@@ -1614,6 +1645,7 @@ fn main() {
             if let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) {
                 MAIN_HWND.store(h.hwnd.get(), Ordering::SeqCst);
                 resize_after_restore(h.hwnd.get());
+                keys_back_on_click(h.hwnd.get());
                 // Video windows go inside the main window (the UI gives each a place).
                 media::present::set_default_parent(h.hwnd.get());
             }

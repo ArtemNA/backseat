@@ -47,6 +47,9 @@ pub struct Layout {
     pub drawer: bool,
     /// The people column opened in a medium window (not kept: a wider window shows it).
     people_medium: bool,
+    /// The stream-first layout's people column (off by default: the stream takes the width, as
+    /// theater; it and the chat history share the right side, one at a time).
+    pub people_watch: bool,
     /// The side panel's and the people column's widths (px), as last dragged.
     pub side_w: f32,
     pub people_w: f32,
@@ -68,6 +71,8 @@ pub struct Layout {
     pub stirred: Option<std::time::Instant>,
     /// The stream the theater showed big at its last draw.
     pub theater_main: Option<u64>,
+    /// Tests: "theater: message box shown" said once.
+    pub theater_box_said: bool,
     /// The highlight and the watches it was last sent for.
     focus_sent: Option<(Option<u64>, Vec<u64>)>,
     /// A drag of a column's edge: (which: 0 the side panel, 1 the people), pointer x at its
@@ -89,6 +94,7 @@ impl Default for Layout {
             tab: 0,
             drawer: false,
             people_medium: false,
+            people_watch: s.get("layout.people_watch").and_then(|v| v.as_bool()).unwrap_or(false),
             side_w: s.get("layout.side_w").and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(240.).clamp(SIDE_W.0, SIDE_W.1),
             people_w: s.get("layout.people_w").and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(220.).clamp(PEOPLE_W.0, PEOPLE_W.1),
             col_drag: None,
@@ -101,6 +107,7 @@ impl Default for Layout {
             theater: false,
             stirred: None,
             theater_main: None,
+            theater_box_said: false,
         }
     }
 }
@@ -192,6 +199,12 @@ impl Shell {
 
     /// The people column shows (a wide window: as kept; a medium one: when opened).
     pub fn people_shown(&self) -> bool {
+        // Watching (stream-first): only when asked for there, and not with the history open
+        // (one column on the right at a time). STREAMER_DEBUG_PEOPLE_UNDER_HISTORY: as before
+        // (the people's own switch, hidden behind the history: the spoiled variant).
+        if self.stream_first() && std::env::var_os("STREAMER_DEBUG_PEOPLE_UNDER_HISTORY").is_none() {
+            return self.layout.people_watch && !self.layout.history;
+        }
         if self.layout.width < MEDIUM {
             self.layout.people_medium
         } else {
@@ -277,6 +290,20 @@ impl Shell {
     fn set_people(&mut self, on: bool, cx: &mut Context<Self>) {
         // The people show where the search's results were.
         self.search.open = false;
+        if self.stream_first() && std::env::var_os("STREAMER_DEBUG_PEOPLE_UNDER_HISTORY").is_none() {
+            // Watching: the people in place of the history.
+            self.layout.people_watch = on;
+            set_setting("layout.people_watch", serde_json::Value::Bool(on));
+            if on && self.layout.history {
+                self.layout.history = false;
+                set_setting("layout.history", serde_json::Value::Bool(false));
+            }
+            if std::env::var_os("STREAMER_APP_TEST_GPUI").is_some() {
+                eprintln!("layout: people {}", if on { "shown" } else { "hidden" });
+            }
+            cx.notify();
+            return;
+        }
         if self.layout.width < MEDIUM {
             self.layout.people_medium = on;
         } else {
@@ -1143,7 +1170,11 @@ impl Shell {
         const OVER_SECS: u64 = 10;
         let now = std::time::Instant::now();
         let room = chat::room_conv(&self.chat.room);
-        let shown = self.stream_first() && !self.layout.history && self.chat.current() == room && std::env::var_os("STREAMER_DEBUG_NO_CHAT_OVER").is_none();
+        // In theater too, the history column kept open or not (theater has none: what is written
+        // shows only over the picture). STREAMER_DEBUG_THEATER_NO_CHAT_OVER: not in theater with the
+        // history kept open, as before (the spoiled variant).
+        let theater = self.layout.theater && !self.narrow() && (!self.layout.history || std::env::var_os("STREAMER_DEBUG_THEATER_NO_CHAT_OVER").is_none());
+        let shown = self.stream_first() && (!self.layout.history || theater) && self.chat.current() == room && std::env::var_os("STREAMER_DEBUG_NO_CHAT_OVER").is_none();
         // Every message of the open conversation, shown over the stream or not (seen in the
         // history column, it is not new when the column closes).
         for m in &self.chat.msgs {
@@ -1253,9 +1284,23 @@ impl Shell {
         cx.notify();
     }
 
+    /// Tests: the people's switch as its button turns it (on, unless shown).
+    pub fn toggle_people_for_test(&mut self, cx: &mut Context<Self>) {
+        let on = self.people_shown();
+        self.set_people(!on, cx);
+    }
+
     pub fn set_history(&mut self, on: bool, cx: &mut Context<Self>) {
         self.layout.history = on;
         set_setting("layout.history", serde_json::Value::Bool(on));
+        // The history in place of the people.
+        if on && self.layout.people_watch {
+            self.layout.people_watch = false;
+            set_setting("layout.people_watch", serde_json::Value::Bool(false));
+        }
+        if std::env::var_os("STREAMER_APP_TEST_GPUI").is_some() {
+            eprintln!("layout: history {}", if on { "shown" } else { "hidden" });
+        }
         cx.notify();
     }
 

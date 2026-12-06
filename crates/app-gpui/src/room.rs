@@ -262,7 +262,8 @@ impl Shell {
         let list_open = gpui_kit::component::GlobalState::is_in_deferred_context(cx) && self.dialog_win.is_none() && std::env::var_os("STREAMER_DEBUG_LISTS_UNDER_VIDEO").is_none();
         // Our own popups too (a member's volume, a room's menu): drawn in the main window,
         // under the video windows as the lists were.
-        let menu_open = (self.voice_menu.is_some() || self.room_menu.is_some() || self.link_menu.is_some()) && std::env::var_os("STREAMER_DEBUG_LISTS_UNDER_VIDEO").is_none();
+        // In their own window over this one (`dialog_window`) they leave the videos shown.
+        let menu_open = self.menu_open() && self.menus_inline() && std::env::var_os("STREAMER_DEBUG_LISTS_UNDER_VIDEO").is_none();
         // And while the middle shows no stage (Home, the studio, a folded stage).
         // A dialog in its own window (settings, go-live) leaves them shown, under it.
         let hide = self.join_shown() || self.dialog_inline() || list_open || menu_open || self.chat.picking || self.chat.lightbox.is_some() || (core::chats::enabled() && self.stage_hidden() && !(self.layout.theater && !self.narrow()));
@@ -470,7 +471,9 @@ impl Shell {
                 .child(small_text(t("stage.arrange")))
                 .child(div().flex().gap(px(2.)).p(px(2.)).rounded_md().bg(rgb(color::side())).child(opt(0, "stage.auto")).child(opt(1, "stage.row")).child(opt(2, "stage.big")).child(opt(3, "stage.grid")))
         });
-        div().flex_1().min_h_0().px_4().pt_4().pb_2().flex().flex_col().gap_2().children(picker).child(body)
+        // Watching (stream-first): the streams to the middle's edges, as theater.
+        let ye = self.stream_first();
+        div().flex_1().min_h_0().when(ye, |d| d.px_2().pt_2().pb_1()).when(!ye, |d| d.px_4().pt_4().pb_2()).flex().flex_col().gap_2().children(picker).child(body)
     }
 
     fn tile(&self, p: &PeerView, highlighted: bool, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -525,6 +528,9 @@ impl Shell {
             // The highlighted one of several: framed (its sound at its volume). A click on its
             // bar picks it; a click on its picture comes from the video window.
             .when(highlighted, |d| d.border_2().border_color(rgb(color::accent())))
+            // Watching (stream-first, as theater): its bar over the picture, the picture under it
+            // down to the message box. STREAMER_DEBUG_BAR_UNDER: under it, as before.
+            .when(self.stream_first() && std::env::var_os("STREAMER_DEBUG_BAR_UNDER").is_none(), |d| d.flex_col_reverse())
             .on_mouse_down(MouseButton::Left, cx.listener(move |s, _, _, cx| s.set_stage_focus(id, cx)))
             .child(
                 div()

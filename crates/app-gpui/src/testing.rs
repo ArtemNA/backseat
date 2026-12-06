@@ -395,3 +395,50 @@ pub fn test_settings_again(window: &mut Window, cx: &mut Context<Shell>) {
     })
     .detach();
 }
+
+/// STREAMER_APP_TEST_WATCH_UI: once a watched stream shows (stream-first), 12 s later: the
+/// people column on, the history on (the people go), the people on again (the history goes),
+/// each logged as "test: watch ui <step>: people <shown> history <on>", 2 s apart; then the
+/// room's menu opens for 6 s ("test: watch ui menu open" / "closed").
+pub fn test_watch_ui(window: &mut Window, cx: &mut Context<Shell>) {
+    if std::env::var_os("STREAMER_APP_TEST_WATCH_UI").is_none() {
+        return;
+    }
+    cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
+        let ex = cx.background_executor().clone();
+        for _ in 0..240 {
+            if this.update(cx, |s, _| s.stream_first() && s.snap.watches.iter().any(|w| w.embedded)).unwrap_or(false) {
+                break;
+            }
+            ex.timer(Duration::from_millis(250)).await;
+        }
+        ex.timer(Duration::from_secs(12)).await;
+        let say = |s: &Shell, step: &str| eprintln!("test: watch ui {step}: people {} history {}", s.people_shown(), s.layout.history);
+        let _ = this.update(cx, |s, _| say(s, "start"));
+        for (step, people) in [("people", true), ("history", false), ("people again", true)] {
+            let _ = this.update(cx, |s, cx| {
+                if people {
+                    s.toggle_people_for_test(cx);
+                } else {
+                    s.set_history(true, cx);
+                }
+                say(s, step);
+            });
+            ex.timer(Duration::from_secs(2)).await;
+        }
+        let _ = this.update(cx, |s, cx| {
+            let room = s.snap.room.clone();
+            if let Some(r) = s.rooms.iter().find(|r| r.room == room).cloned() {
+                s.room_menu = Some((r, point(px(60.), px(80.))));
+                eprintln!("test: watch ui menu open");
+                cx.notify();
+            }
+        });
+        ex.timer(Duration::from_secs(6)).await;
+        let _ = this.update(cx, |s, cx| {
+            s.close_menus(cx);
+            eprintln!("test: watch ui menu closed");
+        });
+    })
+    .detach();
+}
