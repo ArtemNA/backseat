@@ -58,10 +58,28 @@ pub fn get() -> Result<Arc<Playback>, String> {
     if let Some(p) = SHARED.get() {
         return Ok(p.clone());
     }
+    // Made once: two threads asking first at the same moment (the voice and a cue, say) both
+    // made one, and the one not kept was dropped playing (GStreamer disposed it running: a
+    // crash). STREAMER_DEBUG_PLAYBACK_MAKE_RACE: no lock, as before (the spoiled variant).
+    static MAKING: Mutex<()> = Mutex::new(());
+    let _one = std::env::var_os("STREAMER_DEBUG_PLAYBACK_MAKE_RACE").is_none().then(|| MAKING.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(p) = SHARED.get() {
+        return Ok(p.clone());
+    }
     // Tests only: STREAMER_DEBUG_SILENT_PLAYBACK plays nothing.
     let silent = SILENT.load(Ordering::SeqCst) || std::env::var_os("STREAMER_DEBUG_SILENT_PLAYBACK").is_some();
-    let p = Playback::new(silent, WANT_DEVICE.lock().unwrap().clone())?;
-    Ok(SHARED.get_or_init(|| p).clone())
+    let made_for = WANT_DEVICE.lock().unwrap().clone();
+    let made = Playback::new(silent, made_for.clone())?;
+    let p = SHARED.get_or_init(|| made).clone();
+    // Speakers chosen while it was being made (`set_device` saw no output yet): moved now.
+    if device() != made_for {
+        let q = p.clone();
+        std::thread::spawn(move || {
+            let _one = SWITCHING.lock().unwrap();
+            q.switch_device(device());
+        });
+    }
+    Ok(p)
 }
 
 /// "Compatible output": the speakers' sink with a bigger buffer (100 ms) and period (20 ms)
@@ -128,12 +146,37 @@ pub fn tap_mixer(dur: std::time::Duration) -> Result<std::sync::mpsc::Receiver<V
 
 /// The speakers to play on (a device id from `devices`), None for the system's default.
 /// Takes effect at once if the output already runs, and for the streams' own outputs.
+/// Returns at once: the shared output moves on a thread of its own (opening the speakers and
+/// waiting for a gap between buffers took up to 2 s and more on the caller's, the UI's), one
+/// switch at a time (`SWITCHING`, as the streams' own outputs) and to the speakers wanted by
+/// then, so quick changes in a row end on the last one chosen.
+/// STREAMER_DEBUG_SPEAKER_SWITCH_SYNC: on the caller's thread, as before (the spoiled variant).
 pub fn set_device(id: Option<String>) {
     *WANT_DEVICE.lock().unwrap() = id.clone();
     if let Some(p) = SHARED.get() {
-        p.switch_device(id.clone());
+        if speaker_switch_sync() {
+            p.switch_device(id.clone());
+        } else {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                let _one = SWITCHING.lock().unwrap();
+                p.switch_device(device());
+            });
+        }
     }
     switch_followers(id);
+}
+
+fn speaker_switch_sync() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("STREAMER_DEBUG_SPEAKER_SWITCH_SYNC").is_some())
+}
+
+/// Tests only: STREAMER_DEBUG_SPEAKER_SWITCH_SLOW_MS=<n>: each switch of the shared output
+/// takes n ms more (speakers slow to open), silent output included.
+fn speaker_switch_slow() -> Option<std::time::Duration> {
+    static V: OnceLock<Option<std::time::Duration>> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("STREAMER_DEBUG_SPEAKER_SWITCH_SLOW_MS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0).map(std::time::Duration::from_millis))
 }
 
 /// Moves every stream's own output to the speakers wanted (`id` only for the spoiled test).
@@ -685,6 +728,11 @@ impl Playback {
 
     fn switch_device(&self, id: Option<String>) {
         let mut cur = self.device.lock().unwrap();
+        if let Some(d) = speaker_switch_slow() {
+            std::thread::sleep(d);
+        }
+        #[cfg(test)]
+        tests::SWITCHED.lock().unwrap().push(id.clone());
         if *cur == id || self.silent {
             return;
         }
@@ -903,5 +951,44 @@ mod level_tests {
         l.out = (10f64.powf(-4.0) * 1000.0, 1000);
         let line = levels_line(&mut l).unwrap();
         assert!(!line.contains("dropped"), "a voice that spoke a little: {line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// The speakers each switch of the shared output was given, in order.
+    pub(super) static SWITCHED: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
+
+    /// Changing the speakers returns at once while each switch takes 300 ms, and quick changes
+    /// in a row end on the last one chosen. Spoiled: STREAMER_DEBUG_SPEAKER_SWITCH_SYNC=1 (the
+    /// switch on the caller's thread: three changes take 900 ms).
+    #[test]
+    fn speaker_switch_leaves_the_caller_and_ends_on_the_last() {
+        crate::init();
+        set_silent();
+        if std::env::var_os("STREAMER_DEBUG_SPEAKER_SWITCH_SLOW_MS").is_none() {
+            std::env::set_var("STREAMER_DEBUG_SPEAKER_SWITCH_SLOW_MS", "300");
+        }
+        let _out = get().unwrap();
+        SWITCHED.lock().unwrap().clear();
+        let t = Instant::now();
+        for d in ["a", "b", "c"] {
+            set_device(Some(d.into()));
+        }
+        let took = t.elapsed();
+        eprintln!("three speaker changes returned in {took:?}");
+        assert!(took < Duration::from_millis(100), "the caller waited {took:?} for the switches");
+        let t = Instant::now();
+        while SWITCHED.lock().unwrap().len() < 3 && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let done = SWITCHED.lock().unwrap().clone();
+        eprintln!("switches applied: {done:?} after {:?}", t.elapsed());
+        assert_eq!(done.len(), 3, "{done:?}");
+        assert_eq!(done.last(), Some(&Some("c".to_string())), "the last change wins: {done:?}");
+        assert_eq!(device(), Some("c".into()));
     }
 }

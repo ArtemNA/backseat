@@ -327,6 +327,11 @@ pub struct Voice {
     room_stop: Arc<AtomicBool>,
     cfg: VoiceConfig,
     peers: Mutex<HashMap<PeerId, Peer>>,
+    /// Peers whose connection is being built now, outside the `peers` lock (`claim`), and the
+    /// signal when one is done: what asks about that one peer waits for it (`wait_added`),
+    /// the UI's readers of every peer do not.
+    adding: Mutex<std::collections::HashSet<PeerId>>,
+    added: std::sync::Condvar,
     mic_level: Arc<Level>,
     /// The microphone before the echo canceller (gates: the echo is there to cancel).
     raw_level: Arc<Level>,
@@ -431,7 +436,78 @@ fn mono_caps() -> gst::Element {
     gst::ElementFactory::make("capsfilter").property("caps", &caps).build().unwrap()
 }
 
+/// Tests only: STREAMER_DEBUG_VOICE_ADD_UNDER_LOCK: a peer's connection is built holding the
+/// `peers` lock, as before 2026-12-06 (the spoiled variant: the UI's 150 ms readers, `links`,
+/// `peer_db`, `peer_latency`, waited for every join).
+fn add_under_lock() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("STREAMER_DEBUG_VOICE_ADD_UNDER_LOCK").is_some())
+}
+
+/// Tests only: STREAMER_DEBUG_VOICE_ADD_SLOW_MS=<n>: building a peer's connection takes n ms
+/// more (a slow machine or device).
+fn add_slow() -> Option<Duration> {
+    static V: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("STREAMER_DEBUG_VOICE_ADD_SLOW_MS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0).map(Duration::from_millis))
+}
+
+/// The right to build `id`'s connection (`Voice::claim`).
+enum Claim<'a> {
+    /// Nothing to build: the voice stopped, or the peer is there.
+    Skip,
+    /// Built holding the `peers` lock (STREAMER_DEBUG_VOICE_ADD_UNDER_LOCK).
+    Held(std::sync::MutexGuard<'a, HashMap<PeerId, Peer>>),
+    /// Built outside it; the id is in `adding` until this is dropped (after the insert).
+    Free(Adding<'a>),
+}
+
+/// `id` in `Voice::adding` while its connection is built; out (and the waiters told) when
+/// dropped, the build's failure included.
+struct Adding<'a>(&'a Voice, PeerId);
+
+impl Drop for Adding<'_> {
+    fn drop(&mut self) {
+        self.0.adding.lock().unwrap().remove(&self.1);
+        self.0.added.notify_all();
+    }
+}
+
 impl Voice {
+    /// Before building `id`'s connection: checked and claimed under the `peers` lock, then
+    /// (unless the test switch says so) built without it, so the UI's readers do not wait for
+    /// webrtcbin to be made and started. A second add of the same id meanwhile waits for the
+    /// first and then looks again (as it waited for the lock before): it finds the peer, or
+    /// builds it itself if the first one failed.
+    fn claim(&self, id: PeerId) -> Claim<'_> {
+        loop {
+            let peers = self.peers.lock().unwrap();
+            if self.stopped.load(Ordering::SeqCst) || peers.contains_key(&id) {
+                return Claim::Skip;
+            }
+            if add_under_lock() {
+                return Claim::Held(peers);
+            }
+            // Lock order: `peers`, then `adding`.
+            let mut a = self.adding.lock().unwrap();
+            if a.insert(id) {
+                return Claim::Free(Adding(self, id));
+            }
+            drop(peers);
+            while a.contains(&id) {
+                a = self.added.wait(a).unwrap();
+            }
+        }
+    }
+
+    /// Waits while `id`'s connection is being built: who asks about that one peer (its
+    /// messages, its removal, whether it is there) sees it as when the build held the lock.
+    fn wait_added(&self, id: PeerId) {
+        let mut a = self.adding.lock().unwrap();
+        while a.contains(&id) {
+            a = self.added.wait(a).unwrap();
+        }
+    }
+
     pub fn new(cfg: VoiceConfig) -> Result<Arc<Self>, String> {
         // The peers (their connections, the sound to the speakers) live in the shared output's
         // pipeline: one clock, their sound straight into its mixer. The microphone with the
@@ -714,7 +790,7 @@ impl Voice {
                 f(e);
             }
         })));
-        let v = Arc::new(Self { _wifi: crate::platform::WifiGuard::hold(), puncher: Mutex::default(), pinned: Arc::default(), pipeline, mixer, mic_pipe, mic: send.to_vec(), mute, tee, room_stop, cfg, peers: Mutex::default(), mic_level, raw_level, stopped: AtomicBool::new(false), deafened: Arc::default(), mic_muted: AtomicBool::new(false), transmit: AtomicBool::new(true), volumes: Arc::default(), muted_peers: Arc::default(), lat: Mutex::default(), mic_ms, mic_mean: Mutex::default(), out_ms: Default::default(), gate, me: Mutex::default(), on_mic_error });
+        let v = Arc::new(Self { _wifi: crate::platform::WifiGuard::hold(), puncher: Mutex::default(), pinned: Arc::default(), pipeline, mixer, mic_pipe, mic: send.to_vec(), mute, tee, room_stop, cfg, peers: Mutex::default(), adding: Mutex::default(), added: std::sync::Condvar::new(), mic_level, raw_level, stopped: AtomicBool::new(false), deafened: Arc::default(), mic_muted: AtomicBool::new(false), transmit: AtomicBool::new(true), volumes: Arc::default(), muted_peers: Arc::default(), lat: Mutex::default(), mic_ms, mic_mean: Mutex::default(), out_ms: Default::default(), gate, me: Mutex::default(), on_mic_error });
         *v.me.lock().unwrap() = Arc::downgrade(&v);
         let me = Arc::downgrade(&v);
         let _ = std::thread::Builder::new().name("voice-latency".into()).spawn(move || loop {
@@ -734,6 +810,7 @@ impl Voice {
         let me = self.me.lock().unwrap().clone();
         p.on_info("voice", move |id, _| {
             let Some(v) = me.upgrade() else { return };
+            v.wait_added(id);
             let found = v.peers.lock().unwrap().get(&id).filter(|p| !p.up.load(Ordering::SeqCst)).and_then(|p| Some((p.webrtc.clone()?, p.offerer)));
             if let Some((w, offerer)) = found {
                 eprintln!("voice: {id} started punching; joining in");
@@ -768,6 +845,7 @@ impl Voice {
             let Some(v) = me.upgrade() else { return };
             // This connection, once: a second call (its own failure after the other side's
             // punch, or the other way round) leaves it to the first.
+            v.wait_added(id);
             let found = v.peers.lock().unwrap().get(&id).filter(|p| p.webrtc.as_ref() == Some(&w)).map(|p| (p.handled.clone(), p.missed.clone()));
             let Some((handled, missed)) = found else { return };
             {
@@ -985,6 +1063,7 @@ impl Voice {
     }
 
     pub fn has(&self, id: PeerId) -> bool {
+        self.wait_added(id);
         self.peers.lock().unwrap().contains_key(&id)
     }
 
@@ -994,11 +1073,16 @@ impl Voice {
 
     /// Opens a connection to `id`. The side with the lower id offers.
     pub fn add_peer(&self, id: PeerId, link: Arc<dyn Outbox>, offerer: bool) -> Result<(), String> {
-        // Held while the connection is made: the session may ask for the same peer from two
-        // threads at once (our join meeting their "hi"), and the second one must find it.
-        let mut peers = self.peers.lock().unwrap();
-        if self.stopped.load(Ordering::SeqCst) || peers.contains_key(&id) {
-            return Ok(());
+        // Claimed, not held, while the connection is made: the session may ask for the same
+        // peer from two threads at once (our join meeting their "hi"), and the second one must
+        // find it (`claim`); the UI's readers meanwhile do not wait.
+        let (held, _adding) = match self.claim(id) {
+            Claim::Skip => return Ok(()),
+            Claim::Held(g) => (Some(g), None),
+            Claim::Free(a) => (None, Some(a)),
+        };
+        if let Some(d) = add_slow() {
+            std::thread::sleep(d);
         }
         let webrtc = gst::ElementFactory::make("webrtcbin").name(format!("voice-{id}")).build().map_err(|e| e.to_string())?;
         crate::netsim::dark_all(&webrtc);
@@ -1161,6 +1245,8 @@ impl Voice {
             tee_pad.link(&queue.static_pad("sink").unwrap()).map_err(|e| format!("voice {id}: {e:?}"))?;
         }
         let early = ice.pinned.is_none().then(|| webrtc.clone());
+        // A voice stopped meanwhile waits for this build (`stop`) and then removes it.
+        let mut peers = held.unwrap_or_else(|| self.peers.lock().unwrap());
         peers.insert(id, Peer { webrtc: Some(webrtc), linked: None, up, live, offerer, handled: Arc::default(), missed: Arc::default(), hole: ice.pinned, send: vec![queue, pay], tee_pad, recv, level, link, send_ms });
         // A connection made again starts with no delay parts of the last one.
         self.lat.lock().unwrap().remove(&id);
@@ -1176,9 +1262,14 @@ impl Voice {
     /// to its voice way in, theirs comes from it into the mixer as from a connection of its
     /// own. Nothing to negotiate, punch or start over here: the one connection does that.
     pub fn add_peer_linked(&self, id: PeerId, link: Arc<dyn Outbox>, peer: Arc<crate::link::Peer>, offerer: bool) -> Result<(), String> {
-        let mut peers = self.peers.lock().unwrap();
-        if self.stopped.load(Ordering::SeqCst) || peers.contains_key(&id) {
-            return Ok(());
+        // Claimed, not held, while the chain is made (as `add_peer`).
+        let (held, _adding) = match self.claim(id) {
+            Claim::Skip => return Ok(()),
+            Claim::Held(g) => (Some(g), None),
+            Claim::Free(a) => (None, Some(a)),
+        };
+        if let Some(d) = add_slow() {
+            std::thread::sleep(d);
         }
         let level = Arc::new(Level::default());
         let recv: Arc<Mutex<Option<(Vec<gst::Element>, gst::Pad)>>> = Arc::default();
@@ -1232,6 +1323,7 @@ impl Voice {
             tee_pad.link(&queue.static_pad("sink").unwrap()).map_err(|e| format!("voice {id}: {e:?}"))?;
         }
         let up = Arc::new(AtomicBool::new(true));
+        let mut peers = held.unwrap_or_else(|| self.peers.lock().unwrap());
         peers.insert(id, Peer { webrtc: None, linked: Some((peer, vin)), up: up.clone(), live: up, offerer, handled: Arc::default(), missed: Arc::default(), hole: None, send, tee_pad, recv, level, link, send_ms });
         self.lat.lock().unwrap().remove(&id);
         eprintln!("voice: {id} over the one connection");
@@ -1240,11 +1332,14 @@ impl Voice {
 
     /// Whether the voice with `id` goes over the pair's one connection.
     pub fn is_linked(&self, id: PeerId) -> bool {
+        self.wait_added(id);
         self.peers.lock().unwrap().get(&id).is_some_and(|p| p.linked.is_some())
     }
 
     /// Closes the connection to `id`.
     pub fn remove_peer(&self, id: PeerId) {
+        // One being built is removed once built (as when the build held the lock).
+        self.wait_added(id);
         let Some(p) = self.peers.lock().unwrap().remove(&id) else { return };
         self.lat.lock().unwrap().remove(&id);
         let tee = &self.tee;
@@ -1302,7 +1397,9 @@ impl Voice {
             return;
         }
         // Over the one connection there is nothing to negotiate here (the session moves a
-        // peer whose offer comes anyway to a connection of its own first: `is_linked`).
+        // peer whose offer comes anyway to a connection of its own first: `is_linked`). An
+        // answer to the offer of a connection still being built waits for it.
+        self.wait_added(id);
         let Some((Some(webrtc), link, hole)) = self.peers.lock().unwrap().get(&id).map(|p| (p.webrtc.clone(), p.link.clone(), p.hole)) else { return };
         match kind {
             "offer" => {
@@ -1546,11 +1643,34 @@ impl Voice {
     /// Leaves voice: the peers' connections and the microphone chain go out of the shared
     /// pipeline (which keeps playing the streams and sounds).
     pub fn stop(&self) {
-        if self.stopped.swap(true, Ordering::SeqCst) {
-            return;
+        // Under `peers`, as `claim` reads it: a build that saw "not stopped" has its id in
+        // `adding` by now, and is waited for below (else it could add a peer after this).
+        {
+            let _peers = self.peers.lock().unwrap();
+            if self.stopped.swap(true, Ordering::SeqCst) {
+                return;
+            }
         }
-        for id in self.peer_ids() {
-            self.remove_peer(id);
+        // Builds under way end first (no new one starts now: `claim`), then are removed.
+        {
+            let mut a = self.adding.lock().unwrap();
+            while !a.is_empty() {
+                a = self.added.wait(a).unwrap();
+            }
+        }
+        // Side by side: each waits up to 500 ms for a gap on its tee pad and for its
+        // webrtcbin to stop; one after another that was 0.5 s and more per peer.
+        let ids = self.peer_ids();
+        if ids.len() > 1 {
+            std::thread::scope(|s| {
+                for id in ids {
+                    s.spawn(move || self.remove_peer(id));
+                }
+            });
+        } else {
+            for id in ids {
+                self.remove_peer(id);
+            }
         }
         self.room_stop.store(true, Ordering::SeqCst);
         let _ = self.mic_pipe.set_state(gst::State::Null);
@@ -2165,5 +2285,74 @@ mod tests {
         let known = super::DspConfig { noise: Some("high".into()), ..Default::default() };
         known.apply(&dsp, false);
         assert!(dsp.property::<bool>("noise-suppression"));
+    }
+
+    struct Quiet;
+    impl crate::signal::Outbox for Quiet {
+        fn send(&self, _: &str, _: &str) {}
+    }
+
+    /// While a peer's connection is built (800 ms more by STREAMER_DEBUG_VOICE_ADD_SLOW_MS),
+    /// the UI's readers of every peer do not wait for it; a second add of the same id, a
+    /// removal of it and the voice's stop do, and end with one peer, none, none. One test: the
+    /// voices share the process's output. Spoiled: STREAMER_DEBUG_VOICE_ADD_UNDER_LOCK=1 (the
+    /// readers wait ~650 ms).
+    #[test]
+    fn peers_readable_while_a_peer_is_built() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        // Not the machine's Wi-Fi mode (`platform::WifiGuard`), no STUN server, nothing heard.
+        std::env::set_var("STREAMER_NO_WIFI_STREAMING_MODE", "1");
+        if std::env::var_os("STREAMER_DEBUG_VOICE_ADD_SLOW_MS").is_none() {
+            std::env::set_var("STREAMER_DEBUG_VOICE_ADD_SLOW_MS", "800");
+        }
+        crate::init();
+        let cfg = super::VoiceConfig {
+            ice: crate::config::IceConfig { stun: None, turn: None, pinned: None },
+            test_tone: Some(440.0),
+            silent: true,
+            dsp: super::DspConfig { echo_cancel: false, deepfilter: false, ..Default::default() },
+            ..Default::default()
+        };
+        let v = super::Voice::new(cfg).unwrap();
+        let add = |id: u64| {
+            let v = v.clone();
+            std::thread::spawn(move || v.add_peer(id, Arc::new(Quiet), true))
+        };
+
+        // Readers during a build.
+        let first = add(7);
+        std::thread::sleep(Duration::from_millis(150));
+        let t = Instant::now();
+        let _ = (v.links(), v.peer_db(), v.peer_latency(7), v.peer_ids());
+        let read = t.elapsed();
+        // A second add of the same id meanwhile: one connection.
+        let second = add(7);
+        first.join().unwrap().unwrap();
+        second.join().unwrap().unwrap();
+        eprintln!("readers during a peer's build: {read:?}");
+        assert!(read < Duration::from_millis(100), "the readers waited {read:?} for the build");
+        assert!(v.has(7));
+        assert_eq!(v.peer_ids(), vec![7]);
+
+        // Removed while it is built: gone after.
+        let third = add(8);
+        std::thread::sleep(Duration::from_millis(150));
+        let t = Instant::now();
+        v.remove_peer(8);
+        eprintln!("removal during a build returned in {:?}", t.elapsed());
+        third.join().unwrap().unwrap();
+        assert!(!v.has(8), "a peer removed while built stayed");
+
+        // Stopped while one is built: none left, none added after.
+        let fourth = add(9);
+        std::thread::sleep(Duration::from_millis(150));
+        let t = Instant::now();
+        v.stop();
+        fourth.join().unwrap().unwrap();
+        eprintln!("stop with two peers (one being built) took {:?}", t.elapsed());
+        assert!(v.peer_ids().is_empty(), "{:?}", v.peer_ids());
+        v.add_peer(10, Arc::new(Quiet), true).unwrap();
+        assert!(v.peer_ids().is_empty());
     }
 }

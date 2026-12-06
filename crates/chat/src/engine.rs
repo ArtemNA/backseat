@@ -83,6 +83,19 @@ enum Later {
     PeerBack(String),
 }
 
+/// A store write `handle` leaves to do once the engine's lock is let go (`Engine::apply`): a
+/// write may wait for the disk (a commit's fsync), and every reader of the engine's state (the
+/// UI's peers, every link's next frame) waited for it.
+enum Write {
+    /// A message that passed every check (`live` as it came).
+    Add(Message, bool),
+    /// An ack from the member whose key is the second.
+    Ack(String, String),
+}
+
+/// Idle read-only ways in to the store kept for the next reads (`Engine::read`).
+const IDLE_READERS: usize = 4;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// A message new here (`live`: just sent; else caught up on). Also our own.
@@ -123,7 +136,6 @@ struct Peer {
 }
 
 pub(crate) struct Inner {
-    pub(crate) store: Box<dyn ChatStore>,
     peers: HashMap<PeerId, Peer>,
     last_prune: i64,
     last_resync: i64,
@@ -139,6 +151,18 @@ pub struct Engine {
     name: Mutex<String>,
     room: String,
     pub(crate) inner: Mutex<Inner>,
+    /// The store. Never waited for under `inner` (lock order: `inner`, then `store`), so a
+    /// write's disk wait holds up no reader of the engine's state.
+    store: Mutex<Box<dyn ChatStore>>,
+    /// Read-only ways in that do not wait for `store`'s writes (`ChatStore::reader`; None:
+    /// reads go through `store`).
+    reader: Option<crate::store::Reader>,
+    readers: Mutex<Vec<Box<dyn ChatStore>>>,
+    /// Tests only: STREAMER_DEBUG_CHAT_WRITE_UNDER_LOCK: store writes are done under `inner`
+    /// and reads go through `store` (the spoiled variant: a slow write holds everything up).
+    write_under_lock: bool,
+    /// Tests only: STREAMER_DEBUG_CHAT_WRITE_SLOW_MS=<n>: each store write takes n ms longer.
+    write_slow: Option<std::time::Duration>,
     pub(crate) send: Send,
     pub(crate) events: Events,
     now: Now,
@@ -180,12 +204,20 @@ impl Engine {
         now: impl Fn() -> i64 + std::marker::Send + Sync + 'static,
     ) -> Self {
         let my_key = me.public();
+        let write_under_lock = std::env::var_os("STREAMER_DEBUG_CHAT_WRITE_UNDER_LOCK").is_some();
+        let write_slow = std::env::var("STREAMER_DEBUG_CHAT_WRITE_SLOW_MS").ok().and_then(|v| v.parse::<u64>().ok()).map(std::time::Duration::from_millis);
+        let reader = if write_under_lock { None } else { store.reader() };
         let e = Self {
             me,
             my_key,
             name: Mutex::new(name.into()),
             room,
-            inner: Mutex::new(Inner { store, peers: HashMap::new(), last_prune: i64::MIN, last_resync: 0 }),
+            inner: Mutex::new(Inner { peers: HashMap::new(), last_prune: i64::MIN, last_resync: 0 }),
+            store: Mutex::new(store),
+            reader,
+            readers: Mutex::default(),
+            write_under_lock,
+            write_slow,
             send: Box::new(send),
             events: Arc::new(events),
             files: Default::default(),
@@ -196,6 +228,57 @@ impl Engine {
         e.prune();
         e.inner.lock().unwrap().last_resync = (e.now)();
         e
+    }
+
+    /// Reads the store through a read-only way in (never waiting for a write), else through
+    /// the store itself. Never call it from inside `write`.
+    pub(crate) fn read<R>(&self, f: impl FnOnce(&dyn ChatStore) -> R) -> R {
+        if let Some(open) = &self.reader {
+            let idle = self.readers.lock().unwrap().pop();
+            match idle.map(Ok).unwrap_or_else(|| open()) {
+                Ok(r) => {
+                    let out = f(&*r);
+                    let mut idle = self.readers.lock().unwrap();
+                    if idle.len() < IDLE_READERS {
+                        idle.push(r);
+                    }
+                    return out;
+                }
+                Err(e) => eprintln!("chat: cannot open the store for reading: {e}"),
+            }
+        }
+        f(&**self.store.lock().unwrap())
+    }
+
+    /// Writes to the store (never under `inner`, unless the test switch says so).
+    pub(crate) fn write<R>(&self, f: impl FnOnce(&mut dyn ChatStore) -> R) -> R {
+        let mut s = self.store.lock().unwrap();
+        if let Some(d) = self.write_slow {
+            std::thread::sleep(d);
+        }
+        f(&mut **s)
+    }
+
+    /// Does `handle`'s store writes; what they bring for the UI goes into `events`.
+    fn apply(&self, writes: Vec<Write>, events: &mut Vec<Event>) {
+        for w in writes {
+            match w {
+                Write::Add(m, live) => match self.write(|s| s.add(&m)) {
+                    Ok(true) => events.push(Event::Message { msg: m, live }),
+                    Ok(false) => {}
+                    Err(e) => eprintln!("chat: cannot keep a message: {e}"),
+                },
+                Write::Ack(id, key) => {
+                    let count = self.write(|s| {
+                        let mine = s.get(std::slice::from_ref(&id)).ok().and_then(|v| v.into_iter().next()).is_some_and(|m| m.author == self.my_key && self.allowed(&m.conv, &key));
+                        (mine && s.ack(&id, &key).is_ok()).then(|| s.acks(&id).unwrap_or(0))
+                    });
+                    if let Some(count) = count {
+                        events.push(Event::Delivered { id, count });
+                    }
+                }
+            }
+        }
     }
 
     pub fn my_key(&self) -> &str {
@@ -220,24 +303,23 @@ impl Engine {
 
     /// A chat's messages (see `ChatStore::list`).
     pub fn history(&self, conv: &str, before: Option<i64>, limit: usize) -> Vec<Message> {
-        self.inner.lock().unwrap().store.list(conv, before, limit).unwrap_or_default()
+        self.read(|s| s.list(conv, before, limit)).unwrap_or_default()
     }
 
     /// The chats this room's engine may show: the room's and private chats with anyone,
     /// newest first. (Private chats are kept per person, not per room.)
     pub fn history_convs(&self) -> Vec<String> {
-        let i = self.inner.lock().unwrap();
-        i.store.convs().unwrap_or_default().into_iter().map(|(c, _)| c).filter(|c| *c == self.room || dm_keys(c).is_some_and(|(a, b)| a == self.my_key || b == self.my_key)).collect()
+        self.read(|s| s.convs()).unwrap_or_default().into_iter().map(|(c, _)| c).filter(|c| *c == self.room || dm_keys(c).is_some_and(|(a, b)| a == self.my_key || b == self.my_key)).collect()
     }
 
     /// Kept messages that match `q`, newest first.
     pub fn search(&self, q: &crate::Search, limit: usize) -> Vec<Message> {
-        self.inner.lock().unwrap().store.search(q, limit).unwrap_or_default()
+        self.read(|s| s.search(q, limit)).unwrap_or_default()
     }
 
     /// How many others have our message `id`.
     pub fn delivered(&self, id: &str) -> usize {
-        self.inner.lock().unwrap().store.acks(id).unwrap_or(0)
+        self.read(|s| s.acks(id)).unwrap_or(0)
     }
 
     /// Removes messages older than 30 days (at the start and once a day from `tick`).
@@ -245,7 +327,10 @@ impl Engine {
         let now = (self.now)();
         let mut i = self.inner.lock().unwrap();
         i.last_prune = now;
-        match i.store.prune(now - KEEP_DAYS * DAY_MS) {
+        if !self.write_under_lock {
+            drop(i);
+        }
+        match self.write(|s| s.prune(now - KEEP_DAYS * DAY_MS)) {
             Ok(0) => {}
             Ok(n) => eprintln!("chat: {n} messages older than {KEEP_DAYS} days removed"),
             Err(e) => eprintln!("chat: pruning failed: {e}"),
@@ -276,7 +361,7 @@ impl Engine {
                     if let Some(p) = i.peers.get_mut(&id) {
                         p.asked.clear();
                     }
-                    self.haves(&i, id, &key, now, true, &mut out);
+                    self.haves(id, &key, now, true, &mut out);
                 }
             }
             self.flush(out, vec![]);
@@ -329,13 +414,13 @@ impl Engine {
         conv == self.room || conv == dm_conv(&self.my_key, key) || (self.leak_dm && dm_keys(conv).is_some())
     }
 
-    fn haves(&self, i: &Inner, peer: PeerId, key: &str, now: i64, reply: bool, out: &mut Vec<(PeerId, String)>) {
+    fn haves(&self, peer: PeerId, key: &str, now: i64, reply: bool, out: &mut Vec<(PeerId, String)>) {
         if self.no_sync {
             return;
         }
         let since = now.div_euclid(DAY_MS) - KEEP_DAYS;
         for conv in [self.room.clone(), dm_conv(&self.my_key, key)] {
-            let days = i.store.days(&conv, since).unwrap_or_default();
+            let days = self.read(|s| s.days(&conv, since)).unwrap_or_default();
             out.push((peer, frame(&Frame::Have { conv, days, reply })));
         }
     }
@@ -378,19 +463,24 @@ impl Engine {
         if f.len() > MAX_FRAME {
             return Err(SendError::TooBig);
         }
-        let to: Vec<PeerId> = {
-            let mut i = self.inner.lock().unwrap();
-            let to: Vec<PeerId> = i
-                .peers
-                .iter()
-                .filter(|(_, p)| p.proven && (other.is_none() || self.leak_dm || p.key == other))
-                .map(|(id, _)| *id)
-                .collect();
+        let to = |i: &Inner| -> Vec<PeerId> { i.peers.iter().filter(|(_, p)| p.proven && (other.is_none() || self.leak_dm || p.key == other)).map(|(id, _)| *id).collect() };
+        let to: Vec<PeerId> = if self.write_under_lock {
+            let i = self.inner.lock().unwrap();
+            let to = to(&i);
             if to.is_empty() {
                 return Err(SendError::NobodyOnline);
             }
-            i.store.add(&msg).map_err(SendError::Store)?;
+            self.write(|s| s.add(&msg)).map_err(SendError::Store)?;
             to
+        } else {
+            // Kept before it goes out (an ack finds it), out of the lock; who gets it is taken
+            // after that: one proven meanwhile either is among them or its catch-up (`haves`,
+            // read after its proof) already has it.
+            if to(&self.inner.lock().unwrap()).is_empty() {
+                return Err(SendError::NobodyOnline);
+            }
+            self.write(|s| s.add(&msg)).map_err(SendError::Store)?;
+            to(&self.inner.lock().unwrap())
         };
         self.flush(to.into_iter().map(|p| (p, f.clone())).collect(), vec![Event::Message { msg: msg.clone(), live: true }]);
         Ok(msg)
@@ -403,12 +493,19 @@ impl Engine {
         }
         let Ok(f) = serde_json::from_str::<Frame>(text) else { return };
         let now = (self.now)();
-        let (mut out, mut events, mut later) = (vec![], vec![], vec![]);
+        let (mut out, mut events, mut later, mut writes) = (vec![], vec![], vec![], vec![]);
         {
             let mut i = self.inner.lock().unwrap();
             self.ensure_peer(&mut i, peer, &mut out);
-            self.handle(&mut i, peer, f, now, &mut out, &mut events, &mut later);
+            self.handle(&mut i, peer, f, now, &mut out, &mut events, &mut later, &mut writes);
+            if self.write_under_lock {
+                self.apply(std::mem::take(&mut writes), &mut events);
+            }
         }
+        // Out of the lock, but before the frames and events go out, as it was under it: an ack
+        // goes once the message is kept, the UI is told of what it can read already, and this
+        // link's next frame (on this same thread) sees it.
+        self.apply(writes, &mut events);
         self.flush(out, events);
         for l in later {
             match l {
@@ -422,7 +519,7 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn handle(&self, i: &mut Inner, peer: PeerId, f: Frame, now: i64, out: &mut Vec<(PeerId, String)>, events: &mut Vec<Event>, later: &mut Vec<Later>) {
+    fn handle(&self, i: &mut Inner, peer: PeerId, f: Frame, now: i64, out: &mut Vec<(PeerId, String)>, events: &mut Vec<Event>, later: &mut Vec<Later>, writes: &mut Vec<Write>) {
         let p = i.peers.get_mut(&peer).expect("ensured");
         if let Frame::Hello { key, name, nonce } = f {
             if key.len() != 64 || nonce.len() > 64 || key == self.my_key {
@@ -446,7 +543,7 @@ impl Engine {
             p.proven = true;
             events.push(Event::Peer { peer, key: key.clone(), name: p.name.clone() });
             later.push(Later::PeerBack(key.clone()));
-            self.haves(i, peer, &key, now, false, out);
+            self.haves(peer, &key, now, false, out);
             return;
         }
         if !p.proven {
@@ -477,25 +574,17 @@ impl Engine {
                 if live {
                     out.push((peer, frame(&Frame::Ack { id: m.id.clone() })));
                 }
-                match i.store.add(&m) {
-                    Ok(true) => events.push(Event::Message { msg: m, live }),
-                    Ok(false) => {}
-                    Err(e) => eprintln!("chat: cannot keep a message: {e}"),
-                }
+                // Kept (and told) in `apply`, out of the lock. Two members' copies of one
+                // message: the store keeps one (INSERT OR IGNORE), told once.
+                writes.push(Write::Add(m, live));
             }
-            Frame::Ack { id } => {
-                let mine = i.store.get(std::slice::from_ref(&id)).ok().and_then(|v| v.into_iter().next()).is_some_and(|m| m.author == self.my_key && self.allowed(&m.conv, &key));
-                if mine && i.store.ack(&id, &key).is_ok() {
-                    let count = i.store.acks(&id).unwrap_or(0);
-                    events.push(Event::Delivered { id, count });
-                }
-            }
+            Frame::Ack { id } => writes.push(Write::Ack(id, key)),
             Frame::Have { conv, days, reply } => {
                 if self.no_sync || !self.allowed(&conv, &key) {
                     return;
                 }
                 let since = now.div_euclid(DAY_MS) - KEEP_DAYS;
-                let mine: HashMap<i64, DaySum> = i.store.days(&conv, since).unwrap_or_default().into_iter().map(|d| (d.day, d)).collect();
+                let mine: HashMap<i64, DaySum> = self.read(|s| s.days(&conv, since)).unwrap_or_default().into_iter().map(|d| (d.day, d)).collect();
                 let theirs: Vec<&DaySum> = days.iter().filter(|d| d.day >= since && d.count > 0).take(KEEP_DAYS as usize + 2).collect();
                 for d in &theirs {
                     if mine.get(&d.day) != Some(*d) {
@@ -512,7 +601,7 @@ impl Engine {
                 if !self.allowed(&conv, &key) {
                     return;
                 }
-                let ids = i.store.ids_on(&conv, day).unwrap_or_default();
+                let ids = self.read(|s| s.ids_on(&conv, day)).unwrap_or_default();
                 for chunk in ids.chunks(IDS_PER_FRAME) {
                     out.push((peer, frame(&Frame::Ids { conv: conv.clone(), day, ids: chunk.to_vec() })));
                 }
@@ -521,7 +610,7 @@ impl Engine {
                 if !self.allowed(&conv, &key) {
                     return;
                 }
-                let have: HashSet<String> = i.store.ids_on(&conv, day).unwrap_or_default().into_iter().collect();
+                let have: HashSet<String> = self.read(|s| s.ids_on(&conv, day)).unwrap_or_default().into_iter().collect();
                 let missing: Vec<String> = ids.into_iter().filter(|id| id.len() == 32 && !have.contains(id)).take(IDS_PER_FRAME).collect();
                 let p = i.peers.get_mut(&peer).expect("ensured");
                 // Bounded: a member could send "ids" frames without end, each adding up to a
@@ -537,7 +626,7 @@ impl Engine {
                 }
             }
             Frame::Get { ids } => {
-                for m in i.store.get(&ids[..ids.len().min(GET_PER_FRAME)]).unwrap_or_default() {
+                for m in self.read(|s| s.get(&ids[..ids.len().min(GET_PER_FRAME)])).unwrap_or_default() {
                     if self.allowed(&m.conv, &key) {
                         out.push((peer, frame(&Frame::Msg { m, live: false })));
                     }
@@ -764,5 +853,70 @@ mod tests {
         n.engines[&2].tick();
         n.pump();
         assert_eq!(n.texts(2, &room_conv("r")).len(), 50);
+    }
+
+    /// While a link's thread keeps a message (a store write slowed to 600 ms, as a slow disk's
+    /// fsync), the UI's reads (peers, history, chats) wait for nothing; the message is kept and
+    /// told once, then read back. `under_lock`: the old way (STREAMER_DEBUG_CHAT_WRITE_UNDER_LOCK):
+    /// every read waits for the write. Returns the slowest of the reads.
+    fn reads_during_a_slow_write(under_lock: bool) -> Duration {
+        let mut n = Net::new();
+        let (a, b, _) = ids();
+        let path = std::env::temp_dir().join(format!("chat-slow-{}.db", random_hex(4)));
+        n.add(1, "A", "r", SqliteStore::memory().unwrap(), a);
+        n.add(2, "B", "r", SqliteStore::open(&path).unwrap(), b);
+        n.link(1, 2);
+        {
+            let e = Arc::get_mut(n.engines.get_mut(&2).unwrap()).unwrap();
+            e.write_slow = Some(Duration::from_millis(600));
+            if under_lock {
+                e.write_under_lock = true;
+                e.reader = None;
+            }
+        }
+        let room = room_conv("r");
+        n.engines[&1].send(&room, "slow", None).unwrap();
+        let (from, to, f) = n.queue.lock().unwrap().pop_front().unwrap();
+        assert_eq!((from, to), (1, 2));
+        let e2 = n.engines[&2].clone();
+        let t = std::thread::spawn(move || e2.on_frame(from, &f));
+        std::thread::sleep(Duration::from_millis(100));
+        let mut worst = Duration::ZERO;
+        let e2 = &n.engines[&2];
+        let t0 = Instant::now();
+        assert_eq!(e2.peers().len(), 1);
+        worst = worst.max(t0.elapsed());
+        let t0 = Instant::now();
+        let _ = e2.history(&room, None, 100);
+        worst = worst.max(t0.elapsed());
+        let t0 = Instant::now();
+        let _ = e2.history_convs();
+        worst = worst.max(t0.elapsed());
+        let t0 = Instant::now();
+        let _ = e2.search(&crate::Search { text: "slow".into(), ..Default::default() }, 10);
+        worst = worst.max(t0.elapsed());
+        t.join().unwrap();
+        // Kept and told once, the ack went out after it.
+        assert_eq!(n.texts(2, &room), ["slow"]);
+        let told = n.events[&2].lock().unwrap().iter().filter(|e| matches!(e, Event::Message { msg, .. } if msg.text == "slow")).count();
+        assert_eq!(told, 1);
+        n.pump();
+        assert!(n.events[&1].lock().unwrap().iter().any(|e| matches!(e, Event::Delivered { count: 1, .. })));
+        drop(n);
+        for x in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{x}", path.display()));
+        }
+        worst
+    }
+
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn reads_do_not_wait_for_a_store_write() {
+        let fixed = reads_during_a_slow_write(false);
+        let old = reads_during_a_slow_write(true);
+        eprintln!("slowest read during a 600 ms write: {} ms (the old way: {} ms)", fixed.as_millis(), old.as_millis());
+        assert!(fixed < Duration::from_millis(150), "{fixed:?}");
+        assert!(old >= Duration::from_millis(300), "{old:?}");
     }
 }

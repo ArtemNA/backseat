@@ -200,6 +200,57 @@ struct State {
     game_peers: HashMap<PeerId, String>,
 }
 
+/// Work for our stream that may take seconds (a viewer's branch made or torn down, the first
+/// viewer starting capture and encoding, a move to another layer), done in order on the
+/// session's "host-ops" thread: voice, chat, punching and our watches' messages, handled on
+/// the session thread, never wait for it.
+enum HostOp {
+    Subscribe { viewer: PeerId, quality: Option<String> },
+    /// Unsubscribed, or left the room.
+    Drop { viewer: PeerId },
+    /// After a reconnect: our viewers no longer in the room go.
+    DropGone { here: Vec<PeerId> },
+    /// A viewer's message to us ("v/" taken off).
+    Signal { from: PeerId, kind: String, payload: String },
+    /// A message with no role (STREAMER_DEBUG_NO_TAGS): ours as the streamer if from our
+    /// viewer, else for our watch of them; decided in order with subscribing.
+    Untagged { from: PeerId, kind: String, payload: String },
+}
+
+/// STREAMER_DEBUG_HOST_OPS_INLINE: work for our stream is done on the session thread, as
+/// before (the spoiled variant).
+fn host_ops_inline() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STREAMER_DEBUG_HOST_OPS_INLINE").is_some())
+}
+
+/// STREAMER_DEBUG_WATCH_END_SYNC: a watch is torn down where it ends (the UI, the session
+/// thread), as before (the spoiled variant).
+fn watch_end_sync() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STREAMER_DEBUG_WATCH_END_SYNC").is_some())
+}
+
+/// STREAMER_DEBUG_WATCH_END_SLOW_MS=<n>: tearing down a watch takes n ms more (tests).
+fn watch_end_slow_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| std::env::var("STREAMER_DEBUG_WATCH_END_SLOW_MS").ok().and_then(|v| v.trim().parse().ok()).filter(|ms| *ms > 0))
+}
+
+/// What a server message is, for the log of a slow one.
+fn msg_kind(m: &ServerMsg) -> String {
+    match m {
+        ServerMsg::Signal { kind, .. } => kind.clone(),
+        ServerMsg::PeerJoined { .. } => "peer joined".into(),
+        ServerMsg::PeerUpdated { .. } => "peer updated".into(),
+        ServerMsg::PeerLeft { .. } => "peer left".into(),
+        ServerMsg::SubscribeRequest { .. } => "subscribe".into(),
+        ServerMsg::UnsubscribeRequest { .. } => "unsubscribe".into(),
+        ServerMsg::Welcome { .. } => "welcome".into(),
+        ServerMsg::Error { .. } => "error".into(),
+    }
+}
+
 /// Peer ids in a direct session (no server, beta): the one who invited and the invited.
 pub const DIRECT_INVITER: PeerId = 1;
 pub const DIRECT_INVITED: PeerId = 2;
@@ -223,6 +274,8 @@ pub struct Session {
     me: std::sync::OnceLock<std::sync::Weak<Session>>,
     /// The chat links with the other members, once started (`start_chat`).
     chat: std::sync::OnceLock<Arc<crate::chat::ChatLinks>>,
+    /// To the "host-ops" thread (`HostOp`); it ends with the session.
+    host_ops: mpsc::Sender<HostOp>,
 }
 
 impl Session {
@@ -269,7 +322,9 @@ impl Session {
         let puncher = crate::punch::Puncher::new(client.id, Arc::new(move |to, kind: &str, payload: &str| {
             c.to_peer(to).send(&format!("{PUNCH}{kind}"), payload);
         }));
+        let (host_ops, ops) = mpsc::channel::<HostOp>();
         let s = Arc::new(Self {
+            host_ops,
             puncher,
             id: client.id,
             room: room.into(),
@@ -292,13 +347,32 @@ impl Session {
                 }
             });
         }
+        // Ends when the session does (its sender goes with it).
+        let weak = Arc::downgrade(&s);
+        std::thread::Builder::new()
+            .name("host-ops".into())
+            .spawn(move || {
+                while let Ok(op) = ops.recv() {
+                    let Some(s) = weak.upgrade() else { return };
+                    // A panic ends only this op: the queue goes on.
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.run_host_op(op))).is_err() {
+                        eprintln!("session: a host op panicked; going on");
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
         let weak = Arc::downgrade(&s);
         std::thread::Builder::new()
             .name("session".into())
             .spawn(move || {
                 while let Ok(m) = rx.recv() {
                     let Some(s) = weak.upgrade() else { return };
+                    let (kind, t) = (msg_kind(&m), Instant::now());
                     s.dispatch(m);
+                    let ms = t.elapsed().as_millis();
+                    if ms > 100 {
+                        eprintln!("session: dispatch took {ms} ms ({kind})");
+                    }
                 }
                 if let Some(s) = weak.upgrade() {
                     let _ = s.events.send(Event::Lost);
@@ -880,14 +954,53 @@ impl Session {
         if unsubscribe {
             self.client.send(ClientMsg::Unsubscribe { streamer });
         }
-        use gst::prelude::*;
-        let _ = w.viewer.pipeline.set_state(gst::State::Null);
-        // The video window goes with the watch.
+        // The pipeline's stop can take a while (up to the sound's reserve, 0.4 s, and more if
+        // an element hangs): on its own thread, so neither the UI nor the session thread waits
+        // for it. The watch is out of the list already, so a new watch of the same streamer
+        // can start meanwhile (its own pipeline and window). Told when done, as before.
+        // STREAMER_DEBUG_WATCH_END_SYNC: here, as before (the spoiled variant).
+        let events = self.events.clone();
+        let reason = reason.to_string();
+        // Off the screen at once (a command to the video process): the window closes only
+        // after the pipeline stops, and the watch is no longer among those the app places
+        // or hides.
         #[cfg(windows)]
         if let Some(win) = &w.viewer.window {
-            win.close();
+            win.set_hidden(true);
         }
-        let _ = self.events.send(Event::WatchEnded { streamer, reason: reason.into() });
+        let teardown = move || {
+            use gst::prelude::*;
+            if let Some(ms) = watch_end_slow_ms() {
+                eprintln!("session: (test) tearing down the watch of {streamer} takes {ms} ms more");
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            let _ = w.viewer.pipeline.set_state(gst::State::Null);
+            // The video window goes with the watch.
+            #[cfg(windows)]
+            if let Some(win) = &w.viewer.window {
+                win.close();
+            }
+            let _ = events.send(Event::WatchEnded { streamer, reason });
+        };
+        if watch_end_sync() {
+            teardown();
+        } else {
+            // Handed over once the thread runs: with no thread, here.
+            let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+            match std::thread::Builder::new().name("watch-end".into()).spawn(move || {
+                if let Ok(f) = rx.recv() {
+                    f();
+                }
+            }) {
+                Ok(_) => {
+                    let _ = tx.send(Box::new(teardown));
+                }
+                Err(e) => {
+                    eprintln!("session: no thread to end the watch on ({e}); here");
+                    teardown();
+                }
+            }
+        }
     }
 
     /// Ends our watches and our stream here, staying in the room.
@@ -1341,7 +1454,7 @@ impl Session {
                 };
                 let _ = self.events.send(Event::Peers(peers));
                 self.end_watch(id, "the streamer left", false);
-                self.drop_viewer(id);
+                self.host_op(HostOp::Drop { viewer: id });
                 self.voice_gone(id);
                 if let Some(c) = self.chat() {
                     c.gone(id);
@@ -1349,39 +1462,14 @@ impl Session {
                 self.state.lock().unwrap().away_peers.remove(&id);
                 self.state.lock().unwrap().game_peers.remove(&id);
             }
-            ServerMsg::SubscribeRequest { viewer, quality } => self.add_viewer(viewer, quality),
-            ServerMsg::UnsubscribeRequest { viewer } => self.drop_viewer(viewer),
-            ServerMsg::Signal { from, kind, payload } if no_tags() => {
-                let st = self.state.lock().unwrap();
-                let to_host = st.viewers.get(&from).cloned().zip(st.host.clone());
-                let watch = st.watches.get(&from).cloned();
-                drop(st);
-                match (to_host, watch) {
-                    (Some((out, host)), _) => host.on_message(from, out.as_ref(), &kind, &payload),
-                    (None, Some(w)) => w.viewer.on_message(&w.link, &w.clock, &kind, &payload),
-                    _ => {}
-                }
-            }
+            ServerMsg::SubscribeRequest { viewer, quality } => self.host_op(HostOp::Subscribe { viewer, quality }),
+            ServerMsg::UnsubscribeRequest { viewer } => self.host_op(HostOp::Drop { viewer }),
+            ServerMsg::Signal { from, kind, payload } if no_tags() => self.host_op(HostOp::Untagged { from, kind, payload }),
             ServerMsg::Signal { from, kind, payload } => {
-                if kind.strip_prefix(TO_STREAMER) == Some(VIA) {
-                    // Comes before its subscribe (`watch_new`).
-                    self.state.lock().unwrap().via.insert(from);
-                } else if kind.strip_prefix(TO_STREAMER) == Some(OWN) {
-                    self.state.lock().unwrap().via.remove(&from);
-                } else if let Some(k) = kind.strip_prefix(TO_STREAMER) {
-                    let st = self.state.lock().unwrap();
-                    if let (Some(host), Some(out)) = (st.host.clone(), st.viewers.get(&from).cloned()) {
-                        drop(st);
-                        if k == RESTART {
-                            // Here on the session thread, as subscribing and unsubscribing are:
-                            // an unsubscribe cannot come while the branch is down.
-                            if let Err(e) = host.restart_viewer(from, out) {
-                                eprintln!("host: {e}");
-                            }
-                        } else {
-                            host.on_message(from, out.as_ref(), k, &payload);
-                        }
-                    }
+                if let Some(k) = kind.strip_prefix(TO_STREAMER) {
+                    // In order with subscribing and unsubscribing ("via" comes before its
+                    // subscribe, `watch_new`).
+                    self.host_op(HostOp::Signal { from, kind: k.to_string(), payload });
                 } else if let Some(k) = kind.strip_prefix(VOICE) {
                     self.on_voice(from, k, &payload);
                 } else if let Some(k) = kind.strip_prefix(PUNCH) {
@@ -1437,26 +1525,24 @@ impl Session {
             // The connection broke and we took our place back (see ServerClient): the room
             // may have changed meanwhile, and messages about it were lost.
             ServerMsg::Welcome { peers: others, .. } => {
-                let (peers, gone_watches, gone_viewers) = {
+                let (peers, gone_watches) = {
                     let mut st = self.state.lock().unwrap();
                     let me = st.peers.iter().find(|p| p.id == self.id).cloned();
                     let mut peers = others;
                     peers.extend(me);
                     let live = |id: &PeerId| peers.iter().any(|p| p.id == *id && p.streaming);
-                    let here = |id: &PeerId| peers.iter().any(|p| p.id == *id);
                     let gone_watches: Vec<PeerId> = st.watches.keys().filter(|id| !live(id)).copied().collect();
-                    let gone_viewers: Vec<PeerId> = st.viewers.keys().filter(|id| !here(id)).copied().collect();
                     st.peers = peers.clone();
-                    (peers, gone_watches, gone_viewers)
+                    (peers, gone_watches)
                 };
-                eprintln!("session: back on the server; {} watches and {} viewers gone meanwhile", gone_watches.len(), gone_viewers.len());
+                eprintln!("session: back on the server; {} watches gone meanwhile", gone_watches.len());
                 let _ = self.events.send(Event::Peers(peers.clone()));
                 for id in gone_watches {
                     self.end_watch(id, "the streamer left", false);
                 }
-                for id in gone_viewers {
-                    self.drop_viewer(id);
-                }
+                // Our viewers gone meanwhile: decided in order with subscribing (one being added
+                // now is in the list only once that is done).
+                self.host_op(HostOp::DropGone { here: peers.iter().map(|p| p.id).collect() });
                 // Away or not, told again (one sent while the connection was down is lost), and
                 // who left meanwhile is off the list.
                 {
@@ -1510,6 +1596,68 @@ impl Session {
         let _ = self.events.send(Event::Peers(peers));
     }
 
+    /// Hands `op` to the "host-ops" thread (here, with STREAMER_DEBUG_HOST_OPS_INLINE, or if
+    /// that thread is gone).
+    fn host_op(&self, op: HostOp) {
+        if host_ops_inline() {
+            self.run_host_op(op);
+        } else if let Err(mpsc::SendError(op)) = self.host_ops.send(op) {
+            self.run_host_op(op);
+        }
+    }
+
+    fn run_host_op(&self, op: HostOp) {
+        match op {
+            HostOp::Subscribe { viewer, quality } => self.add_viewer(viewer, quality),
+            HostOp::Drop { viewer } => self.drop_viewer(viewer),
+            HostOp::DropGone { here } => {
+                let gone: Vec<PeerId> = self.state.lock().unwrap().viewers.keys().filter(|id| !here.contains(id)).copied().collect();
+                if !gone.is_empty() {
+                    eprintln!("session: {} viewers gone meanwhile", gone.len());
+                }
+                for id in gone {
+                    self.drop_viewer(id);
+                }
+            }
+            HostOp::Signal { from, kind, payload } => self.on_host_signal(from, &kind, payload),
+            HostOp::Untagged { from, kind, payload } => {
+                let st = self.state.lock().unwrap();
+                let to_host = st.viewers.get(&from).cloned().zip(st.host.clone());
+                let watch = st.watches.get(&from).cloned();
+                drop(st);
+                match (to_host, watch) {
+                    (Some((out, host)), _) => host.on_message(from, out.as_ref(), &kind, &payload),
+                    (None, Some(w)) => w.viewer.on_message(&w.link, &w.clock, &kind, &payload),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// A viewer's message to us as the streamer ("v/" taken off). On the "host-ops" thread.
+    fn on_host_signal(&self, from: PeerId, k: &str, payload: String) {
+        if k == VIA {
+            // Comes before its subscribe (`watch_new`).
+            self.state.lock().unwrap().via.insert(from);
+        } else if k == OWN {
+            self.state.lock().unwrap().via.remove(&from);
+        } else {
+            let st = self.state.lock().unwrap();
+            if let (Some(host), Some(out)) = (st.host.clone(), st.viewers.get(&from).cloned()) {
+                drop(st);
+                if k == RESTART {
+                    // On the host-ops thread, as subscribing and unsubscribing are: an
+                    // unsubscribe cannot come while the branch is down.
+                    if let Err(e) = host.restart_viewer(from, out) {
+                        eprintln!("host: {e}");
+                    }
+                } else {
+                    host.on_message(from, out.as_ref(), k, &payload);
+                }
+            }
+        }
+    }
+
     fn add_viewer(&self, viewer: PeerId, quality: Option<String>) {
         let Some(host) = self.host() else { return };
         // A bad request falls back to the host's own quality.
@@ -1528,11 +1676,26 @@ impl Session {
         let via = if asked && host.cfg().ice.turn.is_none() && std::env::var_os("STREAMER_DEBUG_NO_STREAM_LINK").is_none() { self.chat().and_then(|c| c.peer(viewer)) } else { None };
         let linked = via.is_some();
         match host.add_viewer(viewer, out.clone(), want, via) {
+            // Our stream ended (or another started) while this waited its turn: not ours now.
             Ok(()) => {
+                // Checked and kept in one step: our stream may have ended (or another
+                // started) while this waited its turn; then it is not ours now.
+                let ours = {
+                    let mut st = self.state.lock().unwrap();
+                    let ours = st.host.as_ref().is_some_and(|h| Arc::ptr_eq(h, &host));
+                    if ours {
+                        st.viewers.insert(viewer, out.clone());
+                    }
+                    ours
+                };
+                if !ours {
+                    eprintln!("session: viewer {viewer} added to a stream that has ended; dropped");
+                    host.remove_viewer(viewer);
+                    return;
+                }
                 if linked {
                     out.send(VIA, crate::link::VERSION);
                 }
-                self.state.lock().unwrap().viewers.insert(viewer, out);
                 // Punch at once beside the direct try, if the NAT kinds say so (not for a
                 // branch on a punched hole: `claim_viewer` leaves those).
                 if let (Some(s), Some((w, _))) = (self.me_arc(), host.viewer_connection(viewer)) {
@@ -1540,6 +1703,7 @@ impl Session {
                 }
                 let _ = self.events.send(Event::ViewerJoined { viewer, quality: want.map(|w| w.clamp_to(host.ceiling())) });
             }
+            Err(e) if host.refusal_quiet() => eprintln!("session: viewer {viewer} not added: {e}"),
             Err(e) => {
                 let _ = self.events.send(Event::Error(format!("cannot add viewer {viewer}: {e}")));
             }

@@ -53,6 +53,9 @@ pub struct App {
     rejoin: Mutex<(u64, bool)>,
     /// The room whose voice a settings change is rejoining, while it does.
     voice_rejoining: Mutex<Option<Arc<Session>>>,
+    /// Rooms whose voice the user is joining (the microphone opening): busy meanwhile, as a
+    /// room with a voice (switched away from, it stays in the background, not closed).
+    voice_joining: Mutex<Vec<Arc<Session>>>,
     /// The saved rooms (`keep_rooms`): each stays connected in the background (signaling and
     /// chat links, no media) while not open. Empty: rooms switched away from idle close, as
     /// before.
@@ -173,8 +176,10 @@ pub fn keep_rooms(app: &Arc<App>, rooms: Vec<KeptRoom>) {
     };
     for (k, s) in gone {
         eprintln!("rooms: {} no longer saved; left", s.room);
-        s.leave();
-        save_place(&k, None);
+        leave_off_thread(Some(&k.clone()), move || {
+            s.leave();
+            save_place(&k, None);
+        });
     }
     for r in rooms {
         join_background(app, r, std::time::Duration::ZERO);
@@ -220,6 +225,8 @@ fn join_background(app: &Arc<App>, r: KeptRoom, after: std::time::Duration) {
             if !is_kept(&a, &key) || present(&a) {
                 return;
             }
+            // Our Leave of this room (a rename, say) reaches the server first.
+            wait_left(&key);
             let t = std::time::Instant::now();
             // STREAMER_DEBUG_BG_JOIN_LOCKED: the attempt holds the one-join lock, as at first
             // (the spoiled variant: a slow server held up opening any other room).
@@ -298,6 +305,10 @@ fn saved_places() -> std::collections::HashMap<String, protocol::Resume> {
 
 /// Saves (Some) or forgets (None) the place for `key`.
 fn save_place(key: &str, place: Option<protocol::Resume>) {
+    // One at a time (rooms are left on threads of their own, side by side), and written whole
+    // or not at all (a quit while writing left a cut file: every place lost).
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(path) = resume_file() else { return };
     let mut all = saved_places();
     match place {
@@ -305,7 +316,12 @@ fn save_place(key: &str, place: Option<protocol::Resume>) {
         None => all.remove(key),
     };
     let _ = std::fs::create_dir_all(path.parent().unwrap());
-    let _ = std::fs::write(&path, serde_json::to_string(&all).unwrap_or_default());
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, serde_json::to_string(&all).unwrap_or_default()).is_ok() {
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            eprintln!("rooms: places not saved: {e}");
+        }
+    }
 }
 
 /// Leaves the open room for good: the server is told before we go on, and the saved
@@ -315,22 +331,29 @@ pub fn leave_for_good(app: &App, wait: std::time::Duration) {
     if std::env::var_os("STREAMER_DEBUG_LEAVE_KEEPS_REJOIN").is_none() {
         app.rejoin_cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
     }
+    // Gone from the app's state at once; torn down on a thread of its own.
     let s = app.session.lock().unwrap().take();
-    if let Some(s) = s {
-        s.leave_and_wait(wait);
-    }
-    if let Some(k) = app.joined.lock().unwrap().take() {
-        save_place(&k, None);
-    }
-    // A direct connection ends with the session; the other side sees it close.
+    let key = app.joined.lock().unwrap().take();
     let direct = app.direct.lock().unwrap().take();
-    if let Some((c, _)) = direct {
-        // A moment for our Leave to reach them before the channel closes.
-        if c.is_open() {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }
-        c.close();
+    if s.is_none() && key.is_none() && direct.is_none() {
+        return;
     }
+    leave_off_thread(key.clone().as_deref(), move || {
+        if let Some(s) = s {
+            s.leave_and_wait(wait);
+        }
+        if let Some(k) = key {
+            save_place(&k, None);
+        }
+        // A direct connection ends with the session; the other side sees it close.
+        if let Some((c, _)) = direct {
+            // A moment for our Leave to reach them before the channel closes.
+            if c.is_open() {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            c.close();
+        }
+    });
 }
 
 impl App {
@@ -515,15 +538,74 @@ fn cue(app: &App, c: media::sounds::Cue) {
 
 /// Joins the open room's voice chat. Opens the microphone: run it off the UI thread.
 pub fn join_voice(app: &Arc<App>) -> Result<(), String> {
+    // A Leave of the voice asked just before (`in_order`) is done first.
+    settle()?;
     let s = app.session.lock().unwrap().clone().ok_or("not in a room")?;
     // Joined by the user: a rejoin still running from a settings change is no longer theirs
     // to finish or undo (it saw "left" and took down the voice joined here).
     // STREAMER_DEBUG_JOIN_KEEPS_REJOIN: it is (the spoiled variant).
-    if std::env::var_os("STREAMER_DEBUG_JOIN_KEEPS_REJOIN").is_none() {
+    let my = if std::env::var_os("STREAMER_DEBUG_JOIN_KEEPS_REJOIN").is_none() {
         let mut r = app.rejoin.lock().unwrap();
         *r = (r.0 + 1, false);
+        Some(r.0)
+    } else {
+        None
+    };
+    struct Joining<'a>(&'a App, Arc<Session>);
+    impl Drop for Joining<'_> {
+        fn drop(&mut self) {
+            {
+                let mut j = self.0.voice_joining.lock().unwrap();
+                if let Some(i) = j.iter().position(|x| Arc::ptr_eq(x, &self.1)) {
+                    j.remove(i);
+                }
+            }
+            // Kept in the background only for this join (switched away from meanwhile): a
+            // join that failed leaves it idle, so it closes (nothing if it has its voice, is
+            // open, or is saved).
+            close_if_idle(self.0, &self.1);
+        }
     }
-    join_voice_in(app, s)
+    app.voice_joining.lock().unwrap().push(s.clone());
+    let joining = Joining(app, s.clone());
+    join_voice_in(app, s.clone())?;
+    drop(joining);
+    // The user's last voice action wins, not the join that ended last. `rejoin` holds the
+    // number of the latest join (or a settings rejoin) and whether a Leave came after it.
+    let (latest_n, left_mark) = *app.rejoin.lock().unwrap();
+    let latest = my.is_none_or(|my| latest_n == my);
+    // The room itself was left (or closed) while the microphone opened: nobody holds this
+    // voice any more.
+    let gone = !room_alive(app, &s);
+    let drop_ours = if latest {
+        // Left while the microphone opened (`leave_voice` found no voice yet and only marked
+        // it): the voice goes again.
+        (my.is_some() && left_mark) || gone
+    } else {
+        // A later join (or its Leave) came while this one opened the microphone: that one
+        // decides. Ours goes if that one has its voice already, or was left; if it is still
+        // opening, it takes this one down when it ends (below).
+        left_mark || gone || voice_elsewhere(app, &s)
+    };
+    if latest && !drop_ours {
+        // One voice at a time: a voice in another room (an earlier join or a settings rejoin
+        // that ended first) goes, and its room too if it stayed only for it.
+        let open = app.session.lock().unwrap().clone();
+        let bg: Vec<Arc<Session>> = app.background.lock().unwrap().iter().map(|(_, b)| b.clone()).collect();
+        for o in open.into_iter().chain(bg).filter(|o| !Arc::ptr_eq(o, &s) && o.voice().is_some()) {
+            eprintln!("voice: a voice in {} too; leaving that one", o.room);
+            o.leave_voice();
+            close_if_idle(app, &o);
+        }
+    }
+    let left = drop_ours;
+    if left && s.voice().is_some() {
+        eprintln!("voice: left while joining; leaving");
+        s.leave_voice();
+        close_if_idle(app, &s);
+        // As asked: no error for the user.
+    }
+    Ok(())
 }
 
 /// Joins voice in `s`: the open room, or (joining again after a settings change) the room
@@ -573,6 +655,29 @@ fn rebuild_key(mic: &Option<String>, dsp: &media::voice::DspConfig) -> (Option<S
     (mic.clone(), d)
 }
 
+/// A room in the background kept only for what it did (its voice, its stream) and not saved:
+/// closed keeping its place, as `leave_voice` does.
+fn close_if_idle(app: &App, s: &Arc<Session>) {
+    if s.busy() || std::env::var_os("STREAMER_DEBUG_KEEP_IDLE_BACKGROUND").is_some() {
+        return;
+    }
+    let idle = {
+        let mut bg = app.background.lock().unwrap();
+        bg.iter().position(|(k, b)| Arc::ptr_eq(b, s) && !is_kept(app, k)).map(|i| bg.remove(i))
+    };
+    if let Some((k, b)) = idle {
+        eprintln!("rooms: {} closed after its voice went, place kept", b.room);
+        leave_off_thread(Some(&k.clone()), move || b.close_keeping_place());
+    }
+}
+
+/// Whether a session other than `s` (the open one or one in the background) has a voice.
+fn voice_elsewhere(app: &App, s: &Arc<Session>) -> bool {
+    let open = app.session.lock().unwrap().clone();
+    let bg: Vec<Arc<Session>> = app.background.lock().unwrap().iter().map(|(_, b)| b.clone()).collect();
+    open.into_iter().chain(bg).any(|o| !Arc::ptr_eq(&o, s) && o.voice().is_some())
+}
+
 /// Whether `s` is still a room of ours: the open one or one kept in the background.
 fn room_alive(app: &App, s: &Arc<Session>) -> bool {
     app.session.lock().unwrap().as_ref().is_some_and(|o| Arc::ptr_eq(o, s)) || app.background.lock().unwrap().iter().any(|(_, b)| Arc::ptr_eq(b, s))
@@ -595,9 +700,9 @@ pub fn leave_voice(app: &App) {
                     let mut bg = app.background.lock().unwrap();
                     bg.iter().position(|(k, b)| Arc::ptr_eq(b, &s) && !is_kept(app, k)).map(|i| bg.remove(i))
                 };
-                if let Some((_, b)) = idle {
+                if let Some((k, b)) = idle {
                     eprintln!("rooms: {} closed after leaving its voice, place kept", b.room);
-                    b.close_keeping_place();
+                    leave_off_thread(Some(&k.clone()), move || b.close_keeping_place());
                 }
             }
         }
@@ -671,6 +776,10 @@ pub fn set_mic_test(app: &App, on: bool) -> Result<(), String> {
 /// Programs playing sound now that a stream of the whole system's sound would take in (not
 /// Backseat, not sound routers), by executable name: what the settings offer to exclude.
 pub fn sounding_programs() -> Vec<String> {
+    // STREAMER_DEBUG_SOUNDING_SLOW_MS=<ms>: the listing takes that much longer (tests).
+    if let Some(ms) = std::env::var("STREAMER_DEBUG_SOUNDING_SLOW_MS").ok().and_then(|v| v.parse().ok()) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
     #[cfg(windows)]
     {
         let mut v: Vec<String> = media::audio_apps::to_capture(&media::audio_apps::audio_apps()).into_iter().map(|a| a.exe).filter(|e| !e.is_empty()).collect();
@@ -890,9 +999,9 @@ pub fn set_voice_settings(app: &Arc<App>, new: VoiceSettings) {
                             let mut bg = self.0.background.lock().unwrap();
                             bg.iter().position(|(k, b)| Arc::ptr_eq(b, &self.1) && !b.busy() && !is_kept(&self.0, k)).map(|i| bg.remove(i))
                         };
-                        if let Some((_, b)) = idle {
+                        if let Some((k, b)) = idle {
                             eprintln!("rooms: {} closed after its voice did not come back, place kept", b.room);
-                            b.close_keeping_place();
+                            leave_off_thread(Some(&k.clone()), move || b.close_keeping_place());
                         }
                     }
                 }
@@ -904,7 +1013,11 @@ pub fn set_voice_settings(app: &Arc<App>, new: VoiceSettings) {
                     if ok {
                         return false;
                     }
-                    let orphan = !room_alive(a, s) && std::env::var_os("STREAMER_DEBUG_REJOIN_KEEP_ORPHAN").is_none();
+                    // Or a voice was joined in another room meanwhile (one voice at a time).
+                    let elsewhere = voice_elsewhere(a, s);
+                    // Or the user's last voice action was a Leave (after a later join).
+                    let left_after = a.rejoin.lock().unwrap().1;
+                    let orphan = (!room_alive(a, s) || elsewhere || left_after) && std::env::var_os("STREAMER_DEBUG_REJOIN_KEEP_ORPHAN").is_none();
                     if joined && (mine || orphan) {
                         eprintln!("voice: rejoined after leaving or into a closed room, left again");
                         s.leave_voice();
@@ -1102,8 +1215,30 @@ fn mark_away(app: &App) {
 /// marks now ("This is a game" shows at once). Before the first list: none.
 /// STREAMER_DEBUG_GAME_LIST_SYNC: listed here, on the caller's thread, as before (the spoiled
 /// variant).
+/// The windows last listed by the game-list thread (`current_game`), and when.
+static WINDOW_LIST: Mutex<Option<(std::time::Instant, Vec<media::platform::WindowInfo>)>> = Mutex::new(None);
+
+/// `sources`, with the windows from the game-list thread's last list (at most ~2 s old,
+/// classified with the marks now) instead of listing them on the caller's thread: the UI's
+/// go-live dialog. Listed here only before the first list.
+/// STREAMER_DEBUG_SOURCES_SYNC: always listed here, as before (the spoiled variant).
+pub fn sources_now() -> Sources {
+    // Any age: a list older than 2 s means the listing is slow now, the very case to keep
+    // off the caller's thread (the game-list thread is at it).
+    let cached = WINDOW_LIST.lock().unwrap().as_ref().map(|(_, w)| w.clone());
+    let Some(mut windows) = cached.filter(|_| std::env::var_os("STREAMER_DEBUG_SOURCES_SYNC").is_none()) else {
+        return sources();
+    };
+    let settings = match state_load().remove("settings") {
+        Some(serde_json::Value::Object(m)) => m,
+        _ => Default::default(),
+    };
+    games::classify(&mut windows, &games::Marks::from_settings(&settings));
+    Sources { monitors: monitor_sources(), windows }
+}
+
 fn current_game(marks: &games::Marks) -> Option<(u64, String, bool, String)> {
-    static LIST: Mutex<Option<(std::time::Instant, Vec<media::platform::WindowInfo>)>> = Mutex::new(None);
+    static LIST: &Mutex<Option<(std::time::Instant, Vec<media::platform::WindowInfo>)>> = &WINDOW_LIST;
     static LISTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let list = || {
         // STREAMER_DEBUG_GAME_LIST_SLOW_MS: a slower listing (tests).
@@ -1340,6 +1475,10 @@ pub fn state_save(json: &str) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let tmp = path.with_extension("json.tmp");
+    // One writer at a time (the UI and room threads both save): the cache and the file end
+    // the same.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     // What is read back from now on (the file is ours alone).
     if let serde_json::Value::Object(m) = &value {
         *STATE_CACHE.lock().unwrap() = Some((path.clone(), m.clone()));
@@ -1466,6 +1605,163 @@ pub const BUSY: &str = "busy: this room's server is not answering yet";
 /// arriving twice joined twice and left both connections alive.
 static JOINING: Mutex<()> = Mutex::new(());
 
+/// Rooms being left on a thread of their own, by "server|room" (a place's key without the
+/// name): a join of the same room waits until our Leave has reached the server and the old
+/// links are down, as it did when leaving ran on the UI thread. Never the UI waits for it.
+static LEAVING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static LEFT: std::sync::Condvar = std::sync::Condvar::new();
+
+fn room_of(key: &str) -> &str {
+    key.rsplit_once('|').map_or(key, |(r, _)| r)
+}
+
+/// Runs a room's teardown (`f`: watches, our stream, voice and chat links down, the server
+/// told) off the calling thread, the UI's mostly: each of those waits on pipelines (seconds
+/// when a link hangs). `key`: the room's place, marked as being left meanwhile.
+/// STREAMER_DEBUG_LEAVE_SYNC: on the calling thread, as before (the spoiled variant).
+/// STREAMER_DEBUG_LEAVE_SLOW_MS=<ms>: the teardown takes that much longer (tests).
+fn leave_off_thread(key: Option<&str>, f: impl FnOnce() + Send + 'static) {
+    // Keyless (a direct connection): "", which no join waits for, but quitting does.
+    let room = key.map_or(String::new(), |k| room_of(k).to_string());
+    LEAVING.lock().unwrap().push(room.clone());
+    // Off the list however the teardown ends (a panic in it too: else every join of the
+    // room would wait 10 s).
+    struct Done(String);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            let mut l = LEAVING.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = l.iter().position(|x| *x == self.0) {
+                l.remove(i);
+            }
+            LEFT.notify_all();
+        }
+    }
+    let done = Done(room);
+    let run = move || {
+        let _done = done;
+        if let Some(ms) = std::env::var("STREAMER_DEBUG_LEAVE_SLOW_MS").ok().and_then(|v| v.parse().ok()) {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+        f();
+    };
+    if std::env::var_os("STREAMER_DEBUG_LEAVE_SYNC").is_some() {
+        run();
+        return;
+    }
+    // Handed over once the thread runs: with no thread, here.
+    type Job = Box<dyn FnOnce() + Send>;
+    let (tx, rx) = std::sync::mpsc::channel::<Job>();
+    match std::thread::Builder::new().name("room-leave".into()).spawn(move || {
+        if let Ok(f) = rx.recv() {
+            f();
+        }
+    }) {
+        Ok(_) => {
+            let _ = tx.send(Box::new(run));
+        }
+        Err(e) => {
+            eprintln!("rooms: no thread to leave on ({e}); here");
+            run();
+        }
+    }
+}
+
+/// Waits (at most 10 s) while the room of place `key` is being left.
+fn wait_left(key: &str) {
+    let room = room_of(key);
+    if room.is_empty() {
+        return;
+    }
+    let t = std::time::Instant::now();
+    let mut l = LEAVING.lock().unwrap();
+    while l.iter().any(|x| x == room) {
+        let rest = std::time::Duration::from_secs(10).saturating_sub(t.elapsed());
+        if rest.is_zero() {
+            eprintln!("rooms: still leaving {room} after 10 s; joining anyway");
+            return;
+        }
+        l = LEFT.wait_timeout(l, rest).unwrap().0;
+    }
+    if t.elapsed() > std::time::Duration::from_millis(5) {
+        eprintln!("rooms: waited {} ms for {room} to be left", t.elapsed().as_millis());
+    }
+}
+
+/// Waits (at most `limit`) until no room is being left: quitting.
+fn wait_all_left(limit: std::time::Duration) {
+    let t = std::time::Instant::now();
+    let mut l = LEAVING.lock().unwrap();
+    while !l.is_empty() {
+        let rest = limit.saturating_sub(t.elapsed());
+        if rest.is_zero() {
+            return;
+        }
+        l = LEFT.wait_timeout(l, rest).unwrap().0;
+    }
+}
+
+/// One thread that runs the UI's slower calls (voice settings, the microphone test, ending
+/// our stream or a voice) in the order they were asked, off the UI thread. The answer comes
+/// back on the returned channel. STREAMER_DEBUG_IN_ORDER_SYNC: run on the calling thread, as
+/// before (the spoiled variant).
+pub fn in_order<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> std::sync::mpsc::Receiver<R> {
+    type Job = Box<dyn FnOnce() + Send>;
+    static TX: Mutex<Option<std::sync::mpsc::Sender<Job>>> = Mutex::new(None);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let job: Job = Box::new(move || {
+        // STREAMER_DEBUG_IN_ORDER_SLOW_MS=<ms>: each call takes that much longer (tests).
+        if let Some(ms) = std::env::var("STREAMER_DEBUG_IN_ORDER_SLOW_MS").ok().and_then(|v| v.parse().ok()) {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+        let _ = tx.send(f());
+    });
+    if std::env::var_os("STREAMER_DEBUG_IN_ORDER_SYNC").is_some() {
+        job();
+        return rx;
+    }
+    let mut q = TX.lock().unwrap();
+    if q.is_none() {
+        let (jtx, jrx) = std::sync::mpsc::channel::<Job>();
+        let spawned = std::thread::Builder::new().name("core-ops".into()).spawn(move || {
+            for j in jrx {
+                // A call that panics ends only itself: the thread (and the order) goes on.
+                // Dead, every later call ran on its caller's thread, the UI's.
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(j)).is_err() {
+                    eprintln!("core: an ordered call panicked; going on");
+                }
+            }
+        });
+        match spawned {
+            Ok(_) => *q = Some(jtx),
+            Err(e) => {
+                eprintln!("core: no thread for ordered calls: {e}");
+                drop(q);
+                job();
+                return rx;
+            }
+        }
+    }
+    if let Err(std::sync::mpsc::SendError(job)) = q.as_ref().unwrap().send(job) {
+        drop(q);
+        job();
+    }
+    rx
+}
+
+/// Waits until everything `in_order` was given before this call has run (a go-live after an
+/// End: the old stream is down first).
+/// `settle`'s answer when the calls before it did not end in time.
+pub const SETTLE_BUSY: &str = "busy: the last action is still running; try again in a moment";
+
+pub fn settle() -> Result<(), String> {
+    // Bounded: a call stuck in the queue holds up the go-live or the voice at most this long,
+    // and then they do not go ahead (an End still queued would end the new stream).
+    in_order(|| ()).recv_timeout(std::time::Duration::from_secs(10)).map_err(|_| {
+        eprintln!("core: the ordered calls before this one did not end in 10 s");
+        SETTLE_BUSY.to_string()
+    })
+}
+
 /// `title` names the room if it is new (a room made here, with its invite code as `room`).
 fn do_connect(app: &Arc<App>, server: &str, room: &str, name: &str, title: Option<&str>) -> Result<(), String> {
     do_connect_unless(app, server, room, name, title, None)
@@ -1487,6 +1783,35 @@ fn do_connect_unless(app: &Arc<App>, server: &str, room: &str, name: &str, title
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let _turn = JoinTurn(app, key.clone());
+    // Our Leave of this room (just now, on its own thread) reaches the server first; waited
+    // for before the one-join lock, so opening another room meanwhile does not wait on it.
+    wait_left(&key);
+    // A room kept in the background opens again as it is, with no join: before the one-join
+    // lock, which a rejoin against a dead server holds up to 15 s at a time.
+    // STREAMER_DEBUG_KEPT_AFTER_JOIN_LOCK: after it, as before (the spoiled variant).
+    // Only while no other open by the user runs: the later click wins, as before.
+    static USER_JOINS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    struct UserJoin(bool);
+    impl Drop for UserJoin {
+        fn drop(&mut self) {
+            if self.0 {
+                USER_JOINS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+    let _user = UserJoin(cancel.is_none());
+    let others = if cancel.is_none() { USER_JOINS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) } else { 0 };
+    let early = std::env::var_os("STREAMER_DEBUG_KEPT_AFTER_JOIN_LOCK").is_none() && others == 0;
+    if early && cancel.is_none() && app.background.lock().unwrap().iter().any(|(k, _)| *k == key) {
+        // A rejoin running holds the lock: it gives up (it sees this flag under the open
+        // room's lock before it installs its room) and its room goes back to the background.
+        if app.rejoining.load(std::sync::atomic::Ordering::SeqCst) {
+            app.rejoin_cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if let Some(r) = open_kept(app, &key, t_join, room) {
+            return r;
+        }
+    }
     // One join at a time. Connect runs off the main thread, so an invite link arriving twice
     // (the page opens the app, and the user also presses its button) joined twice and left
     // both connections alive: the same person twice in the room.
@@ -1509,23 +1834,8 @@ fn do_connect_unless(app: &Arc<App>, server: &str, room: &str, name: &str, title
     if cancel.is_none() {
         set_left(app, &key, false);
     }
-    let same = app.joined.lock().unwrap().as_deref() == Some(key.as_str());
-    if same && app.session.lock().unwrap().is_some() {
-        return Ok(());
-    }
-    // A room kept in the background opens again as it is: no new join.
-    let kept = {
-        let mut bg = app.background.lock().unwrap();
-        bg.iter().position(|(k, _)| *k == key).map(|i| bg.remove(i).1)
-    };
-    if let Some(s) = kept {
-        step_away(app);
-        eprintln!("rooms: back to {room} (kept in the background), {} ms", t_join.elapsed().as_millis());
-        set_videos_hidden(&s, false);
-        *app.joined.lock().unwrap() = Some(key);
-        *app.session.lock().unwrap() = Some(s.clone());
-        app.sampler.attach(s);
-        return Ok(());
+    if let Some(r) = open_kept(app, &key, t_join, room) {
+        return r;
     }
     // STREAMER_DEBUG_STEP_AWAY_FIRST: the open room is left before the join, as before (the
     // spoiled variant): a refused or unreachable join left the user in no room at all.
@@ -1570,6 +1880,37 @@ fn do_connect_unless(app: &Arc<App>, server: &str, room: &str, name: &str, title
     app.sampler.attach(s.clone());
     watch_events(app, &s, events, room.to_string());
     Ok(())
+}
+
+/// The room of place `key` if it is open already, or kept in the background (then it opens
+/// again as it is: no new join). None: it has to be joined.
+fn open_kept(app: &Arc<App>, key: &str, t_join: std::time::Instant, room: &str) -> Option<Result<(), String>> {
+    let same = app.joined.lock().unwrap().as_deref() == Some(key);
+    if same && app.session.lock().unwrap().is_some() {
+        return Some(Ok(()));
+    }
+    if !app.background.lock().unwrap().iter().any(|(k, _)| *k == key) {
+        return None;
+    }
+    set_left(app, key, false);
+    step_away(app);
+    // Out of the background and installed in one step under the open room's lock (as
+    // `step_away` moves one the other way): never in neither, where a voice joining there
+    // would take it for gone. Taken meanwhile (it lost its connection): a join then.
+    let kept = {
+        let mut open = app.session.lock().unwrap();
+        let kept = {
+            let mut bg = app.background.lock().unwrap();
+            bg.iter().position(|(k, _)| *k == key).map(|i| bg.remove(i).1)
+        }?;
+        *app.joined.lock().unwrap() = Some(key.to_string());
+        *open = Some(kept.clone());
+        kept
+    };
+    eprintln!("rooms: back to {room} (kept in the background), {} ms", t_join.elapsed().as_millis());
+    set_videos_hidden(&kept, false);
+    app.sampler.attach(kept);
+    Some(Ok(()))
 }
 
 /// What a room's session tells, handled on a thread of its own (cues, news, a lost place).
@@ -1632,17 +1973,68 @@ fn watch_events(app: &Arc<App>, s: &Arc<Session>, events: std::sync::mpsc::Recei
                     // connection broke during a stream. STREAMER_DEBUG_DROP_ON_LOST keeps
                     // the old drop, the spoiled variant for the gate.
                     // Cleared before anything is taken: a Leave from then on stops the rejoin.
-                    a.rejoin_cancelled.store(false, std::sync::atomic::Ordering::SeqCst);
-                    let s = a.session.lock().unwrap().take();
-                    // Not there: a Leave took it just now; no rejoin then.
+                    // This room and its place, together under the open room's lock and only if
+                    // it is still the open one: another opened meanwhile (a kept one opens at
+                    // once) is not taken, nor its place (it was rejoined as a second copy).
+                    let (s, k) = {
+                        let mut open = a.session.lock().unwrap();
+                        if open.as_ref().is_some_and(|o| mine.upgrade().is_some_and(|m| Arc::ptr_eq(o, &m))) {
+                            // Cleared here, before anything is taken: a Leave from then on stops
+                            // the rejoin (not a Leave's mark on another room's rejoin).
+                            a.rejoin_cancelled.store(false, std::sync::atomic::Ordering::SeqCst);
+                            let s = open.take();
+                            let k = a.joined.lock().unwrap().take();
+                            // The rejoin's room is known at once, before the slow teardown below:
+                            // a Leave meanwhile marks it left (it found no open room and no key).
+                            if again {
+                                if let Some(k) = &k {
+                                    a.rejoining.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    *a.rejoin_key.lock().unwrap() = Some(k.clone());
+                                }
+                            }
+                            (s, k)
+                        } else {
+                            (None, None)
+                        }
+                    };
+                    // Not the open one any more: stepped into the background meanwhile (another
+                    // room opened between the look above and the lock); it ends there, as a
+                    // room in the background that lost its connection.
+                    if s.is_none() {
+                        let take_bg = |a: &App| {
+                            let mut bg = a.background.lock().unwrap();
+                            let i = bg.iter().position(|(_, b)| mine.upgrade().is_some_and(|m| Arc::ptr_eq(b, &m)));
+                            i.map(|i| bg.remove(i))
+                        };
+                        // A room stepping away may be between the two (as `open_soon` waits).
+                        let gone = take_bg(&a).or_else(|| {
+                            std::thread::sleep(std::time::Duration::from_millis(300));
+                            take_bg(&a)
+                        });
+                        if let Some((k, b)) = gone {
+                            eprintln!("rooms: a room just put in the background lost its connection");
+                            b.leave();
+                            save_place(&k, None);
+                            let kept = a.kept.lock().unwrap().iter().find(|r| r.key() == k).cloned();
+                            if let Some(r) = kept.filter(|_| !ended) {
+                                join_background(&a, r, std::time::Duration::from_secs(2));
+                            }
+                        }
+                        break;
+                    }
+                    // Not there: a Leave took it just now (or another room is open); no rejoin then.
                     let ours = s.is_some();
+                    // The place is gone on the server: forgotten before the slow teardown (a
+                    // new join of this room meanwhile keeps its own).
+                    if let Some(k) = &k {
+                        save_place(k, None);
+                    }
                     if let Some(s) = s {
                         if std::env::var_os("STREAMER_DEBUG_DROP_ON_LOST").is_none() {
                             s.leave();
                         }
                     }
-                    if let Some(k) = a.joined.lock().unwrap().take() {
-                        save_place(&k, None);
+                    if let Some(k) = k {
                         if again && ours {
                             rejoin(&a, k);
                         }
@@ -1692,9 +2084,12 @@ fn rejoin(app: &Arc<App>, key: String) {
                 keep_again(&a, &key);
                 return;
             }
-            if a.rejoin_cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+            if a.rejoin_cancelled.load(std::sync::atomic::Ordering::SeqCst) || a.left_rooms.lock().unwrap().contains(&key) {
                 eprintln!("rooms: left; not rejoining {room}");
                 a.rejoining.store(false, std::sync::atomic::Ordering::SeqCst);
+                // Cancelled by a kept room opened at once (`do_connect_unless`): this one stays
+                // kept. A Leave marked it left: nothing then.
+                keep_again(&a, &key);
                 return;
             }
             match do_connect_unless(&a, &server, &room, &name, None, Some(&a.rejoin_cancelled)) {
@@ -1707,6 +2102,9 @@ fn rejoin(app: &Arc<App>, key: String) {
                 Err(e) if e == "left meanwhile" => {
                     eprintln!("rooms: left while rejoining {room}");
                     a.rejoining.store(false, std::sync::atomic::Ordering::SeqCst);
+                    // Another room opened meanwhile: a saved one stays in the background. (Left
+                    // by the user: marked so, and not kept.)
+                    keep_again(&a, &key);
                     return;
                 }
                 Err(e) => eprintln!("rooms: rejoining {room}: {e}"),
@@ -1745,27 +2143,36 @@ fn step_away(app: &App) {
         leave_for_good(app, std::time::Duration::from_millis(300));
         return;
     }
-    let s = app.session.lock().unwrap().take();
+    // Into the background under the open room's lock: a look meanwhile (`room_alive`, a lost
+    // connection's handler) finds it open or in the background, never in neither.
+    let mut open = app.session.lock().unwrap();
+    let s = open.take();
     let key = app.joined.lock().unwrap().take();
     let (Some(s), Some(key)) = (s, key) else { return };
     // A room whose voice is rejoining after a settings change has no voice for that moment:
     // it is still busy (closed, the voice was lost without a word).
     // STREAMER_DEBUG_REJOIN_NOT_BUSY: not counted (the spoiled variant).
     let rejoining = std::env::var_os("STREAMER_DEBUG_REJOIN_NOT_BUSY").is_none() && app.voice_rejoining.lock().unwrap().as_ref().is_some_and(|r| Arc::ptr_eq(r, &s));
+    // Or its voice is being joined by the user right now (no voice yet).
+    let rejoining = rejoining || app.voice_joining.lock().unwrap().iter().any(|j| Arc::ptr_eq(j, &s));
     if s.busy() || rejoining || is_kept(app, &key) {
         eprintln!("rooms: {} stays connected in the background", s.room);
+        app.background.lock().unwrap().push((key, s.clone()));
+        drop(open);
         set_videos_hidden(&s, true);
-        app.background.lock().unwrap().push((key, s));
     } else {
+        drop(open);
         eprintln!("rooms: {} closed, place kept", s.room);
-        s.close_keeping_place();
+        leave_off_thread(Some(&key), move || s.close_keeping_place());
     }
 }
 
 /// Watching or streaming in the open room ends it in the background rooms (one room at a
 /// time), which then close keeping their place.
 fn quiet_background(app: &App) {
-    let rooms: Vec<(String, Arc<Session>)> = std::mem::take(&mut *app.background.lock().unwrap());
+    // Looked at in place: a room taken out of the list meanwhile looked "not present" to a
+    // background join, which then joined it a second time.
+    let rooms: Vec<(String, Arc<Session>)> = app.background.lock().unwrap().clone();
     for (k, s) in rooms {
         // Kept rooms only stop what they did there; they stay connected.
         if is_kept(app, &k) {
@@ -1773,12 +2180,18 @@ fn quiet_background(app: &App) {
                 eprintln!("rooms: {} stops in the background (now active here)", s.room);
                 s.leave_activity();
             }
-            app.background.lock().unwrap().push((k, s));
+            continue;
+        }
+        let gone = {
+            let mut bg = app.background.lock().unwrap();
+            bg.iter().position(|(_, b)| Arc::ptr_eq(b, &s)).map(|i| bg.remove(i))
+        };
+        if gone.is_none() {
             continue;
         }
         eprintln!("rooms: {} stops in the background (now active here)", s.room);
         s.leave_activity();
-        s.close_keeping_place();
+        leave_off_thread(Some(&k), move || s.close_keeping_place());
     }
 }
 
@@ -1791,8 +2204,10 @@ pub fn leave_background(app: &App, room: &str) {
         gone
     };
     for (k, s) in gone {
-        s.leave_and_wait(std::time::Duration::from_millis(300));
-        save_place(&k, None);
+        leave_off_thread(Some(&k.clone()), move || {
+            s.leave_and_wait(std::time::Duration::from_millis(300));
+            save_place(&k, None);
+        });
     }
 }
 
@@ -1800,11 +2215,15 @@ pub fn leave_background(app: &App, room: &str) {
 pub fn leave_everything(app: &App, wait: std::time::Duration) {
     app.quitting.store(true, std::sync::atomic::Ordering::SeqCst);
     let rooms: Vec<(String, Arc<Session>)> = std::mem::take(&mut *app.background.lock().unwrap());
+    // All at once, each on its own thread; then waited for (the app ends after this).
     for (k, s) in rooms {
-        s.leave_and_wait(wait);
-        save_place(&k, None);
+        leave_off_thread(Some(&k.clone()), move || {
+            s.leave_and_wait(wait);
+            save_place(&k, None);
+        });
     }
     leave_for_good(app, wait);
+    wait_all_left(wait + std::time::Duration::from_secs(4));
 }
 
 /// `is_open_session`, for a lost connection: a room taken out of the background a moment ago
@@ -1832,10 +2251,16 @@ fn is_open_session(app: &App, mine: &std::sync::Weak<Session>) -> bool {
 /// (not kept in the background, also after a restart) until it is opened again. Quitting, a
 /// direct connection or a rename leave too, without that mark.
 pub fn leave(app: &App) {
-    let key = app.joined.lock().unwrap().clone();
-    let rejoining = app.rejoin_key.lock().unwrap().clone();
+    // Read under the open room's lock, as the lost-connection handler moves them (session,
+    // joined, then the rejoin's key): never between the two.
+    let (key, rejoining) = {
+        let _open = app.session.lock().unwrap();
+        (app.joined.lock().unwrap().clone(), app.rejoin_key.lock().unwrap().clone())
+    };
     leave_for_good(app, std::time::Duration::from_millis(300));
-    for k in key.into_iter().chain(rejoining) {
+    // The room being joined again only when no room is open: with one open, the Leave is
+    // that room's (a kept room whose connection broke is not left by it).
+    if let Some(k) = key.or(rejoining) {
         set_left(app, &k, true);
     }
 }
@@ -1851,6 +2276,22 @@ pub fn dev_sources() -> bool {
 }
 
 pub fn sources() -> Sources {
+    // STREAMER_DEBUG_SOURCES_SLOW_MS=<ms>: the listing takes that much longer (tests).
+    if let Some(ms) = std::env::var("STREAMER_DEBUG_SOURCES_SLOW_MS").ok().and_then(|v| v.parse().ok()) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+    let monitors = monitor_sources();
+    // Test runs show test entries only, never the user's own window titles.
+    let mut windows = if dev_sources() { dev_windows() } else { media::platform::windows() };
+    let settings = match state_load().remove("settings") {
+        Some(serde_json::Value::Object(m)) => m,
+        _ => Default::default(),
+    };
+    games::classify(&mut windows, &games::Marks::from_settings(&settings));
+    Sources { monitors, windows }
+}
+
+fn monitor_sources() -> Vec<media::platform::MonitorInfo> {
     let mut monitors = media::platform::monitors();
     // Tests only: a moving test pattern instead of a real screen, so test runs never
     // capture the user's desktop. Its id is 0.
@@ -1867,14 +2308,7 @@ pub fn sources() -> Sources {
             }
         }
     }
-    // Test runs show test entries only, never the user's own window titles.
-    let mut windows = if dev_sources() { dev_windows() } else { media::platform::windows() };
-    let settings = match state_load().remove("settings") {
-        Some(serde_json::Value::Object(m)) => m,
-        _ => Default::default(),
-    };
-    games::classify(&mut windows, &games::Marks::from_settings(&settings));
-    Sources { monitors, windows }
+    monitors
 }
 
 /// First id of the windows from STREAMER_APP_DEV_WINDOWS: they stream the test pattern.
@@ -2155,6 +2589,8 @@ fn live_config(req: &GoLive) -> Result<HostConfig, String> {
 
 /// Starts streaming in the open room. Blocks.
 pub fn go_live(app: &Arc<App>, req: GoLive) -> Result<(), String> {
+    // An End asked just before (`in_order`) is done first.
+    settle()?;
     let s = app.session.lock().unwrap().clone().ok_or("not in a room")?;
     quiet_background(app);
     let cfg = live_config(&req)?;
@@ -2165,6 +2601,8 @@ pub fn go_live(app: &Arc<App>, req: GoLive) -> Result<(), String> {
 
 /// Changes the running stream (source, quality, which program's sound); viewers stay. Blocks.
 pub fn update_live(app: &App, req: GoLive) -> Result<(), String> {
+    // An End asked just before (`in_order`) is done first.
+    settle()?;
     let s = app.session.lock().unwrap().clone().ok_or("not in a room")?;
     let h = s.host().ok_or("not live")?;
     let cfg = live_config(&req)?;
@@ -2208,9 +2646,9 @@ pub fn end_live_anywhere(app: &App) {
             let mut bg = app.background.lock().unwrap();
             bg.iter().position(|(k, b)| Arc::ptr_eq(b, &s) && !is_kept(app, k)).map(|i| bg.remove(i))
         };
-        if let Some((_, b)) = idle {
+        if let Some((k, b)) = idle {
             eprintln!("rooms: {} closed after its stream stopped, place kept", b.room);
-            b.close_keeping_place();
+            leave_off_thread(Some(&k.clone()), move || b.close_keeping_place());
         }
     }
 }
@@ -2290,8 +2728,11 @@ pub fn set_preview(app: &App, on: bool) {
                 while let Ok(next) = rx.try_recv() {
                     job = next;
                 }
-                if let Err(e) = job.0.set_preview(job.1) {
-                    eprintln!("preview: {e}");
+                // A panic ends only this call: the preview still turns on and off later.
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.0.set_preview(job.1))) {
+                    Ok(Err(e)) => eprintln!("preview: {e}"),
+                    Err(_) => eprintln!("preview: the call panicked; going on"),
+                    Ok(Ok(())) => {}
                 }
             }
         });

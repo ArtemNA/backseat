@@ -350,6 +350,7 @@ impl Shell {
         testing::test_rooms(window, cx);
         testing::test_ui_stress(window, cx);
         testing::test_thumb_tabs(window, cx);
+        testing::test_ui_actions(window, cx);
         testing::on_main(window, cx);
         shell.start_updates(cx);
         shell
@@ -697,6 +698,14 @@ impl Shell {
         if name.is_empty() || name == r.name {
             return;
         }
+        // Not while a room is being joined: that join (perhaps of this room, under the old
+        // name) would end after the rename and bring the old name back, or a second copy.
+        if self.joining || self.join.busy {
+            self.error = Some(t("rooms.rename_wait").to_string());
+            self.error_since = Some(std::time::Instant::now());
+            cx.notify();
+            return;
+        }
         let next = Room { name: name.to_string(), ..r.clone() };
         // Kept in the background under the old name: that place goes.
         core::leave_background(&self.core, &r.room);
@@ -706,11 +715,17 @@ impl Shell {
         let mut state = core::state_load();
         state.insert("rooms".into(), serde_json::Value::Array(self.rooms.iter().map(Room::to_json).collect()));
         let _ = core::state_save(&serde_json::Value::Object(state).to_string());
-        self.keep_rooms();
-        if self.current.as_ref().is_some_and(|c| c.same(r)) && self.snap.connected {
+        // Joining again after a lost connection counts too: that rejoin is under the old name.
+        let reopen = self.current.as_ref().is_some_and(|c| c.same(r)) && (self.snap.connected || self.snap.reconnecting);
+        if reopen {
             self.current = None;
-            // Not the user's Leave: the room comes back at once under its new name.
+            // Not the user's Leave: the room comes back at once under its new name. Left
+            // before the saved rooms change: a background join under the new name waits for
+            // this Leave (`wait_left`), so the person is not in the room twice.
             core::leave_for_good(&self.core, Duration::from_millis(300));
+        }
+        self.keep_rooms();
+        if reopen {
             self.snap = core::snapshot(&self.core);
             self.open_room(next, cx);
         }
@@ -761,6 +776,21 @@ impl Shell {
                 first = false;
                 ex.timer(Duration::from_secs(6 * 3600)).await;
             }
+        })
+        .detach();
+    }
+
+    /// Runs a slower core call (`core::in_order`: in the order asked, off the UI thread) and
+    /// draws again once it is done.
+    pub(crate) fn in_order_then_tick(&mut self, f: impl FnOnce() + Send + 'static, cx: &mut Context<Self>) {
+        let rx = core::in_order(f);
+        cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+            let ex = cx.background_executor().clone();
+            let _ = ex.spawn(async move { rx.recv() }).await;
+            let _ = this.update(cx, |s, cx| {
+                s.snap.voice = core::voice_view(&s.core);
+                s.tick(cx);
+            });
         })
         .detach();
     }
@@ -992,9 +1022,8 @@ impl Shell {
                     })),
             )
             .child(icon_button("voice-leave", "icons/phone-off.svg", t("voice.leave"), color::live()).on_click(cx.listener(|s, _, _, cx| {
-                core::leave_voice(&s.core);
-                s.snap.voice = core::voice_view(&s.core);
-                cx.notify();
+                let c = s.core.clone();
+                s.in_order_then_tick(move || core::leave_voice(&c), cx);
             })))
     }
 
@@ -1010,7 +1039,7 @@ impl Shell {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
                 if let Err(e) = &result {
-                    s.error = Some(tf("voice.failed", &[("e", e)]).to_string());
+                    s.error = Some(if e == core::SETTLE_BUSY { t("notice.last_action_busy").to_string() } else { tf("voice.failed", &[("e", e)]).to_string() });
                     s.error_since = Some(std::time::Instant::now());
                 }
                 s.snap.voice = core::voice_view(&s.core);
@@ -1301,7 +1330,7 @@ impl Render for Shell {
         self.layout.width = f32::from(window.viewport_size().width);
         self.sync_videos_hidden(cx);
         self.sync_tiles(window, cx);
-        self.sync_chat();
+        self.sync_chat(cx);
         self.chat_images();
         let dialog = self.render_dialog(cx);
         let menu = self.render_room_menu(cx);
@@ -1497,7 +1526,7 @@ pub fn show_main_window() {
     }
 }
 
-fn hide_main_window() {
+pub(crate) fn hide_main_window() {
     use windows::Win32::UI::WindowsAndMessaging::*;
     unsafe {
         let _ = ShowWindow(hwnd(), SW_HIDE);
@@ -1576,11 +1605,14 @@ fn main() {
             window.on_window_should_close(cx, move |_, cx| {
                 if close.close_to_tray.load(Ordering::SeqCst) {
                     // The window goes, and the microphone test with it.
-                    core::stop_mic_test(&close);
+                    let c = close.clone();
+                    let _ = core::in_order(move || core::stop_mic_test(&c));
                     hide_main_window();
                     eprintln!("window: hidden in the tray");
                     return false;
                 }
+                // Gone from the screen first: leaving every room takes a moment.
+                hide_main_window();
                 core::leave_everything(&close, Duration::from_millis(500));
                 cx.quit();
                 true

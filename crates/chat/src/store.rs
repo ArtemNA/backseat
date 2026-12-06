@@ -43,7 +43,16 @@ pub trait ChatStore: Send {
     fn local(&self, file_id: &str) -> Result<Option<LocalFile>, String>;
     /// The messages that match `q`, newest first, at most `limit`.
     fn search(&self, q: &Search, limit: usize) -> Result<Vec<Message>, String>;
+    /// Makes a second way in for reads only that does not wait for this one's writes (each
+    /// read through it sees every write done before it). None: there is no such way, reads
+    /// go through this one.
+    fn reader(&self) -> Option<Reader> {
+        None
+    }
 }
+
+/// Opens a read-only way in to a store (`ChatStore::reader`).
+pub type Reader = std::sync::Arc<dyn Fn() -> Result<Box<dyn ChatStore>, String> + Send + Sync>;
 
 /// What a message holds, for search filters (`Search::has`).
 pub const HAS_FILE: u8 = 1;
@@ -132,6 +141,8 @@ pub fn day_hash(ids: &[String]) -> String {
 
 pub struct SqliteStore {
     db: Connection,
+    /// The file (None: in memory, or a read-only way in itself).
+    path: Option<std::path::PathBuf>,
 }
 
 fn e(err: rusqlite::Error) -> String {
@@ -143,7 +154,17 @@ impl SqliteStore {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|x| x.to_string())?;
         }
-        Self::with(Connection::open(path).map_err(e)?)
+        let mut s = Self::with(Connection::open(path).map_err(e)?)?;
+        s.path = Some(path.to_path_buf());
+        Ok(s)
+    }
+
+    /// A read-only connection to the file at `path` (WAL: its reads never wait for a write).
+    fn open_reader(path: &std::path::Path) -> Result<Self, String> {
+        use rusqlite::OpenFlags;
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI).map_err(e)?;
+        db.busy_timeout(std::time::Duration::from_secs(5)).map_err(e)?;
+        Ok(Self { db, path: None })
     }
 
     pub fn memory() -> Result<Self, String> {
@@ -165,7 +186,7 @@ impl SqliteStore {
              CREATE INDEX IF NOT EXISTS search_ts ON search (ts);",
         )
         .map_err(e)?;
-        let mut s = Self { db };
+        let mut s = Self { db, path: None };
         s.index_missing()?;
         Ok(s)
     }
@@ -202,14 +223,18 @@ fn parse(json: String) -> Option<Message> {
 impl ChatStore for SqliteStore {
     fn add(&mut self, m: &Message) -> Result<bool, String> {
         let json = serde_json::to_string(m).map_err(|x| x.to_string())?;
-        let n = self.db.execute("INSERT OR IGNORE INTO messages (id, conv, ts, day, json) VALUES (?1, ?2, ?3, ?4, ?5)", params![m.id, m.conv, m.ts, m.day(), json]).map_err(e)?;
+        // One transaction: readers (their own connections) see the message with its files and
+        // search entry or not at all, and it is one write to the disk, not three or more.
+        let tx = self.db.transaction().map_err(e)?;
+        let n = tx.execute("INSERT OR IGNORE INTO messages (id, conv, ts, day, json) VALUES (?1, ?2, ?3, ?4, ?5)", params![m.id, m.conv, m.ts, m.day(), json]).map_err(e)?;
         if n == 1 {
-            index(&self.db, m)?;
+            index(&tx, m)?;
             for f in &m.files {
                 // The first message with a file id keeps it (another cannot take it over).
-                self.db.execute("INSERT OR IGNORE INTO files (file_id, msg_id) VALUES (?1, ?2)", params![f.file_id, m.id]).map_err(e)?;
+                tx.execute("INSERT OR IGNORE INTO files (file_id, msg_id) VALUES (?1, ?2)", params![f.file_id, m.id]).map_err(e)?;
             }
         }
+        tx.commit().map_err(e)?;
         Ok(n == 1)
     }
 
@@ -324,6 +349,11 @@ impl ChatStore for SqliteStore {
         let mut st = self.db.prepare(&sql).map_err(e)?;
         let rows = st.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(0)).map_err(e)?;
         Ok(rows.filter_map(|r| r.ok()).filter_map(parse).collect())
+    }
+
+    fn reader(&self) -> Option<Reader> {
+        let path = self.path.clone()?;
+        Some(std::sync::Arc::new(move || Self::open_reader(&path).map(|s| Box::new(s) as Box<dyn ChatStore>)))
     }
 
     fn convs(&self) -> Result<Vec<(String, i64)>, String> {

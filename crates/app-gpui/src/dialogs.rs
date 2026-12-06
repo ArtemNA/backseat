@@ -280,10 +280,29 @@ impl Shell {
         self.dialogs.open.is_some()
     }
 
+    /// "Hear yourself" on or off. Opens the microphone and the noise filter: off the UI
+    /// thread (`core::in_order`); a failure shows under the button.
+    pub fn set_mic_test(&mut self, on: bool, cx: &mut Context<Self>) {
+        let c = self.core.clone();
+        let rx = core::in_order(move || core::set_mic_test(&c, on));
+        cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+            let ex = cx.background_executor().clone();
+            let r = ex.spawn(async move { rx.recv() }).await.unwrap_or(Ok(()));
+            let _ = this.update(cx, |s, cx| {
+                if let Some(st) = s.dialogs.settings.as_mut() {
+                    st.status = r.err().map(|e| tf("voice.test_failed", &[("e", &e)]).to_string()).unwrap_or_default();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn close_dialog(&mut self, cx: &mut Context<Self>) {
         self.dialogs.open = None;
-        // The microphone test lives only while the settings are open.
-        core::stop_mic_test(&self.core);
+        // The microphone test lives only while the settings are open (stopped off the UI thread).
+        let c = self.core.clone();
+        let _ = core::in_order(move || core::stop_mic_test(&c));
         cx.notify();
     }
 
@@ -393,7 +412,7 @@ impl Shell {
         }
         let limit = upload_limit();
         g.limit.update(cx, |i, cx| i.set_value(if limit > 0.0 { format!("{limit}") } else { String::new() }, window, cx));
-        g.sources = Some(core::sources());
+        g.sources = Some(core::sources_now());
         // A quick stream: the game being played is picked first, as in Discord.
         // STREAMER_DEBUG_NO_MAIN_GAME: not (the spoiled variant).
         if quick && !editing && std::env::var_os("STREAMER_DEBUG_NO_MAIN_GAME").is_none() {
@@ -632,10 +651,14 @@ impl Shell {
                             if !editing {
                                 g.live_audio_none = audio_none;
                             }
-                            s.dialogs.open = None;
+                            // Only the go-live dialog: another opened meanwhile (the settings,
+                            // over a quick stream's hidden dialog) stays.
+                            if s.dialogs.open == Some(Open::GoLive) {
+                                s.dialogs.open = None;
+                            }
                         }
                         Err(e) => {
-                            g.error = Some(e);
+                            g.error = Some(if e == core::SETTLE_BUSY { t("notice.last_action_busy").to_string() } else { e });
                             // A quick stream (`quick_live`) starts with the dialog hidden: it
                             // shows the reason, unless another dialog was opened meanwhile.
                             if s.dialogs.open.is_none() {
@@ -716,7 +739,7 @@ impl Shell {
                         .on_click(cx.listener(move |s, v: &bool, _, cx| {
                             set_setting("games", core::games::Marks::from_settings(&settings()).with(&exe, Some(*v)));
                             if let Some(g) = s.dialogs.golive.as_mut() {
-                                g.sources = Some(core::sources());
+                                g.sources = Some(core::sources_now());
                             }
                             cx.notify();
                         })),
@@ -1029,8 +1052,33 @@ impl Shell {
         let update = self.update.clone().or_else(|| self.dialogs.settings.as_ref().and_then(|s| s.update.clone()));
         let (threshold, sub) = self.threshold_slider(window, cx);
         subs.push(sub);
-        self.dialogs.settings = Some(SettingsState { tab, server, prefs, status: String::new(), update, scroll: ScrollHandle::new(), _subs: subs, threshold, sounding: core::sounding_programs(), token_shown: false, send_logs: false });
+        self.dialogs.settings = Some(SettingsState { tab, server, prefs, status: String::new(), update, scroll: ScrollHandle::new(), _subs: subs, threshold, sounding: Vec::new(), token_shown: false, send_logs: false });
         self.dialogs.open = Some(Open::Settings);
+        // Programs playing sound: listed off the UI thread (every speaker's sessions), shown
+        // when ready. STREAMER_DEBUG_SOUNDING_SYNC: listed here, as before (the spoiled variant).
+        if std::env::var_os("STREAMER_DEBUG_SOUNDING_SYNC").is_some() {
+            if let Some(st) = self.dialogs.settings.as_mut() {
+                st.sounding = core::sounding_programs();
+            }
+        } else {
+            // On a thread of its own: the listing sets COM multithreaded on its thread, which
+            // a pool thread would keep (the file picker there then fails).
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(core::sounding_programs());
+            });
+            let task = cx.background_executor().spawn(async move { rx.recv().unwrap_or_default() });
+            cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+                let list = task.await;
+                let _ = this.update(cx, |s, cx| {
+                    if let Some(st) = s.dialogs.settings.as_mut() {
+                        st.sounding = list;
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         eprintln!("settings: opened in {} ms", started.elapsed().as_millis());
         cx.notify();
     }
@@ -1456,13 +1504,7 @@ impl Shell {
                                     .cursor_pointer()
                                     .when(on, |b| b.primary())
                                     .label(t(if on { "voice.test_stop" } else { "voice.test" }))
-                                    .on_click(cx.listener(move |s, _, _, cx| {
-                                        let r = core::set_mic_test(&s.core, !on);
-                                        if let Some(st) = s.dialogs.settings.as_mut() {
-                                            st.status = r.err().map(|e| tf("voice.test_failed", &[("e", &e)]).to_string()).unwrap_or_default();
-                                        }
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(move |s, _, _, cx| s.set_mic_test(!on, cx))),
                             )
                             .child(div().flex_1().min_w_0().child(small(t("voice.test_hint")))),
                     )

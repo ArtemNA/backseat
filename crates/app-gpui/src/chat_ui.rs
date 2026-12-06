@@ -88,6 +88,12 @@ pub struct ChatPanel {
     shown_key: String,
     /// Unread in the chat just opened, read before it counts as seen (`sync_chat`).
     opened_unread: u32,
+    /// A read of the chat runs off the UI thread (`sync_chat`): one at a time.
+    reading: bool,
+    /// `seen` when that read was asked: changed meanwhile (set to MAX: read again), it stays.
+    asked_seen: u64,
+    /// The room or the chat on screen changed: the next read is a whole one.
+    need_full: bool,
     /// The first message not read when the chat was opened: a "new" line above it, and the
     /// chat opens there (as Discord) instead of at the end.
     pub new_from: Option<String>,
@@ -122,7 +128,7 @@ impl ChatPanel {
             }
         });
         let open = settings().get("chat.open").and_then(|v| v.as_bool()).unwrap_or(true);
-        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, follow: true, last_max: px(0.), last_off: px(0.), reported: String::new(), placeholder: String::new(), files: HashMap::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], lightbox: None, img_cache: None, dims: Default::default(), parsed: Default::default(), _sub }
+        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, follow: true, last_max: px(0.), last_off: px(0.), reported: String::new(), placeholder: String::new(), files: HashMap::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, reading: false, asked_seen: 0, need_full: true, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], lightbox: None, img_cache: None, dims: Default::default(), parsed: Default::default(), _sub }
     }
 
     /// The chat on screen.
@@ -180,6 +186,50 @@ fn hsla(c: u32) -> Hsla {
     rgb(c).into()
 }
 
+/// What a chat read (`sync_chat`) is for: the chat on screen when it was asked.
+struct ChatAsk {
+    key: String,
+    room: String,
+    home: bool,
+    conv: String,
+    /// The room it was read through (`ChatPanel::via`) with the lists as they were.
+    via: String,
+    gen: u64,
+    file_gen: u64,
+    /// Everything, or only the states of `files`.
+    full: bool,
+    files: Vec<String>,
+}
+
+struct ChatRead {
+    ask: ChatAsk,
+    convs: Vec<ChatConv>,
+    peers: Vec<(u64, String, String)>,
+    dms: Vec<chats::DmItem>,
+    msgs: Vec<MsgView>,
+    files: HashMap<String, FileState>,
+}
+
+/// Reads the chat (off the UI thread). STREAMER_DEBUG_CHAT_READ_SLOW_MS=<ms>: it takes that
+/// much longer (tests).
+fn read_chat(ask: ChatAsk) -> ChatRead {
+    if let Some(ms) = std::env::var("STREAMER_DEBUG_CHAT_READ_SLOW_MS").ok().and_then(|v| v.parse().ok()) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+    if !ask.full {
+        let files = ask.files.iter().map(|f| (f.clone(), chats::chat_file_state(&ask.via, f))).collect();
+        return ChatRead { ask, convs: vec![], peers: vec![], dms: vec![], msgs: vec![], files };
+    }
+    let convs = chats::chat_convs(&ask.room);
+    let peers = chats::chat_peers(&ask.room);
+    let dms = chats::chat_dms();
+    // Through the room as `ChatPanel::via` says, with the private chats' list just read.
+    let via = if !ask.home { ask.room.clone() } else { dms.iter().find(|d| d.conv == ask.conv).and_then(|d| d.via.clone()).or_else(chats::chat_any_room).unwrap_or_default() };
+    let msgs = chats::chat_messages(&via, &ask.conv, SHOWN);
+    let files = msgs.iter().flat_map(|m| m.files.iter()).map(|f| (f.file_id.clone(), chats::chat_file_state(&via, &f.file_id))).collect();
+    ChatRead { ask, convs, peers, dms, msgs, files }
+}
+
 impl Shell {
     pub fn chat_seen(&self) -> u64 {
         self.chat.seen
@@ -189,8 +239,12 @@ impl Shell {
         self.chat.file_seen
     }
 
-    /// Reads the chat again when it changed (or the room or chat did). Called each draw.
-    pub fn sync_chat(&mut self) {
+    /// Reads the chat again when it changed (or the room or chat did). Called each draw. The
+    /// reads (every chat's list, the messages, the files' states: SQLite, behind the chat's
+    /// lock that a writing link thread holds) run off the UI thread, one at a time; the result
+    /// is put in place when it comes (`apply_chat_read`). STREAMER_DEBUG_CHAT_READ_SYNC: read
+    /// here, as before (the spoiled variant).
+    pub fn sync_chat(&mut self, cx: &mut Context<Self>) {
         let room = self.snap.room.clone();
         let p = &mut self.chat;
         let gen = chats::chat_gen();
@@ -202,6 +256,7 @@ impl Shell {
             }
             p.stick = true;
             p.images.clear();
+            p.need_full = true;
         }
         let visible = self.snap.connected || p.home;
         // A direct connection: its chat is the private one with the other person.
@@ -214,42 +269,76 @@ impl Shell {
         }
         let read = p.via();
         let key = format!("{}|{}", p.home, p.current());
-        let key_changed = key != p.shown_key;
-        // A chat opened: how much in it is unread, before it counts as seen below.
-        // STREAMER_DEBUG_NO_NEW_LINE: not read (the spoiled variant: it opens at the end).
-        if key_changed && std::env::var_os("STREAMER_DEBUG_NO_NEW_LINE").is_none() {
-            let cur = p.current();
-            p.opened_unread = if cur.starts_with("dm:") { chats::chat_dms().iter().find(|d| d.conv == cur).map_or(0, |d| d.unread) } else { chats::chat_unread_rooms().get(&p.room).copied().unwrap_or(0) };
-        }
-        chats::chat_viewing(visible.then(|| (read.clone(), p.current())));
-        let file_gen = chats::chat_file_gen();
-        if gen == p.seen && !room_changed && !key_changed {
-            // Only a file moved on: its state, not the messages.
-            if file_gen != p.file_seen {
-                p.file_seen = file_gen;
-                p.files = p.msgs.iter().flat_map(|m| m.files.iter()).map(|f| (f.file_id.clone(), chats::chat_file_state(&read, &f.file_id))).collect();
-                if std::env::var_os("STREAMER_APP_TEST_CHAT").is_some() {
-                    eprintln!("test: chat reread files only");
-                }
-            }
-            return;
-        }
-        p.file_seen = file_gen;
-        if std::env::var_os("STREAMER_APP_TEST_CHAT").is_some() {
-            eprintln!("test: chat reread all");
-        }
-        if key_changed {
-            p.shown_key = key;
+        if key != p.shown_key {
+            // A chat opened: how much in it is unread, before it counts as seen below.
+            // STREAMER_DEBUG_NO_NEW_LINE: not read (the spoiled variant: it opens at the end).
+            p.opened_unread = if std::env::var_os("STREAMER_DEBUG_NO_NEW_LINE").is_none() { chats::chat_unread_of(&p.room, &p.current()) } else { 0 };
+            p.shown_key = key.clone();
             p.stick = true;
             p.new_from = None;
             p.pending.clear();
+            p.need_full = true;
         }
-        p.seen = chats::chat_gen();
-        p.convs = chats::chat_convs(&room);
-        p.peers = chats::chat_peers(&room);
-        p.dms = chats::chat_dms();
-        let read = p.via();
-        let msgs = chats::chat_messages(&read, &p.current(), SHOWN);
+        chats::chat_viewing(visible.then(|| (read.clone(), p.current())));
+        if p.reading {
+            return;
+        }
+        let file_gen = chats::chat_file_gen();
+        let full = gen != p.seen || p.need_full;
+        if !full && file_gen == p.file_seen {
+            return;
+        }
+        let test = std::env::var_os("STREAMER_APP_TEST_CHAT").is_some();
+        if test {
+            eprintln!("test: chat reread {}", if full { "all" } else { "files only" });
+        }
+        let ask = ChatAsk { key, room, home: p.home, conv: p.current(), via: read, gen, file_gen, full, files: p.msgs.iter().flat_map(|m| m.files.iter()).map(|f| f.file_id.clone()).collect() };
+        p.reading = true;
+        // "Read again" (MAX) asked before this read is this read; one asked during it must
+        // stay: marked apart (`apply_chat_read`).
+        if p.seen == u64::MAX {
+            p.seen = u64::MAX - 1;
+        }
+        p.asked_seen = p.seen;
+        if std::env::var_os("STREAMER_DEBUG_CHAT_READ_SYNC").is_some() {
+            let r = read_chat(ask);
+            self.apply_chat_read(r);
+            return;
+        }
+        let task = cx.background_executor().spawn(async move { read_chat(ask) });
+        cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+            let r = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.apply_chat_read(r);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// A read of the chat (`read_chat`) put in place, unless the room or the chat on screen
+    /// changed meanwhile (then it is read again).
+    fn apply_chat_read(&mut self, r: ChatRead) {
+        let p = &mut self.chat;
+        p.reading = false;
+        if r.ask.key != p.shown_key || r.ask.room != p.room {
+            p.need_full = true;
+            return;
+        }
+        p.file_seen = r.ask.file_gen;
+        if !r.ask.full {
+            p.files = r.files;
+            return;
+        }
+        // Asked to read again meanwhile (`seen` set to MAX): that stands.
+        if p.seen == p.asked_seen {
+            p.seen = r.ask.gen;
+        }
+        p.need_full = false;
+        p.convs = r.convs;
+        p.peers = r.peers;
+        p.dms = r.dms;
+        let msgs = r.msgs;
         // New at the end and we were at (or near) the bottom: follow it.
         let near_bottom = {
             let max = p.scroll.max_offset().y;
@@ -261,7 +350,7 @@ impl Shell {
         }
         // Unread when opened: the line goes above the first of them (counted back from the
         // end over others' messages), and the chat opens there.
-        if key_changed && p.opened_unread > 0 {
+        if p.opened_unread > 0 {
             let n = p.opened_unread as usize;
             p.new_from = msgs.iter().rev().filter(|m| !m.mine).nth(n - 1).or_else(|| msgs.iter().find(|m| !m.mine)).map(|m| m.id.clone());
             p.opened_unread = 0;
@@ -270,7 +359,7 @@ impl Shell {
                 p.jump_new = true;
             }
         }
-        p.files = msgs.iter().flat_map(|m| m.files.iter()).map(|f| (f.file_id.clone(), chats::chat_file_state(&read, &f.file_id))).collect();
+        p.files = r.files;
         p.parsed.borrow_mut().retain(|id, _| msgs.iter().any(|m| &m.id == id));
         p.msgs = msgs;
     }
@@ -445,7 +534,13 @@ impl Shell {
         // Ours (`picker`): it opens in Downloads, and one that never shows is closed.
         let owner = crate::hwnd().0 as isize;
         let title = t("chat.attach").to_string();
-        let task = cx.background_executor().spawn(async move { crate::picker::pick(owner, &title) });
+        // On a thread of its own, not the background pool: the picker needs COM single-threaded
+        // there, and a pool thread may have been set multithreaded by another task.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::picker::pick(owner, &title));
+        });
+        let task = cx.background_executor().spawn(async move { rx.recv().unwrap_or(Ok(crate::picker::Picked::Cancelled)) });
         cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
             let r = task.await;
             let _ = this.update_in(cx, |s, window, cx| {
@@ -466,25 +561,36 @@ impl Shell {
         .detach();
     }
 
+    /// A file's button: download (a partial one is hashed again first: seconds per GB),
+    /// cancel, full speed, show in Explorer. Off the UI thread; drawn again when done.
     fn file_do(&mut self, file_id: String, what: &'static str, cx: &mut Context<Self>) {
         let room = self.chat.via();
-        match what {
-            "get" => {
-                if let Err(e) = chats::chat_download(&room, &file_id) {
-                    self.chat.error = Some(tf("chat.failed", &[("e", &e)]).to_string());
+        let run = move || -> Result<(), String> {
+            match what {
+                "get" => chats::chat_download(&room, &file_id)?,
+                "cancel" => chats::chat_cancel(&room, &file_id),
+                "full" => chats::chat_force(&room, &file_id),
+                "show" => {
+                    if let FileState::Done { path } = chats::chat_file_state(&room, &file_id) {
+                        let _ = chats::reveal(&path);
+                    }
                 }
+                _ => {}
             }
-            "cancel" => chats::chat_cancel(&room, &file_id),
-            "full" => chats::chat_force(&room, &file_id),
-            "show" => {
-                if let FileState::Done { path } = chats::chat_file_state(&room, &file_id) {
-                    let _ = chats::reveal(&path);
+            Ok(())
+        };
+        let task = cx.background_executor().spawn(async move { run() });
+        cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+            let r = task.await;
+            let _ = this.update(cx, |s, cx| {
+                if let Err(e) = r {
+                    s.chat.error = Some(tf("chat.failed", &[("e", &e)]).to_string());
                 }
-            }
-            _ => {}
-        }
-        self.chat.seen = u64::MAX;
-        cx.notify();
+                s.chat.seen = u64::MAX;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// A message's right-click menu, at the pointer: the selection as it is (a right press

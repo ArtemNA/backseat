@@ -280,3 +280,93 @@ pub fn test_voice(window: &mut Window, cx: &mut Context<Shell>) {
     })
     .detach();
 }
+
+/// STREAMER_APP_TEST_UI_ACTIONS (with AUTOJOIN, AUTOLIVE and TEST_VOICE): once in the room and
+/// live, runs the slower actions as their buttons do, one after another, so a gate can check
+/// that the window keeps answering meanwhile (ui-actions-gate): the go-live dialog, the
+/// settings, "hear yourself" on and off, voice join and leave, a search, End live, Leave and
+/// the room opened again. Each step: "test: ui action <name>"; at the end "test: ui actions
+/// done".
+pub fn test_ui_actions(window: &mut Window, cx: &mut Context<Shell>) {
+    if std::env::var_os("STREAMER_APP_TEST_UI_ACTIONS").is_none() {
+        return;
+    }
+    cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
+        let ex = cx.background_executor().clone();
+        for _ in 0..120 {
+            if this.update(cx, |s, _| s.snap.connected && s.snap.live.is_some()).unwrap_or(false) {
+                break;
+            }
+            ex.timer(Duration::from_millis(250)).await;
+        }
+        ex.timer(Duration::from_secs(3)).await;
+        let step = |name: &str| eprintln!("test: ui action {name}");
+        step("golive");
+        let _ = this.update_in(cx, |s, window, cx| s.open_golive(false, window, cx));
+        ex.timer(Duration::from_millis(1500)).await;
+        let _ = this.update(cx, |s, cx| s.close_dialog(cx));
+        ex.timer(Duration::from_millis(800)).await;
+        step("settings");
+        let _ = this.update_in(cx, |s, window, cx| s.open_settings(dialogs::SetTab::General, window, cx));
+        ex.timer(Duration::from_millis(1500)).await;
+        step("mictest on");
+        let _ = this.update(cx, |s, cx| s.set_mic_test(true, cx));
+        ex.timer(Duration::from_millis(2000)).await;
+        step("mictest off");
+        let _ = this.update(cx, |s, cx| s.set_mic_test(false, cx));
+        ex.timer(Duration::from_millis(1500)).await;
+        let _ = this.update(cx, |s, cx| s.close_dialog(cx));
+        ex.timer(Duration::from_millis(800)).await;
+        step("voice join");
+        let _ = this.update(cx, |s, cx| s.join_voice(cx));
+        ex.timer(Duration::from_millis(4000)).await;
+        step("voice leave");
+        let _ = this.update(cx, |s, cx| {
+            let c = s.core.clone();
+            s.in_order_then_tick(move || core::leave_voice(&c), cx);
+        });
+        ex.timer(Duration::from_millis(2000)).await;
+        step("search");
+        // Set from code the box sends no change: the search runs as its change would run it.
+        let _ = this.update_in(cx, |s, window, cx| {
+            s.search.input.update(cx, |i, cx| i.set_value("hello", window, cx));
+            s.run_search(cx);
+        });
+        ex.timer(Duration::from_millis(300)).await;
+        let _ = this.update_in(cx, |s, window, cx| {
+            s.search.input.update(cx, |i, cx| i.set_value("hello world", window, cx));
+            s.run_search(cx);
+        });
+        ex.timer(Duration::from_millis(1500)).await;
+        step("end live");
+        let _ = this.update(cx, |s, cx| {
+            let c = s.core.clone();
+            s.in_order_then_tick(move || core::end_live_anywhere(&c), cx);
+        });
+        ex.timer(Duration::from_millis(2000)).await;
+        step("leave");
+        let room = this.update(cx, |s, cx| {
+            let r = s.current.clone();
+            s.leave(cx);
+            r
+        });
+        ex.timer(Duration::from_millis(1500)).await;
+        if let Ok(Some(r)) = room {
+            step("open again");
+            let t0 = std::time::Instant::now();
+            let _ = this.update(cx, |s, cx| s.open_room_then(r, cx, None));
+            let mut ok = false;
+            while t0.elapsed() < Duration::from_secs(20) {
+                if this.update(cx, |s, _| s.snap.connected).unwrap_or(false) {
+                    ok = true;
+                    break;
+                }
+                ex.timer(Duration::from_millis(50)).await;
+            }
+            eprintln!("test: ui action open again: connected {ok} in {} ms", t0.elapsed().as_millis());
+        }
+        ex.timer(Duration::from_millis(2000)).await;
+        eprintln!("test: ui actions done");
+    })
+    .detach();
+}

@@ -7,6 +7,13 @@ use gst::prelude::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+/// Any thread: `start` opens the microphone and starts its pipeline before it returns (tens of
+/// ms, more for a slow device: call it off the UI's thread); dropping the test stops it (the
+/// pipeline to Null, the device closed) on the dropping thread before the drop returns. The
+/// test is owned by its handle, so a stop can only act on a started one: a stop asked for while
+/// `start` still runs is the caller's to keep (a generation number or flag) and to apply by
+/// dropping what `start` returns, after which no test runs. A `start` that fails leaves nothing
+/// open (its pipeline is set to Null).
 pub struct MicTest {
     pipeline: gst::Pipeline,
     /// Our input of the shared sound output, while the test plays there.
@@ -87,7 +94,12 @@ impl MicTest {
             gst::PadProbeReturn::Ok
         });
         crate::drain_bus(&pipeline, "mic test");
-        pipeline.set_state(gst::State::Playing).map_err(|e| format!("microphone test: {e}"))?;
+        if let Err(e) = pipeline.set_state(gst::State::Playing) {
+            // Part of it may have opened (the device): closed here, not left to a drop of a
+            // pipeline that is not in Null.
+            let _ = pipeline.set_state(gst::State::Null);
+            return Err(format!("microphone test: {e}"));
+        }
         eprintln!("mic test: on");
         Ok(Self { pipeline, _out: out, level: store })
     }
@@ -102,6 +114,34 @@ impl Drop for MicTest {
     fn drop(&mut self) {
         let _ = self.pipeline.set_state(gst::State::Null);
         eprintln!("mic test: off");
+    }
+}
+
+// Started on one thread, kept or stopped on another (`MicTest`).
+const _: fn() = || {
+    fn any_thread<T: Send + Sync>() {}
+    any_thread::<MicTest>();
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Started on one thread and stopped on another: it ran (a level came) and is off after
+    /// the drop (its pipeline in Null).
+    #[test]
+    fn starts_and_stops_on_other_threads() {
+        let t = std::thread::spawn(|| MicTest::start(None, None, &DspConfig { echo_cancel: false, deepfilter: false, ..Default::default() }, Some(440.0), true).unwrap());
+        let m = t.join().unwrap();
+        let since = Instant::now();
+        while m.level_db() <= -99.0 && since.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(m.level_db() > -99.0, "no level: {}", m.level_db());
+        let p = m.pipeline.clone();
+        std::thread::spawn(move || drop(m)).join().unwrap();
+        assert_eq!(p.current_state(), gst::State::Null);
     }
 }
 

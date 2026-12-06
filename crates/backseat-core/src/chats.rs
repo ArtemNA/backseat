@@ -153,7 +153,10 @@ pub fn attach(s: &Arc<Session>, name: &str) {
     engine.attach_files(Arc::new(FileLink(Arc::downgrade(&links))), downloads(&room));
     let caps = state().lock().unwrap().caps;
     engine.set_file_caps(caps.0, caps.1);
-    state().lock().unwrap().rooms.insert(room, RoomChat { session: Arc::downgrade(s), engine });
+    // The old engine (a room joined again) is dropped after the lock: closing its store
+    // and readers is not done while the UI waits on the chat state.
+    let old = state().lock().unwrap().rooms.insert(room, RoomChat { session: Arc::downgrade(s), engine });
+    drop(old);
     start_ticker();
     GEN.fetch_add(1, Ordering::SeqCst);
 }
@@ -400,6 +403,13 @@ pub fn chat_viewing(v: Option<(String, String)>) {
     st.viewing = v;
 }
 
+/// Unread messages in one chat (`conv` of `room`; a private chat's are under no room):
+/// a short look at the counts, no store read (`chat_dms` reads the whole history).
+pub fn chat_unread_of(room: &str, conv: &str) -> u32 {
+    let key = (if conv.starts_with("dm:") { String::new() } else { room.to_string() }, conv.to_string());
+    state().lock().unwrap().unread.get(&key).copied().unwrap_or(0)
+}
+
 /// Unread messages by room code (its own chat; private chats are counted on "Home",
 /// `chat_unread_dms`).
 pub fn chat_unread_rooms() -> HashMap<String, u32> {
@@ -505,6 +515,10 @@ pub struct Found {
 /// Searches the kept messages. `q.convs` empty: every chat that can be opened here (the
 /// connected rooms' and our private ones).
 pub fn chat_search(mut q: chat::Search, limit: usize) -> Vec<Found> {
+    // STREAMER_DEBUG_SEARCH_SLOW_MS=<ms>: a search takes that much longer (tests).
+    if let Some(ms) = std::env::var("STREAMER_DEBUG_SEARCH_SLOW_MS").ok().and_then(|v| v.parse().ok()) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
     let engines: Vec<Arc<Engine>> = state().lock().unwrap().rooms.values().map(|r| r.engine.clone()).collect();
     let Some(e) = engines.first().cloned() else { return vec![] };
     if q.convs.is_empty() {

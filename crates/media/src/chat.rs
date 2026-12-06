@@ -122,22 +122,51 @@ const STOP_WAIT: Duration = Duration::from_secs(3);
 /// pipeline that did not stop in time is left to its own thread.
 /// STREAMER_DEBUG_LINK_STOP_BLOCKING: waited for as long as it takes (the spoiled variant, tests).
 fn stop_pipeline(p: &gst::Pipeline) {
+    stop_pipelines(std::slice::from_ref(p));
+}
+
+/// `stop_pipeline` for several at once: all stop side by side, waited for at most STOP_WAIT
+/// in all (one after another, leaving a room with N members waited up to N x 3 s).
+/// STREAMER_DEBUG_LINK_STOP_SERIAL: one after another, as before (the spoiled variant).
+fn stop_pipelines(ps: &[gst::Pipeline]) {
     if std::env::var_os("STREAMER_DEBUG_LINK_STOP_BLOCKING").is_some() {
-        let _ = p.set_state(gst::State::Null);
+        for p in ps {
+            let _ = p.set_state(gst::State::Null);
+        }
+        return;
+    }
+    if ps.len() > 1 && std::env::var_os("STREAMER_DEBUG_LINK_STOP_SERIAL").is_some() {
+        for p in ps {
+            stop_pipeline(p);
+        }
         return;
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    let q = p.clone();
-    let spawned = std::thread::Builder::new().name("link-stop".into()).spawn(move || {
-        let _ = q.set_state(gst::State::Null);
-        let _ = tx.send(());
-    });
-    if spawned.is_err() {
-        let _ = p.set_state(gst::State::Null);
-        return;
+    let mut waiting = std::collections::BTreeSet::new();
+    for (i, p) in ps.iter().enumerate() {
+        let (q, tx) = (p.clone(), tx.clone());
+        let spawned = std::thread::Builder::new().name("link-stop".into()).spawn(move || {
+            let _ = q.set_state(gst::State::Null);
+            let _ = tx.send(i);
+        });
+        if spawned.is_err() {
+            let _ = p.set_state(gst::State::Null);
+        } else {
+            waiting.insert(i);
+        }
     }
-    if rx.recv_timeout(STOP_WAIT).is_err() {
-        eprintln!("chat: link pipeline {} did not stop in {} s (GStreamer); left behind", p.name(), STOP_WAIT.as_secs());
+    drop(tx);
+    let until = Instant::now() + STOP_WAIT;
+    while !waiting.is_empty() {
+        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(i) => {
+                waiting.remove(&i);
+            }
+            Err(_) => break,
+        }
+    }
+    for i in waiting {
+        eprintln!("chat: link pipeline {} did not stop in {} s (GStreamer); left behind", ps[i].name(), STOP_WAIT.as_secs());
     }
 }
 
@@ -244,7 +273,16 @@ pub struct ChatLinks {
     /// punched at once (no direct try first), and a new link's direct try gets
     /// HOLE_PAIR_DIRECT_WITHIN.
     needs_hole: Mutex<std::collections::HashSet<PeerId>>,
+    /// Members whose link `add` is making now, out of the `links` lock (a webrtcbin made,
+    /// set to Playing, its offer asked for): sending, the keepalives and the other members'
+    /// links wait for none of it. What needs that member's link (its messages, `remove`, a
+    /// second `add`) waits for it here instead (`wait_made`), as it waited for the lock.
+    making: Mutex<std::collections::HashSet<PeerId>>,
+    made: std::sync::Condvar,
 }
+
+/// The longest `wait_made` waits for a link being made.
+const MAKE_WAIT: Duration = Duration::from_secs(10);
 
 /// Tests only: STREAMER_DEBUG_CHAT_KILL_AT=<s>: that many seconds after the links started,
 /// every link of ours stops dead without a word (a network change under open links): the
@@ -268,7 +306,7 @@ fn no_reconnect() -> bool {
 impl ChatLinks {
     pub fn new(me: PeerId, ice: IceConfig, puncher: Arc<Puncher>, out: impl Fn(PeerId) -> Arc<dyn Outbox> + Send + Sync + 'static) -> Arc<Self> {
         let _ = epoch();
-        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), kinds: Mutex::default(), told: Mutex::default(), peers: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), on_data: Arc::default(), on_clock: Arc::default(), stopped: AtomicBool::new(false), me_weak: Default::default(), tries: Mutex::default(), last_up: Mutex::default(), remaking: Mutex::default(), needs_hole: Mutex::default() });
+        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), kinds: Mutex::default(), told: Mutex::default(), peers: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), on_data: Arc::default(), on_clock: Arc::default(), stopped: AtomicBool::new(false), me_weak: Default::default(), tries: Mutex::default(), last_up: Mutex::default(), remaking: Mutex::default(), needs_hole: Mutex::default(), making: Mutex::default(), made: std::sync::Condvar::new() });
         let _ = c.me_weak.set(Arc::downgrade(&c));
         // The other side started punching for our link (its failure came first): join in. Also
         // for an open link on a punched hole that went quiet (its break, seen there first: it
@@ -276,6 +314,7 @@ impl ChatLinks {
         let weak = Arc::downgrade(&c);
         c.puncher.on_info("chat", move |id, _| {
             let Some(c) = weak.upgrade() else { return };
+            c.wait_made(id);
             let found = c.links.lock().unwrap().get(&id).and_then(|l| {
                 let open = l.was_open.load(Ordering::SeqCst);
                 // The pair, not this link: one side's hole may have been too old to use for its link.
@@ -633,6 +672,8 @@ impl ChatLinks {
         if self.stopped.load(Ordering::SeqCst) {
             return;
         }
+        // A link with them being made: its answer, candidates or "hi" are for it.
+        self.wait_made(from);
         match kind {
             "hi" => {
                 let (has, age, offerer) = {
@@ -746,11 +787,97 @@ impl ChatLinks {
         }
     }
 
+    /// Waits (at most MAKE_WAIT) while the link with `id` is being made (`add`).
+    fn wait_made(&self, id: PeerId) {
+        let until = Instant::now() + MAKE_WAIT;
+        let mut m = self.making.lock().unwrap();
+        while m.contains(&id) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                eprintln!("chat: the link with {id} still being made after {} s; going on", MAKE_WAIT.as_secs());
+                return;
+            }
+            m = self.made.wait_timeout(m, left).unwrap().0;
+        }
+    }
+
+    /// Makes the link with `id` out of the `links` lock (marked in `making` meanwhile: a second
+    /// `add` for them waits for this one and makes none), then puts it in.
+    /// STREAMER_DEBUG_CHAT_ADD_UNDER_LOCK: made under the lock, as before (the spoiled variant).
     fn add(&self, id: PeerId) -> Result<(), String> {
-        let mut links = self.links.lock().unwrap();
-        if self.stopped.load(Ordering::SeqCst) || links.contains_key(&id) {
+        if std::env::var_os("STREAMER_DEBUG_CHAT_ADD_UNDER_LOCK").is_some() {
+            let mut links = self.links.lock().unwrap();
+            if self.stopped.load(Ordering::SeqCst) || links.contains_key(&id) {
+                return Ok(());
+            }
+            let (link, early) = self.build(id)?;
+            let w = link.webrtc.clone();
+            links.insert(id, link);
+            drop(links);
+            self.made_now(id, w, early);
             return Ok(());
         }
+        {
+            let links = self.links.lock().unwrap();
+            if self.stopped.load(Ordering::SeqCst) || links.contains_key(&id) {
+                return Ok(());
+            }
+            if !self.making.lock().unwrap().insert(id) {
+                drop(links);
+                self.wait_made(id);
+                return Ok(());
+            }
+        }
+        let built = self.build(id);
+        let left = match built {
+            Ok((link, early)) => {
+                let mut links = self.links.lock().unwrap();
+                // Left the room meanwhile (`stop` took what was in): stopped here, below.
+                if self.stopped.load(Ordering::SeqCst) {
+                    link
+                } else {
+                    let w = link.webrtc.clone();
+                    links.insert(id, link);
+                    drop(links);
+                    self.done_making(id);
+                    self.made_now(id, w, early);
+                    return Ok(());
+                }
+            }
+            Err(e) => {
+                self.done_making(id);
+                return Err(e);
+            }
+        };
+        self.done_making(id);
+        self.detach(id, &left);
+        left.stop();
+        left.forget();
+        Ok(())
+    }
+
+    fn done_making(&self, id: PeerId) {
+        self.making.lock().unwrap().remove(&id);
+        self.made.notify_all();
+    }
+
+    /// The link `w` with `id` was put in: the early punch of the pair's first link (`build`).
+    fn made_now(&self, id: PeerId, w: gst::Element, early: bool) {
+        let offerer = self.me < id;
+        eprintln!("chat: connecting with {id} ({}{})", if offerer { "offering" } else { "answering" }, if self.unified(id) { ", the one connection" } else { "" });
+        if early {
+            let me = self.me_weak.get().cloned().unwrap_or_default();
+            std::thread::spawn(move || {
+                if let Some(c) = me.upgrade() {
+                    c.early_punch(id, w, offerer);
+                }
+            });
+        }
+    }
+
+    /// A new link with `id` (its pipeline playing, its offer asked for when it offers), and
+    /// whether the pair's first link punches early.
+    fn build(&self, id: PeerId) -> Result<(Link, bool), String> {
         let offerer = self.me < id;
         let unified = self.unified(id);
         let pipeline = gst::Pipeline::with_name(&format!("{}-{id}", if unified { "link" } else { "chat" }));
@@ -886,18 +1013,7 @@ impl ChatLinks {
         // direct try alone. Such a pair waited 20 s for its direct try at every start
         // (2026-12-04/05).
         let early = unified && link.hole.is_none() && early_on() && !self.last_up.lock().unwrap().contains_key(&id) && !self.needs_hole.lock().unwrap().contains(&id);
-        let w_early = webrtc.clone();
-        links.insert(id, link);
-        eprintln!("chat: connecting with {id} ({}{})", if offerer { "offering" } else { "answering" }, if unified { ", the one connection" } else { "" });
-        if early {
-            let me = self.me_weak.get().cloned().unwrap_or_default();
-            std::thread::spawn(move || {
-                if let Some(c) = me.upgrade() {
-                    c.early_punch(id, w_early, offerer);
-                }
-            });
-        }
-        Ok(())
+        Ok((link, early))
     }
 
     /// The early punch of the pair's first link `w` (see `add`): with a hole, the link is made
@@ -1152,6 +1268,7 @@ impl ChatLinks {
 
     /// Closes the link with `id` (they left, or it is made anew).
     pub fn remove(&self, id: PeerId) {
+        self.wait_made(id);
         let l = self.links.lock().unwrap().remove(&id);
         if let Some(l) = l {
             self.detach(id, &l);
@@ -1175,10 +1292,13 @@ impl ChatLinks {
             return;
         }
         let links: Vec<(PeerId, Link)> = self.links.lock().unwrap().drain().collect();
+        for (id, l) in &links {
+            self.out(*id).send("bye", "");
+            self.detach(*id, l);
+        }
+        // Side by side: the next room's join waits for this at most STOP_WAIT, not that per link.
+        stop_pipelines(&links.iter().map(|(_, l)| l.pipeline.clone()).collect::<Vec<_>>());
         for (id, l) in links {
-            self.out(id).send("bye", "");
-            self.detach(id, &l);
-            l.stop();
             self.closed(id, &l);
             l.forget();
         }
@@ -1187,8 +1307,9 @@ impl ChatLinks {
 
 impl Drop for ChatLinks {
     fn drop(&mut self) {
-        for (_, l) in self.links.get_mut().unwrap().drain() {
-            l.stop();
+        let links: Vec<Link> = self.links.get_mut().unwrap().drain().map(|(_, l)| l).collect();
+        stop_pipelines(&links.iter().map(|l| l.pipeline.clone()).collect::<Vec<_>>());
+        for l in links {
             l.forget();
         }
     }

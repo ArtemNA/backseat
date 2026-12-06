@@ -484,8 +484,8 @@ impl Shell {
             .when(live, |d| {
                 d.child(Button::new("change-live").cursor_pointer().small().icon(Icon::default().path("icons/sliders-horizontal.svg")).tooltip(t("live.change")).on_click(cx.listener(|s, _, w, cx| s.open_golive(true, w, cx))))
                     .child(Button::new("end-live").cursor_pointer().danger().small().icon(Icon::default().path("icons/monitor-off.svg")).tooltip(t("live.end")).on_click(cx.listener(|s, _, _, cx| {
-                        core::end_live_anywhere(&s.core);
-                        s.tick(cx);
+                        let c = s.core.clone();
+                        s.in_order_then_tick(move || core::end_live_anywhere(&c), cx);
                     })))
             })
     }
@@ -704,8 +704,9 @@ impl Shell {
                     .gap_2()
                     .child(Button::new("change-live").cursor_pointer().small().label(t("live.change")).on_click(cx.listener(|s, _, w, cx| s.open_golive(true, w, cx))))
                     .child(Button::new("end-live").cursor_pointer().danger().small().label(t("live.end")).on_click(cx.listener(|s, _, _, cx| {
-                        core::end_live(&s.core);
-                        s.tick(cx);
+                        let c = s.core.clone();
+                        // Wherever it runs when its turn comes: the open room may have changed by then.
+                        s.in_order_then_tick(move || core::end_live_anywhere(&c), cx);
                     })))
             });
             let body = crate::scroll_y(div().id("below").overflow_y_scroll().track_scroll(&self.room.below).child(div().px_4().py_4().flex().flex_col().gap_4().children(buttons).when_some(line, |d, (text, bg, fg)| d.child(div().p_3().rounded_md().bg(rgb(bg)).text_color(rgb(fg)).child(text))).child(self.live_panel(&l, cx))), &self.room.below).flex_1().min_h_0();

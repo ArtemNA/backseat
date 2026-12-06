@@ -269,8 +269,13 @@ fn handle(core: &Arc<Core>, r: &Request) -> Reply {
             }
         }
         (_, true, ["voice", "leave"]) => {
-            core::leave_voice(core);
-            Reply::ok(status(core))
+            // In order with the app's own voice calls (a microphone change rejoining meanwhile
+            // would bring the voice back), waited for here (this connection's own thread).
+            let c = core.clone();
+            match core::in_order(move || core::leave_voice(&c)).recv_timeout(Duration::from_secs(10)) {
+                Ok(()) => Reply::ok(status(core)),
+                Err(_) => conflict(core::SETTLE_BUSY.to_string()),
+            }
         }
         (_, true, ["voice", "mute"]) => {
             // As the app's button: deafened counts as muted, and turning the microphone on

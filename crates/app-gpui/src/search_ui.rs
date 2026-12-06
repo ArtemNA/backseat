@@ -30,6 +30,12 @@ pub struct SearchPanel {
     scroll: ScrollHandle,
     /// Tests: the last line written.
     reported: String,
+    /// Searches asked so far: only the latest one's results are shown.
+    asked: u64,
+    /// One search runs at a time (each is a scan of every message); a change meanwhile
+    /// searches again when it ends, with the box as it is then.
+    running: bool,
+    again: bool,
     _sub: Subscription,
 }
 
@@ -44,7 +50,7 @@ impl SearchPanel {
             }
             _ => {}
         });
-        SearchPanel { input, open: false, has: 0, period: 0, all: true, found: vec![], scroll: ScrollHandle::new(), reported: String::new(), _sub }
+        SearchPanel { input, open: false, has: 0, period: 0, all: true, found: vec![], scroll: ScrollHandle::new(), reported: String::new(), asked: 0, running: false, again: false, _sub }
     }
 }
 
@@ -88,13 +94,51 @@ impl Shell {
             },
             before: None,
         };
-        s.found = if any { chats::chat_search(q, LIMIT) } else { vec![] };
-        self.report_search();
-        cx.notify();
+        s.asked += 1;
+        if !any {
+            s.found = vec![];
+            self.report_search();
+            cx.notify();
+            return;
+        }
+        // Off the UI thread: a scan of every kept message behind the chat's lock (which a
+        // writing link thread holds), at each letter typed. The latest search's results win.
+        // STREAMER_DEBUG_SEARCH_SYNC: here, as before (the spoiled variant).
+        if std::env::var_os("STREAMER_DEBUG_SEARCH_SYNC").is_some() {
+            s.found = chats::chat_search(q, LIMIT);
+            self.report_search();
+            cx.notify();
+            return;
+        }
+        if s.running {
+            s.again = true;
+            return;
+        }
+        s.running = true;
+        let asked = s.asked;
+        let task = cx.background_executor().spawn(async move { chats::chat_search(q, LIMIT) });
+        cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+            let found = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.search.running = false;
+                if s.search.asked == asked {
+                    s.search.found = found;
+                    s.report_search();
+                    cx.notify();
+                }
+                if std::mem::take(&mut s.search.again) {
+                    s.run_search(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.open = false;
+        // A search still running shows nothing when it ends.
+        self.search.asked += 1;
+        self.search.again = false;
         self.search.found.clear();
         self.search.has = 0;
         self.search.period = 0;

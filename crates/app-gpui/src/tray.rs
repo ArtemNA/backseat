@@ -45,7 +45,8 @@ pub fn start(core: Arc<Core>) -> Result<(), String> {
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| match e.id.0.as_str() {
         "show" => crate::show_main_window(),
         "quit" => {
-            // Tell the server first, then leave.
+            // Tell the server first, then leave; off the screen meanwhile.
+            crate::hide_main_window();
             core::leave_everything(&core, std::time::Duration::from_millis(500));
             std::process::exit(0);
         }

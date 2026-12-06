@@ -376,8 +376,9 @@ impl Shell {
                 .child(div().flex_1().text_xs().text_color(rgb(color::muted())).child(format!("{} {} · {}", short_quality(&l.ceiling), t("unit.mbit"), l.encoder)))
                 .child(Button::new("change-live").cursor_pointer().small().label(t("live.change")).on_click(cx.listener(|s, _, w, cx| s.open_golive(true, w, cx))))
                 .child(Button::new("end-live").cursor_pointer().danger().small().label(t("live.end")).on_click(cx.listener(|s, _, _, cx| {
-                    core::end_live(&s.core);
-                    s.tick(cx);
+                    let c = s.core.clone();
+                    // Wherever it runs when its turn comes: the open room may have changed by then.
+                    s.in_order_then_tick(move || core::end_live_anywhere(&c), cx);
                 }))),
             None => row.child(div().flex_1().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(t("room.streams"))),
         };

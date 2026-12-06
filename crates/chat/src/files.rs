@@ -120,9 +120,11 @@ pub(crate) struct Down {
     peer: Option<PeerId>,
     xfer: u64,
     part: PathBuf,
-    out: Option<std::io::BufWriter<std::fs::File>>,
+    /// Its part file and hash: written out of the `downs` lock (`on_data`), so a piece's disk
+    /// write (and the 1 MB buffer's flush) holds up no one reading a download's state.
+    io: Arc<Mutex<DownIo>>,
+    /// The bytes taken in order (a piece counts once taken, while it is still being written).
     received: u64,
-    hasher: Sha256,
     state: FileState,
     told: Instant,
     /// For the speed: when and at which byte this request started.
@@ -131,6 +133,21 @@ pub(crate) struct Down {
     asked: u64,
     /// Its owner was busy with others (`BUSY`): asked again from then on.
     retry_at: Option<Instant>,
+}
+
+pub(crate) struct DownIo {
+    out: Option<std::io::BufWriter<std::fs::File>>,
+    hasher: Sha256,
+}
+
+/// Tests only: STREAMER_DEBUG_DOWN_WRITE_UNDER_LOCK: a download's pieces are written under the
+/// `downs` lock, as before (the spoiled variant); STREAMER_DEBUG_DOWN_WRITE_SLOW_MS=<n>: each
+/// piece's write takes n ms longer. Read once (`Files::down_write`).
+fn down_write_env() -> (bool, Option<Duration>) {
+    (
+        std::env::var_os("STREAMER_DEBUG_DOWN_WRITE_UNDER_LOCK").is_some(),
+        std::env::var("STREAMER_DEBUG_DOWN_WRITE_SLOW_MS").ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_millis),
+    )
 }
 
 struct Up {
@@ -164,6 +181,11 @@ pub struct Files {
     full_up_to: AtomicU64,
     /// The burst budget of our small-file uploads.
     burst: Arc<Burst>,
+    /// Tests only: `down_write_env`, read at the first piece (a unit test sets it first).
+    down_write: std::sync::OnceLock<(bool, Option<Duration>)>,
+    /// Downloads being started (`download`: the part hashed, seconds per GB): a second ask
+    /// meanwhile (a double click) does not start it again.
+    starting: Mutex<HashSet<String>>,
 }
 
 /// Our uploads at once to one member, and to everyone (`on_fget`); past them the asker is told
@@ -351,12 +373,7 @@ impl Engine {
             locals.push(LocalFile { file_id: file_id.clone(), path: p.clone(), conv: conv.into(), size: meta.len(), mine: true });
             refs.push(FileRef { file_id, sha256, mime: mime_of(&name).into(), name: name.chars().take(200).collect(), size: meta.len(), owner: me.clone(), thumb: None });
         }
-        {
-            let mut i = self.inner.lock().unwrap();
-            for l in &locals {
-                i.store.set_local(l).map_err(SendError::Store)?;
-            }
-        }
+        self.write(|s| locals.iter().try_for_each(|l| s.set_local(l))).map_err(SendError::Store)?;
         self.send_full(conv, text, None, vec![], refs)
     }
 
@@ -365,7 +382,7 @@ impl Engine {
         if let Some(d) = self.files.downs.lock().unwrap().get(file_id) {
             return d.state.clone();
         }
-        let local = self.inner.lock().unwrap().store.local(file_id).ok().flatten();
+        let local = self.read(|s| s.local(file_id)).ok().flatten();
         match local {
             Some(l) if l.path.exists() => FileState::Done { path: l.path },
             _ => FileState::Remote,
@@ -378,14 +395,32 @@ impl Engine {
         if matches!(self.file_state(file_id), FileState::Done { .. }) {
             return Ok(());
         }
-        let msg = self.inner.lock().unwrap().store.file_message(file_id)?.ok_or("no such file")?;
+        let msg = self.read(|s| s.file_message(file_id))?.ok_or("no such file")?;
         let file = msg.files.iter().find(|f| f.file_id == file_id).cloned().ok_or("no such file")?;
         let dir = self.files.dir.lock().unwrap().clone().ok_or("no downloads folder")?;
-        {
+        let old_io = {
             let downs = self.files.downs.lock().unwrap();
             if downs.get(file_id).is_some_and(|d| matches!(d.state, FileState::Downloading { .. } | FileState::Waiting { .. })) {
                 return Ok(());
             }
+            // Taken under `downs`, so this and the check above are one step for two askers.
+            // STREAMER_DEBUG_DOWNLOAD_TWICE: not (the spoiled variant: both start it).
+            if !self.files.starting.lock().unwrap().insert(file_id.to_string()) && std::env::var_os("STREAMER_DEBUG_DOWNLOAD_TWICE").is_none() {
+                return Ok(());
+            }
+            downs.get(file_id).map(|d| d.io.clone())
+        };
+        struct Starting<'a>(&'a Files, String);
+        impl Drop for Starting<'_> {
+            fn drop(&mut self) {
+                self.0.starting.lock().unwrap().remove(&self.1);
+            }
+        }
+        let _starting = Starting(&self.files, file_id.to_string());
+        // A failed or cancelled one may still be writing its last piece or its buffer (out of
+        // `downs`): that ends first, so the part's length read below is all of it.
+        if let Some(io) = old_io {
+            drop(io.lock().unwrap_or_else(|e| e.into_inner()));
         }
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let part = dir.join(format!("{}.{}.part", safe_name(&file.name), &file_id[..8.min(file_id.len())]));
@@ -411,13 +446,17 @@ impl Engine {
         let mut out = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part).map_err(|e| e.to_string())?;
         out.set_len(received).map_err(|e| e.to_string())?;
         out.seek(SeekFrom::Start(received)).map_err(|e| e.to_string())?;
-        let d = Down { file, conv: msg.conv, peer: None, xfer: 0, part, out: Some(std::io::BufWriter::with_capacity(1 << 20, out)), received, hasher, state: FileState::Waiting { received }, told: Instant::now(), since: (Instant::now(), received), asked: 0, retry_at: None };
+        let d = Down { file, conv: msg.conv, peer: None, xfer: 0, part, io: Arc::new(Mutex::new(DownIo { out: Some(std::io::BufWriter::with_capacity(1 << 20, out)), hasher })), received, state: FileState::Waiting { received }, told: Instant::now(), since: (Instant::now(), received), asked: 0, retry_at: None };
         let whole = received == d.file.size;
+        let io = d.io.clone();
         self.files.downs.lock().unwrap().insert(file_id.to_string(), d);
+        // In `downs` now (a second ask sees it there): the mark goes, so it does not take away
+        // the one `finish` sets for itself if the file comes before this returns.
+        drop(_starting);
         // Nothing left to ask for (an empty file, or a part already whole: its owner would send
         // nothing, and only a piece finished it; it waited for good, review 2026-12-02).
         if whole {
-            self.finish(file_id);
+            self.finish(file_id, &io);
         } else {
             self.request(file_id);
         }
@@ -461,13 +500,36 @@ impl Engine {
 
     /// Stops a download and removes its part.
     pub fn cancel_download(&self, file_id: &str) {
-        let d = self.files.downs.lock().unwrap().remove(file_id);
-        if let Some(mut d) = d {
+        let d = {
+            let mut downs = self.files.downs.lock().unwrap();
+            let d = downs.remove(file_id);
+            // Marked as starting until its part file is gone (taken under `downs`, as
+            // `download` and `finish` do): a "Download" meanwhile does not open that file.
+            if d.is_some() {
+                self.files.starting.lock().unwrap().insert(file_id.to_string());
+            }
+            d
+        };
+        struct Cancelling<'a>(&'a Files, String);
+        impl Drop for Cancelling<'_> {
+            fn drop(&mut self) {
+                self.0.starting.lock().unwrap().remove(&self.1);
+            }
+        }
+        if let Some(d) = d {
+            let _cancelling = Cancelling(&self.files, file_id.to_string());
             if let Some(p) = d.peer {
                 (self.send)(p, &crate::engine::frame_fstop(d.xfer));
             }
-            d.out = None;
-            let _ = std::fs::remove_file(&d.part);
+            // A piece being written now ends first (called off the UI thread), and the part
+            // file closes here: removed at once, so a "Download" right after opens a new one
+            // (a file still open is only marked for removal on some file systems).
+            let part = d.part.clone();
+            if let Ok(mut io) = d.io.lock() {
+                io.out = None;
+            }
+            drop(d);
+            let _ = std::fs::remove_file(&part);
             self.tell_file(file_id);
         }
     }
@@ -484,7 +546,7 @@ impl Engine {
     }
 
     pub(crate) fn on_fget(&self, peer: PeerId, key: &str, file_id: &str, xfer: u64, offset: u64, rate: u64) {
-        let local = self.inner.lock().unwrap().store.local(file_id).ok().flatten();
+        let local = self.read(|s| s.local(file_id)).ok().flatten();
         let why = match &local {
             None => Some("not here"),
             Some(l) if !self.allowed_conv(&l.conv, key) => Some("not yours to have"),
@@ -579,7 +641,7 @@ impl Engine {
     }
 
     pub(crate) fn on_ferr(&self, peer: PeerId, xfer: u64, why: &str) {
-        let id = {
+        let (id, close) = {
             let mut downs = self.files.downs.lock().unwrap();
             let Some((id, d)) = downs.iter_mut().find(|(_, d)| d.xfer == xfer && d.peer == Some(peer)) else { return };
             d.peer = None;
@@ -588,15 +650,19 @@ impl Engine {
                 // message of ten to a room of four were failed for good, review 2026-12-02).
                 d.state = FileState::Waiting { received: d.received };
                 d.retry_at = Some(Instant::now() + BUSY_WAIT);
+                (id.clone(), None)
             } else {
                 d.state = FileState::Failed { why: why.chars().take(100).collect() };
-                // Failed: its part file and buffer are let go of (a new download opens it again).
-                if let Some(mut o) = d.out.take() {
-                    let _ = o.flush();
-                }
+                (id.clone(), Some(d.io.clone()))
             }
-            id.clone()
         };
+        // Failed: its part file and buffer are let go of (a new download opens it again); out
+        // of the `downs` lock (the flush waits for the disk).
+        if let Some(io) = close {
+            if let Some(mut o) = io.lock().unwrap().out.take() {
+                let _ = o.flush();
+            }
+        }
         eprintln!("chat: file {} refused: {why}", &id[..8.min(id.len())]);
         self.tell_file(&id);
     }
@@ -612,50 +678,108 @@ impl Engine {
         let mut done = None;
         let mut tell = None;
         let mut stop_peer = None;
-        {
-            let mut downs = self.files.downs.lock().unwrap();
-            let Some((id, d)) = downs.iter_mut().find(|(_, d)| d.xfer == xfer && d.peer == Some(peer)) else { return };
-            // Only the next bytes, in order (an old request's pieces are left).
-            if offset != d.received || d.received + body.len() as u64 > d.file.size {
-                return;
-            }
-            let Some(out) = d.out.as_mut() else { return };
-            if let Err(e) = out.write_all(body) {
-                // The sender stops (it pushed the whole file on, every piece dropped here), and
-                // the part is let go of (review 2026-12-02).
-                d.state = FileState::Failed { why: e.to_string() };
-                d.out = None;
-                d.peer = None;
-                stop_peer = Some(xfer);
-                tell = Some(id.clone());
-            } else {
-                d.hasher.update(body);
-                d.received += body.len() as u64;
-                let el = d.since.0.elapsed().as_secs_f64().max(0.001);
-                d.state = FileState::Downloading { received: d.received, size: d.file.size, bps: ((d.received - d.since.1) as f64 / el) as u64, limited: d.asked > 0 };
-                if d.received == d.file.size {
-                    done = Some(id.clone());
-                } else if d.told.elapsed() >= TELL_EVERY {
-                    d.told = Instant::now();
-                    tell = Some(id.clone());
-                }
-            }
+        let (under_lock, slow) = *self.files.down_write.get_or_init(down_write_env);
+        let mut downs = self.files.downs.lock().unwrap();
+        let Some((id, d)) = downs.iter_mut().find(|(_, d)| d.xfer == xfer && d.peer == Some(peer)) else { return };
+        // Only the next bytes, in order (an old request's pieces are left).
+        if offset != d.received || d.received + body.len() as u64 > d.file.size {
+            return;
         }
+        // Taken now (the next piece must follow it); written below, out of the `downs` lock.
+        // The part file's lock is taken before that one is let go, so pieces are written in the
+        // order they were taken (it waits only when another link's piece of this same download
+        // is being written: the download asked anew elsewhere meanwhile).
+        let (id, io) = (id.clone(), d.io.clone());
+        let mut w = io.lock().unwrap();
+        d.received += body.len() as u64;
+        let el = d.since.0.elapsed().as_secs_f64().max(0.001);
+        d.state = FileState::Downloading { received: d.received, size: d.file.size, bps: ((d.received - d.since.1) as f64 / el) as u64, limited: d.asked > 0 };
+        if d.received == d.file.size {
+            done = Some(id.clone());
+        } else if d.told.elapsed() >= TELL_EVERY {
+            d.told = Instant::now();
+            tell = Some(id.clone());
+        }
+        let mut downs = if under_lock {
+            Some(downs)
+        } else {
+            drop(downs);
+            None
+        };
+        if let Some(d) = slow {
+            std::thread::sleep(d);
+        }
+        let DownIo { out, hasher } = &mut *w;
+        let failed = match out.as_mut() {
+            // Failed meanwhile (its part let go of): nothing to write into.
+            None => {
+                done = None;
+                None
+            }
+            Some(o) => match o.write_all(body) {
+                Ok(()) => {
+                    hasher.update(body);
+                    None
+                }
+                Err(e) => {
+                    // The sender stops (it pushed the whole file on, every piece dropped here),
+                    // and the part is let go of (review 2026-12-02).
+                    *out = None;
+                    Some(e.to_string())
+                }
+            },
+        };
+        drop(w);
+        if let Some(why) = failed {
+            let mut g = downs.take().unwrap_or_else(|| self.files.downs.lock().unwrap());
+            if let Some(d) = g.get_mut(&id).filter(|d| Arc::ptr_eq(&d.io, &io)) {
+                d.state = FileState::Failed { why };
+                d.peer = None;
+            }
+            stop_peer = Some(xfer);
+            done = None;
+            tell = Some(id.clone());
+        }
+        drop(downs);
         if let Some(x) = stop_peer {
             (self.send)(peer, &crate::engine::frame_fstop(x));
         }
         if let Some(id) = done {
-            self.finish(&id);
+            self.finish(&id, &io);
         } else if let Some(id) = tell {
             self.tell_file(&id);
         }
     }
 
     /// All bytes are here: checked against the SHA-256, then the part becomes the file.
-    fn finish(&self, file_id: &str) {
-        let Some(mut d) = self.files.downs.lock().unwrap().remove(file_id) else { return };
-        let flushed = d.out.take().map(|mut o| o.flush()).transpose();
-        let got = crate::hex(&std::mem::take(&mut d.hasher).finalize());
+    /// Ends the download of `file_id` whose writer is `io` (not a new one of the same file
+    /// started meanwhile: cancelled and asked again while its last piece was written).
+    fn finish(&self, file_id: &str, io: &Arc<Mutex<DownIo>>) {
+        let Some(mut d) = ({
+            let mut downs = self.files.downs.lock().unwrap();
+            if downs.get(file_id).is_some_and(|d| Arc::ptr_eq(&d.io, io)) {
+                // Marked as starting while it ends (out of `downs`, before it is kept as
+                // local): a "Download" meanwhile saw nothing and fetched it a second time.
+                self.files.starting.lock().unwrap().insert(file_id.to_string());
+                downs.remove(file_id)
+            } else {
+                None
+            }
+        }) else {
+            return;
+        };
+        struct Ending<'a>(&'a Files, String);
+        impl Drop for Ending<'_> {
+            fn drop(&mut self) {
+                self.0.starting.lock().unwrap().remove(&self.1);
+            }
+        }
+        let _ending = Ending(&self.files, file_id.to_string());
+        let (flushed, got) = {
+            let mut io = d.io.lock().unwrap();
+            let flushed = io.out.take().map(|mut o| o.flush()).transpose();
+            (flushed, crate::hex(&std::mem::take(&mut io.hasher).finalize()))
+        };
         let state = if flushed.is_err() {
             FileState::Failed { why: "cannot write".into() }
         } else if got != d.file.sha256 {
@@ -667,7 +791,7 @@ impl Engine {
             let path = unique(&dir, &safe_name(&d.file.name));
             match std::fs::rename(&d.part, &path) {
                 Ok(()) => {
-                    let _ = self.inner.lock().unwrap().store.set_local(&LocalFile { file_id: file_id.into(), path: path.clone(), conv: d.conv.clone(), size: d.file.size, mine: false });
+                    let _ = self.write(|s| s.set_local(&LocalFile { file_id: file_id.into(), path: path.clone(), conv: d.conv.clone(), size: d.file.size, mine: false }));
                     eprintln!("chat: file {} downloaded, hash ok, {} bytes", &file_id[..8.min(file_id.len())], d.file.size);
                     FileState::Done { path }
                 }
@@ -688,21 +812,24 @@ impl Engine {
             u.stop.store(true, Ordering::SeqCst);
         }
         self.files.ups.lock().unwrap().retain(|_, u| u.peer != peer);
-        let ids: Vec<String> = {
+        let (ids, ios): (Vec<String>, Vec<Arc<Mutex<DownIo>>>) = {
             let mut downs = self.files.downs.lock().unwrap();
             downs
                 .iter_mut()
                 .filter(|(_, d)| d.peer == Some(peer))
                 .map(|(id, d)| {
                     d.peer = None;
-                    if let Some(o) = d.out.as_mut() {
-                        let _ = o.flush();
-                    }
                     d.state = FileState::Waiting { received: d.received };
-                    id.clone()
+                    (id.clone(), d.io.clone())
                 })
-                .collect()
+                .unzip()
         };
+        // Out of the `downs` lock: a flush waits for the disk.
+        for io in ios {
+            if let Some(o) = io.lock().unwrap().out.as_mut() {
+                let _ = o.flush();
+            }
+        }
         for id in ids {
             eprintln!("chat: file {} interrupted at byte; waiting for its owner", &id[..8.min(id.len())]);
             self.tell_file(&id);
@@ -1130,9 +1257,9 @@ mod tests {
         let m = p.e[0].share(&dm, "", &[src]);
         assert!(matches!(m, Err(SendError::NobodyOnline)));
         // 2 asks for that file id anyway (it knows the id somehow): refused.
-        let id = p.e[0].inner.lock().unwrap().store.convs().unwrap();
+        let id = p.e[0].read(|s| s.convs()).unwrap();
         let _ = id;
-        let local = p.e[0].inner.lock().unwrap().store.local(&random_hex(16)).unwrap();
+        let local = p.e[0].read(|s| s.local(&random_hex(16))).unwrap();
         assert!(local.is_none());
     }
 
@@ -1145,5 +1272,51 @@ mod tests {
         assert_eq!(unique(&dir, "a.txt"), dir.join("a (2).txt"));
         assert_eq!(unique(&dir, "b.txt"), dir.join("b.txt"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// While a piece is written (slowed to 500 ms, as a slow disk), the download's state is read
+    /// without waiting; the file still comes whole and right. `under_lock`: the old way
+    /// (STREAMER_DEBUG_DOWN_WRITE_UNDER_LOCK): the read waits for the write. The read's time.
+    fn state_during_a_slow_piece(under_lock: bool) -> Duration {
+        let p = Pair::new();
+        p.e[1].files.down_write.set((under_lock, Some(Duration::from_millis(500)))).unwrap();
+        p.link();
+        assert!(p.pump(|| p.e[0].peers().len() == 1 && p.e[1].peers().len() == 1, || {}));
+        let src = p.file(3 * CHUNK + 100);
+        let m = p.e[0].share(&room_conv("r"), "", &[src.clone()]).unwrap();
+        let id = m.files[0].file_id.clone();
+        assert!(p.pump(|| !p.e[1].history(&room_conv("r"), None, 10).is_empty(), || {}));
+        p.e[1].download(&id).unwrap();
+        // Text only, until the first piece is on its way.
+        let t = Instant::now();
+        while p.data.lock().unwrap().is_empty() && t.elapsed() < Duration::from_secs(10) {
+            let x = p.text.lock().unwrap().pop_front();
+            match x {
+                Some((from, to, f)) => p.e[to as usize - 1].on_frame(from, &f),
+                None => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        let (from, to, b) = p.data.lock().unwrap().pop_front().unwrap();
+        assert_eq!(to, 2);
+        let e = p.e[1].clone();
+        let w = std::thread::spawn(move || e.on_data(from, &b));
+        std::thread::sleep(Duration::from_millis(100));
+        let t0 = Instant::now();
+        let st = p.e[1].file_state(&id);
+        let took = t0.elapsed();
+        assert!(matches!(st, FileState::Downloading { .. }), "{st:?}");
+        w.join().unwrap();
+        assert!(p.pump(|| done(&p.e[1], &id).is_some(), || {}), "{:?}", p.e[1].file_state(&id));
+        assert_eq!(std::fs::read(done(&p.e[1], &id).unwrap()).unwrap(), std::fs::read(&src).unwrap());
+        took
+    }
+
+    #[test]
+    fn download_state_does_not_wait_for_a_write() {
+        let fixed = state_during_a_slow_piece(false);
+        let old = state_during_a_slow_piece(true);
+        eprintln!("download state read during a 500 ms piece write: {} ms (the old way: {} ms)", fixed.as_millis(), old.as_millis());
+        assert!(fixed < Duration::from_millis(100), "{fixed:?}");
+        assert!(old >= Duration::from_millis(250), "{old:?}");
     }
 }
