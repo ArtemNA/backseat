@@ -21,6 +21,9 @@ pub const MEDIUM: f32 = 1100.;
 pub const NARROW: f32 = 760.;
 /// The stage's height at most in a narrow window (a small player over the chat).
 const MINI_H: f32 = 260.;
+/// The side panel's and the people column's widths, at the least and at the most (px).
+pub const SIDE_W: (f32, f32) = (200., 380.);
+pub const PEOPLE_W: (f32, f32) = (180., 360.);
 
 pub struct Layout {
     /// The people column shows.
@@ -43,6 +46,12 @@ pub struct Layout {
     pub drawer: bool,
     /// The people column opened in a medium window (not kept: a wider window shows it).
     people_medium: bool,
+    /// The side panel's and the people column's widths (px), as last dragged.
+    pub side_w: f32,
+    pub people_w: f32,
+    /// A drag of a column's edge: (which: 0 the side panel, 1 the people), pointer x at its
+    /// start, the width then.
+    col_drag: Option<(u8, f32, f32)>,
 }
 
 impl Default for Layout {
@@ -59,6 +68,9 @@ impl Default for Layout {
             tab: 0,
             drawer: false,
             people_medium: false,
+            side_w: s.get("layout.side_w").and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(240.).clamp(SIDE_W.0, SIDE_W.1),
+            people_w: s.get("layout.people_w").and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(220.).clamp(PEOPLE_W.0, PEOPLE_W.1),
+            col_drag: None,
         }
     }
 }
@@ -303,7 +315,7 @@ impl Shell {
         let shell = cx.entity().downgrade();
         let app_core = self.core.clone();
         div()
-            .w(px(240.))
+            .w(px(self.layout.side_w))
             .h_full()
             .flex_none()
             .bg(rgb(color::side()))
@@ -453,7 +465,7 @@ impl Shell {
         let cur = self.chat.current();
         let label = |room: &str| self.rooms.iter().find(|r| r.room == room).map(Room::label).unwrap_or_else(|| room.to_string());
         div()
-            .w(px(240.))
+            .w(px(self.layout.side_w))
             .h_full()
             .flex_none()
             .bg(rgb(color::side()))
@@ -559,7 +571,7 @@ impl Shell {
         };
         div()
             .id("people")
-            .w(px(220.))
+            .w(px(self.layout.people_w))
             .h_full()
             .flex_none()
             .bg(rgb(color::side()))
@@ -976,6 +988,54 @@ impl Shell {
                 })))
         });
         div().relative().flex_1().min_h_0().flex().flex_col().bg(rgb(color::main())).child(bar).child(content).children(voice).children(drawer).into_any_element()
+    }
+
+    /// The edge between two columns: dragged sideways to size the side panel (`which` 0) or
+    /// the people column (1). The drag itself is followed over the whole window (`drag_col`).
+    pub fn col_edge(&self, id: &'static str, which: u8, cx: &mut Context<Self>) -> Stateful<Div> {
+        let w = if which == 0 { self.layout.side_w } else { self.layout.people_w };
+        let on = self.layout.col_drag.is_some_and(|d| d.0 == which);
+        div()
+            .id(id)
+            .w(px(5.))
+            .h_full()
+            .flex_none()
+            .cursor(CursorStyle::ResizeColumn)
+            .bg(rgb(if on { color::strong() } else { color::line() }))
+            .hover(|s| s.bg(rgb(color::strong())))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                // STREAMER_DEBUG_NO_COL_DRAG: the edge does nothing (the column gate's spoiled variant).
+                if std::env::var_os("STREAMER_DEBUG_NO_COL_DRAG").is_some() {
+                    return;
+                }
+                s.layout.col_drag = Some((which, f32::from(e.position.x), w));
+                cx.notify();
+            }))
+    }
+
+    /// A column's edge being dragged: its width follows the pointer (the people column grows
+    /// leftwards); let go, it is kept. True while dragging.
+    pub fn drag_col(&mut self, x: f32, pressed: bool, cx: &mut Context<Self>) -> bool {
+        let Some((which, x0, w0)) = self.layout.col_drag else { return false };
+        if !pressed {
+            self.end_col_drag();
+            cx.notify();
+            return false;
+        }
+        if which == 0 {
+            self.layout.side_w = (w0 + x - x0).clamp(SIDE_W.0, SIDE_W.1);
+        } else {
+            self.layout.people_w = (w0 - (x - x0)).clamp(PEOPLE_W.0, PEOPLE_W.1);
+        }
+        cx.notify();
+        true
+    }
+
+    pub fn end_col_drag(&mut self) {
+        if let Some((which, _, _)) = self.layout.col_drag.take() {
+            let (key, w) = if which == 0 { ("layout.side_w", self.layout.side_w) } else { ("layout.people_w", self.layout.people_w) };
+            set_setting(key, serde_json::Value::from(w as f64));
+        }
     }
 
     fn end_drag(&mut self) {

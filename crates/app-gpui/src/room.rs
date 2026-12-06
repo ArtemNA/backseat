@@ -612,7 +612,7 @@ impl Shell {
         let (tr, pr) = self.room.studio_edge.get();
         let mode = if self.narrow() { "narrow" } else if self.layout.width < crate::layout::MEDIUM { "medium" } else { "wide" };
         let line = format!(
-            "tiles {tiles}; below scroll max {max:.0} view {view:.0}; placed [{}]; asked [{}]; live {live}; layout {mode} width {:.0} center {cx0:.0}+{cw:.0} people {} tab {} drawer {} videos hidden {} folds stage {} chat {} studio tiles right {tr:.0} of {pr:.0}",
+            "tiles {tiles}; below scroll max {max:.0} view {view:.0}; placed [{}]; asked [{}]; live {live}; layout {mode} width {:.0} center {cx0:.0}+{cw:.0} people {} tab {} drawer {} videos hidden {} folds stage {} chat {} studio tiles right {tr:.0} of {pr:.0} cols {:.0}/{:.0}",
             placed.join(" "),
             asked.join(" "),
             self.layout.width,
@@ -621,7 +621,9 @@ impl Shell {
             self.layout.drawer,
             self.room.videos_hidden,
             self.layout.stage_folded,
-            self.layout.chat_folded
+            self.layout.chat_folded,
+            self.layout.side_w,
+            self.layout.people_w
         );
         if line != self.room.reported {
             eprintln!("test: {line}");

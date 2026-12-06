@@ -1339,6 +1339,16 @@ impl Render for Shell {
                     .min_h_0()
                     .child(self.rail(cx))
                     .child(self.side(cx))
+                    .child(self.col_edge("side-edge", 0, cx))
+                    // A column's edge dragged: followed anywhere over the row (the videos' own
+                    // windows lie over the middle: a fast drag over them is picked up again here).
+                    .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+                        s.drag_col(f32::from(e.position.x), e.pressed_button == Some(MouseButton::Left), cx);
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, cx| {
+                        s.end_col_drag();
+                        cx.notify();
+                    }))
                     .child(if self.chat.home {
                         self.center_home(window, cx)
                     } else if self.snap.connected && !self.joining {
@@ -1348,7 +1358,7 @@ impl Render for Shell {
                     })
                     // Search results in place of the people (on Home too).
                     .when(self.search.open && (self.chat.home || self.snap.connected) && !self.joining && core::chats::enabled(), |d| d.child(self.search_column(cx)))
-                    .when(!self.search.open && !self.chat.home && self.snap.connected && !self.joining && self.people_shown() && self.snap.direct.is_none() && core::chats::enabled(), |d| d.child(self.people_column(cx))),
+                    .when(!self.search.open && !self.chat.home && self.snap.connected && !self.joining && self.people_shown() && self.snap.direct.is_none() && core::chats::enabled(), |d| d.child(self.col_edge("people-edge", 1, cx)).child(self.people_column(cx))),
             ))
             .children(menu)
             .children(voice_menu)
@@ -1380,6 +1390,49 @@ impl AssetSource for AppAssets {
         paths.sort();
         paths.dedup();
         Ok(paths)
+    }
+}
+
+/// GPUI (gpui-pre-windows 0.3.12, `handle_size_msg`) does not resize its drawing surface on the
+/// first WM_SIZE after the window was minimized (it counts on a call that is not there): a window
+/// that came back at another size, moved by Windows to another monitor meanwhile (the user's
+/// monitor turned off, 2026-12-06), drew only its old size, the rest see-through, until dragged.
+/// After that first WM_SIZE, the window's size now goes to GPUI once more, as a plain WM_SIZE
+/// (posted: GPUI is done with the first one by then). STREAMER_DEBUG_NO_RESTORE_RESIZE: not.
+fn resize_after_restore(hwnd: isize) {
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsZoomed, PostMessageW, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, WM_APP, WM_SIZE};
+    const AGAIN: u32 = WM_APP + 0x51;
+    static MINIMIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+        unsafe {
+            if msg == AGAIN {
+                let mut r = RECT::default();
+                if GetClientRect(h, &mut r).is_ok() && r.right > 0 && r.bottom > 0 {
+                    let kind = if IsZoomed(h).as_bool() { SIZE_MAXIMIZED } else { SIZE_RESTORED };
+                    let size = ((r.bottom as u32 & 0xffff) << 16) | (r.right as u32 & 0xffff);
+                    eprintln!("window: size {}x{} again after a restore", r.right, r.bottom);
+                    return DefSubclassProc(h, WM_SIZE, WPARAM(kind as usize), LPARAM(size as isize));
+                }
+                return LRESULT(0);
+            }
+            let out = DefSubclassProc(h, msg, wp, lp);
+            if msg == WM_SIZE {
+                if wp.0 == SIZE_MINIMIZED as usize {
+                    MINIMIZED.store(true, Ordering::SeqCst);
+                } else if MINIMIZED.swap(false, Ordering::SeqCst) {
+                    let _ = PostMessageW(Some(h), AGAIN, WPARAM(0), LPARAM(0));
+                }
+            }
+            out
+        }
+    }
+    if std::env::var_os("STREAMER_DEBUG_NO_RESTORE_RESIZE").is_some() {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowSubclass(HWND(hwnd as *mut _), Some(proc), 0x5153, 0);
     }
 }
 
@@ -1490,6 +1543,7 @@ fn main() {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
             if let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) {
                 MAIN_HWND.store(h.hwnd.get(), Ordering::SeqCst);
+                resize_after_restore(h.hwnd.get());
                 // Video windows go inside the main window (the UI gives each a place).
                 media::present::set_default_parent(h.hwnd.get());
             }
