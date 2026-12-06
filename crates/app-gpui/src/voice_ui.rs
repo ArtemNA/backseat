@@ -247,7 +247,10 @@ impl Shell {
         let percent = (core::peer_volume(&self.core, id) * 100.0) as f32;
         let slider = cx.new(|_| SliderState::new().min(0.0).max(200.0).step(5.0).default_value(percent));
         let n = name.clone();
-        let sub = cx.subscribe_in(&slider, window, move |this: &mut Shell, _, e: &SliderEvent, _, cx| {
+        // Not tied to a window: the menu, and its slider, is drawn in a window of its own
+        // (`dialog_window`).
+        let _ = window;
+        let sub = cx.subscribe(&slider, move |this: &mut Shell, _, e: &SliderEvent, cx| {
             let (v, done) = match e {
                 SliderEvent::Change(v) => (v.start(), false),
                 SliderEvent::Release(v) => (v.start(), true),

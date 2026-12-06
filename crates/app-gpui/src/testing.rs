@@ -480,14 +480,25 @@ pub fn test_theater_dm(window: &mut Window, cx: &mut Context<Shell>) {
             ex.timer(Duration::from_millis(250)).await;
         }
         let Some(id) = who else { return };
-        let _ = this.update_in(cx, |s, window, cx| s.message_person(id, window, cx));
+        let _ = this.update_in(cx, |s, window, cx| {
+            s.message_person(id, window, cx);
+            // STREAMER_APP_TEST_THEATER_DRAFT: something typed there first (it must stay there).
+            if std::env::var_os("STREAMER_APP_TEST_THEATER_DRAFT").is_some() {
+                s.chat.input.update(cx, |i, cx| i.set_value("private draft", window, cx));
+            }
+        });
         ex.timer(Duration::from_secs(1)).await;
         let _ = this.update(cx, |s, cx| {
             eprintln!("test: theater dm before theater: home {} conv {:?}", s.chat.home, s.chat.conv);
             s.set_theater(true, cx);
         });
         // After the gate's messages (22-24 s into the streamer's run) have shown and gone.
-        ex.timer(Duration::from_secs(35)).await;
+        ex.timer(Duration::from_secs(3)).await;
+        let _ = this.update(cx, |s, _| eprintln!("test: theater dm after theater on: private {}", s.chat.conv.is_some()));
+        if std::env::var_os("STREAMER_APP_TEST_THEATER_DRAFT").is_some() {
+            return;
+        }
+        ex.timer(Duration::from_secs(32)).await;
         let _ = this.update_in(cx, |s, window, cx| s.message_person(id, window, cx));
         ex.timer(Duration::from_secs(2)).await;
         let _ = this.update(cx, |s, _| eprintln!("test: theater dm kept {} (theater {})", s.chat.conv.is_some(), s.layout.theater));

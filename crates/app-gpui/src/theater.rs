@@ -38,25 +38,34 @@ impl Shell {
     /// Once as theater comes on (each draw, before the chat is read): its box writes to the
     /// room, whose messages show over the picture, so a private chat open before goes back to
     /// the room's. Only then: one opened in theater stays (a person's "Write", the search).
-    /// Not in a direct connection (its chat is the private one), nor while files are being
-    /// prepared to be sent (they go to the chat open when they are ready: the logs to a person).
+    /// Not in a direct connection (its chat is the private one); not with something typed in
+    /// the box (the box is shared: a private draft would go to the room on Enter); not while
+    /// files are being sent (on a failure they come back only to the chat they were for). Those
+    /// skip it for this time in theater. Theater off (not a narrow window, where it only does
+    /// not show) lets it run again next time.
+    /// STREAMER_DEBUG_THEATER_IGNORES_DRAFT: switches with a draft too (spoiled).
     /// STREAMER_DEBUG_THEATER_KEEPS_DM: never (spoiled); STREAMER_DEBUG_THEATER_ROOM_EVERY_FRAME:
     /// at every draw (round 1's way: no private chat could be opened in theater).
     pub fn theater_chat_to_room(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let on = self.theater_on();
         let every = std::env::var_os("STREAMER_DEBUG_THEATER_ROOM_EVERY_FRAME").is_some();
-        if !on {
+        if !self.layout.theater {
             self.layout.theater_chat_done = false;
             return;
         }
-        if (self.layout.theater_chat_done && !every) || std::env::var_os("STREAMER_DEBUG_THEATER_KEEPS_DM").is_some() {
-            return;
-        }
-        if self.chat.preparing > 0 {
+        if !on || (self.layout.theater_chat_done && !every) || std::env::var_os("STREAMER_DEBUG_THEATER_KEEPS_DM").is_some() {
             return;
         }
         self.layout.theater_chat_done = true;
-        if backseat_core::chats::enabled() && self.snap.direct.is_none() && (self.chat.home || self.chat.conv.is_some()) {
+        let draft = !self.chat.input.read(cx).value().trim().is_empty() && std::env::var_os("STREAMER_DEBUG_THEATER_IGNORES_DRAFT").is_none();
+        let private = self.chat.home || self.chat.conv.is_some();
+        if private && (draft || self.chat.preparing > 0) {
+            if std::env::var_os("STREAMER_APP_TEST_GPUI").is_some() {
+                eprintln!("theater: private chat kept ({})", if draft { "a draft in the box" } else { "files being sent" });
+            }
+            return;
+        }
+        if backseat_core::chats::enabled() && self.snap.direct.is_none() && private {
             // The private chat's messages go at once (they are not the room's to show over
             // the picture until the room's come).
             self.chat.msgs.clear();
@@ -68,6 +77,10 @@ impl Shell {
     }
 
     pub fn set_theater(&mut self, on: bool, cx: &mut Context<Self>) {
+        // Each time it comes on: its chat goes to the room's once more.
+        if on && !self.layout.theater {
+            self.layout.theater_chat_done = false;
+        }
         self.layout.theater = on;
         self.layout.stirred = Some(std::time::Instant::now());
         if std::env::var_os("STREAMER_APP_TEST_GPUI").is_some() {
