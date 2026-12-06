@@ -481,8 +481,14 @@ pub fn test_theater_dm(window: &mut Window, cx: &mut Context<Shell>) {
         }
         let Some(id) = who else { return };
         let _ = this.update_in(cx, |s, window, cx| s.message_person(id, window, cx));
-        // Once that chat is on screen (opening it drops what was attached before).
-        ex.timer(Duration::from_millis(600)).await;
+        // Once that chat is on screen (opening it drops what was attached before): its key read.
+        for _ in 0..50 {
+            ex.timer(Duration::from_millis(100)).await;
+            if this.update(cx, |s, _| s.chat.conv.is_some() && s.chat.shown_key_is_current()).unwrap_or(false) {
+                break;
+            }
+        }
+        ex.timer(Duration::from_millis(200)).await;
         let _ = this.update_in(cx, |s, window, cx| {
             // STREAMER_APP_TEST_THEATER_DRAFT: something typed there first (it must stay there).
             if std::env::var_os("STREAMER_APP_TEST_THEATER_DRAFT").is_some() {

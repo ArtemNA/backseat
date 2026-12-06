@@ -132,6 +132,11 @@ impl ChatPanel {
     }
 
     /// The chat on screen.
+    /// Tests: the chat on screen has been taken in by `sync_chat` (its key read).
+    pub(crate) fn shown_key_is_current(&self) -> bool {
+        self.shown_key == format!("{}|{}", self.home, self.current())
+    }
+
     pub fn current(&self) -> String {
         self.conv.clone().unwrap_or_else(|| chat::room_conv(&self.room))
     }

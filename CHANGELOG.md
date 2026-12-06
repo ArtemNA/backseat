@@ -2,6 +2,25 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.4.0-beta.7
+
+A new look for watching, and fixes for 0.4.0-beta.6. Works with friends on 0.3 and earlier 0.4 betas.
+
+- **Watching puts the stream first:** the stream fills the middle of the window, new chat messages float over the picture for 10 s, and the message box stays under it. "Chat history" opens the whole chat as a column on the right; the people list and the chat history take that place one at a time, and while you watch neither opens unless you open it (the one you left open last time stays open). The stream's bar (quality, sound, stats, pop out, full screen, stop) is now above the picture.
+- **Several streams at once** share the middle (side by side, one big, or a grid); a click on one makes it the main one: its sound plays at full volume, the others' quieter.
+- **Theater (T in the video, or its button)**: the main stream on the whole window, the others shown small for a few seconds when you move the mouse; it has the message box too, and messages float over the picture there as well. In a room, theater's box writes to the room's chat: a private chat open when theater comes on goes back to the room's, unless something is typed or attached there or files are being sent (one you open in theater stays). Its "Chat history" leaves theater with the history open.
+- **The settings, going live and the menus (a voice member's volume and stats, a room's menu, the game's sharing) open over the stream** instead of hiding it. A menu closes when a dialog opens.
+- **The chat box takes typing again after a click on the video** (the video kept the keyboard).
+- **Stream details (Shift+F3)** read plainly: from the streamer's screen to yours, with the way, the reserve and the showing; smoothness, losses, freezes, ping to the streamer and to the server. The panel is see-through and rounded, and no longer cut at its bottom.
+- **Your own stream's preview** can be shown big while you stream.
+- **The side panel, the people column and the chat history can be resized** at their edges.
+- **Nothing slow waits on the window any more:** joining and leaving rooms, starting and ending a stream, voice and the chat run beside the window, so it no longer freezes for a moment on them.
+- The stream's latency figure is more accurate: its clock is synced over the direct connection to the streamer, not through the server.
+- The picture and the sound stay in step when the reserve against network holds comes back down.
+- A private chat with someone offline shows their name after a restart (it showed their key).
+- A window restored from the taskbar on another monitor draws at its full size again (it drew only its old size).
+- Fewer log lines (microphone levels every 10 s, repeated warnings counted).
+
 ## 0.4.0-beta.6
 
 Fixes for 0.4.0-beta.5. Works with friends on 0.3 and earlier 0.4 betas.
