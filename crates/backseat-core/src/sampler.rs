@@ -39,7 +39,8 @@ pub struct WatchStats {
     pub mbit: f64,
     /// Video packets lost in the last second, percent.
     pub loss_pct: f64,
-    /// Round trip of the clock ping (through signaling), ms; 0 before the first.
+    /// The quickest round trip of the clock ping over the last ~10 s (over the pair's own link,
+    /// where it is up; else through the signaling server), ms; 0 before the first.
     pub ping_ms: f64,
     pub overlay: bool,
     /// The small badge in the video's corner (F3); the overlay is the detailed stats.
@@ -186,7 +187,7 @@ fn overlay_text(w: &WatchStats) -> String {
     let quality = w.quality.as_deref().unwrap_or("streamer's quality");
     let codec = if w.codec.is_empty() { String::new() } else { format!(" · {}", w.codec) };
     format!(
-        "{quality}{codec}\n{:.0} fps shown / {:.0} received\n{:.1} Mbit/s   loss {:.1}%\nlatency {:.0} ms   server ping {:.0} ms\nframe gap p99 {:.1} ms   Shift+F3 hides",
+        "{quality}{codec}\n{:.0} fps shown / {:.0} received\n{:.1} Mbit/s   loss {:.1}%\nlatency {:.0} ms   ping {:.0} ms\nframe gap p99 {:.1} ms   Shift+F3 hides",
         w.shown_fps, w.received_fps, w.mbit, w.loss_pct, w.latency_ms, w.ping_ms, w.gap_p99_ms
     )
 }
@@ -301,7 +302,7 @@ fn sample(inner: &Mutex<Inner>) {
         watches.push(WatchStats {
             mbit,
             loss_pct,
-            ping_ms: w.clock.last_rtt_ns().map(|n| n as f64 / 1e6).unwrap_or(0.0),
+            ping_ms: w.clock.best_rtt_ns().map(|n| n as f64 / 1e6).unwrap_or(0.0),
             overlay: st.overlay,
             badge: st.badge,
             embedded: st.embedded,

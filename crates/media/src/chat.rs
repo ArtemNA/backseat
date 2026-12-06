@@ -176,6 +176,16 @@ type OnText = Arc<dyn Fn(PeerId, String) + Send + Sync>;
 type OnLink = Arc<dyn Fn(PeerId, bool) + Send + Sync>;
 /// Binary data on a link's files channel.
 type OnData = Arc<dyn Fn(PeerId, Vec<u8>) + Send + Sync>;
+/// A clock ping or pong on the chat channel (`CLOCK_PING`, `CLOCK_PONG`), handled apart from the
+/// chat: returns what to send back on the same channel, if anything.
+type OnClock = Arc<dyn Fn(PeerId, &str) -> Option<String> + Send + Sync>;
+
+/// Clock sync for a watched stream's latency over the pair's own link, beside the signaling
+/// server's (whose round trip was ~400 ms: the offset's error is up to half of it). Plain text,
+/// no chat frame: earlier versions' chat drops what it cannot parse.
+pub const CLOCK_PING: &str = "clk? ";
+pub const CLOCK_PONG: &str = "clk! ";
+
 /// A data channel message's most bytes (128 KB and more are dropped without a word: zond
 /// 2026-11-28).
 pub const MAX_DATA: usize = 64 * 1024;
@@ -220,6 +230,7 @@ pub struct ChatLinks {
     on_text: Arc<Mutex<Option<OnText>>>,
     on_link: Arc<Mutex<Option<OnLink>>>,
     on_data: Arc<Mutex<Option<OnData>>>,
+    on_clock: Arc<Mutex<Option<OnClock>>>,
     stopped: AtomicBool,
     me_weak: std::sync::OnceLock<Weak<ChatLinks>>,
     /// Links with a member in a row that did not open (reset when one was up): `retry_wait`.
@@ -257,7 +268,7 @@ fn no_reconnect() -> bool {
 impl ChatLinks {
     pub fn new(me: PeerId, ice: IceConfig, puncher: Arc<Puncher>, out: impl Fn(PeerId) -> Arc<dyn Outbox> + Send + Sync + 'static) -> Arc<Self> {
         let _ = epoch();
-        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), kinds: Mutex::default(), told: Mutex::default(), peers: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), on_data: Arc::default(), stopped: AtomicBool::new(false), me_weak: Default::default(), tries: Mutex::default(), last_up: Mutex::default(), remaking: Mutex::default(), needs_hole: Mutex::default() });
+        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), kinds: Mutex::default(), told: Mutex::default(), peers: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), on_data: Arc::default(), on_clock: Arc::default(), stopped: AtomicBool::new(false), me_weak: Default::default(), tries: Mutex::default(), last_up: Mutex::default(), remaking: Mutex::default(), needs_hole: Mutex::default() });
         let _ = c.me_weak.set(Arc::downgrade(&c));
         // The other side started punching for our link (its failure came first): join in. Also
         // for an open link on a punched hole that went quiet (its break, seen there first: it
@@ -295,6 +306,11 @@ impl ChatLinks {
     /// Application text from members (not keepalives).
     pub fn on_text(&self, f: impl Fn(PeerId, String) + Send + Sync + 'static) {
         *self.on_text.lock().unwrap() = Some(Arc::new(f));
+    }
+
+    /// Clock pings and pongs from members (OnClock).
+    pub fn on_clock(&self, f: impl Fn(PeerId, &str) -> Option<String> + Send + Sync + 'static) {
+        *self.on_clock.lock().unwrap() = Some(Arc::new(f));
     }
 
     /// Binary data from members' files channels.
@@ -827,7 +843,7 @@ impl ChatLinks {
                 }
             });
         }
-        let hooks = Hooks { id, chat: link.chat.clone(), files: link.files.clone(), heard: link.heard.clone(), was_open: link.was_open.clone(), on_text: self.on_text.clone(), on_link: self.on_link.clone(), on_data: self.on_data.clone() };
+        let hooks = Hooks { id, chat: link.chat.clone(), files: link.files.clone(), heard: link.heard.clone(), was_open: link.was_open.clone(), on_text: self.on_text.clone(), on_link: self.on_link.clone(), on_data: self.on_data.clone(), on_clock: self.on_clock.clone() };
         {
             let h = hooks.clone();
             webrtc.connect("on-data-channel", false, move |v| {
@@ -1189,6 +1205,7 @@ struct Hooks {
     on_text: Arc<Mutex<Option<OnText>>>,
     on_link: Arc<Mutex<Option<OnLink>>>,
     on_data: Arc<Mutex<Option<OnData>>>,
+    on_clock: Arc<Mutex<Option<OnClock>>>,
 }
 
 impl Hooks {
@@ -1205,11 +1222,16 @@ impl Hooks {
     fn attach(&self, ch: WebRTCDataChannel) {
         match ch.label().as_deref() {
             Some("chat") => {
-                let (heard, on_text, id) = (self.heard.clone(), self.on_text.clone(), self.id);
+                let (heard, on_text, on_clock, id, wch) = (self.heard.clone(), self.on_text.clone(), self.on_clock.clone(), self.id, ch.downgrade());
                 ch.connect("on-message-string", false, move |v| {
                     *heard.lock().unwrap() = Instant::now();
                     if let Ok(Some(t)) = v[1].get::<Option<String>>() {
-                        if t != KA {
+                        if t.starts_with(CLOCK_PING) || t.starts_with(CLOCK_PONG) {
+                            let reply = on_clock.lock().unwrap().clone().and_then(|f| f(id, &t));
+                            if let (Some(r), Some(ch)) = (reply, wch.upgrade()) {
+                                ch.emit_by_name::<()>("send-string", &[&Some(r)]);
+                            }
+                        } else if t != KA {
                             if let Some(f) = on_text.lock().unwrap().clone() {
                                 f(id, t);
                             }

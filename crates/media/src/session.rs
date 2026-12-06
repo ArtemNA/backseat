@@ -780,8 +780,28 @@ impl Session {
         // Clock sync for latency figures; also notices a closed window.
         let (weak, w2) = (Arc::downgrade(self), w.clone());
         std::thread::spawn(move || {
+            // Tests only: STREAMER_DEBUG_PING_DELAY_MS: the server's ping goes that much after it
+            // is stamped (an uneven way, as through a far server): a clock from it is off by half.
+            let ping_delay = std::env::var("STREAMER_DEBUG_PING_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok());
             while !w2.stop.load(Ordering::SeqCst) {
-                w2.link.send("ping", &w2.clock.local_ns().to_string());
+                let stamp = w2.clock.local_ns().to_string();
+                match ping_delay {
+                    Some(ms) => {
+                        let l = w2.link.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(ms));
+                            l.send("ping", &stamp);
+                        });
+                    }
+                    None => w2.link.send("ping", &stamp),
+                }
+                // Also over the pair's own link, where it is up (a direct round trip, not the
+                // server's ~400 ms). STREAMER_DEBUG_CLOCK_VIA_SERVER: the server's only, as before.
+                if std::env::var_os("STREAMER_DEBUG_CLOCK_VIA_SERVER").is_none() {
+                    if let Some(c) = weak.upgrade().and_then(|s| s.chat()) {
+                        c.send_text(w2.streamer, &format!("{}{}", crate::chat::CLOCK_PING, w2.clock.local_ns()));
+                    }
+                }
                 std::thread::sleep(Duration::from_millis(200));
                 // Ended meanwhile (Stop closes its window): not "window closed" now. A new watch
                 // of the same streamer, started within these 200 ms, was ended by this thread.
@@ -911,6 +931,23 @@ impl Session {
             crate::chat::ChatLinks::new(self.id, ice, self.puncher.clone(), move |to| client.to_peer(to))
         });
         if new {
+            // Clock pings over the pair's own link (`chat::CLOCK_PING`): as the stream's "ping"
+            // over the signaling server, answered with our stream's running time; their pongs go
+            // to the watch of that streamer. The clock keeps the quickest way's pings.
+            let me = self.me.get().cloned();
+            chat.on_clock(move |from, text| {
+                let s = me.as_ref()?.upgrade()?;
+                if let Some(sent) = text.strip_prefix(crate::chat::CLOCK_PING) {
+                    let now = s.host()?.running_time()?;
+                    return Some(format!("{}{sent} {now}", crate::chat::CLOCK_PONG));
+                }
+                if let Some(p) = text.strip_prefix(crate::chat::CLOCK_PONG) {
+                    if let Some(w) = s.state.lock().unwrap().watches.get(&from).cloned() {
+                        w.clock.on_pong(p);
+                    }
+                }
+                None
+            });
             for id in self.peers().iter().map(|p| p.id) {
                 chat.hello(id);
             }
