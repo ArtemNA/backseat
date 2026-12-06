@@ -258,12 +258,14 @@ impl Shell {
     /// video windows sit above the main window, so a list opening over the video (the quality
     /// pickers under it) was hidden behind it. STREAMER_DEBUG_LISTS_UNDER_VIDEO: the old way.
     pub fn sync_videos_hidden(&mut self, cx: &App) {
-        let list_open = gpui_kit::component::GlobalState::is_in_deferred_context(cx) && std::env::var_os("STREAMER_DEBUG_LISTS_UNDER_VIDEO").is_none();
+        // A list open in the dialog's own window does not count: it is above the videos.
+        let list_open = gpui_kit::component::GlobalState::is_in_deferred_context(cx) && self.dialog_win.is_none() && std::env::var_os("STREAMER_DEBUG_LISTS_UNDER_VIDEO").is_none();
         // Our own popups too (a member's volume, a room's menu): drawn in the main window,
         // under the video windows as the lists were.
         let menu_open = (self.voice_menu.is_some() || self.room_menu.is_some() || self.link_menu.is_some()) && std::env::var_os("STREAMER_DEBUG_LISTS_UNDER_VIDEO").is_none();
         // And while the middle shows no stage (Home, the studio, a folded stage).
-        let hide = self.join_shown() || self.dialog_open() || list_open || menu_open || self.chat.picking || self.chat.lightbox.is_some() || (core::chats::enabled() && self.stage_hidden() && !(self.layout.theater && !self.narrow()));
+        // A dialog in its own window (settings, go-live) leaves them shown, under it.
+        let hide = self.join_shown() || self.dialog_inline() || list_open || menu_open || self.chat.picking || self.chat.lightbox.is_some() || (core::chats::enabled() && self.stage_hidden() && !(self.layout.theater && !self.narrow()));
         let session = self.core.session.lock().unwrap().clone();
         // By identity: a stopped watch and a new one of the same streamer differ.
         let mut watches: Vec<usize> = session.map(|s| s.watching().iter().map(|w| std::sync::Arc::as_ptr(w) as usize).collect()).unwrap_or_default();
@@ -592,7 +594,8 @@ impl Shell {
             self.room.preview_big = (START.get_or_init(std::time::Instant::now).elapsed().as_secs() / 3) % 2 == 0;
         }
         // STREAMER_DEBUG_PREVIEW_ALWAYS: also while the window is behind (the spoiled variant).
-        let front = window.is_window_active() || std::env::var_os("STREAMER_DEBUG_PREVIEW_ALWAYS").is_some();
+        // The settings' own window in front counts as ours (`dialog_window`).
+        let front = window.is_window_active() || crate::dialog_window::dialog_in_front() || std::env::var_os("STREAMER_DEBUG_PREVIEW_ALWAYS").is_some();
         // With no viewer yet the preview starts the capture itself (`Host::set_preview`).
         // Only while it is on screen (the studio's panel drawn in the last 1.5 s): elsewhere (Home,
         // another room, the chat) nobody sees it, and before the first viewer it alone keeps the

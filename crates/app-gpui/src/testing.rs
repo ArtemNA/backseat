@@ -370,3 +370,28 @@ pub fn test_ui_actions(window: &mut Window, cx: &mut Context<Shell>) {
     })
     .detach();
 }
+
+/// STREAMER_APP_TEST_SETTINGS_AGAIN: the settings, once closed, open again once, 3 s later
+/// (dialog-window-gate: Esc closes them, then a click beside the card is tried).
+pub fn test_settings_again(window: &mut Window, cx: &mut Context<Shell>) {
+    if std::env::var_os("STREAMER_APP_TEST_SETTINGS_AGAIN").is_none() {
+        return;
+    }
+    cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
+        let ex = cx.background_executor().clone();
+        let mut seen = false;
+        loop {
+            ex.timer(Duration::from_millis(250)).await;
+            let Ok(open) = this.update(cx, |s, _| s.dialogs.open == Some(dialogs::Open::Settings)) else { return };
+            if open {
+                seen = true;
+            } else if seen {
+                ex.timer(Duration::from_secs(3)).await;
+                eprintln!("test: settings open again");
+                let _ = this.update_in(cx, |s, window, cx| s.open_settings(dialogs::SetTab::General, window, cx));
+                return;
+            }
+        }
+    })
+    .detach();
+}

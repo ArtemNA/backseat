@@ -144,6 +144,11 @@ pub struct Dialogs {
     pub settings: Option<SettingsState>,
     /// The room whose name in it is being changed, and the field.
     pub rename: Option<(crate::Room, Entity<InputState>)>,
+    /// The upload limit field's subscription when the go-live dialog was made in its own
+    /// window (`rebuild_dialog_in`).
+    pub limit_sub: Option<Subscription>,
+    /// A release found by the settings' "Check", kept when they close.
+    pub last_update: Option<core::update::Release>,
 }
 
 fn decode_data_url(url: &str) -> Option<Arc<Image>> {
@@ -300,9 +305,45 @@ impl Shell {
 
     pub fn close_dialog(&mut self, cx: &mut Context<Self>) {
         self.dialogs.open = None;
+        // The settings' lists go with them: one left open (closed by Alt+F4 or from outside)
+        // kept a "list open" mark, and the videos hid under nothing. A release found by
+        // "Check" stays for the next opening.
+        if let Some(st) = self.dialogs.settings.take() {
+            self.dialogs.last_update = st.update;
+        }
         // The microphone test lives only while the settings are open (stopped off the UI thread).
         let c = self.core.clone();
         let _ = core::in_order(move || core::stop_mic_test(&c));
+        cx.notify();
+    }
+
+    /// The dialog made again in `window` (its own window, just opened): its fields and lists
+    /// belong to the window they are drawn in (focus, the caret, losing focus).
+    pub(crate) fn rebuild_dialog_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.dialogs.open {
+            Some(Open::Settings) => {
+                if let Some(tab) = self.dialogs.settings.as_ref().map(|s| s.tab) {
+                    self.open_settings(tab, window, cx);
+                }
+            }
+            Some(Open::GoLive) => {
+                let Some(old) = self.dialogs.golive.as_ref().map(|g| g.limit.clone()) else { return };
+                let value = old.read(cx).value().to_string();
+                let limit = cx.new(|cx| InputState::new(window, cx).placeholder(t("unit.mbit")).default_value(value));
+                let sub = cx.subscribe_in(&limit, window, |_, s, e: &InputEvent, _, cx| {
+                    if let InputEvent::Change = e {
+                        set_upload_limit(s.read(cx).value().trim().replace(',', ".").parse().unwrap_or(0.0));
+                        cx.notify();
+                    }
+                });
+                // The last one only (each opening makes one).
+                self.dialogs.limit_sub = Some(sub);
+                if let Some(g) = self.dialogs.golive.as_mut() {
+                    g.limit = limit;
+                }
+            }
+            _ => {}
+        }
         cx.notify();
     }
 
@@ -444,6 +485,15 @@ impl Shell {
                 });
             })
             .detach();
+        }
+        // Drawn here (no window of its own this time) after its field was made for that window:
+        // made again for this one, with its subscription.
+        if self.dialog_inline() && self.dialogs.limit_sub.is_some() {
+            self.rebuild_dialog_in(window, cx);
+            // Kept with the others: the field is this window's now (not made again next time).
+            if let Some(sub) = self.dialogs.limit_sub.take() {
+                self.subs.push(sub);
+            }
         }
         if !quick {
             self.refresh_thumbs(cx);
@@ -877,7 +927,10 @@ impl Shell {
         let width = (need / if limit > 0.0 { limit } else { need.max(1.0) }).min(1.0) as f32;
         let up = if limit > 0.0 { tf("up.of", &[("used", &num(need)), ("limit", &num(limit))]) } else { tf("golive.upload_value", &[("mbit", &mbit(g.kbit * n as u32))]) };
         let card = div()
+            // A click on the card does not reach the dim around it (that closes the dialog).
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .w(px(860.))
+            .max_w(relative(0.94))
             .max_h(relative(0.92))
             .bg(rgb(color::main()))
             .rounded(px(12.))
@@ -1049,7 +1102,7 @@ impl Shell {
             }));
             prefs.push(Pref { section, key, values, labels, picker });
         }
-        let update = self.update.clone().or_else(|| self.dialogs.settings.as_ref().and_then(|s| s.update.clone()));
+        let update = self.update.clone().or_else(|| self.dialogs.settings.as_ref().and_then(|s| s.update.clone())).or_else(|| self.dialogs.last_update.clone());
         let (threshold, sub) = self.threshold_slider(window, cx);
         subs.push(sub);
         self.dialogs.settings = Some(SettingsState { tab, server, prefs, status: String::new(), update, scroll: ScrollHandle::new(), _subs: subs, threshold, sounding: Vec::new(), token_shown: false, send_logs: false });
@@ -1157,6 +1210,16 @@ impl Shell {
     /// The logs and crash records, packed, to a private chat (it opens; the file is shared
     /// there as any other).
     pub fn send_logs_to(&mut self, conv: String, window: &mut Window, cx: &mut Context<Self>) {
+        // Clicked in the settings' own window: done in the main one (that window goes now).
+        if let Some(main) = self.main_win.filter(|m| *m != window.window_handle()) {
+            let me = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |_, w, cx| {
+                    let _ = me.update(cx, |s, cx| s.send_logs_to(conv, w, cx));
+                });
+            });
+            return;
+        }
         self.close_dialog(cx);
         self.open_conv(Some(conv), window, cx);
         let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Backseat").join("reports");
@@ -1220,6 +1283,9 @@ impl Shell {
                         }
                         Err(e) => st.status = tf("set.failed", &[("e", &e)]).to_string(),
                     }
+                } else if let Ok(r) = r {
+                    // Closed before the answer came: shown at the next opening.
+                    s.dialogs.last_update = r.newer.then_some(r);
                 }
                 cx.notify();
             });
@@ -1616,6 +1682,8 @@ impl Shell {
                 .into_any_element(),
         };
         div()
+            // A click on the card does not reach the dim around it (that closes the dialog).
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .w(px(880.))
             .max_w(relative(0.94))
             .h(px(720.))
@@ -1658,6 +1726,16 @@ impl Shell {
                 .items_center()
                 .justify_center()
                 .occlude()
+                // In its own window a click beside the card closes the dialog (on the card it
+                // does not); in the main window (the rename) it does nothing, as before.
+                // A list open in the card takes that click to close itself only.
+                .when(!self.dialog_inline(), |d| {
+                    d.on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| {
+                        if !gpui_kit::component::GlobalState::is_in_deferred_context(cx) {
+                            s.close_dialog(cx);
+                        }
+                    }))
+                })
                 .child(card)
                 .into_any_element(),
         )

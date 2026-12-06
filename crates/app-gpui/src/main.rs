@@ -19,6 +19,7 @@ mod testing;
 mod voice_ui;
 mod mylink;
 mod theater;
+mod dialog_window;
 mod game_ui;
 mod tray;
 mod autostart;
@@ -154,6 +155,11 @@ struct Shell {
     /// "My connection" opened from the line under our name, at this point (mylink); what
     /// it shows, read in the tick at most once a second.
     link_menu: Option<Point<Pixels>>,
+    /// The settings or go-live dialog's own window over this one (`dialog_window`).
+    dialog_win: Option<dialog_window::DialogWin>,
+    dialog_win_busy: bool,
+    /// The main window (a click in the dialog's own window that needs this one).
+    pub(crate) main_win: Option<AnyWindowHandle>,
     link_at: Option<std::time::Instant>,
     my_link: core::MyLink,
     /// The tip of a voice member's connection icon under the pointer: its text and where the
@@ -238,7 +244,7 @@ impl Shell {
         let join = join::Join::new(window, cx);
         let chat = chat_ui::ChatPanel::new(window, cx);
         let search = search_ui::SearchPanel::new(window, cx);
-        let mut shell = Shell { core, notice_hold: Default::default(), snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, voice_menu: None, link_menu: None, link_at: None, my_link: Default::default(), game_menu: None, link_tip: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), over_seen: Default::default(), search };
+        let mut shell = Shell { core, notice_hold: Default::default(), snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, voice_menu: None, link_menu: None, dialog_win: None, dialog_win_busy: false, main_win: Some(window.window_handle()), link_at: None, my_link: Default::default(), game_menu: None, link_tip: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), over_seen: Default::default(), search };
         voice_ui::apply_settings(&shell.core);
         shell.keep_rooms();
         // Streams start with the sound as it was last left (muted stays muted after a restart).
@@ -294,6 +300,10 @@ impl Shell {
             cx.background_executor().timer(Duration::from_millis(150)).await;
             let alive = this.update_in(cx, |s, window, cx| {
                 s.sync_preview(window, cx);
+                // The dialog's own window follows the main one (moved, hidden in the tray), and
+                // goes when the dialog closed while the main window was not drawn (in the tray).
+                s.sync_dialog_window(cx);
+                s.place_dialog_window();
                 // Clicks, mouse moves and T in the videos: at once, not with the 1 s tick.
                 s.poll_video_input(cx);
                 // A stream's sound changed (here or in its video window): saved for the next ones.
@@ -310,7 +320,7 @@ impl Shell {
                 }
                 // Chat: a message in the chat on screen makes no sound while we are in front; new
                 // unread messages while we are not flash the taskbar button (until we come).
-                let front = in_front(window.is_window_active());
+                let front = in_front(window.is_window_active() || dialog_window::dialog_in_front());
                 core::chats::set_focused(front);
                 flash_on_unread(front);
                 if !s.snap.connected {
@@ -351,6 +361,7 @@ impl Shell {
         testing::test_ui_stress(window, cx);
         testing::test_thumb_tabs(window, cx);
         testing::test_ui_actions(window, cx);
+        testing::test_settings_again(window, cx);
         testing::on_main(window, cx);
         shell.start_updates(cx);
         shell
@@ -1056,6 +1067,10 @@ impl Shell {
     /// each one state for all videos (on if no video shows it). F11 and Esc: the most
     /// recently opened video.
     fn video_keys(&mut self, key: &str, shift: bool, cx: &mut Context<Self>) {
+        // Esc first closes the settings or go-live in their own window.
+        if key == "escape" && self.esc_dialog(cx) {
+            return;
+        }
         // Esc first closes a picture shown big.
         if key == "escape" && self.chat.lightbox.take().is_some() {
             cx.notify();
@@ -1332,7 +1347,9 @@ impl Render for Shell {
         self.sync_tiles(window, cx);
         self.sync_chat(cx);
         self.chat_images();
-        let dialog = self.render_dialog(cx);
+        self.sync_dialog_window(cx);
+        // In its own window (`dialog_window`) unless it is one drawn here.
+        let dialog = if self.dialog_inline() { self.render_dialog(cx) } else { None };
         let menu = self.render_room_menu(cx);
         let voice_menu = self.render_voice_menu(cx);
         let msg_menu = self.render_msg_menu(window, cx);
