@@ -35,6 +35,38 @@ impl Shell {
         self.layout.theater && !self.narrow()
     }
 
+    /// Once as theater comes on (each draw, before the chat is read): its box writes to the
+    /// room, whose messages show over the picture, so a private chat open before goes back to
+    /// the room's. Only then: one opened in theater stays (a person's "Write", the search).
+    /// Not in a direct connection (its chat is the private one), nor while files are being
+    /// prepared to be sent (they go to the chat open when they are ready: the logs to a person).
+    /// STREAMER_DEBUG_THEATER_KEEPS_DM: never (spoiled); STREAMER_DEBUG_THEATER_ROOM_EVERY_FRAME:
+    /// at every draw (round 1's way: no private chat could be opened in theater).
+    pub fn theater_chat_to_room(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on = self.theater_on();
+        let every = std::env::var_os("STREAMER_DEBUG_THEATER_ROOM_EVERY_FRAME").is_some();
+        if !on {
+            self.layout.theater_chat_done = false;
+            return;
+        }
+        if (self.layout.theater_chat_done && !every) || std::env::var_os("STREAMER_DEBUG_THEATER_KEEPS_DM").is_some() {
+            return;
+        }
+        if self.chat.preparing > 0 {
+            return;
+        }
+        self.layout.theater_chat_done = true;
+        if backseat_core::chats::enabled() && self.snap.direct.is_none() && (self.chat.home || self.chat.conv.is_some()) {
+            // The private chat's messages go at once (they are not the room's to show over
+            // the picture until the room's come).
+            self.chat.msgs.clear();
+            self.open_conv(None, window, cx);
+            if std::env::var_os("STREAMER_APP_TEST_GPUI").is_some() {
+                eprintln!("theater: chat back to the room");
+            }
+        }
+    }
+
     pub fn set_theater(&mut self, on: bool, cx: &mut Context<Self>) {
         self.layout.theater = on;
         self.layout.stirred = Some(std::time::Instant::now());
@@ -142,13 +174,6 @@ impl Shell {
         // while) and "Chat history", which leaves theater for the room with its history open.
         // STREAMER_DEBUG_THEATER_NO_BOX: none, as before (the spoiled variant).
         let chat_room = backseat_core::chats::enabled() && std::env::var_os("STREAMER_DEBUG_THEATER_NO_BOX").is_none();
-        // Theater's box writes to the room (what is written there shows over the picture): a
-        // private chat open before goes back to the room's (not in a direct connection, whose
-        // chat is the private one).
-        if chat_room && self.snap.direct.is_none() && (self.chat.home || self.chat.conv.is_some()) {
-            self.chat.home = false;
-            self.chat.conv = None;
-        }
         let bottom = chat_room.then(|| {
             let unread = backseat_core::chats::chat_unread_rooms().get(&self.snap.room).copied().unwrap_or(0);
             div()

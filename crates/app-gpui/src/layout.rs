@@ -73,6 +73,8 @@ pub struct Layout {
     pub theater_main: Option<u64>,
     /// Tests: "theater: message box shown" said once.
     pub theater_box_said: bool,
+    /// The chat was put back to the room's as theater came on (`theater_chat_to_room`).
+    pub theater_chat_done: bool,
     /// The highlight and the watches it was last sent for.
     focus_sent: Option<(Option<u64>, Vec<u64>)>,
     /// A drag of a column's edge: (which: 0 the side panel, 1 the people), pointer x at its
@@ -108,6 +110,7 @@ impl Default for Layout {
             stirred: None,
             theater_main: None,
             theater_box_said: false,
+            theater_chat_done: false,
         }
     }
 }

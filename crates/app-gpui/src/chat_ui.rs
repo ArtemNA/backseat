@@ -79,7 +79,7 @@ pub struct ChatPanel {
     /// Files' states here, read with the messages.
     files: HashMap<String, FileState>,
     /// Files being hashed before they are shared.
-    preparing: usize,
+    pub(crate) preparing: usize,
     /// "Home" (private chats) is open instead of a room; `conv` is the private chat there.
     pub home: bool,
     /// Private chats from every room ("Home"'s list).

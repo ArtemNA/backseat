@@ -461,3 +461,36 @@ pub fn test_watch_ui(window: &mut Window, cx: &mut Context<Shell>) {
     })
     .detach();
 }
+
+/// STREAMER_APP_TEST_THEATER_DM: once watching, a private chat with the streamer opened, then
+/// theater on 1 s later (its chat must go back to the room's); 35 s later the private chat
+/// opened again in theater: "test: theater dm kept <bool>" 2 s after (it must stay).
+pub fn test_theater_dm(window: &mut Window, cx: &mut Context<Shell>) {
+    if std::env::var_os("STREAMER_APP_TEST_THEATER_DM").is_none() {
+        return;
+    }
+    cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
+        let ex = cx.background_executor().clone();
+        let mut who = None;
+        for _ in 0..240 {
+            who = this.update(cx, |s, _| s.snap.watches.iter().find(|w| w.embedded).map(|w| w.streamer)).ok().flatten();
+            if who.is_some() {
+                break;
+            }
+            ex.timer(Duration::from_millis(250)).await;
+        }
+        let Some(id) = who else { return };
+        let _ = this.update_in(cx, |s, window, cx| s.message_person(id, window, cx));
+        ex.timer(Duration::from_secs(1)).await;
+        let _ = this.update(cx, |s, cx| {
+            eprintln!("test: theater dm before theater: home {} conv {:?}", s.chat.home, s.chat.conv);
+            s.set_theater(true, cx);
+        });
+        // After the gate's messages (22-24 s into the streamer's run) have shown and gone.
+        ex.timer(Duration::from_secs(35)).await;
+        let _ = this.update_in(cx, |s, window, cx| s.message_person(id, window, cx));
+        ex.timer(Duration::from_secs(2)).await;
+        let _ = this.update(cx, |s, _| eprintln!("test: theater dm kept {} (theater {})", s.chat.conv.is_some(), s.layout.theater));
+    })
+    .detach();
+}

@@ -227,9 +227,9 @@ impl Shell {
         };
         let me = cx.entity().downgrade();
         cx.defer(move |cx| {
-            let _ = main.update(cx, |_, window, cx| {
-                let _ = me.update(cx, |s, cx| f(s, window, cx));
-            });
+            if !main.update(cx, |_, window, cx| me.update(cx, |s, cx| f(s, window, cx)).is_ok()).unwrap_or(false) {
+                eprintln!("menu: its action found no main window (closing?)");
+            }
         });
     }
 

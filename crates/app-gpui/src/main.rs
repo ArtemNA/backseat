@@ -362,6 +362,7 @@ impl Shell {
         testing::test_thumb_tabs(window, cx);
         testing::test_ui_actions(window, cx);
         testing::test_watch_ui(window, cx);
+        testing::test_theater_dm(window, cx);
         testing::test_settings_again(window, cx);
         testing::on_main(window, cx);
         shell.start_updates(cx);
@@ -1343,6 +1344,7 @@ impl Render for Shell {
         self.layout.width = f32::from(window.viewport_size().width);
         self.sync_videos_hidden(cx);
         self.sync_tiles(window, cx);
+        self.theater_chat_to_room(window, cx);
         self.sync_chat(cx);
         self.chat_images();
         self.sync_dialog_window(cx);
