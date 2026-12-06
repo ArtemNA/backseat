@@ -43,25 +43,26 @@ impl Shell {
     /// files are being sent (on a failure they come back only to the chat they were for). Those
     /// skip it for this time in theater. Theater off (not a narrow window, where it only does
     /// not show) lets it run again next time.
-    /// STREAMER_DEBUG_THEATER_IGNORES_DRAFT: switches with a draft too (spoiled).
+    /// STREAMER_DEBUG_THEATER_IGNORES_DRAFT: switches with a draft or files attached too (spoiled).
     /// STREAMER_DEBUG_THEATER_KEEPS_DM: never (spoiled); STREAMER_DEBUG_THEATER_ROOM_EVERY_FRAME:
     /// at every draw (round 1's way: no private chat could be opened in theater).
     pub fn theater_chat_to_room(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let on = self.theater_on();
-        let every = std::env::var_os("STREAMER_DEBUG_THEATER_ROOM_EVERY_FRAME").is_some();
         if !self.layout.theater {
             self.layout.theater_chat_done = false;
             return;
         }
+        let every = std::env::var_os("STREAMER_DEBUG_THEATER_ROOM_EVERY_FRAME").is_some();
         if !on || (self.layout.theater_chat_done && !every) || std::env::var_os("STREAMER_DEBUG_THEATER_KEEPS_DM").is_some() {
             return;
         }
         self.layout.theater_chat_done = true;
-        let draft = !self.chat.input.read(cx).value().trim().is_empty() && std::env::var_os("STREAMER_DEBUG_THEATER_IGNORES_DRAFT").is_none();
+        // Something typed, or files attached and not sent yet (a change of chat drops those).
+        let draft = (!self.chat.input.read(cx).value().trim().is_empty() || !self.chat.pending.is_empty()) && std::env::var_os("STREAMER_DEBUG_THEATER_IGNORES_DRAFT").is_none();
         let private = self.chat.home || self.chat.conv.is_some();
         if private && (draft || self.chat.preparing > 0) {
             if std::env::var_os("STREAMER_APP_TEST_GPUI").is_some() {
-                eprintln!("theater: private chat kept ({})", if draft { "a draft in the box" } else { "files being sent" });
+                eprintln!("theater: private chat kept ({})", if draft { "a draft or files in the box" } else { "files being sent" });
             }
             return;
         }

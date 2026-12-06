@@ -480,11 +480,17 @@ pub fn test_theater_dm(window: &mut Window, cx: &mut Context<Shell>) {
             ex.timer(Duration::from_millis(250)).await;
         }
         let Some(id) = who else { return };
+        let _ = this.update_in(cx, |s, window, cx| s.message_person(id, window, cx));
+        // Once that chat is on screen (opening it drops what was attached before).
+        ex.timer(Duration::from_millis(600)).await;
         let _ = this.update_in(cx, |s, window, cx| {
-            s.message_person(id, window, cx);
             // STREAMER_APP_TEST_THEATER_DRAFT: something typed there first (it must stay there).
             if std::env::var_os("STREAMER_APP_TEST_THEATER_DRAFT").is_some() {
                 s.chat.input.update(cx, |i, cx| i.set_value("private draft", window, cx));
+            }
+            // STREAMER_APP_TEST_THEATER_PENDING: a file attached there, nothing typed.
+            if let Some(f) = std::env::var_os("STREAMER_APP_TEST_THEATER_PENDING") {
+                s.chat.pending.push(std::path::PathBuf::from(f));
             }
         });
         ex.timer(Duration::from_secs(1)).await;
@@ -495,7 +501,8 @@ pub fn test_theater_dm(window: &mut Window, cx: &mut Context<Shell>) {
         // After the gate's messages (22-24 s into the streamer's run) have shown and gone.
         ex.timer(Duration::from_secs(3)).await;
         let _ = this.update(cx, |s, _| eprintln!("test: theater dm after theater on: private {}", s.chat.conv.is_some()));
-        if std::env::var_os("STREAMER_APP_TEST_THEATER_DRAFT").is_some() {
+        if std::env::var_os("STREAMER_APP_TEST_THEATER_DRAFT").is_some() || std::env::var_os("STREAMER_APP_TEST_THEATER_PENDING").is_some() {
+            let _ = this.update(cx, |s, _| eprintln!("test: theater dm still attached {}", s.chat.pending.len()));
             return;
         }
         ex.timer(Duration::from_secs(32)).await;

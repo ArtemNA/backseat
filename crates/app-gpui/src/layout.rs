@@ -1263,6 +1263,10 @@ impl Shell {
             presses += i.theater_keys.saturating_sub(seen.theater_keys);
         }
         if presses % 2 == 1 {
+            // On again: its chat goes to the room's once more (as `set_theater`).
+            if !self.layout.theater {
+                self.layout.theater_chat_done = false;
+            }
             self.layout.theater = !self.layout.theater;
             if std::env::var_os("STREAMER_APP_TEST_GPUI").is_some() {
                 eprintln!("theater: {} (T in a video)", if self.layout.theater { "on" } else { "off" });
