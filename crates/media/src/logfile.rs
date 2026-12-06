@@ -236,7 +236,7 @@ pub fn take_output_breaks() -> Option<(u64, u64)> {
     HOOKED.load(Relaxed).then(|| (OUT_RESYNCS.swap(0, Relaxed), RESAMPLE_BREAKS.swap(0, Relaxed)))
 }
 
-/// At most 10 lines a minute of one warning (its category and first 40 characters with the
+/// At most 3 lines a minute of one warning (was 10: an AV1 stream's loss warnings were most of a log) (its category and first 40 characters with the
 /// numbers left out: a drift or skew value changes every time); the rest are counted and the
 /// count is told with the first line of the next minute. STREAMER_DEBUG_LIMIT_BY_TEXT: the
 /// whole text as it is, numbers too (the spoiled variant: nothing was limited).
@@ -263,7 +263,7 @@ fn limited(category: &str, text: &str) -> bool {
         *e = (std::time::Instant::now(), 0, 0);
     }
     e.1 += 1;
-    if e.1 > 10 {
+    if e.1 > 3 {
         e.2 += 1;
         return true;
     }
@@ -325,16 +325,16 @@ mod tests {
         assert!(!known_harmless("audiobasesink", "Unexpected discontinuity in audio timestamps of +0:00:00.040"));
     }
 
-    /// The 11th line of one warning within a minute is held back, a different one is not.
+    /// The 4th line of one warning within a minute is held back, a different one is not.
     #[test]
     fn repeats_are_limited() {
-        for _ in 0..10 {
+        for _ in 0..3 {
             assert!(!limited("testcat", "the same warning"));
         }
         assert!(limited("testcat", "the same warning"));
         assert!(!limited("testcat", "another warning"));
         // A changing number is the same warning. Spoiled: STREAMER_DEBUG_LIMIT_BY_TEXT.
-        for i in 0..10 {
+        for i in 0..3 {
             assert!(!limited("skewcat", &format!("correct clock skew +0:00:00.0{i}0 > 0:00:00.020")));
         }
         assert!(limited("skewcat", "correct clock skew +0:00:00.093 > 0:00:00.020"), "a new number escaped the limit");

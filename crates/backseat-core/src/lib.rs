@@ -919,9 +919,9 @@ fn start_ptt(app: &Arc<App>) {
                 std::thread::sleep(std::time::Duration::from_millis(10));
                 let Some(app) = weak.upgrade() else { return };
                 ticks += 1;
-                // Every 2 s in voice: how loud the microphone is at each step (numbers only,
+                // Every 10 s in voice (was 2 s: half of a log's lines): how loud the microphone is at each step (numbers only,
                 // no sound kept), to tell a quiet device from a closed threshold or mute.
-                if ticks % 200 == 0 {
+                if ticks % 1000 == 0 {
                     if let Some(v) = voice_session(&app).and_then(|s| s.voice()) {
                         let (raw, processed, sent) = v.level_report();
                         eprintln!("voice levels: device {raw:.0} dB, processed {processed:.0} dB, sent {sent:.0} dB, sending {}", v.transmitting());
