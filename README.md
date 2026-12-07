@@ -27,9 +27,10 @@
 ## What it is
 
 Backseat is a Windows app for watching each other play. It looks and feels like a small
-Discord server: rooms on the left, the people in the open room, and their streams in the
-middle. Anyone in a room can go live, anyone can watch, several streams at once, and
-everyone can talk in the room's voice chat.
+Discord server: rooms on the left, the stream you watch in the middle with the room's chat
+over it, the chat history or the people on the right. Anyone in a room can go live, anyone
+can watch, several streams at once, and everyone can talk in the room's voice chat and
+write in its chat.
 
 The video goes **directly** from the streamer's computer to each viewer. Nothing in
 between stores or re-encodes it, which keeps the delay low (tens of milliseconds on a
@@ -60,17 +61,38 @@ good connection) and the picture as sharp as your upload allows.
 - **A screen or one window**, with all sound, only that program's sound, or none.
 - **Change the stream while live:** another window, resolution, frame rate or bitrate, and
   nobody has to reconnect.
-- **Comfortable to watch:** video inside the app or in its own window, fullscreen,
-  volume and mute right on the video, a quality badge (F3) and detailed stats
-  (Shift+F3).
-- **Light:** a native window drawn on the graphics card, one process and no browser engine
-  inside; it needs nothing else installed.
+- **The stream comes first:** it fills the window's middle, new chat messages float over
+  the picture for a few seconds and the message box stays under it. **Theater** (T, or its
+  button) gives the stream the whole window, chat included. Several streams share the
+  middle side by side or as a grid; the one you click is the one you hear.
+- **Smooth on Wi-Fi:** frames are shown at the pace they were captured, and a reserve of up
+  to 0.4 s waits out the moments when the streamer's network holds the stream back, picture
+  and sound together. It grows only on a network that needs it.
+- **Comfortable to watch:** video inside the app or in its own window, fullscreen with
+  zoom, volume and mute right on the video, a quality badge (F3) and plain stats (Shift+F3):
+  how long the picture takes from the streamer's screen to yours and why.
+- **Chat in every room**, peer to peer like the video: no server keeps your messages.
+  Formatting, code blocks with a copy button, link previews, files and pictures, replies,
+  private chats and search. History is kept for 30 days on each computer.
+- **Your game, as in Discord:** Backseat shows the others the game you play (from your
+  Steam, Epic, GOG, Xbox or other library), and its button streams that game in one click
+  Shown per room, or turned off everywhere.
+- **One connection per friend:** voice, streams, chat and files share it, so joining voice
+  or opening a stream starts at once, and after a network drop it all comes back together.
+- **Themes:** Dusk (the default), Slate, Graphite, Mocha and the classic look.
+- **Light:** a native window drawn on the graphics card and no browser engine inside; the
+  video plays in a process of its own, so a crash there does not take the app down.
+  It needs nothing else installed.
 - **Stays out of the way:** it starts with Windows into the tray (you can turn that off),
   and closing the window keeps it there. It updates itself.
 - **Remote control:** an optional local API lets a phone, a Stream Deck or a script join
   rooms and voice, mute, start a stream and watch ([API.md](API.md)). Off by default.
 - **Direct connection (beta):** two people can connect with no server at all (see below).
 - In **English, Ukrainian and Russian**.
+
+| The chat history beside the stream | Theater |
+| --- | --- |
+| ![Chat with a picture, a code block and a file](.github/readme/chat.png) | ![Theater](.github/readme/theater.png) |
 
 ## Get started
 
@@ -108,8 +130,8 @@ For two people, with no server at all. You swap two texts once, through any mess
 2. Your friend: *Direct (beta)* → **I have an invite**, pastes it, presses
    *Make the answer* and sends that text back.
 3. You paste the answer and press *Connect*. Done: either of you can now go live and the
-   other can watch, both at once too, and talk: *Join voice* in the side panel, as in a
-   room (both of you need 0.2.27 or newer for voice here).
+   other can watch, both at once too, chat, and talk: *Join voice* in the side panel, as
+   in a room (both of you need 0.2.27 or newer for voice here).
 
 Instead of each long text, Backseat also shows a **short code** like `K7Q2-9XMB` that
 works for 5 minutes; send whichever is easier, the other side pastes it the same way.
@@ -144,8 +166,8 @@ Good to know before you use it:
 - **Default settings:** *Settings → Streaming* sets what the go-live dialog picks each
   time; *Settings → Watching* sets the most you want to receive (handy on slow internet:
   a 50 Mbit/s stream then comes to you at your limit right away).
-- **Keys:** double click or F11 for fullscreen, Esc to leave it, F3 for the quality badge,
-  Shift+F3 for the stats. They work anywhere in the window. In full screen the mouse wheel
+- **Keys:** double click or F11 for fullscreen, Esc to leave it, T for theater, F3 for the
+  quality badge, Shift+F3 for the stats. They work anywhere in the window. In full screen the mouse wheel
   over the picture zooms in (up to 4x) and you drag the zoomed picture with the left
   button; the volume is on the video's panel.
 - **Voice:** *Settings → Voice* has the microphone, the speakers, voice activity or a

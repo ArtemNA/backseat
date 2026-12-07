@@ -36,7 +36,8 @@ fn parse_script(s: &str) -> Vec<Step> {
             let mut p = x.splitn(3, ':');
             let at = p.next()?.trim().parse().ok()?;
             match p.next()? {
-                "room" => Some(Step { at, kind: "text", to: None, text: p.next()?.into(), done: false }),
+                // "\n" in a room text is a line break (code blocks in README pictures).
+                "room" => Some(Step { at, kind: "text", to: None, text: p.next()?.replace("\\n", "\n"), done: false }),
                 "share" => Some(Step { at, kind: "share", to: None, text: p.next()?.into(), done: false }),
                 "getall" => Some(Step { at, kind: "getall", to: None, text: String::new(), done: false }),
                 "dm" => {

@@ -2,6 +2,48 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.4.0
+
+A new way to watch, one connection per friend, your game for others to see, and much smoother streams over Wi-Fi. Works with friends still on 0.3 (with them streams, voice and chat go as in 0.3, and they do not see what you play).
+
+**Watching**
+
+- **The stream comes first:** it fills the middle of the window, new chat messages float over the picture for 10 s, and the message box stays under it. "Chat history" opens the whole chat as a column on the right; the people list takes the same place, one at a time.
+- **Theater (T in the video, or its button):** the stream on the whole window, with the message box and messages floating over the picture; move the mouse to see the other streams small.
+- **Several streams at once** share the middle (side by side, one big, or a grid); a click on one makes it the main one, with its sound at full volume and the others quieter.
+- **The settings, going live and the menus open over the stream** instead of hiding it.
+- **Stream details (Shift+F3)** read plainly: the time from the streamer's screen to yours and where it goes, smoothness, losses, freezes, ping to the streamer and to the server.
+- **Your own stream's preview** can be shown big while you stream; the side panel, the people column and the chat history can be resized at their edges.
+
+**Smoother streams on a shaky network**
+
+- **A watched stream no longer freezes and jumps when the streamer's Wi-Fi holds it back for a moment.** Frames are shown at the pace they were captured, and a reserve of up to 0.4 s (only on a network that keeps holding, back to 0.02 s after 2 quiet minutes) waits the holds out, picture and sound together. Only past that does the picture pause to catch up, for as long as it is behind, and then a fresh keyframe is asked for at once. In tests: 0.15-0.35 s holds no longer pause the picture (the longest gap between frames under 0.1 s), 0.6 s holds leave at most a 0.48 s gap (was 1.3-2.6 s).
+- **A watched stream stays smoother on a busy PC:** the video window runs at a higher priority, as browsers and Discord do; voice and the stream's sound get Windows' "Pro Audio" priority.
+- **The crackle in voice is fixed:** Backseat no longer asks sound devices for their shortest buffer, which on some of them left a short hole every 10 ms. For a device that still crackles there is "Compatible sound output (bigger buffer)" in the voice settings, and "Record 30 s for diagnosis" to send with the logs.
+- **A muted stream comes back at once, in time**, and at the start of watching the sound catches up with the picture in about 2 s.
+
+**One connection per friend**
+
+- **Voice, streams, chat and files with a friend share one connection.** Joining voice or opening a stream starts at once, with no new connection or hole punched.
+- **A friend behind a strict NAT connects in about 2 s on the first try**, and after a network drop everything comes back together within seconds: picture, voice, chat, and a file goes on from where it stopped.
+
+**Your game**
+
+- **Your game above your name, as in Discord.** Backseat finds the game you play (in a Steam, Epic, GOG, Xbox or other library, or a program you marked as a game) and shows it in your room. On by default in ordinary rooms and direct connections, off in temporary rooms; set per room in the "Shared" menu, or off everywhere with "Show what I play".
+- **Stream your game with one click** with the button next to it, at the quality you used last. Games come first in the list of windows to stream.
+
+**Chat**
+
+- **Text can be selected and copied** (Ctrl+C), across messages too; a right click on a message copies it or its link, replies with the selection quoted, or opens a private message.
+- **Files are less held back while you stream, watch or talk:** files up to 8 MB go at full speed; with no upload limit set, uploads go at 2 MB/s (1 MB/s while you stream).
+- A picture in the chat shows alone, with its name, size and "show in folder" in its corner.
+
+**Also**
+
+- Nothing slow waits on the window any more: joining and leaving rooms, streams, voice and the chat run beside it, so it no longer freezes for a moment on them.
+- The chat box takes typing again after a click on the video; errors and "reconnecting" float over the chat instead of moving the layout.
+- Local API: the game in `/status` and for each member, the game as a stream's source, `POST /game/share` ([API.md](API.md)).
+
 ## 0.4.0-beta.8
 
 A fix for 0.4.0-beta.7. Works with friends on 0.3 and earlier 0.4 betas; both sides on beta 8 get the whole fix.
