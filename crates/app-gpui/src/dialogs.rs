@@ -1312,6 +1312,8 @@ impl Shell {
         }
         let Some((path, _)) = st.profile_pending.take() else { return };
         st.profile_busy = true;
+        // Seconds for a big history: said, not a panel that just went.
+        st.profile_status = t("set.profile_importing").to_string();
         let task = cx.background_executor().spawn(async move {
             // A half-made import leaves nothing behind (`import` takes its own files away).
             core::profile::import(&path)?;

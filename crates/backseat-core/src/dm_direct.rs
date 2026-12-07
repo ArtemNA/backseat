@@ -46,9 +46,10 @@ struct State {
     making: bool,
     /// What happened last, for the UI: "declined", "expired", "failed:<why>"; taken when read.
     news: Option<(String, String)>,
-    /// The invite we accepted last (id, their key): their "cancel" for it before the
-    /// connection is up ends ours (they did not go on).
-    accepted: Option<(String, String)>,
+    /// The invite we accepted last (id, their key, our connection for it): their "cancel" for
+    /// it before the connection is up closes that connection (they did not go on); its
+    /// session then ends as any lost one does, the room coming back. Only ever that one.
+    accepted: Option<(String, String, Arc<media::direct::Control>)>,
 }
 
 /// What the UI shows.
@@ -263,6 +264,12 @@ pub fn accept(id: &str) -> Result<(), String> {
             return Err(e);
         }
     };
+    // Taken back by them meanwhile: no answer to it (it waited for a connection that never
+    // came, review round 3); ours to anyone then stays (review round 4).
+    if !st().lock().unwrap().inc.iter().any(|x| x.id == i.id) {
+        close_later(control);
+        return Err("they took the invite back".into());
+    }
     // Ours to anyone is taken back now that the answer is made (a failure above keeps it,
     // review round 3): an answer to it from here on is not taken.
     let out = st().lock().unwrap().out.take();
@@ -277,13 +284,10 @@ pub fn accept(id: &str) -> Result<(), String> {
         close_later(control);
         return Err("already in a direct connection".into());
     }
-    // Taken back by them meanwhile: no answer to it (it waited for a connection that never
-    // came, review round 3).
-    if !st().lock().unwrap().inc.iter().any(|x| x.id == i.id) {
-        close_later(control);
-        return Err("they took the invite back".into());
-    }
+    // Marked before the answer goes: their "cancel" may come back at once (review round 4).
+    st().lock().unwrap().accepted = Some((i.id.clone(), i.key.clone(), control.clone()));
     if !crate::chats::send_direct(&i.room, &i.key, "answer", &i.id, &answer) {
+        st().lock().unwrap().accepted = None;
         close_later(control);
         return Err("offline".into());
     }
@@ -293,7 +297,6 @@ pub fn accept(id: &str) -> Result<(), String> {
         crate::chats::send_direct(&r.room, &r.key, "decline", &r.id, "");
     }
     eprintln!("direct: accepted {}'s invite", i.name);
-    st().lock().unwrap().accepted = Some((i.id.clone(), i.key.clone()));
     changed();
     crate::go_direct(&app, control, &my_name, &other, false)
 }
@@ -312,8 +315,11 @@ pub(crate) fn on_step(room: &str, key: &str, name: &str, what: &str, id: &str, t
             let mut s = st().lock().unwrap();
             // Both invited each other: the lower key's invite stands, the other goes.
             if s.out.as_ref().is_some_and(|o| o.key == key) {
-                eprintln!("direct: crossed; {} stands", if mine.as_str() < key { "ours" } else { "theirs" });
-                if mine.as_str() < key {
+                // Ours stands only while it can still be accepted there (review round 4).
+                let ours_alive = s.out.as_ref().is_some_and(|o| o.since.elapsed().as_secs() + ACCEPT_MARGIN_SECS < INVITE_SECS);
+                let ours_stands = mine.as_str() < key && ours_alive;
+                eprintln!("direct: crossed; {} stands", if ours_stands { "ours" } else { "theirs" });
+                if ours_stands {
                     drop(s);
                     crate::chats::send_direct(room, key, "decline", id, "crossed");
                     return;
@@ -386,19 +392,18 @@ pub(crate) fn on_step(room: &str, key: &str, name: &str, what: &str, id: &str, t
             let ours = {
                 let mut s = st().lock().unwrap();
                 s.inc.retain(|i| !(i.id == id && i.key == key));
-                s.accepted.as_ref().is_some_and(|(a, k)| a == id && k == key)
+                s.accepted.as_ref().filter(|(a, k, _)| a == id && k == key).map(|(_, _, c)| c.clone())
             };
-            // The one we accepted, taken back before it connected: ours ends (and the room
-            // comes back), not left waiting (review round 3).
-            if ours {
-                if let Some(app) = app() {
-                    let waiting = app.direct.lock().unwrap().as_ref().is_some_and(|(c, _)| !c.was_open());
-                    if waiting {
-                        eprintln!("direct: {name} did not go on; ours ends");
-                        st().lock().unwrap().news = Some(("busy".into(), name.to_string()));
-                        crate::leave(&app);
-                    }
-                }
+            // The one we accepted, taken back before it connected: that connection closes
+            // (not left waiting, review round 3). Its session ends as a lost one does, the
+            // room coming back; one not made yet fails to start and comes back the same way
+            // (`go_direct`). Nothing else is touched (review round 4: a leave from here raced
+            // the session being made and lost the room).
+            // STREAMER_DEBUG_NO_CANCEL_CLOSE: not closed (the spoiled variant).
+            if let Some(c) = ours.filter(|c| !c.was_open()).filter(|_| std::env::var_os("STREAMER_DEBUG_NO_CANCEL_CLOSE").is_none()) {
+                eprintln!("direct: {name} did not go on; ours closes");
+                st().lock().unwrap().news = Some((if text == "busy" { "busy" } else { "taken_back" }.into(), name.to_string()));
+                close_later(c);
             }
         }
         _ => return,

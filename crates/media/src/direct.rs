@@ -423,8 +423,15 @@ impl Control {
         *self.on_message.lock().unwrap() = Some(Arc::new(f));
     }
 
+    /// What runs when it closes; at once if it closed already (a direct connection taken back
+    /// while its session was being made never ended that session, review round 4). May run
+    /// twice in a race with `close` (callers take what they close: twice is the same).
     pub fn on_close(&self, f: impl Fn() + Send + Sync + 'static) {
-        *self.on_close.lock().unwrap() = Some(Arc::new(f));
+        let f: Arc<dyn Fn() + Send + Sync> = Arc::new(f);
+        *self.on_close.lock().unwrap() = Some(f.clone());
+        if self.closed.load(Ordering::SeqCst) {
+            f();
+        }
     }
 
     /// Sends a text to the other person; kept until the channel (or a link through a punched
