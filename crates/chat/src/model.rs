@@ -147,6 +147,18 @@ pub fn dm_conv(a: &str, b: &str) -> String {
     }
 }
 
+/// "pair:<sha256 of both keys>": the two installs, the same for both and every time (lower
+/// key first), whichever server or connection brought them together. What a direct
+/// connection's own settings (files allowed and the like) are kept under.
+pub fn pair_id(a: &str, b: &str) -> String {
+    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+    let mut h = Sha256::new();
+    h.update(lo.as_bytes());
+    h.update(b":");
+    h.update(hi.as_bytes());
+    format!("pair:{}", hex(&h.finalize()))
+}
+
 /// The two keys of a private chat.
 pub fn dm_keys(conv: &str) -> Option<(&str, &str)> {
     let rest = conv.strip_prefix("dm:")?;
@@ -276,6 +288,16 @@ mod tests {
         assert_eq!(bad.len(), 32);
         assert_eq!(id.write("room:abc", "Ann", 1, "", None, vec![f(&bad)]).verify(), Err("bad file"));
         assert_eq!(id.write("room:abc", "Ann", 1, "", None, vec![f(&format!("../../{}", "0".repeat(26)))]).verify(), Err("bad file"));
+    }
+
+    #[test]
+    fn pair_id_is_the_same_both_ways_and_apart_for_other_pairs() {
+        let (a, b, c) = (Identity::generate().public(), Identity::generate().public(), Identity::generate().public());
+        assert_eq!(pair_id(&a, &b), pair_id(&b, &a));
+        assert_ne!(pair_id(&a, &b), pair_id(&a, &c));
+        assert!(pair_id(&a, &b).starts_with("pair:") && pair_id(&a, &b).len() == 5 + 64);
+        // Fixed for given keys: the same id on any later run.
+        assert_eq!(pair_id(&"1".repeat(64), &"0".repeat(64)), pair_id(&"0".repeat(64), &"1".repeat(64)));
     }
 
     #[test]

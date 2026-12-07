@@ -58,6 +58,15 @@ struct State {
     uploads: HashMap<String, HashMap<u64, (u64, u64)>>,
     /// File limits now (bytes a second: all uploads together, each download; 0: none).
     caps: (u64, u64),
+    /// The direct connection's pair (`chat::pair_id` of both keys), once the other proved
+    /// their key; None before and outside a direct connection.
+    direct_pair: Option<String>,
+}
+
+/// The pair of the direct connection now: the same for both sides and for every connection
+/// of the same two installs. None until the other side has proved its key (a few seconds).
+pub fn direct_pair() -> Option<String> {
+    state().lock().unwrap().direct_pair.clone()
 }
 
 fn state() -> &'static Mutex<State> {
@@ -113,6 +122,7 @@ pub fn attach(s: &Arc<Session>, name: &str) {
     let weak_links = Arc::downgrade(&links);
     let my = id.public();
     let ev_room = room.clone();
+    let direct = s.direct;
     let engine = Arc::new_cyclic(|weak: &Weak<Engine>| {
         let weak = weak.clone();
         Engine::new(
@@ -125,7 +135,7 @@ pub fn attach(s: &Arc<Session>, name: &str) {
                 l.send_text(to, f);
             }
         },
-        move |e| on_event(&ev_room, &my, &weak, e),
+        move |e| on_event(&ev_room, &my, direct, &weak, e),
     )
     });
     let w = Arc::downgrade(&engine);
@@ -155,7 +165,14 @@ pub fn attach(s: &Arc<Session>, name: &str) {
     engine.set_file_caps(caps.0, caps.1);
     // The old engine (a room joined again) is dropped after the lock: closing its store
     // and readers is not done while the UI waits on the chat state.
-    let old = state().lock().unwrap().rooms.insert(room, RoomChat { session: Arc::downgrade(s), engine });
+    let old = {
+        let mut st = state().lock().unwrap();
+        // A new direct connection: no pair until its other side proves its key.
+        if s.direct {
+            st.direct_pair = None;
+        }
+        st.rooms.insert(room, RoomChat { session: Arc::downgrade(s), engine })
+    };
     drop(old);
     start_ticker();
     GEN.fetch_add(1, Ordering::SeqCst);
@@ -231,7 +248,7 @@ fn auto_download(engine: Weak<Engine>, file_id: String) {
     }
 }
 
-fn on_event(room: &str, my: &str, engine: &Weak<Engine>, e: Event) {
+fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event) {
     // STREAMER_DEBUG_FILE_GEN_ALL: a file's progress rereads everything (the spoiled variant).
     let progress = matches!(e, Event::Upload { .. } | Event::File { .. }) && std::env::var_os("STREAMER_DEBUG_FILE_GEN_ALL").is_none();
     let mut st = state().lock().unwrap();
@@ -276,6 +293,16 @@ fn on_event(room: &str, my: &str, engine: &Weak<Engine>, e: Event) {
             }
         }
         Event::Peer { key, name, .. } => {
+            // A direct connection has one other side: the pair is theirs and ours.
+            if direct && key != my {
+                // STREAMER_DEBUG_PAIR_RANDOM: a new id each connection, as the hidden
+                // "direct-<random>" chat had (the spoiled variant).
+                let pair = if std::env::var_os("STREAMER_DEBUG_PAIR_RANDOM").is_some() { format!("pair:{}", chat::model::random_id()) } else { chat::pair_id(my, &key) };
+                if st.direct_pair.is_none() {
+                    eprintln!("chat: direct pair {pair}");
+                    st.direct_pair = Some(pair);
+                }
+            }
             st.names.insert(key, name);
         }
         Event::Upload { file_id, peer, sent, size } => {
