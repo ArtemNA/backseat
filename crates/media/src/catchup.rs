@@ -10,8 +10,27 @@ use std::time::{Duration, Instant};
 
 /// Signaling message kind; the payload is the lag in ms.
 pub const MSG: &str = "catchup";
-/// Lag over the best transit above which the viewer asks to catch up.
-pub const LAG_LIMIT: Duration = Duration::from_millis(250);
+/// Lag over the best transit above which the viewer asks to catch up, before 2026-12-07.
+pub const OLD_LAG_LIMIT: Duration = Duration::from_millis(250);
+
+/// The old way (STREAMER_DEBUG_CATCHUP_OLD, the spoiled variant): asks at 250 ms, pauses twice
+/// the lag and resumes at the encoder's next keyframe.
+fn old_way() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("STREAMER_DEBUG_CATCHUP_OLD").is_some())
+}
+
+/// Lag over the best transit above which the viewer asks to catch up: what the stream's
+/// reserve can wait out (`playout`, up to 400 ms) is left to it. At 250 ms a friend's Wi-Fi
+/// holds of 350-520 ms each froze the picture for 1.3-2.7 s while the reserve would have
+/// covered most of them (2026-12-07).
+pub fn lag_limit() -> Duration {
+    if old_way() {
+        OLD_LAG_LIMIT
+    } else {
+        Duration::from_millis(crate::playout::reserve_cap()).max(OLD_LAG_LIMIT)
+    }
+}
 /// The lag must last this long, so one big keyframe does not trigger a pause.
 pub const LAG_HOLD: Duration = Duration::from_millis(300);
 /// The baseline is the smallest transit over this long, short enough that clock drift
@@ -27,8 +46,15 @@ fn ignore_drain() -> bool {
 }
 
 /// Pause bounds on the host, whatever the viewer asks.
-/// The host pauses for this many times the reported lag.
-const PAUSE_FACTOR: u32 = 2;
+/// The host pauses for this many times the reported lag: once (the queue drains while nothing
+/// is sent; one that is still long asks again). Twice before 2026-12-07.
+fn pause_factor() -> u32 {
+    if old_way() {
+        2
+    } else {
+        1
+    }
+}
 const MIN_PAUSE: Duration = Duration::from_millis(100);
 const MAX_PAUSE: Duration = Duration::from_secs(5);
 
@@ -75,7 +101,7 @@ impl LagWatch {
         let base = s.buckets.iter().map(|(_, m)| *m).min().unwrap();
         let lag = Duration::from_nanos((transit_ns - base).max(0) as u64);
         self.max_lag_us.fetch_max(lag.as_micros() as u64, Ordering::Relaxed);
-        if lag <= LAG_LIMIT {
+        if lag <= lag_limit() {
             s.over_since = None;
             return None;
         }
@@ -99,7 +125,7 @@ impl LagWatch {
         // Wait out the pause only. Waiting for the keyframe too (up to 2 s) let a link three
         // times slower than the stream fill 4 s of queue again; a request that comes while
         // the host still waits for a keyframe is ignored there anyway.
-        s.quiet_until = Some(now + (lag * PAUSE_FACTOR).min(MAX_PAUSE) + LAG_HOLD);
+        s.quiet_until = Some(now + (lag * pause_factor()).min(MAX_PAUSE) + LAG_HOLD);
         s.over_since = None;
         self.requests.fetch_add(1, Ordering::Relaxed);
         Some(lag)
@@ -117,6 +143,9 @@ pub struct Gate {
     starting: AtomicBool,
     pub pauses: AtomicU64,
     pub skipped_frames: AtomicU64,
+    /// A pause just ended: a keyframe is to be asked for (`take_key_request`), not waited for
+    /// (a GOP: up to 2.3 s more of a frozen picture).
+    key_wanted: AtomicBool,
 }
 
 impl Gate {
@@ -124,7 +153,7 @@ impl Gate {
     /// the keyframe after it, means the queue is still long: the pause restarts or extends.
     /// Ignoring those let a link three times slower than the stream climb to 4 s of queue.
     pub fn request(&self, lag: Duration) {
-        let until = Instant::now() + (lag * PAUSE_FACTOR).clamp(MIN_PAUSE, MAX_PAUSE);
+        let until = Instant::now() + (lag * pause_factor()).clamp(MIN_PAUSE, MAX_PAUSE);
         let mut r = self.resume_at.lock().unwrap();
         *r = Some(r.map_or(until, |t| t.max(until)));
         self.waiting_key.store(false, Ordering::SeqCst);
@@ -142,6 +171,9 @@ impl Gate {
                 }
                 *r = None;
                 self.waiting_key.store(true, Ordering::SeqCst);
+                if !old_way() {
+                    self.key_wanted.store(true, Ordering::SeqCst);
+                }
             }
         }
         if self.waiting_key.load(Ordering::SeqCst) {
@@ -155,6 +187,11 @@ impl Gate {
             self.starting.store(false, Ordering::SeqCst);
         }
         true
+    }
+
+    /// Whether a keyframe is to be asked for now (once per pause that ended).
+    pub fn take_key_request(&self) -> bool {
+        self.key_wanted.swap(false, Ordering::SeqCst)
     }
 
     /// For a viewer that joins a running layer: the first frame it gets is a keyframe. Delta
@@ -191,17 +228,18 @@ mod tests {
         let w = LagWatch::default();
         let t0 = Instant::now();
         let mut asked = vec![];
-        for i in 0..500u64 {
+        for i in 0..700u64 {
             let now = t0 + Duration::from_millis(i * 10);
             // The queue grows by 100 ms every second.
             if let Some(lag) = w.packet(now, i as i128 * MS) {
                 asked.push((i, lag));
             }
         }
-        // Over 250 ms from 2.5 s, held 300 ms: the first request near 2.8 s. Then quiet
-        // for the host's pause (twice the lag, ~0.56 s) and the hold: the next ~0.86 s later.
-        assert!((280..=290).contains(&asked[0].0), "{asked:?}");
-        assert!((362..=372).contains(&asked[1].0), "{asked:?}");
+        // Over the reserve's 400 ms from 4.0 s, held 300 ms: the first request near 4.3 s.
+        // Then quiet for the host's pause (the lag, ~0.43 s) and the hold: the next ~0.73 s
+        // later. (The old way, at 250 ms and twice the lag: 2.8 s, then ~0.86 s later.)
+        assert!((430..=440).contains(&asked[0].0), "{asked:?}");
+        assert!((500..=512).contains(&asked[1].0), "{asked:?}");
     }
 
     /// A hold of 1 s released through a link twice the stream's rate: the backlog drains by
@@ -235,6 +273,21 @@ mod tests {
         assert!(g.pass(true));
         assert!(g.pass(false));
         assert_eq!(g.pauses.load(Ordering::Relaxed), 1);
+    }
+
+    /// The pause over: a keyframe is asked for once, so the picture need not wait a GOP.
+    #[test]
+    fn ended_pause_asks_for_a_keyframe_once() {
+        let g = Gate::default();
+        assert!(!g.take_key_request(), "nothing before any pause");
+        g.request(Duration::from_millis(60));
+        assert!(!g.pass(false));
+        assert!(!g.take_key_request(), "not while paused");
+        std::thread::sleep(Duration::from_millis(140));
+        assert!(!g.pass(false));
+        assert!(g.take_key_request(), "the pause ended");
+        assert!(!g.pass(false));
+        assert!(!g.take_key_request(), "once");
     }
 
     #[test]

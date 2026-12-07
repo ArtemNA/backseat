@@ -50,7 +50,7 @@ const NAME: &str = "swait";
 pub const RESERVE_CAP_MS: u64 = 400;
 
 /// `RESERVE_CAP_MS`; tests: STREAMER_DEBUG_STREAM_RESERVE_CAP_MS, another (200: as before).
-fn reserve_cap() -> u64 {
+pub(crate) fn reserve_cap() -> u64 {
     static C: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *C.get_or_init(|| std::env::var("STREAMER_DEBUG_STREAM_RESERVE_CAP_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(RESERVE_CAP_MS))
 }

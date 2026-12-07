@@ -80,6 +80,8 @@ pub struct LossRelay {
     imp: Impairment,
     /// Packets waiting for the slow link: (time to deliver, bytes).
     queue: Mutex<VecDeque<(Instant, Vec<u8>)>>,
+    /// When the slow link is free again (`enqueue`), shared by the pump and a hold's release.
+    link_free: Mutex<Instant>,
     queued: Condvar,
     pub dropped: AtomicU64,
     pub forwarded: AtomicU64,
@@ -174,6 +176,7 @@ impl LossRelay {
             viewer_addr: Mutex::new(None),
             imp,
             queue: Mutex::new(VecDeque::new()),
+            link_free: Mutex::new(Instant::now()),
             queued: Condvar::new(),
             dropped: AtomicU64::new(0),
             forwarded: AtomicU64::new(0),
@@ -214,11 +217,19 @@ impl LossRelay {
         }
     }
 
+    /// On a slow link (`cap_kbit`, `delay_ms`) what a hold kept back goes through that link,
+    /// so it drains at the link's rate (a hold on a Wi-Fi upload near the stream's rate drains
+    /// for seconds, 2026-12-07); otherwise at once.
     fn flush_h2v(&self) -> usize {
         let mut q = self.held_h2v.lock().unwrap();
         let n = q.len();
+        let shaped = self.imp.cap_kbit > 0 || self.imp.delay_ms > 0;
         for b in q.drain(..) {
-            self.to_viewer(&b);
+            if shaped {
+                self.enqueue(&b);
+            } else {
+                self.to_viewer(&b);
+            }
         }
         n
     }
@@ -243,7 +254,9 @@ impl LossRelay {
 
     /// Puts a packet on the slow link. `link_free` is when the link finishes sending what is
     /// already queued; the packet leaves after it, plus its own transmission time.
-    fn enqueue(&self, b: &[u8], link_free: &mut Instant) {
+    fn enqueue(&self, b: &[u8]) {
+        let mut link_free = self.link_free.lock().unwrap();
+        let link_free = &mut *link_free;
         let now = Instant::now();
         let start = (*link_free).max(now);
         if start - now > MAX_QUEUE {
@@ -286,7 +299,6 @@ impl LossRelay {
         let mut log = std::env::var_os("STREAMER_DEBUG_LOSS_LOG").and_then(|p| std::fs::File::create(p).ok());
         let started = self.started;
         let shaped = self.imp.cap_kbit > 0 || self.imp.delay_ms > 0;
-        let mut link_free = Instant::now();
         let dark = blackout();
         let hs = holds();
         loop {
@@ -334,7 +346,7 @@ impl LossRelay {
             // STUN and DTLS go straight through, so connectivity checks and the handshake
             // are not starved; RTP and RTCP share the slow link like on a real network.
             if shaped && n > 1 && (128..192).contains(&buf[0]) {
-                self.enqueue(&buf[..n], &mut link_free);
+                self.enqueue(&buf[..n]);
             } else {
                 self.to_viewer(&buf[..n]);
             }

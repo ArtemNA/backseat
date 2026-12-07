@@ -2327,10 +2327,15 @@ impl Host {
         // Between the queue and the payloader, so dropped frames leave no gaps in RTP
         // sequence numbers.
         let gate = branch.gate.clone();
+        let key_pad = video_queue.static_pad("sink").unwrap();
         let queue_src = video_queue.static_pad("src").unwrap();
         queue_src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
             let Some(buf) = info.buffer() else { return gst::PadProbeReturn::Ok };
-            if gate.pass(!buf.flags().contains(gst::BufferFlags::DELTA_UNIT)) {
+            let pass = gate.pass(!buf.flags().contains(gst::BufferFlags::DELTA_UNIT));
+            if gate.take_key_request() {
+                ask_key_after_pause(&key_pad);
+            }
+            if pass {
                 gst::PadProbeReturn::Ok
             } else {
                 gst::PadProbeReturn::Drop
@@ -2397,9 +2402,14 @@ impl Host {
             failure_seen: AtomicBool::new(false),
         };
         let gate = branch.gate.clone();
+        let key_pad = video_queue.static_pad("sink").unwrap();
         video_queue.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, info| {
             let Some(buf) = info.buffer() else { return gst::PadProbeReturn::Ok };
-            if gate.pass(!buf.flags().contains(gst::BufferFlags::DELTA_UNIT)) {
+            let pass = gate.pass(!buf.flags().contains(gst::BufferFlags::DELTA_UNIT));
+            if gate.take_key_request() {
+                ask_key_after_pause(&key_pad);
+            }
+            if pass {
                 gst::PadProbeReturn::Ok
             } else {
                 gst::PadProbeReturn::Drop
@@ -2798,6 +2808,23 @@ fn watch_layer(tee: &gst::Element, s: Arc<HostStats>) {
 
 /// Marks the host's own keyframe request for a joining viewer (`add_viewer`).
 const HOST_KEY_REQUEST: &str = "backseat-join";
+
+/// A viewer's catch-up pause ended: a keyframe asked for at once through its branch (marked
+/// as the host's own, as at a join), so the picture resumes now, not at the encoder's next
+/// planned keyframe. Off the streaming thread: the event goes up through the layer's tee.
+fn ask_key_after_pause(pad: &gst::Pad) {
+    let pad = pad.clone();
+    std::thread::spawn(move || {
+        let s = gst::Structure::builder("GstForceKeyUnit")
+            .field("running-time", u64::MAX)
+            .field("all-headers", true)
+            .field("count", 0u32)
+            .field(HOST_KEY_REQUEST, true)
+            .build();
+        let ok = pad.push_event(gst::event::CustomUpstream::new(s));
+        eprintln!("host: catch-up over: keyframe asked for ({})", if ok { "sent" } else { "not taken" });
+    });
+}
 
 fn join_key_off() -> bool {
     std::env::var_os("STREAMER_DEBUG_NO_JOIN_KEY").is_some()
