@@ -1604,6 +1604,26 @@ fn main() {
     // Started as the video process of a watched stream: that and nothing else.
     #[cfg(windows)]
     media::videoproc::run_if_asked();
+    // STREAMER_APP_TEST_PROFILE "export|FILE" (with the history; then quits) or "import|FILE"
+    // (taken as "Import and restart" takes it; this start puts it in place): the settings'
+    // buttons without Windows' file picker (a crutch, on purpose: no dialog on the hidden
+    // desktop to click).
+    if let Some((what, file)) = std::env::var("STREAMER_APP_TEST_PROFILE").ok().as_deref().and_then(|v| v.split_once('|')).map(|(a, b)| (a.to_string(), std::path::PathBuf::from(b))) {
+        match what.as_str() {
+            "export" => {
+                match core::profile::export(&file, true) {
+                    Ok(i) => eprintln!("test: profile exported {} history {} bytes", &i.public[..8], i.db_bytes),
+                    Err(e) => eprintln!("test: profile export failed: {e}"),
+                }
+                return;
+            }
+            "import" => match core::profile::import(&file) {
+                Ok(i) => eprintln!("test: profile import staged {} history {} bytes", &i.public[..8], i.db_bytes),
+                Err(e) => eprintln!("test: profile import failed: {e}"),
+            },
+            _ => {}
+        }
+    }
     let Some(core) = core::start(|_, _| show_main_window()) else { return };
     testing::apply_test_prefs();
     i18n::init();

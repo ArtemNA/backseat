@@ -74,7 +74,7 @@ fn state() -> &'static Mutex<State> {
     S.get_or_init(Default::default)
 }
 
-fn dir() -> Option<std::path::PathBuf> {
+pub(crate) fn dir() -> Option<std::path::PathBuf> {
     if let Some(d) = std::env::var_os("STREAMER_CHAT_DIR") {
         return Some(d.into());
     }

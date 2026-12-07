@@ -135,6 +135,14 @@ pub struct SettingsState {
     sounding: Vec<String>,
     /// The API token is shown (hidden behind dots until asked).
     pub token_shown: bool,
+    /// Profile: export with the chat history.
+    pub profile_history: bool,
+    /// Profile: a file picked to import, checked, waiting for "Import and restart".
+    pub profile_pending: Option<(std::path::PathBuf, core::profile::Info)>,
+    /// Profile: what the last export or import said.
+    pub profile_status: String,
+    /// Profile: a picker or an export runs (one at a time).
+    pub profile_busy: bool,
 }
 
 #[derive(Default)]
@@ -1110,7 +1118,7 @@ impl Shell {
         let update = self.update.clone().or_else(|| self.dialogs.settings.as_ref().and_then(|s| s.update.clone())).or_else(|| self.dialogs.last_update.clone());
         let (threshold, sub) = self.threshold_slider(window, cx);
         subs.push(sub);
-        self.dialogs.settings = Some(SettingsState { tab, server, prefs, status: String::new(), update, scroll: ScrollHandle::new(), _subs: subs, threshold, sounding: Vec::new(), token_shown: false, send_logs: false });
+        self.dialogs.settings = Some(SettingsState { tab, server, prefs, status: String::new(), update, scroll: ScrollHandle::new(), _subs: subs, threshold, sounding: Vec::new(), token_shown: false, send_logs: false, profile_history: true, profile_pending: None, profile_status: String::new(), profile_busy: false });
         self.dialogs.open = Some(Open::Settings);
         // Programs playing sound: listed off the UI thread (every speaker's sessions), shown
         // when ready. STREAMER_DEBUG_SOUNDING_SYNC: listed here, as before (the spoiled variant).
@@ -1160,6 +1168,132 @@ impl Shell {
 
     /// Developer mode's part of the settings: open the logs' folder; send the logs and crash
     /// records to someone, privately, after a warning (they hold personal things).
+    /// Settings, General: moving the chat profile (key, and the history if wanted) to another
+    /// PC (`core::profile`).
+    fn profile_section(&self, cx: &mut Context<Self>) -> Div {
+        let Some(st) = self.dialogs.settings.as_ref() else { return div() };
+        let short = |k: &str| k.chars().take(8).collect::<String>();
+        let me = core::chats::my_key().map(|k| short(&k)).unwrap_or_else(|| "-".into());
+        let busy = st.profile_busy;
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::muted())).child(tu("set.profile")))
+            .child(small(tf("set.profile_hint", &[("key", &me)])))
+            .child(Checkbox::new("set-profile-history").cursor_pointer().label(t("set.profile_history")).checked(st.profile_history).on_click(cx.listener(|s, v: &bool, _, cx| {
+                if let Some(st) = s.dialogs.settings.as_mut() {
+                    st.profile_history = *v;
+                }
+                cx.notify();
+            })))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(Button::new("set-profile-export").cursor_pointer().label(t("set.profile_export")).disabled(busy).on_click(cx.listener(|s, _, w, cx| s.profile_pick(false, w, cx))))
+                    .child(Button::new("set-profile-import").cursor_pointer().label(t("set.profile_import")).disabled(busy).on_click(cx.listener(|s, _, w, cx| s.profile_pick(true, w, cx)))),
+            )
+            .child(div().text_xs().text_color(rgb(0xf0d48a)).child(t("set.profile_warn")));
+        if let Some((_, info)) = &st.profile_pending {
+            let history = if info.db_bytes == 0 { t("set.profile_no_history") } else { tf("set.profile_with_history", &[("mb", &format!("{:.1}", info.db_bytes as f64 / 1e6))]) };
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(color::rail()))
+                    .child(div().text_color(rgb(color::bright())).child(tf("set.profile_confirm", &[("key", &short(&info.public)), ("history", &history)])))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(Button::new("set-profile-apply").cursor_pointer().danger().label(t("set.profile_apply")).on_click(cx.listener(|s, _, _, cx| s.profile_apply(cx))))
+                            .child(Button::new("set-profile-cancel").cursor_pointer().ghost().label(t("set.profile_cancel")).on_click(cx.listener(|s, _, _, cx| {
+                                if let Some(st) = s.dialogs.settings.as_mut() {
+                                    st.profile_pending = None;
+                                }
+                                cx.notify();
+                            }))),
+                    ),
+            );
+        }
+        if !st.profile_status.is_empty() {
+            col = col.child(small(st.profile_status.clone()));
+        }
+        col
+    }
+
+    /// Export (a place to save to, then the file written) or import (a file, then checked and
+    /// shown for "Import and restart"): the picker on a thread of its own, the work off the UI
+    /// thread too.
+    fn profile_pick(&mut self, import: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(st) = self.dialogs.settings.as_mut() else { return };
+        if st.profile_busy {
+            return;
+        }
+        st.profile_busy = true;
+        st.profile_pending = None;
+        st.profile_status.clear();
+        let history = st.profile_history;
+        // The picker sits under the video windows: they hide while it is open (as the chat's).
+        self.chat.picking = true;
+        self.sync_videos_hidden(cx);
+        let owner = crate::hwnd().0 as isize;
+        let title = t(if import { "set.profile_import" } else { "set.profile_export" }).trim_end_matches('…').to_string();
+        const EXT: &str = "backseat-profile";
+        let kind = if import { crate::picker::Kind::One(EXT) } else { crate::picker::Kind::Save(format!("backseat.{EXT}"), EXT) };
+        let stuck = t("chat.picker_stuck").to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let picked = crate::picker::pick_one(owner, &title, kind);
+            let r: Result<Option<(std::path::PathBuf, core::profile::Info)>, String> = match picked {
+                Ok(crate::picker::Picked::Files(p)) if !p.is_empty() => {
+                    let path = p[0].clone();
+                    let r = if import { core::profile::check(&path) } else { core::profile::export(&path, history) };
+                    r.map(|info| Some((path, info)))
+                }
+                Ok(crate::picker::Picked::NotShown) => Err(stuck),
+                Ok(_) => Ok(None),
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(r);
+        });
+        let task = cx.background_executor().spawn(async move { rx.recv().unwrap_or(Ok(None)) });
+        cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
+            let r = task.await;
+            let _ = this.update_in(cx, |s, _, cx| {
+                s.chat.picking = false;
+                s.sync_videos_hidden(cx);
+                if let Some(st) = s.dialogs.settings.as_mut() {
+                    st.profile_busy = false;
+                    match r {
+                        Ok(Some((path, info))) if import => st.profile_pending = Some((path, info)),
+                        Ok(Some((path, _))) => st.profile_status = tf("set.profile_exported", &[("path", &path.display())]).to_string(),
+                        Ok(None) => {}
+                        Err(e) => st.profile_status = tf("set.profile_failed", &[("e", &e)]).to_string(),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// "Import and restart": the picked profile is put next to the current one, then the app
+    /// starts again (the new start puts it in place, `core::profile::apply_staged`).
+    fn profile_apply(&mut self, cx: &mut Context<Self>) {
+        let Some(st) = self.dialogs.settings.as_mut() else { return };
+        let Some((path, _)) = st.profile_pending.take() else { return };
+        match core::profile::import(&path).and_then(|_| core::profile::restart()) {
+            Ok(_) => cx.quit(),
+            Err(e) => st.profile_status = tf("set.profile_failed", &[("e", &e)]).to_string(),
+        }
+        cx.notify();
+    }
+
     fn dev_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let asked = self.dialogs.settings.as_ref().is_some_and(|s| s.send_logs);
         let online: Vec<core::chats::DmItem> = core::chats::chat_dms().into_iter().filter(|d| d.via.is_some()).collect();
@@ -1464,6 +1598,7 @@ impl Shell {
                     crate::autostart::sync();
                     cx.notify();
                 })))
+                .child(self.profile_section(cx))
                 // Developer mode: the logs, the remote control tab, sending the logs to someone.
                 .child(Checkbox::new("set-dev").cursor_pointer().label(t("set.dev")).checked(dev_mode()).on_click(cx.listener(|s, v: &bool, _, cx| {
                     set_setting("dev", serde_json::Value::Bool(*v));

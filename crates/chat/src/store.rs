@@ -149,6 +149,28 @@ fn e(err: rusqlite::Error) -> String {
     err.to_string()
 }
 
+/// A copy of the chat store at `src` into a new file `dst` (SQLite's VACUUM INTO: whole and
+/// consistent while the app writes to it).
+pub fn copy_db(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    let db = Connection::open(src).map_err(e)?;
+    db.busy_timeout(std::time::Duration::from_secs(5)).map_err(e)?;
+    let _ = std::fs::remove_file(dst);
+    db.execute("VACUUM INTO ?1", params![dst.to_string_lossy()]).map_err(e)?;
+    Ok(())
+}
+
+/// Whether `path` is a chat store: SQLite, whole, with the messages table.
+pub fn check_db(path: &std::path::Path) -> Result<(), String> {
+    use rusqlite::OpenFlags;
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(e)?;
+    let ok: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0)).map_err(e)?;
+    if ok != "ok" {
+        return Err(format!("damaged: {ok}"));
+    }
+    db.query_row("SELECT count(*) FROM messages", [], |r| r.get::<_, i64>(0)).map_err(e)?;
+    Ok(())
+}
+
 impl SqliteStore {
     pub fn open(path: &std::path::Path) -> Result<Self, String> {
         if let Some(dir) = path.parent() {

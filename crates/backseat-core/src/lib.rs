@@ -6,6 +6,7 @@
 pub mod api;
 pub mod chats;
 pub mod games;
+pub mod profile;
 mod preview;
 pub mod sampler;
 pub mod update;
@@ -3010,11 +3011,26 @@ pub fn start(on_message: impl Fn(&Arc<App>, String) + Send + Sync + 'static) -> 
                 if std::env::args().skip(1).any(|a| a.eq_ignore_ascii_case("--autostart")) {
                     return None;
                 }
-                if media::instance::send_to_running(&link_arg().unwrap_or_else(|| "show".into())) {
-                    return None;
+                // Started again by the app itself (after a profile import): it is quitting,
+                // so wait for its pipe instead of handing it this start.
+                if std::env::args().skip(1).any(|a| a == profile::RESTART_ARG) {
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                    loop {
+                        if let Some(c) = media::instance::claim() {
+                            break Some(c);
+                        }
+                        if std::time::Instant::now() > until {
+                            return None;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                } else {
+                    if media::instance::send_to_running(&link_arg().unwrap_or_else(|| "show".into())) {
+                        return None;
+                    }
+                    // The other app may have just quit; then this one runs.
+                    Some(media::instance::claim()?)
                 }
-                // The other app may have just quit; then this one runs.
-                Some(media::instance::claim()?)
             }
         }
     };
@@ -3026,6 +3042,12 @@ pub fn start(on_message: impl Fn(&Arc<App>, String) + Send + Sync + 'static) -> 
     media::logfile::gst_warnings();
     // After GStreamer: its start-up must not replace our crash filter.
     media::crash::install(log.as_deref(), "backseat");
+    // A profile imported before the restart: in place before anything reads the chat key.
+    match profile::apply_staged() {
+        Some(Ok(())) => eprintln!("profile: the imported profile is in place"),
+        Some(Err(e)) => eprintln!("profile: the import was not taken: {e}"),
+        None => {}
+    }
     let app = Arc::new(App::default());
     // STREAMER_DEBUG_NO_TRAY: closing quits (the spoiled variant for the tray gate).
     app.close_to_tray.store(std::env::var_os("STREAMER_DEBUG_NO_TRAY").is_none(), std::sync::atomic::Ordering::SeqCst);

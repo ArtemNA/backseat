@@ -206,6 +206,12 @@ impl Identity {
         Ok(id)
     }
 
+    /// A key as kept in its file (64 hex digits), if it is one.
+    pub fn from_secret_hex(s: &str) -> Option<Self> {
+        let b = <[u8; 32]>::try_from(unhex(s.trim())?).ok()?;
+        Some(Self { key: SigningKey::from_bytes(&b) })
+    }
+
     /// The public key, hex.
     pub fn public(&self) -> String {
         hex(self.key.verifying_key().as_bytes())
