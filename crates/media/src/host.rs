@@ -2813,6 +2813,13 @@ const HOST_KEY_REQUEST: &str = "backseat-join";
 /// as the host's own, as at a join), so the picture resumes now, not at the encoder's next
 /// planned keyframe. Off the streaming thread: the event goes up through the layer's tee.
 fn ask_key_after_pause(pad: &gst::Pad) {
+    // At most one every `KEY_SPACING` for the whole host: the others wait for the next one.
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    // STREAMER_DEBUG_CATCHUP_KEY_EVERY: one at every pause's end (the spoiled variant).
+    if std::env::var_os("STREAMER_DEBUG_CATCHUP_KEY_EVERY").is_none() && !crate::catchup::key_allowed(&LAST, std::time::Instant::now()) {
+        eprintln!("host: catch-up over: waits for the next keyframe (one was asked for under {} s ago)", crate::catchup::KEY_SPACING.as_secs());
+        return;
+    }
     let pad = pad.clone();
     std::thread::spawn(move || {
         let s = gst::Structure::builder("GstForceKeyUnit")

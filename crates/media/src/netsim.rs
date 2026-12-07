@@ -225,7 +225,8 @@ impl LossRelay {
         let n = q.len();
         let shaped = self.imp.cap_kbit > 0 || self.imp.delay_ms > 0;
         for b in q.drain(..) {
-            if shaped {
+            // RTP and RTCP through the slow link, as on the way in; STUN and DTLS straight.
+            if shaped && b.len() > 1 && (128..192).contains(&b[0]) {
                 self.enqueue(&b);
             } else {
                 self.to_viewer(&b);

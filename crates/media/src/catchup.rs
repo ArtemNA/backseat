@@ -132,6 +132,22 @@ impl LagWatch {
     }
 }
 
+/// The fewest seconds between keyframes asked for at the end of catch-up pauses, across the
+/// host's viewers: each goes to every viewer of the layer (a frame several times a delta's
+/// size), and a viewer behind a link slower than the stream pauses every second or so. Inside
+/// this, a pause ends at the encoder's next keyframe (a GOP at most, 2.3 s), as before.
+pub const KEY_SPACING: Duration = Duration::from_secs(3);
+
+/// Whether a catch-up keyframe may be asked for at `now` (and if so, it counts as asked).
+pub fn key_allowed(last: &Mutex<Option<Instant>>, now: Instant) -> bool {
+    let mut l = last.lock().unwrap();
+    if l.is_some_and(|t| now.saturating_duration_since(t) < KEY_SPACING) {
+        return false;
+    }
+    *l = Some(now);
+    true
+}
+
 /// Host side: gates one viewer's video before its payloader. Dropping there keeps RTP
 /// sequence numbers continuous, so the viewer sees a jump in time, not losses to repair.
 #[derive(Default)]
@@ -171,7 +187,8 @@ impl Gate {
                 }
                 *r = None;
                 self.waiting_key.store(true, Ordering::SeqCst);
-                if !old_way() {
+                // A keyframe that comes right now needs no asking.
+                if !old_way() && !keyframe {
                     self.key_wanted.store(true, Ordering::SeqCst);
                 }
             }
@@ -189,7 +206,8 @@ impl Gate {
         true
     }
 
-    /// Whether a keyframe is to be asked for now (once per pause that ended).
+    /// Whether a keyframe is to be asked for now (once per pause that ended; see
+    /// `key_allowed` for how often the host does).
     pub fn take_key_request(&self) -> bool {
         self.key_wanted.swap(false, Ordering::SeqCst)
     }
@@ -280,14 +298,30 @@ mod tests {
     fn ended_pause_asks_for_a_keyframe_once() {
         let g = Gate::default();
         assert!(!g.take_key_request(), "nothing before any pause");
-        g.request(Duration::from_millis(60));
+        g.request(Duration::from_millis(300));
         assert!(!g.pass(false));
         assert!(!g.take_key_request(), "not while paused");
-        std::thread::sleep(Duration::from_millis(140));
+        std::thread::sleep(Duration::from_millis(350));
         assert!(!g.pass(false));
         assert!(g.take_key_request(), "the pause ended");
         assert!(!g.pass(false));
         assert!(!g.take_key_request(), "once");
+        // A pause that ends on a keyframe: nothing to ask for.
+        let g = Gate::default();
+        g.request(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(350));
+        assert!(g.pass(true));
+        assert!(!g.take_key_request(), "the keyframe came by itself");
+    }
+
+    #[test]
+    fn catch_up_keyframes_are_spaced() {
+        let t0 = Instant::now();
+        let last = std::sync::Mutex::new(None);
+        assert!(key_allowed(&last, t0));
+        assert!(!key_allowed(&last, t0 + Duration::from_millis(500)), "another viewer's, too soon");
+        assert!(!key_allowed(&last, t0 + KEY_SPACING - Duration::from_millis(1)));
+        assert!(key_allowed(&last, t0 + KEY_SPACING));
     }
 
     #[test]
