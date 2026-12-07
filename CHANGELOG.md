@@ -2,6 +2,13 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.4.0-beta.8
+
+A fix for 0.4.0-beta.7. Works with friends on 0.3 and earlier 0.4 betas; both sides on beta 8 get the whole fix.
+
+- **A watched stream no longer freezes for 1-3 s when the streamer's network holds it back for half a second** (a Wi-Fi upload near the stream's rate did, every few minutes, while the sound played on). Backseat now leaves holds up to 0.4 s to the stream's reserve, which waits them out, and only past that pauses your picture to let the network catch up: for as long as you are behind (was twice that), and then asks the streamer for a fresh keyframe at once instead of waiting up to 2.3 s for the next planned one. In a test through a link barely faster than the stream: 0.35 s holds no longer pause the picture at all (the longest gap between frames 93 ms, was 1.6-2.6 s), 0.6 s holds leave at most a 0.48 s gap (was 1.3-2.3 s).
+- Such a keyframe reaches everyone watching the same quality, as when someone starts watching; at most one every 3 s.
+
 ## 0.4.0-beta.7
 
 A new look for watching, and fixes for 0.4.0-beta.6. Works with friends on 0.3 and earlier 0.4 betas.
