@@ -1186,8 +1186,6 @@ impl Shell {
         cx.notify();
     }
 
-    /// Developer mode's part of the settings: open the logs' folder; send the logs and crash
-    /// records to someone, privately, after a warning (they hold personal things).
     /// Settings, General: moving the chat profile (key, and the history if wanted) to another
     /// PC (`core::profile`).
     fn profile_section(&self, cx: &mut Context<Self>) -> Div {
@@ -1304,16 +1302,48 @@ impl Shell {
 
     /// "Import and restart": the picked profile is put next to the current one, then the app
     /// starts again (the new start puts it in place, `core::profile::apply_staged`).
+    /// The import (reading and checking the whole file: seconds for a big history) and the new
+    /// start run off the UI thread; then the app leaves its rooms and quits, as Quit does. A
+    /// new start that failed: the import made ready goes (`unstage`), nothing changes.
     fn profile_apply(&mut self, cx: &mut Context<Self>) {
         let Some(st) = self.dialogs.settings.as_mut() else { return };
-        let Some((path, _)) = st.profile_pending.take() else { return };
-        match core::profile::import(&path).and_then(|_| core::profile::restart()) {
-            Ok(_) => cx.quit(),
-            Err(e) => st.profile_status = tf("set.profile_failed", &[("e", &e)]).to_string(),
+        if st.profile_busy {
+            return;
         }
+        let Some((path, _)) = st.profile_pending.take() else { return };
+        st.profile_busy = true;
+        let task = cx.background_executor().spawn(async move {
+            // A half-made import leaves nothing behind (`import` takes its own files away).
+            core::profile::import(&path)?;
+            core::profile::restart().inspect_err(|_| core::profile::unstage())
+        });
+        let app = self.core.clone();
+        cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+            let r = task.await;
+            let _ = this.update(cx, |s, cx| {
+                match r {
+                    Ok(()) => {
+                        // Gone from the screen first: leaving every room takes a moment.
+                        crate::hide_main_window();
+                        core::leave_everything(&app, std::time::Duration::from_millis(500));
+                        cx.quit();
+                    }
+                    Err(e) => {
+                        if let Some(st) = s.dialogs.settings.as_mut() {
+                            st.profile_busy = false;
+                            st.profile_status = tf("set.profile_failed", &[("e", &e)]).to_string();
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
+    /// Developer mode's part of the settings: open the logs' folder; send the logs and crash
+    /// records to someone, privately, after a warning (they hold personal things).
     fn dev_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let asked = self.dialogs.settings.as_ref().is_some_and(|s| s.send_logs);
         let online: Vec<core::chats::DmItem> = core::chats::chat_dms().into_iter().filter(|d| d.via.is_some()).collect();

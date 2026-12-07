@@ -50,10 +50,12 @@ pub fn export(to: &Path, history: bool) -> Result<Info, String> {
     let key = std::fs::read_to_string(dir.join("chat.key")).map_err(|e| format!("no chat key: {e}"))?;
     let id = chat::Identity::from_secret_hex(&key).ok_or("the chat key is damaged")?;
     let mut db_bytes = 0;
+    // STREAMER_DEBUG_PROFILE_NO_HISTORY: the history left out whatever was asked (spoiled).
+    let history = history && std::env::var_os("STREAMER_DEBUG_PROFILE_NO_HISTORY").is_none();
     let db = if history && dir.join("chat.db").exists() {
         let tmp = dir.join("chat.db.export");
-        chat::store::copy_db(&dir.join("chat.db"), &tmp)?;
-        let bytes = std::fs::read(&tmp).map_err(|e| e.to_string());
+        // The copy goes whatever happens (a full disk left half of it behind).
+        let bytes = chat::store::copy_db(&dir.join("chat.db"), &tmp).and_then(|_| std::fs::read(&tmp).map_err(|e| e.to_string()));
         let _ = std::fs::remove_file(&tmp);
         let bytes = bytes?;
         db_bytes = bytes.len() as u64;
@@ -64,8 +66,15 @@ pub fn export(to: &Path, history: bool) -> Result<Info, String> {
     let f = File { format: FORMAT.into(), version: 1, key: key.trim().to_string(), public: id.public(), db };
     let text = serde_json::to_vec(&f).map_err(|e| e.to_string())?;
     // Whole or nothing: a half-written profile is never left under the name asked for.
-    let part = to.with_extension("part");
-    std::fs::write(&part, text).map_err(|e| e.to_string())?;
+    // Next to it under its own name plus ".part" (not its extension swapped: "x.part" may be
+    // someone's file).
+    let mut part = to.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    if let Err(e) = std::fs::write(&part, text) {
+        let _ = std::fs::remove_file(&part);
+        return Err(e.to_string());
+    }
     std::fs::rename(&part, to).map_err(|e| {
         let _ = std::fs::remove_file(&part);
         e.to_string()
@@ -110,6 +119,12 @@ pub fn import(from: &Path) -> Result<Info, String> {
     let dir = chat_dir()?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let (f, db) = read(from)?;
+    // From here on files are made ready: a failure takes them away again (only this one's:
+    // a bad file picked does not touch one made ready before, review round 3).
+    stage(&dir, f, db).inspect_err(|_| unstage())
+}
+
+fn stage(dir: &Path, f: File, db: Option<Vec<u8>>) -> Result<Info, String> {
     // STREAMER_DEBUG_PROFILE_NO_KEY: the key is not taken (the spoiled variant).
     let key = if std::env::var_os("STREAMER_DEBUG_PROFILE_NO_KEY").is_some() { None } else { Some(f.key.clone()) };
     let db_path = dir.join("chat.db.import");
@@ -157,12 +172,15 @@ fn apply(dir: &Path, key_new: &Path) -> Result<(), String> {
     let db = dir.join("chat.db");
     let db_new = dir.join("chat.db.import");
     let none = std::fs::read_to_string(dir.join("chat.db.import-none")).is_ok_and(|s| s.trim() == "1");
+    // The old ones kept under the time of this import: a second import (the right profile
+    // after a wrong one) never overwrites the first backup.
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let backup = |name: &str| dir.join(format!("{name}.before-import-{stamp}"));
     // The store first (it may still be held by the app that is quitting): moved aside whole.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     if db.exists() && (db_new.exists() || none) {
-        let old = dir.join("chat.db.before-import");
+        let old = backup("chat.db");
         loop {
-            let _ = std::fs::remove_file(&old);
             match std::fs::rename(&db, &old) {
                 Ok(()) => break,
                 Err(e) if std::time::Instant::now() < deadline => {
@@ -176,7 +194,7 @@ fn apply(dir: &Path, key_new: &Path) -> Result<(), String> {
         for x in ["chat.db-wal", "chat.db-shm"] {
             let p = dir.join(x);
             if p.exists() {
-                let _ = std::fs::rename(&p, dir.join(format!("{x}.before-import")));
+                let _ = std::fs::rename(&p, backup(x));
                 let _ = std::fs::remove_file(&p);
             }
         }
@@ -186,12 +204,57 @@ fn apply(dir: &Path, key_new: &Path) -> Result<(), String> {
     }
     let key = dir.join("chat.key");
     if key.exists() {
-        let _ = std::fs::copy(&key, dir.join("chat.key.before-import"));
+        let _ = std::fs::copy(&key, backup("chat.key"));
     }
-    std::fs::write(&key, key_text.trim()).map_err(|e| e.to_string())?;
+    // Whole or nothing: a crash midway never leaves an empty key (a new person at the next
+    // start).
+    let tmp = dir.join("chat.key.new");
+    std::fs::write(&tmp, key_text.trim()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &key).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(key_new);
     let _ = std::fs::remove_file(dir.join("chat.db.import-none"));
+    prune_backups(dir, KEEP_BACKUPS);
     Ok(())
+}
+
+/// Backups kept of each kind (`*.before-import-<time>`): they hold old secret keys and whole
+/// histories, so not every import's for ever (review round 2). The oldest (the person before
+/// any import) and the newest stay (review round 3: a third wrong import lost the first).
+const KEEP_BACKUPS: usize = 2;
+
+/// Of each kind, the oldest backup and the newest `keep - 1` stay.
+fn prune_backups(dir: &Path, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut by_kind: std::collections::HashMap<String, Vec<(u64, PathBuf)>> = Default::default();
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if let Some((kind, stamp)) = name.split_once(".before-import-") {
+            if let Ok(t) = stamp.parse::<u64>() {
+                by_kind.entry(kind.to_string()).or_default().push((t, e.path()));
+            }
+        }
+    }
+    for (_, mut v) in by_kind {
+        if v.len() <= keep.max(1) {
+            continue;
+        }
+        // Newest first; the oldest (last) always stays.
+        v.sort_by(|a, b| b.0.cmp(&a.0));
+        let oldest = v.pop();
+        for (_, p) in v.into_iter().skip(keep.saturating_sub(1)) {
+            let _ = std::fs::remove_file(p);
+        }
+        drop(oldest);
+    }
+}
+
+/// An import made ready but not taken (the restart failed): its files go, the current
+/// profile stays.
+pub fn unstage() {
+    let Some(dir) = crate::chats::dir() else { return };
+    for x in ["chat.key.import", "chat.db.import", "chat.db.import-none"] {
+        let _ = std::fs::remove_file(dir.join(x));
+    }
 }
 
 /// The argument of a start made by the app itself: it waits for the quitting app to let go.
@@ -207,6 +270,23 @@ pub fn restart() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_newest_backups_stay() {
+        let d = std::env::temp_dir().join(format!("backseat-prune-test-{}", chat::model::random_id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for t in [5, 9, 7] {
+            std::fs::write(d.join(format!("chat.key.before-import-{t}")), "k").unwrap();
+            std::fs::write(d.join(format!("chat.db.before-import-{t}")), "d").unwrap();
+        }
+        std::fs::write(d.join("chat.key"), "keep me").unwrap();
+        prune_backups(&d, 2);
+        let mut left: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        left.sort();
+        // The oldest (5) and the newest (9) of each kind.
+        assert_eq!(left, ["chat.db.before-import-5", "chat.db.before-import-9", "chat.key", "chat.key.before-import-5", "chat.key.before-import-9"]);
+        let _ = std::fs::remove_dir_all(d);
+    }
 
     #[test]
     fn export_then_import_moves_the_key_and_history() {
@@ -236,7 +316,7 @@ mod tests {
         apply_staged().unwrap().unwrap();
         assert_eq!(chat::Identity::load_or_create(&b.join("chat.key")).unwrap().public(), id.public());
         chat::store::check_db(&b.join("chat.db")).unwrap();
-        assert!(b.join("chat.key.before-import").exists());
+        assert!(std::fs::read_dir(&b).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with("chat.key.before-import-")));
         assert!(apply_staged().is_none());
         // Not a profile, and a damaged one, are refused.
         std::fs::write(base.join("x"), b"{}").unwrap();

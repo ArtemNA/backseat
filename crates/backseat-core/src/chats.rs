@@ -69,6 +69,11 @@ pub fn direct_pair() -> Option<String> {
     state().lock().unwrap().direct_pair.clone()
 }
 
+/// The direct connection ended: no pair until the next one proves its other side.
+pub(crate) fn clear_direct_pair() {
+    state().lock().unwrap().direct_pair = None;
+}
+
 fn state() -> &'static Mutex<State> {
     static S: OnceLock<Mutex<State>> = OnceLock::new();
     S.get_or_init(Default::default)

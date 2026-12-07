@@ -13,6 +13,20 @@ use gpui_kit::*;
 /// After this long with no answer, the waiting bar says they may need to update Backseat.
 const NO_ANSWER_SECS: u64 = 15;
 
+trait FilterBusy {
+    fn filter_busy(self) -> Result<(), String>;
+}
+
+impl FilterBusy for Result<(), String> {
+    /// "busy" (a step of ours already runs) counts as nothing to report.
+    fn filter_busy(self) -> Result<(), String> {
+        match self {
+            Err(e) if e == "busy" => Ok(()),
+            r => r,
+        }
+    }
+}
+
 impl Shell {
     /// The bar at the top while an invite waits (ours or theirs), or one is being made.
     pub fn dm_direct_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -79,7 +93,8 @@ impl Shell {
     fn dm_direct_run(&mut self, f: impl FnOnce() -> Result<(), String> + Send + 'static, cx: &mut Context<Self>) {
         let task = cx.background_executor().spawn(async move { f() });
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
-            if let Err(e) = task.await {
+            // A second click while the first one's step runs ("busy"): nothing to say.
+            if let Err(e) = task.await.filter_busy() {
                 let _ = this.update(cx, |s, cx| {
                     s.error = Some(tf("dmd.failed_now", &[("e", &e)]).to_string());
                     s.error_since = Some(std::time::Instant::now());

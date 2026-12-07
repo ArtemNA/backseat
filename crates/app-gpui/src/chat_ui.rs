@@ -933,7 +933,8 @@ impl Shell {
             self.chat.placeholder = placeholder;
         }
         // A private chat with someone online here: a direct connection with them (0.5).
-        let direct_btn = (private && self.dm_direct_target().is_some() && backseat_core::dm_direct::view().outgoing.is_none()).then(|| {
+        let dv = backseat_core::dm_direct::view();
+        let direct_btn = (private && self.dm_direct_target().is_some() && dv.outgoing.is_none() && !dv.making).then(|| {
             div().mx_4().mb_1().flex().child(
                 gpui_kit::component::button::Button::new("dm-direct")
                     .cursor_pointer()

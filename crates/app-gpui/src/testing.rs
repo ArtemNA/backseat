@@ -480,7 +480,7 @@ pub fn test_watch_ui(window: &mut Window, cx: &mut Context<Shell>) {
 /// STREAMER_APP_TEST_DM_DIRECT: a direct connection from a private chat, as clicked:
 /// "invite:<name>@<s>" opens the private chat with <name> <s> s after start and presses its
 /// "Direct connection"; "accept" presses "Accept" on the first invite that shows (after 2 s);
-/// "decline" presses "Decline"; ",leave@<s>" (after either) leaves the direct connection <s> s
+/// "decline" presses "Decline"; "invite:<name>@<s>+accept" both; ",leave@<s>" (after either) leaves the direct connection <s> s
 /// after it connected. Each second, when it changed: "test: dmd direct <state> room <room>
 /// background [..] out <name|-> in <n> bar <bool> button <bool> peers [name:away:direct ...]".
 pub fn test_dm_direct(window: &mut Window, cx: &mut Context<Shell>) {
@@ -490,6 +490,12 @@ pub fn test_dm_direct(window: &mut Window, cx: &mut Context<Shell>) {
     if let Some((a, b)) = spec.split_once(",leave@") {
         step = a.to_string();
         leave_after = b.parse().ok();
+    }
+    // "invite:<name>@<s>+accept": invites and also accepts an invite that comes (crossed).
+    let mut accepts = step == "accept";
+    if let Some(a) = step.strip_suffix("+accept") {
+        step = a.to_string();
+        accepts = true;
     }
     cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
         let ex = cx.background_executor().clone();
@@ -529,7 +535,7 @@ pub fn test_dm_direct(window: &mut Window, cx: &mut Context<Shell>) {
                 }
                 if !answered && seen_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(2)) {
                     if let Some((id, ..)) = v.incoming.first().cloned() {
-                        if step == "accept" {
+                        if accepts {
                             eprintln!("test: dmd pressing Accept");
                             s.dm_direct_accept(id, cx);
                             answered = true;

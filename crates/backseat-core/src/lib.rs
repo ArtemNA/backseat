@@ -343,6 +343,10 @@ pub fn leave_for_good(app: &App, wait: std::time::Duration) {
     if s.is_none() && key.is_none() && direct.is_none() {
         return;
     }
+    // The direct connection's pair goes with it.
+    if direct.is_some() {
+        chats::clear_direct_pair();
+    }
     leave_off_thread(key.clone().as_deref(), move || {
         if let Some(s) = s {
             s.leave_and_wait(wait);
@@ -1376,6 +1380,15 @@ fn install_direct(app: &Arc<App>, control: Arc<media::direct::Control>, name: &s
 /// background (kept connected, unlike the pasted-text way, which leaves it) and opens again
 /// when the connection ends. A direct connection before ends.
 pub(crate) fn go_direct(app: &Arc<App>, control: Arc<media::direct::Control>, name: &str, other: &str, inviter: bool) -> Result<(), String> {
+    // One at a time, and never over one running (an accept and an answer to our invite could
+    // both get here: the second tore the first down and lost the room, review round 2).
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    // STREAMER_DEBUG_DIRECT_OVER: not refused (the spoiled variant).
+    if app.direct.lock().unwrap().is_some() && std::env::var_os("STREAMER_DEBUG_DIRECT_OVER").is_none() {
+        std::thread::spawn(move || control.close());
+        return Err("already in a direct connection".into());
+    }
     // STREAMER_DEBUG_DIRECT_LEAVES_ROOM: the room is left, as the pasted-text way does (the
     // spoiled variant).
     let back = if std::env::var_os("STREAMER_DEBUG_DIRECT_LEAVES_ROOM").is_some() {
@@ -1388,7 +1401,22 @@ pub(crate) fn go_direct(app: &Arc<App>, control: Arc<media::direct::Control>, na
     };
     *app.direct_return.lock().unwrap() = back;
     *app.direct.lock().unwrap() = Some((control.clone(), name.to_string()));
-    install_direct(app, control, name, other, inviter)
+    // STREAMER_DEBUG_DIRECT_INSTALL_FAILS: the session is not made (tests of this path).
+    let made = if std::env::var_os("STREAMER_DEBUG_DIRECT_INSTALL_FAILS").is_some() { Err("test: no session".to_string()) } else { install_direct(app, control, name, other, inviter) };
+    // STREAMER_DEBUG_DIRECT_FAIL_KEEPS: nothing cleaned up, as at first (the spoiled variant).
+    if let (Err(e), true) = (&made, std::env::var_os("STREAMER_DEBUG_DIRECT_FAIL_KEEPS").is_some()) {
+        return Err(e.clone());
+    }
+    if let Err(e) = made {
+        // Not connected after all: nothing left half made (every later invite was refused as
+        // "busy", review 2026-12-07); the room before it opens again.
+        if let Some((c, _)) = app.direct.lock().unwrap().take() {
+            std::thread::spawn(move || c.close());
+        }
+        direct_come_back(app);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// The direct connection from a private chat ended (either side): the room open before it
@@ -3068,18 +3096,25 @@ pub fn start(on_message: impl Fn(&Arc<App>, String) + Send + Sync + 'static) -> 
                 }
                 // Started again by the app itself (after a profile import): it is quitting,
                 // so wait for its pipe instead of handing it this start.
-                if std::env::args().skip(1).any(|a| a == profile::RESTART_ARG) {
-                    let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
-                    loop {
-                        if let Some(c) = media::instance::claim() {
-                            break Some(c);
-                        }
-                        if std::time::Instant::now() > until {
-                            return None;
-                        }
+                let restart = std::env::args().skip(1).any(|a| a == profile::RESTART_ARG);
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                let mut got = None;
+                while restart && got.is_none() && std::time::Instant::now() < until {
+                    got = media::instance::claim();
+                    if got.is_none() {
                         std::thread::sleep(std::time::Duration::from_millis(200));
                     }
+                }
+                if got.is_some() {
+                    got
                 } else {
+                    // Not let go of in 30 s (the app before still quitting): nothing is handed to
+                    // it (a "show" brought its hidden window back mid-quit, review round 2); this
+                    // start ends, the import waits for the next one.
+                    if restart {
+                        eprintln!("profile: the app before did not quit in 30 s; the import waits for the next start");
+                        return None;
+                    }
                     if media::instance::send_to_running(&link_arg().unwrap_or_else(|| "show".into())) {
                         return None;
                     }
