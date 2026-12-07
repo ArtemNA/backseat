@@ -91,6 +91,12 @@ fn changed() {
     crate::chats::bump();
 }
 
+/// The direct connection ended: the one we accepted is let go (its stopped pipeline kept
+/// in memory until the next accept, review round 5).
+pub(crate) fn forget_accepted() {
+    st().lock().unwrap().accepted = None;
+}
+
 /// What the UI shows now (old invites left out). Cheap: only reads.
 pub fn view() -> View {
     let s = st().lock().unwrap();
@@ -324,7 +330,10 @@ pub(crate) fn on_step(room: &str, key: &str, name: &str, what: &str, id: &str, t
                     crate::chats::send_direct(room, key, "decline", id, "crossed");
                     return;
                 }
+                // Ours goes, and they are told: their card for it goes too (the two sides can
+                // judge the margin apart by the network's delay, review round 5).
                 let o = s.out.take().unwrap();
+                crate::chats::send_direct(&o.room, &o.key, "cancel", &o.id, "");
                 close_later(o.control);
             }
             // Sent again by the same person: the card is replaced, the sound plays once.
@@ -352,7 +361,8 @@ pub(crate) fn on_step(room: &str, key: &str, name: &str, what: &str, id: &str, t
                 let r = o.control.accept(&text).and_then(|other| crate::go_direct(&app, o.control.clone(), &o.my_name, &other, true));
                 // Not going on: they are told, not left waiting for a connection (review round 3).
                 if r.is_err() {
-                    crate::chats::send_direct(&o.room, &o.key, "cancel", &o.id, "busy");
+                    let why = if r.as_ref().err().is_some_and(|e| e.contains("already in a direct connection")) { "busy" } else { "failed" };
+                    crate::chats::send_direct(&o.room, &o.key, "cancel", &o.id, why);
                 }
                 match r {
                     Ok(()) => {
@@ -399,10 +409,13 @@ pub(crate) fn on_step(room: &str, key: &str, name: &str, what: &str, id: &str, t
             // room coming back; one not made yet fails to start and comes back the same way
             // (`go_direct`). Nothing else is touched (review round 4: a leave from here raced
             // the session being made and lost the room).
+            if ours.as_ref().is_some_and(|c| !c.was_open()) {
+                eprintln!("direct: {name} did not go on");
+            }
             // STREAMER_DEBUG_NO_CANCEL_CLOSE: not closed (the spoiled variant).
             if let Some(c) = ours.filter(|c| !c.was_open()).filter(|_| std::env::var_os("STREAMER_DEBUG_NO_CANCEL_CLOSE").is_none()) {
-                eprintln!("direct: {name} did not go on; ours closes");
-                st().lock().unwrap().news = Some((if text == "busy" { "busy" } else { "taken_back" }.into(), name.to_string()));
+                eprintln!("direct: ours closes");
+                st().lock().unwrap().news = Some((match text { "busy" => "busy", "failed" => "failed:their side did not start", _ => "taken_back" }.into(), name.to_string()));
                 close_later(c);
             }
         }

@@ -429,7 +429,9 @@ impl Control {
     pub fn on_close(&self, f: impl Fn() + Send + Sync + 'static) {
         let f: Arc<dyn Fn() + Send + Sync> = Arc::new(f);
         *self.on_close.lock().unwrap() = Some(f.clone());
-        if self.closed.load(Ordering::SeqCst) {
+        // STREAMER_DEBUG_ON_CLOSE_NOT_AT_ONCE: not run when set after the close, as before
+        // (the spoiled variant).
+        if self.closed.load(Ordering::SeqCst) && std::env::var_os("STREAMER_DEBUG_ON_CLOSE_NOT_AT_ONCE").is_none() {
             f();
         }
     }

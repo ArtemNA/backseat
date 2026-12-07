@@ -346,6 +346,7 @@ pub fn leave_for_good(app: &App, wait: std::time::Duration) {
     // The direct connection's pair goes with it.
     if direct.is_some() {
         chats::clear_direct_pair();
+        dm_direct::forget_accepted();
     }
     leave_off_thread(key.clone().as_deref(), move || {
         if let Some(s) = s {
@@ -1401,6 +1402,11 @@ pub(crate) fn go_direct(app: &Arc<App>, control: Arc<media::direct::Control>, na
     };
     *app.direct_return.lock().unwrap() = back;
     *app.direct.lock().unwrap() = Some((control.clone(), name.to_string()));
+    // STREAMER_DEBUG_DIRECT_SLOW_INSTALL=<ms>: the session is made that much later (tests: a
+    // "cancel" then comes before it exists).
+    if let Some(ms) = std::env::var("STREAMER_DEBUG_DIRECT_SLOW_INSTALL").ok().and_then(|v| v.parse::<u64>().ok()) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
     // STREAMER_DEBUG_DIRECT_INSTALL_FAILS: the session is not made (tests of this path).
     let made = if std::env::var_os("STREAMER_DEBUG_DIRECT_INSTALL_FAILS").is_some() { Err("test: no session".to_string()) } else { install_direct(app, control, name, other, inviter) };
     // STREAMER_DEBUG_DIRECT_FAIL_KEEPS: nothing cleaned up, as at first (the spoiled variant).
