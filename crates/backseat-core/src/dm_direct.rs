@@ -270,15 +270,21 @@ pub fn accept(id: &str) -> Result<(), String> {
             return Err(e);
         }
     };
-    // Taken back by them meanwhile: no answer to it (it waited for a connection that never
-    // came, review round 3); ours to anyone then stays (review round 4).
-    if !st().lock().unwrap().inc.iter().any(|x| x.id == i.id) {
-        close_later(control);
-        return Err("they took the invite back".into());
-    }
-    // Ours to anyone is taken back now that the answer is made (a failure above keeps it,
-    // review round 3): an answer to it from here on is not taken.
-    let out = st().lock().unwrap().out.take();
+    // In one step (review round 6: their cancel between two looks found neither): the card
+    // still there (taken back by them meanwhile: no answer to it, review round 3; ours to anyone
+    // then stays, round 4), marked as accepted before the answer goes (their "cancel" may come
+    // back at once, round 4), and ours to anyone taken back now that the answer is made (a
+    // failure above keeps it, round 3; an answer to it from here on is not taken).
+    let out = {
+        let mut s = st().lock().unwrap();
+        if !s.inc.iter().any(|x| x.id == i.id) {
+            drop(s);
+            close_later(control);
+            return Err("they took the invite back".into());
+        }
+        s.accepted = Some((i.id.clone(), i.key.clone(), control.clone()));
+        s.out.take()
+    };
     if let Some(o) = out {
         crate::chats::send_direct(&o.room, &o.key, "cancel", &o.id, "");
         close_later(o.control);
@@ -287,11 +293,10 @@ pub fn accept(id: &str) -> Result<(), String> {
     // A direct connection that began meanwhile (an answer to ours that came while this one was
     // made, or a pasted text): this one does not go on (it tore the other down, review round 2).
     if app.direct.lock().unwrap().is_some() {
+        st().lock().unwrap().accepted = None;
         close_later(control);
         return Err("already in a direct connection".into());
     }
-    // Marked before the answer goes: their "cancel" may come back at once (review round 4).
-    st().lock().unwrap().accepted = Some((i.id.clone(), i.key.clone(), control.clone()));
     if !crate::chats::send_direct(&i.room, &i.key, "answer", &i.id, &answer) {
         st().lock().unwrap().accepted = None;
         close_later(control);
@@ -304,7 +309,8 @@ pub fn accept(id: &str) -> Result<(), String> {
     }
     eprintln!("direct: accepted {}'s invite", i.name);
     changed();
-    crate::go_direct(&app, control, &my_name, &other, false)
+    // Not started (it closed the connection): nothing of it kept (review round 6).
+    crate::go_direct(&app, control, &my_name, &other, false).inspect_err(|_| forget_accepted())
 }
 
 /// A step from a member (`chats` hands it over, out of its lock).
@@ -319,6 +325,8 @@ pub(crate) fn on_step(room: &str, key: &str, name: &str, what: &str, id: &str, t
             }
             let mine = crate::chats::my_key().unwrap_or_default();
             let mut s = st().lock().unwrap();
+            // Ours dropped in a crossing: taken back once the lock is let go (review round 6).
+            let mut dropped = None;
             // Both invited each other: the lower key's invite stands, the other goes.
             if s.out.as_ref().is_some_and(|o| o.key == key) {
                 // Ours stands only while it can still be accepted there (review round 4).
@@ -332,15 +340,17 @@ pub(crate) fn on_step(room: &str, key: &str, name: &str, what: &str, id: &str, t
                 }
                 // Ours goes, and they are told: their card for it goes too (the two sides can
                 // judge the margin apart by the network's delay, review round 5).
-                let o = s.out.take().unwrap();
-                crate::chats::send_direct(&o.room, &o.key, "cancel", &o.id, "");
-                close_later(o.control);
+                dropped = s.out.take();
             }
             // Sent again by the same person: the card is replaced, the sound plays once.
             let again = s.inc.iter().any(|i| i.key == key);
             s.inc.retain(|i| i.key != key);
             s.inc.push(Incoming { id: id.into(), room: room.into(), key: key.into(), name: name.into(), text: text.into(), since: Instant::now() });
             drop(s);
+            if let Some(o) = dropped {
+                crate::chats::send_direct(&o.room, &o.key, "cancel", &o.id, "");
+                close_later(o.control);
+            }
             eprintln!("direct: {name} invites us from a private chat");
             if !again {
                 media::sounds::play(media::sounds::Cue::Message);
@@ -415,7 +425,7 @@ pub(crate) fn on_step(room: &str, key: &str, name: &str, what: &str, id: &str, t
             // STREAMER_DEBUG_NO_CANCEL_CLOSE: not closed (the spoiled variant).
             if let Some(c) = ours.filter(|c| !c.was_open()).filter(|_| std::env::var_os("STREAMER_DEBUG_NO_CANCEL_CLOSE").is_none()) {
                 eprintln!("direct: ours closes");
-                st().lock().unwrap().news = Some((match text { "busy" => "busy", "failed" => "failed:their side did not start", _ => "taken_back" }.into(), name.to_string()));
+                st().lock().unwrap().news = Some((match text { "busy" => "busy", "failed" => "their_failed", _ => "taken_back" }.into(), name.to_string()));
                 close_later(c);
             }
         }

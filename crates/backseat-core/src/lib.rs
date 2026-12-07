@@ -1419,6 +1419,7 @@ pub(crate) fn go_direct(app: &Arc<App>, control: Arc<media::direct::Control>, na
         if let Some((c, _)) = app.direct.lock().unwrap().take() {
             std::thread::spawn(move || c.close());
         }
+        dm_direct::forget_accepted();
         direct_come_back(app);
         return Err(e);
     }

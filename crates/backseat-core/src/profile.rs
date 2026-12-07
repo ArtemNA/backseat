@@ -176,7 +176,19 @@ fn apply(dir: &Path, key_new: &Path) -> Result<(), String> {
     // after a wrong one) never overwrites the first backup.
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let backup = |name: &str| dir.join(format!("{name}.before-import-{stamp}"));
-    // The store first (it may still be held by the app that is quitting): moved aside whole.
+    // Before anything changes: the old key kept and the new one written aside, or nothing
+    // changes (a full disk lost the old person for good, review round 6); the import waits for
+    // the next start. Whole or nothing: a crash midway never leaves an empty key.
+    let key = dir.join("chat.key");
+    if key.exists() {
+        std::fs::copy(&key, backup("chat.key")).map_err(|e| format!("the old key could not be kept: {e}"))?;
+    }
+    let tmp = dir.join("chat.key.new");
+    if let Err(e) = std::fs::write(&tmp, key_text.trim()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    // The store next (it may still be held by the app that is quitting): moved aside whole.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     if db.exists() && (db_new.exists() || none) {
         let old = backup("chat.db");
@@ -202,14 +214,6 @@ fn apply(dir: &Path, key_new: &Path) -> Result<(), String> {
     if db_new.exists() {
         std::fs::rename(&db_new, &db).map_err(|e| e.to_string())?;
     }
-    let key = dir.join("chat.key");
-    if key.exists() {
-        let _ = std::fs::copy(&key, backup("chat.key"));
-    }
-    // Whole or nothing: a crash midway never leaves an empty key (a new person at the next
-    // start).
-    let tmp = dir.join("chat.key.new");
-    std::fs::write(&tmp, key_text.trim()).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &key).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(key_new);
     let _ = std::fs::remove_file(dir.join("chat.db.import-none"));
