@@ -932,11 +932,24 @@ impl Shell {
             self.chat.input.update(cx, |i, cx| i.set_placeholder(ph, window, cx));
             self.chat.placeholder = placeholder;
         }
+        // A private chat with someone online here: a direct connection with them (0.5).
+        let direct_btn = (private && self.dm_direct_target().is_some() && backseat_core::dm_direct::view().outgoing.is_none()).then(|| {
+            div().mx_4().mb_1().flex().child(
+                gpui_kit::component::button::Button::new("dm-direct")
+                    .cursor_pointer()
+                    .small()
+                    .icon(Icon::default().path("icons/zap.svg"))
+                    .label(t("dmd.button"))
+                    .tooltip(t("dmd.button_tip"))
+                    .on_click(cx.listener(|s, _, _, cx| s.dm_direct_invite(cx))),
+            )
+        });
         let p = &self.chat;
         div()
             .flex_none()
             .flex()
             .flex_col()
+            .children(direct_btn)
             .when_some(notice, |d, n| d.child(div().mx_4().mb_1().px_3().py_1p5().rounded_md().bg(rgb(0x3a3220)).text_xs().text_color(rgb(0xf0d48a)).child(n)))
             .when(p.preparing > 0, |d| d.child(div().mx_4().mb_1().text_xs().text_color(rgb(color::muted())).child(tf("chat.preparing", &[("n", &p.preparing)]))))
             .when(!p.pending.is_empty(), |d| {

@@ -207,6 +207,7 @@ fn start_ticker() {
         .name("chat-tick".into())
         .spawn(|| loop {
             std::thread::sleep(std::time::Duration::from_secs(5));
+            crate::dm_direct::prune();
             let engines: Vec<Arc<Engine>> = state().lock().unwrap().rooms.values().map(|r| r.engine.clone()).collect();
             for e in engines {
                 e.tick();
@@ -251,6 +252,7 @@ fn auto_download(engine: Weak<Engine>, file_id: String) {
 fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event) {
     // STREAMER_DEBUG_FILE_GEN_ALL: a file's progress rereads everything (the spoiled variant).
     let progress = matches!(e, Event::Upload { .. } | Event::File { .. }) && std::env::var_os("STREAMER_DEBUG_FILE_GEN_ALL").is_none();
+    let mut direct_step = None;
     let mut st = state().lock().unwrap();
     match e {
         Event::Message { msg, live } => {
@@ -308,9 +310,14 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
         Event::Upload { file_id, peer, sent, size } => {
             st.uploads.entry(file_id).or_default().insert(peer, (sent, size));
         }
+        Event::Direct { key, name, what, id, text, .. } => direct_step = Some((key, name, what, id, text)),
         Event::Delivered { .. } | Event::PeerGone { .. } | Event::File { .. } => {}
     }
     drop(st);
+    // A direct connection's step from a private chat: handled out of the chat's lock.
+    if let Some((key, name, what, id, text)) = direct_step {
+        crate::dm_direct::on_step(room, &key, &name, &what, &id, &text);
+    }
     if progress {
         FILE_GEN.fetch_add(1, Ordering::SeqCst);
     } else {
@@ -326,6 +333,26 @@ fn engine(room: &str) -> Option<(Arc<Engine>, bool)> {
     let st = state().lock().unwrap();
     let r = st.rooms.get(room)?;
     Some((r.engine.clone(), r.session.upgrade().is_some()))
+}
+
+/// Sends a direct connection's step to `key` over room `room`'s chat links (`dm_direct`).
+pub(crate) fn send_direct(room: &str, key: &str, what: &str, id: &str, text: &str) -> bool {
+    engine(room).filter(|(_, alive)| *alive).is_some_and(|(e, _)| e.send_direct(key, what, id, text))
+}
+
+/// The UI draws the chat again (`chat_gen`).
+pub(crate) fn bump() {
+    GEN.fetch_add(1, Ordering::SeqCst);
+}
+
+/// The last name seen for a key.
+pub fn name_of(key: &str) -> Option<String> {
+    state().lock().unwrap().names.get(key).cloned()
+}
+
+/// Our name in room `room`'s chat.
+pub(crate) fn my_name_in(room: &str) -> Option<String> {
+    engine(room).map(|(e, _)| e.my_name())
 }
 
 #[derive(Clone, Debug, PartialEq)]

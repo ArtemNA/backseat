@@ -477,6 +477,104 @@ pub fn test_watch_ui(window: &mut Window, cx: &mut Context<Shell>) {
 /// STREAMER_APP_TEST_THEATER_DM: once watching, a private chat with the streamer opened, then
 /// theater on 1 s later (its chat must go back to the room's); 35 s later the private chat
 /// opened again in theater: "test: theater dm kept <bool>" 2 s after (it must stay).
+/// STREAMER_APP_TEST_DM_DIRECT: a direct connection from a private chat, as clicked:
+/// "invite:<name>@<s>" opens the private chat with <name> <s> s after start and presses its
+/// "Direct connection"; "accept" presses "Accept" on the first invite that shows (after 2 s);
+/// "decline" presses "Decline"; ",leave@<s>" (after either) leaves the direct connection <s> s
+/// after it connected. Each second, when it changed: "test: dmd direct <state> room <room>
+/// background [..] out <name|-> in <n> bar <bool> button <bool> peers [name:away:direct ...]".
+pub fn test_dm_direct(window: &mut Window, cx: &mut Context<Shell>) {
+    let Ok(spec) = std::env::var("STREAMER_APP_TEST_DM_DIRECT") else { return };
+    let mut leave_after: Option<u64> = None;
+    let mut step = spec.clone();
+    if let Some((a, b)) = spec.split_once(",leave@") {
+        step = a.to_string();
+        leave_after = b.parse().ok();
+    }
+    cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
+        let ex = cx.background_executor().clone();
+        let start = std::time::Instant::now();
+        let (mut invited, mut answered, mut left) = (false, false, false);
+        let mut connected_at: Option<std::time::Instant> = None;
+        let mut seen_at: Option<std::time::Instant> = None;
+        let mut last = String::new();
+        for _ in 0..600 {
+            ex.timer(Duration::from_millis(250)).await;
+            let r = this.update_in(cx, |s, window, cx| {
+                let v = core::dm_direct::view();
+                if let Some(x) = step.strip_prefix("invite:") {
+                    let (name, at) = x.split_once('@').unwrap_or((x, "10"));
+                    let at: u64 = at.parse().unwrap_or(10);
+                    // The person's private chat 6 s before, then its button at <s> once that chat
+                    // is the one on screen.
+                    if !invited && start.elapsed().as_secs() >= at.saturating_sub(6) {
+                        let target = s.dm_direct_target();
+                        let theirs = target.as_ref().is_some_and(|(_, k)| core::chats::name_of(k).as_deref() == Some(name));
+                        if theirs && start.elapsed().as_secs() >= at {
+                            eprintln!("test: dmd pressing Direct connection");
+                            s.dm_direct_invite(cx);
+                            invited = true;
+                        } else if !theirs {
+                            if let Some(id) = s.snap.peers.iter().find(|p| p.name == name && !p.me).map(|p| p.id) {
+                                s.message_person(id, window, cx);
+                            }
+                        }
+                    }
+                }
+                // An invite on the bar 2 s (as a person reads it) before Accept or Decline.
+                if v.incoming.is_empty() {
+                    seen_at = None;
+                } else {
+                    seen_at.get_or_insert_with(std::time::Instant::now);
+                }
+                if !answered && seen_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(2)) {
+                    if let Some((id, ..)) = v.incoming.first().cloned() {
+                        if step == "accept" {
+                            eprintln!("test: dmd pressing Accept");
+                            s.dm_direct_accept(id, cx);
+                            answered = true;
+                        } else if step == "decline" {
+                            eprintln!("test: dmd pressing Decline");
+                            core::dm_direct::decline(&id);
+                            answered = true;
+                        }
+                    }
+                }
+                if s.snap.direct == Some("connected") {
+                    connected_at.get_or_insert_with(std::time::Instant::now);
+                }
+                if let (Some(after), Some(t), false) = (leave_after, connected_at, left) {
+                    if t.elapsed().as_secs() >= after {
+                        eprintln!("test: dmd leaving the direct connection");
+                        core::leave(&s.core);
+                        left = true;
+                    }
+                }
+                let peers: Vec<String> = s.snap.peers.iter().filter(|p| !p.me).map(|p| format!("{}:{}:{}", p.name, p.away, p.direct)).collect();
+                let line = format!(
+                    "direct {} room {} background [{}] out {} in {} bar {} button {} peers [{}]",
+                    s.snap.direct.unwrap_or("-"),
+                    if s.snap.connected { s.snap.room.as_str() } else { "-" },
+                    s.snap.background.join(" "),
+                    v.outgoing.as_ref().map_or("-".to_string(), |o| o.1.clone()),
+                    v.incoming.len(),
+                    s.dm_direct_bar(cx).is_some(),
+                    s.dm_direct_target().is_some(),
+                    peers.join(" ")
+                );
+                if line != last {
+                    eprintln!("test: dmd {line}");
+                    last = line;
+                }
+            });
+            if r.is_err() {
+                return;
+            }
+        }
+    })
+    .detach();
+}
+
 pub fn test_theater_dm(window: &mut Window, cx: &mut Context<Shell>) {
     if std::env::var_os("STREAMER_APP_TEST_THEATER_DM").is_none() {
         return;

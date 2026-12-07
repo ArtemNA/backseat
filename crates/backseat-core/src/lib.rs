@@ -7,6 +7,7 @@ pub mod api;
 pub mod chats;
 pub mod games;
 pub mod profile;
+pub mod dm_direct;
 mod preview;
 pub mod sampler;
 pub mod update;
@@ -76,6 +77,9 @@ pub struct App {
     rejoin_key: Mutex<Option<String>>,
     /// The app is quitting: no room joins in the background any more.
     quitting: std::sync::atomic::AtomicBool,
+    /// A direct connection made from a private chat: the room open before it (its place's
+    /// key), kept in the background meanwhile and opened again when it ends.
+    direct_return: Mutex<Option<String>>,
 }
 
 /// A saved room to keep connected (`keep_rooms`).
@@ -374,6 +378,8 @@ pub struct PeerView {
     pub watching: bool,
     /// Connected here, with another room open ("in another room").
     pub away: bool,
+    /// In a direct connection, this room kept in the background ("in a direct connection").
+    pub direct: bool,
     /// The game they play (they share it in this room); ours for us, if shared here.
     pub game: Option<String>,
 }
@@ -1203,9 +1209,15 @@ fn mark_away(app: &App) {
     if let Some(s) = &open {
         s.set_away(false);
     }
+    // In a direct connection: the rooms in the background say so ("in a direct connection").
+    let direct = app.direct.lock().unwrap().is_some();
+    if let Some(s) = &open {
+        s.set_in_direct(false);
+    }
     let bg: Vec<Arc<Session>> = app.background.lock().unwrap().iter().map(|(_, s)| s.clone()).collect();
     for s in bg {
         s.set_away(!s.busy());
+        s.set_in_direct(direct);
     }
 }
 
@@ -1298,12 +1310,13 @@ fn snapshot_with(app: &App, take: bool) -> Snapshot {
     };
     let watching: Vec<u64> = s.watching().iter().map(|w| w.streamer).collect();
     let away = s.away_peers();
+    let in_direct = s.direct_peers();
     let games = s.game_peers();
     let mine = game.as_ref().filter(|g| g.shared).map(|g| g.name.clone());
     let peers = s
         .peers()
         .into_iter()
-        .map(|p| PeerView { me: p.id == s.id, watching: watching.contains(&p.id), away: away.contains(&p.id), game: if p.id == s.id { mine.clone() } else { games.get(&p.id).cloned() }, id: p.id, name: p.name, streaming: p.streaming })
+        .map(|p| PeerView { me: p.id == s.id, watching: watching.contains(&p.id), away: away.contains(&p.id), direct: in_direct.contains(&p.id), game: if p.id == s.id { mine.clone() } else { games.get(&p.id).cloned() }, id: p.id, name: p.name, streaming: p.streaming })
         .collect();
     Snapshot {
         connected: true,
@@ -1349,6 +1362,7 @@ fn install_direct(app: &Arc<App>, control: Arc<media::direct::Control>, name: &s
                     // Never connected: no direct way, and no hole through the NATs either.
                     a.notify(if c.punch_failed() && !c.was_open() { "direct_punch_failed" } else { "direct_ended" }.into());
                     leave_for_good(&a, std::time::Duration::from_millis(100));
+                    direct_come_back(&a);
                     break;
                 }
                 _ => {}
@@ -1356,6 +1370,40 @@ fn install_direct(app: &Arc<App>, control: Arc<media::direct::Control>, name: &s
         }
     });
     Ok(())
+}
+
+/// A direct connection from a private chat (`dm_direct`) starts: the open room steps into the
+/// background (kept connected, unlike the pasted-text way, which leaves it) and opens again
+/// when the connection ends. A direct connection before ends.
+pub(crate) fn go_direct(app: &Arc<App>, control: Arc<media::direct::Control>, name: &str, other: &str, inviter: bool) -> Result<(), String> {
+    // STREAMER_DEBUG_DIRECT_LEAVES_ROOM: the room is left, as the pasted-text way does (the
+    // spoiled variant).
+    let back = if std::env::var_os("STREAMER_DEBUG_DIRECT_LEAVES_ROOM").is_some() {
+        leave_for_good(app, std::time::Duration::from_millis(300));
+        None
+    } else {
+        let back = app.joined.lock().unwrap().clone();
+        step_away(app);
+        back
+    };
+    *app.direct_return.lock().unwrap() = back;
+    *app.direct.lock().unwrap() = Some((control.clone(), name.to_string()));
+    install_direct(app, control, name, other, inviter)
+}
+
+/// The direct connection from a private chat ended (either side): the room open before it
+/// opens again, as it is in the background. Not when another room was opened meanwhile.
+fn direct_come_back(app: &App) {
+    let Some(key) = app.direct_return.lock().unwrap().take() else { return };
+    if app.session.lock().unwrap().is_some() {
+        return;
+    }
+    // The key is "server|room|name".
+    let room = key.split('|').nth(1).unwrap_or_default().to_string();
+    match open_kept(app, &key, std::time::Instant::now(), &room) {
+        Some(_) => eprintln!("direct: back to {room}"),
+        None => eprintln!("direct: {room} is not kept any more; not opened again"),
+    }
 }
 
 /// Direct connection (beta), the inviting side: our invite text. Blocks up to ~8 s.
@@ -1885,7 +1933,7 @@ fn do_connect_unless(app: &Arc<App>, server: &str, room: &str, name: &str, title
 
 /// The room of place `key` if it is open already, or kept in the background (then it opens
 /// again as it is: no new join). None: it has to be joined.
-fn open_kept(app: &Arc<App>, key: &str, t_join: std::time::Instant, room: &str) -> Option<Result<(), String>> {
+fn open_kept(app: &App, key: &str, t_join: std::time::Instant, room: &str) -> Option<Result<(), String>> {
     let same = app.joined.lock().unwrap().as_deref() == Some(key);
     if same && app.session.lock().unwrap().is_some() {
         return Some(Ok(()));
@@ -2141,6 +2189,8 @@ fn set_videos_hidden(s: &Session, hidden: bool) {
 /// STREAMER_DEBUG_LEAVE_ON_SWITCH: every room is left, as before.
 fn step_away(app: &App) {
     if app.direct.lock().unwrap().is_some() || std::env::var_os("STREAMER_DEBUG_LEAVE_ON_SWITCH").is_some() {
+        // Another room opened over a direct connection: not the room before it, then.
+        app.direct_return.lock().unwrap().take();
         leave_for_good(app, std::time::Duration::from_millis(300));
         return;
     }
@@ -2258,7 +2308,12 @@ pub fn leave(app: &App) {
         let _open = app.session.lock().unwrap();
         (app.joined.lock().unwrap().clone(), app.rejoin_key.lock().unwrap().clone())
     };
+    let was_direct = app.direct.lock().unwrap().is_some();
     leave_for_good(app, std::time::Duration::from_millis(300));
+    // Leaving a direct connection made from a private chat: back to the room before it.
+    if was_direct {
+        direct_come_back(app);
+    }
     // The room being joined again only when no room is open: with one open, the Leave is
     // that room's (a kept room whose connection broke is not left by it).
     if let Some(k) = key.or(rejoining) {
@@ -3049,6 +3104,7 @@ pub fn start(on_message: impl Fn(&Arc<App>, String) + Send + Sync + 'static) -> 
         None => {}
     }
     let app = Arc::new(App::default());
+    dm_direct::set_app(&app);
     // STREAMER_DEBUG_NO_TRAY: closing quits (the spoiled variant for the tray gate).
     app.close_to_tray.store(std::env::var_os("STREAMER_DEBUG_NO_TRAY").is_none(), std::sync::atomic::Ordering::SeqCst);
     *app.link.lock().unwrap() = link_arg();

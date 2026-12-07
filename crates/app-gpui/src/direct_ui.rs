@@ -1,0 +1,104 @@
+//! A direct connection from a private chat (0.5, `core::dm_direct`): the bar at the top with
+//! invites to us (Accept / Decline) and ours waiting (Cancel), and what the private chat's
+//! button does. The work (making the texts, connecting) runs off the UI thread.
+
+use crate::i18n::{t, tf};
+use crate::{color, row, Shell};
+use backseat_core as core;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+/// After this long with no answer, the waiting bar says they may need to update Backseat.
+const NO_ANSWER_SECS: u64 = 15;
+
+impl Shell {
+    /// The bar at the top while an invite waits (ours or theirs), or one is being made.
+    pub fn dm_direct_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let v = core::dm_direct::view();
+        if v.incoming.is_empty() && v.outgoing.is_none() && !v.making {
+            return None;
+        }
+        let line = |id: SharedString| row().id(id).px_4().py_2().gap_3().bg(rgb(0x27324a)).border_b_1().border_color(rgb(color::line())).child(div().flex_none().text_color(rgb(0x9db8ff)).child(Icon::default().path("icons/zap.svg")));
+        let mut col = div().flex_none().flex().flex_col();
+        for (i, (id, _, name, _, left)) in v.incoming.into_iter().enumerate() {
+            let (a, d) = (id.clone(), id.clone());
+            col = col.child(
+                line(SharedString::from(format!("dmd-in-{i}")))
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD).child(tf("dmd.invited", &[("name", &name)]))).child(div().text_xs().text_color(rgb(color::muted())).child(tf("dmd.invited_hint", &[("secs", &left)]))))
+                    .child(Button::new(("dmd-accept", i)).cursor_pointer().primary().small().label(t("dmd.accept")).disabled(v.making).on_click(cx.listener(move |s, _, _, cx| s.dm_direct_accept(a.clone(), cx))))
+                    .child(Button::new(("dmd-decline", i)).cursor_pointer().small().label(t("dmd.decline")).on_click(cx.listener(move |s, _, _, cx| {
+                        let d = d.clone();
+                        s.dm_direct_do(move || core::dm_direct::decline(&d), cx)
+                    }))),
+            );
+        }
+        if let Some((_, name, waited)) = v.outgoing {
+            col = col.child(
+                line("dmd-out".into())
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_color(rgb(color::bright())).child(tf("dmd.waiting", &[("name", &name)]))).when(waited >= NO_ANSWER_SECS, |d| d.child(div().text_xs().text_color(rgb(color::muted())).child(tf("dmd.no_answer", &[("name", &name)])))))
+                    .child(Button::new("dmd-cancel").cursor_pointer().small().label(t("dmd.cancel")).on_click(cx.listener(|s, _, _, cx| s.dm_direct_do(core::dm_direct::cancel, cx)))),
+            );
+        } else if v.making {
+            col = col.child(line("dmd-making".into()).child(div().flex_1().text_color(rgb(color::text())).child(t("dmd.making"))));
+        }
+        Some(col.into_any_element())
+    }
+
+    /// The private chat open now with someone online here: (room it goes through, their key).
+    pub(crate) fn dm_direct_target(&self) -> Option<(String, String)> {
+        if self.snap.direct.is_some() || !self.snap.connected {
+            return None;
+        }
+        let conv = self.chat.current();
+        let (a, b) = chat::dm_keys(&conv)?;
+        let me = core::chats::my_key()?;
+        let other = if a == me { b } else { a }.to_string();
+        let room = self.chat.via();
+        core::chats::chat_peers(&room).iter().any(|(_, k, _)| *k == other).then_some((room, other))
+    }
+
+    /// The private chat's "Direct connection": our invite goes (made off the UI thread).
+    pub(crate) fn dm_direct_invite(&mut self, cx: &mut Context<Self>) {
+        let Some((room, key)) = self.dm_direct_target() else { return };
+        self.dm_direct_run(move || core::dm_direct::invite(&room, &key), cx);
+    }
+
+    pub(crate) fn dm_direct_accept(&mut self, id: String, cx: &mut Context<Self>) {
+        self.dm_direct_run(move || core::dm_direct::accept(&id), cx);
+    }
+
+    /// A quick step (decline, cancel): off the UI thread too (it sends over a chat link).
+    fn dm_direct_do(&mut self, f: impl FnOnce() + Send + 'static, cx: &mut Context<Self>) {
+        cx.background_executor().spawn(async move { f() }).detach();
+        cx.notify();
+    }
+
+    /// A step that may fail: its error under the header.
+    fn dm_direct_run(&mut self, f: impl FnOnce() -> Result<(), String> + Send + 'static, cx: &mut Context<Self>) {
+        let task = cx.background_executor().spawn(async move { f() });
+        cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+            if let Err(e) = task.await {
+                let _ = this.update(cx, |s, cx| {
+                    s.error = Some(tf("dmd.failed_now", &[("e", &e)]).to_string());
+                    s.error_since = Some(std::time::Instant::now());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// What happened to an invite (declined, expired, busy, failed): said under the header.
+    pub(crate) fn dm_direct_news(&mut self) {
+        let Some((what, name)) = core::dm_direct::take_news() else { return };
+        let text = match what.split_once(':') {
+            Some(("failed", e)) => tf("dmd.failed", &[("name", &name), ("e", &e)]),
+            _ => tf(&format!("dmd.{what}"), &[("name", &name)]),
+        };
+        self.error = Some(text.to_string());
+        self.error_since = Some(std::time::Instant::now());
+    }
+}

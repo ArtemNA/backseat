@@ -1,0 +1,314 @@
+//! A direct connection asked for in a private chat (0.5). The invite and the answer texts of
+//! the direct connection (the same as pasted by hand) go over the room's chat link with that
+//! person (`chat::Engine::send_direct`), not through a messenger; the room stays connected in
+//! the background meanwhile (`go_direct`) and opens again when the connection ends.
+//!
+//! Steps (each a `Frame::Direct`): "invite" (with our invite text) → the other sees a card,
+//! "Accept" sends "answer" (their answer text) and connects; "decline"; "cancel" (the inviter
+//! took it back). An invite stands `INVITE_SECS`. Older versions ignore the frames: the
+//! inviter then hears nothing (the UI says they may need to update).
+
+use crate::App;
+use media::config::IceConfig;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
+
+/// How long an invite stands, seconds.
+pub const INVITE_SECS: u64 = 120;
+/// How long making an invite or an answer text may take (gathering the connection's ways).
+const MAKE: Duration = Duration::from_secs(8);
+
+struct Outgoing {
+    id: String,
+    room: String,
+    key: String,
+    name: String,
+    my_name: String,
+    control: Arc<media::direct::Control>,
+    since: Instant,
+}
+
+#[derive(Clone)]
+struct Incoming {
+    id: String,
+    room: String,
+    key: String,
+    name: String,
+    text: String,
+    since: Instant,
+}
+
+#[derive(Default)]
+struct State {
+    out: Option<Outgoing>,
+    inc: Vec<Incoming>,
+    /// An invite or an answer being made (seconds): one at a time.
+    making: bool,
+    /// What happened last, for the UI: "declined", "expired", "failed:<why>"; taken when read.
+    news: Option<(String, String)>,
+}
+
+/// What the UI shows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct View {
+    /// Our invite waiting: (their key, their name, seconds it has waited).
+    pub outgoing: Option<(String, String, u64)>,
+    /// An invite or an answer is being made.
+    pub making: bool,
+    /// Invites to us: (id, their key, their name, room, seconds left).
+    pub incoming: Vec<(String, String, String, String, u64)>,
+}
+
+fn st() -> &'static Mutex<State> {
+    static S: OnceLock<Mutex<State>> = OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+static APP: OnceLock<Weak<App>> = OnceLock::new();
+
+pub(crate) fn set_app(app: &Arc<App>) {
+    let _ = APP.set(Arc::downgrade(app));
+}
+
+fn app() -> Option<Arc<App>> {
+    APP.get()?.upgrade()
+}
+
+fn expired(since: Instant) -> bool {
+    since.elapsed() > Duration::from_secs(INVITE_SECS)
+}
+
+/// Closes a direct connection's control off the calling thread (its pipeline's teardown).
+fn close_later(c: Arc<media::direct::Control>) {
+    std::thread::spawn(move || c.close());
+}
+
+fn changed() {
+    crate::chats::bump();
+}
+
+/// What the UI shows now (old invites left out). Cheap: only reads.
+pub fn view() -> View {
+    let s = st().lock().unwrap();
+    View {
+        outgoing: s.out.as_ref().filter(|o| !expired(o.since)).map(|o| (o.key.clone(), o.name.clone(), o.since.elapsed().as_secs())),
+        making: s.making,
+        incoming: s.inc.iter().filter(|i| !expired(i.since)).map(|i| (i.id.clone(), i.key.clone(), i.name.clone(), i.room.clone(), INVITE_SECS.saturating_sub(i.since.elapsed().as_secs()))).collect(),
+    }
+}
+
+/// Old invites go: ours is taken back (the other side's card goes), theirs dropped. Run now
+/// and then off the UI thread (the chat's ticker).
+pub(crate) fn prune() {
+    let out = {
+        let mut s = st().lock().unwrap();
+        s.inc.retain(|i| !expired(i.since));
+        let o = s.out.take_if(|o| expired(o.since));
+        if let Some(o) = &o {
+            s.news = Some(("expired".into(), o.name.clone()));
+        }
+        o
+    };
+    if let Some(o) = out {
+        eprintln!("direct: our invite to {} expired", o.name);
+        crate::chats::send_direct(&o.room, &o.key, "cancel", &o.id, "");
+        close_later(o.control);
+        changed();
+    }
+}
+
+/// The last news ("declined", "expired", "failed:<why>"; the person's name), taken.
+pub fn take_news() -> Option<(String, String)> {
+    st().lock().unwrap().news.take()
+}
+
+/// One invite or answer made at a time: released when dropped.
+struct Making;
+impl Making {
+    fn take() -> Result<Self, String> {
+        let mut s = st().lock().unwrap();
+        if s.making {
+            return Err("busy".into());
+        }
+        s.making = true;
+        changed();
+        Ok(Making)
+    }
+}
+impl Drop for Making {
+    fn drop(&mut self) {
+        st().lock().unwrap().making = false;
+        changed();
+    }
+}
+
+/// Invites the member with key `key` (online in room `room`'s chat) to a direct connection.
+/// Blocks up to ~8 s (our invite text is made). Off the UI thread.
+pub fn invite(room: &str, key: &str) -> Result<(), String> {
+    let app = app().ok_or("no app")?;
+    if app.direct.lock().unwrap().is_some() {
+        return Err("already in a direct connection".into());
+    }
+    if st().lock().unwrap().out.is_some() {
+        return Err("an invite is waiting already".into());
+    }
+    let _making = Making::take()?;
+    let my_name = crate::chats::my_name_in(room).ok_or("no chat in this room")?;
+    let name = crate::chats::name_of(key).unwrap_or_else(|| key.chars().take(8).collect());
+    let control = media::direct::Control::new(&IceConfig::default())?;
+    let text = match control.invite(&my_name, MAKE) {
+        Ok(t) => t,
+        Err(e) => {
+            close_later(control);
+            return Err(e);
+        }
+    };
+    let id = chat::model::random_id();
+    if !crate::chats::send_direct(room, key, "invite", &id, &text) {
+        close_later(control);
+        return Err("offline".into());
+    }
+    eprintln!("direct: invited {name} from a private chat");
+    st().lock().unwrap().out = Some(Outgoing { id, room: room.into(), key: key.into(), name, my_name, control, since: Instant::now() });
+    changed();
+    Ok(())
+}
+
+/// Takes our waiting invite back.
+pub fn cancel() {
+    let Some(o) = st().lock().unwrap().out.take() else { return };
+    eprintln!("direct: our invite to {} taken back", o.name);
+    crate::chats::send_direct(&o.room, &o.key, "cancel", &o.id, "");
+    close_later(o.control);
+    changed();
+}
+
+/// Declines invite `id`.
+pub fn decline(id: &str) {
+    let i = {
+        let mut s = st().lock().unwrap();
+        let i = s.inc.iter().position(|i| i.id == id).map(|p| s.inc.remove(p));
+        i
+    };
+    if let Some(i) = i {
+        eprintln!("direct: declined {}'s invite", i.name);
+        crate::chats::send_direct(&i.room, &i.key, "decline", &i.id, "");
+        changed();
+    }
+}
+
+/// Accepts invite `id`: our answer goes back and the direct connection starts (the room into
+/// the background). Blocks up to ~8 s. Off the UI thread.
+pub fn accept(id: &str) -> Result<(), String> {
+    let app = app().ok_or("no app")?;
+    let i = {
+        let mut s = st().lock().unwrap();
+        s.inc.retain(|i| !expired(i.since));
+        s.inc.iter().find(|i| i.id == id).cloned().ok_or("the invite is gone")?
+    };
+    let _making = Making::take()?;
+    let my_name = crate::chats::my_name_in(&i.room).ok_or("no chat in this room")?;
+    let control = media::direct::Control::new(&IceConfig::default())?;
+    let (answer, other) = match control.answer(&i.text, &my_name, MAKE) {
+        Ok(x) => x,
+        Err(e) => {
+            close_later(control);
+            return Err(e);
+        }
+    };
+    if !crate::chats::send_direct(&i.room, &i.key, "answer", &i.id, &answer) {
+        close_later(control);
+        return Err("offline".into());
+    }
+    // Ours to anyone, and the other cards, go: one direct connection.
+    let (out, rest) = {
+        let mut s = st().lock().unwrap();
+        (s.out.take(), std::mem::take(&mut s.inc))
+    };
+    if let Some(o) = out {
+        crate::chats::send_direct(&o.room, &o.key, "cancel", &o.id, "");
+        close_later(o.control);
+    }
+    for r in rest.into_iter().filter(|r| r.id != i.id) {
+        crate::chats::send_direct(&r.room, &r.key, "decline", &r.id, "");
+    }
+    eprintln!("direct: accepted {}'s invite", i.name);
+    changed();
+    crate::go_direct(&app, control, &my_name, &other, false)
+}
+
+/// A step from a member (`chats` hands it over, out of its lock).
+pub(crate) fn on_step(room: &str, key: &str, name: &str, what: &str, id: &str, text: &str) {
+    match what {
+        "invite" => {
+            let Some(app) = app() else { return };
+            // Busy with one already: said so at once.
+            if app.direct.lock().unwrap().is_some() {
+                crate::chats::send_direct(room, key, "decline", id, "busy");
+                return;
+            }
+            let mine = crate::chats::my_key().unwrap_or_default();
+            let mut s = st().lock().unwrap();
+            // Both invited each other: the lower key's invite stands, the other goes.
+            if s.out.as_ref().is_some_and(|o| o.key == key) {
+                if mine.as_str() < key {
+                    drop(s);
+                    crate::chats::send_direct(room, key, "decline", id, "crossed");
+                    return;
+                }
+                let o = s.out.take().unwrap();
+                close_later(o.control);
+            }
+            s.inc.retain(|i| i.key != key);
+            s.inc.push(Incoming { id: id.into(), room: room.into(), key: key.into(), name: name.into(), text: text.into(), since: Instant::now() });
+            drop(s);
+            eprintln!("direct: {name} invites us from a private chat");
+            media::sounds::play(media::sounds::Cue::Message);
+        }
+        "answer" => {
+            let o = {
+                let mut s = st().lock().unwrap();
+                if !s.out.as_ref().is_some_and(|o| o.id == id && o.key == key && !expired(o.since)) {
+                    return;
+                }
+                s.out.take().unwrap()
+            };
+            let Some(app) = app() else { return };
+            let text = text.to_string();
+            // Connecting takes a moment: not on the chat link's thread.
+            std::thread::spawn(move || {
+                let r = o.control.accept(&text).and_then(|other| crate::go_direct(&app, o.control.clone(), &o.my_name, &other, true));
+                match r {
+                    Ok(()) => eprintln!("direct: {} accepted; connecting", o.name),
+                    Err(e) => {
+                        eprintln!("direct: {} accepted, but: {e}", o.name);
+                        close_later(o.control.clone());
+                        st().lock().unwrap().news = Some((format!("failed:{e}"), o.name.clone()));
+                    }
+                }
+                changed();
+            });
+        }
+        "decline" => {
+            let o = {
+                let mut s = st().lock().unwrap();
+                if !s.out.as_ref().is_some_and(|o| o.id == id && o.key == key) {
+                    return;
+                }
+                let o = s.out.take().unwrap();
+                // Crossed invites: theirs stands, no news.
+                if text != "crossed" {
+                    s.news = Some((if text == "busy" { "busy".into() } else { "declined".into() }, o.name.clone()));
+                }
+                o
+            };
+            eprintln!("direct: {} declined ({})", o.name, if text.is_empty() { "-" } else { text });
+            close_later(o.control);
+        }
+        "cancel" => {
+            st().lock().unwrap().inc.retain(|i| !(i.id == id && i.key == key));
+        }
+        _ => return,
+    }
+    changed();
+}

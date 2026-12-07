@@ -633,7 +633,7 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .child(div().truncate().text_color(rgb(if me { color::bright() } else { color::text() })).child(if me { format!("{} ({})", p.name, t("room.you")) } else { p.name.clone() }))
-                        .when(p.away && !me, |d| d.child(div().id(SharedString::from(format!("away-{id}"))).truncate().text_xs().text_color(rgb(color::muted())).child(t("room.away"))))
+                        .when(p.away && !me, |d| d.child(div().id(SharedString::from(format!("away-{id}"))).truncate().text_xs().text_color(rgb(color::muted())).child(t(if p.direct { "room.in_direct" } else { "room.away" }))))
                         // The game they play (they share it here), as Discord's "Playing".
                         .when_some(p.game.clone().filter(|_| !p.away || me), |d, g| d.child(div().id(SharedString::from(format!("playing-{id}"))).truncate().text_xs().text_color(rgb(color::muted())).child(crate::i18n::tf("room.playing", &[("game", &g)])))),
                 )

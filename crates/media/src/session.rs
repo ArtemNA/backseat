@@ -194,6 +194,10 @@ struct State {
     away: bool,
     /// Others who said they have another room open.
     away_peers: std::collections::HashSet<PeerId>,
+    /// We are in a direct connection (this room kept in the background meanwhile, `set_in_direct`).
+    in_direct: bool,
+    /// Others who said they are in a direct connection.
+    direct_peers: std::collections::HashSet<PeerId>,
     /// The game we tell the others we play (`set_game`).
     game: Option<String>,
     /// What the others said they play.
@@ -1094,6 +1098,33 @@ impl Session {
         }
     }
 
+    /// Tells the others whether we are in a direct connection (0.5; this room is in the
+    /// background meanwhile): they show "in a direct connection" instead of "in another room".
+    /// Older versions ignore it (they show the "away" sent with it). Only on a change.
+    pub fn set_in_direct(&self, on: bool) {
+        let others = {
+            let mut st = self.state.lock().unwrap();
+            if st.in_direct == on {
+                return;
+            }
+            st.in_direct = on;
+            st.peers.iter().map(|p| p.id).filter(|id| *id != self.id).collect::<Vec<_>>()
+        };
+        for id in others {
+            self.tell_in_direct(id);
+        }
+    }
+
+    fn tell_in_direct(&self, id: PeerId) {
+        let on = self.state.lock().unwrap().in_direct;
+        self.client.to_peer(id).send(&format!("{AWAY}direct"), if on { "1" } else { "0" });
+    }
+
+    /// Members who are in a direct connection.
+    pub fn direct_peers(&self) -> std::collections::HashSet<PeerId> {
+        self.state.lock().unwrap().direct_peers.clone()
+    }
+
     fn tell_away(&self, id: PeerId) {
         let away = self.state.lock().unwrap().away;
         self.client.to_peer(id).send(&format!("{AWAY}away"), if away { "1" } else { "0" });
@@ -1434,6 +1465,9 @@ impl Session {
                 if self.state.lock().unwrap().away {
                     self.tell_away(id);
                 }
+                if self.state.lock().unwrap().in_direct {
+                    self.tell_in_direct(id);
+                }
                 if self.state.lock().unwrap().game.is_some() {
                     self.tell_game(id);
                 }
@@ -1460,6 +1494,7 @@ impl Session {
                     c.gone(id);
                 }
                 self.state.lock().unwrap().away_peers.remove(&id);
+                self.state.lock().unwrap().direct_peers.remove(&id);
                 self.state.lock().unwrap().game_peers.remove(&id);
             }
             ServerMsg::SubscribeRequest { viewer, quality } => self.host_op(HostOp::Subscribe { viewer, quality }),
@@ -1481,6 +1516,15 @@ impl Session {
                 } else if let Some(k) = kind.strip_prefix(LINK) {
                     if let Some(c) = self.chat() {
                         c.on_unified_message(from, k, &payload);
+                    }
+                } else if kind.strip_prefix(AWAY) == Some("direct") {
+                    let peers = {
+                        let mut st = self.state.lock().unwrap();
+                        let changed = if payload == "1" { st.direct_peers.insert(from) } else { st.direct_peers.remove(&from) };
+                        changed.then(|| st.peers.clone())
+                    };
+                    if let Some(peers) = peers {
+                        let _ = self.events.send(Event::Peers(peers));
                     }
                 } else if kind.strip_prefix(AWAY) == Some("away") {
                     let peers = {
@@ -1548,10 +1592,12 @@ impl Session {
                 {
                     let mut st = self.state.lock().unwrap();
                     st.away_peers.retain(|id| peers.iter().any(|p| p.id == *id));
+                    st.direct_peers.retain(|id| peers.iter().any(|p| p.id == *id));
                     st.game_peers.retain(|id, _| peers.iter().any(|p| p.id == *id));
                 }
                 for id in peers.iter().map(|p| p.id).filter(|id| *id != self.id) {
                     self.tell_away(id);
+                    self.tell_in_direct(id);
                     self.tell_game(id);
                 }
                 // Chat: links with who left meanwhile go; the others hear "hi" again (a link

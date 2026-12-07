@@ -21,6 +21,7 @@ mod mylink;
 mod theater;
 mod dialog_window;
 mod game_ui;
+mod direct_ui;
 mod tray;
 mod autostart;
 mod api;
@@ -363,6 +364,7 @@ impl Shell {
         testing::test_ui_actions(window, cx);
         testing::test_watch_ui(window, cx);
         testing::test_theater_dm(window, cx);
+        testing::test_dm_direct(window, cx);
         testing::test_settings_again(window, cx);
         testing::on_main(window, cx);
         shell.start_updates(cx);
@@ -378,6 +380,8 @@ impl Shell {
         // The highlighted stream of several: a click on its picture; its sound at its volume.
         self.sync_stage_focus();
         self.refresh_link();
+        // An invite to a direct connection declined, expired, failed: said under the header.
+        self.dm_direct_news();
         // A video window that shows fewer frames than come: said over that video (under its
         // badge), not in a line over the videos that came and went and moved them (2026-12-04).
         // STREAMER_DEBUG_NOTICE_LINE: in the line, as before (the spoiled variant).
@@ -1398,6 +1402,8 @@ impl Render for Shell {
             .text_color(rgb(color::text()))
             .bg(rgb(color::main()))
             .children(self.update_bar(cx))
+            // A direct connection asked for in a private chat: invites to us, ours waiting.
+            .children(self.dm_direct_bar(cx))
             // Theater mode: the highlighted stream on the whole window, nothing else.
             .when(theater, |d| d.child(self.theater_view(window, cx)))
             .when(!theater && self.narrow(), |d| d.child(self.narrow_body(window, cx)))

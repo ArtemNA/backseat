@@ -56,7 +56,15 @@ enum Frame {
     Frate { xfer: u64, rate: u64 },
     Fstop { xfer: u64 },
     Ferr { xfer: u64, why: String },
+    /// A direct connection asked for in a private chat (0.5; older versions ignore it):
+    /// `what` is "invite", "answer", "decline" or "cancel"; `id` the invite's; `text` the
+    /// connection's invite or answer text. Not kept: it is for now only.
+    Direct { what: String, id: String, #[serde(default)] text: String },
 }
+
+/// The longest invite or answer text of a direct connection taken from a member.
+const MAX_DIRECT_TEXT: usize = 16_000;
+const DIRECT_KINDS: [&str; 4] = ["invite", "answer", "decline", "cancel"];
 
 pub(crate) fn frame_fget(file: &str, xfer: u64, offset: u64, rate: u64) -> String {
     frame(&Frame::Fget { file: file.into(), xfer, offset, rate })
@@ -109,6 +117,8 @@ pub enum Event {
     File { file_id: String, state: FileState },
     /// How far our upload of a file to `peer` got.
     Upload { file_id: String, peer: PeerId, sent: u64, size: u64 },
+    /// A member (proven `key`) sent a direct connection's step (`Frame::Direct`).
+    Direct { peer: PeerId, key: String, name: String, what: String, id: String, text: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,6 +388,23 @@ impl Engine {
         self.flush(out, vec![]);
     }
 
+    /// Our name in this chat.
+    pub fn my_name(&self) -> String {
+        self.name.lock().unwrap().clone()
+    }
+
+    /// Sends a direct connection's step (`Frame::Direct`) to the member whose proven key is
+    /// `key`; false when nobody with it is here.
+    pub fn send_direct(&self, key: &str, what: &str, id: &str, text: &str) -> bool {
+        let peer = {
+            let i = self.inner.lock().unwrap();
+            i.peers.iter().find(|(_, p)| p.proven && p.key.as_deref() == Some(key)).map(|(id, _)| *id)
+        };
+        let Some(peer) = peer else { return false };
+        (self.send)(peer, &frame(&Frame::Direct { what: what.into(), id: id.into(), text: text.into() }));
+        true
+    }
+
     /// The link with `peer` closed (they left, or it is made anew).
     pub fn link_closed(&self, peer: PeerId) {
         let gone = self.inner.lock().unwrap().peers.remove(&peer).is_some_and(|p| p.proven);
@@ -551,6 +578,11 @@ impl Engine {
         }
         let key = p.key.clone().unwrap_or_default();
         match f {
+            Frame::Direct { what, id, text } => {
+                if DIRECT_KINDS.contains(&what.as_str()) && !id.is_empty() && id.len() <= 32 && text.len() <= MAX_DIRECT_TEXT {
+                    events.push(Event::Direct { peer, key, name: p.name.clone(), what, id, text });
+                }
+            }
             Frame::Msg { m, live } => {
                 if live {
                     let sec = now.div_euclid(1000);
