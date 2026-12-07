@@ -458,6 +458,18 @@ pub fn test_watch_ui(window: &mut Window, cx: &mut Context<Shell>) {
             s.close_menus(cx);
             eprintln!("test: watch ui game menu closed");
         });
+        // Our name at the bottom, clicked (last: the dialog hides the video the steps above
+        // look at): the same rename, for the open room, keyboard in it.
+        ex.timer(Duration::from_secs(3)).await;
+        let _ = this.update_in(cx, |s, window, cx| {
+            s.dialogs.rename = None;
+            s.rename_me(window, cx);
+            let open = matches!(s.dialogs.open, Some(crate::dialogs::Open::Rename));
+            let room = s.dialogs.rename.as_ref().map(|(r, _)| r.room.clone()).unwrap_or_default();
+            eprintln!("test: watch ui name click rename {} focused {:?}", if open && room == s.snap.room && !room.is_empty() { "open room" } else { "none" }, s.rename_focused(window, cx));
+        });
+        ex.timer(Duration::from_millis(800)).await;
+        let _ = this.update(cx, |s, cx| s.close_dialog(cx));
     })
     .detach();
 }

@@ -496,7 +496,16 @@ impl Shell {
             .child(avatar(me))
             // Live: only the time (with the buttons beside it the words did not fit), the words
             // on hover.
-            .child(div().flex_1().min_w_0().flex().flex_col().child(div().truncate().text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD).child(me.to_string())).child(match &self.snap.live {
+            // Our name: a click changes it in the open room (as the room menu's "Change my
+            // name"; a direct connection has no room to keep it in).
+            .child(div().flex_1().min_w_0().flex().flex_col().child({
+                let name = div().id("me-name").truncate().text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD).child(me.to_string());
+                if self.rename_me_room().is_some() {
+                    name.cursor_pointer().hover(|s| s.underline()).tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t("rooms.rename")).build(w, cx)).on_click(cx.listener(|s, _, w, cx| s.rename_me(w, cx))).into_any_element()
+                } else {
+                    name.into_any_element()
+                }
+            }).child(match &self.snap.live {
                 Some(l) => {
                     let tip = crate::room::live_for(l.since_secs);
                     div().id("live-time").truncate().text_xs().text_color(rgb(0xff9aa0)).child(format!("● {}", crate::room::clock(l.since_secs))).tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx)).into_any_element()

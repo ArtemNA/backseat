@@ -1010,6 +1010,26 @@ impl Shell {
         self.dialogs.rename.as_ref().map(|(_, name)| name.focus_handle(cx).is_focused(window))
     }
 
+    /// The room our name at the bottom renames: the open one, connected (not a direct
+    /// connection: no room keeps a name there).
+    pub(crate) fn rename_me_room(&self) -> Option<crate::Room> {
+        if self.snap.direct.is_some() || !self.snap.connected {
+            return None;
+        }
+        self.current.clone()
+    }
+
+    /// Our name at the bottom clicked: "Change my name" for the open room.
+    /// STREAMER_DEBUG_NAME_CLICK_NONE: the click does nothing (the spoiled variant).
+    pub(crate) fn rename_me(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::env::var_os("STREAMER_DEBUG_NAME_CLICK_NONE").is_some() {
+            return;
+        }
+        if let Some(r) = self.rename_me_room() {
+            self.open_rename(r, window, cx);
+        }
+    }
+
     pub fn open_rename(&mut self, r: crate::Room, window: &mut Window, cx: &mut Context<Self>) {
         let name = cx.new(|cx| InputState::new(window, cx).default_value(r.name.clone()));
         name.focus_handle(cx).focus(window, cx);
