@@ -8,6 +8,7 @@ pub mod chats;
 pub mod games;
 pub mod profile;
 pub mod dm_direct;
+pub mod file_rights;
 mod preview;
 pub mod sampler;
 pub mod update;
@@ -1377,6 +1378,30 @@ fn install_direct(app: &Arc<App>, control: Arc<media::direct::Control>, name: &s
     Ok(())
 }
 
+/// The server of room `room` (its code), as saved, open or kept in the background; the built-in
+/// one when the build has it.
+pub(crate) fn server_of_room(room: &str) -> Option<String> {
+    if let Some(b) = built_in() {
+        return Some(b.into());
+    }
+    let app = dm_direct::app()?;
+    let saved = app.kept.lock().unwrap().iter().find(|k| k.room == room).map(|k| k.server.clone());
+    if saved.is_some() {
+        return saved;
+    }
+    // A place's key is "server|room|name".
+    let from_key = |k: &str| {
+        let mut p = k.split('|');
+        let s = p.next()?;
+        (p.next()? == room).then(|| s.to_string())
+    };
+    let open = app.joined.lock().unwrap().as_deref().and_then(from_key);
+    if open.is_some() {
+        return open;
+    }
+    let bg = app.background.lock().unwrap().iter().find_map(|(k, _)| from_key(k));
+    bg
+}
 /// A direct connection from a private chat (`dm_direct`) starts: the open room steps into the
 /// background (kept connected, unlike the pasted-text way, which leaves it) and opens again
 /// when the connection ends. A direct connection before ends.
@@ -2333,6 +2358,32 @@ fn is_open_session(app: &App, mine: &std::sync::Weak<Session>) -> bool {
     app.session.lock().unwrap().as_ref().is_some_and(|s| Arc::ptr_eq(s, &mine))
 }
 
+/// "Go offline here" (0.5): the room is left, open or kept in the background (no chat links,
+/// nobody sees us there), and stays offline until the user opens it again (also after a
+/// restart: the left mark is saved). STREAMER_DEBUG_OFFLINE_KEEPS: only left, as a Leave of
+/// another room would (the spoiled variant: a background room was joined again).
+pub fn go_offline(app: &Arc<App>, server: &str, room: &str, name: &str) {
+    let key = resume_key(built_in().unwrap_or(server), room, name);
+    let open = app.joined.lock().unwrap().as_deref() == Some(key.as_str());
+    let keeps = std::env::var_os("STREAMER_DEBUG_OFFLINE_KEEPS").is_some();
+    if open && !keeps {
+        leave(app);
+    } else if open {
+        leave_for_good(app, std::time::Duration::from_millis(300));
+    } else {
+        if !keeps {
+            set_left(app, &key, true);
+        }
+        leave_background(app, room);
+    }
+    eprintln!("rooms: {room} offline");
+}
+
+/// Whether the user went offline in this room (left it on purpose, not opened since).
+pub fn is_offline(app: &App, server: &str, room: &str, name: &str) -> bool {
+    load_left(app);
+    app.left_rooms.lock().unwrap().contains(&resume_key(built_in().unwrap_or(server), room, name))
+}
 /// The user's Leave: the open room (or the one being joined again) is left, and stays offline
 /// (not kept in the background, also after a restart) until it is opened again. Quitting, a
 /// direct connection or a rename leave too, without that mark.

@@ -61,6 +61,15 @@ struct State {
     /// The direct connection's pair (`chat::pair_id` of both keys), once the other proved
     /// their key; None before and outside a direct connection.
     direct_pair: Option<String>,
+    /// Files come here since the start: what is inside them (`chat::files::assess`).
+    assessed: HashMap<String, chat::files::Assessment>,
+}
+
+/// How safe a file from someone else looks: by what is inside, when it came since the start;
+/// else by its name only.
+pub fn file_assessment(file_id: &str, name: &str) -> chat::files::Assessment {
+    let seen = state().lock().unwrap().assessed.get(file_id).copied().unwrap_or_default();
+    chat::files::Assessment { dangerous: seen.dangerous || chat::files::dangerous_name(name), mismatch: seen.mismatch }
 }
 
 /// The pair of the direct connection now: the same for both sides and for every connection
@@ -258,10 +267,26 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
     // STREAMER_DEBUG_FILE_GEN_ALL: a file's progress rereads everything (the spoiled variant).
     let progress = matches!(e, Event::Upload { .. } | Event::File { .. }) && std::env::var_os("STREAMER_DEBUG_FILE_GEN_ALL").is_none();
     let mut direct_step = None;
+    // Whether files from its author may come by themselves here (0.5: only once allowed, for
+    // the person or the room; a "no" anywhere stops them). Looked up before the chat's lock:
+    // a direct connection's room is its pair, read under that same lock.
+    let auto_allowed = match &e {
+        Event::Message { msg, .. } if msg.author != my => crate::file_rights::auto_ok(&msg.author, crate::file_rights::room_scope(room).as_deref(), crate::server_of_room(room).as_deref()),
+        _ => false,
+    };
+    // A file come here: what is inside it, looked at once (16 bytes), off the UI's thread.
+    let assessed = match &e {
+        Event::File { file_id, state: chat::FileState::Done { path } } => Some((file_id.clone(), chat::files::assess(&path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), path))),
+        _ => None,
+    };
     let mut st = state().lock().unwrap();
+    if let Some((id, a)) = assessed {
+        st.assessed.insert(id, a);
+    }
     match e {
         Event::Message { msg, live } => {
-            // Pictures up to 5 MB from others come by themselves (shown in the chat). A picture
+            // Pictures up to 5 MB from others come by themselves once allowed (`auto_allowed`,
+            // 0.5; before: always), shown in the chat. A picture
             // by its name's extension, never by the type the sender wrote: "setup.exe" said to
             // be image/png came to the Downloads folder with no click (review 2026-12-02).
             // STREAMER_DEBUG_CHAT_AUTO_BY_MIME: by the sender's type (the spoiled variant).
@@ -269,7 +294,7 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
             let auto: Vec<String> = msg
                 .files
                 .iter()
-                .filter(|f| std::env::var_os("STREAMER_DEBUG_CHAT_NO_AUTO").is_none() && msg.author != my && f.size <= chat::files::AUTO_IMAGE)
+                .filter(|f| auto_allowed && std::env::var_os("STREAMER_DEBUG_CHAT_NO_AUTO").is_none() && msg.author != my && f.size <= chat::files::AUTO_IMAGE)
                 .filter(|f| auto_picture(f, by_mime))
                 .map(|f| f.file_id.clone())
                 .collect();

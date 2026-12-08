@@ -114,6 +114,8 @@ pub enum SetTab {
     Watch,
     Voice,
     Updates,
+    /// Who may send files that come by themselves (0.5, `core::file_rights`).
+    Files,
     /// Remote control (the local API): apart from the rest, so its token is not on screen
     /// whenever the settings are open (on a stream, say).
     Remote,
@@ -1186,6 +1188,48 @@ impl Shell {
         cx.notify();
     }
 
+    /// Settings, Files: the rights given (`core::file_rights`), each with "Remove"; a "never"
+    /// first. Read on each draw (a small list kept in memory, no disk).
+    fn files_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        use core::file_rights::{Right, Scope};
+        let mut rights = core::file_rights::list();
+        rights.sort_by_key(|(s, r, _)| (*r != Right::Deny, s.clone()));
+        let rows = rights.into_iter().enumerate().map(|(i, (scope, right, name))| {
+            let (kind, what) = match &scope {
+                Scope::Person(k) => (t("set.files_person"), if name.is_empty() { k.chars().take(8).collect() } else { name.clone() }),
+                Scope::Room(r) => (t("set.files_room"), if name.is_empty() { r.clone() } else { name.clone() }),
+                Scope::Server(s) => (t("set.files_server"), s.clone()),
+            };
+            let deny = right == Right::Deny;
+            div()
+                .id(("file-right", i))
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(rgb(color::rail()))
+                .child(div().w(px(90.)).flex_none().text_xs().text_color(rgb(color::muted())).child(kind))
+                .child(div().flex_1().min_w_0().truncate().text_color(rgb(color::bright())).child(what))
+                .child(div().flex_none().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(if deny { 0xff8a8f } else { 0x7ad18f })).child(t(if deny { "set.files_deny" } else { "set.files_allow" })))
+                .child(Button::new(("file-right-remove", i)).cursor_pointer().small().ghost().label(t("set.files_remove")).on_click(cx.listener(move |_, _, _, cx| {
+                    let scope = scope.clone();
+                    cx.background_executor().spawn(async move { core::file_rights::set(&scope, None, "") }).detach();
+                    cx.notify();
+                })))
+        });
+        let rows: Vec<_> = rows.collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(small(t("set.files_hint")))
+            .when(rows.is_empty(), |d| d.child(div().text_color(rgb(color::muted())).child(t("set.files_none"))))
+            .children(rows)
+            .into_any_element()
+    }
+
     /// Settings, General: moving the chat profile (key, and the history if wanted) to another
     /// PC (`core::profile`).
     fn profile_section(&self, cx: &mut Context<Self>) -> Div {
@@ -1840,6 +1884,7 @@ impl Shell {
                     .into_any_element()
             }
             SetTab::Remote => self.render_api_settings(cx),
+            SetTab::Files => self.files_page(cx),
             SetTab::Updates => div()
                 .flex()
                 .flex_col()
@@ -1894,7 +1939,7 @@ impl Shell {
                     .gap_4()
                     .px_6()
                     .pb_4()
-                    .child(div().w(px(150.)).flex_none().flex().flex_col().gap_1().child(tab_button(SetTab::General, "tab-general", t("set.general"), cx)).child(tab_button(SetTab::Stream, "tab-stream", t("set.stream"), cx)).child(tab_button(SetTab::Watch, "tab-watch", t("set.watch"), cx)).child(tab_button(SetTab::Voice, "tab-voice", t("set.voice"), cx)).child(tab_button(SetTab::Updates, "tab-updates", t("set.updates"), cx)).when(dev_mode() || crate::api::load().enabled, |d| d.child(tab_button(SetTab::Remote, "tab-remote", t("set.remote"), cx))))
+                    .child(div().w(px(150.)).flex_none().flex().flex_col().gap_1().child(tab_button(SetTab::General, "tab-general", t("set.general"), cx)).child(tab_button(SetTab::Stream, "tab-stream", t("set.stream"), cx)).child(tab_button(SetTab::Watch, "tab-watch", t("set.watch"), cx)).child(tab_button(SetTab::Voice, "tab-voice", t("set.voice"), cx)).child(tab_button(SetTab::Files, "tab-files", t("set.files"), cx)).child(tab_button(SetTab::Updates, "tab-updates", t("set.updates"), cx)).when(dev_mode() || crate::api::load().enabled, |d| d.child(tab_button(SetTab::Remote, "tab-remote", t("set.remote"), cx))))
                     .child(crate::scroll_y(div().id("set-page").overflow_y_scroll().track_scroll(&st.scroll).child(div().pb_2().pr_3().child(page)), &st.scroll).flex_1().min_w_0()),
             )
             .child(div().px_6().py_4().flex().justify_end().bg(rgb(color::side())).child(Button::new("set-close").cursor_pointer().primary().label(t("set.close")).on_click(cx.listener(|s, _, _, cx| s.close_dialog(cx)))))
@@ -2054,6 +2099,7 @@ pub fn test_dialogs(window: &mut Window, cx: &mut Context<Shell>) {
                 "watch" => SetTab::Watch,
                 "voice" | "voicetest" => SetTab::Voice,
                 "updates" => SetTab::Updates,
+                "files" => SetTab::Files,
                 "remote" => SetTab::Remote,
                 _ => SetTab::General,
             };

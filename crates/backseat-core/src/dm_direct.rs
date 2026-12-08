@@ -74,7 +74,7 @@ pub(crate) fn set_app(app: &Arc<App>) {
     let _ = APP.set(Arc::downgrade(app));
 }
 
-fn app() -> Option<Arc<App>> {
+pub(crate) fn app() -> Option<Arc<App>> {
     APP.get()?.upgrade()
 }
 

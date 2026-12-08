@@ -270,7 +270,10 @@ impl Shell {
             shell.handle_link(&link, cx);
         // With a saved room, start in the last one opened. Not when a test joins by itself.
         } else if ["STREAMER_APP_AUTOJOIN", "STREAMER_APP_TEST_DIRECT", "STREAMER_APP_TEST_FORM"].iter().all(|k| std::env::var_os(k).is_none() || (*k == "STREAMER_APP_TEST_FORM" && std::env::var(k).is_ok_and(|v| v.starts_with("show")))) {
-            let start = last.as_ref().and_then(|l| shell.rooms.iter().find(|r| r.same(l))).or(shell.rooms.last()).cloned();
+            // Not a room the user went offline in (or left): it stays so until opened by hand
+            // (0.5); the last one not offline instead. STREAMER_DEBUG_START_OFFLINE: as before.
+            let online = |r: &&Room| std::env::var_os("STREAMER_DEBUG_START_OFFLINE").is_some() || !core::is_offline(&shell.core, &r.server, &r.room, &r.name);
+            let start = last.as_ref().and_then(|l| shell.rooms.iter().find(|r| r.same(l))).filter(online).or_else(|| shell.rooms.iter().rev().find(online)).cloned();
             if let Some(r) = start {
                 shell.open_room(r, cx);
             }
@@ -639,6 +642,39 @@ impl Shell {
                             this.copy_invite(&r2, cx);
                         })))
                         .child(item("rm-rename", t("rooms.rename"), false).on_click(cx.listener(move |this, _, w, cx| this.rename_from_menu(r3.clone(), w, cx))))
+                        // Files here (0.5): pictures come by themselves, or never by themselves
+                        // (here, or from the whole server); a second click takes it back.
+                        .child({
+                            let (scope, server) = (core::file_rights::Scope::Room(core::file_rights::room_scope_of(&r.server, &r.room)), core::file_rights::Scope::Server(core::built_in().map(String::from).unwrap_or(r.server.clone())));
+                            let room_right = core::file_rights::get(&scope);
+                            let server_deny = core::file_rights::get(&server) == Some(core::file_rights::Right::Deny);
+                            let mark = |on: bool, s: SharedString| SharedString::from(if on { format!("✓ {s}") } else { s.to_string() });
+                            let label = r.label();
+                            let (s1, s2, s3, l1, l2, l3) = (scope.clone(), scope.clone(), server.clone(), label.clone(), label.clone(), r.server.clone());
+                            let set = move |this: &mut Shell, scope: core::file_rights::Scope, right: Option<core::file_rights::Right>, name: String, cx: &mut Context<Shell>| {
+                                this.room_menu = None;
+                                cx.background_executor().spawn(async move { core::file_rights::set(&scope, right, &name) }).detach();
+                                cx.notify();
+                            };
+                            use core::file_rights::Right::{Allow, Deny};
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(item("rm-files-allow", mark(room_right == Some(Allow), t("files.room_allow")), false).on_click(cx.listener(move |this, _, _, cx| set(this, s1.clone(), (room_right != Some(Allow)).then_some(Allow), l1.clone(), cx))))
+                                .child(item("rm-files-deny", mark(room_right == Some(Deny), t("files.room_deny")), false).on_click(cx.listener(move |this, _, _, cx| set(this, s2.clone(), (room_right != Some(Deny)).then_some(Deny), l2.clone(), cx))))
+                                .child(item("rm-files-server", mark(server_deny, t("files.server_deny")), false).on_click(cx.listener(move |this, _, _, cx| set(this, s3.clone(), (!server_deny).then_some(Deny), l3.clone(), cx))))
+                        })
+                        // Offline here: no connection at all (not even the chat) until opened.
+                        .when(!core::is_offline(&self.core, &r.server, &r.room, &r.name), |d| {
+                            let r5 = r.clone();
+                            d.child(item("rm-offline", t("rooms.offline"), false).tooltip({
+                                let tip = t("rooms.offline_tip");
+                                move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+                            }).on_click(cx.listener(move |this, _, _, cx| {
+                                this.room_menu = None;
+                                this.go_offline(&r5, cx);
+                            })))
+                        })
                         .child(item("rm-remove", t("rooms.remove"), true).on_click(cx.listener(move |this, _, _, cx| {
                             this.room_menu = None;
                             this.forget_room(&r4);
@@ -807,6 +843,17 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    /// "Go offline here" (the room's menu): left, open or in the background, and not joined in
+    /// the background again until opened (`core::go_offline`).
+    pub(crate) fn go_offline(&mut self, r: &Room, cx: &mut Context<Self>) {
+        let open = self.current.as_ref().is_some_and(|c| c.same(r));
+        core::go_offline(&self.core, &r.server, &r.room, &r.name);
+        if open {
+            self.current = None;
+        }
+        self.tick(cx);
     }
 
     pub(crate) fn leave(&mut self, cx: &mut Context<Self>) {

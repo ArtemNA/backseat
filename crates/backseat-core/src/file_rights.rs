@@ -1,0 +1,198 @@
+//! Who may send us files that come by themselves (0.5): nothing comes on its own until the
+//! user allows it, for a person (by their chat key: on every server and in direct
+//! connections), for a room (a direct connection counts as a room of its own: its pair), and
+//! a "no" for a person, a room or a whole server beats any "yes". A "no" stops only files
+//! that would come by themselves; "Download" for one file stays (the user's call, 2026-12-08).
+//! What comes by itself once allowed: pictures up to 5 MB (`chat::files::AUTO_IMAGE`).
+//!
+//! Kept in file-rights.json next to the state file (not in it: the UI writes that one whole).
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock};
+
+/// What a right is about.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Scope {
+    /// A person, by their chat key (hex).
+    Person(String),
+    /// A room: "<server>|<code>", or a direct connection's pair ("pair:...").
+    Room(String),
+    /// Every room of a server (its address).
+    Server(String),
+}
+
+impl Scope {
+    fn key(&self) -> String {
+        match self {
+            Scope::Person(k) => format!("person:{k}"),
+            Scope::Room(r) => format!("room:{r}"),
+            Scope::Server(s) => format!("server:{s}"),
+        }
+    }
+
+    fn from_key(k: &str) -> Option<Self> {
+        let (kind, v) = k.split_once(':')?;
+        match kind {
+            "person" => Some(Scope::Person(v.into())),
+            "room" => Some(Scope::Room(v.into())),
+            "server" => Some(Scope::Server(v.into())),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Right {
+    Allow,
+    Deny,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct File {
+    #[serde(default)]
+    rights: BTreeMap<String, Right>,
+    /// A name to show for each scope (a person's name, a room's title) as it was when set.
+    #[serde(default)]
+    names: BTreeMap<String, String>,
+}
+
+fn path() -> Option<std::path::PathBuf> {
+    Some(crate::state_file()?.parent()?.join("file-rights.json"))
+}
+
+fn store() -> &'static Mutex<File> {
+    static S: OnceLock<Mutex<File>> = OnceLock::new();
+    S.get_or_init(|| {
+        let f = path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Mutex::new(f)
+    })
+}
+
+fn save(f: &File) {
+    let Some(p) = path() else { return };
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let Ok(text) = serde_json::to_vec_pretty(f) else { return };
+    // Whole or nothing: a temp file, then a rename over the old one.
+    let tmp = p.with_extension("json.tmp");
+    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &p).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Sets (or with None, takes away) a right; `name` is shown with it in the list.
+pub fn set(scope: &Scope, right: Option<Right>, name: &str) {
+    let mut f = store().lock().unwrap();
+    let k = scope.key();
+    match right {
+        Some(r) => {
+            f.rights.insert(k.clone(), r);
+            if !name.is_empty() {
+                f.names.insert(k, name.chars().take(80).collect());
+            }
+        }
+        None => {
+            f.rights.remove(&k);
+            f.names.remove(&k);
+        }
+    }
+    save(&f);
+    eprintln!("files: {} {}", scope.key().split(':').next().unwrap_or(""), match right {
+        Some(Right::Allow) => "allowed",
+        Some(Right::Deny) => "denied",
+        None => "back to asking",
+    });
+    crate::chats::bump();
+}
+
+/// The right set for exactly this scope, if any.
+pub fn get(scope: &Scope) -> Option<Right> {
+    store().lock().unwrap().rights.get(&scope.key()).copied()
+}
+
+/// Every right set: (scope, right, the name shown with it).
+pub fn list() -> Vec<(Scope, Right, String)> {
+    let f = store().lock().unwrap();
+    f.rights.iter().filter_map(|(k, r)| Some((Scope::from_key(k)?, *r, f.names.get(k).cloned().unwrap_or_default()))).collect()
+}
+
+/// Whether a file from `author` in room `room` (its scope: `room_scope`) on server `server`
+/// comes by itself: a "no" anywhere stops it; else a "yes" for the person or the room lets it.
+pub fn auto_ok(author: &str, room_scope: Option<&str>, server: Option<&str>) -> bool {
+    // STREAMER_DEBUG_FILES_AUTO_ALWAYS: as before 0.5, pictures always come (the spoiled variant).
+    if std::env::var_os("STREAMER_DEBUG_FILES_AUTO_ALWAYS").is_some() {
+        return true;
+    }
+    let f = store().lock().unwrap();
+    decide(&f.rights, author, room_scope, server)
+}
+
+fn decide(rights: &BTreeMap<String, Right>, author: &str, room_scope: Option<&str>, server: Option<&str>) -> bool {
+    let person = rights.get(&Scope::Person(author.into()).key()).copied();
+    let room = room_scope.and_then(|r| rights.get(&Scope::Room(r.into()).key()).copied());
+    let server = server.and_then(|s| rights.get(&Scope::Server(s.into()).key()).copied());
+    // STREAMER_DEBUG_FILES_ALLOW_WINS: a "yes" beats a "no" (the spoiled variant).
+    if std::env::var_os("STREAMER_DEBUG_FILES_ALLOW_WINS").is_some() {
+        return person == Some(Right::Allow) || room == Some(Right::Allow);
+    }
+    if [person, room, server].contains(&Some(Right::Deny)) {
+        return false;
+    }
+    person == Some(Right::Allow) || room == Some(Right::Allow)
+}
+
+/// A saved room's scope ("<server>|<code>"), as the UI knows it.
+pub fn room_scope_of(server: &str, room: &str) -> String {
+    format!("{}|{room}", crate::built_in().unwrap_or(server))
+}
+
+/// A room's scope for chat room `room` (a room code, or "direct"): "<server>|<code>", or the
+/// direct connection's pair; None while not known (a direct connection whose other side has
+/// not proved its key yet).
+pub fn room_scope(room: &str) -> Option<String> {
+    if room == "direct" {
+        return crate::chats::direct_pair();
+    }
+    Some(format!("{}|{room}", crate::server_of_room(room).unwrap_or_default()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rights(v: &[(Scope, Right)]) -> BTreeMap<String, Right> {
+        v.iter().map(|(s, r)| (s.key(), *r)).collect()
+    }
+
+    #[test]
+    fn nothing_comes_by_itself_until_allowed() {
+        assert!(!decide(&rights(&[]), "k", Some("s|r"), Some("s")));
+    }
+
+    #[test]
+    fn a_person_or_a_room_allowed() {
+        assert!(decide(&rights(&[(Scope::Person("k".into()), Right::Allow)]), "k", Some("s|r"), Some("s")));
+        assert!(decide(&rights(&[(Scope::Room("s|r".into()), Right::Allow)]), "k", Some("s|r"), Some("s")));
+        // Another person, another room: not.
+        assert!(!decide(&rights(&[(Scope::Person("x".into()), Right::Allow)]), "k", Some("s|r"), Some("s")));
+        assert!(!decide(&rights(&[(Scope::Room("s|x".into()), Right::Allow)]), "k", Some("s|r"), Some("s")));
+    }
+
+    #[test]
+    fn a_no_beats_a_yes() {
+        let allow_person = (Scope::Person("k".into()), Right::Allow);
+        assert!(!decide(&rights(&[allow_person.clone(), (Scope::Room("s|r".into()), Right::Deny)]), "k", Some("s|r"), Some("s")));
+        assert!(!decide(&rights(&[allow_person.clone(), (Scope::Server("s".into()), Right::Deny)]), "k", Some("s|r"), Some("s")));
+        assert!(!decide(&rights(&[(Scope::Room("s|r".into()), Right::Allow), (Scope::Person("k".into()), Right::Deny)]), "k", Some("s|r"), Some("s")));
+    }
+
+    #[test]
+    fn scopes_round_trip() {
+        for s in [Scope::Person("ab".into()), Scope::Room("ws://h:1/ws|CODE".into()), Scope::Room("pair:12".into()), Scope::Server("ws://h:1/ws".into())] {
+            assert_eq!(Scope::from_key(&s.key()), Some(s));
+        }
+    }
+}

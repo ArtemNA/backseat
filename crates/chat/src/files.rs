@@ -200,7 +200,10 @@ const BUSY_WAIT: Duration = Duration::from_secs(3);
 /// characters Windows refuses, not a reserved device name, not too long.
 pub fn safe_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("");
-    let s: String = base.chars().filter(|c| !c.is_control() && !"<>:\"|?*".contains(*c)).collect();
+    // Text-direction marks go too: "photo\u{202E}gpj.exe" shows as "photoexe.jpg" (0.5).
+    // STREAMER_DEBUG_KEEP_BIDI: kept (the spoiled variant).
+    let keep_bidi = std::env::var_os("STREAMER_DEBUG_KEEP_BIDI").is_some();
+    let s: String = base.chars().filter(|c| !c.is_control() && !"<>:\"|?*".contains(*c) && (keep_bidi || !is_bidi(*c))).collect();
     let mut s = s.trim().trim_end_matches(['.', ' ']).to_string();
     if s.is_empty() || s.chars().all(|c| c == '.') {
         s = "file".into();
@@ -218,6 +221,89 @@ pub fn safe_name(name: &str) -> String {
         s = stem.chars().take(120 - ext.chars().count()).collect::<String>() + &ext;
     }
     s
+}
+
+/// A text-direction mark (they make a name show other than it is).
+fn is_bidi(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Types that run something when opened (programs, scripts, shortcuts, installers, Office
+/// files with macros, disk images that open as drives).
+const DANGEROUS: &[&str] = &[
+    "exe", "msi", "msp", "bat", "cmd", "com", "scr", "pif", "cpl", "msc", "dll", "sys", "ps1", "psm1", "psd1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "lnk", "url", "scf", "reg", "inf", "jar", "appx", "msix", "appinstaller", "application", "appref-ms", "gadget", "docm", "dotm", "xlsm", "xltm", "xlam", "pptm", "potm", "ppam", "sldm", "iso", "img", "vhd", "vhdx", "chm", "xll", "library-ms", "search-ms", "settingcontent-ms",
+];
+
+/// What the first bytes of a file say it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sniff {
+    Image,
+    /// A program (Windows' "MZ", ELF, Mach-O), a shortcut, a script with "#!".
+    Program,
+    Other,
+}
+
+/// What a file's first bytes say it is (16 bytes read).
+pub fn sniff(path: &Path) -> Sniff {
+    let mut b = [0u8; 16];
+    let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut b)).unwrap_or(0);
+    sniff_bytes(&b[..n])
+}
+
+pub fn sniff_bytes(b: &[u8]) -> Sniff {
+    let starts = |p: &[u8]| b.starts_with(p);
+    if starts(b"\x89PNG\r\n\x1a\n") || starts(b"\xff\xd8\xff") || starts(b"GIF87a") || starts(b"GIF89a") || starts(b"BM") || (starts(b"RIFF") && b.len() >= 12 && &b[8..12] == b"WEBP") {
+        return Sniff::Image;
+    }
+    if starts(b"MZ") || starts(b"\x7fELF") || starts(b"\xcf\xfa\xed\xfe") || starts(b"\xfe\xed\xfa\xcf") || starts(b"#!") || starts(b"L\x00\x00\x00\x01\x14\x02\x00") {
+        return Sniff::Program;
+    }
+    Sniff::Other
+}
+
+/// How safe a file from someone else looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Assessment {
+    /// It can run something (by its type, or by what is inside).
+    pub dangerous: bool,
+    /// Its name says a picture, but inside it is not one.
+    pub mismatch: bool,
+}
+
+/// Whether the name alone says it can run something.
+pub fn dangerous_name(name: &str) -> bool {
+    let n = safe_name(name).to_ascii_lowercase();
+    let ext = n.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    DANGEROUS.contains(&ext)
+}
+
+/// A file here: its name and what is inside (`path`).
+pub fn assess(name: &str, path: &Path) -> Assessment {
+    // STREAMER_DEBUG_NO_SNIFF: by the name only (the spoiled variant).
+    if std::env::var_os("STREAMER_DEBUG_NO_SNIFF").is_some() {
+        return Assessment { dangerous: dangerous_name(name), mismatch: false };
+    }
+    let inside = sniff(path);
+    let picture = mime_of(&safe_name(name)).starts_with("image/");
+    Assessment { dangerous: dangerous_name(name) || inside == Sniff::Program, mismatch: picture && inside != Sniff::Image }
+}
+
+/// Marks a downloaded file as from the internet (its Zone.Identifier stream, as browsers do):
+/// Windows, SmartScreen and Office then treat it so. STREAMER_DEBUG_NO_MOTW: not (spoiled).
+pub fn mark_from_internet(path: &Path) {
+    if std::env::var_os("STREAMER_DEBUG_NO_MOTW").is_some() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let mut ads = path.as_os_str().to_owned();
+        ads.push(":Zone.Identifier");
+        if let Err(e) = std::fs::write(std::path::PathBuf::from(ads), "[ZoneTransfer]\r\nZoneId=3\r\n") {
+            eprintln!("chat: the file not marked as from the internet: {e}");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
 }
 
 /// `dir\name`, or `dir\name (1).ext` and so on when taken.
@@ -791,6 +877,7 @@ impl Engine {
             let path = unique(&dir, &safe_name(&d.file.name));
             match std::fs::rename(&d.part, &path) {
                 Ok(()) => {
+                    mark_from_internet(&path);
                     let _ = self.write(|s| s.set_local(&LocalFile { file_id: file_id.into(), path: path.clone(), conv: d.conv.clone(), size: d.file.size, mine: false }));
                     eprintln!("chat: file {} downloaded, hash ok, {} bytes", &file_id[..8.min(file_id.len())], d.file.size);
                     FileState::Done { path }
@@ -939,6 +1026,38 @@ mod tests {
         assert_eq!(safe_name("ok name (1).zip"), "ok name (1).zip");
         assert_eq!(safe_name(&format!("{}.png", "x".repeat(300))).chars().count(), 120);
         assert!(safe_name(&format!("{}.png", "x".repeat(300))).ends_with(".png"));
+    }
+
+    #[test]
+    fn text_direction_marks_go() {
+        // Shown as "photoexe.jpg" with the mark; without it, what it is.
+        assert_eq!(safe_name("photo\u{202E}gpj.exe"), "photogpj.exe");
+        assert!(dangerous_name("photo\u{202E}gpj.exe"));
+        assert_eq!(safe_name("a\u{2066}b\u{2069}.txt"), "ab.txt");
+    }
+
+    #[test]
+    fn dangerous_by_name_and_by_inside() {
+        for n in ["setup.exe", "x.BAT", "a.ps1", "doc.docm", "pic.jpg.exe", "short.lnk", "disk.iso"] {
+            assert!(dangerous_name(n), "{n}");
+        }
+        for n in ["pic.png", "song.mp3", "notes.txt", "game.zip", "doc.docx", "exe"] {
+            assert!(!dangerous_name(n), "{n}");
+        }
+        assert_eq!(sniff_bytes(b"MZ\x90\x00"), Sniff::Program);
+        assert_eq!(sniff_bytes(b"\x89PNG\r\n\x1a\n...."), Sniff::Image);
+        assert_eq!(sniff_bytes(b"\xff\xd8\xff\xe0"), Sniff::Image);
+        assert_eq!(sniff_bytes(b"RIFF\x00\x00\x00\x00WEBPVP8 "), Sniff::Image);
+        assert_eq!(sniff_bytes(b"PK\x03\x04"), Sniff::Other);
+        assert_eq!(sniff_bytes(b""), Sniff::Other);
+        // A program named as a picture: dangerous and not what its name says.
+        let d = std::env::temp_dir().join(format!("backseat-sniff-{}", crate::model::random_id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("cat.png"), b"MZ\x90\x00\x03\x00\x00\x00").unwrap();
+        assert_eq!(assess("cat.png", &d.join("cat.png")), Assessment { dangerous: true, mismatch: true });
+        std::fs::write(d.join("real.png"), b"\x89PNG\r\n\x1a\nrest").unwrap();
+        assert_eq!(assess("real.png", &d.join("real.png")), Assessment::default());
+        let _ = std::fs::remove_dir_all(d);
     }
 
     use crate::engine::Engine;
