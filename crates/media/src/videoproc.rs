@@ -211,6 +211,8 @@ struct Desired {
     status: String,
     overlay_text: String,
     audio: (bool, f32),
+    /// A file from the chat to play instead of a stream (0.5).
+    file: Option<String>,
 }
 
 /// One overlay and one badge state for all video windows, as `present` keeps in one process:
@@ -285,6 +287,8 @@ pub struct Remote {
     run_pictured: AtomicBool,
     blank_runs: std::sync::atomic::AtomicU32,
     me: Weak<Remote>,
+    /// A file's playback as last told (`start_file`).
+    playback: Mutex<Option<videolink::PlaybackMsg>>,
 }
 
 /// What the watchdog goes by, for the current process.
@@ -367,12 +371,33 @@ impl Remote {
             run_pictured: AtomicBool::new(false),
             blank_runs: std::sync::atomic::AtomicU32::new(0),
             me: me.clone(),
+            playback: Mutex::new(None),
         });
         ALL.lock().unwrap().retain(|w| w.strong_count() > 0);
         ALL.lock().unwrap().push(Arc::downgrade(&r));
         r.spawn();
         r.watchdog();
         r
+    }
+
+    /// A video process playing a file from the chat (0.5): its window over the app's, its
+    /// sound its own. `rect` places it as `place` does (None: hidden, a sound file).
+    pub fn start_file(parent: isize, title: &str, path: &str) -> Arc<Remote> {
+        let sink = StatsSink { frames: Arc::default(), frame_interval: Default::default(), video_latency: Default::default(), video_size: Arc::default() };
+        let r = Self::start(parent, title, sink);
+        r.desired.lock().unwrap().file = Some(path.into());
+        r.send(Out::Json(ToVideo::PlayFile { path: path.into() }));
+        r
+    }
+
+    /// A file's button: "play", "pause", "seek" (ms), "volume" (0..2).
+    pub fn file_control(&self, what: &str, value: f64) {
+        self.send(Out::Json(ToVideo::PlayControl { what: what.into(), value }));
+    }
+
+    /// How the file plays, as last told (None before the first report).
+    pub fn playback(&self) -> Option<videolink::PlaybackMsg> {
+        self.playback.lock().unwrap().clone()
     }
 
     pub fn set_keyframe_request(&self, f: Arc<dyn Fn() + Send + Sync>) {
@@ -683,6 +708,10 @@ impl Remote {
         if let Some((caps, decoder)) = &d.stream {
             first.push(ToVideo::Stream { caps: caps.clone(), decoder: decoder.clone() });
         }
+        // A file: played from its start (again, after a crash).
+        if let Some(path) = &d.file {
+            first.push(ToVideo::PlayFile { path: path.clone() });
+        }
         // Commands sent since it went in place came before these; it ignores all until Start,
         // and these carry their values.
         for m in first {
@@ -837,6 +866,7 @@ impl Remote {
                 }
             }
             FromVideo::Keyframe => self.ask_keyframe(),
+            FromVideo::Playback(p) => *self.playback.lock().unwrap() = Some(p),
         }
     }
 
@@ -1230,6 +1260,39 @@ struct ChildVideo {
     wait_key: bool,
     /// Since when, if so: after 3 s frames go on (a stream whose keyframes are not told).
     wait_since: Option<Instant>,
+    /// A file from the chat playing instead of a stream (0.5, `play_file`).
+    file: Arc<Mutex<Option<FilePlay>>>,
+    /// Why a file could not be played (told in the next playback report).
+    file_error: Arc<Mutex<Option<String>>>,
+}
+
+/// A file playing in the video process: its own pipeline (its bus's errors are its own), the
+/// picture to this window, the sound to the default output.
+#[cfg(windows)]
+struct FilePlay {
+    pipeline: gst::Pipeline,
+    volume: Arc<Mutex<Option<gst::Element>>>,
+    has_video: Arc<AtomicBool>,
+    branches: Arc<std::sync::atomic::AtomicU32>,
+    eos: Arc<std::sync::atomic::AtomicU32>,
+    playing: AtomicBool,
+}
+
+#[cfg(windows)]
+impl FilePlay {
+    fn report(&self, error: Option<String>) -> videolink::PlaybackMsg {
+        let pos = self.pipeline.query_position::<gst::ClockTime>().map(|t| t.mseconds()).unwrap_or(0);
+        let dur = self.pipeline.query_duration::<gst::ClockTime>().map(|t| t.mseconds()).unwrap_or(0);
+        let branches = self.branches.load(Ordering::SeqCst);
+        videolink::PlaybackMsg {
+            pos_ms: pos,
+            dur_ms: dur,
+            playing: self.playing.load(Ordering::SeqCst),
+            ended: branches > 0 && self.eos.load(Ordering::SeqCst) >= branches,
+            has_video: self.has_video.load(Ordering::SeqCst),
+            error,
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1251,8 +1314,10 @@ impl ChildVideo {
         crate::drain_bus(&pipeline, "video");
         pipeline.set_context(&renderer.context);
         let audio = Arc::new(Mutex::new((false, 1.0f32)));
+        let file: Arc<Mutex<Option<FilePlay>>> = Arc::default();
         // The window's own sound controls: the app owns the sound; tell it, show its answer.
-        let (a, o) = (audio.clone(), out.clone());
+        // A file playing here takes it at once (its sound is played here).
+        let (a, o, fp) = (audio.clone(), out.clone(), file.clone());
         renderer.window.set_audio_handler(Arc::new(move |muted, volume| {
             if muted.is_some() || volume.is_some() {
                 let mut cur = a.lock().unwrap();
@@ -1261,6 +1326,9 @@ impl ChildVideo {
                 }
                 if let Some(v) = volume {
                     cur.1 = v.clamp(0.0, 1.0);
+                }
+                if let Some(v) = fp.lock().unwrap().as_ref().and_then(|f| f.volume.lock().unwrap().clone()) {
+                    v.set_property("volume", if cur.0 { 0.0 } else { cur.1 as f64 });
                 }
                 let _ = videolink::write_json(&mut *o.lock().unwrap(), &FromVideo::Audio { muted, volume });
             }
@@ -1280,9 +1348,155 @@ impl ChildVideo {
             // A new process starts at a keyframe (one may have come before it was ready).
             wait_key: true,
             wait_since: None,
+            file,
+            file_error: Arc::default(),
         };
         v.reporter();
         v
+    }
+
+    /// Plays a file from the chat (0.5) in this window: `filesrc ! decodebin3`, the picture to
+    /// the same presentation as a stream's (but timed by the clock), the sound to the default
+    /// output. Only the decoders the app ships: no FFmpeg, no D3D12 ones (they are lowered
+    /// here, so a test run plays as the installed app does).
+    fn play_file(&mut self, path: &str) -> Result<(), String> {
+        if let Some(old) = self.file.lock().unwrap().take() {
+            let _ = old.pipeline.set_state(gst::State::Null);
+        }
+        let reg = gst::Registry::get();
+        for plugin in ["libav", "d3d12"] {
+            for f in reg.features_by_plugin(plugin) {
+                f.set_rank(gst::Rank::NONE);
+            }
+        }
+        let pipeline = gst::Pipeline::with_name("file");
+        pipeline.set_context(&self.renderer.context);
+        let err = self.file_error.clone();
+        crate::drain_bus_with(
+            &pipeline,
+            "file",
+            Some(Box::new(move |m, _| {
+                err.lock().unwrap().get_or_insert(m);
+            })),
+        );
+        let src = crate::viewer::make("filesrc")?;
+        src.set_property("location", path);
+        let dec = crate::viewer::make("decodebin3")?;
+        pipeline.add_many([&src, &dec]).map_err(|e| e.to_string())?;
+        src.link(&dec).map_err(|e| e.to_string())?;
+        let volume: Arc<Mutex<Option<gst::Element>>> = Arc::default();
+        let has_video = Arc::new(AtomicBool::new(false));
+        let (branches, eos): (Arc<std::sync::atomic::AtomicU32>, Arc<std::sync::atomic::AtomicU32>) = Default::default();
+        let (pw, frames, audio, vol, hv, br, eo) = (pipeline.downgrade(), self.renderer.frames.clone(), self.audio.clone(), volume.clone(), has_video.clone(), branches.clone(), eos.clone());
+        dec.connect_pad_added(move |_, pad| {
+            let Some(p) = pw.upgrade() else { return };
+            let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
+            let name = caps.structure(0).map(|s| s.name().to_string()).unwrap_or_default();
+            let chain: Result<Vec<gst::Element>, String> = if name.starts_with("video/") {
+                // One picture: a second video stream (rare) is left out.
+                if hv.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                (|| {
+                    let mut v = vec![crate::viewer::make("queue")?, crate::viewer::make("d3d11upload")?];
+                    let tail = crate::viewer::video_tail(Some(frames.clone()))?;
+                    // A file is shown at its own pace (a stream is shown as it comes).
+                    if let Some(s) = tail.last() {
+                        s.set_property("sync", true);
+                    }
+                    v.extend(tail);
+                    Ok(v)
+                })()
+            } else if name.starts_with("audio/") {
+                if vol.lock().unwrap().is_some() {
+                    return;
+                }
+                (|| {
+                    let v = crate::viewer::make("volume")?;
+                    let (m, l) = *audio.lock().unwrap();
+                    v.set_property("volume", if m { 0.0 } else { l as f64 });
+                    *vol.lock().unwrap() = Some(v.clone());
+                    // Tests: STREAMER_DEBUG_SILENT_PLAYBACK plays nothing (still at the clock's pace).
+                    let sink = if std::env::var_os("STREAMER_DEBUG_SILENT_PLAYBACK").is_some() {
+                        let s = crate::viewer::make("fakesink")?;
+                        s.set_property("sync", true);
+                        s
+                    } else {
+                        crate::viewer::make("wasapi2sink")?
+                    };
+                    Ok(vec![crate::viewer::make("queue")?, crate::viewer::make("audioconvert")?, crate::viewer::make("audioresample")?, v, sink])
+                })()
+            } else {
+                return;
+            };
+            let chain = match chain {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("video process: the file's {name} cannot be played: {e}");
+                    return;
+                }
+            };
+            let refs: Vec<&gst::Element> = chain.iter().collect();
+            if p.add_many(&refs).is_err() || gst::Element::link_many(&refs).is_err() {
+                return;
+            }
+            for e in &chain {
+                let _ = e.sync_state_with_parent();
+            }
+            let Some(sink_pad) = chain[0].static_pad("sink") else { return };
+            if pad.link(&sink_pad).is_err() {
+                eprintln!("video process: the file's {name} not linked");
+                return;
+            }
+            br.fetch_add(1, Ordering::SeqCst);
+            // The end of this part (all parts ended: the file played to its end).
+            let eo = eo.clone();
+            if let Some(last) = chain.last().and_then(|l| l.static_pad("sink")) {
+                last.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+                    if matches!(info.event().map(|e| e.type_()), Some(gst::EventType::Eos)) {
+                        eo.fetch_add(1, Ordering::SeqCst);
+                    }
+                    gst::PadProbeReturn::Ok
+                });
+            }
+            eprintln!("video process: playing the file's {name}");
+        });
+        pipeline.set_state(gst::State::Playing).map_err(|e| format!("not started: {e}"))?;
+        *self.file.lock().unwrap() = Some(FilePlay { pipeline, volume, has_video, branches, eos, playing: AtomicBool::new(true) });
+        Ok(())
+    }
+
+    /// The file's buttons (`ToVideo::PlayControl`).
+    fn file_control(&mut self, what: &str, value: f64) {
+        let g = self.file.lock().unwrap();
+        let Some(f) = g.as_ref() else { return };
+        match what {
+            "play" => {
+                // Played to its end: from the start again.
+                if f.branches.load(Ordering::SeqCst) > 0 && f.eos.load(Ordering::SeqCst) >= f.branches.load(Ordering::SeqCst) {
+                    f.eos.store(0, Ordering::SeqCst);
+                    let _ = f.pipeline.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT, gst::ClockTime::ZERO);
+                }
+                let _ = f.pipeline.set_state(gst::State::Playing);
+                f.playing.store(true, Ordering::SeqCst);
+            }
+            "pause" => {
+                let _ = f.pipeline.set_state(gst::State::Paused);
+                f.playing.store(false, Ordering::SeqCst);
+            }
+            "seek" => {
+                f.eos.store(0, Ordering::SeqCst);
+                let _ = f.pipeline.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT, gst::ClockTime::from_mseconds(value.max(0.0) as u64));
+            }
+            "volume" => {
+                let v = value.clamp(0.0, 2.0);
+                self.audio.lock().unwrap().1 = v as f32;
+                if let Some(e) = f.volume.lock().unwrap().as_ref() {
+                    e.set_property("volume", v);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The decoder chain for a stream; a new one replaces the old (caps or decoder changed).
@@ -1467,6 +1681,13 @@ impl ChildVideo {
     fn command(&mut self, m: ToVideo) {
         let w = &self.renderer.window;
         match m {
+            ToVideo::PlayFile { path } => {
+                if let Err(e) = self.play_file(&path) {
+                    eprintln!("video process: cannot play the file: {e}");
+                    *self.file_error.lock().unwrap() = Some(e);
+                }
+            }
+            ToVideo::PlayControl { what, value } => self.file_control(&what, value),
             ToVideo::Stream { caps, decoder } => {
                 // Without a decoder the picture would stay a loader for good: end, so the app
                 // starts a new process (and after repeated failures says the video stopped).
@@ -1510,6 +1731,8 @@ impl ChildVideo {
     fn reporter(&self) {
         let (out, acc, stats, closed, window, stop) = (self.out.clone(), self.acc.clone(), self.renderer.stats.clone(), self.renderer.closed.clone(), self.renderer.window, self.stop.clone());
         let (sent, offset) = (self.sent.clone(), self.offset.clone());
+        let (file, file_error) = (self.file.clone(), self.file_error.clone());
+        let mut tick = 0u64;
         // STREAMER_DEBUG_LATENCY_AT_DECODER: the delay up to the decoder, as before (shown frames
         // added the time to the screen: the badge's "latency" is from the streamer's capture to
         // this screen, 2026-12-05).
@@ -1566,6 +1789,20 @@ impl ChildVideo {
                     last = (p, s, d, u);
                     if videolink::write_json(&mut *out.lock().unwrap(), &m).is_err() {
                         return;
+                    }
+                    // A file playing (or one that could not): how it goes, every 300 ms.
+                    tick += 1;
+                    if tick % 3 == 0 {
+                        let error = file_error.lock().unwrap().clone();
+                        let pb = match file.lock().unwrap().as_ref() {
+                            Some(f) => Some(f.report(error)),
+                            None => error.map(|e| videolink::PlaybackMsg { error: Some(e), ..Default::default() }),
+                        };
+                        if let Some(pb) = pb {
+                            if videolink::write_json(&mut *out.lock().unwrap(), &FromVideo::Playback(pb)).is_err() {
+                                return;
+                            }
+                        }
                     }
                 }
             })

@@ -266,7 +266,7 @@ impl Shell {
         let menu_open = self.menu_open() && self.menus_inline() && std::env::var_os("STREAMER_DEBUG_LISTS_UNDER_VIDEO").is_none();
         // And while the middle shows no stage (Home, the studio, a folded stage).
         // A dialog in its own window (settings, go-live) leaves them shown, under it.
-        let hide = self.join_shown() || self.dialog_inline() || list_open || menu_open || self.chat.picking || self.chat.lightbox.is_some() || (core::chats::enabled() && self.stage_hidden() && !(self.layout.theater && !self.narrow()));
+        let hide = self.join_shown() || self.dialog_inline() || list_open || menu_open || self.chat.picking || self.chat.lightbox.is_some() || core::player::view().is_some() || (core::chats::enabled() && self.stage_hidden() && !(self.layout.theater && !self.narrow()));
         let session = self.core.session.lock().unwrap().clone();
         // By identity: a stopped watch and a new one of the same streamer differ.
         let mut watches: Vec<usize> = session.map(|s| s.watching().iter().map(|w| std::sync::Arc::as_ptr(w) as usize).collect()).unwrap_or_default();

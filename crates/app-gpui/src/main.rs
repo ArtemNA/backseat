@@ -22,6 +22,7 @@ mod theater;
 mod dialog_window;
 mod game_ui;
 mod direct_ui;
+mod player_ui;
 mod tray;
 mod autostart;
 mod api;
@@ -385,6 +386,7 @@ impl Shell {
         self.refresh_link();
         // An invite to a direct connection declined, expired, failed: said under the header.
         self.dm_direct_news();
+        player_ui::test_report();
         // A video window that shows fewer frames than come: said over that video (under its
         // badge), not in a line over the videos that came and went and moved them (2026-12-04).
         // STREAMER_DEBUG_NOTICE_LINE: in the line, as before (the spoiled variant).
@@ -1122,6 +1124,10 @@ impl Shell {
             return;
         }
         // Esc first closes a picture shown big.
+        if key == "escape" && core::player::view().is_some() {
+            self.close_player(cx);
+            return;
+        }
         if key == "escape" && self.chat.lightbox.take().is_some() {
             cx.notify();
             return;
@@ -1490,6 +1496,8 @@ impl Render for Shell {
             .children(game_menu)
             .children(link_menu)
             .children(lightbox)
+            // A sound or video file from the chat playing.
+            .children(self.player_overlay(window, cx))
             .children(link_tip)
             .children(dialog)
             .into_any_element()

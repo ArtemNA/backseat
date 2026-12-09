@@ -63,7 +63,25 @@ pub enum ToVideo {
     PlaceAgain,
     /// The stream's sound as the app has it, for the video window's own controls.
     Audio { muted: bool, volume: f32 },
+    /// A file from the chat to play instead of a stream (0.5): decoded and shown here, its
+    /// sound played here too.
+    PlayFile { path: String },
+    /// The file's playback: "play", "pause", "seek" (`value`: ms), "volume" (`value`: 0..2).
+    PlayControl { what: String, value: f64 },
     Close,
+}
+
+/// How a file plays (the video process to the app, every 250 ms while one plays).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PlaybackMsg {
+    pub pos_ms: u64,
+    pub dur_ms: u64,
+    pub playing: bool,
+    pub ended: bool,
+    /// It has a picture (a video file), not only sound.
+    pub has_video: bool,
+    /// It cannot be played (no decoder for it, a damaged file).
+    pub error: Option<String>,
 }
 
 /// The video process to the app.
@@ -115,6 +133,8 @@ pub enum FromVideo {
     Audio { muted: Option<bool>, volume: Option<f32> },
     /// The decoder needs a keyframe.
     Keyframe,
+    /// A file's playback (`ToVideo::PlayFile`).
+    Playback(PlaybackMsg),
 }
 
 pub enum Msg<T> {

@@ -592,6 +592,14 @@ impl Shell {
     /// A file's button: download (a partial one is hashed again first: seconds per GB),
     /// cancel, full speed, show in Explorer. Off the UI thread; drawn again when done.
     fn file_do(&mut self, file_id: String, what: &'static str, cx: &mut Context<Self>) {
+        // "Play" (0.5): a sound or video file here, in the player over the chat.
+        if what == "play" {
+            if let Some(FileState::Done { path }) = self.chat.files.get(&file_id).cloned() {
+                let name = self.chat.msgs.iter().flat_map(|m| m.files.iter()).find(|f| f.file_id == file_id).map(|f| f.name.clone()).unwrap_or_default();
+                self.open_player(path, name, cx);
+            }
+            return;
+        }
         let room = self.chat.via();
         let run = move || -> Result<(), String> {
             match what {
@@ -1264,6 +1272,11 @@ impl Shell {
             }
             FileState::Failed { why } => (tf("chat.file_failed", &[("why", why)]).to_string(), vec![btn(t("chat.retry"), "get", true)], None),
         };
+        // A sound or video file here: "Play" first (the player checks what is inside).
+        let mut actions = actions;
+        if matches!(state, FileState::Done { .. }) && chat::files::media_name(&f.name).is_some() {
+            actions.insert(0, btn(t("player.play"), "play", true));
+        }
         // A picture by its name, not the type its sender wrote (as the ones that come by
         // themselves: `chats::auto_picture`).
         let is_picture = chat::files::mime_of(&chat::files::safe_name(&f.name)).starts_with("image/");
@@ -1864,6 +1877,18 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                 // remote; a picture's "Always from <arg>" / "Always in this room" (the newest one
                 // from them waiting); the room menu's rights for the open room ("deny", "server",
                 // "allowroom"); "offline": the room menu's "Go offline here".
+                // The player (0.5), as its buttons: "Play" on the file named <arg>, its pause,
+                // play, a click on its bar at <arg> ms, close.
+                "play" => match s.chat.msgs.iter().flat_map(|m| m.files.iter()).find(|f| f.name == arg).map(|f| f.file_id.clone()) {
+                    Some(id) => s.file_do(id, "play", cx),
+                    None => eprintln!("test: chat no file {arg}"),
+                },
+                "ppause" | "presume" => {
+                    eprintln!("test: chat {action}");
+                    backseat_core::player::control(if action == "ppause" { "pause" } else { "play" }, 0.0)
+                }
+                "pseek" => backseat_core::player::control("seek", arg.parse().unwrap_or(0.0)),
+                "pclose" => s.close_player(cx),
                 "getall" => {
                     let ids: Vec<String> = s.chat.msgs.iter().filter(|m| !m.mine).flat_map(|m| m.files.iter()).filter(|f| matches!(s.chat.files.get(&f.file_id), None | Some(FileState::Remote))).map(|f| f.file_id.clone()).collect();
                     eprintln!("test: chat getall {}", ids.len());

@@ -9,6 +9,7 @@ pub mod games;
 pub mod profile;
 pub mod dm_direct;
 pub mod file_rights;
+pub mod player;
 mod preview;
 pub mod sampler;
 pub mod update;

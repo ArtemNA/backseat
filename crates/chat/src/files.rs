@@ -261,6 +261,37 @@ pub fn sniff_bytes(b: &[u8]) -> Sniff {
     Sniff::Other
 }
 
+/// A sound or video file by its name: what the player offers to play.
+pub fn media_name(name: &str) -> Option<&'static str> {
+    let n = safe_name(name).to_ascii_lowercase();
+    match n.rsplit_once('.').map(|(_, e)| e).unwrap_or("") {
+        "mp4" | "m4v" | "mov" | "webm" | "mkv" => Some("video"),
+        "mp3" | "m4a" | "aac" | "ogg" | "oga" | "opus" | "wav" | "flac" => Some("audio"),
+        _ => None,
+    }
+}
+
+/// Whether what is inside is a sound or video container the player takes (MP4/MOV/M4A,
+/// Matroska/WebM, Ogg, MP3, WAV, FLAC, ADTS AAC) - never by the name alone: a program named
+/// "clip.mp4" is not played.
+pub fn media_inside(b: &[u8]) -> bool {
+    let at = |o: usize, p: &[u8]| b.len() >= o + p.len() && &b[o..o + p.len()] == p;
+    at(4, b"ftyp")
+        || at(0, b"\x1a\x45\xdf\xa3")
+        || at(0, b"OggS")
+        || at(0, b"ID3")
+        || (b.len() >= 2 && b[0] == 0xff && (b[1] & 0xe0) == 0xe0)
+        || (at(0, b"RIFF") && at(8, b"WAVE"))
+        || at(0, b"fLaC")
+}
+
+/// `media_inside` for a file here (its first 16 bytes).
+pub fn media_file(path: &Path) -> bool {
+    let mut b = [0u8; 16];
+    let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut b)).unwrap_or(0);
+    media_inside(&b[..n])
+}
+
 /// How safe a file from someone else looks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Assessment {
@@ -1026,6 +1057,24 @@ mod tests {
         assert_eq!(safe_name("ok name (1).zip"), "ok name (1).zip");
         assert_eq!(safe_name(&format!("{}.png", "x".repeat(300))).chars().count(), 120);
         assert!(safe_name(&format!("{}.png", "x".repeat(300))).ends_with(".png"));
+    }
+
+    #[test]
+    fn media_by_name_and_by_inside() {
+        assert_eq!(media_name("clip.MP4"), Some("video"));
+        assert_eq!(media_name("song.flac"), Some("audio"));
+        assert_eq!(media_name("setup.exe"), None);
+        assert!(media_inside(b"\x00\x00\x00\x20ftypisom"));
+        assert!(media_inside(b"\x1a\x45\xdf\xa3\x01"));
+        assert!(media_inside(b"OggS\x00"));
+        assert!(media_inside(b"ID3\x04"));
+        assert!(media_inside(b"\xff\xfb\x90\x00"));
+        assert!(media_inside(b"RIFF\x24\x00\x00\x00WAVEfmt "));
+        assert!(media_inside(b"fLaC\x00"));
+        // A program named as a clip, a zip, nothing.
+        assert!(!media_inside(b"MZ\x90\x00"));
+        assert!(!media_inside(b"PK\x03\x04"));
+        assert!(!media_inside(b""));
     }
 
     #[test]
