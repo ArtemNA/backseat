@@ -116,6 +116,97 @@ pub fn watch_ts(pad: &gst::Pad, name: String) {
     });
 }
 
+/// How early the buffers reach `sink` (an audio sink): its running time plus the pipeline's
+/// latency (when it is due) less the clock's running time now. A buffer that comes too late
+/// loses its first part to silence in the device: a listener's voice lost 0.5-2 ms ~20 times a
+/// second (2026-12-09) with nothing lost before the sink. Once a minute: the least margin,
+/// and how many buffers came with under 5 ms and late.
+pub fn watch_sink_margin(sink: &gst::Element, name: &'static str) {
+    if off() {
+        return;
+    }
+    let Some(pad) = sink.static_pad("sink") else { return };
+    // The pipeline's latency, asked off the streaming thread now and then.
+    let latency = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    #[derive(Default)]
+    struct Minute {
+        n: u64,
+        least_us: Option<i64>,
+        under5: u64,
+        late: u64,
+    }
+    let minute: Arc<Mutex<Minute>> = Arc::default();
+    let (weak, lat, min2) = (sink.downgrade(), latency.clone(), minute.clone());
+    let _ = std::thread::Builder::new().name("diag-margin".into()).spawn(move || {
+        let mut since = Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            let Some(sink) = weak.upgrade() else { return };
+            let mut top = sink.clone();
+            while let Some(p) = top.parent().and_then(|p| p.downcast::<gst::Element>().ok()) {
+                top = p;
+            }
+            let mut q = gst::query::Latency::new();
+            if top.query(&mut q) {
+                lat.store(q.result().1.nseconds(), std::sync::atomic::Ordering::Relaxed);
+            }
+            // Tests: STREAMER_DEBUG_MARGIN_SECS, a shorter period than the minute.
+            let every = std::env::var("STREAMER_DEBUG_MARGIN_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(60);
+            if since.elapsed() >= Duration::from_secs(every) {
+                since = Instant::now();
+                let m = std::mem::take(&mut *min2.lock().unwrap());
+                if let Some(least) = m.least_us {
+                    eprintln!(
+                        "diag margin {name}, last minute: {} buffers, least {:.1} ms early, under 5 ms {}, late {} (pipeline latency {} ms)",
+                        m.n,
+                        least as f64 / 1000.0,
+                        m.under5,
+                        m.late,
+                        lat.load(std::sync::atomic::Ordering::Relaxed) / 1_000_000
+                    );
+                }
+            }
+        }
+    });
+    // Tests only: STREAMER_DEBUG_SINK_LATE_MS=<ms> holds every 50th buffer that long before the
+    // sink (the spoiled variant: the margin must show late buffers).
+    if let Some(ms) = std::env::var("STREAMER_DEBUG_SINK_LATE_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        let n = std::sync::atomic::AtomicU64::new(0);
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            if n.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 50 == 49 {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
+    pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+        let lat = latency.load(std::sync::atomic::Ordering::Relaxed);
+        let Some(b) = info.buffer() else { return gst::PadProbeReturn::Ok };
+        if lat == u64::MAX || b.flags().contains(gst::BufferFlags::GAP) {
+            return gst::PadProbeReturn::Ok;
+        }
+        let (Some(pts), Some(el)) = (b.pts(), pad.parent_element()) else { return gst::PadProbeReturn::Ok };
+        let (Some(clock), Some(base)) = (el.clock(), el.base_time()) else { return gst::PadProbeReturn::Ok };
+        let Some(seg) = pad.sticky_event::<gst::event::Segment>(0) else { return gst::PadProbeReturn::Ok };
+        let Some(seg) = seg.segment().downcast_ref::<gst::ClockTime>() else { return gst::PadProbeReturn::Ok };
+        let Some(rt) = seg.to_running_time(pts) else { return gst::PadProbeReturn::Ok };
+        let Some(now) = clock.time().checked_sub(base) else { return gst::PadProbeReturn::Ok };
+        // The sink plays it ts-offset later still (the compatible output).
+        let offset = if el.has_property("ts-offset") { el.property::<i64>("ts-offset") } else { 0 };
+        let margin_us = (rt.nseconds() as i64 + lat as i64 + offset - now.nseconds() as i64) / 1000;
+        let mut m = minute.lock().unwrap();
+        m.n += 1;
+        m.least_us = Some(m.least_us.map_or(margin_us, |l| l.min(margin_us)));
+        if margin_us < 5_000 {
+            m.under5 += 1;
+        }
+        if margin_us < 0 {
+            m.late += 1;
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
 /// Once a minute, each jitter buffer of `webrtc` that lost, got late or duplicate packets in
 /// that minute: its counts and average jitter. `label` names the connection in the log.
 pub fn watch_jitterbuffers(webrtc: &gst::Element, label: String) {

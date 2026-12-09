@@ -87,6 +87,8 @@ pub fn get() -> Result<Arc<Playback>, String> {
 /// ~2 ms of near silence every 10 ms). Read when the speakers' sink is made (the app's start; a
 /// change takes effect after a restart).
 static COMPAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How much later the compatible output plays the mix (`sink_for_inner`).
+pub const COMPAT_EXTRA_MS: u64 = 60;
 
 pub fn set_compatible_output(on: bool) {
     COMPAT.store(on, Ordering::SeqCst);
@@ -390,6 +392,7 @@ pub fn devices(input: bool) -> Vec<Device> {
 fn sink_for(silent: bool, device: &Option<String>) -> Result<gst::Element, String> {
     let s = sink_for_inner(silent, device)?;
     crate::diag::watch_ts(&s.static_pad("sink").unwrap(), "shared output to the speakers".into());
+    crate::diag::watch_sink_margin(&s, "shared output to the speakers");
     Ok(s)
 }
 
@@ -401,9 +404,17 @@ fn sink_for_inner(silent: bool, device: &Option<String>) -> Result<gst::Element,
     crate::diag::watch_output_format(&s, "playback");
     // Tests only: STREAMER_DEBUG_PLAYBACK_LOW_LATENCY: the device's shortest period (low_latency);
     // STREAMER_DEBUG_PLAYBACK_BUFFER_MS="<buffer>,<period>": other buffer and period (ms).
-    let compat = COMPAT.load(Ordering::SeqCst);
+    // Tests: STREAMER_DEBUG_COMPAT_OUTPUT turns it on without the app's setting (voicechat).
+    let compat = COMPAT.load(Ordering::SeqCst) || std::env::var_os("STREAMER_DEBUG_COMPAT_OUTPUT").is_some();
     if compat {
-        eprintln!("playback: compatible output (100 ms buffer, 20 ms period)");
+        // wasapi2sink (GStreamer 1.28) keeps its own device buffer and period whatever
+        // buffer-time and latency-time say (2026-12-09: 1056 frames and 480 either way), so the
+        // compatible output gave nothing more. It plays the mix `COMPAT_EXTRA_MS` later instead:
+        // that much more time for a late piece to reach the device before its turn.
+        eprintln!("playback: compatible output ({COMPAT_EXTRA_MS} ms more margin)");
+        if s.has_property("ts-offset") {
+            s.set_property("ts-offset", (COMPAT_EXTRA_MS * 1_000_000) as i64);
+        }
     }
     if s.has_property("low-latency") {
         s.set_property("low-latency", low_latency() && !compat);
