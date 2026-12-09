@@ -4,7 +4,7 @@ members = ["crates/protocol", "crates/server", "crates/media", "crates/chat", "c
 exclude = ["probes"]
 
 [workspace.package]
-version = "0.4.1-beta.1"
+version = "0.4.1"
 edition = "2021"
 publish = false
 

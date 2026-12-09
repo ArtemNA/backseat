@@ -2,6 +2,15 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.4.1
+
+A fix for voices that crackle on some PCs. Works with everyone on 0.4.0 and 0.3.
+
+- **Voices no longer crackle on sound devices with an uneven buffer** (2 ms of silence every 10 ms, heard on some headsets after a while in voice, and gone only when someone rejoined). The sound device took a little more ahead than Backseat had ready; voices and sounds now play 30 ms later, which leaves it enough. In a test on such a device: the margin went from 10-30 ms to 50-60 ms.
+- **"Compatible sound output" now really does something:** 60 ms more on top. Before, it asked for a bigger buffer, which the sound device ignored.
+- **"Record 30 s for diagnosis" counts dropouts:** short runs of silence inside sound, which the old check missed when they came at no fixed place.
+- The logs say once a minute how early sound reaches each output, by the device's own clock too, and how often it came late.
+
 ## 0.4.1-beta.1
 
 A test build of 0.4.0 for voices that crackle on some PCs. Works with everyone on 0.4.0 and 0.3.
