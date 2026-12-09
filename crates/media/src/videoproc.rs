@@ -392,6 +392,11 @@ impl Remote {
 
     /// A file's button: "play", "pause", "seek" (ms), "volume" (0..2).
     pub fn file_control(&self, what: &str, value: f64) {
+        // "fullscreen": its window comes to the front, as a stream's does (the keys go to it).
+        if what == "fullscreen" {
+            self.command_foreground(ToVideo::PlayControl { what: what.into(), value });
+            return;
+        }
         self.send(Out::Json(ToVideo::PlayControl { what: what.into(), value }));
     }
 
@@ -1295,6 +1300,54 @@ impl FilePlay {
     }
 }
 
+/// Tests only: STREAMER_DEBUG_PLAYER_NO_FS: the player's fullscreen button and keys do nothing
+/// (the spoiled variant, as before).
+#[cfg(windows)]
+fn player_no_fs() -> bool {
+    std::env::var_os("STREAMER_DEBUG_PLAYER_NO_FS").is_some()
+}
+
+/// A file's control (the app's buttons, the window's keys): play, pause, seek (ms), seek by (ms,
+/// relative), volume (0..2), toggle (play or pause).
+#[cfg(windows)]
+fn file_do(file: &Arc<Mutex<Option<FilePlay>>>, audio: &Arc<Mutex<(bool, f32)>>, what: &str, value: f64) {
+    let g = file.lock().unwrap();
+    let Some(f) = g.as_ref() else { return };
+    let ended = || f.branches.load(Ordering::SeqCst) > 0 && f.eos.load(Ordering::SeqCst) >= f.branches.load(Ordering::SeqCst);
+    let seek = |ms: u64| {
+        f.eos.store(0, Ordering::SeqCst);
+        let _ = f.pipeline.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT, gst::ClockTime::from_mseconds(ms));
+    };
+    let what = if what == "toggle" { if f.playing.load(Ordering::SeqCst) && !ended() { "pause" } else { "play" } } else { what };
+    match what {
+        "play" => {
+            // Played to its end: from the start again.
+            if ended() {
+                seek(0);
+            }
+            let _ = f.pipeline.set_state(gst::State::Playing);
+            f.playing.store(true, Ordering::SeqCst);
+        }
+        "pause" => {
+            let _ = f.pipeline.set_state(gst::State::Paused);
+            f.playing.store(false, Ordering::SeqCst);
+        }
+        "seek" => seek(value.max(0.0) as u64),
+        "by" => {
+            let pos = f.pipeline.query_position::<gst::ClockTime>().map(|t| t.mseconds() as f64).unwrap_or(0.0);
+            let dur = f.pipeline.query_duration::<gst::ClockTime>().map(|t| t.mseconds() as f64).unwrap_or(f64::MAX);
+            seek((pos + value).clamp(0.0, dur) as u64);
+        }
+        "volume" => {
+            let v = value.clamp(0.0, 2.0);
+            audio.lock().unwrap().1 = v as f32;
+            if let Some(e) = f.volume.lock().unwrap().as_ref() {
+                e.set_property("volume", v);
+            }
+        }
+        _ => {}
+    }
+}
 #[cfg(windows)]
 #[derive(Default)]
 struct Acc {
@@ -1334,6 +1387,20 @@ impl ChildVideo {
             }
             *a.lock().unwrap()
         }));
+        // A file playing: Space, Left and Right in the window (fullscreen too).
+        let (fk, ak) = (file.clone(), audio.clone());
+        renderer.window.set_key_handler(Some(Arc::new(move |key| {
+            if player_no_fs() || fk.lock().unwrap().is_none() {
+                return false;
+            }
+            match key {
+                0x20 => file_do(&fk, &ak, "toggle", 0.0),
+                0x25 => file_do(&fk, &ak, "by", -5000.0),
+                0x27 => file_do(&fk, &ak, "by", 5000.0),
+                _ => return false,
+            }
+            true
+        })));
         let v = ChildVideo {
             pipeline,
             renderer,
@@ -1468,38 +1535,14 @@ impl ChildVideo {
 
     /// The file's buttons (`ToVideo::PlayControl`).
     fn file_control(&mut self, what: &str, value: f64) {
-        let g = self.file.lock().unwrap();
-        let Some(f) = g.as_ref() else { return };
-        match what {
-            "play" => {
-                // Played to its end: from the start again.
-                if f.branches.load(Ordering::SeqCst) > 0 && f.eos.load(Ordering::SeqCst) >= f.branches.load(Ordering::SeqCst) {
-                    f.eos.store(0, Ordering::SeqCst);
-                    let _ = f.pipeline.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT, gst::ClockTime::ZERO);
-                }
-                let _ = f.pipeline.set_state(gst::State::Playing);
-                f.playing.store(true, Ordering::SeqCst);
+        if what == "fullscreen" {
+            if !player_no_fs() {
+                self.renderer.window.toggle_fullscreen();
             }
-            "pause" => {
-                let _ = f.pipeline.set_state(gst::State::Paused);
-                f.playing.store(false, Ordering::SeqCst);
-            }
-            "seek" => {
-                f.eos.store(0, Ordering::SeqCst);
-                let _ = f.pipeline.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT, gst::ClockTime::from_mseconds(value.max(0.0) as u64));
-            }
-            "volume" => {
-                let v = value.clamp(0.0, 2.0);
-                self.audio.lock().unwrap().1 = v as f32;
-                if let Some(e) = f.volume.lock().unwrap().as_ref() {
-                    e.set_property("volume", v);
-                }
-            }
-            _ => {}
+            return;
         }
-    }
-
-    /// The decoder chain for a stream; a new one replaces the old (caps or decoder changed).
+        file_do(&self.file, &self.audio, what, value);
+    }    /// The decoder chain for a stream; a new one replaces the old (caps or decoder changed).
     fn build(&mut self, caps: &str, decoder: &str) -> Result<(), String> {
         if self.stream.as_ref().is_some_and(|(c, d)| c == caps && d == decoder) {
             return Ok(());

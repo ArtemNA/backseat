@@ -1888,6 +1888,11 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                     backseat_core::player::control(if action == "ppause" { "pause" } else { "play" }, 0.0)
                 }
                 "pseek" => backseat_core::player::control("seek", arg.parse().unwrap_or(0.0)),
+                // Its fullscreen button.
+                "pfull" => {
+                    eprintln!("test: chat pfull");
+                    backseat_core::player::control("fullscreen", 0.0)
+                }
                 "pclose" => s.close_player(cx),
                 "getall" => {
                     let ids: Vec<String> = s.chat.msgs.iter().filter(|m| !m.mine).flat_map(|m| m.files.iter()).filter(|f| matches!(s.chat.files.get(&f.file_id), None | Some(FileState::Remote))).map(|f| f.file_id.clone()).collect();

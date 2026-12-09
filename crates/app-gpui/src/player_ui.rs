@@ -147,6 +147,9 @@ impl Shell {
                 core::player::control("volume", v);
                 cx.notify();
             })))
+            // On the whole screen (the video process's own window; Esc or a double click back,
+            // Space pauses, Left/Right 5 s). Only with a picture.
+            .when(v.has_video, |d| d.child(btn("player-fullscreen", "icons/maximize.svg").on_click(|_, _, _| core::player::control("fullscreen", 0.0))))
             .child(btn("player-close", "icons/close.svg").on_click(cx.listener(|s, _, _, cx| s.close_player(cx))));
         let status = if let Some(e) = &v.error {
             Some(tf("player.failed", &[("e", e)]))

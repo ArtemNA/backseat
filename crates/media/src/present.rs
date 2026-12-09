@@ -130,6 +130,13 @@ impl Window {
         self.update(|_| ());
     }
 
+    /// Keys the window does not take itself (a file playing: Space, Left, Right).
+    pub fn set_key_handler(&self, handler: Option<KeyHandler>) {
+        if let Some(st) = WINDOWS.lock().unwrap().get_mut(&self.hwnd) {
+            st.keys = handler;
+        }
+    }
+
     pub fn set_audio_handler(&self, handler: AudioHandler) {
         if let Some(st) = WINDOWS.lock().unwrap().get_mut(&self.hwnd) {
             st.audio = Some(handler);
@@ -288,6 +295,8 @@ struct WinState {
     fs_from_embedded: bool,
     /// Sets and reads the stream's sound for the controls drawn over the video.
     audio: Option<AudioHandler>,
+    /// Keys for what plays in the window (a file: pause, seek), else none.
+    keys: Option<KeyHandler>,
     /// The controls show until then (the mouse moved).
     controls_until: Option<std::time::Instant>,
     /// The volume bar is being dragged.
@@ -301,6 +310,8 @@ struct WinState {
 
 /// Sets mute and/or volume (0..1) when given and returns both as they now are.
 pub type AudioHandler = Arc<dyn Fn(Option<bool>, Option<f32>) -> (bool, f32) + Send + Sync>;
+/// Gets a key (its virtual-key code); true when it took it.
+pub type KeyHandler = Arc<dyn Fn(usize) -> bool + Send + Sync>;
 
 /// How long the controls stay after the mouse stops.
 const CONTROLS_FOR: std::time::Duration = std::time::Duration::from_millis(2500);
@@ -528,6 +539,12 @@ unsafe fn controls_mouse(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> bool {
         },
         _ => false,
     }
+}
+
+/// Passes a key to the window's key handler (outside the window list's lock).
+fn file_key(hwnd: HWND, key: usize) -> bool {
+    let h = WINDOWS.lock().unwrap().get(&(hwnd.0 as isize)).and_then(|st| st.keys.clone());
+    h.is_some_and(|h| h(key))
 }
 
 /// The zoom to draw with: fullscreen and zoomed in, else None.
@@ -1419,6 +1436,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESUL
                 }
                 LRESULT(0)
             }
+            // A file playing: Space pauses and plays, Left and Right go 5 s back and on (in
+            // fullscreen too, where the app's own player bar is hidden).
+            WM_KEYDOWN if matches!(w.0, 0x20 | 0x25 | 0x27) && file_key(hwnd, w.0) => LRESULT(0),
             WM_KEYDOWN if w.0 == KEY_ESCAPE => {
                 fullscreen(hwnd, 0);
                 LRESULT(0)
@@ -1672,6 +1692,7 @@ unsafe fn run(
             hidden: false,
             fs_from_embedded: false,
             audio: None,
+            keys: None,
             controls_until: None,
             dragging: false,
             zoom: Default::default(),
