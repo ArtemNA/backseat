@@ -1689,6 +1689,12 @@ impl Shell {
                     set_setting("chat.files_full", serde_json::Value::Bool(*v));
                     cx.notify();
                 })))
+                // Watching: a longer delay against a network that holds streams back (0.5).
+                .child(Checkbox::new("set-high-latency").cursor_pointer().label(t("set.high_latency")).checked(crate::delay_ui::saved()).on_click(cx.listener(|_, v: &bool, _, cx| {
+                    crate::delay_ui::set_saved(*v);
+                    cx.notify();
+                })))
+                .child(small(t("set.high_latency_hint")))
                 .child(Checkbox::new("set-autostart").cursor_pointer().label(t("set.autostart")).checked(crate::autostart::wanted()).on_click(cx.listener(|_, v: &bool, _, cx| {
                     set_setting("autostart", serde_json::Value::Bool(*v));
                     crate::autostart::sync();

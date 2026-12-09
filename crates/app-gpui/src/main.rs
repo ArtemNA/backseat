@@ -22,6 +22,7 @@ mod theater;
 mod dialog_window;
 mod game_ui;
 mod direct_ui;
+mod delay_ui;
 mod player_ui;
 mod tray;
 mod autostart;
@@ -176,6 +177,8 @@ struct Shell {
     pub(crate) installing: Option<String>,
     /// The "version X is available" bar was closed (this run).
     update_hidden: bool,
+    /// The bar offering the longer delay for this session is up (`delay_ui`).
+    pub(crate) delay_offer: bool,
     /// Temporary rooms that ended while this app ran: never put back on the rail.
     ended: Vec<String>,
     /// The chat (the middle of the window, or Home's).
@@ -246,8 +249,9 @@ impl Shell {
         let join = join::Join::new(window, cx);
         let chat = chat_ui::ChatPanel::new(window, cx);
         let search = search_ui::SearchPanel::new(window, cx);
-        let mut shell = Shell { core, notice_hold: Default::default(), snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, voice_menu: None, link_menu: None, dialog_win: None, dialog_win_busy: false, main_win: Some(window.window_handle()), link_at: None, my_link: Default::default(), game_menu: None, link_tip: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), over_seen: Default::default(), search };
+        let mut shell = Shell { core, notice_hold: Default::default(), snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, delay_offer: false, voice_menu: None, link_menu: None, dialog_win: None, dialog_win_busy: false, main_win: Some(window.window_handle()), link_at: None, my_link: Default::default(), game_menu: None, link_tip: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), over_seen: Default::default(), search };
         voice_ui::apply_settings(&shell.core);
+        delay_ui::apply();
         shell.keep_rooms();
         // Streams start with the sound as it was last left (muted stays muted after a restart).
         {
@@ -387,6 +391,7 @@ impl Shell {
         // An invite to a direct connection declined, expired, failed: said under the header.
         self.dm_direct_news();
         player_ui::test_report();
+        self.delay_offer_tick(cx);
         // A video window that shows fewer frames than come: said over that video (under its
         // badge), not in a line over the videos that came and went and moved them (2026-12-04).
         // STREAMER_DEBUG_NOTICE_LINE: in the line, as before (the spoiled variant).
@@ -1455,6 +1460,7 @@ impl Render for Shell {
             .text_color(rgb(color::text()))
             .bg(rgb(color::main()))
             .children(self.update_bar(cx))
+            .children(self.delay_bar(cx))
             // A direct connection asked for in a private chat: invites to us, ours waiting.
             .children(self.dm_direct_bar(cx))
             // Theater mode: the highlighted stream on the whole window, nothing else.

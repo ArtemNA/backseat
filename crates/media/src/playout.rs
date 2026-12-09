@@ -48,23 +48,53 @@ const NAME: &str = "swait";
 /// 2026-12-05 (the user's call; was 200): a friend's Wi-Fi held the stream 100-310 ms 40-80
 /// times in 10 minutes, and each hold over 200 ms froze the picture and then jumped.
 pub const RESERVE_CAP_MS: u64 = 400;
+/// The cap in the "longer delay" mode (0.5, the user's ask 2026-12-08: up to 1000 ms).
+pub const RESERVE_CAP_HIGH_MS: u64 = 1000;
 
-/// `RESERVE_CAP_MS`; tests: STREAMER_DEBUG_STREAM_RESERVE_CAP_MS, another (200: as before).
+static HIGH_LATENCY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The "longer delay" mode for watched streams: the reserve goes up to `RESERVE_CAP_HIGH_MS`
+/// and remembers holds for `RESERVE_WINDOW_HIGH`. Takes effect at once, on the streams watched.
+pub fn set_high_latency(on: bool) {
+    if HIGH_LATENCY.swap(on, std::sync::atomic::Ordering::SeqCst) != on {
+        eprintln!("viewer: longer delay for streams {}", if on { "on (reserve up to 1000 ms, holds remembered 30 min)" } else { "off" });
+    }
+}
+
+/// Tests: STREAMER_DEBUG_HIGH_LATENCY turns it on without the app (the viewer program).
+pub fn high_latency() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    HIGH_LATENCY.load(std::sync::atomic::Ordering::SeqCst) || *ENV.get_or_init(|| std::env::var_os("STREAMER_DEBUG_HIGH_LATENCY").is_some())
+}
+
+/// `RESERVE_CAP_MS` (`RESERVE_CAP_HIGH_MS` in the longer delay mode); tests:
+/// STREAMER_DEBUG_STREAM_RESERVE_CAP_MS, another (200: as before).
 pub(crate) fn reserve_cap() -> u64 {
-    static C: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *C.get_or_init(|| std::env::var("STREAMER_DEBUG_STREAM_RESERVE_CAP_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(RESERVE_CAP_MS))
+    static C: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    C.get_or_init(|| std::env::var("STREAMER_DEBUG_STREAM_RESERVE_CAP_MS").ok().and_then(|v| v.parse().ok())).unwrap_or(if high_latency() { RESERVE_CAP_HIGH_MS } else { RESERVE_CAP_MS })
+}
+
+/// Over this the surplus is cut, not played faster: `HARD_MS`, or more with a higher cap (a
+/// reserve kept at 1000 ms must not be cut just for being over 600).
+fn hard_ms() -> u64 {
+    HARD_MS.max(reserve_cap() + 200)
 }
 
 /// Sound that stopped coming for longer than this was held on the way (pieces are 10-20 ms).
 const HOLD_MS: u64 = 40;
 /// Sound that stopped for longer than this was not held but lost (see `Reserve::note_gap`).
 const OUTAGE_MS: u64 = 1000;
-const RESERVE_WINDOW: Duration = Duration::from_secs(120);
+/// How long a hold is remembered: 10 minutes since 2026-12-09 (was 2; the user's day of a
+/// friend's stream: noticeable stalls 10 -> 2 for ~75 ms more delay on that bad link, none on a
+/// clean one), 30 in the longer delay mode.
+const RESERVE_WINDOW: Duration = Duration::from_secs(600);
+const RESERVE_WINDOW_HIGH: Duration = Duration::from_secs(1800);
 
-/// `RESERVE_WINDOW`; tests: STREAMER_DEBUG_STREAM_RESERVE_WINDOW_SECS, another.
+/// `RESERVE_WINDOW` (`RESERVE_WINDOW_HIGH` in the longer delay mode); tests:
+/// STREAMER_DEBUG_STREAM_RESERVE_WINDOW_SECS, another (120: as before).
 fn reserve_window() -> Duration {
-    static W: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *W.get_or_init(|| std::env::var("STREAMER_DEBUG_STREAM_RESERVE_WINDOW_SECS").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs).unwrap_or(RESERVE_WINDOW))
+    static W: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    W.get_or_init(|| std::env::var("STREAMER_DEBUG_STREAM_RESERVE_WINDOW_SECS").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs)).unwrap_or(if high_latency() { RESERVE_WINDOW_HIGH } else { RESERVE_WINDOW })
 }
 
 /// How far over the wait kept the wait may go before it is played out faster. 100 ms on top of
@@ -429,7 +459,7 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
         {
             let mut m = m2.lock().unwrap();
             // Cuts only (playing faster is counted where it is done).
-            let hard = cut && (level > HARD_MS || cut_only || cut_now);
+            let hard = cut && (level > hard_ms() || cut_only || cut_now);
             // The wait of what is played (a piece cut never waits before the speakers).
             if !hard {
                 m.0 = m.0.min(level);
@@ -455,7 +485,7 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
         let mut j = join.lock().unwrap();
         // Under HARD_MS the surplus is played out a little faster (5 %, 10 % for a bigger one)
         // instead of cut: nothing goes missing. STREAMER_DEBUG_STREAM_CUT_ONLY: cuts as before.
-        let faster = cut && s16 && level <= HARD_MS && !cut_only && !cut_now;
+        let faster = cut && s16 && level <= hard_ms() && !cut_only && !cut_now;
         if cut && !faster {
             j.1 = true;
             return gst::PadProbeReturn::Drop;
@@ -586,7 +616,7 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
             *m = (u64::MAX, 0, 0, 0, m.4, 0, 0);
         }
     });
-    eprintln!("viewer: stream sound waits before the speakers (keeps {target}..{} ms as the network holds it back; over that plays faster, cuts over {HARD_MS} ms or just after running dry)", if fixed { target } else { reserve_cap().max(target) });
+    eprintln!("viewer: stream sound waits before the speakers (keeps {target}..{} ms as the network holds it back; over that plays faster, cuts over {} ms or just after running dry)", if fixed { target } else { reserve_cap().max(target) }, hard_ms());
     q
 }
 
@@ -637,8 +667,12 @@ mod tests {
         assert_eq!(r.target(20, t + Duration::from_secs(21)), 400, "the cap");
         r.note_gap(5000, t + Duration::from_secs(150));
         r.note_gap(4000, t + Duration::from_secs(151));
-        assert_eq!(r.target(20, t + Duration::from_secs(151)), 20, "outages over a second are no holds");
-        assert_eq!(r.target(20, t + Duration::from_secs(200)), 20, "forgotten after the window");
+        assert_eq!(r.target(20, t + Duration::from_secs(151)), 400, "outages over a second are no holds (the cap is from the holds before)");
+        // Remembered 10 minutes since 2026-12-09 (2 before: gone at 200 s; spoiled with
+        // STREAMER_DEBUG_STREAM_RESERVE_WINDOW_SECS=120).
+        assert_eq!(r.target(20, t + Duration::from_secs(200)), 400, "still remembered after 3 minutes");
+        assert_eq!(r.target(20, t + Duration::from_secs(590)), 400, "and after 9");
+        assert_eq!(r.target(20, t + Duration::from_secs(625)), 20, "forgotten after the window");
     }
 
     /// A standing 119 ms with the target set again before every piece (as the queue does):

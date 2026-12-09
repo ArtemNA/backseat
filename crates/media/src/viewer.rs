@@ -1402,6 +1402,25 @@ struct VideoDelay {
     stalls: Arc<AtomicU64>,
     /// The last frame was over 20 ms late: a run of them is one hold.
     in_hold: std::sync::atomic::AtomicBool,
+    /// This stall was counted as a noticeable one already.
+    big_counted: std::sync::atomic::AtomicBool,
+}
+
+/// When noticeable stalls (100 ms or more over the reserve) were seen, on any stream watched.
+static BIG_STALLS: Mutex<std::collections::VecDeque<Instant>> = Mutex::new(std::collections::VecDeque::new());
+
+fn note_big_stall() {
+    let mut v = BIG_STALLS.lock().unwrap();
+    v.push_back(Instant::now());
+    while v.len() > 64 {
+        v.pop_front();
+    }
+}
+
+/// Noticeable stalls of the pictures watched over the last `within`.
+pub fn big_stalls(within: std::time::Duration) -> usize {
+    let now = Instant::now();
+    BIG_STALLS.lock().unwrap().iter().filter(|t| now.duration_since(**t) <= within).count()
 }
 
 #[cfg(windows)]
@@ -1428,7 +1447,7 @@ impl VideoDelay {
             );
         });
         let arrival = std::env::var_os("STREAMER_DEBUG_VIDEO_ARRIVAL_PACE").is_some();
-        Self { want, off, arrival, path: Mutex::new(FramePath::new(now)), state: Mutex::new((0.0, now, now)), pending: Arc::default(), tx: Mutex::new(None), remote, most, uncovered, in_stall: Default::default(), own: Default::default(), no_own: std::env::var_os("STREAMER_DEBUG_VIDEO_NO_OWN_RESERVE").is_some(), reserve_now: stats.video_reserve_ms.clone(), holds: stats.video_holds.clone(), stalls: stats.video_stalls.clone(), in_hold: Default::default() }
+        Self { want, off, arrival, path: Mutex::new(FramePath::new(now)), state: Mutex::new((0.0, now, now)), pending: Arc::default(), tx: Mutex::new(None), remote, most, uncovered, in_stall: Default::default(), own: Default::default(), no_own: std::env::var_os("STREAMER_DEBUG_VIDEO_NO_OWN_RESERVE").is_some(), reserve_now: stats.video_reserve_ms.clone(), holds: stats.video_holds.clone(), stalls: stats.video_stalls.clone(), in_hold: Default::default(), big_counted: Default::default() }
     }
 
     fn push(&self, remote: &crate::videoproc::Remote, f: crate::videolink::Frame) {
@@ -1485,6 +1504,13 @@ impl VideoDelay {
                 self.stalls.fetch_add(1, Ordering::Relaxed);
             } else if !uncovered {
                 self.in_stall.store(false, Ordering::Relaxed);
+            }
+            // A noticeable stall (100 ms or more over the reserve), once per stall: the app offers
+            // the longer delay mode when they come often (`big_stalls`).
+            if uncovered && late_ms - s.0 >= 100.0 && !self.big_counted.swap(true, Ordering::Relaxed) {
+                note_big_stall();
+            } else if !uncovered {
+                self.big_counted.store(false, Ordering::Relaxed);
             }
             let held = !self.arrival && late_ms > 20.0;
             if self.in_hold.swap(held, Ordering::Relaxed) != held && held {
