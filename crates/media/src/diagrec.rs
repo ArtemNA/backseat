@@ -104,7 +104,8 @@ fn record_all(d: &std::path::Path, stamp: &str) -> Result<String, String> {
         match write_wav(&p, samples) {
             Ok(()) => {
                 files += 1;
-                lines.push(format!("{name} {}", fold(samples)));
+                let (n, longest) = dropouts(samples);
+                lines.push(format!("{name} {}, dropouts {n} (longest {:.1} ms)", fold(samples), longest as f64 / 48.0));
             }
             Err(e) => lines.push(format!("{name}: not written: {e}")),
         }
@@ -262,6 +263,35 @@ pub fn fold(x: &[i16]) -> String {
     }
 }
 
+/// Dropouts in `x` (mono 48 kHz): runs of 8 to 960 samples of (near) zero with loud sound
+/// (over -40 dBFS) in the millisecond before and after: sound the output lost, which a voice
+/// never has. A listener's recording (2026-12-09) had ~150 a minute in what the process gave
+/// Windows and none in the mixer's, at no fixed place in 10 ms, so `fold` did not see them.
+pub fn dropouts(x: &[i16]) -> (usize, usize) {
+    const CTX: usize = 48;
+    let loud = |s: &[i16]| {
+        let ms: f64 = s.iter().map(|&v| (v as f64 / 32768.0).powi(2)).sum::<f64>() / s.len().max(1) as f64;
+        10.0 * ms.max(1e-12).log10() > -40.0
+    };
+    let (mut n, mut longest, mut i) = (0usize, 0usize, 0usize);
+    while i < x.len() {
+        if x[i].unsigned_abs() > 2 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < x.len() && x[i].unsigned_abs() <= 2 {
+            i += 1;
+        }
+        let len = i - start;
+        if (8..=960).contains(&len) && start >= CTX && i + CTX <= x.len() && loud(&x[start - CTX..start]) && loud(&x[i..i + CTX]) {
+            n += 1;
+            longest = longest.max(len);
+        }
+    }
+    (n, longest)
+}
+
 /// Written as `<p>.tmp`, then renamed: never a half-written WAV in a bundle of the logs.
 fn write_wav(p: &std::path::Path, s: &[i16]) -> std::io::Result<()> {
     let tmp = p.with_extension("wav.tmp");
@@ -341,5 +371,21 @@ mod tests {
         }
         let f = fold(&holed);
         assert!(f.starts_with("HOLES: 94 samples") && f.contains("at 92"), "{f}");
+    }
+
+    /// Clean sound: no dropouts; 40 zeroed samples here and there in loud sound: each counted.
+    #[test]
+    fn dropouts_are_counted() {
+        let clean = tone(48_000 * 3);
+        assert_eq!(super::dropouts(&clean), (0, 0));
+        let mut cut = clean.clone();
+        for at in [1_000usize, 7_777, 30_001, 100_000] {
+            for s in &mut cut[at..at + 40] {
+                *s = 0;
+            }
+        }
+        assert_eq!(super::dropouts(&cut), (4, 40));
+        // Silence is not a dropout.
+        assert_eq!(super::dropouts(&vec![0i16; 48_000]), (0, 0));
     }
 }

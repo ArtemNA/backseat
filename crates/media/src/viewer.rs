@@ -1665,6 +1665,7 @@ fn add_audio(
     let sink = if debug_level { make("fakesink")? } else { sink };
     crate::diag::watch_ts(&decoder.static_pad("src").unwrap(), "stream sound decoded".into());
     crate::diag::watch_ts(&sink.static_pad("sink").unwrap(), "stream sound to its speakers".into());
+    crate::diag::watch_sink_margin(&sink, "stream sound to its speakers");
     if debug_level {
         let acc = std::sync::Mutex::new((0f64, 0u64, Instant::now()));
         decoder.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, info| {
