@@ -714,6 +714,12 @@ unsafe fn apply_place(hwnd: HWND) {
     }
     if !popped {
         if !is_child {
+            // Hidden first, as a top-level window still: a window of its own (popped out) had a
+            // taskbar button, which a style changed under it left behind. Shown again below,
+            // as a child. STREAMER_DEBUG_FS_SHOWN_UNOWNED: not hidden, as before.
+            if std::env::var_os("STREAMER_DEBUG_FS_SHOWN_UNOWNED").is_none() {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
             // No owner left over from fullscreen (then the style turns it into a child).
             SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
             SetWindowLongW(hwnd, GWL_STYLE, (WS_CHILD | WS_CLIPSIBLINGS).0 as i32);
@@ -1209,7 +1215,16 @@ unsafe fn fullscreen(hwnd: HWND, mode: usize) {
         // From inside the main window: become a window of its own first, borderless at once.
         // (Through a framed window on the way, its title bar and frame showed for a moment.)
         if embedded {
-            let style = if std::env::var_os("STREAMER_DEBUG_FS_FRAMED").is_some() { WS_OVERLAPPEDWINDOW | WS_VISIBLE } else { WS_POPUP | WS_VISIBLE };
+            // Hidden while it turns into a window of its own and gets its owner: shown unowned
+            // for a moment, Windows gave it a taskbar button that the owner set after did not
+            // take away (the user saw a second window named after the streamer, 2026-12-08). It
+            // shows below, owned. STREAMER_DEBUG_FS_SHOWN_UNOWNED: shown first, as before.
+            let shown_first = std::env::var_os("STREAMER_DEBUG_FS_SHOWN_UNOWNED").is_some();
+            if !shown_first {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            let visible = if shown_first { WS_VISIBLE } else { WINDOW_STYLE(0) };
+            let style = if std::env::var_os("STREAMER_DEBUG_FS_FRAMED").is_some() { WS_OVERLAPPEDWINDOW | visible } else { WS_POPUP | visible };
             SetWindowLongW(hwnd, GWL_STYLE, style.0 as i32);
             let _ = SetParent(hwnd, None);
             // Still part of the app, not a window of its own: owned by the main window, it
