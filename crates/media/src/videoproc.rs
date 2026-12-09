@@ -1378,7 +1378,7 @@ impl ChildVideo {
                     cur.0 = m;
                 }
                 if let Some(v) = volume {
-                    cur.1 = v.clamp(0.0, 1.0);
+                    cur.1 = v.clamp(0.0, crate::viewer::MAX_VOLUME);
                 }
                 if let Some(v) = fp.lock().unwrap().as_ref().and_then(|f| f.volume.lock().unwrap().clone()) {
                     v.set_property("volume", if cur.0 { 0.0 } else { cur.1 as f64 });

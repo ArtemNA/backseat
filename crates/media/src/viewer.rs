@@ -307,7 +307,7 @@ impl Viewer {
                     a.muted.store(m, Ordering::SeqCst);
                 }
                 if let Some(v) = volume {
-                    a.volume.store((v.clamp(0.0, 1.0) * 100.0).round() as u32, Ordering::SeqCst);
+                    a.volume.store((v.clamp(0.0, MAX_VOLUME) * 100.0).round() as u32, Ordering::SeqCst);
                 }
                 if let Some(p) = p.upgrade() {
                     a.apply(&p);
@@ -730,7 +730,7 @@ impl Viewer {
 
     /// This stream's sound level, 0..1 (1: as received), as the video window's slider sets it.
     pub fn set_volume(&self, v: f32) {
-        let new = (v.clamp(0.0, 1.0) * 100.0).round() as u32;
+        let new = (v.clamp(0.0, MAX_VOLUME) * 100.0).round() as u32;
         if self.audio.volume.swap(new, Ordering::SeqCst) == new {
             return;
         }
@@ -1558,7 +1558,7 @@ static ON_SOUND: std::sync::OnceLock<Box<dyn Fn(bool, u32) + Send + Sync>> = std
 
 /// The sound new watches start with (the app sets what it saved).
 pub fn set_sound_default(muted: bool, volume: u32) {
-    *SOUND.lock().unwrap() = (muted, volume.min(100));
+    *SOUND.lock().unwrap() = (muted, volume.min(200));
 }
 
 /// Called after every change of a stream's sound, to save it. Set once.
@@ -1581,6 +1581,46 @@ impl Audio {
             v.set_property("volume", self.volume.load(Ordering::SeqCst) as f64 / 100.0 * duck);
         }
     }
+}
+
+/// A stream's loudest volume: 200 % (the user's ask 2026-12-08; it was 100 %).
+pub const MAX_VOLUME: f32 = 2.0;
+
+/// The stream's volume element with float samples before it and a limiter after it: over
+/// 100 % (up to 200 %, 2026-12-08) the louder parts are bent down softly instead of clipped.
+/// STREAMER_DEBUG_NO_LIMITER: none (the spoiled variant: what is over full scale is cut off).
+fn float_volume(volume: gst::Element) -> Result<Vec<gst::Element>, String> {
+    let f32caps = make("capsfilter")?;
+    f32caps.set_property("caps", gst::Caps::builder("audio/x-raw").field("format", "F32LE").build());
+    if std::env::var_os("STREAMER_DEBUG_NO_LIMITER").is_none() {
+        volume.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, |_, info| {
+            if let Some(gst::PadProbeData::Buffer(b)) = &mut info.data {
+                let over = b.map_readable().is_ok_and(|m| m.as_slice().as_chunks::<4>().0.iter().any(|c| f32::from_le_bytes(*c).abs() > LIMIT_KNEE));
+                if over {
+                    if let Ok(mut m) = b.make_mut().map_writable() {
+                        for c in m.as_mut_slice().as_chunks_mut::<4>().0 {
+                            *c = soft_limit(f32::from_le_bytes(*c)).to_le_bytes();
+                        }
+                    }
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
+    Ok(vec![make("audioconvert")?, f32caps, volume])
+}
+
+/// Where the limiter starts to bend (full scale is 1.0).
+const LIMIT_KNEE: f32 = 0.8;
+
+/// Below the knee as it is; above it bent towards full scale, never past it.
+fn soft_limit(x: f32) -> f32 {
+    let a = x.abs();
+    if a <= LIMIT_KNEE {
+        return x;
+    }
+    let room = 1.0 - LIMIT_KNEE;
+    (LIMIT_KNEE + room * ((a - LIMIT_KNEE) / room).tanh()).copysign(x)
 }
 
 fn add_audio(
@@ -1717,7 +1757,8 @@ fn add_audio(
     }
     let chain = if let Some((tail, input)) = shared_tail {
         *audio.output.lock().unwrap() = Some(input);
-        let mut c = vec![depay.clone(), decoder.clone(), make("audioconvert")?, volume];
+        let mut c = vec![depay.clone(), decoder.clone(), make("audioconvert")?];
+        c.extend(float_volume(volume)?);
         c.extend(tail);
         c
     } else {
@@ -1727,7 +1768,8 @@ fn add_audio(
         if paced {
             c.push(crate::playout::wait_queue(pipeline, audio.video_wait.clone()));
         }
-        c.push(volume);
+        c.extend(float_volume(volume)?);
+        c.push(make("audioconvert")?);
         // Tests only: STREAMER_DEBUG_STREAM_SINK_RATE=44100 resamples to that rate first, as
         // for speakers that run at it (the resampler's own timestamp tolerance then applies);
         // a shared-mode device takes only its own rate, so a second resampler goes back to it.
@@ -2109,5 +2151,59 @@ mod frame_path_tests {
         // 4 s with nothing, then 200 ms slower.
         let l = p.late_ms(t0 + Duration::from_millis(20 + 30 * 16 + 4000 + 200), (30 * 16 + 4000) * MS);
         assert!(l < 0.5, "a window later: {l}");
+    }
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use gst::prelude::*;
+
+    /// A sine at 0.6 of full scale through the stream's volume at 100 % and at 200 %: at 200 %
+    /// it is louder, and no sample goes past full scale (the limiter). Spoiled:
+    /// STREAMER_DEBUG_NO_LIMITER (then 200 % reaches 1.2).
+    fn peak_and_rms(volume: f64) -> (f32, f32) {
+        crate::init();
+        let p = gst::Pipeline::new();
+        let src = gst::ElementFactory::make("audiotestsrc").property("num-buffers", 50i32).property("volume", 0.6f64).property("freq", 440f64).build().unwrap();
+        let s16 = gst::ElementFactory::make("capsfilter").property("caps", gst::Caps::builder("audio/x-raw").field("format", "S16LE").field("channels", 2i32).field("rate", 48_000i32).build()).build().unwrap();
+        let vol = gst::ElementFactory::make("volume").build().unwrap();
+        vol.set_property("volume", volume);
+        let mut chain = vec![src, s16];
+        chain.extend(super::float_volume(vol).unwrap());
+        let sink = gst_app::AppSink::builder().sync(false).build();
+        let samples = std::sync::Arc::new(std::sync::Mutex::new(Vec::<f32>::new()));
+        let s2 = samples.clone();
+        sink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |a| {
+                    let smp = a.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    if let Some(m) = smp.buffer().and_then(|b| b.map_readable().ok()) {
+                        s2.lock().unwrap().extend(m.as_slice().as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)));
+                    }
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+        chain.push(sink.upcast());
+        let refs: Vec<&gst::Element> = chain.iter().collect();
+        p.add_many(&refs).unwrap();
+        gst::Element::link_many(&refs).unwrap();
+        p.set_state(gst::State::Playing).unwrap();
+        let bus = p.bus().unwrap();
+        let _ = bus.timed_pop_filtered(gst::ClockTime::from_seconds(10), &[gst::MessageType::Eos, gst::MessageType::Error]);
+        let _ = p.set_state(gst::State::Null);
+        let v = samples.lock().unwrap();
+        let peak = v.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let rms = (v.iter().map(|x| x * x).sum::<f32>() / v.len().max(1) as f32).sqrt();
+        (peak, rms)
+    }
+
+    #[test]
+    fn twice_as_loud_never_past_full_scale() {
+        let (p1, r1) = peak_and_rms(1.0);
+        let (p2, r2) = peak_and_rms(2.0);
+        assert!((p1 - 0.6).abs() < 0.02, "100 %: as it came ({p1})");
+        assert!(p2 <= 1.0, "200 %: never past full scale ({p2})");
+        assert!(r2 > r1 * 1.3, "200 %: louder ({r1} -> {r2})");
     }
 }

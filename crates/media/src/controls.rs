@@ -19,12 +19,14 @@ const MUTE: (f32, f32) = (8.0, 52.0);
 const BAR: (f32, f32) = (64.0, 236.0);
 const PCT: (f32, f32) = (244.0, 292.0);
 const FS: (f32, f32) = (294.0, 336.0);
+/// The bar's right end: 200 % (100 % in its middle, 0.5 since the user's ask 2026-12-08).
+pub const MAX_VOLUME: f32 = crate::viewer::MAX_VOLUME;
 
 /// What a point in the window is over.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Hit {
     Mute,
-    /// The volume bar, at this level (0..1).
+    /// The volume bar, at this volume (0..`MAX_VOLUME`).
     Bar(f32),
     Fullscreen,
     /// The panel, between its parts.
@@ -47,7 +49,7 @@ pub fn hit(size: (u32, u32), scale: f32, x: i32, y: i32) -> Hit {
     if px < MUTE.1 {
         Hit::Mute
     } else if px >= BAR.0 - 6.0 && px <= BAR.1 + 6.0 {
-        Hit::Bar(((px - BAR.0) / (BAR.1 - BAR.0)).clamp(0.0, 1.0))
+        Hit::Bar(((px - BAR.0) / (BAR.1 - BAR.0)).clamp(0.0, 1.0) * MAX_VOLUME)
     } else if px >= FS.0 {
         Hit::Fullscreen
     } else {
@@ -55,10 +57,10 @@ pub fn hit(size: (u32, u32), scale: f32, x: i32, y: i32) -> Hit {
     }
 }
 
-/// The bar's level for a point left or right of it, while dragging.
+/// The bar's volume (0..`MAX_VOLUME`) for a point left or right of it, while dragging.
 pub fn bar_level(size: (u32, u32), scale: f32, x: i32) -> f32 {
     let (l, _) = origin(size, scale);
-    (((x as f32 - l) / scale - BAR.0) / (BAR.1 - BAR.0)).clamp(0.0, 1.0)
+    (((x as f32 - l) / scale - BAR.0) / (BAR.1 - BAR.0)).clamp(0.0, 1.0) * MAX_VOLUME
 }
 
 /// What the panel shows.
@@ -156,7 +158,10 @@ impl Controls {
         let mid = H / 2.0;
         self.dc.FillRectangle(&rect(BAR.0, mid - 3.0, BAR.1, mid + 3.0), &self.dim);
         let level = if look.muted { 0.0 } else { look.volume };
-        let x = BAR.0 + (BAR.1 - BAR.0) * level;
+        let x = BAR.0 + (BAR.1 - BAR.0) * (level / MAX_VOLUME).clamp(0.0, 1.0);
+        // 100 %: a mark in the middle.
+        let m100 = BAR.0 + (BAR.1 - BAR.0) / MAX_VOLUME;
+        self.dc.FillRectangle(&rect(m100 - 1.0, mid - 6.0, m100 + 1.0, mid + 6.0), &self.dim);
         self.dc.FillRectangle(&rect(BAR.0, mid - 3.0, x, mid + 3.0), &self.accent);
         self.dc.FillRectangle(&rect(x - 3.0, mid - 9.0, x + 3.0, mid + 9.0), &self.fg);
         put(&self.dc, &format!("{}%", (level * 100.0).round()), &self.text, PCT, &self.fg);

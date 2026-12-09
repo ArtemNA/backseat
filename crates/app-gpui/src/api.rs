@@ -444,8 +444,8 @@ fn watch(core: &Arc<Core>, id: u64, rest: &[&str], r: &Request) -> Reply {
             }
         }
         ["volume"] => {
-            let Some(v) = field!(r.opt_f64("volume")).map(f64::round).filter(|v| (0.0..=100.0).contains(v)) else {
-                return Reply::err(400, "\"volume\" is a percent, 0 to 100");
+            let Some(v) = field!(r.opt_f64("volume")).map(f64::round).filter(|v| (0.0..=200.0).contains(v)) else {
+                return Reply::err(400, "\"volume\" is a percent, 0 to 200 (100: as it comes)");
             };
             if watching.is_none() {
                 return Reply::err(404, "not watching this stream");
