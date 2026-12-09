@@ -627,7 +627,9 @@ fn join_voice_in(app: &Arc<App>, s: Arc<Session>) -> Result<(), String> {
     // plays nothing.
     if let Some(hz) = std::env::var("STREAMER_APP_TEST_VOICE").ok().and_then(|v| v.parse().ok()) {
         cfg.test_tone = Some(hz);
-        cfg.silent = true;
+        // STREAMER_APP_TEST_VOICE_PLAYS: the others still go to the speakers (a silent device
+        // chosen in the test's settings), for the output's timing as in use.
+        cfg.silent = std::env::var_os("STREAMER_APP_TEST_VOICE_PLAYS").is_none();
     }
     let (mic, deaf) = *app.voice_prefs.lock().unwrap();
     s.set_voice_state(mic || deaf, deaf);

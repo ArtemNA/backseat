@@ -87,6 +87,8 @@ pub fn get() -> Result<Arc<Playback>, String> {
 /// ~2 ms of near silence every 10 ms). Read when the speakers' sink is made (the app's start; a
 /// change takes effect after a restart).
 static COMPAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How much later the speakers' output plays the mix than its due time (`sink_for_inner`).
+pub const OUTPUT_MARGIN_MS: u64 = 30;
 /// How much later the compatible output plays the mix (`sink_for_inner`).
 pub const COMPAT_EXTRA_MS: u64 = 60;
 
@@ -412,9 +414,6 @@ fn sink_for_inner(silent: bool, device: &Option<String>) -> Result<gst::Element,
         // compatible output gave nothing more. It plays the mix `COMPAT_EXTRA_MS` later instead:
         // that much more time for a late piece to reach the device before its turn.
         eprintln!("playback: compatible output ({COMPAT_EXTRA_MS} ms more margin)");
-        if s.has_property("ts-offset") {
-            s.set_property("ts-offset", (COMPAT_EXTRA_MS * 1_000_000) as i64);
-        }
     }
     if s.has_property("low-latency") {
         s.set_property("low-latency", low_latency() && !compat);
@@ -427,6 +426,27 @@ fn sink_for_inner(silent: bool, device: &Option<String>) -> Result<gst::Element,
             .unwrap_or(if compat { (100, 20) } else { (40, 10) });
         s.set_property("buffer-time", buf * 1000);
         s.set_property("latency-time", per * 1000);
+    }
+    // The device takes more ahead than the sink says: wasapi2sink fills all the device buffer
+    // has free (PRO X 2 and Steam Speakers: 1056 frames, 2.2 periods of 480), so it reads ~96
+    // frames into the next segment before the mixer has written it, and plays silence there:
+    // a listener heard 2 ms of every 10 ms (2026-12-09). The app's mixer hands its pieces over
+    // right at their due time (10-30 ms ahead of the device), so `OUTPUT_MARGIN_MS` more
+    // (the compatible output: `COMPAT_EXTRA_MS` on top). ts-offset, not render-delay: the
+    // voice's sending side lives in this pipeline, and a higher pipeline latency held its
+    // start up to 6 s in 2 of 3 runs (output-margin-gate, 2026-12-09).
+    // STREAMER_DEBUG_NO_OUTPUT_MARGIN: none (the spoiled variant, as 0.4.0).
+    let margin = if std::env::var_os("STREAMER_DEBUG_NO_OUTPUT_MARGIN").is_some() { 0 } else { OUTPUT_MARGIN_MS } + if compat { COMPAT_EXTRA_MS } else { 0 };
+    if s.has_property("ts-offset") && margin > 0 {
+        s.set_property("ts-offset", (margin * 1_000_000) as i64);
+    }
+    // Tests only: STREAMER_DEBUG_SINK_TS_OFFSET_MS=<ms, may be negative>: the sink plays that
+    // much later (earlier), to put the margin where a listener's was.
+    if let Some(ms) = std::env::var("STREAMER_DEBUG_SINK_TS_OFFSET_MS").ok().and_then(|v| v.trim().parse::<i64>().ok()) {
+        if s.has_property("ts-offset") {
+            s.set_property("ts-offset", ms * 1_000_000);
+            eprintln!("playback: test: ts-offset {ms} ms");
+        }
     }
     if let (Some(d), true) = (device, s.has_property("device")) {
         s.set_property("device", d);
