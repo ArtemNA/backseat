@@ -134,6 +134,11 @@ pub fn watch_sink_margin(sink: &gst::Element, name: &'static str) {
         least_us: Option<i64>,
         under5: u64,
         late: u64,
+        /// The same by the device's own clock (the sink's, as it calibrates it against the
+        /// pipeline's): what the device has not played yet. A sink whose device runs off from the
+        /// pipeline's clock shows here, not in the margin by the pipeline's clock.
+        dev_least_us: Option<i64>,
+        dev_late: u64,
     }
     let minute: Arc<Mutex<Minute>> = Arc::default();
     let (weak, lat, min2) = (sink.downgrade(), latency.clone(), minute.clone());
@@ -157,11 +162,13 @@ pub fn watch_sink_margin(sink: &gst::Element, name: &'static str) {
                 let m = std::mem::take(&mut *min2.lock().unwrap());
                 if let Some(least) = m.least_us {
                     eprintln!(
-                        "diag margin {name}, last minute: {} buffers, least {:.1} ms early, under 5 ms {}, late {} (pipeline latency {} ms)",
+                        "diag margin {name}, last minute: {} buffers, least {:.1} ms early, under 5 ms {}, late {}; by the device's clock least {} ms early, late {} (pipeline latency {} ms)",
                         m.n,
                         least as f64 / 1000.0,
                         m.under5,
                         m.late,
+                        m.dev_least_us.map_or("?".to_string(), |d| format!("{:.1}", d as f64 / 1000.0)),
+                        m.dev_late,
                         lat.load(std::sync::atomic::Ordering::Relaxed) / 1_000_000
                     );
                 }
@@ -202,6 +209,14 @@ pub fn watch_sink_margin(sink: &gst::Element, name: &'static str) {
         }
         if margin_us < 0 {
             m.late += 1;
+        }
+        if let Some(sc) = el.provide_clock() {
+            let due = sc.unadjust_unlocked(gst::ClockTime::from_nseconds((base.nseconds() as i64 + rt.nseconds() as i64 + lat as i64 + offset).max(0) as u64));
+            let dev_us = (due.nseconds() as i64 - sc.internal_time().nseconds() as i64) / 1000;
+            m.dev_least_us = Some(m.dev_least_us.map_or(dev_us, |l| l.min(dev_us)));
+            if dev_us < 0 {
+                m.dev_late += 1;
+            }
         }
         gst::PadProbeReturn::Ok
     });

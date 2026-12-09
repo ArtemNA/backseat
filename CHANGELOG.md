@@ -2,6 +2,14 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.4.1-beta.1
+
+A test build of 0.4.0 for voices that crackle on some PCs. Works with everyone on 0.4.0 and 0.3.
+
+- **"Compatible sound output" now really does something:** it plays voices and sounds 60 ms later, so a piece that comes late still reaches the speakers in time. Before, it asked for a bigger buffer, which the sound device ignored.
+- **"Record 30 s for diagnosis" counts dropouts:** short runs of silence inside sound, which the old check missed when they came at no fixed place.
+- The logs say once a minute how early sound reaches each output, and how often it came late.
+
 ## 0.4.0
 
 A new way to watch, one connection per friend, your game for others to see, and much smoother streams over Wi-Fi. Works with friends still on 0.3 (with them streams, voice and chat go as in 0.3, and they do not see what you play).
