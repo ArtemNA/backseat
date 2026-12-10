@@ -182,34 +182,119 @@ pub(crate) fn random_hex(n: usize) -> String {
 #[derive(Clone)]
 pub struct Identity {
     key: SigningKey,
+    /// The post-quantum second key (0.5, ML-DSA-65), kept beside this one (`pq_path`) and bound
+    /// to it by its signature (`pq_binding`). None: none yet (a key from a profile without one).
+    #[cfg(pq)]
+    pq: Option<std::sync::Arc<crate::pq::SignKey>>,
+}
+
+/// What the Ed25519 key signs to bind its ML-DSA key: this, then the ML-DSA public key.
+pub const PQ_BIND_CONTEXT: &[u8] = b"backseat pq key v1\n";
+
+/// Where the ML-DSA key of the key in `path` is kept: beside it, `<name>.pq` (hex).
+pub fn pq_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".pq");
+    path.with_file_name(name)
+}
+
+/// Whether `binding` is `key`'s (Ed25519, hex) signature binding `pq_public` to it.
+pub fn verify_pq_binding(key: &str, pq_public: &[u8], binding: &str) -> bool {
+    let mut data = PQ_BIND_CONTEXT.to_vec();
+    data.extend_from_slice(pq_public);
+    verify_sig(key, &data, binding)
 }
 
 impl Identity {
     pub fn generate() -> Self {
         let mut b = [0u8; 32];
         getrandom::getrandom(&mut b).expect("system random");
-        Self { key: SigningKey::from_bytes(&b) }
+        Self::from_key(SigningKey::from_bytes(&b))
     }
 
-    /// The key in `path` (64 hex digits), made and saved there the first time.
+    fn from_key(key: SigningKey) -> Self {
+        Self {
+            key,
+            #[cfg(pq)]
+            pq: None,
+        }
+    }
+
+    /// The key in `path` (64 hex digits), made and saved there the first time; its ML-DSA key
+    /// beside it (`pq_path`) too, made the first time it is missing (a key from before 0.5).
     pub fn load_or_create(path: &std::path::Path) -> std::io::Result<Self> {
+        let mut id = None;
         if let Ok(s) = std::fs::read_to_string(path) {
             if let Some(b) = unhex(s.trim()).and_then(|b| <[u8; 32]>::try_from(b).ok()) {
-                return Ok(Self { key: SigningKey::from_bytes(&b) });
+                id = Some(Self::from_key(SigningKey::from_bytes(&b)));
             }
         }
-        let id = Self::generate();
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(path, hex(&id.key.to_bytes()))?;
+        let id = match id {
+            Some(id) => id,
+            None => {
+                let id = Self::generate();
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                std::fs::write(path, hex(&id.key.to_bytes()))?;
+                id
+            }
+        };
+        #[cfg(pq)]
+        let id = id.with_pq_from(&pq_path(path))?;
         Ok(id)
     }
 
-    /// A key as kept in its file (64 hex digits), if it is one.
+    /// The ML-DSA key in `p` (hex), made and saved there when missing or unreadable.
+    #[cfg(pq)]
+    pub fn with_pq_from(mut self, p: &std::path::Path) -> std::io::Result<Self> {
+        let io = |e: String| std::io::Error::other(e);
+        let kept = std::fs::read_to_string(p).ok().and_then(|s| unhex(s.trim())).and_then(|b| crate::pq::SignKey::from_bytes(&b).ok());
+        let k = match kept {
+            Some(k) => k,
+            None => {
+                let k = crate::pq::SignKey::generate().map_err(io)?;
+                let tmp = p.with_extension("pq.tmp");
+                std::fs::write(&tmp, hex(&k.to_bytes().map_err(io)?))?;
+                std::fs::rename(&tmp, p)?;
+                k
+            }
+        };
+        self.pq = Some(std::sync::Arc::new(k));
+        Ok(self)
+    }
+
+    /// A key as kept in its file (64 hex digits), if it is one (no ML-DSA key: `with_pq_from`).
     pub fn from_secret_hex(s: &str) -> Option<Self> {
         let b = <[u8; 32]>::try_from(unhex(s.trim())?).ok()?;
-        Some(Self { key: SigningKey::from_bytes(&b) })
+        Some(Self::from_key(SigningKey::from_bytes(&b)))
+    }
+
+    /// The ML-DSA public key, when there is one.
+    pub fn pq_public(&self) -> Option<Vec<u8>> {
+        #[cfg(pq)]
+        return self.pq.as_ref().and_then(|k| k.public().ok());
+        #[cfg(not(pq))]
+        None
+    }
+
+    /// The Ed25519 signature binding the ML-DSA public key to this key (`verify_pq_binding`).
+    pub fn pq_binding(&self) -> Option<String> {
+        let p = self.pq_public()?;
+        let mut data = PQ_BIND_CONTEXT.to_vec();
+        data.extend_from_slice(&p);
+        Some(self.sign(&data))
+    }
+
+    /// An ML-DSA signature over `data`, when there is a key.
+    pub fn pq_sign(&self, data: &[u8]) -> Option<Vec<u8>> {
+        #[cfg(pq)]
+        return self.pq.as_ref().and_then(|k| k.sign(data).ok());
+        #[cfg(not(pq))]
+        {
+            let _ = data;
+            None
+        }
     }
 
     /// The public key, hex.
@@ -260,6 +345,31 @@ pub fn verify_sig(key: &str, data: &[u8], sig: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ML-DSA key is made beside the key file once and read back the same; its binding holds
+    /// for this key only.
+    #[cfg(pq)]
+    #[test]
+    fn pq_key_kept_and_bound() {
+        let dir = std::env::temp_dir().join(format!("chat-pq-{}", random_hex(4)));
+        let p = dir.join("chat.key");
+        let a = Identity::load_or_create(&p).unwrap();
+        let pa = a.pq_public().expect("a pq key");
+        assert!(pq_path(&p).is_file(), "kept beside chat.key");
+        let again = Identity::load_or_create(&p).unwrap();
+        assert_eq!(again.pq_public().unwrap(), pa, "the same key after a restart");
+        assert_eq!(again.public(), a.public());
+        let b = a.pq_binding().unwrap();
+        assert!(verify_pq_binding(&a.public(), &pa, &b));
+        let other = Identity::generate();
+        assert!(!verify_pq_binding(&other.public(), &pa, &b), "another member's key");
+        let mut wrong = pa.clone();
+        wrong[0] ^= 1;
+        assert!(!verify_pq_binding(&a.public(), &wrong, &b), "another pq key");
+        let sig = a.pq_sign(b"transcript").unwrap();
+        assert!(crate::pq::verify(&pa, b"transcript", &sig));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn signed_message_verifies_and_tampering_does_not() {

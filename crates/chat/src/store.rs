@@ -49,6 +49,17 @@ pub trait ChatStore: Send {
     fn reader(&self) -> Option<Reader> {
         None
     }
+    /// The ML-DSA public key first seen bound to the member with Ed25519 `key` (hex), if any
+    /// (0.5: a later link with another one is not that member).
+    fn pinned_pq(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        let _ = key;
+        Ok(None)
+    }
+    /// Keeps `pq` as `key`'s ML-DSA public key (only the first one: `pinned_pq` says it after).
+    fn pin_pq(&mut self, key: &str, pq: &[u8]) -> Result<(), String> {
+        let _ = (key, pq);
+        Ok(())
+    }
 }
 
 /// Opens a read-only way in to a store (`ChatStore::reader`).
@@ -203,6 +214,7 @@ impl SqliteStore {
              CREATE INDEX IF NOT EXISTS messages_conv ON messages (conv, day, ts);
              CREATE TABLE IF NOT EXISTS acks (id TEXT NOT NULL, by_key TEXT NOT NULL, PRIMARY KEY (id, by_key));
              CREATE TABLE IF NOT EXISTS files (file_id TEXT PRIMARY KEY, msg_id TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS pq_keys (key TEXT PRIMARY KEY, pq BLOB NOT NULL, since INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS local_files (file_id TEXT PRIMARY KEY, path TEXT NOT NULL, conv TEXT NOT NULL, size INTEGER NOT NULL, mine INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS search (id TEXT PRIMARY KEY, conv TEXT NOT NULL, ts INTEGER NOT NULL, who TEXT NOT NULL, body TEXT NOT NULL, has INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS search_ts ON search (ts);",
@@ -243,6 +255,15 @@ fn parse(json: String) -> Option<Message> {
 }
 
 impl ChatStore for SqliteStore {
+    fn pinned_pq(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        use rusqlite::OptionalExtension;
+        self.db.query_row("SELECT pq FROM pq_keys WHERE key = ?1", [key], |r| r.get::<_, Vec<u8>>(0)).optional().map_err(|e| e.to_string())
+    }
+
+    fn pin_pq(&mut self, key: &str, pq: &[u8]) -> Result<(), String> {
+        self.db.execute("INSERT OR IGNORE INTO pq_keys (key, pq, since) VALUES (?1, ?2, ?3)", rusqlite::params![key, pq, crate::now_ms()]).map(|_| ()).map_err(|e| e.to_string())
+    }
+
     fn add(&mut self, m: &Message) -> Result<bool, String> {
         let json = serde_json::to_string(m).map_err(|x| x.to_string())?;
         // One transaction: readers (their own connections) see the message with its files and
@@ -420,6 +441,21 @@ mod tests {
         assert_eq!(s.prune(day0 + DAY_MS).unwrap(), 3);
         assert_eq!(s.list("room:x", None, 10).unwrap(), vec![m3]);
         assert_eq!(s.acks(&m1.id).unwrap(), 0);
+    }
+
+    /// The first ML-DSA key seen for a member is kept; a later one does not replace it.
+    #[test]
+    fn pq_key_pinned_first_only() {
+        let p = std::env::temp_dir().join(format!("chat-pin-{}.db", crate::model::random_hex(4)));
+        let mut s = SqliteStore::open(&p).unwrap();
+        assert_eq!(s.pinned_pq("k1").unwrap(), None);
+        s.pin_pq("k1", b"first").unwrap();
+        s.pin_pq("k1", b"second").unwrap();
+        drop(s);
+        assert_eq!(SqliteStore::open(&p).unwrap().pinned_pq("k1").unwrap().as_deref(), Some(&b"first"[..]));
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{ext}", p.display()));
+        }
     }
 
     #[test]
