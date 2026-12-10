@@ -11,6 +11,9 @@ pub mod model;
 /// The post-quantum layer's primitives (0.5; Windows, where libcrypto comes with GStreamer).
 #[cfg(pq)]
 pub mod pq;
+/// The post-quantum layer on a chat link (handshake parts, sealed frames and pieces).
+#[cfg(pq)]
+pub mod seal;
 pub mod store;
 
 pub use engine::{Engine, Event, SendError};

@@ -445,7 +445,7 @@ impl Engine {
             }
         }
         for (p, xfer, rate) in tell {
-            (self.send)(p, &crate::engine::frame_frate(xfer, rate));
+            self.send_frame(p, &crate::engine::frame_frate(xfer, rate));
         }
     }
 
@@ -608,10 +608,10 @@ impl Engine {
             (d.xfer, if std::env::var_os("STREAMER_DEBUG_CHAT_NO_RESUME").is_some() { 0 } else { d.received }, stop_old, d.asked)
         };
         if let Some((old, x)) = stop_old {
-            (self.send)(old, &crate::engine::frame_fstop(x));
+            self.send_frame(old, &crate::engine::frame_fstop(x));
         }
         eprintln!("chat: asking for file {} from byte {offset}{}", &file_id[..8.min(file_id.len())], if rate > 0 { format!(", at most {} KB/s", rate / 1024) } else { String::new() });
-        (self.send)(peer, &crate::engine::frame_fget(file_id, xfer, offset, rate));
+        self.send_frame(peer, &crate::engine::frame_fget(file_id, xfer, offset, rate));
         self.tell_file(file_id);
     }
 
@@ -636,7 +636,7 @@ impl Engine {
         if let Some(d) = d {
             let _cancelling = Cancelling(&self.files, file_id.to_string());
             if let Some(p) = d.peer {
-                (self.send)(p, &crate::engine::frame_fstop(d.xfer));
+                self.send_frame(p, &crate::engine::frame_fstop(d.xfer));
             }
             // A piece being written now ends first (called off the UI thread), and the part
             // file closes here: removed at once, so a "Download" right after opens a new one
@@ -673,7 +673,7 @@ impl Engine {
         };
         let link = self.files.link.lock().unwrap().clone();
         let (Some(l), None, Some(link)) = (local, why, link) else {
-            (self.send)(peer, &crate::engine::frame_ferr(xfer, why.unwrap_or("no files here")));
+            self.send_frame(peer, &crate::engine::frame_ferr(xfer, why.unwrap_or("no files here")));
             return;
         };
         // Bounded: a member asking again and again started a thread (and an open file) each
@@ -689,7 +689,7 @@ impl Engine {
             };
             if let Some(why) = busy {
                 drop(ups);
-                (self.send)(peer, &crate::engine::frame_ferr(xfer, why));
+                self.send_frame(peer, &crate::engine::frame_ferr(xfer, why));
                 return;
             }
         }
@@ -718,11 +718,18 @@ impl Engine {
         let (ups_live, ups) = (self.files.ups_live.clone(), self.files.ups.clone());
         eprintln!("chat: sending file {} to {peer} from byte {offset}", &file_id[..8.min(file_id.len())]);
         let ups_gone = self.files.ups.clone();
+        // Pieces sealed once the link has the post-quantum layer.
+        #[cfg(pq)]
+        let seal = self.seal.clone();
+        #[cfg(pq)]
+        let wrap = move |v: Vec<u8>| seal.seal_data(peer, v);
+        #[cfg(not(pq))]
+        let wrap = |v: Vec<u8>| v;
         let started = std::thread::Builder::new()
             .name("chat-upload".into())
             .spawn(move || {
                 ups_live.fetch_add(1, Ordering::SeqCst);
-                let sent = upload(&*link, peer, xfer, &l.path, offset, l.size, &|| {
+                let sent = upload(&*link, peer, xfer, &l.path, offset, l.size, &wrap, &|| {
                     let (r, lim) = rate_now(ups_live.load(Ordering::SeqCst));
                     limited.store(lim, Ordering::SeqCst);
                     r
@@ -786,6 +793,14 @@ impl Engine {
 
     /// A piece from `peer`'s files channel.
     pub fn on_data(&self, peer: PeerId, data: &[u8]) {
+        // Opened first when the link has the post-quantum layer (a piece that does not open goes).
+        #[cfg(pq)]
+        let opened = match self.seal.open_data(peer, data) {
+            Some(d) => d,
+            None => return,
+        };
+        #[cfg(pq)]
+        let data: &[u8] = &opened;
         if data.len() < HEADER {
             return;
         }
@@ -859,7 +874,7 @@ impl Engine {
         }
         drop(downs);
         if let Some(x) = stop_peer {
-            (self.send)(peer, &crate::engine::frame_fstop(x));
+            self.send_frame(peer, &crate::engine::frame_fstop(x));
         }
         if let Some(id) = done {
             self.finish(&id, &io);
@@ -987,7 +1002,7 @@ impl Engine {
 /// sent (the offset reached). `sent_now`: told the bytes of each piece as it goes out (the
 /// burst budget counts them).
 #[allow(clippy::too_many_arguments)]
-fn upload(link: &dyn DataLink, peer: PeerId, xfer: u64, path: &Path, offset: u64, size: u64, rate: &dyn Fn() -> u64, sent_now: &dyn Fn(u64), stop: &AtomicBool, progress: &dyn Fn(u64)) -> u64 {
+fn upload(link: &dyn DataLink, peer: PeerId, xfer: u64, path: &Path, offset: u64, size: u64, wrap: &dyn Fn(Vec<u8>) -> Vec<u8>, rate: &dyn Fn() -> u64, sent_now: &dyn Fn(u64), stop: &AtomicBool, progress: &dyn Fn(u64)) -> u64 {
     let Ok(mut f) = std::fs::File::open(path) else { return offset };
     if f.seek(SeekFrom::Start(offset)).is_err() {
         return offset;
@@ -1029,7 +1044,7 @@ fn upload(link: &dyn DataLink, peer: PeerId, xfer: u64, path: &Path, offset: u64
         if flip && sent == offset {
             buf[0] ^= 0x55;
         }
-        if !link.send_data(peer, piece(xfer, sent, &buf[..n])) {
+        if !link.send_data(peer, wrap(piece(xfer, sent, &buf[..n]))) {
             break;
         }
         sent_now(n as u64);

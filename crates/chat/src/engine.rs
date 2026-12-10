@@ -40,8 +40,12 @@ const RESYNC_MS: i64 = 5 * 60_000;
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "k", rename_all = "lowercase")]
 enum Frame {
-    Hello { key: String, name: String, nonce: String },
-    Proof { sig: String },
+    /// `pq`: the post-quantum layer's part (`seal::PqHello`; none from 0.4 and macOS).
+    Hello { key: String, name: String, nonce: String, #[serde(default, skip_serializing_if = "Option::is_none")] pq: Option<serde_json::Value> },
+    /// `pq`: the layer's part (`seal::PqProof`), when both hellos had one.
+    Proof { sig: String, #[serde(default, skip_serializing_if = "Option::is_none")] pq: Option<serde_json::Value> },
+    /// A part `i` of `of` of a sealed frame (`seal::Seal::seal_text`; 0.5 on both sides only).
+    Sealed { i: usize, of: usize, b: String },
     Msg { m: Message, #[serde(default)] live: bool },
     Ack { id: String },
     /// `reply`: send yours back if they differ (a resync asks for both ways).
@@ -99,6 +103,9 @@ enum Write {
     Add(Message, bool),
     /// An ack from the member whose key is the second.
     Ack(String, String),
+    /// The first ML-DSA key seen for the member with the Ed25519 key (`ChatStore::pin_pq`).
+    #[cfg(pq)]
+    Pin(String, Vec<u8>),
 }
 
 /// Idle read-only ways in to the store kept for the next reads (`Engine::read`).
@@ -143,6 +150,19 @@ struct Peer {
     asked: HashSet<String>,
     /// Live messages from them this second: (second, count).
     rate: (i64, u32),
+    /// The post-quantum handshake (`seal`): our one-time keys and hello part, theirs, and the
+    /// encapsulation we made to them (its secret, and what we sent).
+    #[cfg(pq)]
+    pq: PeerPq,
+}
+
+#[cfg(pq)]
+#[derive(Default)]
+struct PeerPq {
+    eph: Option<std::sync::Arc<crate::pq::Ephemeral>>,
+    mine: Option<crate::seal::PqHello>,
+    theirs: Option<crate::seal::PqHello>,
+    ss: Option<Vec<u8>>,
 }
 
 pub(crate) struct Inner {
@@ -182,6 +202,9 @@ pub struct Engine {
     /// Tests only: STREAMER_DEBUG_CHAT_LEAK_DM: private messages go to everyone and are taken
     /// from anyone (the spoiled variant for the gate).
     leak_dm: bool,
+    /// The post-quantum layer of each link (`seal`).
+    #[cfg(pq)]
+    pub(crate) seal: std::sync::Arc<crate::seal::Seal>,
 }
 
 const LINK_CONTEXT: &str = "backseat-chat-link-v1\n";
@@ -234,6 +257,8 @@ impl Engine {
             now: Box::new(now),
             no_sync: std::env::var_os("STREAMER_DEBUG_CHAT_NO_SYNC").is_some(),
             leak_dm: std::env::var_os("STREAMER_DEBUG_CHAT_LEAK_DM").is_some(),
+            #[cfg(pq)]
+            seal: Default::default(),
         };
         e.prune();
         e.inner.lock().unwrap().last_resync = (e.now)();
@@ -285,6 +310,12 @@ impl Engine {
                     });
                     if let Some(count) = count {
                         events.push(Event::Delivered { id, count });
+                    }
+                }
+                #[cfg(pq)]
+                Write::Pin(key, pq) => {
+                    if let Err(e) = self.write(|s| s.pin_pq(&key, &pq)) {
+                        eprintln!("chat: cannot keep a post-quantum key: {e}");
                     }
                 }
             }
@@ -401,13 +432,15 @@ impl Engine {
             i.peers.iter().find(|(_, p)| p.proven && p.key.as_deref() == Some(key)).map(|(id, _)| *id)
         };
         let Some(peer) = peer else { return false };
-        (self.send)(peer, &frame(&Frame::Direct { what: what.into(), id: id.into(), text: text.into() }));
+        self.send_frame(peer, &frame(&Frame::Direct { what: what.into(), id: id.into(), text: text.into() }));
         true
     }
 
     /// The link with `peer` closed (they left, or it is made anew).
     pub fn link_closed(&self, peer: PeerId) {
         let gone = self.inner.lock().unwrap().peers.remove(&peer).is_some_and(|p| p.proven);
+        #[cfg(pq)]
+        self.seal.clear(peer);
         self.files_link_closed(peer);
         if gone {
             (self.events)(Event::PeerGone { peer });
@@ -419,13 +452,109 @@ impl Engine {
             return;
         }
         let nonce = random_hex(16);
-        out.push((peer, frame(&Frame::Hello { key: self.my_key.clone(), name: self.name.lock().unwrap().clone(), nonce: nonce.clone() })));
-        i.peers.insert(peer, Peer { nonce, key: None, name: String::new(), proven: false, asked: HashSet::new(), rate: (0, 0) });
+        #[cfg(pq)]
+        let pq = self.pq_hello();
+        #[cfg(pq)]
+        let pq_part = pq.as_ref().and_then(|(_, h)| serde_json::to_value(h).ok());
+        #[cfg(not(pq))]
+        let pq_part = None;
+        out.push((peer, frame(&Frame::Hello { key: self.my_key.clone(), name: self.name.lock().unwrap().clone(), nonce: nonce.clone(), pq: pq_part })));
+        i.peers.insert(
+            peer,
+            Peer {
+                nonce,
+                key: None,
+                name: String::new(),
+                proven: false,
+                asked: HashSet::new(),
+                rate: (0, 0),
+                #[cfg(pq)]
+                pq: match pq {
+                    Some((eph, h)) => PeerPq { eph: Some(eph), mine: Some(h), ..Default::default() },
+                    None => PeerPq::default(),
+                },
+            },
+        );
+    }
+
+    /// Sends `text` to `peer`: sealed once the link has the post-quantum layer.
+    pub(crate) fn send_frame(&self, peer: PeerId, text: &str) {
+        #[cfg(pq)]
+        for f in self.seal.seal_text(peer, text) {
+            (self.send)(peer, &f);
+        }
+        #[cfg(not(pq))]
+        (self.send)(peer, text);
+    }
+
+    /// Our hello's post-quantum part, with the one-time keys it is for (None: no ML-DSA key).
+    #[cfg(pq)]
+    fn pq_hello(&self) -> Option<(std::sync::Arc<crate::pq::Ephemeral>, crate::seal::PqHello)> {
+        if std::env::var_os("STREAMER_DEBUG_CHAT_NO_PQ").is_some() {
+            return None;
+        }
+        let (id, bind) = (self.me.pq_public()?, self.me.pq_binding()?);
+        let eph = crate::pq::Ephemeral::generate().map_err(|e| eprintln!("chat: no post-quantum keys: {e}")).ok()?;
+        let (x, kem) = eph.publics().ok()?;
+        Some((std::sync::Arc::new(eph), crate::seal::PqHello { x: crate::seal::b64(&x), kem: crate::seal::b64(&kem), id: crate::seal::b64(&id), bind }))
+    }
+
+    /// Their hello's post-quantum part: kept when its binding holds; our proof's part (an
+    /// encapsulation to their one-time key and our ML-DSA signature over the transcript) when
+    /// both have the layer.
+    #[cfg(pq)]
+    fn pq_on_hello(&self, p: &mut Peer, key: &str, nonce: &str, pq: Option<serde_json::Value>) -> Option<serde_json::Value> {
+        use crate::seal::{b64, transcript, PqHello, PqProof};
+        let theirs = pq.and_then(|v| serde_json::from_value::<PqHello>(v).ok()).filter(|h| h.bytes().is_some_and(|(_, _, id)| crate::model::verify_pq_binding(key, &id, &h.bind)));
+        p.pq.theirs = theirs.clone();
+        p.pq.ss = None;
+        let (theirs, mine) = (theirs?, p.pq.mine.clone()?);
+        let (_, kem, _) = theirs.bytes()?;
+        let (ct, ss) = crate::pq::encapsulate(&kem).map_err(|e| eprintln!("chat: {e}")).ok()?;
+        let sig = self.me.pq_sign(&transcript(&self.my_key, key, &mine, &theirs, &ct, nonce))?;
+        p.pq.ss = Some(ss);
+        serde_json::to_value(PqProof { ct: b64(&ct), sig: b64(&sig) }).ok()
+    }
+
+    /// Their proof's post-quantum part: with their ML-DSA signature good (and their key the one
+    /// first seen for them), the link's keys from both handshakes; sealed from here on.
+    #[cfg(pq)]
+    fn pq_on_proof(&self, peer: PeerId, p: &mut Peer, key: &str, pq: Option<&serde_json::Value>, writes: &mut Vec<Write>) {
+        use crate::seal::{derive, transcript, unb64, PqProof};
+        let pinned = self.read(|s| s.pinned_pq(key)).ok().flatten();
+        let Some(theirs) = p.pq.theirs.clone() else {
+            if pinned.is_some() {
+                eprintln!("chat: {peer} has no post-quantum layer now (it had one): the link goes without it");
+            }
+            return;
+        };
+        let (Some(mine), Some(eph), Some(my_ss)) = (p.pq.mine.clone(), p.pq.eph.clone(), p.pq.ss.clone()) else { return };
+        let Some((ct, sig)) = pq.and_then(|v| serde_json::from_value::<PqProof>(v.clone()).ok()).and_then(|q| Some((unb64(&q.ct)?, unb64(&q.sig)?))) else {
+            eprintln!("chat: {peer} sent no post-quantum proof: the link goes without the layer");
+            return;
+        };
+        let Some((x, _, id)) = theirs.bytes() else { return };
+        if pinned.as_ref().is_some_and(|k| *k != id) {
+            eprintln!("chat: {peer}'s post-quantum key is not the one seen before: the link goes without the layer");
+            return;
+        }
+        if !crate::pq::verify(&id, &transcript(key, &self.my_key, &theirs, &mine, &ct, &p.nonce), &sig) {
+            eprintln!("chat: {peer}'s post-quantum proof does not hold: the link goes without the layer");
+            return;
+        }
+        let (Ok(x_ss), Ok(their_ss)) = (eph.agree(&x), eph.decapsulate(&ct)) else { return };
+        let me_lo = self.my_key.as_str() < key;
+        let keys = if me_lo { derive(&x_ss, &my_ss, &their_ss, &mine, &theirs, true) } else { derive(&x_ss, &their_ss, &my_ss, &theirs, &mine, false) };
+        if pinned.is_none() {
+            writes.push(Write::Pin(key.to_string(), id));
+        }
+        self.seal.set(peer, keys);
+        eprintln!("chat: link with {peer} sealed (post-quantum)");
     }
 
     fn flush(&self, out: Vec<(PeerId, String)>, events: Vec<Event>) {
         for (p, f) in out {
-            (self.send)(p, &f);
+            self.send_frame(p, &f);
         }
         for e in events {
             (self.events)(e);
@@ -519,6 +648,29 @@ impl Engine {
             return;
         }
         let Ok(f) = serde_json::from_str::<Frame>(text) else { return };
+        // A sealed frame's part: the frame once its last part came and it opened.
+        if let Frame::Sealed { i, of, b } = &f {
+            #[cfg(pq)]
+            if let Some(f) = self.seal.open_text(peer, *i, *of, b).and_then(|t| serde_json::from_str::<Frame>(&t).ok()) {
+                // Opened: handled as it is (never a sealed frame inside a sealed one).
+                if !matches!(f, Frame::Sealed { .. }) {
+                    self.on_opened(peer, f);
+                }
+            }
+            #[cfg(not(pq))]
+            let _ = (i, of, b);
+            return;
+        }
+        // Sealed links take nothing else unsealed but a hello and a proof.
+        #[cfg(pq)]
+        if !matches!(f, Frame::Hello { .. } | Frame::Proof { .. }) && self.seal.sealed(peer) {
+            return;
+        }
+        self.on_opened(peer, f);
+    }
+
+    /// A frame as it came (unsealed links) or opened (sealed ones).
+    fn on_opened(&self, peer: PeerId, f: Frame) {
         let now = (self.now)();
         let (mut out, mut events, mut later, mut writes) = (vec![], vec![], vec![], vec![]);
         {
@@ -548,18 +700,28 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn handle(&self, i: &mut Inner, peer: PeerId, f: Frame, now: i64, out: &mut Vec<(PeerId, String)>, events: &mut Vec<Event>, later: &mut Vec<Later>, writes: &mut Vec<Write>) {
         let p = i.peers.get_mut(&peer).expect("ensured");
-        if let Frame::Hello { key, name, nonce } = f {
+        if let Frame::Hello { key, name, nonce, pq } = f {
             if key.len() != 64 || nonce.len() > 64 || key == self.my_key {
                 return;
             }
+            // A hello again (the link made anew): unsealed until a new handshake.
+            #[cfg(pq)]
+            self.seal.clear(peer);
+            #[cfg(pq)]
+            let proof_pq = self.pq_on_hello(p, &key, &nonce, pq);
+            #[cfg(not(pq))]
+            let proof_pq = {
+                let _ = pq;
+                None
+            };
             p.key = Some(key);
             p.name = name.chars().take(crate::model::MAX_NAME).collect();
             p.proven = false;
             let sig = self.me.sign(format!("{LINK_CONTEXT}{nonce}\n{}", self.my_key).as_bytes());
-            out.push((peer, frame(&Frame::Proof { sig })));
+            out.push((peer, frame(&Frame::Proof { sig, pq: proof_pq })));
             return;
         }
-        if let Frame::Proof { sig } = &f {
+        if let Frame::Proof { sig, pq } = &f {
             let Some(key) = p.key.clone() else { return };
             if p.proven || !verify_sig(&key, format!("{LINK_CONTEXT}{}\n{key}", p.nonce).as_bytes(), sig) {
                 if !p.proven {
@@ -568,6 +730,11 @@ impl Engine {
                 return;
             }
             p.proven = true;
+            // The post-quantum layer: sealed from here on when both sides have it and it holds.
+            #[cfg(pq)]
+            self.pq_on_proof(peer, p, &key, pq.as_ref(), writes);
+            #[cfg(not(pq))]
+            let _ = pq;
             events.push(Event::Peer { peer, key: key.clone(), name: p.name.clone() });
             later.push(Later::PeerBack(key.clone()));
             self.haves(peer, &key, now, false, out);
@@ -668,7 +835,7 @@ impl Engine {
             Frame::Frate { xfer, rate } => later.push(Later::Frate(peer, xfer, rate)),
             Frame::Fstop { xfer } => later.push(Later::Fstop(peer, xfer)),
             Frame::Ferr { xfer, why } => later.push(Later::Ferr(peer, xfer, why)),
-            Frame::Hello { .. } | Frame::Proof { .. } => {}
+            Frame::Hello { .. } | Frame::Proof { .. } | Frame::Sealed { .. } => {}
         }
     }
 }
@@ -734,6 +901,70 @@ mod tests {
 
     fn ids() -> (Identity, Identity, Identity) {
         (Identity::generate(), Identity::generate(), Identity::generate())
+    }
+
+    /// An identity with its ML-DSA key (as one made by the app on Windows).
+    #[cfg(pq)]
+    fn pq_id() -> Identity {
+        let p = std::env::temp_dir().join(format!("chat-eng-pq-{}", random_hex(6))).join("chat.key");
+        Identity::load_or_create(&p).unwrap()
+    }
+
+    /// Two members with the layer: after the handshake the link is sealed both ways and what goes
+    /// on the wire shows no text; a member without it (0.4) still talks, unsealed.
+    #[cfg(pq)]
+    #[test]
+    fn pq_link_sealed_and_old_members_still_talk() {
+        let mut n = Net::new();
+        let (a, b, c) = (pq_id(), pq_id(), Identity::generate());
+        n.add(1, "A", "r", SqliteStore::memory().unwrap(), a);
+        n.add(2, "B", "r", SqliteStore::memory().unwrap(), b);
+        n.add(3, "C", "r", SqliteStore::memory().unwrap(), c);
+        let room = room_conv("r");
+        n.link(1, 2);
+        n.link(1, 3);
+        assert!(n.engines[&1].seal.sealed(2) && n.engines[&2].seal.sealed(1), "sealed both ways");
+        assert!(!n.engines[&1].seal.sealed(3) && !n.engines[&3].seal.sealed(1), "a member without the layer: unsealed");
+        assert_eq!(n.engines[&1].peers().len(), 2);
+        n.engines[&1].send(&room, "a secret plan", None).unwrap();
+        let wire: Vec<(PeerId, PeerId, String)> = n.queue.lock().unwrap().iter().cloned().collect();
+        let to_b: Vec<&String> = wire.iter().filter(|(f, t, _)| *f == 1 && *t == 2).map(|(_, _, s)| s).collect();
+        assert!(!to_b.is_empty() && to_b.iter().all(|s| s.contains("\"k\":\"sealed\"") && !s.contains("secret")), "to B only sealed: {to_b:?}");
+        assert!(wire.iter().any(|(f, t, s)| *f == 1 && *t == 3 && s.contains("a secret plan")), "to C as before");
+        n.pump();
+        assert_eq!(n.texts(2, &room), ["a secret plan"]);
+        assert_eq!(n.texts(3, &room), ["a secret plan"]);
+        // B answers through the sealed link; it is acked back.
+        n.engines[&2].send(&room, "got it", None).unwrap();
+        n.pump();
+        assert!(n.texts(1, &room).contains(&"got it".to_string()));
+    }
+
+    /// The ML-DSA key first seen for a member is kept: a later link where that member shows
+    /// another one (bound to the same Ed25519 key) is not sealed.
+    #[cfg(pq)]
+    #[test]
+    fn pq_key_changed_is_not_sealed() {
+        let dir = std::env::temp_dir().join(format!("chat-eng-pin-{}", random_hex(6)));
+        let kp = dir.join("chat.key");
+        let b = Identity::load_or_create(&kp).unwrap();
+        let mut n = Net::new();
+        let store_a = std::env::temp_dir().join(format!("chat-eng-pin-a-{}.db", random_hex(4)));
+        n.add(1, "A", "r", SqliteStore::open(&store_a).unwrap(), pq_id());
+        n.add(2, "B", "r", SqliteStore::memory().unwrap(), b);
+        n.link(1, 2);
+        assert!(n.engines[&1].seal.sealed(2), "sealed the first time");
+        n.unlink(1, 2);
+        // B's ML-DSA key made anew (the file lost), the Ed25519 key the same.
+        std::fs::remove_file(crate::model::pq_path(&kp)).unwrap();
+        let b2 = Identity::load_or_create(&kp).unwrap();
+        let a_again = n.engines[&1].clone();
+        n.engines.insert(2, Arc::new(Engine::with_clock(b2, "B", room_conv("r"), Box::new(SqliteStore::memory().unwrap()), { let q = n.queue.clone(); move |to, f| q.lock().unwrap().push_back((2, to, f.to_string())) }, |_| {}, { let c = n.clock.clone(); move || c.load(Ordering::SeqCst) })));
+        n.engines.insert(1, a_again);
+        n.link(1, 2);
+        assert_eq!(n.engines[&1].peers().len(), 1, "still proven by Ed25519");
+        assert!(!n.engines[&1].seal.sealed(2), "not sealed with another ML-DSA key");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -860,8 +1091,8 @@ mod tests {
         n.add(2, "B", "r", SqliteStore::memory().unwrap(), b);
         n.links.insert((1, 2));
         // Someone says they are A (A's key) but cannot sign for it.
-        n.engines[&2].on_frame(1, &frame(&Frame::Hello { key: ka, name: "A".into(), nonce: "n".into() }));
-        n.engines[&2].on_frame(1, &frame(&Frame::Proof { sig: Identity::generate().sign(b"whatever") }));
+        n.engines[&2].on_frame(1, &frame(&Frame::Hello { key: ka, name: "A".into(), nonce: "n".into(), pq: None }));
+        n.engines[&2].on_frame(1, &frame(&Frame::Proof { sig: Identity::generate().sign(b"whatever"), pq: None }));
         let now = n.clock.load(Ordering::SeqCst);
         n.engines[&2].on_frame(1, &frame(&Frame::Msg { m: a.write(&room_conv("r"), "A", now, "x", None, vec![]), live: true }));
         assert!(n.engines[&2].peers().is_empty());
