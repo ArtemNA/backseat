@@ -36,11 +36,11 @@ impl Shell {
         }
         let line = |id: SharedString| row().id(id).px_4().py_2().gap_3().bg(rgb(0x27324a)).border_b_1().border_color(rgb(color::line())).child(div().flex_none().text_color(rgb(0x9db8ff)).child(Icon::default().path("icons/zap.svg")));
         let mut col = div().flex_none().flex().flex_col();
-        for (i, (id, _, name, _, left)) in v.incoming.into_iter().enumerate() {
+        for (i, (id, key, name, _, left)) in v.incoming.into_iter().enumerate() {
             let (a, d) = (id.clone(), id.clone());
             col = col.child(
                 line(SharedString::from(format!("dmd-in-{i}")))
-                    .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD).child(tf("dmd.invited", &[("name", &name)]))).child(div().text_xs().text_color(rgb(color::muted())).child(tf("dmd.invited_hint", &[("secs", &left)]))))
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD).child(tf("dmd.invited", &[("name", &name)]))).child(div().text_xs().text_color(rgb(color::muted())).child(format!("{} · {}", tf("dmd.invited_hint", &[("secs", &left)]), key_tag(&key)))))
                     .child(Button::new(("dmd-accept", i)).cursor_pointer().primary().small().label(t("dmd.accept")).disabled(v.making).on_click(cx.listener(move |s, _, _, cx| s.dm_direct_accept(a.clone(), cx))))
                     .child(Button::new(("dmd-decline", i)).cursor_pointer().small().label(t("dmd.decline")).on_click(cx.listener(move |s, _, _, cx| {
                         let d = d.clone();
@@ -126,4 +126,10 @@ impl Shell {
         self.error = Some(text.to_string());
         self.error_since = Some(std::time::Instant::now());
     }
+}
+
+/// A member's key, short (a name is theirs to pick, so two may say the same one): shown with
+/// an invite (round 1 of the 0.5 review).
+fn key_tag(key: &str) -> String {
+    format!("#{}", key.chars().take(16).collect::<String>())
 }

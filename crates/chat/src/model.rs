@@ -33,9 +33,32 @@ pub struct Embed {
 }
 
 impl Embed {
+    /// Sizes only, as in 0.4: what is shown or opened is checked where it is (`web_url`,
+    /// `thumb_kind_ok`). Checked here, a 0.4 member's message with a WebP preview did not hold and
+    /// was asked for again at every resync (round 2 of the 0.5 review).
     fn in_bounds(&self) -> bool {
         self.url.len() <= 2048 && self.site.chars().count() <= 64 && self.title.chars().count() <= 300 && self.description.chars().count() <= 400 && self.thumb.as_ref().is_none_or(|t| t.len() <= MAX_THUMB)
     }
+}
+
+/// A web address (http or https): a preview's link is opened with the system's handler, and
+/// any other scheme (file:, \server\share, search-ms:, a program's own) could open or run
+/// something else with a click (round 1 of the 0.5 review).
+/// STREAMER_DEBUG_EMBED_ANY: any (the spoiled variant).
+pub fn web_url(u: &str) -> bool {
+    if std::env::var_os("STREAMER_DEBUG_EMBED_ANY").is_some() {
+        return true;
+    }
+    let l = u.trim_start().to_ascii_lowercase();
+    // No backslash (browsers read it as "/": the host shown would not be the one opened) and no
+    // direction marks.
+    (l.starts_with("https://") || l.starts_with("http://")) && !u.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\' || matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+}
+
+/// A preview's picture (base64) is a PNG or a JPEG, as `Embed::thumb` says: an animated GIF or
+/// WebP of thousands of frames fits in 40 KB and fills the memory when drawn (round 1).
+pub fn thumb_kind_ok(b64: &str) -> bool {
+    std::env::var_os("STREAMER_DEBUG_EMBED_ANY").is_some() || b64.starts_with("iVBORw0KGgo") || b64.starts_with("/9j/")
 }
 
 /// A file attached to a message: only where to get it. The bytes stay with its owner (and
@@ -241,7 +264,15 @@ impl Identity {
             }
         };
         #[cfg(pq)]
-        let id = id.with_pq_from(&pq_path(path))?;
+        // Without the layer when its key cannot be had (a locked file, an old libcrypto): the
+        // chat goes on (round 2 of the 0.5 review: the whole chat was off).
+        let id = match id.clone().with_pq_from(&pq_path(path)) {
+            Ok(i) => i,
+            Err(e) => {
+                eprintln!("chat: no post-quantum key ({e}); the chat goes on without the layer");
+                id
+            }
+        };
         Ok(id)
     }
 
@@ -253,6 +284,14 @@ impl Identity {
         let k = match kept {
             Some(k) => k,
             None => {
+                // One there that does not read is kept aside, never written over (round 1 of
+                // the 0.5 review): its owner may still want it back.
+                if p.exists() {
+                    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                    let aside = p.with_extension(format!("pq.unreadable-{stamp}"));
+                    eprintln!("chat: the post-quantum key file does not read; kept aside, a new one made");
+                    std::fs::copy(p, &aside)?;
+                }
                 let k = crate::pq::SignKey::generate().map_err(io)?;
                 let tmp = p.with_extension("pq.tmp");
                 std::fs::write(&tmp, hex(&k.to_bytes().map_err(io)?))?;
@@ -262,6 +301,16 @@ impl Identity {
         };
         self.pq = Some(std::sync::Arc::new(k));
         Ok(self)
+    }
+
+    /// Whether `s` is an ML-DSA key as kept in its file (hex; where the layer is built, one that
+    /// loads): an import takes no other (round 1 of the 0.5 review).
+    pub fn pq_key_ok(s: &str) -> bool {
+        let Some(b) = unhex(s.trim()) else { return false };
+        #[cfg(pq)]
+        return crate::pq::SignKey::from_bytes(&b).is_ok();
+        #[cfg(not(pq))]
+        !b.is_empty()
     }
 
     /// A key as kept in its file (64 hex digits), if it is one (no ML-DSA key: `with_pq_from`).
@@ -345,6 +394,24 @@ pub fn verify_sig(key: &str, data: &[u8], sig: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A preview's link is opened only when it is a web address and its picture shown only when
+    /// it is a PNG or JPEG (round 1 of the 0.5 review: a link to \server\share or search-ms:
+    /// was opened with the system's handler on a click; an animated picture filled the memory).
+    /// The message itself still holds (a 0.4 member's with a WebP preview, round 2).
+    /// Spoiled (STREAMER_DEBUG_EMBED_ANY): any.
+    #[test]
+    fn previews_web_only() {
+        let me = Identity::generate();
+        let e = |url: &str, thumb: Option<&str>| Embed { url: url.into(), site: "YouTube".into(), title: "clip".into(), description: String::new(), thumb: thumb.map(String::from) };
+        assert!(web_url("https://www.youtube.com/watch?v=x") && web_url("http://example.com/a"));
+        for bad in [r"\203.0.113.5\s\clip.exe", "file:///C:/Windows/System32/calc.exe", r"search-ms:query=x&crumb=location:\a\b", "steam://run/1", "https://a.b/ c", r"https://evil.example\@youtube.com/watch", "https://a.b/\u{202E}gpj"] {
+            assert!(!web_url(bad), "{bad}");
+        }
+        assert!(thumb_kind_ok("/9j/4AAQ") && thumb_kind_ok("iVBORw0KGgoAAA"));
+        assert!(!thumb_kind_ok("R0lGODlh") && !thumb_kind_ok("UklGRg"), "GIF, WebP");
+        assert!(me.write_with("room:r", "A", 1, "x", None, vec![e("https://a.b/", Some("UklGRg"))]).verify().is_ok(), "a 0.4 message with a WebP preview holds");
+    }
 
     /// The ML-DSA key is made beside the key file once and read back the same; its binding holds
     /// for this key only.

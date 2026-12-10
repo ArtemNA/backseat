@@ -42,7 +42,7 @@ pub fn open(parent: isize, path: &Path, name: &str) -> Result<(), String> {
     let remote = Remote::start_file(parent, name, &path.to_string_lossy());
     // Hidden until it is known to have a picture (a sound file has none) and the UI places it.
     VideoWindow::Remote(remote.clone()).set_hidden(true);
-    eprintln!("player: playing {name}");
+    eprintln!("player: playing {}", crate::api::loggable(&name));
     *current().lock().unwrap() = Some(Playing { remote, name: name.into() });
     crate::chats::bump();
     Ok(())

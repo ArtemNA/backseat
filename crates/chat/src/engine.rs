@@ -41,9 +41,16 @@ const RESYNC_MS: i64 = 5 * 60_000;
 #[serde(tag = "k", rename_all = "lowercase")]
 enum Frame {
     /// `pq`: the post-quantum layer's part (`seal::PqHello`; none from 0.4 and macOS).
-    Hello { key: String, name: String, nonce: String, #[serde(default, skip_serializing_if = "Option::is_none")] pq: Option<serde_json::Value> },
-    /// `pq`: the layer's part (`seal::PqProof`), when both hellos had one.
-    Proof { sig: String, #[serde(default, skip_serializing_if = "Option::is_none")] pq: Option<serde_json::Value> },
+    /// `v`: the link proof the sender signs (0 from 0.4: `LINK_CONTEXT`; 2 from 0.5 on every
+    /// platform: `link_v2`, over both keys and the sender's `pq` part).
+    Hello { key: String, name: String, nonce: String, #[serde(default)] v: u8, #[serde(default, skip_serializing_if = "Option::is_none")] pq: Option<serde_json::Value> },
+    /// `pq`: the layer's part (`seal::PqProof`), when both hellos had one. `v`: 2 when `sig` is
+    /// `link_v2` (the other's hello said 2), else 0.
+    Proof { sig: String, #[serde(default)] v: u8, #[serde(default, skip_serializing_if = "Option::is_none")] pq: Option<serde_json::Value> },
+    /// Sealed only: the sender has the link's keys (0.5, both with the layer). The link counts
+    /// as proven only once it came: a handshake that held on one side only leaves no half-sealed
+    /// link (round 1 of the 0.5 review).
+    Ready {},
     /// A part `i` of `of` of a sealed frame (`seal::Seal::seal_text`; 0.5 on both sides only).
     Sealed { i: usize, of: usize, b: String },
     Msg { m: Message, #[serde(default)] live: bool },
@@ -103,8 +110,8 @@ enum Write {
     Add(Message, bool),
     /// An ack from the member whose key is the second.
     Ack(String, String),
-    /// The first ML-DSA key seen for the member with the Ed25519 key (`ChatStore::pin_pq`).
-    #[cfg(pq)]
+    /// The ML-DSA key kept for the member with the Ed25519 key (`ChatStore::pin_pq`; empty:
+    /// seen with a 0.5 link, no layer).
     Pin(String, Vec<u8>),
 }
 
@@ -124,6 +131,10 @@ pub enum Event {
     File { file_id: String, state: FileState },
     /// How far our upload of a file to `peer` got.
     Upload { file_id: String, peer: PeerId, sent: u64, size: u64 },
+    /// The member with `key` comes with another ML-DSA key than before, bound by the same
+    /// Ed25519 key (a new install, a lost key file): kept in place of the old one (the user's
+    /// call 2026-12-10, "accept and show"); the UI says so.
+    KeyChanged { key: String, name: String },
     /// A member (proven `key`) sent a direct connection's step (`Frame::Direct`).
     Direct { peer: PeerId, key: String, name: String, what: String, id: String, text: String },
 }
@@ -146,6 +157,14 @@ struct Peer {
     key: Option<String>,
     name: String,
     proven: bool,
+    /// Their proof held and the link's keys are set; waiting for their `Frame::Ready` (since).
+    pending: bool,
+    pending_since: i64,
+    /// The link proof their hello said they sign (`Frame::Hello::v`).
+    their_v: u8,
+    /// `pq_digest` of our hello's and their hello's layer parts ("" for none).
+    my_digest: String,
+    their_digest: String,
     /// Ids we asked them for.
     asked: HashSet<String>,
     /// Live messages from them this second: (second, count).
@@ -205,9 +224,43 @@ pub struct Engine {
     /// The post-quantum layer of each link (`seal`).
     #[cfg(pq)]
     pub(crate) seal: std::sync::Arc<crate::seal::Seal>,
+    /// Held while a frame's sealed parts go out: two frames to one member never interleave.
+    send_lock: Mutex<()>,
+    /// What ties a link proof to the link it came on (`set_binding`; none: "").
+    binding: std::sync::OnceLock<Box<dyn Fn(PeerId) -> Option<String> + std::marker::Send + Sync>>,
 }
 
 const LINK_CONTEXT: &str = "backseat-chat-link-v1\n";
+const LINK_CONTEXT_V2: &str = "backseat-chat-link-v2\n";
+
+/// What a 0.5 member signs to prove its key on a link: the other's nonce, both keys (so a
+/// proof made for one member cannot be passed on to another: round 1 of the 0.5 review, a
+/// member relaying a third one's proof) and its own hello's layer part (so it cannot be cut).
+/// `bind`: the link's own (`Engine::set_binding`: both DTLS fingerprints), so that one passed on
+/// whole, both ways, by someone in between does not hold either (round 2 of the review).
+fn link_v2(nonce: &str, signer: &str, receiver: &str, signer_pq: &str, bind: &str) -> String {
+    format!("{LINK_CONTEXT_V2}{nonce}\n{signer}\n{receiver}\n{signer_pq}\n{bind}")
+}
+
+/// A hello's layer part as it came (or as we send it), in one string to sign: "" for none.
+fn pq_digest(v: Option<&serde_json::Value>) -> String {
+    use sha2::{Digest, Sha256};
+    let Some(v) = v else { return String::new() };
+    // Its four fields as `seal::PqHello` has them, read here on every platform (macOS has no
+    // layer and no `seal`, but signs and checks the digest of the other's part).
+    #[derive(Deserialize)]
+    struct Part {
+        x: String,
+        kem: String,
+        id: String,
+        bind: String,
+    }
+    let text = match serde_json::from_value::<Part>(v.clone()) {
+        Ok(h) => format!("{}\n{}\n{}\n{}", h.x, h.kem, h.id, h.bind),
+        Err(_) => v.to_string(),
+    };
+    Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
 
 fn frame(f: &Frame) -> String {
     serde_json::to_string(f).unwrap_or_default()
@@ -259,10 +312,26 @@ impl Engine {
             leak_dm: std::env::var_os("STREAMER_DEBUG_CHAT_LEAK_DM").is_some(),
             #[cfg(pq)]
             seal: Default::default(),
+            send_lock: Mutex::new(()),
+            binding: std::sync::OnceLock::new(),
         };
         e.prune();
         e.inner.lock().unwrap().last_resync = (e.now)();
         e
+    }
+
+    /// What ties a link proof to the link with a member (the links' `binding`: both DTLS
+    /// fingerprints). Set once, before links open; the same on every member of a version.
+    pub fn set_binding(&self, f: impl Fn(PeerId) -> Option<String> + std::marker::Send + Sync + 'static) {
+        let _ = self.binding.set(Box::new(f));
+    }
+
+    /// The link's binding now ("" with none). STREAMER_DEBUG_NO_LINK_BINDING: "" (spoiled).
+    fn binding_of(&self, peer: PeerId) -> String {
+        if std::env::var_os("STREAMER_DEBUG_NO_LINK_BINDING").is_some() {
+            return String::new();
+        }
+        self.binding.get().and_then(|f| f(peer)).unwrap_or_default()
     }
 
     /// Reads the store through a read-only way in (never waiting for a write), else through
@@ -312,7 +381,6 @@ impl Engine {
                         events.push(Event::Delivered { id, count });
                     }
                 }
-                #[cfg(pq)]
                 Write::Pin(key, pq) => {
                     if let Err(e) = self.write(|s| s.pin_pq(&key, &pq)) {
                         eprintln!("chat: cannot keep a post-quantum key: {e}");
@@ -383,6 +451,14 @@ impl Engine {
     pub fn tick(&self) {
         self.files_retry();
         let now = (self.now)();
+        // A link whose other side never said its keys were made (`Frame::Ready`): its layer
+        // failed there; said once (it stays out until the link is made anew).
+        for (peer, p) in self.inner.lock().unwrap().peers.iter_mut() {
+            if p.pending && p.pending_since > 0 && now - p.pending_since >= 20_000 {
+                p.pending_since = 0;
+                eprintln!("chat: {peer} never confirmed the post-quantum layer; the link is not taken");
+            }
+        }
         let (prune, resync) = {
             let i = self.inner.lock().unwrap();
             (now - i.last_prune >= DAY_MS, now - i.last_resync >= RESYNC_MS)
@@ -457,8 +533,9 @@ impl Engine {
         #[cfg(pq)]
         let pq_part = pq.as_ref().and_then(|(_, h)| serde_json::to_value(h).ok());
         #[cfg(not(pq))]
-        let pq_part = None;
-        out.push((peer, frame(&Frame::Hello { key: self.my_key.clone(), name: self.name.lock().unwrap().clone(), nonce: nonce.clone(), pq: pq_part })));
+        let pq_part: Option<serde_json::Value> = None;
+        let my_digest = pq_digest(pq_part.as_ref());
+        out.push((peer, frame(&Frame::Hello { key: self.my_key.clone(), name: self.name.lock().unwrap().clone(), nonce: nonce.clone(), v: 2, pq: pq_part })));
         i.peers.insert(
             peer,
             Peer {
@@ -466,6 +543,11 @@ impl Engine {
                 key: None,
                 name: String::new(),
                 proven: false,
+                pending: false,
+                pending_since: 0,
+                their_v: 0,
+                my_digest,
+                their_digest: String::new(),
                 asked: HashSet::new(),
                 rate: (0, 0),
                 #[cfg(pq)]
@@ -479,6 +561,7 @@ impl Engine {
 
     /// Sends `text` to `peer`: sealed once the link has the post-quantum layer.
     pub(crate) fn send_frame(&self, peer: PeerId, text: &str) {
+        let _one_at_a_time = self.send_lock.lock().unwrap();
         #[cfg(pq)]
         for f in self.seal.seal_text(peer, text) {
             (self.send)(peer, &f);
@@ -516,40 +599,58 @@ impl Engine {
         serde_json::to_value(PqProof { ct: b64(&ct), sig: b64(&sig) }).ok()
     }
 
-    /// Their proof's post-quantum part: with their ML-DSA signature good (and their key the one
-    /// first seen for them), the link's keys from both handshakes; sealed from here on.
+    /// Their proof's post-quantum part, both hellos having had one: with their ML-DSA signature
+    /// good, the link's keys from both handshakes (sealed from here on, proven once their
+    /// `Ready` comes). False: it did not hold, the link is not taken (never unsealed instead: a
+    /// layer cut or broken on the way is not a way around it). A key other than the one kept
+    /// for them, bound by the same Ed25519 key, takes its place (`Event::KeyChanged`).
     #[cfg(pq)]
-    fn pq_on_proof(&self, peer: PeerId, p: &mut Peer, key: &str, pq: Option<&serde_json::Value>, writes: &mut Vec<Write>) {
+    #[allow(clippy::too_many_arguments)]
+    fn pq_on_proof(&self, peer: PeerId, p: &mut Peer, key: &str, pq: Option<&serde_json::Value>, pinned: Option<&Vec<u8>>, writes: &mut Vec<Write>, events: &mut Vec<Event>) -> bool {
         use crate::seal::{derive, transcript, unb64, PqProof};
-        let pinned = self.read(|s| s.pinned_pq(key)).ok().flatten();
         let Some(theirs) = p.pq.theirs.clone() else {
-            if pinned.is_some() {
-                eprintln!("chat: {peer} has no post-quantum layer now (it had one): the link goes without it");
-            }
-            return;
+            eprintln!("chat: {peer}'s post-quantum part does not hold (its binding to its key): not taken");
+            return false;
         };
-        let (Some(mine), Some(eph), Some(my_ss)) = (p.pq.mine.clone(), p.pq.eph.clone(), p.pq.ss.clone()) else { return };
+        let (Some(mine), Some(eph), Some(my_ss)) = (p.pq.mine.clone(), p.pq.eph.clone(), p.pq.ss.clone()) else { return false };
         let Some((ct, sig)) = pq.and_then(|v| serde_json::from_value::<PqProof>(v.clone()).ok()).and_then(|q| Some((unb64(&q.ct)?, unb64(&q.sig)?))) else {
-            eprintln!("chat: {peer} sent no post-quantum proof: the link goes without the layer");
-            return;
+            eprintln!("chat: {peer} sent no post-quantum proof after its hello had the layer: not taken");
+            return false;
         };
-        let Some((x, _, id)) = theirs.bytes() else { return };
-        if pinned.as_ref().is_some_and(|k| *k != id) {
-            eprintln!("chat: {peer}'s post-quantum key is not the one seen before: the link goes without the layer");
-            return;
-        }
+        let Some((x, _, id)) = theirs.bytes() else { return false };
         if !crate::pq::verify(&id, &transcript(key, &self.my_key, &theirs, &mine, &ct, &p.nonce), &sig) {
-            eprintln!("chat: {peer}'s post-quantum proof does not hold: the link goes without the layer");
-            return;
+            eprintln!("chat: {peer}'s post-quantum proof does not hold: not taken");
+            return false;
         }
-        let (Ok(x_ss), Ok(their_ss)) = (eph.agree(&x), eph.decapsulate(&ct)) else { return };
+        let (Ok(x_ss), Ok(their_ss)) = (eph.agree(&x), eph.decapsulate(&ct)) else {
+            eprintln!("chat: {peer}'s post-quantum secrets did not come out: not taken");
+            return false;
+        };
         let me_lo = self.my_key.as_str() < key;
         let keys = if me_lo { derive(&x_ss, &my_ss, &their_ss, &mine, &theirs, true) } else { derive(&x_ss, &their_ss, &my_ss, &theirs, &mine, false) };
-        if pinned.is_none() {
-            writes.push(Write::Pin(key.to_string(), id));
+        match pinned {
+            Some(old) if *old == id => {}
+            Some(old) if !old.is_empty() => {
+                eprintln!("chat: {peer}'s post-quantum key changed (bound by the same key): kept in place of the old one");
+                writes.push(Write::Pin(key.to_string(), id));
+                events.push(Event::KeyChanged { key: key.to_string(), name: p.name.clone() });
+            }
+            _ => writes.push(Write::Pin(key.to_string(), id)),
         }
         self.seal.set(peer, keys);
         eprintln!("chat: link with {peer} sealed (post-quantum)");
+        true
+    }
+
+    /// Their proof held (and, with the layer, their `Ready` came): what they may now see.
+    #[allow(clippy::too_many_arguments)]
+    fn proven_now(&self, peer: PeerId, p: &mut Peer, now: i64, out: &mut Vec<(PeerId, String)>, events: &mut Vec<Event>, later: &mut Vec<Later>) {
+        let key = p.key.clone().unwrap_or_default();
+        p.proven = true;
+        p.pending = false;
+        events.push(Event::Peer { peer, key: key.clone(), name: p.name.clone() });
+        later.push(Later::PeerBack(key.clone()));
+        self.haves(peer, &key, now, false, out);
     }
 
     fn flush(&self, out: Vec<(PeerId, String)>, events: Vec<Event>) {
@@ -654,7 +755,7 @@ impl Engine {
             if let Some(f) = self.seal.open_text(peer, *i, *of, b).and_then(|t| serde_json::from_str::<Frame>(&t).ok()) {
                 // Opened: handled as it is (never a sealed frame inside a sealed one).
                 if !matches!(f, Frame::Sealed { .. }) {
-                    self.on_opened(peer, f);
+                    self.on_opened(peer, f, true, String::new());
                 }
             }
             #[cfg(not(pq))]
@@ -666,17 +767,19 @@ impl Engine {
         if !matches!(f, Frame::Hello { .. } | Frame::Proof { .. }) && self.seal.sealed(peer) {
             return;
         }
-        self.on_opened(peer, f);
+        // The link's binding, read before the engine's lock (it asks the links).
+        let bind = if matches!(f, Frame::Hello { .. } | Frame::Proof { .. }) { self.binding_of(peer) } else { String::new() };
+        self.on_opened(peer, f, false, bind);
     }
 
     /// A frame as it came (unsealed links) or opened (sealed ones).
-    fn on_opened(&self, peer: PeerId, f: Frame) {
+    fn on_opened(&self, peer: PeerId, f: Frame, sealed: bool, bind: String) {
         let now = (self.now)();
         let (mut out, mut events, mut later, mut writes) = (vec![], vec![], vec![], vec![]);
         {
             let mut i = self.inner.lock().unwrap();
             self.ensure_peer(&mut i, peer, &mut out);
-            self.handle(&mut i, peer, f, now, &mut out, &mut events, &mut later, &mut writes);
+            self.handle(&mut i, peer, f, sealed, &bind, now, &mut out, &mut events, &mut later, &mut writes);
             if self.write_under_lock {
                 self.apply(std::mem::take(&mut writes), &mut events);
             }
@@ -698,15 +801,23 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn handle(&self, i: &mut Inner, peer: PeerId, f: Frame, now: i64, out: &mut Vec<(PeerId, String)>, events: &mut Vec<Event>, later: &mut Vec<Later>, writes: &mut Vec<Write>) {
+    fn handle(&self, i: &mut Inner, peer: PeerId, f: Frame, sealed: bool, bind: &str, now: i64, out: &mut Vec<(PeerId, String)>, events: &mut Vec<Event>, later: &mut Vec<Later>, writes: &mut Vec<Write>) {
         let p = i.peers.get_mut(&peer).expect("ensured");
-        if let Frame::Hello { key, name, nonce, pq } = f {
+        if let Frame::Hello { key, name, nonce, v, pq } = f {
             if key.len() != 64 || nonce.len() > 64 || key == self.my_key {
                 return;
             }
-            // A hello again (the link made anew): unsealed until a new handshake.
+            // One hello a link: a second one (never sent by us) would make our nonce and
+            // one-time keys serve twice and drop the link's keys under frames still sealed.
+            // STREAMER_DEBUG_CHAT_HELLO_AGAIN: taken again, as before (the spoiled variant).
+            if p.key.is_some() && std::env::var_os("STREAMER_DEBUG_CHAT_HELLO_AGAIN").is_none() {
+                eprintln!("chat: {peer} said hello again on the same link; ignored");
+                return;
+            }
             #[cfg(pq)]
             self.seal.clear(peer);
+            p.their_v = v;
+            p.their_digest = pq_digest(pq.as_ref());
             #[cfg(pq)]
             let proof_pq = self.pq_on_hello(p, &key, &nonce, pq);
             #[cfg(not(pq))]
@@ -714,30 +825,85 @@ impl Engine {
                 let _ = pq;
                 None
             };
+            // A 0.5 member gets the proof that names both of us (`link_v2`), a 0.4 one the old.
+            // STREAMER_DEBUG_CHAT_V1_ALWAYS: the old proof both ways, as before (the spoiled variant).
+            let old = std::env::var_os("STREAMER_DEBUG_CHAT_V1_ALWAYS").is_some();
+            let (sig, v) = if v >= 2 && !old {
+                (self.me.sign(link_v2(&nonce, &self.my_key, &key, &p.my_digest, bind).as_bytes()), 2)
+            } else {
+                (self.me.sign(format!("{LINK_CONTEXT}{nonce}
+{}", self.my_key).as_bytes()), 0)
+            };
             p.key = Some(key);
             p.name = name.chars().take(crate::model::MAX_NAME).collect();
             p.proven = false;
-            let sig = self.me.sign(format!("{LINK_CONTEXT}{nonce}\n{}", self.my_key).as_bytes());
-            out.push((peer, frame(&Frame::Proof { sig, pq: proof_pq })));
+            p.pending = false;
+            out.push((peer, frame(&Frame::Proof { sig, v, pq: proof_pq })));
             return;
         }
-        if let Frame::Proof { sig, pq } = &f {
+        if let Frame::Proof { sig, v, pq } = &f {
             let Some(key) = p.key.clone() else { return };
-            if p.proven || !verify_sig(&key, format!("{LINK_CONTEXT}{}\n{key}", p.nonce).as_bytes(), sig) {
-                if !p.proven {
-                    eprintln!("chat: {peer} did not prove its key; ignored");
+            if p.proven || p.pending {
+                return;
+            }
+            // What we know of them: nothing (never seen with a 0.5 link), an empty key (seen with
+            // one, no layer: macOS) or their ML-DSA key (seen with the layer).
+            let pinned = self.read(|s| s.pinned_pq(&key)).ok().flatten();
+            let old = std::env::var_os("STREAMER_DEBUG_CHAT_V1_ALWAYS").is_some();
+            let good = if p.their_v >= 2 && !old {
+                *v >= 2 && verify_sig(&key, link_v2(&p.nonce, &key, &self.my_key, &p.their_digest, bind).as_bytes(), sig)
+            } else if pinned.is_some() && !old {
+                // Seen with a 0.5 link before: an old one now is someone cutting it down (a
+                // relayed proof, the user's call 2026-12-10).
+                eprintln!("chat: {peer} came with an old link proof, after a newer one was seen for that key; not taken");
+                return;
+            } else if std::env::var_os("STREAMER_DEBUG_CHAT_NO_V1").is_some() {
+                // Tests only: 0.4's proof not taken at all (the spoiled variant of chat-compat-gate).
+                false
+            } else {
+                verify_sig(&key, format!("{LINK_CONTEXT}{}
+{key}", p.nonce).as_bytes(), sig)
+            };
+            if !good {
+                eprintln!("chat: {peer} did not prove its key; ignored");
+                return;
+            }
+            let pinned_layer = pinned.as_ref().filter(|k| !k.is_empty());
+            let they_have = !p.their_digest.is_empty();
+            if pinned_layer.is_some() && !they_have && !old {
+                eprintln!("chat: {peer} came without the post-quantum layer it had before; not taken");
+                return;
+            }
+            // Theirs is kept, ours is not here now (a key that did not load): not without it
+            // either (round 2 of the 0.5 review: a link in between would read it then).
+            #[cfg(pq)]
+            if pinned_layer.is_some() && p.pq.mine.is_none() && !old {
+                eprintln!("chat: {peer} has the post-quantum layer and ours is off; not taken");
+                return;
+            }
+            // Both with the layer: it must hold (sealed, proven once their `Ready` comes).
+            #[cfg(pq)]
+            if p.pq.mine.is_some() && they_have {
+                if self.pq_on_proof(peer, p, &key, pq.as_ref(), pinned_layer, writes, events) {
+                    p.pending = true;
+                    p.pending_since = now;
+                    out.push((peer, frame(&Frame::Ready {})));
                 }
                 return;
             }
-            p.proven = true;
-            // The post-quantum layer: sealed from here on when both sides have it and it holds.
-            #[cfg(pq)]
-            self.pq_on_proof(peer, p, &key, pq.as_ref(), writes);
-            #[cfg(not(pq))]
             let _ = pq;
-            events.push(Event::Peer { peer, key: key.clone(), name: p.name.clone() });
-            later.push(Later::PeerBack(key.clone()));
-            self.haves(peer, &key, now, false, out);
+            // Seen with a 0.5 link (no layer between us): kept, so an old proof is not taken later.
+            if p.their_v >= 2 && pinned.is_none() {
+                writes.push(Write::Pin(key.clone(), vec![]));
+            }
+            self.proven_now(peer, p, now, out, events, later);
+            return;
+        }
+        if let Frame::Ready {} = f {
+            // Only sealed (with the keys both sides made): their side of the layer held too.
+            if sealed && p.pending {
+                self.proven_now(peer, p, now, out, events, later);
+            }
             return;
         }
         if !p.proven {
@@ -835,7 +1001,7 @@ impl Engine {
             Frame::Frate { xfer, rate } => later.push(Later::Frate(peer, xfer, rate)),
             Frame::Fstop { xfer } => later.push(Later::Fstop(peer, xfer)),
             Frame::Ferr { xfer, why } => later.push(Later::Ferr(peer, xfer, why)),
-            Frame::Hello { .. } | Frame::Proof { .. } | Frame::Sealed { .. } => {}
+            Frame::Hello { .. } | Frame::Proof { .. } | Frame::Sealed { .. } | Frame::Ready {} => {}
         }
     }
 }
@@ -867,6 +1033,8 @@ mod tests {
             let (q, ev, clock) = (self.queue.clone(), Arc::new(Mutex::new(vec![])), self.clock.clone());
             let ev2 = ev.clone();
             let e = Engine::with_clock(me, name, room_conv(room), Box::new(store), move |to, f| q.lock().unwrap().push_back((id, to, f.to_string())), move |e| ev2.lock().unwrap().push(e), move || clock.load(Ordering::SeqCst));
+            // Each link its own binding, the same on both its ends (as both DTLS fingerprints).
+            e.set_binding(move |peer| Some(format!("{}-{}", id.min(peer), id.max(peer))));
             self.engines.insert(id, Arc::new(e));
             self.events.insert(id, ev);
         }
@@ -938,13 +1106,24 @@ mod tests {
         n.engines[&2].send(&room, "got it", None).unwrap();
         n.pump();
         assert!(n.texts(1, &room).contains(&"got it".to_string()));
+        // A second hello on the live link (never sent by an app) changes nothing: the link stays
+        // sealed and talks (before, its keys were dropped under frames still sealed).
+        let kb = n.engines[&2].my_key().to_string();
+        n.engines[&1].on_frame(2, &serde_json::json!({ "k": "hello", "key": kb, "name": "B", "nonce": "again", "v": 2 }).to_string());
+        n.pump();
+        assert!(n.engines[&1].seal.sealed(2), "still sealed after a hello again");
+        n.engines[&2].send(&room, "still here", None).unwrap();
+        n.pump();
+        assert!(n.texts(1, &room).contains(&"still here".to_string()));
     }
 
-    /// The ML-DSA key first seen for a member is kept: a later link where that member shows
-    /// another one (bound to the same Ed25519 key) is not sealed.
+    /// A member's ML-DSA key made anew (the file lost), the Ed25519 key the same: the new one
+    /// is kept in place of the old (the user's call 2026-12-10), the link is sealed on both sides
+    /// and talks both ways, and the UI is told (`Event::KeyChanged`). Before (round 1 of the 0.5
+    /// review) one side sealed and the other did not: nothing went through.
     #[cfg(pq)]
     #[test]
-    fn pq_key_changed_is_not_sealed() {
+    fn pq_key_changed_kept_and_both_talk() {
         let dir = std::env::temp_dir().join(format!("chat-eng-pin-{}", random_hex(6)));
         let kp = dir.join("chat.key");
         let b = Identity::load_or_create(&kp).unwrap();
@@ -955,16 +1134,93 @@ mod tests {
         n.link(1, 2);
         assert!(n.engines[&1].seal.sealed(2), "sealed the first time");
         n.unlink(1, 2);
-        // B's ML-DSA key made anew (the file lost), the Ed25519 key the same.
         std::fs::remove_file(crate::model::pq_path(&kp)).unwrap();
         let b2 = Identity::load_or_create(&kp).unwrap();
-        let a_again = n.engines[&1].clone();
-        n.engines.insert(2, Arc::new(Engine::with_clock(b2, "B", room_conv("r"), Box::new(SqliteStore::memory().unwrap()), { let q = n.queue.clone(); move |to, f| q.lock().unwrap().push_back((2, to, f.to_string())) }, |_| {}, { let c = n.clock.clone(); move || c.load(Ordering::SeqCst) })));
-        n.engines.insert(1, a_again);
+        let q = n.queue.clone();
+        let c = n.clock.clone();
+        let b2e = Engine::with_clock(b2, "B", room_conv("r"), Box::new(SqliteStore::memory().unwrap()), move |to, f| q.lock().unwrap().push_back((2, to, f.to_string())), |_| {}, move || c.load(Ordering::SeqCst));
+        b2e.set_binding(|peer| Some(format!("{}-{}", peer.min(2), peer.max(2))));
+        n.engines.insert(2, Arc::new(b2e));
         n.link(1, 2);
-        assert_eq!(n.engines[&1].peers().len(), 1, "still proven by Ed25519");
-        assert!(!n.engines[&1].seal.sealed(2), "not sealed with another ML-DSA key");
+        assert_eq!(n.engines[&1].peers().len(), 1, "proven");
+        assert!(n.engines[&1].seal.sealed(2) && n.engines[&2].seal.sealed(1), "sealed on both sides");
+        assert!(n.events[&1].lock().unwrap().iter().any(|e| matches!(e, Event::KeyChanged { .. })), "the UI is told");
+        let room = room_conv("r");
+        n.engines[&1].send(&room, "from A", None).unwrap();
+        n.engines[&2].send(&room, "from B", None).unwrap();
+        n.pump();
+        assert!(n.texts(2, &room).contains(&"from A".to_string()) && n.texts(1, &room).contains(&"from B".to_string()), "both ways");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A member M linked to A and to V passes V's proof on to A (round 1 of the 0.5 review: the
+    /// old proof named only its signer, so A took M for V and gave it A's private chat with V).
+    /// With a 0.5 link the proof names both sides: not taken. And once A has seen V with a 0.5
+    /// link, an old-style proof for V is not taken either (cut down by M). Spoiled
+    /// (STREAMER_DEBUG_CHAT_V1_ALWAYS): the cut-down one is taken.
+    #[test]
+    fn relayed_proof_not_taken() {
+        let mut n = Net::new();
+        let (a, v, m) = ids();
+        let mk = m.public();
+        n.add(1, "A", "r", SqliteStore::memory().unwrap(), a);
+        n.add(2, "V", "r", SqliteStore::memory().unwrap(), v);
+        // A sees V once on a real link (0.5: kept as seen with a newer link).
+        n.link(1, 2);
+        assert_eq!(n.engines[&1].peers().len(), 1);
+        n.unlink(1, 2);
+        let take = |n: &Net, from: PeerId, to: PeerId| -> Vec<String> {
+            let mut q = n.queue.lock().unwrap();
+            let (hit, rest): (Vec<_>, Vec<_>) = q.drain(..).partition(|(f, t, _)| *f == from && *t == to);
+            q.extend(rest);
+            hit.into_iter().map(|(_, _, s)| s).collect()
+        };
+        for cut in [false, true] {
+            // M is peer 9 to both.
+            n.engines[&1].link_closed(9);
+            n.engines[&2].link_closed(9);
+            n.queue.lock().unwrap().clear();
+            n.engines[&1].link_open(9);
+            n.engines[&2].link_open(9);
+            let hello_a: serde_json::Value = serde_json::from_str(&take(&n, 1, 9)[0]).unwrap();
+            let mut hello_v: serde_json::Value = serde_json::from_str(&take(&n, 2, 9)[0]).unwrap();
+            // To V: M as itself, with A's nonce (and, cut down, as an old version).
+            let mut to_v = serde_json::json!({ "k": "hello", "key": mk, "name": "M", "nonce": hello_a["nonce"], "v": 2 });
+            if cut {
+                to_v["v"] = 0.into();
+                hello_v["v"] = 0.into();
+                hello_v.as_object_mut().unwrap().remove("pq");
+            }
+            n.engines[&2].on_frame(9, &to_v.to_string());
+            let proof_v = take(&n, 2, 9);
+            // To A: V's hello, then V's proof.
+            n.engines[&1].on_frame(9, &hello_v.to_string());
+            for f in proof_v {
+                n.engines[&1].on_frame(9, &f);
+            }
+            assert!(n.engines[&1].peers().is_empty(), "M taken for V (cut down: {cut})");
+        }
+        // Both ways (round 2 of the review): M names A's key to V and V's to A, passing each
+        // one's hello and proof on whole. Each proof names its own link (both DTLS
+        // fingerprints): the one V made for M's link to V does not hold on M's link to A.
+        // Spoiled (STREAMER_DEBUG_NO_LINK_BINDING): M is taken for V.
+        n.engines[&1].link_closed(9);
+        n.engines[&2].link_closed(9);
+        n.queue.lock().unwrap().clear();
+        n.engines[&1].link_open(9);
+        n.engines[&2].link_open(9);
+        let hello_a = take(&n, 1, 9).remove(0);
+        let hello_v = take(&n, 2, 9).remove(0);
+        n.engines[&2].on_frame(9, &hello_a);
+        n.engines[&1].on_frame(9, &hello_v);
+        let (proof_v, proof_a) = (take(&n, 2, 9), take(&n, 1, 9));
+        for f in proof_v {
+            n.engines[&1].on_frame(9, &f);
+        }
+        for f in proof_a {
+            n.engines[&2].on_frame(9, &f);
+        }
+        assert!(n.engines[&1].peers().is_empty() && n.engines[&2].peers().is_empty(), "M taken for V and for A, passing both ways");
     }
 
     #[test]
@@ -1091,8 +1347,8 @@ mod tests {
         n.add(2, "B", "r", SqliteStore::memory().unwrap(), b);
         n.links.insert((1, 2));
         // Someone says they are A (A's key) but cannot sign for it.
-        n.engines[&2].on_frame(1, &frame(&Frame::Hello { key: ka, name: "A".into(), nonce: "n".into(), pq: None }));
-        n.engines[&2].on_frame(1, &frame(&Frame::Proof { sig: Identity::generate().sign(b"whatever"), pq: None }));
+        n.engines[&2].on_frame(1, &frame(&Frame::Hello { key: ka, name: "A".into(), nonce: "n".into(), v: 0, pq: None }));
+        n.engines[&2].on_frame(1, &frame(&Frame::Proof { sig: Identity::generate().sign(b"whatever"), v: 0, pq: None }));
         let now = n.clock.load(Ordering::SeqCst);
         n.engines[&2].on_frame(1, &frame(&Frame::Msg { m: a.write(&room_conv("r"), "A", now, "x", None, vec![]), live: true }));
         assert!(n.engines[&2].peers().is_empty());

@@ -2,6 +2,8 @@
 //! (`pq`, Windows only): its lib folder from PKG_CONFIG_PATH (where libcrypto.pc is, as the
 //! GStreamer crates find theirs), else GSTREAMER_1_0_ROOT_MSVC_X86_64\lib (the CI's install).
 fn main() {
+    // Declared first: on macOS (no layer) `cfg(pq)` is still a known name.
+    println!("cargo:rustc-check-cfg=cfg(pq)");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
     println!("cargo:rerun-if-env-changed=GSTREAMER_1_0_ROOT_MSVC_X86_64");
     if std::env::var("CARGO_CFG_WINDOWS").is_err() {
@@ -20,5 +22,4 @@ fn main() {
         // Never left out quietly: a build without it would talk to 0.5 peers without the layer.
         None => panic!("libcrypto (crypto.lib) not found in PKG_CONFIG_PATH's libcrypto.pc folder or GSTREAMER_1_0_ROOT_MSVC_X86_64\\lib: the post-quantum chat layer needs it"),
     }
-    println!("cargo:rustc-check-cfg=cfg(pq)");
 }

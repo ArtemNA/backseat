@@ -91,6 +91,8 @@ struct Link {
     handled: Arc<AtomicBool>,
     /// The chat channel opened at least once.
     was_open: Arc<AtomicBool>,
+    /// Both DTLS certificates' SHA-256, in order, once checked (`ice::check_dtls`; `binding`).
+    bind: Arc<Mutex<Option<String>>>,
     /// Tests only: the relay the media of this link goes through (`crate::netsim`).
     relay: Option<Arc<crate::netsim::LossRelay>>,
 }
@@ -378,6 +380,30 @@ impl ChatLinks {
     /// How many bytes wait to go out on the files channel with `id`; None when it is not open.
     pub fn buffered(&self, id: PeerId) -> Option<u64> {
         self.files_channel(id).map(|ch| ch.property::<u64>("buffered-amount"))
+    }
+
+    /// What ties a chat proof to this very link (0.5, rounds 2 and 3 of the review): the SHA-256
+    /// of both DTLS certificates the link really uses, in order. Someone passing a proof on from
+    /// another link (a member in between, or a server holding the DTLS) has other ones there.
+    /// None: DTLS not up yet, or their certificate not the one they named (`ice::dtls_ok`).
+    /// STREAMER_DEBUG_NO_LINK_BINDING: none, as before.
+    pub fn binding(&self, id: PeerId) -> Option<String> {
+        if std::env::var_os("STREAMER_DEBUG_NO_LINK_BINDING").is_some() {
+            return None;
+        }
+        // As checked once the link came up (`ice::check_dtls`, on its own thread): read here
+        // only from what it kept, as this runs on the data channel's thread (reading webrtcbin
+        // here waited on its lock: chat links went dead, round 3 of the review). A hello can come
+        // a moment before that check is done: up to 2 s waited for it.
+        let bind = self.links.lock().unwrap().get(&id).map(|l| l.bind.clone())?;
+        for _ in 0..100 {
+            if let Some(b) = bind.lock().unwrap().clone() {
+                return Some(b);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        eprintln!("chat: link {id}: its certificates not checked yet; its proof will not hold");
+        None
     }
 
     /// Links opening (their chat channel) and closing.
@@ -892,6 +918,20 @@ impl ChatLinks {
         }
         crate::ice::configure(&webrtc, &ice);
         pipeline.add(&webrtc).map_err(|e| e.to_string())?;
+        // Their DTLS certificate checked once it is up: someone in between, the link fails and
+        // is made anew (round 3 of the 0.5 review).
+        // Both certificates kept for the chat's link proofs (`binding`), made on that check's own
+        // thread, never read from webrtcbin on a data channel's.
+        let bind: Arc<Mutex<Option<String>>> = Arc::default();
+        {
+            let (me, this, keep) = (self.me_weak.get().cloned().unwrap_or_default(), webrtc.downgrade(), bind.clone());
+            let good = move |a: String, b: String| *keep.lock().unwrap() = Some(if a <= b { format!("{a}|{b}") } else { format!("{b}|{a}") });
+            crate::ice::check_dtls(&webrtc, format!("link {id}"), good, move || {
+                if let (Some(c), Some(w)) = (me.upgrade(), this.upgrade()) {
+                    c.failed(id, w, true);
+                }
+            });
+        }
         // The one connection: every media transceiver now, fed later (`crate::link`).
         let media = if unified {
             let m = crate::link::Media::new(&pipeline, &webrtc)?;
@@ -929,6 +969,7 @@ impl ChatLinks {
             sent: Arc::new(Mutex::new(Instant::now())),
             handled: Arc::default(),
             was_open: Arc::default(),
+            bind,
             relay: relay.clone(),
         };
         let out = self.out(id);

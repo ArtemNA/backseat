@@ -121,7 +121,7 @@ pub(crate) fn prune() {
         o
     };
     if let Some(o) = out {
-        eprintln!("direct: our invite to {} expired", o.name);
+        eprintln!("direct: our invite to {} expired", crate::api::loggable(&o.name));
         crate::chats::send_direct(&o.room, &o.key, "cancel", &o.id, "");
         close_later(o.control);
         changed();
@@ -179,7 +179,7 @@ pub fn invite(room: &str, key: &str) -> Result<(), String> {
         close_later(control);
         return Err("offline".into());
     }
-    eprintln!("direct: invited {name} from a private chat");
+    eprintln!("direct: invited {} from a private chat", crate::api::loggable(&name));
     // Their invite may have come while ours was being made (seconds): crossed, as in
     // `on_step` (the lower key's stands on both sides).
     let mine = crate::chats::my_key().unwrap_or_default();
@@ -223,7 +223,7 @@ const ACCEPT_MARGIN_SECS: u64 = 15;
 /// Takes our waiting invite back.
 pub fn cancel() {
     let Some(o) = st().lock().unwrap().out.take() else { return };
-    eprintln!("direct: our invite to {} taken back", o.name);
+    eprintln!("direct: our invite to {} taken back", crate::api::loggable(&o.name));
     crate::chats::send_direct(&o.room, &o.key, "cancel", &o.id, "");
     close_later(o.control);
     changed();
@@ -237,7 +237,7 @@ pub fn decline(id: &str) {
         i
     };
     if let Some(i) = i {
-        eprintln!("direct: declined {}'s invite", i.name);
+        eprintln!("direct: declined {}'s invite", crate::api::loggable(&i.name));
         crate::chats::send_direct(&i.room, &i.key, "decline", &i.id, "");
         changed();
     }
@@ -307,13 +307,16 @@ pub fn accept(id: &str) -> Result<(), String> {
     for r in rest.into_iter().filter(|r| r.id != i.id) {
         crate::chats::send_direct(&r.room, &r.key, "decline", &r.id, "");
     }
-    eprintln!("direct: accepted {}'s invite", i.name);
+    eprintln!("direct: accepted {}'s invite", crate::api::loggable(&i.name));
     changed();
     // Not started (it closed the connection): nothing of it kept (review round 6).
     crate::go_direct(&app, control, &my_name, &other, false).inspect_err(|_| forget_accepted())
 }
 
 /// A step from a member (`chats` hands it over, out of its lock).
+/// Invites waiting for an answer here at once, at most.
+const MAX_INCOMING: usize = 4;
+
 pub(crate) fn on_step(room: &str, key: &str, name: &str, what: &str, id: &str, text: &str) {
     match what {
         "invite" => {
@@ -344,6 +347,12 @@ pub(crate) fn on_step(room: &str, key: &str, name: &str, what: &str, id: &str, t
             }
             // Sent again by the same person: the card is replaced, the sound plays once.
             let again = s.inc.iter().any(|i| i.key == key);
+            // A few cards at most (round 1 of the 0.5 review: no bound before); more are busy.
+            if !again && s.inc.len() >= MAX_INCOMING {
+                drop(s);
+                crate::chats::send_direct(room, key, "decline", id, "busy");
+                return;
+            }
             s.inc.retain(|i| i.key != key);
             s.inc.push(Incoming { id: id.into(), room: room.into(), key: key.into(), name: name.into(), text: text.into(), since: Instant::now() });
             drop(s);
@@ -351,7 +360,7 @@ pub(crate) fn on_step(room: &str, key: &str, name: &str, what: &str, id: &str, t
                 crate::chats::send_direct(&o.room, &o.key, "cancel", &o.id, "");
                 close_later(o.control);
             }
-            eprintln!("direct: {name} invites us from a private chat");
+            eprintln!("direct: {} invites us from a private chat", crate::api::loggable(&name));
             if !again {
                 media::sounds::play(media::sounds::Cue::Message);
             }
@@ -376,7 +385,7 @@ pub(crate) fn on_step(room: &str, key: &str, name: &str, what: &str, id: &str, t
                 }
                 match r {
                     Ok(()) => {
-                        eprintln!("direct: {} accepted; connecting", o.name);
+                        eprintln!("direct: {} accepted; connecting", crate::api::loggable(&o.name));
                         // Invites to us meanwhile go (one direct connection), as on accepting.
                         let rest = std::mem::take(&mut st().lock().unwrap().inc);
                         for r in rest {
@@ -384,7 +393,7 @@ pub(crate) fn on_step(room: &str, key: &str, name: &str, what: &str, id: &str, t
                         }
                     }
                     Err(e) => {
-                        eprintln!("direct: {} accepted, but: {e}", o.name);
+                        eprintln!("direct: {} accepted, but: {e}", crate::api::loggable(&o.name));
                         close_later(o.control.clone());
                         st().lock().unwrap().news = Some((format!("failed:{e}"), o.name.clone()));
                     }
@@ -405,7 +414,7 @@ pub(crate) fn on_step(room: &str, key: &str, name: &str, what: &str, id: &str, t
                 }
                 o
             };
-            eprintln!("direct: {} declined ({})", o.name, if text.is_empty() { "-" } else { text });
+            eprintln!("direct: {} declined ({})", crate::api::loggable(&o.name), if text.is_empty() { "-".to_string() } else { crate::api::loggable(text) });
             close_later(o.control);
         }
         "cancel" => {
@@ -420,7 +429,7 @@ pub(crate) fn on_step(room: &str, key: &str, name: &str, what: &str, id: &str, t
             // (`go_direct`). Nothing else is touched (review round 4: a leave from here raced
             // the session being made and lost the room).
             if ours.as_ref().is_some_and(|c| !c.was_open()) {
-                eprintln!("direct: {name} did not go on");
+                eprintln!("direct: {} did not go on", crate::api::loggable(&name));
             }
             // STREAMER_DEBUG_NO_CANCEL_CLOSE: not closed (the spoiled variant).
             if let Some(c) = ours.filter(|c| !c.was_open()).filter(|_| std::env::var_os("STREAMER_DEBUG_NO_CANCEL_CLOSE").is_none()) {

@@ -38,6 +38,14 @@ pub trait ChatStore: Send {
     fn convs(&self) -> Result<Vec<(String, i64)>, String>;
     /// The message a file was shared with.
     fn file_message(&self, file_id: &str) -> Result<Option<Message>, String>;
+    /// Its owner sent two different files under this id (another content, size or name): it is
+    /// not downloaded (round 2 of the 0.5 review: the same bytes said again as "cat.png" came by
+    /// themselves as a picture). Another owner's file with the same id does not count here: a
+    /// file is its first message's (`file_message`), a card of another owner's is not it.
+    fn file_clash(&self, file_id: &str) -> Result<bool, String> {
+        let _ = file_id;
+        Ok(false)
+    }
     /// Where a file is on this computer (ours, shared; or downloaded here). Not synced.
     fn set_local(&mut self, f: &LocalFile) -> Result<(), String>;
     fn local(&self, file_id: &str) -> Result<Option<LocalFile>, String>;
@@ -49,13 +57,14 @@ pub trait ChatStore: Send {
     fn reader(&self) -> Option<Reader> {
         None
     }
-    /// The ML-DSA public key first seen bound to the member with Ed25519 `key` (hex), if any
-    /// (0.5: a later link with another one is not that member).
+    /// The ML-DSA public key kept for the member with Ed25519 `key` (hex), if any; empty: they
+    /// were seen with a 0.5 link but no layer (0.5: such a member's links must keep both).
     fn pinned_pq(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
         let _ = key;
         Ok(None)
     }
-    /// Keeps `pq` as `key`'s ML-DSA public key (only the first one: `pinned_pq` says it after).
+    /// Keeps `pq` as `key`'s ML-DSA public key, in place of one kept before (a new key bound by
+    /// the same Ed25519 key: the user's call 2026-12-10, "accept and show").
     fn pin_pq(&mut self, key: &str, pq: &[u8]) -> Result<(), String> {
         let _ = (key, pq);
         Ok(())
@@ -214,6 +223,7 @@ impl SqliteStore {
              CREATE INDEX IF NOT EXISTS messages_conv ON messages (conv, day, ts);
              CREATE TABLE IF NOT EXISTS acks (id TEXT NOT NULL, by_key TEXT NOT NULL, PRIMARY KEY (id, by_key));
              CREATE TABLE IF NOT EXISTS files (file_id TEXT PRIMARY KEY, msg_id TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS file_clash (file_id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS pq_keys (key TEXT PRIMARY KEY, pq BLOB NOT NULL, since INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS local_files (file_id TEXT PRIMARY KEY, path TEXT NOT NULL, conv TEXT NOT NULL, size INTEGER NOT NULL, mine INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS search (id TEXT PRIMARY KEY, conv TEXT NOT NULL, ts INTEGER NOT NULL, who TEXT NOT NULL, body TEXT NOT NULL, has INTEGER NOT NULL);
@@ -261,7 +271,7 @@ impl ChatStore for SqliteStore {
     }
 
     fn pin_pq(&mut self, key: &str, pq: &[u8]) -> Result<(), String> {
-        self.db.execute("INSERT OR IGNORE INTO pq_keys (key, pq, since) VALUES (?1, ?2, ?3)", rusqlite::params![key, pq, crate::now_ms()]).map(|_| ()).map_err(|e| e.to_string())
+        self.db.execute("INSERT OR REPLACE INTO pq_keys (key, pq, since) VALUES (?1, ?2, ?3)", rusqlite::params![key, pq, crate::now_ms()]).map(|_| ()).map_err(|e| e.to_string())
     }
 
     fn add(&mut self, m: &Message) -> Result<bool, String> {
@@ -273,7 +283,14 @@ impl ChatStore for SqliteStore {
         if n == 1 {
             index(&tx, m)?;
             for f in &m.files {
-                // The first message with a file id keeps it (another cannot take it over).
+                // The first message with a file id keeps it (another cannot take it over); one
+                // with it for another file marks the id as a clash (`file_clash`).
+                use rusqlite::OptionalExtension;
+                let first: Option<String> = tx.query_row("SELECT m.json FROM files f JOIN messages m ON m.id = f.msg_id WHERE f.file_id = ?1", params![f.file_id], |r| r.get(0)).optional().map_err(e)?;
+                let other = first.and_then(parse).and_then(|o| o.files.into_iter().find(|x| x.file_id == f.file_id));
+                if other.is_some_and(|o| o.owner == f.owner && (o.sha256 != f.sha256 || o.size != f.size || o.name != f.name || o.mime != f.mime)) {
+                    tx.execute("INSERT OR IGNORE INTO file_clash (file_id) VALUES (?1)", params![f.file_id]).map_err(e)?;
+                }
                 tx.execute("INSERT OR IGNORE INTO files (file_id, msg_id) VALUES (?1, ?2)", params![f.file_id, m.id]).map_err(e)?;
             }
         }
@@ -348,6 +365,11 @@ impl ChatStore for SqliteStore {
     fn set_local(&mut self, f: &LocalFile) -> Result<(), String> {
         self.db.execute("INSERT OR REPLACE INTO local_files (file_id, path, conv, size, mine) VALUES (?1, ?2, ?3, ?4, ?5)", params![f.file_id, f.path.to_string_lossy(), f.conv, f.size as i64, f.mine]).map_err(e)?;
         Ok(())
+    }
+
+    fn file_clash(&self, file_id: &str) -> Result<bool, String> {
+        use rusqlite::OptionalExtension;
+        Ok(self.db.query_row("SELECT 1 FROM file_clash WHERE file_id = ?1", params![file_id], |_| Ok(())).optional().map_err(e)?.is_some())
     }
 
     fn local(&self, file_id: &str) -> Result<Option<LocalFile>, String> {
@@ -443,16 +465,16 @@ mod tests {
         assert_eq!(s.acks(&m1.id).unwrap(), 0);
     }
 
-    /// The first ML-DSA key seen for a member is kept; a later one does not replace it.
+    /// The ML-DSA key kept for a member: the last one given (a new one replaces it).
     #[test]
-    fn pq_key_pinned_first_only() {
+    fn pq_key_pinned_latest() {
         let p = std::env::temp_dir().join(format!("chat-pin-{}.db", crate::model::random_hex(4)));
         let mut s = SqliteStore::open(&p).unwrap();
         assert_eq!(s.pinned_pq("k1").unwrap(), None);
         s.pin_pq("k1", b"first").unwrap();
         s.pin_pq("k1", b"second").unwrap();
         drop(s);
-        assert_eq!(SqliteStore::open(&p).unwrap().pinned_pq("k1").unwrap().as_deref(), Some(&b"first"[..]));
+        assert_eq!(SqliteStore::open(&p).unwrap().pinned_pq("k1").unwrap().as_deref(), Some(&b"second"[..]));
         for ext in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{ext}", p.display()));
         }

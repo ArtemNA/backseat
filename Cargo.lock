@@ -653,6 +653,7 @@ dependencies = [
  "base64 0.22.1",
  "chat",
  "gstreamer",
+ "image",
  "media",
  "protocol",
  "serde",

@@ -27,12 +27,14 @@ fn get_thumb(url: &str) -> Option<String> {
     }
     let mut r = agent().get(url).call().ok()?;
     let ct = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
-    if !(ct.starts_with("image/jpeg") || ct.starts_with("image/png") || ct.starts_with("image/webp")) {
+    if !(ct.starts_with("image/jpeg") || ct.starts_with("image/png")) {
         return None;
     }
     // Over the limit: no picture (reading stops there).
     let bytes = r.body_mut().with_config().limit(THUMB_LIMIT).read_to_vec().ok()?;
-    Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+    // A PNG or a JPEG by what is inside too: others take only those (`chat::model::thumb_kind_ok`).
+    let b = base64::engine::general_purpose::STANDARD.encode(bytes);
+    chat::model::thumb_kind_ok(&b).then_some(b)
 }
 
 fn enc(s: &str) -> String {
@@ -41,7 +43,9 @@ fn enc(s: &str) -> String {
 
 fn host(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let h = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // A backslash ends the host too, as browsers read http(s) links ("evil.example\@youtube.com"
+    // goes to evil.example: round 3 of the 0.5 review).
+    let h = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
     h.rsplit_once('@').map_or(h, |(_, h)| h).split(':').next().unwrap_or("")
 }
 
@@ -184,6 +188,7 @@ mod tests {
         }
         for u in ["https://notyoutube.com/x", "https://youtube.com.evil.example/x", "https://evil.example/?u=youtube.com"] {
             assert!(!is_youtube(u), "{u}");
+        assert!(!is_youtube(r"https://evil.example\@youtube.com/watch?v=x"), "a backslash ends the host");
         }
     }
 

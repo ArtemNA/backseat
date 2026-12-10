@@ -282,9 +282,13 @@ fn main() {
                         }
                     }
                     chat::Event::Direct { name, what, .. } => println!("chatdirect {what} from {name}"),
+                    chat::Event::KeyChanged { name, .. } => println!("chatkeychanged {name}"),
                 },
             ));
             println!("chatcheck: chat as {}", &e.my_key()[..12]);
+            // Link proofs name their link (both DTLS fingerprints), as the app's.
+            let wl = Arc::downgrade(&chat);
+            e.set_binding(move |id| wl.upgrade().and_then(|c| c.binding(id)));
             let w = Arc::downgrade(&e);
             chat.on_link(move |id, open| {
                 if let Some(e) = w.upgrade() {

@@ -147,7 +147,7 @@ impl SignKey {
             let c = EVP_MD_CTX_new();
             let mut l = 0usize;
             let mut out = Vec::new();
-            let ok = EVP_DigestSignInit_ex(c, null_mut(), null(), null_mut(), null(), self.0 .0, null_mut()) == 1 && EVP_DigestSign(c, null_mut(), &mut l, msg.as_ptr(), msg.len()) == 1 && {
+            let ok = !c.is_null() && EVP_DigestSignInit_ex(c, null_mut(), null(), null_mut(), null(), self.0 .0, null_mut()) == 1 && EVP_DigestSign(c, null_mut(), &mut l, msg.as_ptr(), msg.len()) == 1 && {
                 out = vec![0u8; l];
                 EVP_DigestSign(c, out.as_mut_ptr(), &mut l, msg.as_ptr(), msg.len()) == 1
             };
@@ -167,7 +167,7 @@ pub fn verify(public: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     let Ok(k) = from_raw(ML_DSA, public, false) else { return false };
     unsafe {
         let c = EVP_MD_CTX_new();
-        let ok = EVP_DigestVerifyInit_ex(c, null_mut(), null(), null_mut(), null(), k.0, null_mut()) == 1 && EVP_DigestVerify(c, sig.as_ptr(), sig.len(), msg.as_ptr(), msg.len()) == 1;
+        let ok = !c.is_null() && EVP_DigestVerifyInit_ex(c, null_mut(), null(), null_mut(), null(), k.0, null_mut()) == 1 && EVP_DigestVerify(c, sig.as_ptr(), sig.len(), msg.as_ptr(), msg.len()) == 1;
         EVP_MD_CTX_free(c);
         ok
     }
@@ -194,7 +194,7 @@ impl Ephemeral {
             let ctx = EVP_PKEY_CTX_new_from_pkey(null_mut(), self.x.0, null());
             let mut l = 0usize;
             let mut out = Vec::new();
-            let ok = EVP_PKEY_derive_init(ctx) == 1 && EVP_PKEY_derive_set_peer(ctx, peer.0) == 1 && EVP_PKEY_derive(ctx, null_mut(), &mut l) == 1 && {
+            let ok = !ctx.is_null() && EVP_PKEY_derive_init(ctx) == 1 && EVP_PKEY_derive_set_peer(ctx, peer.0) == 1 && EVP_PKEY_derive(ctx, null_mut(), &mut l) == 1 && {
                 out = vec![0u8; l];
                 EVP_PKEY_derive(ctx, out.as_mut_ptr(), &mut l) == 1
             };
@@ -213,7 +213,7 @@ impl Ephemeral {
             let ctx = EVP_PKEY_CTX_new_from_pkey(null_mut(), self.kem.0, null());
             let mut l = 0usize;
             let mut out = Vec::new();
-            let ok = EVP_PKEY_decapsulate_init(ctx, null_mut()) == 1 && EVP_PKEY_decapsulate(ctx, null_mut(), &mut l, wrapped.as_ptr(), wrapped.len()) == 1 && {
+            let ok = !ctx.is_null() && EVP_PKEY_decapsulate_init(ctx, null_mut()) == 1 && EVP_PKEY_decapsulate(ctx, null_mut(), &mut l, wrapped.as_ptr(), wrapped.len()) == 1 && {
                 out = vec![0u8; l];
                 EVP_PKEY_decapsulate(ctx, out.as_mut_ptr(), &mut l, wrapped.as_ptr(), wrapped.len()) == 1
             };
@@ -235,7 +235,7 @@ pub fn encapsulate(their_kem: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
         let ctx = EVP_PKEY_CTX_new_from_pkey(null_mut(), k.0, null());
         let (mut wl, mut sl) = (0usize, 0usize);
         let (mut w, mut s) = (Vec::new(), Vec::new());
-        let ok = EVP_PKEY_encapsulate_init(ctx, null_mut()) == 1 && EVP_PKEY_encapsulate(ctx, null_mut(), &mut wl, null_mut(), &mut sl) == 1 && {
+        let ok = !ctx.is_null() && EVP_PKEY_encapsulate_init(ctx, null_mut()) == 1 && EVP_PKEY_encapsulate(ctx, null_mut(), &mut wl, null_mut(), &mut sl) == 1 && {
             w = vec![0u8; wl];
             s = vec![0u8; sl];
             EVP_PKEY_encapsulate(ctx, w.as_mut_ptr(), &mut wl, s.as_mut_ptr(), &mut sl) == 1
@@ -289,7 +289,7 @@ pub fn seal(key: &[u8; 32], nonce: &[u8; NONCE], plain: &[u8]) -> Result<Vec<u8>
         let c = EVP_CIPHER_CTX_new();
         let mut out = vec![0u8; plain.len() + TAG];
         let (mut l, mut f) = (0 as c_int, 0 as c_int);
-        let ok = !cipher.is_null()
+        let ok = !c.is_null() && !cipher.is_null()
             && EVP_EncryptInit_ex2(c, cipher, null(), null(), null_mut()) == 1
             && EVP_CIPHER_CTX_ctrl(c, GCM_SET_IVLEN, NONCE as c_int, null_mut()) == 1
             && EVP_EncryptInit_ex2(c, null_mut(), key.as_ptr(), nonce.as_ptr(), null_mut()) == 1
@@ -321,7 +321,7 @@ pub fn open(key: &[u8; 32], nonce: &[u8; NONCE], sealed: &[u8]) -> Result<Vec<u8
         let mut out = vec![0u8; ct.len() + TAG];
         let mut tagv = tag.to_vec();
         let (mut l, mut f) = (0 as c_int, 0 as c_int);
-        let ok = !cipher.is_null()
+        let ok = !c.is_null() && !cipher.is_null()
             && EVP_DecryptInit_ex2(c, cipher, null(), null(), null_mut()) == 1
             && EVP_CIPHER_CTX_ctrl(c, GCM_SET_IVLEN, NONCE as c_int, null_mut()) == 1
             && EVP_DecryptInit_ex2(c, null_mut(), key.as_ptr(), nonce.as_ptr(), null_mut()) == 1

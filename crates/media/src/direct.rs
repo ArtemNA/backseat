@@ -95,6 +95,7 @@ impl Control {
         webrtc.set_property_from_str("bundle-policy", "max-bundle");
         crate::ice::configure(&webrtc, ice);
         pipeline.add(&webrtc).map_err(|e| e.to_string())?;
+        let checked = webrtc.clone();
         let c = Arc::new(Self {
             pipeline,
             webrtc: webrtc.clone(),
@@ -133,6 +134,16 @@ impl Control {
             }
             None
         });
+        // Their DTLS certificate not the one their text named: someone is in between; the
+        // direct session ends (round 3 of the 0.5 review).
+        {
+            let me = Arc::downgrade(&c);
+            crate::ice::check_dtls(&checked, "the direct connection".into(), |_, _| {}, move || {
+                if let Some(me) = me.upgrade() {
+                    me.end();
+                }
+            });
+        }
         // Losing the control connection after it worked ends the direct session.
         let me = Arc::downgrade(&c);
         webrtc.connect_notify(Some("ice-connection-state"), move |w, _| {

@@ -65,12 +65,50 @@ fn path() -> Option<std::path::PathBuf> {
 fn store() -> &'static Mutex<File> {
     static S: OnceLock<Mutex<File>> = OnceLock::new();
     S.get_or_init(|| {
-        let f = path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        // A few tries: an antivirus may hold it a moment at the start.
+        let read = |p: &std::path::Path| {
+            let mut r = std::fs::read(p);
+            for _ in 0..3 {
+                match &r {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        r = std::fs::read(p);
+                    }
+                    _ => break,
+                }
+            }
+            r
+        };
+        let f = match path().and_then(|p| match read(&p) {
+            Ok(b) => Some((p, b)),
+            // There but not readable now (locked): never written over this run, its "no"s with
+            // it (round 2 of the 0.5 review).
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                eprintln!("files: the rights file does not read ({e}); kept as it is, changes hold until the app quits");
+                NO_SAVE.store(true, std::sync::atomic::Ordering::SeqCst);
+                None
+            }
+            Err(_) => None,
+        }) {
+            None => File::default(),
+            Some((p, b)) => serde_json::from_slice(&b).unwrap_or_else(|e| {
+                // A damaged file is kept aside (its "no"s with it), never written over quietly.
+                eprintln!("files: the rights file does not read ({e}); kept aside, starting empty");
+                let _ = std::fs::copy(&p, p.with_extension("json.damaged"));
+                File::default()
+            }),
+        };
         Mutex::new(f)
     })
 }
 
+/// The rights file was there but did not read: not written this run.
+static NO_SAVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn save(f: &File) {
+    if NO_SAVE.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
     let Some(p) = path() else { return };
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
@@ -78,8 +116,10 @@ fn save(f: &File) {
     let Ok(text) = serde_json::to_vec_pretty(f) else { return };
     // Whole or nothing: a temp file, then a rename over the old one.
     let tmp = p.with_extension("json.tmp");
-    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &p).is_err() {
+    let r = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &p));
+    if let Err(e) = r {
         let _ = std::fs::remove_file(&tmp);
+        eprintln!("files: the rights could not be kept ({e}): they hold until the app quits");
     }
 }
 

@@ -181,7 +181,7 @@ impl Shell {
                         .p_4()
                         .rounded_lg()
                         .bg(rgb(color::main()))
-                        .child(div().w(px(w)).truncate().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(v.name.clone()))
+                        .child(div().w(px(w)).truncate().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(chat::files::safe_name(&v.name)))
                         .children(picture)
                         .when_some(status, |d, s| d.child(div().w(px(w)).text_xs().text_color(rgb(color::muted())).child(s)))
                         .child(controls),

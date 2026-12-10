@@ -138,11 +138,18 @@ fn stage(dir: &Path, f: File, db: Option<Vec<u8>>) -> Result<Info, String> {
     let _ = std::fs::remove_file(&db_path);
     // Without history: an empty store (the old one is another person's chats).
     // The post-quantum key: its own file, or a mark that there is none (the old one goes).
+    // The mark first (a crash before it with a key staged kept the person before's key).
+    std::fs::write(dir.join("chat.key.pq.import-none"), if f.pq.is_some() && key.is_some() { "0" } else { "1" }).map_err(|e| e.to_string())?;
     let pq_new = dir.join("chat.key.pq.import");
     let _ = std::fs::remove_file(&pq_new);
     if let (Some(pq), Some(_)) = (&f.pq, &key) {
+        if !chat::Identity::pq_key_ok(pq) {
+            return Err("the post-quantum key in the profile is damaged".into());
+        }
         std::fs::write(&pq_new, pq).map_err(|e| e.to_string())?;
     }
+    // (The mark above: whether the profile has none; at the start the key here then goes, and a
+    // retried start after a failure midway does not take the imported one for that.)
     let db_bytes = match &db {
         Some(bytes) => {
             std::fs::write(&db_path, bytes).map_err(|e| e.to_string())?;
@@ -234,14 +241,16 @@ fn apply(dir: &Path, key_new: &Path) -> Result<(), String> {
         std::fs::copy(&pq, backup("chat.key.pq")).map_err(|e| format!("the old key could not be kept: {e}"))?;
     }
     let pq_new = dir.join("chat.key.pq.import");
+    let pq_none = std::fs::read_to_string(dir.join("chat.key.pq.import-none")).is_ok_and(|s| s.trim() == "1");
     if pq_new.exists() {
         std::fs::rename(&pq_new, &pq).map_err(|e| e.to_string())?;
-    } else if pq.exists() {
+    } else if pq_none && pq.exists() {
         std::fs::remove_file(&pq).map_err(|e| e.to_string())?;
     }
     std::fs::rename(&tmp, &key).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(key_new);
     let _ = std::fs::remove_file(dir.join("chat.db.import-none"));
+    let _ = std::fs::remove_file(dir.join("chat.key.pq.import-none"));
     prune_backups(dir, KEEP_BACKUPS);
     Ok(())
 }
@@ -281,7 +290,7 @@ fn prune_backups(dir: &Path, keep: usize) {
 /// profile stays.
 pub fn unstage() {
     let Some(dir) = crate::chats::dir() else { return };
-    for x in ["chat.key.import", "chat.db.import", "chat.db.import-none"] {
+    for x in ["chat.key.import", "chat.db.import", "chat.db.import-none", "chat.key.pq.import", "chat.key.pq.import-none"] {
         let _ = std::fs::remove_file(dir.join(x));
     }
 }

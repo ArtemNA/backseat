@@ -37,6 +37,87 @@ pub fn add_pinned(webrtc: &gst::Element, hole: Option<crate::punch::Pinned>) {
     }
 }
 
+/// The DTLS certificates this connection really uses, as SHA-256 of each (upper-case hex):
+/// (ours, theirs). From its data channels' transport, else its first media transceiver's.
+/// None until DTLS is up. webrtcbin itself never checks theirs against the fingerprint their
+/// offer or answer said (round 3 of the 0.5 review): `dtls_ok` does.
+pub fn dtls_certs(webrtc: &gst::Element) -> Option<(String, String)> {
+    let dtls = webrtc
+        .property::<Option<gst::glib::Object>>("sctp-transport")
+        .and_then(|s| s.property::<Option<gst::glib::Object>>("transport"))
+        .or_else(|| {
+            let t = webrtc.emit_by_name::<Option<gst::glib::ValueArray>>("get-transceivers", &[])?;
+            t.iter().find_map(|v| v.get::<Option<gst::glib::Object>>().ok().flatten()?.property::<Option<gst::glib::Object>>("receiver")?.property::<Option<gst::glib::Object>>("transport"))
+        })?;
+    let mine = dtls.property::<Option<String>>("certificate")?;
+    let theirs = dtls.property::<Option<String>>("remote-certificate")?;
+    Some((pem_sha256(&mine)?, pem_sha256(&theirs)?))
+}
+
+/// A PEM certificate's SHA-256 (of its DER), upper-case hex.
+fn pem_sha256(pem: &str) -> Option<String> {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+    let body: String = pem.lines().skip_while(|l| !l.starts_with("-----BEGIN CERTIFICATE")).skip(1).take_while(|l| !l.starts_with("-----END")).collect();
+    let der = base64::engine::general_purpose::STANDARD.decode(body.trim()).ok()?;
+    (!der.is_empty()).then(|| Sha256::digest(&der).iter().map(|b| format!("{b:02X}")).collect())
+}
+
+/// Whether the other side's DTLS certificate is one their description named (`a=fingerprint`,
+/// sha-256); None until DTLS is up. False: someone in between (a signaling server answering with
+/// its own) holds the connection. STREAMER_DEBUG_DTLS_ANY: always true (the spoiled variant).
+pub fn dtls_ok(webrtc: &gst::Element) -> Option<bool> {
+    let (_, theirs) = dtls_certs(webrtc)?;
+    if std::env::var_os("STREAMER_DEBUG_DTLS_ANY").is_some() {
+        return Some(true);
+    }
+    let d = webrtc.property::<Option<gst_webrtc::WebRTCSessionDescription>>("remote-description")?;
+    let text = d.sdp().as_text().ok()?;
+    let named: Vec<String> = text
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("a=fingerprint:"))
+        .filter_map(|v| v.trim().split_once(' ').filter(|(alg, _)| alg.eq_ignore_ascii_case("sha-256")).map(|(_, h)| h.replace(':', "").to_ascii_uppercase()))
+        .collect();
+    Some(named.contains(&theirs))
+}
+
+/// Once the connection is up (ICE and DTLS), checks the other side's certificate (`dtls_ok`)
+/// on a thread of its own (never on webrtcbin's or a data channel's: reading webrtcbin's
+/// properties there waits on its lock, held by whoever waits for that thread); `on_good` with
+/// both certificates' SHA-256 (ours, theirs) when it is the one they named, `on_bad` when not.
+/// Waits up to 5 s for the certificate to show.
+pub fn check_dtls(webrtc: &gst::Element, label: String, on_good: impl Fn(String, String) + Send + Sync + 'static, on_bad: impl Fn() + Send + Sync + 'static) {
+    use gst_webrtc::WebRTCPeerConnectionState as Pc;
+    let (on_good, on_bad) = (Arc::new(on_good), Arc::new(on_bad));
+    let done = Arc::new(AtomicBool::new(false));
+    webrtc.connect_notify(Some("connection-state"), move |w, _| {
+        if w.property::<Pc>("connection-state") != Pc::Connected || done.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (w, on_good, on_bad, label) = (w.downgrade(), on_good.clone(), on_bad.clone(), label.clone());
+        std::thread::spawn(move || {
+            for _ in 0..50 {
+                let Some(w) = w.upgrade() else { return };
+                match dtls_ok(&w) {
+                    Some(true) => {
+                        if let Some((mine, theirs)) = dtls_certs(&w) {
+                            on_good(mine, theirs);
+                        }
+                        return;
+                    }
+                    Some(false) => {
+                        eprintln!("dtls: {label}: their certificate is not the one their offer named; someone is in between: closing");
+                        on_bad();
+                        return;
+                    }
+                    None => std::thread::sleep(Duration::from_millis(100)),
+                }
+            }
+            eprintln!("dtls: {label}: no certificate to check after 5 s");
+        });
+    });
+}
+
 /// Reports connection progress for one peer. `label` names the other side in messages.
 /// Calls `on_failed` once if ICE fails or does not connect in time, telling whether the
 /// connection had been up before. A connection that comes up after that (late, while the
@@ -70,7 +151,12 @@ pub fn watch_unless(webrtc: &gst::Element, label: String, has_turn: bool, unused
             }
         }
     };
-    let (c, r, l, f) = (connected.clone(), report.clone(), label.clone(), failed.clone());
+    // The other side's DTLS certificate checked once it is up (round 3 of the 0.5 review).
+    {
+        let r = report.clone();
+        check_dtls(webrtc, label.clone(), |_, _| {}, move || r("its DTLS certificate is not the one it named"));
+    }
+        let (c, r, l, f) = (connected.clone(), report.clone(), label.clone(), failed.clone());
     webrtc.connect_notify(Some("ice-connection-state"), move |w, _| {
         let state = w.property::<State>("ice-connection-state");
         match state {
@@ -191,6 +277,18 @@ pub fn rtp_out(webrtc: &gst::Element) -> Arc<std::sync::atomic::AtomicU64> {
 /// its candidates (gathered before the description was made, they go inside it, not only
 /// one by one), so the connection fails as between two NATs that block each other.
 pub fn sdp_out(sdp: String) -> String {
+    // Tests only: STREAMER_DEBUG_SDP_FORGE_FINGERPRINT: our fingerprint said as another one's
+    // (as someone in between would write it): the other side must not take the connection.
+    let sdp = if std::env::var_os("STREAMER_DEBUG_SDP_FORGE_FINGERPRINT").is_some() {
+        sdp.split_inclusive('\n')
+            .map(|l| match l.strip_prefix("a=fingerprint:sha-256 ") {
+                Some(v) => format!("a=fingerprint:sha-256 {}{}", v.trim_end().chars().map(|c| if c.is_ascii_hexdigit() { 'A' } else { c }).collect::<String>(), if l.ends_with("\r\n") { "\r\n" } else { "\n" }),
+                None => l.to_string(),
+            })
+            .collect()
+    } else {
+        sdp
+    };
     if std::env::var_os("STREAMER_DEBUG_ICE_NO_CANDIDATES").is_none() {
         return sdp;
     }

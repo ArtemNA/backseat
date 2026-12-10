@@ -12,8 +12,8 @@
 //! sends no `PqHello` and the link goes on as before.
 //!
 //! Against what: a recording kept now and a quantum computer later ("harvest now, decrypt later").
-//! The data channel's DTLS still guards the link now (integrity, replay), so a sealed frame's
-//! nonce is taken as it comes, not checked for order.
+//! Each way's sealed frames and file pieces carry a counter that only grows: one taken again or
+//! out of order does not open (a link passed on by someone in between could replay them).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -122,6 +122,46 @@ struct State {
     parts: String,
     /// Nonces used out (text and data share the counter; the first byte tells them apart).
     count: u64,
+    /// The counters opened from them, of text frames and of file pieces.
+    in_text: Seen,
+    in_data: Seen,
+}
+
+/// Counters opened from one side (an anti-replay window, as IPsec's): one opens only once,
+/// and only within `WINDOW` of the highest (file pieces of two uploads may cross on the way:
+/// each takes its counter before it is sent).
+#[derive(Default)]
+struct Seen {
+    top: u64,
+    got: std::collections::HashSet<u64>,
+}
+
+const WINDOW: u64 = 4096;
+
+impl Seen {
+    /// Takes `n` if it is new; false: seen already, or too far behind.
+    fn take(&mut self, n: u64) -> bool {
+        if std::env::var_os("STREAMER_DEBUG_SEAL_REPLAY").is_some() {
+            return true;
+        }
+        if n == 0 || (self.top >= WINDOW && n <= self.top - WINDOW) || self.got.contains(&n) {
+            return false;
+        }
+        self.got.insert(n);
+        if n > self.top {
+            self.top = n;
+            let low = self.top.saturating_sub(WINDOW);
+            if self.got.len() as u64 > WINDOW {
+                self.got.retain(|&c| c > low);
+            }
+        }
+        true
+    }
+}
+
+/// A nonce's kind and counter.
+fn counter(nn: &[u8], kind: u8) -> Option<u64> {
+    (nn.len() == crate::pq::NONCE && nn[0] == kind).then(|| u64::from_be_bytes(nn[4..12].try_into().unwrap_or_default()))
 }
 
 /// The layer's state of every link.
@@ -163,7 +203,13 @@ impl Seal {
             (s.keys.as_ref().unwrap().text_out, s.count)
         };
         let nn = nonce(0, n);
-        let Ok(ct) = crate::pq::seal(&key, &nn, text.as_bytes()) else { return vec![] };
+        let ct = match crate::pq::seal(&key, &nn, text.as_bytes()) {
+            Ok(ct) => ct,
+            Err(e) => {
+                eprintln!("chat: a frame to {peer} not sealed, not sent: {e}");
+                return vec![];
+            }
+        };
         let all = b64(&[&nn[..], &ct].concat());
         let chunks: Vec<&str> = all.as_bytes().chunks(PART).map(|c| std::str::from_utf8(c).unwrap_or("")).collect();
         let of = chunks.len();
@@ -193,7 +239,15 @@ impl Seal {
             return None;
         }
         let (nn, ct) = all.split_at(crate::pq::NONCE);
+        let n = counter(nn, 0)?;
         let plain = crate::pq::open(&key, nn.try_into().ok()?, ct).ok()?;
+        // Each counter once (STREAMER_DEBUG_SEAL_REPLAY: any, as before).
+        let mut l = self.links.lock().unwrap();
+        let s = l.get_mut(&peer)?;
+        if !s.in_text.take(n) {
+            eprintln!("chat: a sealed frame from {peer} came again; dropped");
+            return None;
+        }
         String::from_utf8(plain).ok()
     }
 
@@ -208,7 +262,10 @@ impl Seal {
         let nn = nonce(1, n);
         match crate::pq::seal(&key, &nn, &data) {
             Ok(ct) => [&nn[..], &ct].concat(),
-            Err(_) => vec![],
+            Err(e) => {
+                eprintln!("chat: a file piece to {peer} not sealed: {e}");
+                vec![]
+            }
         }
     }
 
@@ -223,7 +280,11 @@ impl Seal {
             return None;
         }
         let (nn, ct) = data.split_at(crate::pq::NONCE);
-        crate::pq::open(&key, nn.try_into().ok()?, ct).ok()
+        let n = counter(nn, 1)?;
+        let plain = crate::pq::open(&key, nn.try_into().ok()?, ct).ok()?;
+        let mut l = self.links.lock().unwrap();
+        let s = l.get_mut(&peer)?;
+        s.in_data.take(n).then_some(plain)
     }
 }
 
@@ -264,6 +325,17 @@ mod tests {
         assert_eq!(got.as_deref(), Some(big.as_str()));
         let piece = sa.seal_data(2, vec![9u8; 32 * 1024 + 16]);
         assert_eq!(sb.open_data(1, &piece).unwrap(), vec![9u8; 32 * 1024 + 16]);
+        // Each counter opens once: a piece or a frame taken again does not (a link passed on
+        // by someone in between could replay them); pieces crossing on the way still open.
+        assert!(sb.open_data(1, &piece).is_none(), "a piece again");
+        let (p2, p3) = (sa.seal_data(2, b"two".to_vec()), sa.seal_data(2, b"three".to_vec()));
+        assert_eq!(sb.open_data(1, &p3).unwrap(), b"three");
+        assert_eq!(sb.open_data(1, &p2).unwrap(), b"two", "crossed on the way");
+        let small = sa.seal_text(2, "{\"k\":\"ack\",\"id\":\"x\"}");
+        let v: serde_json::Value = serde_json::from_str(&small[0]).unwrap();
+        let b = v["b"].as_str().unwrap();
+        assert!(sb.open_text(1, 0, 1, b).is_some());
+        assert!(sb.open_text(1, 0, 1, b).is_none(), "a frame again");
         // The way back has its own key.
         let back = sb.seal_data(1, b"back".to_vec());
         assert!(sb.open_data(1, &back).is_none(), "our own key is not the way in");

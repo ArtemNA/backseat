@@ -63,6 +63,8 @@ struct State {
     direct_pair: Option<String>,
     /// Files come here since the start: what is inside them (`chat::files::assess`).
     assessed: HashMap<String, chat::files::Assessment>,
+    /// Members whose post-quantum key changed during this run (`Event::KeyChanged`).
+    key_changed: std::collections::HashSet<String>,
 }
 
 /// How safe a file from someone else looks: by what is inside, when it came since the start;
@@ -152,6 +154,9 @@ pub fn attach(s: &Arc<Session>, name: &str) {
         move |e| on_event(&ev_room, &my, direct, &weak, e),
     )
     });
+    // Link proofs name their link (both DTLS fingerprints: round 2 of the 0.5 review).
+    let wl = Arc::downgrade(&links);
+    engine.set_binding(move |peer| wl.upgrade().and_then(|l| l.binding(peer)));
     let w = Arc::downgrade(&engine);
     links.on_link(move |peer, open| {
         if let Some(e) = w.upgrade() {
@@ -243,14 +248,20 @@ fn auto_picture(f: &chat::FileRef, by_mime: bool) -> bool {
 /// 2026-12-02). A download only asks; how many come at once is the owner's (`chat::files`:
 /// past its bound it says "busy" and they are asked again). Waiting for each here held every
 /// room's pictures behind an owner away or slow. At most 200 wait; more come on a click.
-fn auto_download(engine: Weak<Engine>, file_id: String) {
-    type Job = (Weak<Engine>, String);
+fn auto_download(engine: Weak<Engine>, file_id: String, author: String) {
+    type Job = (Weak<Engine>, String, String);
     static QUEUE: std::sync::OnceLock<std::sync::mpsc::SyncSender<Job>> = std::sync::OnceLock::new();
     let tx = QUEUE.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(200);
         let _ = std::thread::Builder::new().name("chat-auto-pictures".into()).spawn(move || {
-            for (w, id) in rx {
+            for (w, id, author) in rx {
                 let Some(e) = w.upgrade() else { continue };
+                // Only the author's own file: an id first said by someone else is theirs, never
+                // this message's (round 2 of the 0.5 review). STREAMER_DEBUG_FOREIGN_FILE_OK: any.
+                if e.file_owner(&id).as_deref() != Some(author.as_str()) && std::env::var_os("STREAMER_DEBUG_FOREIGN_FILE_OK").is_none() {
+                    eprintln!("chat: a picture's id is another member's file; not downloaded");
+                    continue;
+                }
                 if let Err(err) = e.download(&id) {
                     eprintln!("chat: picture not downloaded: {err}");
                 }
@@ -258,9 +269,14 @@ fn auto_download(engine: Weak<Engine>, file_id: String) {
         });
         tx
     });
-    if tx.try_send((engine, file_id)).is_err() {
+    if tx.try_send((engine, file_id, author)).is_err() {
         eprintln!("chat: too many pictures waiting; this one comes on a click");
     }
+}
+
+/// Whether the member with `key` came with a new security (post-quantum) key during this run.
+pub fn key_changed(key: &str) -> bool {
+    state().lock().unwrap().key_changed.contains(key)
 }
 
 fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event) {
@@ -299,7 +315,7 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
                 .map(|f| f.file_id.clone())
                 .collect();
             for id in auto {
-                auto_download(engine.clone(), id);
+                auto_download(engine.clone(), id, msg.author.clone());
             }
             st.names.insert(msg.author.clone(), msg.name.clone());
             // A private chat is one, whichever room it came through (it lives on "Home").
@@ -341,6 +357,10 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
             st.uploads.entry(file_id).or_default().insert(peer, (sent, size));
         }
         Event::Direct { key, name, what, id, text, .. } => direct_step = Some((key, name, what, id, text)),
+        Event::KeyChanged { key, name } => {
+            eprintln!("chat: the security key of a member changed ({})", crate::api::loggable(&name));
+            st.key_changed.insert(key);
+        }
         Event::Delivered { .. } | Event::PeerGone { .. } | Event::File { .. } => {}
     }
     drop(st);
@@ -368,6 +388,102 @@ fn engine(room: &str) -> Option<(Arc<Engine>, bool)> {
 /// Sends a direct connection's step to `key` over room `room`'s chat links (`dm_direct`).
 pub(crate) fn send_direct(room: &str, key: &str, what: &str, id: &str, text: &str) -> bool {
     engine(room).filter(|(_, alive)| *alive).is_some_and(|(e, _)| e.send_direct(key, what, id, text))
+}
+
+/// Whether an animated picture (GIF or WebP) of `w`x`h` may be drawn: its blocks sound
+/// (`chat::files::animation_frames`), and decoded once here, as GPUI would, within 512 MB and
+/// with all its frames at full size within 256 MB, without an error (a decoder error GPUI only
+/// logs and tries again for ever: rounds 2 and 3 of the 0.5 review); the file 16 MB at most.
+/// Counted once per file as it is now (its size and time), on one worker off the UI's thread:
+/// None until then (the chat is drawn again when it is known).
+pub fn animation_ok(path: &std::path::Path, w: u32, h: u32) -> Option<bool> {
+    type Key = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
+    static SEEN: OnceLock<Mutex<HashMap<Key, Option<bool>>>> = OnceLock::new();
+    static WORK: OnceLock<Option<std::sync::mpsc::Sender<(Key, u32, u32)>>> = OnceLock::new();
+    let meta = std::fs::metadata(path).ok()?;
+    let key: Key = (path.to_path_buf(), meta.len(), meta.modified().ok());
+    let seen = SEEN.get_or_init(Default::default);
+    if let Some(v) = seen.lock().unwrap().get(&key) {
+        return *v;
+    }
+    let work = WORK.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(Key, u32, u32)>();
+        std::thread::Builder::new()
+            .name("chat-animations".into())
+            .spawn(move || {
+                for (key, w, h) in rx {
+                    let ok = key.1 <= 16 << 20 && animation_decodes(&key.0, w, h);
+                    SEEN.get_or_init(Default::default).lock().unwrap().insert(key, Some(ok));
+                    bump();
+                }
+            })
+            .map_err(|e| eprintln!("chat: no thread for animations ({e}): they show as files"))
+            .ok()
+            .map(|_| tx)
+    });
+    let Some(tx) = work else {
+        seen.lock().unwrap().insert(key, Some(false));
+        return Some(false);
+    };
+    seen.lock().unwrap().insert(key.clone(), None);
+    if tx.send((key.clone(), w, h)).is_err() {
+        seen.lock().unwrap().insert(key, Some(false));
+        return Some(false);
+    }
+    None
+}
+
+/// `animation_ok`'s check: the walk, then every frame decoded (none kept).
+fn animation_decodes(path: &std::path::Path, w: u32, h: u32) -> bool {
+    use image::AnimationDecoder as _;
+    const BUDGET: u64 = 256 << 20;
+    if std::env::var_os("STREAMER_DEBUG_ANIMATION_ANY").is_some() {
+        return true;
+    }
+    if !chat::files::animation_frames(path).is_some_and(|n| n.saturating_mul(w as u64 * h as u64 * 4) <= BUDGET) {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else { return false };
+    let r = std::io::BufReader::new(file);
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(512 << 20);
+    limits.max_image_width = Some(w);
+    limits.max_image_height = Some(h);
+    let frames: Box<dyn Iterator<Item = image::ImageResult<image::Frame>>> = match chat::files::sniff_kind(path) {
+        Some("gif") => match image::codecs::gif::GifDecoder::new(r) {
+            Ok(mut d) => {
+                if image::ImageDecoder::set_limits(&mut d, limits).is_err() {
+                    return false;
+                }
+                Box::new(d.into_frames())
+            }
+            Err(_) => return false,
+        },
+        Some("webp") => match image::codecs::webp::WebPDecoder::new(r) {
+            Ok(mut d) => {
+                if image::ImageDecoder::set_limits(&mut d, limits).is_err() {
+                    return false;
+                }
+                if !d.has_animation() {
+                    return true;
+                }
+                Box::new(d.into_frames())
+            }
+            Err(_) => return false,
+        },
+        _ => return false,
+    };
+    let mut n = 0u64;
+    for f in frames {
+        if f.is_err() {
+            return false;
+        }
+        n += 1;
+        if n.saturating_mul(w as u64 * h as u64 * 4) > BUDGET {
+            return false;
+        }
+    }
+    n > 0
 }
 
 /// The UI draws the chat again (`chat_gen`).
@@ -649,6 +765,11 @@ pub fn chat_share(room: &str, conv: &str, text: &str, paths: &[std::path::PathBu
 
 pub fn chat_file_state(room: &str, file_id: &str) -> chat::FileState {
     engine(room).map(|(e, _)| e.file_state(file_id)).unwrap_or(chat::FileState::Remote)
+}
+
+/// Whose file `file_id` is here: its first message's owner (`Engine::file_owner`).
+pub fn chat_file_owner(room: &str, file_id: &str) -> Option<String> {
+    engine(room).and_then(|(e, _)| e.file_owner(file_id))
 }
 
 pub fn chat_download(room: &str, file_id: &str) -> Result<(), String> {
