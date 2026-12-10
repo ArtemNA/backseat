@@ -8,6 +8,9 @@ pub mod engine;
 pub mod files;
 pub mod markup;
 pub mod model;
+/// The post-quantum layer's primitives (0.5; Windows, where libcrypto comes with GStreamer).
+#[cfg(pq)]
+pub mod pq;
 pub mod store;
 
 pub use engine::{Engine, Event, SendError};
