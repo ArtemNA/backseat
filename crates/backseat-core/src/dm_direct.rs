@@ -310,7 +310,10 @@ pub fn accept(id: &str) -> Result<(), String> {
     eprintln!("direct: accepted {}'s invite", crate::api::loggable(&i.name));
     changed();
     // Not started (it closed the connection): nothing of it kept (review round 6).
-    crate::go_direct(&app, control, &my_name, &other, false).inspect_err(|_| forget_accepted())
+    // Named as their chat proved them (the invite text's own name is theirs to choose: a
+    // member could have come as anyone there, round 9 of the review).
+    let _ = other;
+    crate::go_direct(&app, control, &my_name, &i.name, false).inspect_err(|_| forget_accepted())
 }
 
 /// A step from a member (`chats` hands it over, out of its lock).
@@ -377,7 +380,7 @@ pub(crate) fn on_step(room: &str, key: &str, name: &str, what: &str, id: &str, t
             let text = text.to_string();
             // Connecting takes a moment: not on the chat link's thread.
             std::thread::spawn(move || {
-                let r = o.control.accept(&text).and_then(|other| crate::go_direct(&app, o.control.clone(), &o.my_name, &other, true));
+                let r = o.control.accept(&text).and_then(|_| crate::go_direct(&app, o.control.clone(), &o.my_name, &o.name, true));
                 // Not going on: they are told, not left waiting for a connection (review round 3).
                 if r.is_err() {
                     let why = if r.as_ref().err().is_some_and(|e| e.contains("already in a direct connection")) { "busy" } else { "failed" };

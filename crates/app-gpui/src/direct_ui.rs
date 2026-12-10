@@ -37,7 +37,7 @@ impl Shell {
         }
         let mut col = div().flex_none().flex().flex_col();
         for (i, h) in held.into_iter().enumerate() {
-            let (r, k) = (h.room.clone(), h.key.clone());
+            let (r, p, k) = (h.room.clone(), h.peer, h.key.clone());
             let key = h.key;
             // Which room (the bar shows them all), and the names as cleaned (round 7).
             let room = self.rooms.iter().find(|x| x.room == h.room).map(|x| x.label()).unwrap_or(h.room);
@@ -57,7 +57,7 @@ impl Shell {
                     .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD).child(text)).child(div().text_xs().text_color(rgb(color::muted())).child(format!("{} · {}", t("key.held_hint"), key_tag(&key)))))
                     .child(Button::new(("key-trust", i)).cursor_pointer().small().label(t("key.trust")).on_click(cx.listener(move |_, _, _, cx| {
                         let (r, k) = (r.clone(), k.clone());
-                        cx.background_executor().spawn(async move { core::chats::trust_held(&r, &k) }).detach();
+                        cx.background_executor().spawn(async move { core::chats::trust_held(&r, p, &k) }).detach();
                         cx.notify();
                     }))),
             );

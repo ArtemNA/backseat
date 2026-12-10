@@ -203,7 +203,7 @@ pub fn safe_name(name: &str) -> String {
     // Text-direction marks go too: "photo\u{202E}gpj.exe" shows as "photoexe.jpg" (0.5).
     // STREAMER_DEBUG_KEEP_BIDI: kept (the spoiled variant).
     let keep_bidi = std::env::var_os("STREAMER_DEBUG_KEEP_BIDI").is_some();
-    let s: String = base.chars().filter(|c| !c.is_control() && !"<>:\"|?*".contains(*c) && (keep_bidi || !is_bidi(*c)) && !is_invisible(*c)).collect();
+    let s: String = base.chars().filter(|c| !c.is_control() && !"<>:\"|?*".contains(*c) && (keep_bidi || !is_bidi(*c)) && !is_invisible(*c) && !is_ignorable(*c)).collect();
     // Runs of spaces (any kind) as one: "invoice.pdf" and 200 spaces before ".exe" hid the
     // real ending past the card's edge (round 1 of the 0.5 review).
     let mut one = String::with_capacity(s.len());
@@ -236,29 +236,23 @@ pub fn safe_name(name: &str) -> String {
 }
 
 /// A member's name as shown: at most `MAX_NAME` characters, no control, invisible or
-/// text-direction ones, runs of spaces as one (round 7 of the 0.5 review).
+/// text-direction ones, runs of spaces as one (`protocol::clean_name`).
 pub fn shown_name(name: &str) -> String {
-    let mut one = String::new();
-    for c in name.chars().take(crate::model::MAX_NAME) {
-        if c.is_control() && !c.is_whitespace() || is_bidi(c) || is_invisible(c) || is_ignorable(c) {
-            continue;
-        }
-        let c = if c.is_whitespace() { ' ' } else { c };
-        if !(c == ' ' && (one.is_empty() || one.ends_with(' '))) {
-            one.push(c);
-        }
-    }
-    one.trim_end().to_string()
+    protocol::clean_name(name, crate::model::MAX_NAME)
 }
 
 /// A member's name as compared for the keys known with it: as shown, in lower case, letters
 /// that look like Latin ones taken as those ("Bоb" with a Cyrillic "о" is "bob"): two names
 /// that read the same are one (round 7 of the 0.5 review).
 pub fn name_key(name: &str) -> String {
-    shown_name(name)
-        .chars()
-        // Accents and other marks on a letter go ("Zoë" written as "e" and a mark is "zoe").
-        .filter(|c| !matches!(c, '\u{0300}'..='\u{036F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}' | '\u{FE20}'..='\u{FE2F}'))
+    let mark = |c: &char| matches!(c, '\u{0300}'..='\u{036F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}' | '\u{FE20}'..='\u{FE2F}');
+    // In lower case first (the skeleton takes "m" as "rn" but leaves "M": round 13 of the
+    // review), then Unicode's confusable skeleton (UTS #39: what each character looks like), then our
+    // own folds (case, I/l/1, O/0, marks) on top (round 9 of the review, the user's call).
+    // STREAMER_DEBUG_NO_SKELETON: our folds alone (the spoiled variant).
+    let shown = shown_name(name);
+    let base: String = if std::env::var_os("STREAMER_DEBUG_NO_SKELETON").is_some() { shown } else { unicode_security::skeleton(&shown.to_lowercase()).collect() };
+    base.chars()
         .map(|c| {
             let n = c as u32;
             match n {
@@ -274,54 +268,72 @@ pub fn name_key(name: &str) -> String {
             }
         })
         .flat_map(char::to_lowercase)
-        .map(|c| match c {
-            'а' | 'α' => 'a',
-            'в' | 'β' => 'b',
-            'с' | 'ϲ' => 'c',
-            'ԁ' => 'd',
-            'е' | 'ё' | 'ε' => 'e',
-            'һ' => 'h',
-            // "I" and "l" read alike in many fonts: one letter ("BiII" is "bill").
-            'і' | 'ї' | 'ι' | 'ı' | 'ӏ' | 'i' | 'l' | '|' => 'l',
-            'ɡ' => 'g',
-            'ɑ' => 'a',
-            'օ' | '0' => 'o',
-            'ԛ' => 'q',
-            'ԝ' => 'w',
-            'ү' => 'y',
-            'ј' => 'j',
-            'к' | 'κ' => 'k',
-            'м' => 'm',
-            'н' | 'η' => 'h',
-            'о' | 'ο' => 'o',
-            'р' | 'ρ' => 'p',
-            'ѕ' => 's',
-            'т' | 'τ' => 't',
-            'у' | 'γ' => 'y',
-            'х' | 'χ' => 'x',
-            c => c,
+        // Accents and other marks on a letter go, written apart or in one ("Zoë" is "zoe"
+        // either way: round 9), after lower case ("İ" gives "i" and a mark).
+        .filter(|c| !mark(c))
+        .flat_map(|c| -> Vec<char> {
+            match c {
+                // Ligatures: their letters.
+                'ﬀ' => vec!['f', 'f'],
+                'ﬁ' => vec!['f', 'l'],
+                'ﬂ' => vec!['f', 'l'],
+                'ﬃ' => vec!['f', 'f', 'l'],
+                'ﬄ' => vec!['f', 'f', 'l'],
+                'ﬅ' | 'ﬆ' => vec!['s', 't'],
+                c => vec![fold(c)],
+            }
         })
-        .collect()
+        .collect::<String>()
+        // "rn" reads as "m" (the skeleton's "m" is "rn"; a look-alike folded to "m" is "m"): one
+        // form for both (round 13).
+        .replace("rn", "m")
 }
 
-/// A character that shows as nothing or as a blank (zero-width ones, the byte-order mark, the
-/// Hangul fillers, the empty Braille cell): ".exe" behind them hid in a name (round 2 of the
-/// 0.5 review).
+/// One letter as compared (`name_key`): one that looks like a Latin one (Cyrillic, Greek,
+/// Cherokee, Armenian, small capitals, Roman numerals, letterlike symbols, accented letters),
+/// as that one; "I", "l" and "1" alike, "O" and "0" alike.
+fn fold(c: char) -> char {
+    match c {
+        'а' | 'α' | 'ɑ' | 'ᴀ' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'ạ' | 'ꭺ' => 'a',
+        'в' | 'β' | 'ʙ' | 'ℬ' | 'ꮟ' | 'ᏼ' | 'ꮴ' => 'b',
+        'с' | 'ϲ' | 'ᴄ' | 'ⅽ' | 'ç' | 'ć' | 'č' | 'ℂ' | 'ꮯ' => 'c',
+        'ԁ' | 'ᴅ' | 'ⅾ' | 'ď' | 'đ' | 'ꭰ' => 'd',
+        'е' | 'ё' | 'ε' | 'ᴇ' | 'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ė' | 'ę' | 'ě' | 'ℯ' | 'ℰ' | 'ꭼ' => 'e',
+        'ℱ' => 'f',
+        'ɡ' | 'ɢ' | 'ğ' | 'ℊ' => 'g',
+        'һ' | 'н' | 'η' | 'ʜ' | 'հ' | 'ℎ' | 'ℋ' | 'ℌ' | 'ℍ' | 'ꮋ' => 'h',
+        // "I" and "l" read alike in many fonts: one letter ("BiII" is "bill").
+        'і' | 'ї' | 'ι' | 'ı' | 'ӏ' | 'i' | 'l' | '|' | '1' | 'ɪ' | 'ʟ' | 'ⅰ' | 'ⅼ' | 'ì' | 'í' | 'î' | 'ï' | 'ī' | 'į' | 'ĺ' | 'ľ' | 'ł' | 'ℐ' | 'ℑ' | 'ℒ' | 'ℓ' => 'l',
+        'ј' | 'ᴊ' => 'j',
+        'к' | 'κ' | 'ᴋ' | 'ķ' => 'k',
+        'м' | 'μ' | 'ᴍ' | 'ⅿ' | 'ℳ' | 'ꮇ' => 'm',
+        'ո' | 'ɴ' | 'ñ' | 'ń' | 'ň' | 'ℕ' => 'n',
+        'о' | 'ο' | 'օ' | '0' | 'ᴏ' | 'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ő' | 'ọ' | 'ℴ' => 'o',
+        'р' | 'ρ' | 'ᴘ' | 'ℙ' | 'ꮲ' => 'p',
+        'ԛ' | 'ℚ' => 'q',
+        'ʀ' | 'ŕ' | 'ř' | 'ℛ' | 'ℜ' | 'ℝ' | 'ꭱ' => 'r',
+        'ѕ' | 'ꜱ' | 'ś' | 'š' | 'ş' | 'ꮪ' => 's',
+        'т' | 'τ' | 'ᴛ' | 'ť' | 'ꭲ' => 't',
+        'ս' | 'υ' | 'ᴜ' | 'ù' | 'ú' | 'û' | 'ü' | 'ū' | 'ů' | 'ű' | 'ų' => 'u',
+        'ν' | 'ѵ' | 'ᴠ' | 'ⅴ' | 'ꮩ' => 'v',
+        'ԝ' | 'ᴡ' | 'ꮃ' => 'w',
+        'х' | 'χ' | 'ⅹ' => 'x',
+        'у' | 'γ' | 'ү' | 'ʏ' | 'ý' | 'ÿ' => 'y',
+        'ζ' | 'ᴢ' | 'ź' | 'ż' | 'ž' | 'ℤ' | 'ꮓ' => 'z',
+        c => c,
+    }
+}
+
 fn is_invisible(c: char) -> bool {
-    matches!(c, '\u{00AD}' | '\u{034F}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200D}' | '\u{2060}'..='\u{2064}' | '\u{2800}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}')
+    protocol::is_invisible(c)
 }
 
-/// Other characters that show as nothing (Unicode's default-ignorable ones not in
-/// `is_invisible`: tags, variation selectors past U+FE0F, shorthand format controls...): "Bob"
-/// with one of them is not another name (round 8 of the 0.5 review).
 fn is_ignorable(c: char) -> bool {
-    matches!(c, '\u{180E}' | '\u{206A}'..='\u{206F}' | '\u{FFF0}'..='\u{FFFB}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}' | '\u{13430}'..='\u{1343F}' | '\u{E0000}'..='\u{E0FFF}' | '\u{200E}'..='\u{200F}' | '\u{2028}'..='\u{202F}')
-        && !matches!(c, '\u{202F}')
+    protocol::is_ignorable(c)
 }
 
-/// A text-direction mark (they make a name show other than it is).
 fn is_bidi(c: char) -> bool {
-    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    protocol::is_bidi(c)
 }
 
 /// Types that run something when opened (programs, scripts, shortcuts, installers, Office
@@ -1406,6 +1418,35 @@ fn upload(link: &dyn DataLink, peer: PeerId, xfer: u64, path: &Path, offset: u64
 mod tests {
     /// Frames of an animation are counted by its blocks (a GIF of many frames, a WebP's ANMF
     /// chunks), a still picture is 1, anything else None.
+    /// Names that read the same are one name (rounds 7-9 of the 0.5 review); a plain
+    /// lower-casing (the spoiled variant) keeps them apart.
+    #[test]
+    fn name_key_folds_look_alikes() {
+        let same = [
+            ("Zo\u{EB}", "Zoe\u{0308}"),
+            ("Bob", "B\u{1D0F}b"),
+            ("Max", "\u{039C}ax"),
+            ("Jeff", "Je\u{FB00}"),
+            ("Bill", "Bi1I"),
+            ("Bob", "\u{0412}\u{043E}b"),
+            ("Bob", "Bob\u{E0100}"),
+            ("Bob", "\u{212C}ob"),
+            ("Mike", "\u{216F}ike"),
+            // Look-alikes past our own table (UTS #39 skeleton).
+            ("Bob", "\u{A4D0}\u{A4F3}b"),
+            ("Pat", "\u{A4D1}at"),
+        ];
+        for (a, b) in same {
+            assert_eq!(name_key(a), name_key(b), "{a:?} and {b:?}");
+            assert_ne!(a.to_lowercase(), b.to_lowercase(), "{a:?} and {b:?} differ before folding");
+        }
+        // Case alone (the skeleton maps "m", not "M": round 13).
+        assert_eq!(name_key("Max"), name_key("max"));
+        assert_eq!(name_key("Sam"), name_key("SAM"));
+        assert_ne!(name_key("Bob"), name_key("Rob"));
+        assert_eq!(shown_name("Bob\u{2028}Smith"), "Bob Smith");
+    }
+
     #[test]
     fn animation_frames_counted() {
         let d = std::env::temp_dir().join(format!("chat-anim-{}", crate::model::random_hex(4)));

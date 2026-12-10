@@ -164,18 +164,45 @@ pub fn attach(s: &Arc<Session>, name: &str) {
             if let Some(l) = links_for_events.upgrade() {
                 match &e {
                     Event::Peer { peer, key, name, trusted, old } => {
+                        // The link this proof came on: what follows is that link's only (one
+                        // made anew meanwhile proved nothing: round 11 of the review). None
+                        // (not a link's frame): nothing goes.
+                        let on = media::chat::current_link();
                         // The name the room shows for it (the server's) reads as the one it
                         // proved itself with: else a server could show anyone as "Bob" (round 7
                         // of the review). STREAMER_DEBUG_NAME_KEY_ANY: not checked (spoiled).
                         // (Not on a direct connection: its other side is named by its invite.)
-                        let shown = if direct { None } else { session.upgrade().and_then(|s| s.peers().into_iter().find(|x| x.id == *peer)).map(|x| chat::files::shown_name(&x.name).chars().take(protocol::MAX_NAME_LEN).collect::<String>()) };
-                        let other = shown.filter(|n| chat::files::name_key(n) != chat::files::name_key(name) && std::env::var_os("STREAMER_DEBUG_NAME_KEY_ANY").is_none());
+                        // A link from an id the room does not list yet waits for it (3 s at most;
+                        // not listed then: held, as another name: round 9 of the review).
+                        let listed = || session.upgrade().and_then(|s| s.peers().into_iter().find(|x| x.id == *peer)).map(|x| chat::files::shown_name(&x.name).chars().take(protocol::MAX_NAME_LEN).collect::<String>());
+                        let shown = if direct {
+                            None
+                        } else {
+                            let t = std::time::Instant::now();
+                            loop {
+                                match listed() {
+                                    Some(n) => break Some(n),
+                                    None if t.elapsed() < std::time::Duration::from_secs(3) => std::thread::sleep(std::time::Duration::from_millis(100)),
+                                    // Never a name anyone has (one called "?" matched it: round 13).
+                                    None => break None,
+                                }
+                            }
+                        };
+                        let unlisted = !direct && shown.is_none();
+                        let other = if unlisted { Some("?".to_string()) } else { shown.filter(|n| chat::files::name_key(n) != chat::files::name_key(name) && std::env::var_os("STREAMER_DEBUG_NAME_KEY_ANY").is_none()) };
                         if *trusted && other.is_none() {
                             // A 0.4 one's media as before only now: proven here, its name holds.
-                            if *old {
-                                l.seen(*peer, false);
+                            // Still listed (it may have left during the wait: its id is someone
+                            // else's next: round 10).
+                            match &on {
+                                Some(on) => {
+                                    if *old && (direct || listed().is_some()) {
+                                        l.loosen_on(*peer, on);
+                                    }
+                                    l.proven_on(*peer, on);
+                                }
+                                None => eprintln!("chat: {peer} proved itself off its link; nothing goes"),
                             }
-                            l.proven(*peer);
                         } else {
                             // Another key than the ones known for that name here, or another
                             // name: its media waits (even one taken for a 0.4 one: round 7) for
@@ -186,7 +213,7 @@ pub fn attach(s: &Arc<Session>, name: &str) {
                             l.hold(*peer);
                             let mut st = state().lock().unwrap();
                             st.held.retain(|h| !(h.room == ev_room && h.peer == *peer));
-                            st.held.push(Held { room: ev_room.clone(), peer: *peer, key: key.clone(), name: name.clone(), shown: other, links: Arc::downgrade(&l) });
+                            st.held.push(Held { room: ev_room.clone(), peer: *peer, key: key.clone(), name: name.clone(), shown: other, old: *old, on, links: Arc::downgrade(&l), session: session.clone() });
                             drop(st);
                             bump();
                         }
@@ -338,19 +365,25 @@ struct Held {
     name: String,
     /// The name the room shows for it when not the one it proved itself with.
     shown: Option<String>,
+    /// Its hello said 0.4: trusted, its media goes the 0.4 way.
+    old: bool,
+    /// The link it proved itself on: trusted, only that one's media goes.
+    on: Option<media::chat::LinkToken>,
     links: Weak<media::chat::ChatLinks>,
+    session: Weak<Session>,
 }
 
 /// Members whose key is not the one known for their name: (room, key, name). Their voice and
 /// stream wait for `trust_held`.
 pub fn held_keys() -> Vec<HeldKey> {
-    state().lock().unwrap().held.iter().map(|h| HeldKey { room: h.room.clone(), key: h.key.clone(), name: h.name.clone(), shown: h.shown.clone() }).collect()
+    state().lock().unwrap().held.iter().map(|h| HeldKey { room: h.room.clone(), peer: h.peer, key: h.key.clone(), name: h.name.clone(), shown: h.shown.clone() }).collect()
 }
 
 /// A member held (`held_keys`): its room, key, the name it proved itself with and, when the
 /// room shows another, that one.
 pub struct HeldKey {
     pub room: String,
+    pub peer: u64,
     pub key: String,
     pub name: String,
     pub shown: Option<String>,
@@ -358,10 +391,10 @@ pub struct HeldKey {
 
 /// The user trusts the new key of the member held in `room` with `key`: kept for its name, its
 /// media goes. Off the UI's thread (it writes the store).
-pub fn trust_held(room: &str, key: &str) {
+pub fn trust_held(room: &str, peer: u64, key: &str) {
     let h = {
         let mut st = state().lock().unwrap();
-        let i = st.held.iter().position(|h| h.room == room && h.key == key);
+        let i = st.held.iter().position(|h| h.room == room && h.peer == peer && h.key == key);
         i.map(|i| st.held.remove(i))
     };
     let Some(h) = h else { return };
@@ -373,7 +406,17 @@ pub fn trust_held(room: &str, key: &str) {
         }
     }
     if let Some(l) = h.links.upgrade() {
-        l.proven(h.peer);
+        // A 0.4 one: its media the 0.4 way, as one trusted from the start (round 9).
+        if let Some(on) = &h.on {
+            if h.old {
+                l.loosen_on(h.peer, on);
+            }
+            l.proven_on(h.peer, on);
+        }
+    }
+    // Its voice offer while held was not taken: started over.
+    if let Some(s) = h.session.upgrade() {
+        s.restart_voice_with(h.peer);
     }
     eprintln!("chat: the user trusted a member's new key ({})", crate::api::loggable(&h.name));
     bump();

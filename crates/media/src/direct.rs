@@ -621,7 +621,7 @@ fn entry(msgs: &[(String, String)], key: &str) -> Option<String> {
 }
 
 fn name_of(msgs: &[(String, String)]) -> String {
-    msgs.iter().find(|(k, _)| k == "name").map(|(_, v)| v.chars().take(protocol::MAX_NAME_LEN).collect()).unwrap_or_else(|| "?".into())
+    msgs.iter().find(|(k, _)| k == "name").map(|(_, v)| protocol::clean_name(v, protocol::MAX_NAME_LEN)).unwrap_or_else(|| "?".into())
 }
 
 /// Messages as text: JSON, deflated, base64url, with a prefix.

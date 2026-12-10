@@ -228,3 +228,39 @@ mod tests {
         assert_eq!(temp::ends("8TJB5QCWEATF"), None);
     }
 }
+
+/// A member's name as shown: at most `max` characters, no control, invisible or
+/// text-direction ones, runs of spaces as one (rounds 7-9 of the 0.5 review: names from a
+/// peer or the server, shown and compared).
+pub fn clean_name(name: &str, max: usize) -> String {
+    let mut one = String::new();
+    for c in name.chars().take(max) {
+        if c.is_control() && !c.is_whitespace() || is_bidi(c) || is_invisible(c) || is_ignorable(c) {
+            continue;
+        }
+        let c = if c.is_whitespace() { ' ' } else { c };
+        if !(c == ' ' && (one.is_empty() || one.ends_with(' '))) {
+            one.push(c);
+        }
+    }
+    one.trim_end().to_string()
+}
+
+/// A character that shows as nothing or as a blank (zero-width ones, the byte-order mark, the
+/// Hangul fillers, the empty Braille cell): ".exe" behind them hid in a name (round 2 of the
+/// 0.5 review).
+pub fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{00AD}' | '\u{034F}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200D}' | '\u{2060}'..='\u{2064}' | '\u{2800}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}')
+}
+
+/// Other characters that show as nothing (Unicode's default-ignorable ones not in
+/// `is_invisible`: tags, variation selectors past U+FE0F, shorthand format controls...): "Bob"
+/// with one of them is not another name (round 8 of the 0.5 review).
+pub fn is_ignorable(c: char) -> bool {
+    matches!(c, '\u{180E}' | '\u{206A}'..='\u{206F}' | '\u{FFF0}'..='\u{FFFB}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}' | '\u{13430}'..='\u{1343F}' | '\u{E0000}'..='\u{E0FFF}')
+}
+
+/// A text-direction mark (they make a name show other than it is).
+pub fn is_bidi(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}

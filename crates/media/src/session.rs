@@ -326,7 +326,11 @@ impl Session {
     fn run(client: Arc<ServerClient>, rx: mpsc::Receiver<ServerMsg>, room: &str, name: &str, direct: bool) -> Result<(Arc<Self>, mpsc::Receiver<Event>), String> {
         let (tx, events) = mpsc::channel();
         let me = PeerInfo { id: client.id, name: name.into(), streaming: false };
-        let mut peers = client.peers.clone();
+        // Names as shown: cleaned (`shown_name`), from the first list on (round 10 of the review).
+        let mut peers: Vec<PeerInfo> = client.peers.iter().cloned().map(|mut p| {
+            p.name = shown_name(&p.name, p.id);
+            p
+        }).collect();
         peers.push(me);
         let c = client.clone();
         let puncher = crate::punch::Puncher::new(client.id, Arc::new(move |to, kind: &str, payload: &str| {
@@ -398,7 +402,7 @@ impl Session {
     /// ways. Ends (Event::Lost) when the control connection closes.
     pub fn direct(control: Arc<crate::direct::Control>, name: &str, other_name: &str, inviter: bool) -> Result<(Arc<Self>, mpsc::Receiver<Event>), String> {
         let (me, other) = if inviter { (DIRECT_INVITER, DIRECT_INVITED) } else { (DIRECT_INVITED, DIRECT_INVITER) };
-        let (client, out) = ServerClient::local(me, vec![PeerInfo { id: other, name: other_name.into(), streaming: false }]);
+        let (client, out) = ServerClient::local(me, vec![PeerInfo { id: other, name: shown_name(other_name, other), streaming: false }]);
         let (tx, rx) = mpsc::channel::<ServerMsg>();
         // Ours to them, as the server's protocol.
         let c = control.clone();
@@ -1255,6 +1259,14 @@ impl Session {
         self.state.lock().unwrap().voice.clone()
     }
 
+    /// A member in voice we have no voice with (its offer was not taken while it was held):
+    /// asked to start it over (round 9 of the review).
+    pub fn restart_voice_with(&self, id: PeerId) {
+        if self.voice().is_some_and(|v| !v.has(id)) && self.voice_members().contains(&id) {
+            self.voice_link(id).send("hi", crate::voice::JOIN);
+        }
+    }
+
     pub fn voice_members(&self) -> Vec<PeerId> {
         self.state.lock().unwrap().voice_members.iter().copied().collect()
     }
@@ -1319,15 +1331,25 @@ impl Session {
                     // Not known yet: once its chat says, a 0.4 one is asked to start the voice
                     // over (its offer meanwhile was not taken), a 0.5 one puts it on the pair's
                     // link itself ("via"). 40 s at most (round 8 of the review).
-                    if all.as_ref().is_some_and(|c| c.strict(id).is_none()) {
-                        let (me, vp) = (self.me.get().cloned(), voice as *const Voice as usize);
-                        let _ = std::thread::Builder::new().name("voice-wait".into()).spawn(move || {
+                    // One wait a member and voice (a second "hi" meanwhile made a second, and
+                    // two restarts: round 9 of the review).
+                    let mine = self.voice().filter(|x| std::ptr::eq(Arc::as_ptr(x), voice));
+                    let key = (id, voice as *const Voice as usize);
+                    if let Some(mine) = mine.filter(|_| all.as_ref().is_some_and(|c| c.strict(id).is_none()) && self.state.lock().unwrap().voice_deciding.insert(key)) {
+                        let (me, wv) = (self.me.get().cloned(), Arc::downgrade(&mine));
+                        let spawned = std::thread::Builder::new().name("voice-wait".into()).spawn(move || {
+                            let s0 = me.clone();
+                            let _done = Done(Box::new(move || {
+                                if let Some(s) = s0.as_ref().and_then(|w| w.upgrade()) {
+                                    s.state.lock().unwrap().voice_deciding.remove(&key);
+                                }
+                            }));
                             let t = Instant::now();
                             while t.elapsed() < Duration::from_secs(40) {
                                 std::thread::sleep(Duration::from_millis(200));
                                 let Some(s) = me.as_ref().and_then(|w| w.upgrade()) else { return };
-                                let Some(v) = s.voice().filter(|x| Arc::as_ptr(x) as usize == vp) else { return };
-                                if v.has(id) || !s.voice_members().contains(&id) {
+                                let Some(v) = wv.upgrade() else { return };
+                                if !s.voice().is_some_and(|x| Arc::ptr_eq(&x, &v)) || v.has(id) || !s.voice_members().contains(&id) {
                                     return;
                                 }
                                 match s.chat().and_then(|c| c.strict(id)) {
@@ -1341,6 +1363,9 @@ impl Session {
                                 }
                             }
                         });
+                        if spawned.is_err() {
+                            self.state.lock().unwrap().voice_deciding.remove(&key);
+                        }
                     }
                     return;
                 }
@@ -1645,7 +1670,6 @@ impl Session {
                 self.voice_gone(id);
                 if let Some(c) = self.chat() {
                     c.gone(id);
-                    c.forget_mode(id);
                 }
                 self.state.lock().unwrap().away_peers.remove(&id);
                 self.state.lock().unwrap().direct_peers.remove(&id);
@@ -1723,17 +1747,45 @@ impl Session {
             // The connection broke and we took our place back (see ServerClient): the room
             // may have changed meanwhile, and messages about it were lost.
             ServerMsg::Welcome { peers: others, .. } => {
-                let (peers, gone_watches) = {
+                let (peers, gone_watches, renamed) = {
                     let mut st = self.state.lock().unwrap();
                     let me = st.peers.iter().find(|p| p.id == self.id).cloned();
-                    let mut peers = others;
+                    // Names cleaned. An id under another name than before is someone else (a
+                    // server that restarted gives ids again, or one renaming in place): all we
+                    // had with it goes, and it proves itself anew (round 10 of the review).
+                    let mut renamed = vec![];
+                    let mut peers: Vec<PeerInfo> = others
+                        .into_iter()
+                        .map(|mut p| {
+                            p.name = shown_name(&p.name, p.id);
+                            if st.peers.iter().any(|x| x.id == p.id && x.name != p.name) {
+                                renamed.push(p.id);
+                            }
+                            p
+                        })
+                        .collect();
                     peers.extend(me);
                     let live = |id: &PeerId| peers.iter().any(|p| p.id == *id && p.streaming);
                     let gone_watches: Vec<PeerId> = st.watches.keys().filter(|id| !live(id)).copied().collect();
                     st.peers = peers.clone();
-                    (peers, gone_watches)
+                    (peers, gone_watches, renamed)
                 };
                 eprintln!("session: back on the server; {} watches gone meanwhile", gone_watches.len());
+                for id in renamed {
+                    eprintln!("session: {id} is under another name now; taken as someone new");
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        st.away_peers.remove(&id);
+                        st.direct_peers.remove(&id);
+                        st.game_peers.remove(&id);
+                    }
+                    self.end_watch(id, "the streamer left", false);
+                    self.host_op(HostOp::Drop { viewer: id });
+                    self.voice_gone(id);
+                    if let Some(c) = self.chat() {
+                        c.gone(id);
+                    }
+                }
                 let _ = self.events.send(Event::Peers(peers.clone()));
                 for id in gone_watches {
                     self.end_watch(id, "the streamer left", false);
@@ -1758,6 +1810,8 @@ impl Session {
                 // that broke meanwhile is made anew by its keepalive).
                 if let Some(c) = self.chat() {
                     let here: Vec<PeerId> = peers.iter().map(|p| p.id).collect();
+                    // Who left meanwhile with no link to close: what it said goes too (round 11).
+                    c.keep_modes(&here);
                     for (id, _) in c.states() {
                         if !here.contains(&id) {
                             c.gone(id);
@@ -1784,11 +1838,21 @@ impl Session {
         }
     }
 
-    fn update_peer(&self, peer: PeerInfo) {
+    fn update_peer(&self, mut peer: PeerInfo) {
+        // Shown cleaned (no invisible or direction characters), and an id keeps its first name:
+        // the server never renames one (a rename is a new join), and a name changed after its
+        // chat proved it would show someone as another (round 9 of the review).
+        peer.name = shown_name(&peer.name, peer.id);
         let peers = {
             let mut st = self.state.lock().unwrap();
             match st.peers.iter_mut().find(|p| p.id == peer.id) {
-                Some(p) => *p = peer,
+                Some(p) => {
+                    if p.name != peer.name {
+                        eprintln!("session: the server renamed {} in place; the first name is kept", peer.id);
+                        peer.name = std::mem::take(&mut p.name);
+                    }
+                    *p = peer;
+                }
                 None => st.peers.push(peer),
             }
             st.peers.clone()
@@ -1981,5 +2045,25 @@ impl Session {
             h.remove_viewer(viewer);
         }
         let _ = self.events.send(Event::ViewerLeft { viewer, took_ms: t.elapsed().as_millis() as u64 });
+    }
+}
+
+/// Runs its closure when dropped (a thread's clean-up on every way out).
+struct Done(Box<dyn FnMut() + Send>);
+
+impl Drop for Done {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+/// A member's name as shown: no control, invisible or direction characters, at most
+/// `MAX_NAME_LEN`; one with nothing left is shown by its id (round 10 of the review).
+fn shown_name(name: &str, id: PeerId) -> String {
+    let n = protocol::clean_name(name, protocol::MAX_NAME_LEN);
+    if n.is_empty() {
+        format!("#{id}")
+    } else {
+        n
     }
 }

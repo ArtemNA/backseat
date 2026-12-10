@@ -444,6 +444,17 @@ impl ChatLinks {
         self.seen(id, true);
     }
 
+    /// A trusted 0.4 member proved itself on the link `on` (or the user trusted a held one):
+    /// its media goes the 0.4 way, on that link only, checked and set in one step (rounds 9 and
+    /// 12 of the review).
+    pub fn loosen_on(&self, id: PeerId, on: &LinkToken) {
+        let links = self.links.lock().unwrap();
+        let Some(l) = links.get(&id).filter(|l| Arc::ptr_eq(&l.alive, &on.0) && l.alive.load(Ordering::SeqCst)) else { return };
+        self.modes.lock().unwrap().insert(id, false);
+        l.proofed.store(true, Ordering::SeqCst);
+        l.proven.store(true, Ordering::SeqCst);
+    }
+
     /// The member with `id` left: what it said goes with it (an id the server gives again later
     /// is someone new).
     pub fn forget_mode(&self, id: PeerId) {
@@ -460,15 +471,28 @@ impl ChatLinks {
         self.modes.lock().unwrap().get(&id).copied()
     }
 
-    /// The other side of the link with `id` proved who it is on it (the chat's link proof):
-    /// its media may go.
-    pub fn proven(&self, id: PeerId) {
-        if let Some(l) = self.links.lock().unwrap().get(&id) {
-            l.proofed.store(true, Ordering::SeqCst);
-            if !l.proven.swap(true, Ordering::SeqCst) {
-                eprintln!("chat: {id} proved itself on its link; media may go");
+    /// The other side of the link `on` (`current_link`, the one its proof came on) proved who
+    /// it is: its media may go. Nothing if the link with `id` is another one by now (made anew
+    /// while the proof was being checked: round 11 of the review).
+    pub fn proven_on(&self, id: PeerId, on: &LinkToken) {
+        // Checked and set in one step under the links' lock: a remake between the two would
+        // get this proof (round 12 of the review).
+        let links = self.links.lock().unwrap();
+        match links.get(&id).filter(|l| Arc::ptr_eq(&l.alive, &on.0) && l.alive.load(Ordering::SeqCst)) {
+            Some(l) => {
+                l.proofed.store(true, Ordering::SeqCst);
+                if !l.proven.swap(true, Ordering::SeqCst) {
+                    eprintln!("chat: {id} proved itself on its link; media may go");
+                }
             }
+            None => eprintln!("chat: {id}'s proof came on a link that is gone; its media waits for the next"),
         }
+    }
+
+    /// What the members left in the room are: the others' modes go (one that left while we
+    /// were away from the server, its id someone else's next: round 11 of the review).
+    pub fn keep_modes(&self, here: &[PeerId]) {
+        self.modes.lock().unwrap().retain(|id, _| here.contains(id));
     }
 
     /// Someone is in between on the link with `id` (its proof names other certificates): it is
@@ -491,7 +515,9 @@ impl ChatLinks {
     fn closed(&self, id: PeerId, l: &Link) {
         l.alive.store(false, Ordering::SeqCst);
         if l.was_open.load(Ordering::SeqCst) {
-            if let Some(f) = self.on_link.lock().unwrap().clone() {
+            // Not under the lock while it runs (a hook may take a while: round 10).
+            let f = self.on_link.lock().unwrap().clone();
+            if let Some(f) = f {
                 f(id, false);
             }
         }
@@ -559,7 +585,12 @@ impl ChatLinks {
 
     /// `id` is gone from the room: its link closes and what we knew of it goes.
     pub fn gone(&self, id: PeerId) {
+        // What it said goes too, on every way out (a reconnect's list without it kept a 0.4
+        // one's mode for whoever the server gave the id to next: round 10 of the review).
+        self.forget_mode(id);
         self.remove(id);
+        // Again: a frame meanwhile (its link stopping) may have said one.
+        self.forget_mode(id);
         self.kinds.lock().unwrap().remove(&id);
         self.told.lock().unwrap().remove(&id);
         self.peers.lock().unwrap().remove(&id);
@@ -1478,7 +1509,9 @@ impl Hooks {
         *self.heard.lock().unwrap() = Instant::now();
         if !self.was_open.swap(true, Ordering::SeqCst) {
             eprintln!("chat: link with {} open", self.id);
-            if let Some(f) = self.on_link.lock().unwrap().clone() {
+            // Not under the lock while it runs (a hook may take a while: round 10).
+            let f = self.on_link.lock().unwrap().clone();
+            if let Some(f) = f {
                 f(self.id, true);
             }
         }
@@ -1517,8 +1550,14 @@ impl Hooks {
                                 eprintln!("chat: link {id}: its certificates not checked in 30 s; its proofs will not hold");
                             }
                             ready = true;
-                            if let Some(f) = on_text.lock().unwrap().clone() {
+                            // Not under the lock while it runs (a hook may take a while: round 10).
+                            // What it proves is this link's (`current_link`), never one made
+                            // after it under the same id (round 11 of the review).
+                            let f = on_text.lock().unwrap().clone();
+                            if let Some(f) = f {
+                                CURRENT.with(|c| *c.borrow_mut() = Some(LinkToken(alive.clone())));
                                 f(id, t);
+                                CURRENT.with(|c| *c.borrow_mut() = None);
                             }
                         }
                     });
@@ -1557,12 +1596,18 @@ impl Hooks {
                 }
             }
             Some("files") => {
-                let (heard, on_data, id) = (self.heard.clone(), self.on_data.clone(), self.id);
+                let (heard, on_data, id, alive) = (self.heard.clone(), self.on_data.clone(), self.id, self.alive.clone());
                 ch.connect("on-message-data", false, move |v| {
+                    // A closed link's pieces are not the next link's (round 11).
+                    if !alive.load(Ordering::SeqCst) {
+                        return None;
+                    }
                     // Data counts as hearing the other side too (a big download keeps it busy).
                     *heard.lock().unwrap() = Instant::now();
                     if let Ok(Some(b)) = v[1].get::<Option<gst::glib::Bytes>>() {
-                        if let Some(f) = on_data.lock().unwrap().clone() {
+                        // Not under the lock while it runs (a hook may take a while: round 10).
+                        let f = on_data.lock().unwrap().clone();
+                        if let Some(f) = f {
                             f(id, b.to_vec());
                         }
                     }
@@ -1604,4 +1649,18 @@ mod tests {
 /// (tools such as host.exe have no chat to say so).
 fn old_by_signaling() -> bool {
     std::env::var_os("STREAMER_DEBUG_OLD_BY_SIGNALING").is_some()
+}
+
+/// Which link a chat frame being handled came on (`current_link`).
+#[derive(Clone)]
+pub struct LinkToken(Arc<AtomicBool>);
+
+thread_local! {
+    static CURRENT: std::cell::RefCell<Option<LinkToken>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The link the chat frame now being handled came on (on its `chat-in` thread; None elsewhere):
+/// what a proof proves is that link's (`ChatLinks::proven_on`).
+pub fn current_link() -> Option<LinkToken> {
+    CURRENT.with(|c| c.borrow().clone())
 }
