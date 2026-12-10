@@ -521,7 +521,7 @@ pub fn test_watch_ui(window: &mut Window, cx: &mut Context<Shell>) {
 /// STREAMER_APP_TEST_DM_DIRECT: a direct connection from a private chat, as clicked:
 /// "invite:<name>@<s>" opens the private chat with <name> <s> s after start and presses its
 /// "Direct connection"; "accept" presses "Accept" on the first invite that shows (after 2 s);
-/// "decline" presses "Decline"; "invite:<name>@<s>+accept" both; ",leave@<s>" (after either) leaves the direct connection <s> s
+/// "decline" presses "Decline"; "menu:<name>@<s>" presses "Direct connection" in <name>'s menu; "invite:<name>@<s>+accept" both; ",leave@<s>" (after either) leaves the direct connection <s> s
 /// after it connected. Each second, when it changed: "test: dmd direct <state> room <room>
 /// background [..] out <name|-> in <n> bar <bool> button <bool> peers [name:away:direct ...]".
 pub fn test_dm_direct(window: &mut Window, cx: &mut Context<Shell>) {
@@ -565,6 +565,19 @@ pub fn test_dm_direct(window: &mut Window, cx: &mut Context<Shell>) {
                             if let Some(id) = s.snap.peers.iter().find(|p| p.name == name && !p.me).map(|p| p.id) {
                                 s.message_person(id, window, cx);
                             }
+                        }
+                    }
+                }
+                // "menu:<name>@<s>": the person's menu, its "Direct connection" (0.5).
+                if let Some(x) = step.strip_prefix("menu:") {
+                    let (name, at) = x.split_once('@').unwrap_or((x, "10"));
+                    if !invited && start.elapsed().as_secs() >= at.parse().unwrap_or(10) {
+                        let id = s.snap.peers.iter().find(|p| p.name == name && !p.me).map(|p| p.id);
+                        let key = id.and_then(|id| core::chats::chat_peers(&s.snap.room).into_iter().find(|(p, _, _)| *p == id).map(|(_, k, _)| k));
+                        if let (Some(id), Some(key)) = (id, key) {
+                            eprintln!("test: dmd pressing Direct connection in the person's menu");
+                            s.person_direct(id, key, window, cx);
+                            invited = true;
                         }
                     }
                 }

@@ -1901,6 +1901,18 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                         s.file_do(id, "get", cx);
                     }
                 }
+                // A person's menu (0.5): their pictures come by themselves / never by themselves.
+                "menuallow" | "menudeny" => {
+                    let key = backseat_core::chats::chat_peers(&s.snap.room).into_iter().find(|(_, _, n)| n == &arg).map(|(_, k, _)| k);
+                    match key {
+                        Some(k) => {
+                            use backseat_core::file_rights::Right::{Allow, Deny};
+                            s.person_files(backseat_core::file_rights::Scope::Person(k), Some(if action == "menuallow" { Allow } else { Deny }), arg.clone(), cx);
+                            eprintln!("test: chat {action} {arg}");
+                        }
+                        None => eprintln!("test: chat {action}: no {arg} with a key here"),
+                    }
+                }
                 "allowperson" | "allowhere" => {
                     let found = s.chat.msgs.iter().rev().filter(|m| !m.mine && (action == "allowhere" || m.name == arg)).find_map(|m| m.files.first().map(|f| (m.author.clone(), m.name.clone(), f.file_id.clone())));
                     match found {

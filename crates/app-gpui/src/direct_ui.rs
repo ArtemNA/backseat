@@ -79,6 +79,16 @@ impl Shell {
         self.dm_direct_run(move || core::dm_direct::invite(&room, &key), cx);
     }
 
+    /// A person's menu, "Direct connection": our invite to them through the open room.
+    /// STREAMER_DEBUG_PERSON_DIRECT_NOOP: nothing goes (the spoiled variant).
+    pub(crate) fn person_direct_invite(&mut self, key: String, cx: &mut Context<Self>) {
+        if std::env::var_os("STREAMER_DEBUG_PERSON_DIRECT_NOOP").is_some() {
+            return;
+        }
+        let room = self.snap.room.clone();
+        self.dm_direct_run(move || core::dm_direct::invite(&room, &key), cx);
+    }
+
     pub(crate) fn dm_direct_accept(&mut self, id: String, cx: &mut Context<Self>) {
         self.dm_direct_run(move || core::dm_direct::accept(&id), cx);
     }

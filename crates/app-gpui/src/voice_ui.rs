@@ -268,6 +268,23 @@ impl Shell {
         cx.notify();
     }
 
+    /// A person's menu, their files: a right for them (by key), or none (ask again).
+    /// Off the UI thread: the rights file is written. STREAMER_DEBUG_PERSON_FILES_NOOP: nothing is
+    /// kept (the spoiled variant of `person-menu-gate`).
+    pub(crate) fn person_files(&mut self, scope: core::file_rights::Scope, right: Option<core::file_rights::Right>, name: String, cx: &mut Context<Self>) {
+        if std::env::var_os("STREAMER_DEBUG_PERSON_FILES_NOOP").is_none() {
+            cx.background_executor().spawn(async move { core::file_rights::set(&scope, right, &name) }).detach();
+        }
+        cx.notify();
+    }
+
+    /// A person's menu, "Direct connection": their private chat opens (its bars tell what
+    /// happens), our invite goes.
+    pub(crate) fn person_direct(&mut self, id: u64, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.message_person(id, window, cx);
+        self.person_direct_invite(key, cx);
+    }
+
     pub fn render_voice_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let m = self.voice_menu.as_ref()?;
         let close = |this: &mut Shell, cx: &mut Context<Shell>| {
@@ -275,6 +292,12 @@ impl Shell {
             cx.notify();
         };
         let (id, name) = (m.id, m.name.clone());
+        // Their chat key (online here with a chat); a direct connection only from a room, none
+        // waiting or being made already.
+        let person_key = core::chats::chat_peers(&self.snap.room).into_iter().find(|(p, _, _)| *p == id).map(|(_, k, _)| k);
+        let pname = name.clone();
+        let dv = core::dm_direct::view();
+        let direct_ok = self.snap.direct.is_none() && self.snap.connected && dv.outgoing.is_none() && !dv.making;
         Some(
             div()
                 .id("voice-menu-backdrop")
@@ -391,6 +414,53 @@ impl Shell {
                                     })),
                             )
                         })
+                        // Their files (0.5): pictures from them come by themselves, or never by
+                        // themselves (on every server: a person is their chat key); a second
+                        // click takes it back. Only with their key known (online with a chat).
+                        .children(person_key.clone().map(|key| {
+                            use core::file_rights::{Right::{Allow, Deny}, Scope};
+                            let scope = Scope::Person(key);
+                            let right = core::file_rights::get(&scope);
+                            let row = |id: &'static str, on: bool, label: SharedString| {
+                                div()
+                                    .id(id)
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(rgb(if on { color::bright() } else { color::muted() }))
+                                    .hover(|s| s.bg(rgb(color::hover())).text_color(rgb(color::bright())))
+                                    .child(if on { format!("✓ {label}") } else { label.to_string() })
+                            };
+                            let set = move |this: &mut Shell, scope: Scope, right: Option<core::file_rights::Right>, name: String, cx: &mut Context<Shell>| {
+                                this.voice_menu = None;
+                                this.person_files(scope, right, name, cx);
+                            };
+                            let (s1, s2, n1, n2) = (scope.clone(), scope, pname.clone(), pname.clone());
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(row("person-files-allow", right == Some(Allow), tf("files.person_allow", &[("name", &pname)])).on_click(cx.listener(move |this, _, _, cx| set(this, s1.clone(), (right != Some(Allow)).then_some(Allow), n1.clone(), cx))))
+                                .child(row("person-files-deny", right == Some(Deny), tf("files.person_deny", &[("name", &pname)])).on_click(cx.listener(move |this, _, _, cx| set(this, s2.clone(), (right != Some(Deny)).then_some(Deny), n2.clone(), cx))))
+                        }))
+                        // A direct connection with them (0.5): as the button in their private
+                        // chat, which opens with it (its bars say what happens).
+                        .children(person_key.clone().filter(|_| direct_ok).map(|key| {
+                            gpui_kit::component::button::Button::new("person-direct")
+                                .cursor_pointer()
+                                .small()
+                                .w_full()
+                                .icon(gpui_kit::component::Icon::default().path("icons/zap.svg"))
+                                .label(t("dmd.button"))
+                                .tooltip(t("dmd.button_tip"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.voice_menu = None;
+                                    cx.notify();
+                                    let key = key.clone();
+                                    this.in_main_window(window, cx, move |s, w, cx| s.person_direct(id, key, w, cx));
+                                }))
+                        }))
                         // A private message to them (Home, their chat).
                         .child(
                             gpui_kit::component::button::Button::new("voice-write")
