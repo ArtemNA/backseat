@@ -753,10 +753,11 @@ impl Remote {
 
     fn on_message(&self, m: FromVideo) {
         match m {
-            FromVideo::Report { state, closed, frames, intervals, latencies, presented, skipped, still_drawing, pulled, max_present_us, max_lock_us, size, loops, clicks, moves, theater_keys } => {
+            FromVideo::Report { state, closed, frames, intervals, latencies, presented, skipped, still_drawing, pulled, max_present_us, max_lock_us, size, loops, clicks, moves, theater_keys, offer_keys } => {
                 self.render.clicks.fetch_add(clicks, Ordering::Relaxed);
                 self.render.moves.fetch_add(moves, Ordering::Relaxed);
                 self.render.theater_keys.fetch_add(theater_keys, Ordering::Relaxed);
+                self.render.offer_keys.fetch_add(offer_keys, Ordering::Relaxed);
                 {
                     let mut h = self.health.lock().unwrap();
                     // Its first report: the decoder is only now built (or being built), so its
@@ -1828,6 +1829,7 @@ impl ChildVideo {
                         clicks: stats.clicks.swap(0, Ordering::Relaxed),
                         moves: stats.moves.swap(0, Ordering::Relaxed),
                         theater_keys: stats.theater_keys.swap(0, Ordering::Relaxed),
+                        offer_keys: stats.offer_keys.swap(0, Ordering::Relaxed),
                     };
                     last = (p, s, d, u);
                     if videolink::write_json(&mut *out.lock().unwrap(), &m).is_err() {

@@ -2624,6 +2624,8 @@ pub struct VideoInput {
     pub clicks: u64,
     pub moves: u64,
     pub theater_keys: u64,
+    /// Presses of L (the longer delay offer taken from the video, fullscreen too).
+    pub offer_keys: u64,
 }
 
 pub fn video_input(app: &App) -> Vec<VideoInput> {
@@ -2632,7 +2634,7 @@ pub fn video_input(app: &App) -> Vec<VideoInput> {
         .iter()
         .map(|w| {
             let (moves, theater_keys) = w.viewer.moves_and_keys();
-            VideoInput { streamer: w.streamer, clicks: w.viewer.clicks(), moves, theater_keys }
+            VideoInput { streamer: w.streamer, clicks: w.viewer.clicks(), moves, theater_keys, offer_keys: w.viewer.offer_keys() }
         })
         .collect()
 }

@@ -128,6 +128,8 @@ pub enum FromVideo {
         moves: u64,
         #[serde(default)]
         theater_keys: u64,
+        #[serde(default)]
+        offer_keys: u64,
     },
     /// The video window's own sound controls were used.
     Audio { muted: Option<bool>, volume: Option<f32> },
@@ -323,7 +325,7 @@ mod tests {
         }
         assert_eq!(got_f, frames);
         assert_eq!(got_c, cmds);
-        let rep = FromVideo::Report { state: WindowStateMsg { embedded: true, alive: true, ..Default::default() }, closed: false, frames: 3, intervals: vec![1, 2], latencies: vec![9], presented: 3, skipped: 0, still_drawing: 0, pulled: 3, max_present_us: 10, max_lock_us: 2, size: Some((1920, 1080)), loops: 77, clicks: 1, moves: 2, theater_keys: 1 };
+        let rep = FromVideo::Report { state: WindowStateMsg { embedded: true, alive: true, ..Default::default() }, closed: false, frames: 3, intervals: vec![1, 2], latencies: vec![9], presented: 3, skipped: 0, still_drawing: 0, pulled: 3, max_present_us: 10, max_lock_us: 2, size: Some((1920, 1080)), loops: 77, clicks: 1, moves: 2, theater_keys: 1, offer_keys: 0 };
         let mut b = Vec::new();
         write_json(&mut b, &rep).unwrap();
         assert!(matches!(read::<FromVideo>(&mut b.as_slice()).unwrap(), Some(Msg::Json(x)) if x == rep));

@@ -768,6 +768,14 @@ impl Viewer {
         (0, 0)
     }
 
+    /// Presses of L in the picture so far (the app's offer of a longer delay).
+    pub fn offer_keys(&self) -> u64 {
+        #[cfg(windows)]
+        return self.render.offer_keys.load(Ordering::Relaxed);
+        #[cfg(not(windows))]
+        0
+    }
+
     /// Quieter while another watched stream is the highlighted one (DUCKED), without
     /// touching the user's own volume (kept for new watches).
     pub fn set_ducked(&self, on: bool) {

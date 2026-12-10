@@ -420,6 +420,11 @@ impl Shell {
                 Some(l) => self.snap.watches.iter().map(|w| (w.streamer, l.clone())).collect(),
                 None => notices,
             };
+            // The longer delay offer over the pictures too (fullscreen hides the bar): first.
+            let notices = match self.delay_offer_notice() {
+                Some(o) => self.snap.watches.iter().map(|w| (w.streamer, o.clone())).collect(),
+                None => notices,
+            };
             core::video_notices(&self.core, &notices);
             let (main, lines) = self.overlay_chat();
             core::video_chat(&self.core, main, &lines);

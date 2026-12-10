@@ -14,6 +14,8 @@ use std::time::Duration;
 static SESSION: AtomicBool = AtomicBool::new(false);
 /// The bar was shown already this session (it never comes back).
 static OFFERED: AtomicBool = AtomicBool::new(false);
+/// Presses of L seen in the watched pictures (the offer taken from the video, fullscreen too).
+static KEYS_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Noticeable stalls (100 ms or more past the reserve) within `WINDOW` that bring the offer.
 /// A first guess (the user's day of a friend's stream: 10 such in 3 hours with the old reserve,
@@ -48,6 +50,15 @@ fn stalls() -> usize {
 impl Shell {
     /// Each tick: the offer, once a session, while watching and the mode is off.
     pub(crate) fn delay_offer_tick(&mut self, cx: &mut Context<Self>) {
+        // L in a watched picture takes the offer while it is up (over the video, fullscreen
+        // too: the bar of the main window is out of sight there).
+        let keys: u64 = backseat_core::video_input(&self.core).iter().map(|i| i.offer_keys).sum();
+        let before = KEYS_SEEN.swap(keys, Ordering::SeqCst);
+        if self.delay_offer && keys > before {
+            eprintln!("delay: the offer taken with L in the video");
+            self.accept_delay_offer(cx);
+            return;
+        }
         if self.delay_offer || on() || OFFERED.load(Ordering::SeqCst) || self.snap.watches.is_empty() {
             return;
         }
@@ -62,6 +73,11 @@ impl Shell {
             }
             cx.notify();
         }
+    }
+
+    /// The offer as said over each watched picture while it is up (else None).
+    pub(crate) fn delay_offer_notice(&self) -> Option<String> {
+        self.delay_offer.then(|| t("delay.offer_video").to_string())
     }
 
     fn accept_delay_offer(&mut self, cx: &mut Context<Self>) {

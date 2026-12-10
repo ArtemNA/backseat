@@ -1302,6 +1302,8 @@ pub struct RenderStats {
     /// Mouse moves over the picture, and presses of T (theater mode, the app's key) in it.
     pub moves: AtomicU64,
     pub theater_keys: AtomicU64,
+    /// Presses of L (the app's offer of a longer delay, said over the video) in it.
+    pub offer_keys: AtomicU64,
 }
 
 pub const SHOWN_KEPT: usize = 240;
@@ -1437,6 +1439,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESUL
                     set_overlay_all(hwnd.0 as isize, !overlay);
                 } else {
                     set_badge_all(hwnd.0 as isize, !badge);
+                }
+                LRESULT(0)
+            }
+            // L: the app's offer of a longer delay (said over the video, fullscreen too) taken.
+            WM_KEYDOWN if w.0 == 0x4C => {
+                if (l.0 >> 30) & 1 == 0 {
+                    if let Some(st) = WINDOWS.lock().unwrap().get(&(hwnd.0 as isize)) {
+                        st.stats.offer_keys.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 LRESULT(0)
             }
