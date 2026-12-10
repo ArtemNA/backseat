@@ -28,6 +28,43 @@ impl FilterBusy for Result<(), String> {
 }
 
 impl Shell {
+    /// The bar at the top for each member whose key is not the one known for their name (round 6
+    /// of the 0.5 review, the user's call): their voice and stream wait for "Trust".
+    pub fn key_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let held = core::chats::held_keys();
+        if held.is_empty() {
+            return None;
+        }
+        let mut col = div().flex_none().flex().flex_col();
+        for (i, h) in held.into_iter().enumerate() {
+            let (r, k) = (h.room.clone(), h.key.clone());
+            let key = h.key;
+            // Which room (the bar shows them all), and the names as cleaned (round 7).
+            let room = self.rooms.iter().find(|x| x.room == h.room).map(|x| x.label()).unwrap_or(h.room);
+            let text = match &h.shown {
+                Some(shown) => tf("key.held_name", &[("name", &h.name), ("shown", shown), ("room", &room)]),
+                None => tf("key.held", &[("name", &h.name), ("room", &room)]),
+            };
+            col = col.child(
+                row()
+                    .id(("key-held", i))
+                    .px_4()
+                    .py_2()
+                    .gap_3()
+                    .bg(rgb(0x4a2727))
+                    .border_b_1()
+                    .border_color(rgb(color::line()))
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD).child(text)).child(div().text_xs().text_color(rgb(color::muted())).child(format!("{} · {}", t("key.held_hint"), key_tag(&key)))))
+                    .child(Button::new(("key-trust", i)).cursor_pointer().small().label(t("key.trust")).on_click(cx.listener(move |_, _, _, cx| {
+                        let (r, k) = (r.clone(), k.clone());
+                        cx.background_executor().spawn(async move { core::chats::trust_held(&r, &k) }).detach();
+                        cx.notify();
+                    }))),
+            );
+        }
+        Some(col.into_any_element())
+    }
+
     /// The bar at the top while an invite waits (ours or theirs), or one is being made.
     pub fn dm_direct_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let v = core::dm_direct::view();

@@ -49,6 +49,12 @@ fn host(url: &str) -> &str {
     h.rsplit_once('@').map_or(h, |(_, h)| h).split(':').next().unwrap_or("")
 }
 
+/// The host a web link goes to, as a browser reads it (for a preview card: round 4 of the
+/// 0.5 review: the site line was whatever the sender wrote).
+pub fn link_host(url: &str) -> String {
+    host(url).to_ascii_lowercase()
+}
+
 pub fn is_youtube(url: &str) -> bool {
     let h = host(url).to_ascii_lowercase();
     let h = h.strip_prefix("www.").or_else(|| h.strip_prefix("m.")).or_else(|| h.strip_prefix("music.")).unwrap_or(&h).to_string();

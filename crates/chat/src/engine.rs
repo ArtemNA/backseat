@@ -113,6 +113,8 @@ enum Write {
     /// The ML-DSA key kept for the member with the Ed25519 key (`ChatStore::pin_pq`; empty:
     /// seen with a 0.5 link, no layer).
     Pin(String, Vec<u8>),
+    /// The key for a name in this room (`ChatStore::set_named_key`).
+    NameKey(String, String),
 }
 
 /// Idle read-only ways in to the store kept for the next reads (`Engine::read`).
@@ -124,8 +126,10 @@ pub enum Event {
     Message { msg: Message, live: bool },
     /// Our message `id` is now with `count` others.
     Delivered { id: String, count: usize },
-    /// A member proved who they are.
-    Peer { peer: PeerId, key: String, name: String },
+    /// A member proved who they are. `trusted`: their key is the one known for their name in
+    /// this room (or the first seen); false: the name was seen with another key before, so
+    /// their media waits for the user's "Trust" (`Engine::trust`; round 6 of the review).
+    Peer { peer: PeerId, key: String, name: String, trusted: bool },
     PeerGone { peer: PeerId },
     /// A file's state here changed (a download's progress, done, failed).
     File { file_id: String, state: FileState },
@@ -135,6 +139,13 @@ pub enum Event {
     /// Ed25519 key (a new install, a lost key file): kept in place of the old one (the user's
     /// call 2026-12-10, "accept and show"); the UI says so.
     KeyChanged { key: String, name: String },
+    /// A 0.5 member's proof on link `peer` does not hold for this link (it names other DTLS
+    /// certificates, or is not theirs): someone is in between (round 4 of the review).
+    InBetween { peer: PeerId, key: String, name: String },
+    /// The member on link `peer` said hello: `strict` when it is a 0.5 member (or one seen with
+    /// a 0.5 link before): its media goes only over the link it proves itself on (round 5 of
+    /// the review, the user's call).
+    Seen { peer: PeerId, strict: bool },
     /// A member (proven `key`) sent a direct connection's step (`Frame::Direct`).
     Direct { peer: PeerId, key: String, name: String, what: String, id: String, text: String },
 }
@@ -320,6 +331,13 @@ impl Engine {
         e
     }
 
+    /// The user trusts `key` for `name` in this room (the "Trust" on a changed key).
+    pub fn trust(&self, name: &str, key: &str) {
+        if let Err(e) = self.write(|s| s.add_name_key(&self.room, &crate::files::name_key(name), key)) {
+            eprintln!("chat: cannot keep a name's key: {e}");
+        }
+    }
+
     /// What ties a link proof to the link with a member (the links' `binding`: both DTLS
     /// fingerprints). Set once, before links open; the same on every member of a version.
     pub fn set_binding(&self, f: impl Fn(PeerId) -> Option<String> + std::marker::Send + Sync + 'static) {
@@ -379,6 +397,11 @@ impl Engine {
                     });
                     if let Some(count) = count {
                         events.push(Event::Delivered { id, count });
+                    }
+                }
+                Write::NameKey(name, key) => {
+                    if let Err(e) = self.write(|s| s.add_name_key(&self.room, &name, &key)) {
+                        eprintln!("chat: cannot keep a name's key: {e}");
                     }
                 }
                 Write::Pin(key, pq) => {
@@ -644,11 +667,30 @@ impl Engine {
 
     /// Their proof held (and, with the layer, their `Ready` came): what they may now see.
     #[allow(clippy::too_many_arguments)]
-    fn proven_now(&self, peer: PeerId, p: &mut Peer, now: i64, out: &mut Vec<(PeerId, String)>, events: &mut Vec<Event>, later: &mut Vec<Later>) {
+    fn proven_now(&self, peer: PeerId, p: &mut Peer, now: i64, out: &mut Vec<(PeerId, String)>, events: &mut Vec<Event>, later: &mut Vec<Later>, writes: &mut Vec<Write>) {
         let key = p.key.clone().unwrap_or_default();
         p.proven = true;
         p.pending = false;
-        events.push(Event::Peer { peer, key: key.clone(), name: p.name.clone() });
+        // The keys known for this name here: the first one seen is kept; another one is not
+        // trusted until the user says so (a store error counts as not trusted). The name as
+        // compared (`name_key`): "Bob" with a zero-width space, in other case or with a
+        // Cyrillic "о" is the same name (round 7 of the review); an empty one is never trusted.
+        // STREAMER_DEBUG_NAME_KEY_ANY: always trusted, as before (the spoiled variant).
+        let name = crate::files::name_key(&p.name);
+        let trusted = std::env::var_os("STREAMER_DEBUG_NAME_KEY_ANY").is_some()
+            || (!name.is_empty()
+                && match self.read(|s| s.name_keys(&self.room, &name)) {
+                    Ok(keys) if keys.is_empty() => {
+                        writes.push(Write::NameKey(name.clone(), key.clone()));
+                        true
+                    }
+                    Ok(keys) => keys.contains(&key),
+                    Err(_) => false,
+                });
+        if !trusted {
+            eprintln!("chat: {peer} proved a key that is not the one known for its name here; its media waits for the user");
+        }
+        events.push(Event::Peer { peer, key: key.clone(), name: p.name.clone(), trusted });
         later.push(Later::PeerBack(key.clone()));
         self.haves(peer, &key, now, false, out);
     }
@@ -818,6 +860,9 @@ impl Engine {
             self.seal.clear(peer);
             p.their_v = v;
             p.their_digest = pq_digest(pq.as_ref());
+            // A store that cannot be read counts as strict (round 6 of the review).
+            let strict = v >= 2 || self.read(|s| s.pinned_pq(&key)).map_or(true, |k| k.is_some());
+            events.push(Event::Seen { peer, strict });
             #[cfg(pq)]
             let proof_pq = self.pq_on_hello(p, &key, &nonce, pq);
             #[cfg(not(pq))]
@@ -825,17 +870,31 @@ impl Engine {
                 let _ = pq;
                 None
             };
+            // Not over a link whose certificates are not checked (its proof would name nothing).
+            if v >= 2 && bind.is_empty() && self.binding.get().is_some() && std::env::var_os("STREAMER_DEBUG_CHAT_V1_ALWAYS").is_none() {
+                eprintln!("chat: {peer} said hello before its link's certificates were checked; no proof sent");
+                // Its one hello on this link was this one (a second is not taken: round 6).
+                p.key = Some(key);
+                p.name = crate::files::shown_name(&name);
+                return;
+            }
             // A 0.5 member gets the proof that names both of us (`link_v2`), a 0.4 one the old.
             // STREAMER_DEBUG_CHAT_V1_ALWAYS: the old proof both ways, as before (the spoiled variant).
             let old = std::env::var_os("STREAMER_DEBUG_CHAT_V1_ALWAYS").is_some();
             let (sig, v) = if v >= 2 && !old {
+                {
+                // Tests only: STREAMER_DEBUG_CHAT_PROOF_BAD: our proof names another link (as one
+                // passed on by someone in between): the other side must not take it.
+                let bind = if std::env::var_os("STREAMER_DEBUG_CHAT_PROOF_BAD").is_some() { "elsewhere" } else { bind };
                 (self.me.sign(link_v2(&nonce, &self.my_key, &key, &p.my_digest, bind).as_bytes()), 2)
+            }
             } else {
                 (self.me.sign(format!("{LINK_CONTEXT}{nonce}
 {}", self.my_key).as_bytes()), 0)
             };
             p.key = Some(key);
-            p.name = name.chars().take(crate::model::MAX_NAME).collect();
+            // Shown without invisible or direction characters (round 7 of the review).
+            p.name = crate::files::shown_name(&name);
             p.proven = false;
             p.pending = false;
             out.push((peer, frame(&Frame::Proof { sig, v, pq: proof_pq })));
@@ -850,6 +909,12 @@ impl Engine {
             // one, no layer: macOS) or their ML-DSA key (seen with the layer).
             let pinned = self.read(|s| s.pinned_pq(&key)).ok().flatten();
             let old = std::env::var_os("STREAMER_DEBUG_CHAT_V1_ALWAYS").is_some();
+            // No binding here (the link's certificates not checked): no proof can hold, and it
+            // says nothing of anyone in between (round 5 of the review).
+            if p.their_v >= 2 && !old && bind.is_empty() && self.binding.get().is_some() {
+                eprintln!("chat: {peer}'s proof came before its link's certificates were checked; not taken");
+                return;
+            }
             let good = if p.their_v >= 2 && !old {
                 *v >= 2 && verify_sig(&key, link_v2(&p.nonce, &key, &self.my_key, &p.their_digest, bind).as_bytes(), sig)
             } else if pinned.is_some() && !old {
@@ -866,6 +931,10 @@ impl Engine {
             };
             if !good {
                 eprintln!("chat: {peer} did not prove its key; ignored");
+                // A 0.5 member's (v2) proof that does not hold here: someone in between.
+                if p.their_v >= 2 && !old {
+                    events.push(Event::InBetween { peer, key: key.clone(), name: p.name.clone() });
+                }
                 return;
             }
             let pinned_layer = pinned.as_ref().filter(|k| !k.is_empty());
@@ -896,13 +965,13 @@ impl Engine {
             if p.their_v >= 2 && pinned.is_none() {
                 writes.push(Write::Pin(key.clone(), vec![]));
             }
-            self.proven_now(peer, p, now, out, events, later);
+            self.proven_now(peer, p, now, out, events, later, writes);
             return;
         }
         if let Frame::Ready {} = f {
             // Only sealed (with the keys both sides made): their side of the layer held too.
             if sealed && p.pending {
-                self.proven_now(peer, p, now, out, events, later);
+                self.proven_now(peer, p, now, out, events, later, writes);
             }
             return;
         }
@@ -1221,6 +1290,57 @@ mod tests {
             n.engines[&2].on_frame(9, &f);
         }
         assert!(n.engines[&1].peers().is_empty() && n.engines[&2].peers().is_empty(), "M taken for V and for A, passing both ways");
+    }
+
+    /// The first key that proves itself as a name in a room is kept for it: the same name with
+    /// another key later (someone else, or a server in between handing out its own) is not
+    /// trusted (`Event::Peer { trusted: false }`: its media waits for the user), the first one
+    /// again is. Round 6 of the 0.5 review. Spoiled (STREAMER_DEBUG_NAME_KEY_ANY): trusted.
+    #[test]
+    fn a_name_keeps_its_key() {
+        let mut n = Net::new();
+        n.add(1, "A", "r", SqliteStore::memory().unwrap(), Identity::generate());
+        let id1 = Identity::generate();
+        n.add(2, "B", "r", SqliteStore::memory().unwrap(), id1.clone());
+        n.link(1, 2);
+        let trusted = |n: &Net| n.events[&1].lock().unwrap().iter().rev().find_map(|e| if let Event::Peer { trusted, .. } = e { Some(*trusted) } else { None });
+        assert_eq!(trusted(&n), Some(true), "first seen");
+        n.unlink(1, 2);
+        n.events[&1].lock().unwrap().clear();
+        let q = n.queue.clone();
+        let c = n.clock.clone();
+        let other = Engine::with_clock(Identity::generate(), "B", room_conv("r"), Box::new(SqliteStore::memory().unwrap()), move |to, f| q.lock().unwrap().push_back((2, to, f.to_string())), |_| {}, move || c.load(Ordering::SeqCst));
+        other.set_binding(|peer| Some(format!("{}-{}", peer.min(2), peer.max(2))));
+        let first = n.engines.insert(2, Arc::new(other)).unwrap();
+        n.link(1, 2);
+        assert_eq!(trusted(&n), Some(false), "the same name with another key");
+        n.unlink(1, 2);
+        n.events[&1].lock().unwrap().clear();
+        n.engines.insert(2, first);
+        n.link(1, 2);
+        assert_eq!(trusted(&n), Some(true), "the first key again");
+        // Names that read as "B": another key under them is held too (round 7 of the review);
+        // an empty one is never trusted.
+        let as_name = |n: &mut Net, name: &str, id: &Identity| {
+            n.unlink(1, 2);
+            n.events[&1].lock().unwrap().clear();
+            let q = n.queue.clone();
+            let c = n.clock.clone();
+            let e = Engine::with_clock(id.clone(), name, room_conv("r"), Box::new(SqliteStore::memory().unwrap()), move |to, f| q.lock().unwrap().push_back((2, to, f.to_string())), |_| {}, move || c.load(Ordering::SeqCst));
+            e.set_binding(|peer| Some(format!("{}-{}", peer.min(2), peer.max(2))));
+            n.engines.insert(2, Arc::new(e));
+            n.link(1, 2);
+            trusted(n)
+        };
+        let id2 = Identity::generate();
+        for name in ["B\u{200B}", "b", " B  ", "\u{0412}", "B\u{202E}"] {
+            assert_eq!(as_name(&mut n, name, &id2), Some(false), "another key as {name:?}");
+        }
+        assert_eq!(as_name(&mut n, "\u{200B} ", &Identity::generate()), Some(false), "an empty name");
+        // Trusted by the user: both keys go from then on (two PCs of one person).
+        n.engines[&1].trust("B", &id2.public());
+        assert_eq!(as_name(&mut n, "B", &id2), Some(true), "the trusted key");
+        assert_eq!(as_name(&mut n, "B", &id1), Some(true), "the first key still");
     }
 
     #[test]

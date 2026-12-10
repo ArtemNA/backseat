@@ -11,7 +11,7 @@ pub mod dm_direct;
 pub mod file_rights;
 pub mod player;
 mod preview;
-pub use preview::is_youtube;
+pub use preview::{is_youtube, link_host};
 pub mod sampler;
 pub mod update;
 

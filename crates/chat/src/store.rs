@@ -69,6 +69,19 @@ pub trait ChatStore: Send {
         let _ = (key, pq);
         Ok(())
     }
+    /// The keys known proving themselves as `name` in the chat `scope` (a room's): the
+    /// same name with another key is someone else, or someone in between (round 6 of the 0.5
+    /// review, the user's call: "remember the key by its name").
+    /// More than one when the user trusted another (a second PC, two people of one name: round 7).
+    fn name_keys(&self, scope: &str, name: &str) -> Result<Vec<String>, String> {
+        let _ = (scope, name);
+        Ok(vec![])
+    }
+    /// Keeps `key` as one for `name` in `scope` (the first seen, or one the user trusted).
+    fn add_name_key(&mut self, scope: &str, name: &str, key: &str) -> Result<(), String> {
+        let _ = (scope, name, key);
+        Ok(())
+    }
 }
 
 /// Opens a read-only way in to a store (`ChatStore::reader`).
@@ -225,6 +238,7 @@ impl SqliteStore {
              CREATE TABLE IF NOT EXISTS files (file_id TEXT PRIMARY KEY, msg_id TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS file_clash (file_id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS pq_keys (key TEXT PRIMARY KEY, pq BLOB NOT NULL, since INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS known_names (scope TEXT NOT NULL, name TEXT NOT NULL, key TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY (scope, name, key));
              CREATE TABLE IF NOT EXISTS local_files (file_id TEXT PRIMARY KEY, path TEXT NOT NULL, conv TEXT NOT NULL, size INTEGER NOT NULL, mine INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS search (id TEXT PRIMARY KEY, conv TEXT NOT NULL, ts INTEGER NOT NULL, who TEXT NOT NULL, body TEXT NOT NULL, has INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS search_ts ON search (ts);",
@@ -268,6 +282,16 @@ impl ChatStore for SqliteStore {
     fn pinned_pq(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
         use rusqlite::OptionalExtension;
         self.db.query_row("SELECT pq FROM pq_keys WHERE key = ?1", [key], |r| r.get::<_, Vec<u8>>(0)).optional().map_err(|e| e.to_string())
+    }
+
+    fn name_keys(&self, scope: &str, name: &str) -> Result<Vec<String>, String> {
+        let mut q = self.db.prepare_cached("SELECT key FROM known_names WHERE scope = ?1 AND name = ?2").map_err(|e| e.to_string())?;
+        let rows = q.query_map(rusqlite::params![scope, name], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    fn add_name_key(&mut self, scope: &str, name: &str, key: &str) -> Result<(), String> {
+        self.db.execute("INSERT OR IGNORE INTO known_names (scope, name, key, since) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![scope, name, key, crate::now_ms()]).map(|_| ()).map_err(|e| e.to_string())
     }
 
     fn pin_pq(&mut self, key: &str, pq: &[u8]) -> Result<(), String> {

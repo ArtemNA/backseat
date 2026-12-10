@@ -46,8 +46,10 @@ pub fn dtls_certs(webrtc: &gst::Element) -> Option<(String, String)> {
         .property::<Option<gst::glib::Object>>("sctp-transport")
         .and_then(|s| s.property::<Option<gst::glib::Object>>("transport"))
         .or_else(|| {
-            let t = webrtc.emit_by_name::<Option<gst::glib::ValueArray>>("get-transceivers", &[])?;
-            t.iter().find_map(|v| v.get::<Option<gst::glib::Object>>().ok().flatten()?.property::<Option<gst::glib::Object>>("receiver")?.property::<Option<gst::glib::Object>>("transport"))
+            // The first media transceiver's (bundled: one DTLS for all). "get-transceivers"
+            // gives a GArray the bindings do not take (a panic in round 3's check thread).
+            let t = webrtc.emit_by_name::<Option<gst_webrtc::WebRTCRTPTransceiver>>("get-transceiver", &[&0i32])?;
+            t.property::<Option<gst::glib::Object>>("receiver")?.property::<Option<gst::glib::Object>>("transport")
         })?;
     let mine = dtls.property::<Option<String>>("certificate")?;
     let theirs = dtls.property::<Option<String>>("remote-certificate")?;
@@ -67,9 +69,15 @@ fn pem_sha256(pem: &str) -> Option<String> {
 /// sha-256); None until DTLS is up. False: someone in between (a signaling server answering with
 /// its own) holds the connection. STREAMER_DEBUG_DTLS_ANY: always true (the spoiled variant).
 pub fn dtls_ok(webrtc: &gst::Element) -> Option<bool> {
-    let (_, theirs) = dtls_certs(webrtc)?;
+    dtls_verified(webrtc).map(|r| r.is_ok())
+}
+
+/// `dtls_ok` with both certificates read in the same step: Ok((ours, theirs)) when theirs is the
+/// one they named, Err when not, None until DTLS is up.
+pub fn dtls_verified(webrtc: &gst::Element) -> Option<Result<(String, String), ()>> {
+    let (mine, theirs) = dtls_certs(webrtc)?;
     if std::env::var_os("STREAMER_DEBUG_DTLS_ANY").is_some() {
-        return Some(true);
+        return Some(Ok((mine, theirs)));
     }
     let d = webrtc.property::<Option<gst_webrtc::WebRTCSessionDescription>>("remote-description")?;
     let text = d.sdp().as_text().ok()?;
@@ -78,7 +86,7 @@ pub fn dtls_ok(webrtc: &gst::Element) -> Option<bool> {
         .filter_map(|l| l.trim().strip_prefix("a=fingerprint:"))
         .filter_map(|v| v.trim().split_once(' ').filter(|(alg, _)| alg.eq_ignore_ascii_case("sha-256")).map(|(_, h)| h.replace(':', "").to_ascii_uppercase()))
         .collect();
-    Some(named.contains(&theirs))
+    Some(if named.contains(&theirs) { Ok((mine, theirs)) } else { Err(()) })
 }
 
 /// Once the connection is up (ICE and DTLS), checks the other side's certificate (`dtls_ok`)
@@ -90,22 +98,36 @@ pub fn check_dtls(webrtc: &gst::Element, label: String, on_good: impl Fn(String,
     use gst_webrtc::WebRTCPeerConnectionState as Pc;
     let (on_good, on_bad) = (Arc::new(on_good), Arc::new(on_bad));
     let done = Arc::new(AtomicBool::new(false));
-    webrtc.connect_notify(Some("connection-state"), move |w, _| {
-        if w.property::<Pc>("connection-state") != Pc::Connected || done.swap(true, Ordering::SeqCst) {
+    // Started by whichever says it first: the peer connection Connected, or ICE connected (a
+    // connection with media only never reached that peer state in 1.28: its check never ran).
+    let start = move |w: &gst::Element| {
+        if done.swap(true, Ordering::SeqCst) {
             return;
         }
         let (w, on_good, on_bad, label) = (w.downgrade(), on_good.clone(), on_bad.clone(), label.clone());
         std::thread::spawn(move || {
-            for _ in 0..50 {
+            // Up to 30 s from ICE connected: DTLS itself may take some seconds on a lossy or
+            // relayed path (round 5 of the review: 5 s closed slow but honest links).
+            for _ in 0..300 {
                 let Some(w) = w.upgrade() else { return };
-                match dtls_ok(&w) {
-                    Some(true) => {
-                        if let Some((mine, theirs)) = dtls_certs(&w) {
-                            on_good(mine, theirs);
-                        }
+                // A check that breaks closes the connection, never leaves it unchecked (a panic
+                // here once left every media-only connection unchecked, round 4 of the review).
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dtls_verified(&w)));
+                let r = match r {
+                    Ok(r) => r,
+                    Err(_) => {
+                        eprintln!("dtls: {label}: the certificate check broke; closing");
+                        on_bad();
                         return;
                     }
-                    Some(false) => {
+                };
+                match r {
+                    Some(Ok((mine, theirs))) => {
+                        eprintln!("dtls: {label}: their certificate checked");
+                        on_good(mine, theirs);
+                        return;
+                    }
+                    Some(Err(())) => {
                         eprintln!("dtls: {label}: their certificate is not the one their offer named; someone is in between: closing");
                         on_bad();
                         return;
@@ -113,8 +135,22 @@ pub fn check_dtls(webrtc: &gst::Element, label: String, on_good: impl Fn(String,
                     None => std::thread::sleep(Duration::from_millis(100)),
                 }
             }
-            eprintln!("dtls: {label}: no certificate to check after 5 s");
+            // None to check: not taken unchecked (fail closed, round 4 of the review).
+            eprintln!("dtls: {label}: no certificate to check after 30 s; closing");
+            on_bad();
         });
+    };
+    let start = Arc::new(start);
+    let s2 = start.clone();
+    webrtc.connect_notify(Some("connection-state"), move |w, _| {
+        if w.property::<Pc>("connection-state") == Pc::Connected {
+            s2(w);
+        }
+    });
+    webrtc.connect_notify(Some("ice-connection-state"), move |w, _| {
+        if matches!(w.property::<State>("ice-connection-state"), State::Connected | State::Completed) {
+            start(w);
+        }
     });
 }
 
@@ -154,7 +190,7 @@ pub fn watch_unless(webrtc: &gst::Element, label: String, has_turn: bool, unused
     // The other side's DTLS certificate checked once it is up (round 3 of the 0.5 review).
     {
         let r = report.clone();
-        check_dtls(webrtc, label.clone(), |_, _| {}, move || r("its DTLS certificate is not the one it named"));
+        check_dtls(webrtc, label.clone(), |_, _| {}, move || r("its DTLS certificate is not the one it named, or could not be checked"));
     }
         let (c, r, l, f) = (connected.clone(), report.clone(), label.clone(), failed.clone());
     webrtc.connect_notify(Some("ice-connection-state"), move |w, _| {

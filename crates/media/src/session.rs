@@ -175,6 +175,9 @@ struct State {
     viewers: HashMap<PeerId, Arc<dyn Outbox>>,
     /// Viewers that asked for the stream over the one connection ("via"), not added yet.
     via: std::collections::HashSet<PeerId>,
+    /// Viewers whose subscribe waits for their chat hello (or the pair's link): off the
+    /// "host-ops" thread, asked again every 200 ms for up to 20 s (round 7 of the review).
+    waiting: std::collections::HashSet<PeerId>,
     watches: HashMap<PeerId, Arc<Watch>>,
     /// Watches being set up (their viewer and video process are made outside the lock): a
     /// second start for the same streamer meanwhile is refused, not made twice (seventh
@@ -209,7 +212,8 @@ struct State {
 /// session's "host-ops" thread: voice, chat, punching and our watches' messages, handled on
 /// the session thread, never wait for it.
 enum HostOp {
-    Subscribe { viewer: PeerId, quality: Option<String> },
+    /// `since`: a subscribe asked again while it waits (`add_viewer`).
+    Subscribe { viewer: PeerId, quality: Option<String>, since: Option<Instant> },
     /// Unsubscribed, or left the room.
     Drop { viewer: PeerId },
     /// After a reconnect: our viewers no longer in the room go.
@@ -792,6 +796,24 @@ impl Session {
         self.watch_new(streamer, cfg, quality)
     }
 
+    /// How media may go with `id` (round 5 of the review, the user's call): Some(true) only over
+    /// the pair's link it proves itself on (a 0.5 member, or one seen with a 0.5 link), Some(false)
+    /// any way, as before (0.4, or no chat that asks for proofs), None: not known within `wait`
+    /// (no chat hello from them): no media then.
+    fn media_way(&self, id: PeerId, wait: Duration) -> Option<bool> {
+        let Some(c) = self.chat() else { return Some(false) };
+        let t = Instant::now();
+        loop {
+            if let Some(s) = c.strict(id) {
+                return Some(s);
+            }
+            if t.elapsed() >= wait {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn watch_new(self: &Arc<Self>, streamer: PeerId, cfg: ViewerConfig, quality: Option<String>) -> Result<Arc<Watch>, String> {
         let link: Arc<dyn Outbox> = Arc::new(Tagged { inner: self.client.to_peer(streamer), tag: TO_STREAMER });
         let clock = HostClock::default();
@@ -800,10 +822,34 @@ impl Session {
         // direct try fails only after 20 s, and then it punches) leaves the stream its own
         // connection, as 0.3.1 had, with its early punch: video came in 24 s on the one
         // connection between NATs that need a hole, in 14 at most on its own (watch-punch).
-        let peer = if cfg.ice.turn.is_none() { self.chat().and_then(|c| c.peer(streamer)) } else { None };
+        // A 0.5 streamer: only over the pair's link it proves itself on, never a connection of the
+        // stream's own (a server in between could make the pair's fail to get the stream there:
+        // round 5 of the review). Waited for: its chat hello, then that link up.
+        // One wait for both (its hello comes only once the pair's link is up: a link that needs a
+        // hole took 24 s): 60 s in all (round 6 of the review).
+        let since = Instant::now();
+        let strict = match self.media_way(streamer, Duration::from_secs(60)) {
+            Some(s) => s,
+            None => return Err(format!("nothing from {streamer} in 60 s to say who it is: no stream")),
+        };
+        let peer = if cfg.ice.turn.is_none() || strict { self.chat().and_then(|c| c.peer(streamer)) } else { None };
         // A 0.4 streamer (the pair has a one connection) is told our choice either way.
         let pair = peer.is_some();
         let peer = match peer {
+            Some(p) if strict => {
+                while !p.up() && since.elapsed() < Duration::from_secs(60) {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if !p.up() {
+                    return Err(format!("the pair's connection with {streamer} is not up: a 0.5 member's stream goes over it only"));
+                }
+                // Still theirs to watch after the wait (they may have stopped, or left).
+                if !self.state.lock().unwrap().peers.iter().any(|x| x.id == streamer && x.streaming) {
+                    return Err(format!("{streamer} stopped streaming while the connection was made"));
+                }
+                Some(p)
+            }
+            None if strict => return Err(format!("no pair's connection with {streamer}: a 0.5 member's stream goes over it only")),
             Some(p) if !p.up() && std::env::var_os("STREAMER_DEBUG_LINK_ANY").is_none() => {
                 eprintln!("viewer: the one connection with {streamer} is not up; the stream gets its own");
                 None
@@ -814,6 +860,11 @@ impl Session {
         viewer.start()?;
         if let Some(p) = &peer {
             viewer.receive_from(p);
+            // A 0.5 streamer's stream comes over this link only: from now on, not after its
+            // "via" (until then an offer in its name was taken: round 7 of the review).
+            if strict {
+                viewer.via_link(p.clone());
+            }
         }
         #[cfg(windows)]
         if let (Some(win), Some(p)) = (viewer.window.clone(), self.peers().into_iter().find(|p| p.id == streamer)) {
@@ -1253,9 +1304,17 @@ impl Session {
         let offerer = self.id < id;
         let (out, events) = (self.voice_link(id), self.events.clone());
         let chat = if self.voice_may_link() { self.chat() } else { None };
+        // A 0.5 member (or one not known yet): voice only over the pair's link it proves itself
+        // on, never a connection of its own (round 5 of the review, the user's call).
+        let all = self.chat();
+        let strict = all.as_ref().is_some_and(|c| c.strict(id) != Some(false));
         if !offerer {
-            let r = match chat.and_then(|c| c.peer(id)) {
+            let r = match chat.and_then(|c| c.peer(id)).or_else(|| if strict { all.as_ref().and_then(|c| c.peer(id)) } else { None }) {
                 Some(p) => voice.add_peer_linked(id, out, p, false),
+                None if strict => {
+                    eprintln!("voice: {id} is a 0.5 member (or not known yet): no voice connection of its own");
+                    return;
+                }
                 None => voice.add_peer(id, out, false),
             };
             if let Err(e) = r {
@@ -1313,6 +1372,52 @@ impl Session {
                 }
                 done();
                 return;
+            }
+            // A 0.5 member (or not known yet): never its own connection; once its chat says
+            // which (0.4: as before) or the pair's link is up, 40 s at most.
+            if peer.is_none() {
+                if let Some(c) = all.clone().filter(|c| c.strict(id) != Some(false)) {
+                    // The decision stays taken until this ends (a "hi" again starts no second).
+                    let (voice, out, events, me) = (voice.clone(), out.clone(), events.clone(), me.clone());
+                    std::thread::spawn(move || {
+                        let t = Instant::now();
+                        let end = || {
+                            if let Some(s) = me.as_ref().and_then(|w| w.upgrade()) {
+                                s.state.lock().unwrap().voice_deciding.remove(&key);
+                            }
+                        };
+                        loop {
+                            // Left voice, they left, or this voice is not ours any more: nothing.
+                            let s = me.as_ref().and_then(|w| w.upgrade());
+                            let gone = s.as_ref().is_none_or(|s| !s.state.lock().unwrap().voice_members.contains(&id));
+                            let stale = s.as_ref().is_none_or(|s| !s.voice().is_some_and(|v| Arc::ptr_eq(&v, &voice)));
+                            drop(s);
+                            if voice.has(id) || gone || stale {
+                                end();
+                                return;
+                            }
+                            let r = if c.strict(id) == Some(false) {
+                                Some(voice.add_peer(id, out.clone(), true))
+                            } else {
+                                c.peer(id).filter(|p| p.up()).map(|p| voice.add_peer_linked(id, out.clone(), p, true).map(|_| out.send("via", "")))
+                            };
+                            if let Some(r) = r {
+                                if let Err(e) = r {
+                                    let _ = events.send(Event::Error(format!("voice with {id}: {e}")));
+                                }
+                                end();
+                                return;
+                            }
+                            if t.elapsed() >= Duration::from_secs(40) {
+                                eprintln!("voice: no proven pair's connection with {id} in 40 s; no voice with them");
+                                end();
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    });
+                    return;
+                }
             }
             let own = peer.is_none();
             let r = match peer {
@@ -1395,7 +1500,21 @@ impl Session {
             // The offering side put the voice on the one connection (`voice_connect`).
             "via" => {
                 let Some(v) = self.voice() else { return };
-                if !v.has(from) || v.is_linked(from) {
+                if v.is_linked(from) {
+                    return;
+                }
+                if !v.has(from) {
+                    // A 0.5 member (or one not known yet) whose "hi" came before its version: we
+                    // made no voice with it then (never one of its own), its offering side's
+                    // "via" makes it now (round 7 of the review).
+                    let strict = self.chat().is_some_and(|c| c.strict(from) != Some(false));
+                    let peer = if strict && self.voice_members().contains(&from) { self.chat().and_then(|c| c.peer(from)) } else { None };
+                    if let Some(p) = peer {
+                        eprintln!("voice: {from} put the voice on the pair's link; joined there");
+                        if let Err(e) = v.add_peer_linked(from, self.voice_link(from), p, false) {
+                            let _ = self.events.send(Event::Error(format!("voice with {from}: {e}")));
+                        }
+                    }
                     return;
                 }
                 match self.voice_link_peer(from) {
@@ -1409,6 +1528,11 @@ impl Session {
                 }
             }
             // We said "via" and they have no one connection: a connection of its own.
+            // Never to a connection of its own with a 0.5 member (or one not known yet): a server
+            // could send these in its name (round 6 of the review).
+            "novia" | "offer" if self.voice().is_some_and(|v| v.is_linked(from)) && self.chat().is_some_and(|c| c.strict(from) != Some(false)) => {
+                eprintln!("voice: {from} is a 0.5 member: a move to a connection of its own ({kind}) is not taken");
+            }
             "novia" => {
                 let Some(v) = self.voice() else { return };
                 if v.is_linked(from) {
@@ -1492,12 +1616,13 @@ impl Session {
                 self.voice_gone(id);
                 if let Some(c) = self.chat() {
                     c.gone(id);
+                    c.forget_mode(id);
                 }
                 self.state.lock().unwrap().away_peers.remove(&id);
                 self.state.lock().unwrap().direct_peers.remove(&id);
                 self.state.lock().unwrap().game_peers.remove(&id);
             }
-            ServerMsg::SubscribeRequest { viewer, quality } => self.host_op(HostOp::Subscribe { viewer, quality }),
+            ServerMsg::SubscribeRequest { viewer, quality } => self.host_op(HostOp::Subscribe { viewer, quality, since: None }),
             ServerMsg::UnsubscribeRequest { viewer } => self.host_op(HostOp::Drop { viewer }),
             ServerMsg::Signal { from, kind, payload } if no_tags() => self.host_op(HostOp::Untagged { from, kind, payload }),
             ServerMsg::Signal { from, kind, payload } => {
@@ -1654,7 +1779,7 @@ impl Session {
 
     fn run_host_op(&self, op: HostOp) {
         match op {
-            HostOp::Subscribe { viewer, quality } => self.add_viewer(viewer, quality),
+            HostOp::Subscribe { viewer, quality, since } => self.add_viewer(viewer, quality, since),
             HostOp::Drop { viewer } => self.drop_viewer(viewer),
             HostOp::DropGone { here } => {
                 let gone: Vec<PeerId> = self.state.lock().unwrap().viewers.keys().filter(|id| !here.contains(id)).copied().collect();
@@ -1704,8 +1829,36 @@ impl Session {
         }
     }
 
-    fn add_viewer(&self, viewer: PeerId, quality: Option<String>) {
+    fn add_viewer(&self, viewer: PeerId, quality: Option<String>, since: Option<Instant>) {
         let Some(host) = self.host() else { return };
+        // A viewer whose chat hello has not come (or a 0.5 one whose pair's link is not there
+        // yet) is asked again in a while, never waited for here: this thread is every viewer's
+        // (round 7 of the review). One wait a viewer; an unsubscribe ends it.
+        let undecided = self.chat().is_some_and(|c| match c.strict(viewer) {
+            None => true,
+            Some(true) => c.peer(viewer).is_none(),
+            Some(false) => false,
+        });
+        {
+            let mut st = self.state.lock().unwrap();
+            match since {
+                None if undecided && !st.waiting.insert(viewer) => return,
+                Some(_) if !st.waiting.contains(&viewer) => return,
+                _ => {}
+            }
+        }
+        let since = since.unwrap_or_else(Instant::now);
+        if undecided && since.elapsed() < Duration::from_secs(20) {
+            let me = self.me.get().cloned();
+            let _ = std::thread::Builder::new().name("host-wait".into()).spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                if let Some(s) = me.and_then(|w| w.upgrade()) {
+                    s.host_op(HostOp::Subscribe { viewer, quality, since: Some(since) });
+                }
+            });
+            return;
+        }
+        self.state.lock().unwrap().waiting.remove(&viewer);
         // A bad request falls back to the host's own quality.
         let want = quality.as_deref().and_then(|q| match Quality::parse_request(q, host.ceiling()) {
             Ok(w) => Some(w),
@@ -1719,7 +1872,15 @@ impl Session {
         // with them (not with a TURN server of the stream's own: the one connection has none).
         // STREAMER_DEBUG_NO_STREAM_LINK: never (the spoiled variant).
         let asked = self.state.lock().unwrap().via.remove(&viewer);
-        let via = if asked && host.cfg().ice.turn.is_none() && std::env::var_os("STREAMER_DEBUG_NO_STREAM_LINK").is_none() { self.chat().and_then(|c| c.peer(viewer)) } else { None };
+        // A 0.5 viewer (or one not known yet): only over the pair's link it proves itself on,
+        // asked or not (a server could take its "via" away), never a connection of its own
+        // (round 5 of the review, the user's call).
+        let strict = self.chat().is_some_and(|c| c.strict(viewer) != Some(false));
+        let via = if (asked && host.cfg().ice.turn.is_none() && std::env::var_os("STREAMER_DEBUG_NO_STREAM_LINK").is_none()) || strict { self.chat().and_then(|c| c.peer(viewer)) } else { None };
+        if strict && via.is_none() {
+            eprintln!("host: {viewer} is a 0.5 member (or not known yet) with no pair's connection: no stream to it");
+            return;
+        }
         let linked = via.is_some();
         match host.add_viewer(viewer, out.clone(), want, via) {
             // Our stream ended (or another started) while this waited its turn: not ours now.
@@ -1760,6 +1921,7 @@ impl Session {
         let host = {
             let mut st = self.state.lock().unwrap();
             st.via.remove(&viewer);
+            st.waiting.remove(&viewer);
             if st.viewers.remove(&viewer).is_none() {
                 return;
             }

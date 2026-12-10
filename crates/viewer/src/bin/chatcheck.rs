@@ -283,6 +283,8 @@ fn main() {
                     }
                     chat::Event::Direct { name, what, .. } => println!("chatdirect {what} from {name}"),
                     chat::Event::KeyChanged { name, .. } => println!("chatkeychanged {name}"),
+                    chat::Event::InBetween { name, .. } => println!("chatinbetween {name}"),
+                    chat::Event::Seen { .. } => {}
                 },
             ));
             println!("chatcheck: chat as {}", &e.my_key()[..12]);

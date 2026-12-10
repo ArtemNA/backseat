@@ -99,7 +99,9 @@ fn text_blocks(text: &str, out: &mut Vec<Block>) {
 
 /// Where a link ends: at white space, less the punctuation that usually follows one.
 fn link_len(s: &str) -> usize {
-    let end = s.find(char::is_whitespace).unwrap_or(s.len());
+    // Up to a space, or a mark no address has bare: "<https://x>" (as Discord writes them) is the
+    // link https://x, not "https://x>" that would not open (round 5 of the 0.5 review).
+    let end = s.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`' | '^')).unwrap_or(s.len());
     let mut l = &s[..end];
     loop {
         let trimmed = l.trim_end_matches(['.', ',', '!', '?', ';', ':', '\'', '"']);
@@ -265,6 +267,8 @@ mod tests {
         assert_eq!(b.len(), 2);
         assert!(matches!(&b[0], Block::Quote(s) if plain(s) == "quoted\ntwo"));
         assert_eq!(links("`https://a.b/c` ```\nhttps://x.y/z\n``` https://real.one/x"), ["https://real.one/x"]);
+        // "<https://x>" as Discord writes it: the link inside (round 5 of the 0.5 review).
+        assert_eq!(links("see <https://a.b/c> now"), ["https://a.b/c"]);
     }
 
     #[test]

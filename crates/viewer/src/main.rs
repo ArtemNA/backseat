@@ -17,6 +17,8 @@ const USAGE: &str = "usage: viewer (--server ws://HOST:PORT/ws [--room NAME] [--
 [--seconds 0] [--report-secs 5]";
 
 fn main() {
+    // A tool with no chat: it proves nothing on its links (as a 0.4 one).
+    media::link::no_proofs();
     #[cfg(windows)]
     media::videoproc::run_if_asked();
     let mut listen = "0.0.0.0:7700".to_string();

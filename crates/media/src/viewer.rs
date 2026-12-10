@@ -794,7 +794,10 @@ impl Viewer {
 
     /// Applies one signaling message from the host.
     pub fn on_message(&self, link: &Arc<dyn Outbox>, clock: &HostClock, kind: &str, payload: &str) {
-        if (self.never_answer && kind == "offer") || (self.no_ice && kind == "ice") {
+        // A watch over the pair's link takes no connection of the stream's own (round 6 of the
+        // review: a server could offer one in the streamer's name).
+        let on_link = self.via_link.lock().unwrap().is_some() && std::env::var_os("STREAMER_DEBUG_MEDIA_UNPROVEN").is_none();
+        if (self.never_answer && kind == "offer") || (self.no_ice && kind == "ice") || (on_link && matches!(kind, "offer" | "ice")) {
             return;
         }
         match kind {

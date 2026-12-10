@@ -26,7 +26,26 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The version of this connection told to others ("m/v").
+/// What the one connection is, as 0.4 said it: "1".
 pub const VERSION: &str = "1";
+
+static PROOFS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// A tool with no chat (host.exe, viewer.exe: tests only) proves nothing on its links: it says
+/// it is a 0.4 one, whose media goes without proofs.
+pub fn no_proofs() {
+    PROOFS.store(false, Ordering::SeqCst);
+}
+
+/// Our version as told to members ("m/v"): "2" from 0.5 (its media only over a link it proved
+/// itself on: `ChatLinks::strict`), "1" from 0.4 and from tools with no chat.
+pub fn version() -> &'static str {
+    if PROOFS.load(Ordering::SeqCst) {
+        "2"
+    } else {
+        "1"
+    }
+}
 /// A member that has not told its version by then is an older one.
 pub const DECIDE_AFTER: Duration = Duration::from_secs(2);
 
@@ -230,6 +249,10 @@ pub struct Peer {
     /// The current connection is up right now (`crate::ice::live`): read often (the UI), no
     /// property read of webrtcbin.
     live: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
+    /// The current connection's other side proved who it is on it (the chat's link proof,
+    /// `ChatLinks::proven`): no media goes before (the user's call 2026-12-10, round 4 of the
+    /// review: a server in between the connection got the voice and the stream).
+    proven: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// The stream's routes as one source each for the pair (`Continuous`).
     continuous: Mutex<[Option<Continuous>; 3]>,
     /// The connection's jitter buffers and their routes: each watch sets up those there
@@ -340,6 +363,10 @@ impl Peer {
         if !self.live() && !*EARLY.get_or_init(|| std::env::var_os("STREAMER_DEBUG_LINK_SEND_EARLY").is_some()) {
             return false;
         }
+        // Not to someone not proven on this connection (STREAMER_DEBUG_MEDIA_UNPROVEN: as before).
+        if !self.proven() {
+            return false;
+        }
         let Some(src) = now.as_ref().and_then(|(_, m)| m.srcs.iter().find(|(r, _)| *r == route).map(|(_, s)| s)) else { return false };
         let i = ROUTES.iter().position(|x| *x == route).unwrap_or(0);
         let r = if ssrc_per_watch() {
@@ -363,6 +390,13 @@ impl Peer {
     /// The current connection, if any.
     pub fn webrtc(&self) -> Option<gst::Element> {
         self.now.lock().unwrap().as_ref().map(|(w, _)| w.clone())
+    }
+
+    /// The other side proved who it is on the current connection (the chat's link proof); no
+    /// media goes to it or is taken from it before (rounds 4 and 5 of the review, the user's
+    /// call). STREAMER_DEBUG_MEDIA_UNPROVEN: always, as before.
+    pub fn proven(&self) -> bool {
+        std::env::var_os("STREAMER_DEBUG_MEDIA_UNPROVEN").is_some() || self.proven.lock().unwrap().as_ref().is_some_and(|p| p.load(Ordering::SeqCst))
     }
 
     /// The current connection is up right now, from a flag (for the UI, read often).
@@ -421,7 +455,8 @@ impl Peer {
     }
 
     /// The connection `webrtc` (just made, playing) is the one now.
-    pub(crate) fn attach(self: &Arc<Self>, webrtc: &gst::Element, media: &Media, hole: bool) {
+    pub(crate) fn attach(self: &Arc<Self>, webrtc: &gst::Element, media: &Media, hole: bool, proven: Arc<std::sync::atomic::AtomicBool>) {
+        *self.proven.lock().unwrap() = Some(proven);
         let bridge = key_bridge();
         // Key frame requests (the other side's PLI, which webrtcbin sends up as
         // GstForceKeyUnit) end at our appsrc: on to the sender's pipeline. Without this the
@@ -519,6 +554,11 @@ impl Peer {
                     .new_sample(move |s| {
                         let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                         let Some(peer) = me.upgrade() else { return Ok(gst::FlowSuccess::Ok) };
+                        // Nothing taken from someone not proven on this connection: someone in
+                        // between could send its own voice or video under their name.
+                        if !peer.proven() {
+                            return Ok(gst::FlowSuccess::Ok);
+                        }
                         match peer.receiver_for(route) {
                             Some(r) => r.sample(stream, route, &sample, s.upcast_ref()),
                             None => {

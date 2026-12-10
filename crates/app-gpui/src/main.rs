@@ -376,6 +376,11 @@ impl Shell {
         testing::test_dm_direct(window, cx);
         testing::test_settings_again(window, cx);
         testing::on_main(window, cx);
+        // The file rights read once off the UI's thread (a locked file is retried there, never
+        // on the first menu drawn: round 4 of the 0.5 review).
+        std::thread::spawn(|| {
+            let _ = core::file_rights::list();
+        });
         shell.start_updates(cx);
         shell
     }
@@ -1469,6 +1474,8 @@ impl Render for Shell {
             .children(self.delay_bar(cx))
             // A direct connection asked for in a private chat: invites to us, ours waiting.
             .children(self.dm_direct_bar(cx))
+            // A member whose key is not the one known for their name: "Trust" (round 6).
+            .children(self.key_bar(cx))
             // Theater mode: the highlighted stream on the whole window, nothing else.
             .when(theater, |d| d.child(self.theater_view(window, cx)))
             .when(!theater && self.narrow(), |d| d.child(self.narrow_body(window, cx)))

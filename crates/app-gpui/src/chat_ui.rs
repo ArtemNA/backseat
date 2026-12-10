@@ -117,6 +117,9 @@ pub struct ChatPanel {
     img_cache: Option<(String, Entity<gpui::RetainAllImageCache>)>,
     /// Pictures' sizes in pixels by file, read once from their headers (None: unreadable).
     dims: std::cell::RefCell<HashMap<std::path::PathBuf, Option<(u32, u32)>>>,
+    /// Animations whose frames are still being counted (`chats::animation_ok`): their size, so
+    /// the file is not read again at each draw meanwhile.
+    dims_wait: std::cell::RefCell<HashMap<std::path::PathBuf, (u32, u32)>>,
     /// Messages' text parsed (by message id), for those shown.
     parsed: std::cell::RefCell<HashMap<String, std::rc::Rc<Vec<Block>>>>,
     _sub: Subscription,
@@ -131,7 +134,7 @@ impl ChatPanel {
             }
         });
         let open = settings().get("chat.open").and_then(|v| v.as_bool()).unwrap_or(true);
-        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, follow: true, last_max: px(0.), last_off: px(0.), reported: String::new(), placeholder: String::new(), files: HashMap::new(), foreign: HashSet::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, reading: false, asked_seen: 0, need_full: true, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], lightbox: None, img_cache: None, dims: Default::default(), parsed: Default::default(), _sub }
+        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, follow: true, last_max: px(0.), last_off: px(0.), reported: String::new(), placeholder: String::new(), files: HashMap::new(), foreign: HashSet::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, reading: false, asked_seen: 0, need_full: true, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], lightbox: None, img_cache: None, dims: Default::default(), dims_wait: Default::default(), parsed: Default::default(), _sub }
     }
 
     /// The chat on screen.
@@ -969,8 +972,10 @@ impl Shell {
             !p.peers.is_empty()
         };
         // A private chat with someone whose security key changed this run (0.5, "accept and show").
-        let changed = private && chat::dm_keys(&cur).is_some_and(|(a, b)| chats::my_key().is_some_and(|me| chats::key_changed(if a == me { b } else { a })));
-        let notice = p.error.clone().or_else(|| changed.then(|| tf("chat.key_changed", &[("name", &dm_name)]).to_string())).or_else(|| (!can_send).then(|| t("chat.nobody").to_string()));
+        let other = if private { chat::dm_keys(&cur).and_then(|(a, b)| chats::my_key().map(|me| if a == me { b.to_string() } else { a.to_string() })) } else { None };
+        let changed = other.as_deref().is_some_and(chats::key_changed);
+        let between = other.as_deref().is_some_and(chats::in_between);
+        let notice = p.error.clone().or_else(|| between.then(|| tf("chat.in_between", &[("name", &dm_name)]).to_string())).or_else(|| changed.then(|| tf("chat.key_changed", &[("name", &dm_name)]).to_string())).or_else(|| (!can_send).then(|| t("chat.nobody").to_string()));
         let placeholder = tf("chat.write", &[("to", &title)]).to_string();
         // The placeholder follows the chat (a value set each draw only when it changed).
         let changed = p.placeholder != placeholder;
@@ -1455,20 +1460,42 @@ impl Shell {
         if let Some(d) = self.chat.dims.borrow().get(path) {
             return *d;
         }
+        // Counted meanwhile: only the answer asked for (in memory), the file not read again.
+        let waiting = self.chat.dims_wait.borrow().get(path).copied();
+        if let Some((w, h)) = waiting {
+            return match chats::animation_ok(path, w, h) {
+                Some(ok) => {
+                    self.chat.dims_wait.borrow_mut().remove(path);
+                    let d = ok.then_some((w, h));
+                    self.chat.dims.borrow_mut().insert(path.to_path_buf(), d);
+                    d
+                }
+                None => None,
+            };
+        }
         // Known: Some(the answer), kept; an animation not counted yet: None, asked again later.
-        let known: Option<Option<(u32, u32)>> = if std::env::var_os("STREAMER_DEBUG_PICTURE_ANY").is_some() {
+        // A "picture" over 32 MB is shown as a file (GPUI reads the whole file to show it).
+        let known: Option<Option<(u32, u32)>> = if std::fs::metadata(path).is_ok_and(|m| m.len() > 32 << 20) && std::env::var_os("STREAMER_DEBUG_PICTURE_ANY").is_none() {
+            Some(None)
+        } else if std::env::var_os("STREAMER_DEBUG_PICTURE_ANY").is_some() {
             Some(image::image_dimensions(path).ok())
         } else {
             use image::ImageFormat as F;
             match image::ImageReader::open(path).ok().and_then(|r| r.with_guessed_format().ok()) {
                 Some(r) if matches!(r.format(), Some(F::Png | F::Jpeg | F::Gif | F::WebP | F::Bmp)) => {
                     let animated = matches!(r.format(), Some(F::Gif | F::WebP));
-                    match r.into_dimensions().ok().filter(|&(w, h)| w > 0 && h > 0 && (w as u64) * (h as u64) <= MAX_PICTURE_PIXELS && w.max(h) <= 30_000) {
+                    match r.into_dimensions().ok().filter(|&(w, h)| w > 0 && h > 0 && (w as u64) * (h as u64) <= MAX_PICTURE_PIXELS && w.max(h) <= 8192) {
                         None => Some(None),
                         // An animation is drawn frame by frame at full size: all its frames
                         // within 256 MB (a long one, or one over 16 MB, shows as a file).
                         // Counted off this thread (`chats::animation_ok`).
-                        Some((w, h)) if animated => chats::animation_ok(path, w, h).map(|ok| ok.then_some((w, h))),
+                        Some((w, h)) if animated => {
+                            let r = chats::animation_ok(path, w, h).map(|ok| ok.then_some((w, h)));
+                            if r.is_none() {
+                                self.chat.dims_wait.borrow_mut().insert(path.to_path_buf(), (w, h));
+                            }
+                            r
+                        }
                         Some(d) => Some(Some(d)),
                     }
                 }
@@ -1512,7 +1539,11 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_1()
-            .child(div().text_xs().text_color(rgb(color::muted())).child(e.site.clone()))
+            .child(div().text_xs().text_color(rgb(color::muted())).child({
+                // A host in other letters than Latin ones (a look-alike of a known one?) marked.
+                let h = backseat_core::link_host(&e.url);
+                if h.is_ascii() && !h.split('.').any(|l| l.starts_with("xn--")) { h } else { format!("⚠ {h}") }
+            }))
             .child(div().id(SharedString::from(format!("embed-title-{id}-{ei}"))).cursor_pointer().text_color(rgb(color::link())).font_weight(FontWeight::SEMIBOLD).hover(|s| s.underline()).child(e.title.clone()).on_click(move |_, _, cx| open_web(&u1, cx)))
             .when(!e.description.is_empty(), |d| d.child(div().text_xs().text_color(rgb(color::text())).line_clamp(3).child(e.description.clone())))
             .when_some(image, |d, img_src| {
@@ -1648,6 +1679,12 @@ fn open_web(u: &str, cx: &mut App) {
 /// A link in a message opened in the browser; a test run logs it instead (a crutch, on purpose:
 /// no browser opened on the user's desktop).
 fn open_link(u: &str, cx: &mut App) {
+    // A web address only, nothing a command line could take otherwise (round 4 of the 0.5
+    // review: a text link with a backslash went elsewhere than it showed).
+    if !chat::model::web_url(u) || u.contains(['"', '<', '>', '^', '`']) {
+        eprintln!("chat: a link that is not a plain web address was not opened");
+        return;
+    }
     if std::env::var_os("STREAMER_APP_TEST_GPUI").is_some() {
         eprintln!("test: chat open url {u}");
     } else {

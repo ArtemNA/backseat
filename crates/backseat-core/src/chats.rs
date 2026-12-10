@@ -65,6 +65,11 @@ struct State {
     assessed: HashMap<String, chat::files::Assessment>,
     /// Members whose post-quantum key changed during this run (`Event::KeyChanged`).
     key_changed: std::collections::HashSet<String>,
+    /// Members proven with another key than the one known for their name in that room: their
+    /// media waits for the user's "Trust" (round 6 of the review).
+    held: Vec<Held>,
+    /// Members whose link was held by someone in between during this run (`Event::InBetween`).
+    in_between: std::collections::HashSet<String>,
 }
 
 /// How safe a file from someone else looks: by what is inside, when it came since the start;
@@ -136,9 +141,11 @@ pub fn attach(s: &Arc<Session>, name: &str) {
     // "room" chat is one of its own, never shown.
     let room_conv = if s.direct { chat::room_conv(&format!("direct-{}", chat::model::random_id())) } else { chat::room_conv(&room) };
     let weak_links = Arc::downgrade(&links);
+    let links_for_events = Arc::downgrade(&links);
     let my = id.public();
     let ev_room = room.clone();
     let direct = s.direct;
+    let session = Arc::downgrade(s);
     let engine = Arc::new_cyclic(|weak: &Weak<Engine>| {
         let weak = weak.clone();
         Engine::new(
@@ -151,12 +158,52 @@ pub fn attach(s: &Arc<Session>, name: &str) {
                 l.send_text(to, f);
             }
         },
-        move |e| on_event(&ev_room, &my, direct, &weak, e),
+        move |e| {
+            // The links hear who proved themselves on them (their media may go), and who did
+            // not hold (someone in between: made anew).
+            if let Some(l) = links_for_events.upgrade() {
+                match &e {
+                    Event::Peer { peer, key, name, trusted } => {
+                        // The name the room shows for it (the server's) reads as the one it
+                        // proved itself with: else a server could show anyone as "Bob" (round 7
+                        // of the review). STREAMER_DEBUG_NAME_KEY_ANY: not checked (spoiled).
+                        // (Not on a direct connection: its other side is named by its invite.)
+                        let shown = if direct { None } else { session.upgrade().and_then(|s| s.peers().into_iter().find(|x| x.id == *peer)).map(|x| x.name) };
+                        let other = shown.filter(|n| chat::files::name_key(n) != chat::files::name_key(name) && std::env::var_os("STREAMER_DEBUG_NAME_KEY_ANY").is_none());
+                        if *trusted && other.is_none() {
+                            l.proven(*peer);
+                        } else {
+                            // Another key than the ones known for that name here, or another
+                            // name: its media waits (even one taken for a 0.4 one: round 7) for
+                            // the user's "Trust" (`trust_held`).
+                            if let Some(n) = &other {
+                                eprintln!("chat: {peer} proved itself as another name than the room shows ({}); its media waits for the user", crate::api::loggable(n));
+                            }
+                            l.hold(*peer);
+                            let mut st = state().lock().unwrap();
+                            st.held.retain(|h| !(h.room == ev_room && h.peer == *peer));
+                            st.held.push(Held { room: ev_room.clone(), peer: *peer, key: key.clone(), name: name.clone(), shown: other, links: Arc::downgrade(&l) });
+                            drop(st);
+                            bump();
+                        }
+                    }
+                    Event::PeerGone { peer } => {
+                        state().lock().unwrap().held.retain(|h| !(h.room == ev_room && h.peer == *peer));
+                    }
+                    Event::InBetween { peer, .. } => l.in_between(*peer),
+                    Event::Seen { peer, strict } => l.seen(*peer, *strict),
+                    _ => {}
+                }
+            }
+            on_event(&ev_room, &my, direct, &weak, e)
+        },
     )
     });
-    // Link proofs name their link (both DTLS fingerprints: round 2 of the 0.5 review).
+    // Link proofs name their link (both DTLS certificates: rounds 2-3 of the 0.5 review), and
+    // its media waits for that proof (round 4, the user's call).
     let wl = Arc::downgrade(&links);
     engine.set_binding(move |peer| wl.upgrade().and_then(|l| l.binding(peer)));
+    links.require_proof();
     let w = Arc::downgrade(&engine);
     links.on_link(move |peer, open| {
         if let Some(e) = w.upgrade() {
@@ -279,6 +326,60 @@ pub fn key_changed(key: &str) -> bool {
     state().lock().unwrap().key_changed.contains(key)
 }
 
+/// A member proven with a key other than the one known for its name (`State::held`).
+struct Held {
+    room: String,
+    peer: u64,
+    key: String,
+    name: String,
+    /// The name the room shows for it when not the one it proved itself with.
+    shown: Option<String>,
+    links: Weak<media::chat::ChatLinks>,
+}
+
+/// Members whose key is not the one known for their name: (room, key, name). Their voice and
+/// stream wait for `trust_held`.
+pub fn held_keys() -> Vec<HeldKey> {
+    state().lock().unwrap().held.iter().map(|h| HeldKey { room: h.room.clone(), key: h.key.clone(), name: h.name.clone(), shown: h.shown.clone() }).collect()
+}
+
+/// A member held (`held_keys`): its room, key, the name it proved itself with and, when the
+/// room shows another, that one.
+pub struct HeldKey {
+    pub room: String,
+    pub key: String,
+    pub name: String,
+    pub shown: Option<String>,
+}
+
+/// The user trusts the new key of the member held in `room` with `key`: kept for its name, its
+/// media goes. Off the UI's thread (it writes the store).
+pub fn trust_held(room: &str, key: &str) {
+    let h = {
+        let mut st = state().lock().unwrap();
+        let i = st.held.iter().position(|h| h.room == room && h.key == key);
+        i.map(|i| st.held.remove(i))
+    };
+    let Some(h) = h else { return };
+    if let Some((e, _)) = engine(room) {
+        e.trust(&h.name, &h.key);
+        // Shown under another name: that one is its too now.
+        if let Some(n) = &h.shown {
+            e.trust(n, &h.key);
+        }
+    }
+    if let Some(l) = h.links.upgrade() {
+        l.proven(h.peer);
+    }
+    eprintln!("chat: the user trusted a member's new key ({})", crate::api::loggable(&h.name));
+    bump();
+}
+
+/// Whether someone was in between on a link with the member with `key` during this run.
+pub fn in_between(key: &str) -> bool {
+    state().lock().unwrap().in_between.contains(key)
+}
+
 fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event) {
     // STREAMER_DEBUG_FILE_GEN_ALL: a file's progress rereads everything (the spoiled variant).
     let progress = matches!(e, Event::Upload { .. } | Event::File { .. }) && std::env::var_os("STREAMER_DEBUG_FILE_GEN_ALL").is_none();
@@ -340,7 +441,11 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
                 }
             }
         }
+        Event::Seen { .. } => {}
         Event::Peer { key, name, .. } => {
+            // Proven on a link now: no one in between there (a notice raised by someone who
+            // only said this key goes, round 5 of the review).
+            st.in_between.remove(&key);
             // A direct connection has one other side: the pair is theirs and ours.
             if direct && key != my {
                 // STREAMER_DEBUG_PAIR_RANDOM: a new id each connection, as the hidden
@@ -357,6 +462,10 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
             st.uploads.entry(file_id).or_default().insert(peer, (sent, size));
         }
         Event::Direct { key, name, what, id, text, .. } => direct_step = Some((key, name, what, id, text)),
+        Event::InBetween { key, name, .. } => {
+            eprintln!("chat: someone is in between on the link with a member ({})", crate::api::loggable(&name));
+            st.in_between.insert(key);
+        }
         Event::KeyChanged { key, name } => {
             eprintln!("chat: the security key of a member changed ({})", crate::api::loggable(&name));
             st.key_changed.insert(key);
@@ -412,7 +521,11 @@ pub fn animation_ok(path: &std::path::Path, w: u32, h: u32) -> Option<bool> {
             .name("chat-animations".into())
             .spawn(move || {
                 for (key, w, h) in rx {
-                    let ok = key.1 <= 16 << 20 && animation_decodes(&key.0, w, h);
+                    // A decoder that panics takes nothing down: that file is no picture.
+                    let ok = key.1 <= 16 << 20 && std::panic::catch_unwind(|| animation_decodes(&key.0, w, h)).unwrap_or_else(|_| {
+                        eprintln!("chat: an animation's decoder broke; shown as a file");
+                        false
+                    });
                     SEEN.get_or_init(Default::default).lock().unwrap().insert(key, Some(ok));
                     bump();
                 }

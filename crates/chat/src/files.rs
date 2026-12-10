@@ -235,6 +235,53 @@ pub fn safe_name(name: &str) -> String {
     s
 }
 
+/// A member's name as shown: at most `MAX_NAME` characters, no control, invisible or
+/// text-direction ones, runs of spaces as one (round 7 of the 0.5 review).
+pub fn shown_name(name: &str) -> String {
+    let mut one = String::new();
+    for c in name.chars().take(crate::model::MAX_NAME) {
+        if c.is_control() && !c.is_whitespace() || is_bidi(c) || is_invisible(c) {
+            continue;
+        }
+        let c = if c.is_whitespace() { ' ' } else { c };
+        if !(c == ' ' && (one.is_empty() || one.ends_with(' '))) {
+            one.push(c);
+        }
+    }
+    one.trim_end().to_string()
+}
+
+/// A member's name as compared for the keys known with it: as shown, in lower case, letters
+/// that look like Latin ones taken as those ("Bоb" with a Cyrillic "о" is "bob"): two names
+/// that read the same are one (round 7 of the 0.5 review).
+pub fn name_key(name: &str) -> String {
+    shown_name(name)
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'а' | 'α' => 'a',
+            'в' | 'β' => 'b',
+            'с' | 'ϲ' => 'c',
+            'ԁ' => 'd',
+            'е' | 'ё' | 'ε' => 'e',
+            'һ' => 'h',
+            'і' | 'ї' | 'ι' => 'i',
+            'ӏ' => 'l',
+            'ј' => 'j',
+            'к' | 'κ' => 'k',
+            'м' => 'm',
+            'н' | 'η' => 'h',
+            'о' | 'ο' => 'o',
+            'р' | 'ρ' => 'p',
+            'ѕ' => 's',
+            'т' | 'τ' => 't',
+            'у' | 'γ' => 'y',
+            'х' | 'χ' => 'x',
+            c => c,
+        })
+        .collect()
+}
+
 /// A character that shows as nothing or as a blank (zero-width ones, the byte-order mark, the
 /// Hangul fillers, the empty Braille cell): ".exe" behind them hid in a name (round 2 of the
 /// 0.5 review).
@@ -322,6 +369,10 @@ pub struct Assessment {
     pub mismatch: bool,
 }
 
+/// The most frames an animation may have (each is a picture of its own in GPUI, also when
+/// tiny: 1x1 GIFs of a million frames fit in 16 MB; round 4 of the 0.5 review).
+pub const MAX_FRAMES: u64 = 2000;
+
 /// "gif" or "webp" by a file's first bytes.
 pub fn sniff_kind(path: &Path) -> Option<&'static str> {
     use std::io::Read;
@@ -408,6 +459,9 @@ pub fn animation_frames(path: &Path) -> Option<u64> {
                     }
                     skip_blocks(&mut r)?;
                     frames += 1;
+                    if frames > MAX_FRAMES {
+                        return None;
+                    }
                 }
                 // Its end: only a whole file counts; anything else is not shown as a picture.
                 Some(0x3B) => return (frames > 0).then_some(frames),
@@ -416,14 +470,121 @@ pub fn animation_frames(path: &Path) -> Option<u64> {
         }
     }
     if head.starts_with(b"RIFF") && &head[8..12] == b"WEBP" {
-        let mut frames = 0u64;
-        let mut c = [0u8; 8];
-        while r.read_exact(&mut c).is_ok() {
-            let size = u32::from_le_bytes(c[4..8].try_into().ok()?) as i64;
-            if &c[..4] == b"ANMF" {
-                frames += 1;
+        // Each picture's own size (its VP8 or VP8L header) must be the canvas's, or its
+        // animation frame's: a 1x1 canvas over a 16383x16383 picture was decoded whole by GPUI
+        // (about 400 MB) before it was refused (round 4 of the 0.5 review).
+        fn u24(b: &[u8]) -> u32 {
+            b[0] as u32 | (b[1] as u32) << 8 | (b[2] as u32) << 16
+        }
+        // A bitstream chunk's size: VP8 (lossy) or VP8L (lossless).
+        fn dims(kind: &[u8], p: &[u8]) -> Option<(u32, u32)> {
+            match kind {
+                b"VP8 " if p.len() >= 10 && p[3..6] == [0x9d, 0x01, 0x2a] => Some((u16::from_le_bytes([p[6], p[7]]) as u32 & 0x3fff, u16::from_le_bytes([p[8], p[9]]) as u32 & 0x3fff)),
+                b"VP8L" if p.len() >= 5 && p[0] == 0x2f => {
+                    let b = u32::from_le_bytes([p[1], p[2], p[3], p[4]]);
+                    Some(((b & 0x3fff) + 1, ((b >> 14) & 0x3fff) + 1))
+                }
+                _ => None,
             }
-            r.seek_relative(size + (size & 1)).ok()?;
+        }
+        let chunk = |r: &mut BufReader<std::fs::File>| -> Option<([u8; 4], u32)> {
+            let mut c = [0u8; 8];
+            r.read_exact(&mut c).ok()?;
+            Some(([c[0], c[1], c[2], c[3]], u32::from_le_bytes([c[4], c[5], c[6], c[7]])))
+        };
+        let mut canvas: Option<(u32, u32)> = None;
+        let mut frames = 0u64;
+        let mut first = true;
+        while let Some((kind, size)) = chunk(&mut r) {
+            // VP8X first and only once: a decoder takes the first one's canvas (a second one
+            // here let a 16383x16383 picture pass for a 1x1 canvas, round 5 of the review).
+            if &kind == b"VP8X" && (!first || canvas.is_some()) {
+                return None;
+            }
+            first = false;
+            let padded = size as i64 + (size & 1) as i64;
+            match &kind {
+                b"VP8X" => {
+                    let mut p = [0u8; 10];
+                    r.read_exact(&mut p).ok()?;
+                    canvas = Some((u24(&p[4..7]) + 1, u24(&p[7..10]) + 1));
+                    r.seek_relative(padded - 10).ok()?;
+                }
+                // A lossless picture is no picture of ours to show: its decoder allocates by its
+                // Huffman groups, up to about 1.3 GB for a 1x1 one (round 6 of the review).
+                b"VP8L" if std::env::var_os("STREAMER_DEBUG_PICTURE_ANY").is_none() => return None,
+                b"ALPH" => {
+                    let mut b = [0u8; 1];
+                    r.read_exact(&mut b).ok()?;
+                    // Its alpha compressed losslessly: the same decoder.
+                    if b[0] & 3 == 1 && std::env::var_os("STREAMER_DEBUG_PICTURE_ANY").is_none() {
+                        return None;
+                    }
+                    r.seek_relative(padded - 1).ok()?;
+                }
+                b"VP8 " | b"VP8L" => {
+                    let mut p = [0u8; 10];
+                    let n = (size as usize).min(10);
+                    r.read_exact(&mut p[..n]).ok()?;
+                    let d = dims(&kind, &p[..n])?;
+                    if canvas.is_some_and(|c| c != d) {
+                        return None;
+                    }
+                    r.seek_relative(padded - n as i64).ok()?;
+                }
+                b"ANMF" => {
+                    frames += 1;
+                    let (cw, ch) = canvas?;
+                    if size < 16 {
+                        return None;
+                    }
+                    let mut h = [0u8; 16];
+                    r.read_exact(&mut h).ok()?;
+                    let (x, y, fw, fh) = (u24(&h[0..3]) * 2, u24(&h[3..6]) * 2, u24(&h[6..9]) + 1, u24(&h[9..12]) + 1);
+                    if x + fw > cw || y + fh > ch {
+                        return None;
+                    }
+                    // Its own chunks: the picture's size must be the frame's.
+                    let mut left = size as i64 - 16;
+                    while left >= 8 {
+                        let (k, sz) = chunk(&mut r)?;
+                        let pad = sz as i64 + (sz & 1) as i64;
+                        left -= 8 + pad;
+                        // Its chunks within it, or it is no picture of ours.
+                        if left < 0 {
+                            return None;
+                        }
+                        if &k == b"VP8L" && std::env::var_os("STREAMER_DEBUG_PICTURE_ANY").is_none() {
+                            return None;
+                        }
+                        if &k == b"ALPH" {
+                            let mut b = [0u8; 1];
+                            r.read_exact(&mut b).ok()?;
+                            if b[0] & 3 == 1 && std::env::var_os("STREAMER_DEBUG_PICTURE_ANY").is_none() {
+                                return None;
+                            }
+                            r.seek_relative(pad - 1).ok()?;
+                            continue;
+                        }
+                        if &k == b"VP8 " || &k == b"VP8L" {
+                            let mut p = [0u8; 10];
+                            let n = (sz as usize).min(10);
+                            r.read_exact(&mut p[..n]).ok()?;
+                            if dims(&k, &p[..n])? != (fw, fh) {
+                                return None;
+                            }
+                            r.seek_relative(pad - n as i64).ok()?;
+                        } else {
+                            r.seek_relative(pad).ok()?;
+                        }
+                    }
+                    r.seek_relative(left.max(0) + (size & 1) as i64).ok()?;
+                }
+                _ => r.seek_relative(padded).ok()?,
+            }
+            if frames > MAX_FRAMES {
+                return None;
+            }
         }
         return Some(frames.max(1));
     }
@@ -1249,13 +1410,52 @@ mod tests {
         code.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 12, 2, 0x44, 0x01, 0, 0x3B]);
         std::fs::write(d.join("e.gif"), &code).unwrap();
         assert_eq!(animation_frames(&d.join("e.gif")), None, "an LZW code size of 12");
-        let mut webp = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
-        webp.extend_from_slice(&[0u8; 10]);
-        for _ in 0..300 {
-            webp.extend_from_slice(b"ANMF\x02\0\0\0\0\0");
-        }
-        std::fs::write(d.join("a.webp"), &webp).unwrap();
+        // A WebP: a 1x1 canvas and `n` frames of 1x1 (each an ANMF with a 1x1 VP8L inside).
+        let webp_of = |n: usize, frame: &[u8]| {
+            let mut w = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
+            w.extend_from_slice(&[0u8; 10]);
+            for _ in 0..n {
+                // A lossy 1x1 picture (VP8), or one given whole (`frame` with its chunk).
+                w.extend_from_slice(b"ANMF");
+                w.extend_from_slice(&((16 + 8 + frame.len()) as u32).to_le_bytes());
+                w.extend_from_slice(&[0u8; 16]);
+                w.extend_from_slice(b"VP8 ");
+                w.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+                w.extend_from_slice(frame);
+            }
+            w
+        };
+        let one = [0, 0, 0, 0x9d, 0x01, 0x2a, 1, 0, 1, 0];
+        std::fs::write(d.join("a.webp"), webp_of(300, &one)).unwrap();
         assert_eq!(animation_frames(&d.join("a.webp")), Some(300));
+        // A frame whose picture says 16383x16383 in a 1x1 frame (round 4 of the 0.5 review).
+        std::fs::write(d.join("b.webp"), webp_of(1, &[0, 0, 0, 0x9d, 0x01, 0x2a, 0xff, 0x3f, 0xff, 0x3f])).unwrap();
+        assert_eq!(animation_frames(&d.join("b.webp")), None, "a picture bigger than its frame");
+        // A second VP8X giving the picture's own size (a decoder keeps the first: 1x1), round 5.
+        let mut two = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
+        two.extend_from_slice(&[0u8; 10]);
+        two.extend_from_slice(b"VP8X\x0a\0\0\0");
+        two.extend_from_slice(&[0, 0, 0, 0, 0xfe, 0x3f, 0, 0xfe, 0x3f, 0]);
+        two.extend_from_slice(b"VP8L\x05\0\0\0");
+        two.extend_from_slice(&[0x2f, 0xfe, 0xff, 0xff, 0x0f]);
+        two.push(0);
+        std::fs::write(d.join("e.webp"), &two).unwrap();
+        assert_eq!(animation_frames(&d.join("e.webp")), None, "a second VP8X");
+        // A still WebP whose picture is not its canvas.
+        let mut still = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
+        still.extend_from_slice(&[0u8; 10]);
+        still.extend_from_slice(b"VP8L\x05\0\0\0");
+        still.extend_from_slice(&[0x2f, 0xfe, 0xff, 0xff, 0x0f]);
+        still.push(0);
+        std::fs::write(d.join("c.webp"), &still).unwrap();
+        assert_eq!(animation_frames(&d.join("c.webp")), None, "a still picture bigger than its canvas");
+        std::fs::write(d.join("d.webp"), webp_of(MAX_FRAMES as usize + 1, &one)).unwrap();
+        assert_eq!(animation_frames(&d.join("d.webp")), None, "too many frames");
+        // A lossless picture is shown as a file (round 6 of the 0.5 review).
+        let mut lossless = b"RIFF\0\0\0\0WEBPVP8L\x05\0\0\0".to_vec();
+        lossless.extend_from_slice(&[0x2f, 0, 0, 0, 0, 0]);
+        std::fs::write(d.join("f.webp"), &lossless).unwrap();
+        assert_eq!(animation_frames(&d.join("f.webp")), None, "lossless");
         std::fs::write(d.join("a.png"), b"\x89PNG\r\n\x1a\nrest").unwrap();
         assert_eq!(animation_frames(&d.join("a.png")), None);
         let _ = std::fs::remove_dir_all(&d);
