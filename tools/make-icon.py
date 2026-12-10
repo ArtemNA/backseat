@@ -1,9 +1,9 @@
-"""Builds crates/app/icons/icon.ico (16..256 px) and icon.png (512 px) from a square
+"""Builds crates/app-gpui/icons/icon.ico (16..256 px) and icon.png (512 px) from a square
 source picture of the app tile (transparent or plain light background around it): crops to the tile, makes
 everything outside its rounded corners transparent, and downsamples with a sharpening
 step for the small sizes.
 
-usage: python tools/make-icon.py crates/app/icons/source.png
+usage: python tools/make-icon.py crates/app-gpui/icons/source.png
 """
 import sys
 from PIL import Image, ImageDraw, ImageFilter
@@ -29,7 +29,7 @@ big = crop.resize((S, S), Image.LANCZOS)
 alpha = np.minimum(np.asarray(big)[:, :, 3], np.asarray(mask))
 big.putalpha(Image.fromarray(alpha))
 
-out = "crates/app/icons/"
+out = "crates/app-gpui/icons/"
 big.resize((512, 512), Image.LANCZOS).save(out + "icon.png")
 sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256]
 frames = []

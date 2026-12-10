@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="crates/app/icons/icon.png" width="112" alt="Backseat icon">
+  <img src="crates/app-gpui/icons/icon.png" width="112" alt="Backseat icon">
 </p>
 
 <h1 align="center">Backseat</h1>

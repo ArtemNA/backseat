@@ -1,7 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/protocol", "crates/server", "crates/media", "crates/chat", "crates/deep_filter", "crates/host", "crates/viewer", "crates/nat", "crates/backseat-core", "crates/app", "crates/app-gpui"]
-exclude = ["probes"]
+members = ["crates/protocol", "crates/server", "crates/media", "crates/chat", "crates/deep_filter", "crates/host", "crates/viewer", "crates/nat", "crates/backseat-core", "crates/app-gpui"]
 
 [workspace.package]
 version = "0.4.1"

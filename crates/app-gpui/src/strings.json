@@ -1,5 +1,5 @@
 {
- "_note": "UI strings of the GPUI app: the webview UI's i18n.js (crates/app/ui) plus the keys only this UI uses. English is the fallback.",
+ "_note": "UI strings of the app (first taken from the former webview UI). English is the fallback.",
  "en": {
   "card.apply": "Apply",
   "card.bitrate": "Bitrate",
