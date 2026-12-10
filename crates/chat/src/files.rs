@@ -246,12 +246,19 @@ pub fn shown_name(name: &str) -> String {
 /// that read the same are one (round 7 of the 0.5 review).
 pub fn name_key(name: &str) -> String {
     let mark = |c: &char| matches!(c, '\u{0300}'..='\u{036F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}' | '\u{FE20}'..='\u{FE2F}');
-    // In lower case first (the skeleton takes "m" as "rn" but leaves "M": round 13 of the
-    // review), then Unicode's confusable skeleton (UTS #39: what each character looks like), then our
+    // Unicode's confusable skeleton (UTS #39: what each character looks like) before and after
+    // lower case (rounds 13-14), then our
     // own folds (case, I/l/1, O/0, marks) on top (round 9 of the review, the user's call).
     // STREAMER_DEBUG_NO_SKELETON: our folds alone (the spoiled variant).
     let shown = shown_name(name);
-    let base: String = if std::env::var_os("STREAMER_DEBUG_NO_SKELETON").is_some() { shown } else { unicode_security::skeleton(&shown.to_lowercase()).collect() };
+    let base: String = if std::env::var_os("STREAMER_DEBUG_NO_SKELETON").is_some() {
+        shown
+    } else {
+        // Both ways round, so neither a capital ("К" is "K" only before lower case) nor a small
+        // letter ("m" is "rn" only after it) slips through (rounds 13-14 of the review).
+        let first: String = unicode_security::skeleton(&shown).collect();
+        unicode_security::skeleton(&first.to_lowercase()).collect()
+    };
     base.chars()
         .map(|c| {
             let n = c as u32;
@@ -295,28 +302,28 @@ pub fn name_key(name: &str) -> String {
 fn fold(c: char) -> char {
     match c {
         'а' | 'α' | 'ɑ' | 'ᴀ' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'ạ' | 'ꭺ' => 'a',
-        'в' | 'β' | 'ʙ' | 'ℬ' | 'ꮟ' | 'ᏼ' | 'ꮴ' => 'b',
+        'в' | 'β' | 'ʙ' | 'ℬ' | 'ꮟ' | 'ᏼ' | 'ꮴ' | 'ß' | 'ƅ' => 'b',
         'с' | 'ϲ' | 'ᴄ' | 'ⅽ' | 'ç' | 'ć' | 'č' | 'ℂ' | 'ꮯ' => 'c',
         'ԁ' | 'ᴅ' | 'ⅾ' | 'ď' | 'đ' | 'ꭰ' => 'd',
-        'е' | 'ё' | 'ε' | 'ᴇ' | 'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ė' | 'ę' | 'ě' | 'ℯ' | 'ℰ' | 'ꭼ' => 'e',
-        'ℱ' => 'f',
+        'е' | 'ё' | 'ε' | 'ᴇ' | 'ꞓ' | 'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ė' | 'ę' | 'ě' | 'ℯ' | 'ℰ' | 'ꭼ' => 'e',
+        'ℱ' | 'ꜰ' => 'f',
         'ɡ' | 'ɢ' | 'ğ' | 'ℊ' => 'g',
         'һ' | 'н' | 'η' | 'ʜ' | 'հ' | 'ℎ' | 'ℋ' | 'ℌ' | 'ℍ' | 'ꮋ' => 'h',
         // "I" and "l" read alike in many fonts: one letter ("BiII" is "bill").
-        'і' | 'ї' | 'ι' | 'ı' | 'ӏ' | 'i' | 'l' | '|' | '1' | 'ɪ' | 'ʟ' | 'ⅰ' | 'ⅼ' | 'ì' | 'í' | 'î' | 'ï' | 'ī' | 'į' | 'ĺ' | 'ľ' | 'ł' | 'ℐ' | 'ℑ' | 'ℒ' | 'ℓ' => 'l',
+        'і' | 'ї' | 'ι' | 'ı' | 'ӏ' | 'i' | 'l' | '|' | '1' | 'ɪ' | 'ʟ' | 'ⅰ' | 'ⅼ' | 'ì' | 'í' | 'î' | 'ï' | 'ī' | 'į' | 'ĺ' | 'ľ' | 'ł' | 'ℐ' | 'ℑ' | 'ℒ' | 'ℓ' | 'լ' => 'l',
         'ј' | 'ᴊ' => 'j',
-        'к' | 'κ' | 'ᴋ' | 'ķ' => 'k',
-        'м' | 'μ' | 'ᴍ' | 'ⅿ' | 'ℳ' | 'ꮇ' => 'm',
-        'ո' | 'ɴ' | 'ñ' | 'ń' | 'ň' | 'ℕ' => 'n',
+        'к' | 'κ' | 'ᴋ' | 'ķ' | 'ĸ' => 'k',
+        'м' | 'ᴍ' | 'ⅿ' | 'ℳ' | 'ꮇ' | 'ʍ' => 'm',
+        'ո' | 'π' | 'ɴ' | 'ñ' | 'ń' | 'ň' | 'ℕ' => 'n',
         'о' | 'ο' | 'օ' | '0' | 'ᴏ' | 'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ő' | 'ọ' | 'ℴ' => 'o',
         'р' | 'ρ' | 'ᴘ' | 'ℙ' | 'ꮲ' => 'p',
         'ԛ' | 'ℚ' => 'q',
         'ʀ' | 'ŕ' | 'ř' | 'ℛ' | 'ℜ' | 'ℝ' | 'ꭱ' => 'r',
         'ѕ' | 'ꜱ' | 'ś' | 'š' | 'ş' | 'ꮪ' => 's',
         'т' | 'τ' | 'ᴛ' | 'ť' | 'ꭲ' => 't',
-        'ս' | 'υ' | 'ᴜ' | 'ù' | 'ú' | 'û' | 'ü' | 'ū' | 'ů' | 'ű' | 'ų' => 'u',
+        'ս' | 'υ' | 'μ' | 'ᴜ' | 'ù' | 'ú' | 'û' | 'ü' | 'ū' | 'ů' | 'ű' | 'ų' => 'u',
         'ν' | 'ѵ' | 'ᴠ' | 'ⅴ' | 'ꮩ' => 'v',
-        'ԝ' | 'ᴡ' | 'ꮃ' => 'w',
+        'ԝ' | 'ᴡ' | 'ꮃ' | 'ω' => 'w',
         'х' | 'χ' | 'ⅹ' => 'x',
         'у' | 'γ' | 'ү' | 'ʏ' | 'ý' | 'ÿ' => 'y',
         'ζ' | 'ᴢ' | 'ź' | 'ż' | 'ž' | 'ℤ' | 'ꮓ' => 'z',
@@ -1439,6 +1446,10 @@ mod tests {
         for (a, b) in same {
             assert_eq!(name_key(a), name_key(b), "{a:?} and {b:?}");
             assert_ne!(a.to_lowercase(), b.to_lowercase(), "{a:?} and {b:?} differ before folding");
+        }
+        // Capitals that look Latin (round 14: lower case first lost them).
+        for (a, b) in [("Kate", "\u{041A}ate"), ("Kate", "\u{039A}ate"), ("Max", "\u{041C}ax"), ("Bob", "\u{0392}ob"), ("Eve", "\u{0395}ve"), ("Hal", "\u{0397}al"), ("Nick", "\u{039D}ick"), ("Tom", "\u{0422}om"), ("Pat", "\u{0420}at"), ("Luke", "L\u{03BC}ke"), ("Owen", "O\u{03C9}en"), ("Lily", "\u{053C}ily"), ("Fred", "\u{A730}red")] {
+            assert_eq!(name_key(a), name_key(b), "{a:?} and {b:?}");
         }
         // Case alone (the skeleton maps "m", not "M": round 13).
         assert_eq!(name_key("Max"), name_key("max"));
