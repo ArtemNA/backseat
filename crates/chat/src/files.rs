@@ -240,7 +240,7 @@ pub fn safe_name(name: &str) -> String {
 pub fn shown_name(name: &str) -> String {
     let mut one = String::new();
     for c in name.chars().take(crate::model::MAX_NAME) {
-        if c.is_control() && !c.is_whitespace() || is_bidi(c) || is_invisible(c) {
+        if c.is_control() && !c.is_whitespace() || is_bidi(c) || is_invisible(c) || is_ignorable(c) {
             continue;
         }
         let c = if c.is_whitespace() { ' ' } else { c };
@@ -257,6 +257,22 @@ pub fn shown_name(name: &str) -> String {
 pub fn name_key(name: &str) -> String {
     shown_name(name)
         .chars()
+        // Accents and other marks on a letter go ("Zoë" written as "e" and a mark is "zoe").
+        .filter(|c| !matches!(c, '\u{0300}'..='\u{036F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}' | '\u{FE20}'..='\u{FE2F}'))
+        .map(|c| {
+            let n = c as u32;
+            match n {
+                // Full-width forms: the ASCII ones.
+                0xFF01..=0xFF5E => char::from_u32(n - 0xFEE0).unwrap_or(c),
+                // Mathematical letters and digits (bold, italic, script...): the plain ones.
+                0x1D400..=0x1D6A3 => {
+                    let i = (n - 0x1D400) % 52;
+                    char::from_u32(if i < 26 { 'A' as u32 + i } else { 'a' as u32 + i - 26 }).unwrap_or(c)
+                }
+                0x1D7CE..=0x1D7FF => char::from_u32('0' as u32 + (n - 0x1D7CE) % 10).unwrap_or(c),
+                _ => c,
+            }
+        })
         .flat_map(char::to_lowercase)
         .map(|c| match c {
             'а' | 'α' => 'a',
@@ -265,8 +281,14 @@ pub fn name_key(name: &str) -> String {
             'ԁ' => 'd',
             'е' | 'ё' | 'ε' => 'e',
             'һ' => 'h',
-            'і' | 'ї' | 'ι' => 'i',
-            'ӏ' => 'l',
+            // "I" and "l" read alike in many fonts: one letter ("BiII" is "bill").
+            'і' | 'ї' | 'ι' | 'ı' | 'ӏ' | 'i' | 'l' | '|' => 'l',
+            'ɡ' => 'g',
+            'ɑ' => 'a',
+            'օ' | '0' => 'o',
+            'ԛ' => 'q',
+            'ԝ' => 'w',
+            'ү' => 'y',
             'ј' => 'j',
             'к' | 'κ' => 'k',
             'м' => 'm',
@@ -287,6 +309,14 @@ pub fn name_key(name: &str) -> String {
 /// 0.5 review).
 fn is_invisible(c: char) -> bool {
     matches!(c, '\u{00AD}' | '\u{034F}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200D}' | '\u{2060}'..='\u{2064}' | '\u{2800}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}')
+}
+
+/// Other characters that show as nothing (Unicode's default-ignorable ones not in
+/// `is_invisible`: tags, variation selectors past U+FE0F, shorthand format controls...): "Bob"
+/// with one of them is not another name (round 8 of the 0.5 review).
+fn is_ignorable(c: char) -> bool {
+    matches!(c, '\u{180E}' | '\u{206A}'..='\u{206F}' | '\u{FFF0}'..='\u{FFFB}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}' | '\u{13430}'..='\u{1343F}' | '\u{E0000}'..='\u{E0FFF}' | '\u{200E}'..='\u{200F}' | '\u{2028}'..='\u{202F}')
+        && !matches!(c, '\u{202F}')
 }
 
 /// A text-direction mark (they make a name show other than it is).

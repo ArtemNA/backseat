@@ -129,7 +129,9 @@ pub enum Event {
     /// A member proved who they are. `trusted`: their key is the one known for their name in
     /// this room (or the first seen); false: the name was seen with another key before, so
     /// their media waits for the user's "Trust" (`Engine::trust`; round 6 of the review).
-    Peer { peer: PeerId, key: String, name: String, trusted: bool },
+    /// `old`: its hello said 0.4 with a key never seen with 0.5: its media may go without proofs
+    /// (only once proven here, and trusted: round 8 of the review).
+    Peer { peer: PeerId, key: String, name: String, trusted: bool, old: bool },
     PeerGone { peer: PeerId },
     /// A file's state here changed (a download's progress, done, failed).
     File { file_id: String, state: FileState },
@@ -142,9 +144,10 @@ pub enum Event {
     /// A 0.5 member's proof on link `peer` does not hold for this link (it names other DTLS
     /// certificates, or is not theirs): someone is in between (round 4 of the review).
     InBetween { peer: PeerId, key: String, name: String },
-    /// The member on link `peer` said hello: `strict` when it is a 0.5 member (or one seen with
-    /// a 0.5 link before): its media goes only over the link it proves itself on (round 5 of
-    /// the review, the user's call).
+    /// The member on link `peer` said hello as a 0.5 member (or one seen with a 0.5 link
+    /// before): its media goes only over the link it proves itself on (round 5 of the review,
+    /// the user's call). Sent only with `strict` true: a 0.4 one is told by `Peer::old` once it
+    /// proved itself and its name holds (a hello alone loosened it: round 8).
     Seen { peer: PeerId, strict: bool },
     /// A member (proven `key`) sent a direct connection's step (`Frame::Direct`).
     Direct { peer: PeerId, key: String, name: String, what: String, id: String, text: String },
@@ -173,6 +176,8 @@ struct Peer {
     pending_since: i64,
     /// The link proof their hello said they sign (`Frame::Hello::v`).
     their_v: u8,
+    /// Their hello said 0.4 with a key never seen with 0.5.
+    old: bool,
     /// `pq_digest` of our hello's and their hello's layer parts ("" for none).
     my_digest: String,
     their_digest: String,
@@ -569,6 +574,7 @@ impl Engine {
                 pending: false,
                 pending_since: 0,
                 their_v: 0,
+                old: false,
                 my_digest,
                 their_digest: String::new(),
                 asked: HashSet::new(),
@@ -690,7 +696,7 @@ impl Engine {
         if !trusted {
             eprintln!("chat: {peer} proved a key that is not the one known for its name here; its media waits for the user");
         }
-        events.push(Event::Peer { peer, key: key.clone(), name: p.name.clone(), trusted });
+        events.push(Event::Peer { peer, key: key.clone(), name: p.name.clone(), trusted, old: p.old });
         later.push(Later::PeerBack(key.clone()));
         self.haves(peer, &key, now, false, out);
     }
@@ -862,7 +868,10 @@ impl Engine {
             p.their_digest = pq_digest(pq.as_ref());
             // A store that cannot be read counts as strict (round 6 of the review).
             let strict = v >= 2 || self.read(|s| s.pinned_pq(&key)).map_or(true, |k| k.is_some());
-            events.push(Event::Seen { peer, strict });
+            p.old = !strict;
+            if strict || std::env::var_os("STREAMER_DEBUG_CHAT_OLD_AT_HELLO").is_some() {
+                events.push(Event::Seen { peer, strict });
+            }
             #[cfg(pq)]
             let proof_pq = self.pq_on_hello(p, &key, &nonce, pq);
             #[cfg(not(pq))]
@@ -1333,7 +1342,7 @@ mod tests {
             trusted(n)
         };
         let id2 = Identity::generate();
-        for name in ["B\u{200B}", "b", " B  ", "\u{0412}", "B\u{202E}"] {
+        for name in ["B\u{200B}", "b", " B  ", "\u{0412}", "B\u{202E}", "B\u{E0100}", "\u{FF22}", "\u{1D401}"] {
             assert_eq!(as_name(&mut n, name, &id2), Some(false), "another key as {name:?}");
         }
         assert_eq!(as_name(&mut n, "\u{200B} ", &Identity::generate()), Some(false), "an empty name");
@@ -1341,6 +1350,21 @@ mod tests {
         n.engines[&1].trust("B", &id2.public());
         assert_eq!(as_name(&mut n, "B", &id2), Some(true), "the trusted key");
         assert_eq!(as_name(&mut n, "B", &id1), Some(true), "the first key still");
+    }
+
+    /// A hello that says 0.4 loosens nothing by itself: only a proof that holds, from a key
+    /// trusted for its name, makes the member a 0.4 one (round 8 of the review: a server sent
+    /// such a hello in a known friend's name and never its proof). Spoiled:
+    /// STREAMER_DEBUG_CHAT_OLD_AT_HELLO.
+    #[test]
+    fn an_old_hello_alone_loosens_nothing() {
+        let mut n = Net::new();
+        n.add(1, "A", "r", SqliteStore::memory().unwrap(), Identity::generate());
+        n.engines[&1].link_open(9);
+        let key = Identity::generate().public();
+        n.engines[&1].on_frame(9, &frame(&Frame::Hello { key, name: "B".into(), nonce: "00".repeat(16), v: 0, pq: None }));
+        let ev = n.events[&1].lock().unwrap().clone();
+        assert!(!ev.iter().any(|e| matches!(e, Event::Seen { strict: false, .. }) || matches!(e, Event::Peer { old: true, .. })), "loosened at hello: {ev:?}");
     }
 
     #[test]

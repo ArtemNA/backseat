@@ -163,14 +163,18 @@ pub fn attach(s: &Arc<Session>, name: &str) {
             // not hold (someone in between: made anew).
             if let Some(l) = links_for_events.upgrade() {
                 match &e {
-                    Event::Peer { peer, key, name, trusted } => {
+                    Event::Peer { peer, key, name, trusted, old } => {
                         // The name the room shows for it (the server's) reads as the one it
                         // proved itself with: else a server could show anyone as "Bob" (round 7
                         // of the review). STREAMER_DEBUG_NAME_KEY_ANY: not checked (spoiled).
                         // (Not on a direct connection: its other side is named by its invite.)
-                        let shown = if direct { None } else { session.upgrade().and_then(|s| s.peers().into_iter().find(|x| x.id == *peer)).map(|x| x.name) };
+                        let shown = if direct { None } else { session.upgrade().and_then(|s| s.peers().into_iter().find(|x| x.id == *peer)).map(|x| chat::files::shown_name(&x.name).chars().take(protocol::MAX_NAME_LEN).collect::<String>()) };
                         let other = shown.filter(|n| chat::files::name_key(n) != chat::files::name_key(name) && std::env::var_os("STREAMER_DEBUG_NAME_KEY_ANY").is_none());
                         if *trusted && other.is_none() {
+                            // A 0.4 one's media as before only now: proven here, its name holds.
+                            if *old {
+                                l.seen(*peer, false);
+                            }
                             l.proven(*peer);
                         } else {
                             // Another key than the ones known for that name here, or another
@@ -362,10 +366,10 @@ pub fn trust_held(room: &str, key: &str) {
     };
     let Some(h) = h else { return };
     if let Some((e, _)) = engine(room) {
-        e.trust(&h.name, &h.key);
-        // Shown under another name: that one is its too now.
-        if let Some(n) = &h.shown {
-            e.trust(n, &h.key);
+        // Its key for the name it proved itself with. Another name the room shows is not
+        // kept for it: trusted for now only (else a click made anyone that name: round 8).
+        if h.shown.is_none() {
+            e.trust(&h.name, &h.key);
         }
     }
     if let Some(l) = h.links.upgrade() {

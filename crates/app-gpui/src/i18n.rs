@@ -82,11 +82,26 @@ pub fn t(key: &str) -> SharedString {
 
 /// tf("room.live", &[("n", "2")]): {n} in the string becomes 2.
 pub fn tf(key: &str, vars: &[(&str, &dyn std::fmt::Display)]) -> SharedString {
-    let mut s = lookup(key);
-    for (k, v) in vars {
-        s = s.replace(&format!("{{{k}}}"), &v.to_string());
+    // One pass: a value with "{room}" in it (a peer's name) is not filled in again (round 8).
+    let src = lookup(key);
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src.as_str();
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        match after.find('}').and_then(|j| vars.iter().find(|(k, _)| *k == &after[..j]).map(|(_, v)| (j, v))) {
+            Some((j, v)) => {
+                out.push_str(&v.to_string());
+                rest = &after[j + 1..];
+            }
+            None => {
+                out.push('{');
+                rest = after;
+            }
+        }
     }
-    s.into()
+    out.push_str(rest);
+    out.into()
 }
 
 /// Upper case, as the webview's CSS shows labels ("text-transform: uppercase").

@@ -177,7 +177,9 @@ struct State {
     via: std::collections::HashSet<PeerId>,
     /// Viewers whose subscribe waits for their chat hello (or the pair's link): off the
     /// "host-ops" thread, asked again every 200 ms for up to 20 s (round 7 of the review).
-    waiting: std::collections::HashSet<PeerId>,
+    /// Each wait's number and stream: a newer subscribe, or another stream, ends the old wait.
+    waiting: HashMap<PeerId, (u64, usize)>,
+    wait_gen: u64,
     watches: HashMap<PeerId, Arc<Watch>>,
     /// Watches being set up (their viewer and video process are made outside the lock): a
     /// second start for the same streamer meanwhile is refused, not made twice (seventh
@@ -212,8 +214,8 @@ struct State {
 /// session's "host-ops" thread: voice, chat, punching and our watches' messages, handled on
 /// the session thread, never wait for it.
 enum HostOp {
-    /// `since`: a subscribe asked again while it waits (`add_viewer`).
-    Subscribe { viewer: PeerId, quality: Option<String>, since: Option<Instant> },
+    /// `wait`: a subscribe asked again while it waits (`add_viewer`): since when, which wait.
+    Subscribe { viewer: PeerId, quality: Option<String>, wait: Option<(Instant, u64)> },
     /// Unsubscribed, or left the room.
     Drop { viewer: PeerId },
     /// After a reconnect: our viewers no longer in the room go.
@@ -754,6 +756,7 @@ impl Session {
         let host = {
             let mut st = self.state.lock().unwrap();
             st.viewers.clear();
+            st.waiting.clear();
             st.host.take()
         };
         self.client.send(ClientMsg::SetStreaming { streaming: false });
@@ -1313,6 +1316,32 @@ impl Session {
                 Some(p) => voice.add_peer_linked(id, out, p, false),
                 None if strict => {
                     eprintln!("voice: {id} is a 0.5 member (or not known yet): no voice connection of its own");
+                    // Not known yet: once its chat says, a 0.4 one is asked to start the voice
+                    // over (its offer meanwhile was not taken), a 0.5 one puts it on the pair's
+                    // link itself ("via"). 40 s at most (round 8 of the review).
+                    if all.as_ref().is_some_and(|c| c.strict(id).is_none()) {
+                        let (me, vp) = (self.me.get().cloned(), voice as *const Voice as usize);
+                        let _ = std::thread::Builder::new().name("voice-wait".into()).spawn(move || {
+                            let t = Instant::now();
+                            while t.elapsed() < Duration::from_secs(40) {
+                                std::thread::sleep(Duration::from_millis(200));
+                                let Some(s) = me.as_ref().and_then(|w| w.upgrade()) else { return };
+                                let Some(v) = s.voice().filter(|x| Arc::as_ptr(x) as usize == vp) else { return };
+                                if v.has(id) || !s.voice_members().contains(&id) {
+                                    return;
+                                }
+                                match s.chat().and_then(|c| c.strict(id)) {
+                                    None => continue,
+                                    Some(true) => return,
+                                    Some(false) => {
+                                        eprintln!("voice: {id} is a 0.4 member; its voice starts over");
+                                        s.voice_link(id).send("hi", crate::voice::JOIN);
+                                        return;
+                                    }
+                                }
+                            }
+                        });
+                    }
                     return;
                 }
                 None => voice.add_peer(id, out, false),
@@ -1622,7 +1651,7 @@ impl Session {
                 self.state.lock().unwrap().direct_peers.remove(&id);
                 self.state.lock().unwrap().game_peers.remove(&id);
             }
-            ServerMsg::SubscribeRequest { viewer, quality } => self.host_op(HostOp::Subscribe { viewer, quality, since: None }),
+            ServerMsg::SubscribeRequest { viewer, quality } => self.host_op(HostOp::Subscribe { viewer, quality, wait: None }),
             ServerMsg::UnsubscribeRequest { viewer } => self.host_op(HostOp::Drop { viewer }),
             ServerMsg::Signal { from, kind, payload } if no_tags() => self.host_op(HostOp::Untagged { from, kind, payload }),
             ServerMsg::Signal { from, kind, payload } => {
@@ -1779,7 +1808,7 @@ impl Session {
 
     fn run_host_op(&self, op: HostOp) {
         match op {
-            HostOp::Subscribe { viewer, quality, since } => self.add_viewer(viewer, quality, since),
+            HostOp::Subscribe { viewer, quality, wait } => self.add_viewer(viewer, quality, wait),
             HostOp::Drop { viewer } => self.drop_viewer(viewer),
             HostOp::DropGone { here } => {
                 let gone: Vec<PeerId> = self.state.lock().unwrap().viewers.keys().filter(|id| !here.contains(id)).copied().collect();
@@ -1829,7 +1858,7 @@ impl Session {
         }
     }
 
-    fn add_viewer(&self, viewer: PeerId, quality: Option<String>, since: Option<Instant>) {
+    fn add_viewer(&self, viewer: PeerId, quality: Option<String>, wait: Option<(Instant, u64)>) {
         let Some(host) = self.host() else { return };
         // A viewer whose chat hello has not come (or a 0.5 one whose pair's link is not there
         // yet) is asked again in a while, never waited for here: this thread is every viewer's
@@ -1839,26 +1868,45 @@ impl Session {
             Some(true) => c.peer(viewer).is_none(),
             Some(false) => false,
         });
-        {
+        // A newer subscribe from the viewer, an unsubscribe, or another stream of ours ends an
+        // older wait (round 8 of the review).
+        let ours = Arc::as_ptr(&host) as usize;
+        let (since, gen) = {
             let mut st = self.state.lock().unwrap();
-            match since {
-                None if undecided && !st.waiting.insert(viewer) => return,
-                Some(_) if !st.waiting.contains(&viewer) => return,
-                _ => {}
+            match wait {
+                None => {
+                    st.wait_gen += 1;
+                    let g = st.wait_gen;
+                    st.waiting.insert(viewer, (g, ours));
+                    (Instant::now(), g)
+                }
+                Some((since, g)) if st.waiting.get(&viewer) == Some(&(g, ours)) => (since, g),
+                Some((_, g)) => {
+                    if st.waiting.get(&viewer).is_some_and(|w| w.0 == g) {
+                        st.waiting.remove(&viewer);
+                    }
+                    return;
+                }
             }
-        }
-        let since = since.unwrap_or_else(Instant::now);
+        };
         if undecided && since.elapsed() < Duration::from_secs(20) {
-            let me = self.me.get().cloned();
-            let _ = std::thread::Builder::new().name("host-wait".into()).spawn(move || {
+            let (me, q) = (self.me.get().cloned(), quality.clone());
+            let spawned = std::thread::Builder::new().name("host-wait".into()).spawn(move || {
                 std::thread::sleep(Duration::from_millis(200));
                 if let Some(s) = me.and_then(|w| w.upgrade()) {
-                    s.host_op(HostOp::Subscribe { viewer, quality, since: Some(since) });
+                    s.host_op(HostOp::Subscribe { viewer, quality: q, wait: Some((since, gen)) });
                 }
             });
-            return;
+            if spawned.is_ok() {
+                return;
+            }
         }
-        self.state.lock().unwrap().waiting.remove(&viewer);
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.waiting.get(&viewer).is_some_and(|w| w.0 == gen) {
+                st.waiting.remove(&viewer);
+            }
+        }
         // A bad request falls back to the host's own quality.
         let want = quality.as_deref().and_then(|q| match Quality::parse_request(q, host.ceiling()) {
             Ok(w) => Some(w),
@@ -1922,6 +1970,7 @@ impl Session {
             let mut st = self.state.lock().unwrap();
             st.via.remove(&viewer);
             st.waiting.remove(&viewer);
+            st.wait_gen += 1;
             if st.viewers.remove(&viewer).is_none() {
                 return;
             }
