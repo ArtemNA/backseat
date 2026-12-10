@@ -29,6 +29,10 @@ struct File {
     /// The chat store (chat.db), base64; None: the key alone.
     #[serde(default)]
     db: Option<String>,
+    /// The post-quantum key (chat.key.pq, hex; 0.5). None: a profile from before 0.5 (a new
+    /// one is made after the import; members who saw the old one then link without the layer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pq: Option<String>,
 }
 
 /// What an export or a check of a file found.
@@ -63,7 +67,10 @@ pub fn export(to: &Path, history: bool) -> Result<Info, String> {
     } else {
         None
     };
-    let f = File { format: FORMAT.into(), version: 1, key: key.trim().to_string(), public: id.public(), db };
+    // Its post-quantum key with it (members pinned it: a new one would leave the layer off).
+    // STREAMER_DEBUG_PROFILE_NO_PQ: left out (the spoiled variant, as a profile from before 0.5).
+    let pq = std::fs::read_to_string(chat::model::pq_path(&dir.join("chat.key"))).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && std::env::var_os("STREAMER_DEBUG_PROFILE_NO_PQ").is_none());
+    let f = File { format: FORMAT.into(), version: 1, key: key.trim().to_string(), public: id.public(), db, pq };
     let text = serde_json::to_vec(&f).map_err(|e| e.to_string())?;
     // Whole or nothing: a half-written profile is never left under the name asked for.
     // Next to it under its own name plus ".part" (not its extension swapped: "x.part" may be
@@ -130,6 +137,12 @@ fn stage(dir: &Path, f: File, db: Option<Vec<u8>>) -> Result<Info, String> {
     let db_path = dir.join("chat.db.import");
     let _ = std::fs::remove_file(&db_path);
     // Without history: an empty store (the old one is another person's chats).
+    // The post-quantum key: its own file, or a mark that there is none (the old one goes).
+    let pq_new = dir.join("chat.key.pq.import");
+    let _ = std::fs::remove_file(&pq_new);
+    if let (Some(pq), Some(_)) = (&f.pq, &key) {
+        std::fs::write(&pq_new, pq).map_err(|e| e.to_string())?;
+    }
     let db_bytes = match &db {
         Some(bytes) => {
             std::fs::write(&db_path, bytes).map_err(|e| e.to_string())?;
@@ -213,6 +226,18 @@ fn apply(dir: &Path, key_new: &Path) -> Result<(), String> {
     }
     if db_new.exists() {
         std::fs::rename(&db_new, &db).map_err(|e| e.to_string())?;
+    }
+    // The post-quantum key with the key: the profile's, or none (made anew at this start: the
+    // one here was the person before's, never to be bound to another key).
+    let pq = chat::model::pq_path(&key);
+    if pq.exists() {
+        std::fs::copy(&pq, backup("chat.key.pq")).map_err(|e| format!("the old key could not be kept: {e}"))?;
+    }
+    let pq_new = dir.join("chat.key.pq.import");
+    if pq_new.exists() {
+        std::fs::rename(&pq_new, &pq).map_err(|e| e.to_string())?;
+    } else if pq.exists() {
+        std::fs::remove_file(&pq).map_err(|e| e.to_string())?;
     }
     std::fs::rename(&tmp, &key).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(key_new);
