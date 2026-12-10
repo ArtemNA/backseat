@@ -396,6 +396,47 @@ pub fn test_settings_again(window: &mut Window, cx: &mut Context<Shell>) {
     .detach();
 }
 
+/// STREAMER_APP_TEST_CHAT_ONLY: once a watched stream shows (stream-first), 6 s later the "Chat
+/// only" tab (as its click), 5 s later back to the stream (as the bar's click). Each logged
+/// ("test: chat only on" / "off"), and 4 s after each the state: "test: chat only state <on|off>:
+/// stream_first .. hidden .. watching .. rx .. muted ..".
+pub fn test_chat_only(window: &mut Window, cx: &mut Context<Shell>) {
+    if std::env::var_os("STREAMER_APP_TEST_CHAT_ONLY").is_none() {
+        return;
+    }
+    cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
+        let ex = cx.background_executor().clone();
+        for _ in 0..240 {
+            if this.update(cx, |s, _| s.stream_first() && s.snap.watches.iter().any(|w| w.embedded)).unwrap_or(false) {
+                break;
+            }
+            ex.timer(Duration::from_millis(250)).await;
+        }
+        ex.timer(Duration::from_secs(6)).await;
+        for on in [true, false] {
+            let tag = if on { "on" } else { "off" };
+            let _ = this.update(cx, |s, cx| {
+                s.set_chat_only(on, cx);
+                eprintln!("test: chat only {tag}");
+            });
+            ex.timer(Duration::from_secs(4)).await;
+            let _ = this.update(cx, |s, _| {
+                let w = s.snap.watches.first();
+                eprintln!(
+                    "test: chat only state {tag}: stream_first {} hidden {} watching {} rx {:.0} muted {}",
+                    s.stream_first(),
+                    s.room.videos_hidden,
+                    s.snap.watches.len(),
+                    w.map(|w| w.received_fps).unwrap_or(0.),
+                    w.map(|w| w.muted).unwrap_or(true)
+                );
+            });
+            ex.timer(Duration::from_secs(1)).await;
+        }
+    })
+    .detach();
+}
+
 /// STREAMER_APP_TEST_WATCH_UI: once a watched stream shows (stream-first), 12 s later: the
 /// people column on, the history on (the people go), the people on again (the history goes),
 /// each logged as "test: watch ui <step>: people <shown> history <on>", 2 s apart; then the

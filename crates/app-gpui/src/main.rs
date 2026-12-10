@@ -371,6 +371,7 @@ impl Shell {
         testing::test_thumb_tabs(window, cx);
         testing::test_ui_actions(window, cx);
         testing::test_watch_ui(window, cx);
+        testing::test_chat_only(window, cx);
         testing::test_theater_dm(window, cx);
         testing::test_dm_direct(window, cx);
         testing::test_settings_again(window, cx);
