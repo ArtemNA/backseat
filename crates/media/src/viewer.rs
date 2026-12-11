@@ -47,6 +47,8 @@ pub struct JitterReport {
     pub lost: u64,
     /// Packets that arrived after their deadline and were thrown away.
     pub late: u64,
+    /// Of `lost`, the video's on the one connection (0 on a stream's own connection).
+    pub lost_video: u64,
 }
 
 /// Told when the connection `w` with the streamer fails (`was_up`: it had worked).
@@ -108,6 +110,8 @@ pub struct Viewer {
     /// The video codec and the decoder in use ("AV1", "dav1ddec"), once video arrives.
     pub video_codec: Arc<Mutex<Option<(String, String)>>>,
     jitterbuffers: Arc<Mutex<Vec<gst::Element>>>,
+    /// Of them, the video's on the one connection (`LinkIn` knows their route).
+    video_jbs: Arc<Mutex<Vec<gst::Element>>>,
     /// Video RTP bytes and packets out of webrtcbin, counted here: webrtcbin's own statistics
     /// lose the stream after a network stall of a few seconds (the session drops its sources).
     video_rtp: Arc<(AtomicU64, AtomicU64)>,
@@ -230,6 +234,7 @@ impl Viewer {
         }));
         let stats = ViewerStats::default();
         let jitterbuffers = Arc::new(Mutex::new(Vec::new()));
+        let video_jbs: Arc<Mutex<Vec<gst::Element>>> = Arc::default();
         let lag = Arc::new(crate::catchup::LagWatch::default());
         let ask: Arc<dyn Fn(std::time::Duration) + Send + Sync> = {
             let link = link.clone();
@@ -396,6 +401,7 @@ impl Viewer {
                     adopt_jitterbuffer(jb, &transit, &jbs, (lag.clone(), ask.clone()), true)
                 }),
                 probes: Mutex::default(),
+                video_jbs: video_jbs.clone(),
             })
         };
         parts.push(Box::new(move |webrtc: &gst::Element| {
@@ -447,6 +453,7 @@ impl Viewer {
             audio,
             video_codec,
             jitterbuffers,
+            video_jbs,
             video_rtp,
             lag,
             link_in,
@@ -465,6 +472,9 @@ impl Viewer {
 
     pub fn jitter_report(&self) -> JitterReport {
         let mut r = JitterReport::default();
+        for jb in self.video_jbs.lock().unwrap().iter() {
+            r.lost_video += jb.property::<gst::Structure>("stats").get::<u64>("num-lost").unwrap_or(0);
+        }
         for jb in self.jitterbuffers.lock().unwrap().iter() {
             let s = jb.property::<gst::Structure>("stats");
             r.pushed += s.get::<u64>("num-pushed").unwrap_or(0);
@@ -926,6 +936,8 @@ struct LinkIn {
     /// What `adopt` put on the pair's jitter buffers: they serve the next watch too
     /// (`crate::link::Continuous`), so it comes off when this one ends (`release`).
     probes: Mutex<Vec<(gst::Pad, gst::PadProbeId)>>,
+    /// The viewer's list of the video's jitter buffers (`Viewer::jitter_report`).
+    video_jbs: Arc<Mutex<Vec<gst::Element>>>,
 }
 
 /// STREAMER_DEBUG_LINK_SOUND_BY_ARRIVAL: the stream sound timed by arrival, as before (tests).
@@ -949,6 +961,12 @@ impl crate::link::Receiver for LinkIn {
         }
         if let Some(p) = (self.adopt)(jb) {
             self.probes.lock().unwrap().push(p);
+        }
+        if route == crate::link::Route::Video {
+            let mut v = self.video_jbs.lock().unwrap();
+            if !v.contains(jb) {
+                v.push(jb.clone());
+            }
         }
     }
 

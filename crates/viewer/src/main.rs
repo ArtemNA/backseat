@@ -342,7 +342,11 @@ fn main() {
             alat.ms(0.5),
             clock.best_rtt_ns().map(|r| r as f64 / 2e6).unwrap_or(f64::NAN),
         );
-        if let Some(i) = viewer.inbound() {
+        if let (None, true, Some(r)) = (viewer.inbound(), viewer.on_link(), media::netsim::link_relay()) {
+            // The one connection has no inbound counters here: the relay's own, per report.
+            let (d, f) = (r.dropped.load(Ordering::Relaxed), r.forwarded.load(Ordering::Relaxed));
+            println!("viewer rtp | link relay dropped {d} of {}", d + f);
+        } else if let Some(i) = viewer.inbound() {
             let relay = if viewer.on_link() { media::netsim::link_relay() } else { viewer.relay.clone() };
             let (dropped, forwarded, overflow, max_queue_ms) = relay
                 .as_ref()
@@ -372,13 +376,14 @@ fn main() {
             let t = viewer.take_video_transit();
             let j = viewer.jitter_report();
             println!(
-                "viewer jitter | arrival spread p50 {:.1} p99 {:.1} max {:.1} ms over {} packets | jitterbuffer late {} lost {} (since start) | lag max {:.0} ms, catch-up requests {}",
+                "viewer jitter | arrival spread p50 {:.1} p99 {:.1} max {:.1} ms over {} packets | jitterbuffer late {} lost {} (video {}) (since start) | lag max {:.0} ms, catch-up requests {}",
                 t.spread_ms(0.5),
                 t.spread_ms(0.99),
                 t.spread_ms(1.0),
                 t.len(),
                 j.late,
                 j.lost,
+                j.lost_video,
                 viewer.lag.max_lag_us.swap(0, Ordering::Relaxed) as f64 / 1000.0,
                 viewer.lag.requests.load(Ordering::Relaxed),
             );

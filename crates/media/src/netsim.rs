@@ -302,6 +302,10 @@ impl LossRelay {
         let shaped = self.imp.cap_kbit > 0 || self.imp.delay_ms > 0;
         let dark = blackout();
         let hs = holds();
+        // Test only: STREAMER_DEBUG_NET_HOLD_DROP=PCT: this share of the RTP packets a hold keeps
+        // back is dropped instead, as a modem's queue that is full drops what comes (a friend's
+        // 250 ms holds came with 0.1-0.3% of the video lost, 2026-12-11).
+        let hold_drop = std::env::var("STREAMER_DEBUG_NET_HOLD_DROP").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
         loop {
             let Ok(n) = self.host_side.recv(&mut buf) else { continue };
             if blacked_out(started, &dark) {
@@ -310,6 +314,15 @@ impl LossRelay {
             if !hs.is_empty() {
                 let mut q = self.held_h2v.lock().unwrap();
                 if held_now(started, &hs, false) {
+                    if hold_drop > 0.0 && is_rtp(&buf[..n]) {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        if ((rng % 100_000) as f64) < hold_drop * 1000.0 {
+                            self.dropped.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                    }
                     q.push_back(buf[..n].to_vec());
                     continue;
                 }
