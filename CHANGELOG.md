@@ -2,6 +2,10 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.5.0-beta.3
+
+- **Lost video is sent again between two 0.5 apps.** Video packets lost on the way (a full router queue during a network hold) were never resent over the pair's connection: the picture broke until the next key frame. They are now resent, as on a stream's own connection. Both the streamer and the viewer need this version.
+
 ## 0.5.0-beta.2
 
 - **Streams freeze less on a network that holds packets back now and then** (Wi-Fi, a busy upload). The sound's reserve was refilled only after it ran out, and each hold ate a little of it, so after a few holds of ~250 ms the stream froze although the reserve said 260 ms. It now covers the longest hold seen (plus 40 ms), and when holds have eaten into it, the sound plays 5 % slower (the pitch kept, not heard) until it is full again; the picture waits with it.
