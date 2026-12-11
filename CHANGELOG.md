@@ -2,6 +2,21 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.5.0-beta.1
+
+A test build of 0.5. It talks to 0.4 too; the new protection works between people who both have 0.5.
+
+- **Safer chat, files, voice and stream.** Chat and files are sealed with a post-quantum key exchange (X25519 + ML-KEM-768) and signed keys (ML-DSA-65 beside Ed25519). Each connection checks the other side's certificate; between people on 0.5, voice and stream start only after the other side has proved who they are on that very connection, so a server in between gets nothing.
+- **A name keeps its key in a room.** If someone shows up under a name already known there (or one that only looks the same) with another key, a red bar says so, and their voice and stream wait until you press **Trust**.
+- **Files never come by themselves until you allow it:** pictures up to 5 MB from a person or in a room you allowed; "Never from …" beats any "Always". Settings, Files lists what you allowed. Downloaded files are marked as from the internet; names that could fool you are cleaned.
+- **Direct connection from a person's menu** or their private chat, and the same person keeps the same private chat on every server.
+- **Player** for sound and video files you received, with fullscreen.
+- **Chat only** tab while watching: the chat on the whole middle, the stream keeps playing behind a bar.
+- **Stream volume up to 200 %.** A **longer delay** mode (up to 1 s) is offered after frequent freezes, in fullscreen too.
+- **Change your name** from the panel at the bottom. **Move your chat profile** to another PC (Settings, General, Profile).
+- The video window no longer shows as a second window on the taskbar.
+- GStreamer 1.28.9.
+
 ## 0.4.1
 
 A fix for voices that crackle on some PCs. Works with everyone on 0.4.0 and 0.3.
