@@ -306,6 +306,9 @@ impl LossRelay {
         // back is dropped instead, as a modem's queue that is full drops what comes (a friend's
         // 250 ms holds came with 0.1-0.3% of the video lost, 2026-12-11).
         let hold_drop = std::env::var("STREAMER_DEBUG_NET_HOLD_DROP").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+        // STREAMER_DEBUG_NET_HOLD_DROP_PT=N[,M]: only packets of these payload types (whose loss
+        // does what).
+        let drop_pts: Vec<u8> = std::env::var("STREAMER_DEBUG_NET_HOLD_DROP_PT").unwrap_or_default().split(',').filter_map(|p| p.trim().parse().ok()).collect();
         loop {
             let Ok(n) = self.host_side.recv(&mut buf) else { continue };
             if blacked_out(started, &dark) {
@@ -314,7 +317,7 @@ impl LossRelay {
             if !hs.is_empty() {
                 let mut q = self.held_h2v.lock().unwrap();
                 if held_now(started, &hs, false) {
-                    if hold_drop > 0.0 && is_rtp(&buf[..n]) {
+                    if hold_drop > 0.0 && is_rtp(&buf[..n]) && (drop_pts.is_empty() || drop_pts.contains(&(buf[1] & 0x7f))) {
                         rng ^= rng << 13;
                         rng ^= rng >> 7;
                         rng ^= rng << 17;

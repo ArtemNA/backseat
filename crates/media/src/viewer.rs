@@ -395,9 +395,6 @@ impl Viewer {
                 smooth: Mutex::default(),
                 adopt: Box::new(move |jb: &gst::Element| {
                     jb.set_property("latency", latency);
-                    // NACK, as the stream's own connection has (webrtcbin sets it there from the
-                    // transceiver; in the bundle it cannot tell this source's transceiver).
-                    jb.set_property("do-retransmission", true);
                     adopt_jitterbuffer(jb, &transit, &jbs, (lag.clone(), ask.clone()), true)
                 }),
                 probes: Mutex::default(),
@@ -940,6 +937,32 @@ struct LinkIn {
     video_jbs: Arc<Mutex<Vec<gst::Element>>>,
 }
 
+/// Tests (STREAMER_DEBUG_SOUND_GAPS): logs each gap of 80 ms or more between buffers on `pad`,
+/// with the time since the process started and the RTP sequence numbers around it.
+fn gap_probe(pad: &gst::Pad, label: &'static str) {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let t0 = *T0.get_or_init(Instant::now);
+    let last = Mutex::new(None::<(Instant, Option<u16>)>);
+    pad.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+        if let Some(ev) = info.event() {
+            if ev.structure().is_some_and(|s| s.name() == "GstRTPPacketLost") {
+                eprintln!("sound gaps: {label}: at {} ms a packet lost: {:?}", t0.elapsed().as_millis(), ev.structure().map(|s| s.to_string()));
+            }
+            return gst::PadProbeReturn::Ok;
+        }
+        let Some(b) = info.buffer() else { return gst::PadProbeReturn::Ok };
+        let seq = gst_rtp::RTPBuffer::from_buffer_readable(b).ok().map(|r| r.seq());
+        let now = Instant::now();
+        if let Some((t, s)) = last.lock().unwrap().replace((now, seq)) {
+            let gap = now.duration_since(t).as_millis();
+            if gap >= 80 {
+                eprintln!("sound gaps: {label}: at {} ms nothing for {gap} ms (seq {s:?} then {seq:?})", t0.elapsed().as_millis());
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
 /// STREAMER_DEBUG_LINK_SOUND_BY_ARRIVAL: the stream sound timed by arrival, as before (tests).
 fn sound_by_arrival() -> bool {
     std::env::var_os("STREAMER_DEBUG_LINK_SOUND_BY_ARRIVAL").is_some()
@@ -959,8 +982,34 @@ impl crate::link::Receiver for LinkIn {
         if route == crate::link::Route::Sound {
             crate::platform::pro_audio_pad(&jb.static_pad("src").unwrap(), "stream sound jitter buffer");
         }
+        // NACK for the video, as the stream's own connection has it (webrtcbin sets it there from
+        // the transceiver; in the bundle it cannot tell this source's transceiver). Not for the
+        // sound: nothing resends it (no RTX for it in the description; RED rebuilds a lost
+        // packet), so a request would only be waited for.
+        jb.set_property("do-retransmission", route == crate::link::Route::Video);
+        if route == crate::link::Route::Sound && std::env::var_os("STREAMER_DEBUG_SOUND_GAPS").is_some() {
+            gap_probe(&jb.static_pad("sink").unwrap(), "jitter buffer in");
+            gap_probe(&jb.static_pad("src").unwrap(), "jitter buffer out");
+        }
         if let Some(p) = (self.adopt)(jb) {
             self.probes.lock().unwrap().push(p);
+        }
+        // The sound's jitter buffer keeps no clock of its own ("none": its times from the RTP
+        // times alone). Its times are not used here (`SoundTimes` gives the sound its own, and
+        // nothing after it waits for them), but in "slave" mode, the connection's default, a
+        // packet lost among those a network hold let through at once was waited for 150-190 ms
+        // (its 40 ms counted from where its clock put that packet), and all the sound behind it
+        // with it: the queue before the speakers ran dry and ~400 ms were cut after (a friend's
+        // stream, 2026-12-11; with "none" the sound stopped only as long as the holds).
+        // STREAMER_DEBUG_LINK_SOUND_SLAVE: "slave" as before (the spoiled variant).
+        // STREAMER_DEBUG_SOUND_JB_PROPS: other settings for it (experiments).
+        if route == crate::link::Route::Sound {
+            if std::env::var_os("STREAMER_DEBUG_LINK_SOUND_SLAVE").is_none() {
+                jb.set_property_from_str("mode", "none");
+            }
+            if let Ok(props) = std::env::var("STREAMER_DEBUG_SOUND_JB_PROPS") {
+                apply_props(jb.upcast_ref(), &props);
+            }
         }
         if route == crate::link::Route::Video {
             let mut v = self.video_jbs.lock().unwrap();
@@ -1028,6 +1077,9 @@ impl crate::link::Receiver for LinkIn {
                     }
                     gst::PadProbeReturn::Ok
                 });
+                if route == crate::link::Route::Sound && std::env::var_os("STREAMER_DEBUG_SOUND_GAPS").is_some() {
+                    gap_probe(&src.static_pad("src").unwrap(), "into the viewer");
+                }
                 (self.pad_added)(&src.static_pad("src").unwrap(), Some(caps));
                 // Playing whatever the pipeline is in: the branch just added waits in PAUSED for
                 // its first buffer, which a live source in PAUSED never gives (synced to the
