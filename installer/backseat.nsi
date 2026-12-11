@@ -26,8 +26,8 @@ VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "FileDescription" "${NAME} installer"
 VIAddVersionKey "LegalCopyright" ""
 
-!define MUI_ICON "..\crates\app\icons\icon.ico"
-!define MUI_UNICON "..\crates\app\icons\icon.ico"
+!define MUI_ICON "..\crates\app-gpui\icons\icon.ico"
+!define MUI_UNICON "..\crates\app-gpui\icons\icon.ico"
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\backseat.exe"
 !insertmacro MUI_PAGE_DIRECTORY
