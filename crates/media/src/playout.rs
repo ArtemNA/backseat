@@ -82,6 +82,11 @@ fn hard_ms() -> u64 {
 
 /// Sound that stopped coming for longer than this was held on the way (pieces are 10-20 ms).
 const HOLD_MS: u64 = 40;
+/// Kept over the longest hold seen (`Reserve::target`): the queue runs that much under the wait
+/// kept between holds.
+const RESERVE_MARGIN_MS: u64 = 40;
+/// Under the wait kept by more than this, the sound plays slower to fill it (see `lengthen`).
+const SLOWER_UNDER_MS: u64 = 20;
 /// Sound that stopped for longer than this was not held but lost (see `Reserve::note_gap`).
 const OUTAGE_MS: u64 = 1000;
 /// How long a hold is remembered: 10 minutes since 2026-12-09 (was 2; the user's day of a
@@ -120,9 +125,9 @@ fn over_ms() -> u64 {
 /// sound up to 0.44 s late for seconds.
 const AFTER_GAP: Duration = Duration::from_secs(1);
 
-/// The wait to keep in hand, from the holds seen on the way (as the voice's cushion): the
-/// second longest of the last `RESERVE_WINDOW` (one odd hold does not raise it; two do) and
-/// 20 ms, between the configured target and `RESERVE_CAP_MS`.
+/// The wait to keep in hand, from the holds seen on the way (as the voice's cushion): once the
+/// last `RESERVE_WINDOW` has two holds or more (one odd hold does not raise it), the longest of
+/// them and `RESERVE_MARGIN_MS`, between the configured target and `RESERVE_CAP_MS`.
 #[derive(Debug, Default)]
 pub struct Reserve {
     holds: std::collections::VecDeque<(std::time::Instant, u64)>,
@@ -144,7 +149,17 @@ impl Reserve {
         }
         let mut v: Vec<u64> = self.holds.iter().map(|h| h.1).collect();
         v.sort_unstable_by(|a, b| b.cmp(a));
-        v.get(1).map_or(base, |h| (h + 20).clamp(base, reserve_cap().max(base)))
+        // One odd hold does not raise it; once there are two, the longest of them is covered,
+        // with 40 ms for the queue running under the wait kept (it sits 10-20 ms under it): the
+        // second longest plus 20 ms let a friend's holds of 230-252 ms run the queue dry with
+        // 256 ms kept (2026-12-11). STREAMER_DEBUG_RESERVE_SECOND: as before (the spoiled variant).
+        if std::env::var_os("STREAMER_DEBUG_RESERVE_SECOND").is_some() {
+            return v.get(1).map_or(base, |h| (h + 20).clamp(base, reserve_cap().max(base)));
+        }
+        if v.len() < 2 {
+            return base;
+        }
+        (v[0] + RESERVE_MARGIN_MS).clamp(base, reserve_cap().max(base))
     }
 }
 
@@ -188,6 +203,48 @@ pub fn shorten(data: &[u8], channels: usize, remove: usize) -> Option<Vec<u8>> {
         }
     }
     out.extend_from_slice(&data[(k + remove + overlap) * channels * 2..]);
+    Some(out)
+}
+
+/// Plays a piece `add` frames longer, the pitch kept: the mirror of `shorten`. At the place where
+/// the sound and itself `add` frames later look most alike, the piece goes back `add` frames
+/// and plays that stretch again, joined over `2 * add` frames. Fills the wait back up to what is
+/// kept after holds ate into it (2026-12-11). None when the piece is too short.
+pub fn lengthen(data: &[u8], channels: usize, add: usize) -> Option<Vec<u8>> {
+    let frames = data.len() / 2 / channels;
+    let overlap = 2 * add;
+    if add == 0 || frames < add + 2 * overlap + 8 {
+        return None;
+    }
+    let at = |f: usize, c: usize| i16::from_le_bytes([data[(f * channels + c) * 2], data[(f * channels + c) * 2 + 1]]) as i32;
+    let (lo, hi) = (overlap, frames - add - overlap);
+    let mut best = (i64::MAX, lo);
+    for k in (lo..=hi).step_by(2) {
+        let mut d = 0i64;
+        for i in 0..overlap {
+            for c in 0..channels {
+                d += (at(k + i, c) - at(k + add + i, c)).unsigned_abs() as i64;
+            }
+            if d >= best.0 {
+                break;
+            }
+        }
+        if d < best.0 {
+            best = (d, k);
+        }
+    }
+    let k = best.1;
+    let mut out = Vec::with_capacity((frames + add) * channels * 2);
+    // Up to `k + add`, then from there back into the sound at `k` (it looks the same there).
+    out.extend_from_slice(&data[..(k + add) * channels * 2]);
+    for i in 0..overlap {
+        let w = (i as f32 + 0.5) / overlap as f32;
+        for c in 0..channels {
+            let v = at(k + add + i, c) as f32 * (1.0 - w) + at(k + i, c) as f32 * w;
+            out.extend_from_slice(&(v.round().clamp(-32768.0, 32767.0) as i16).to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&data[(k + overlap) * channels * 2..]);
     Some(out)
 }
 
@@ -362,12 +419,25 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
     // Over the period, logged: holds on the way (count, longest ms, over the cap, outages over a
     // second): whether the cap is enough.
     let holds = Arc::new(Mutex::new((0u32, 0u64, 0u32, 0u32)));
+    // How far the last piece let out was stamped ahead of the clock (ms), and the wait kept now:
+    // with STREAMER_DEBUG_PLAYOUT_HOLDS each hold logs the sound left in hand as it ends.
+    let ahead_now = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    // Microseconds of sound added by playing slower (filling the wait up to what is kept).
+    let slowed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let slowed_report = slowed.clone();
+    let keep_now = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let log_holds = std::env::var_os("STREAMER_DEBUG_PLAYOUT_HOLDS").is_some();
     {
+        let (ahead_in, keep_in, qh) = (ahead_now.clone(), keep_now.clone(), q.downgrade());
         let (r, h, last_in) = (reserve.clone(), holds.clone(), Mutex::new(None::<std::time::Instant>));
         q.static_pad("sink").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
             let now = std::time::Instant::now();
             if let Some(prev) = last_in.lock().unwrap().replace(now) {
                 let gap = now.duration_since(prev).as_millis() as u64;
+                if gap > HOLD_MS && log_holds {
+                    let level = qh.upgrade().map(|q| q.property::<u64>("current-level-time") / 1_000_000).unwrap_or(0);
+                    eprintln!("playout: hold {gap} ms ended: left in hand queue {level} ms + stamped ahead {} ms; keeping {} ms", ahead_in.load(std::sync::atomic::Ordering::Relaxed), keep_in.load(std::sync::atomic::Ordering::Relaxed));
+                }
                 if gap > HOLD_MS {
                     let mut h = h.lock().unwrap();
                     if gap > OUTAGE_MS {
@@ -427,6 +497,7 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
             .map(|q| (q.property::<u64>("current-level-time") / 1_000_000).min(q.property::<u32>("current-level-buffers") as u64 * piece))
             .unwrap_or(0);
         let keep = if fixed { target } else { reserve.lock().unwrap().target(target, std::time::Instant::now()) };
+        keep_now.store(keep, std::sync::atomic::Ordering::Relaxed);
         let after_gap = !loose() && last_gap.lock().unwrap().is_some_and(|t| t.elapsed() < AFTER_GAP);
         let smoothed = {
             let mut s = smooth.lock().unwrap();
@@ -489,6 +560,29 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
         if cut && !faster {
             j.1 = true;
             return gst::PadProbeReturn::Drop;
+        }
+        // Under the wait kept by more than `SLOWER_UNDER_MS` (holds ate into it: the queue had
+        // 79 ms left of 301 kept after a dozen of them, 2026-12-11), played 5 % slower, the pitch
+        // kept, until it is back: filled as the surplus is played out, not only by running dry.
+        // STREAMER_DEBUG_STREAM_NO_SLOWER: as before (the spoiled variant).
+        let in_hand = level as i64 + ahead_now.load(std::sync::atomic::Ordering::Relaxed).max(0);
+        let slower = !cut && s16 && !fixed && !loose() && keep > target && in_hand + (SLOWER_UNDER_MS as i64) < keep as i64 && std::env::var_os("STREAMER_DEBUG_STREAM_NO_SLOWER").is_none();
+        if slower {
+            let frames = b.size() as u64 / 2 / channels as u64;
+            let add = (frames * 5 / 100) as usize;
+            let longer = b.map_readable().ok().and_then(|m| lengthen(m.as_slice(), channels, add));
+            if let Some(v) = longer {
+                let (pts, flags) = (b.pts(), b.flags());
+                let mut nb = gst::Buffer::from_mut_slice(v);
+                {
+                    let nb = nb.get_mut().unwrap();
+                    nb.set_pts(pts);
+                    nb.set_flags(flags);
+                    nb.set_duration(gst::ClockTime::from_nseconds((frames + add as u64) * 1_000_000_000 / rate));
+                }
+                *b = nb;
+                slowed.fetch_add(add as u64 * 1_000_000 / rate, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         if faster {
             let frames = b.size() as u64 / 2 / channels as u64;
@@ -571,6 +665,7 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
         {
             let mut m = m2.lock().unwrap();
             m.5 = m.5.max((pts.nseconds() as i64 - now.nseconds() as i64) / 1_000_000);
+            ahead_now.store((pts.nseconds() as i64 - now.nseconds() as i64) / 1_000_000, std::sync::atomic::Ordering::Relaxed);
         }
         b.set_pts(pts);
         b.set_dts(gst::ClockTime::NONE);
@@ -603,13 +698,14 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
             let (hn, hmax, hover, hout) = std::mem::take(&mut *holds.lock().unwrap());
             if m.0 != u64::MAX {
                 eprintln!(
-                    "viewer: stream sound waited {}..{} ms (mean {}) before the speakers over the last {period} s, {} cuts ({} ms of sound), {} ms caught up by playing faster, stamps ahead of the clock by up to {} ms, ran dry {runs_dry} times, keeps {keep} ms; holds on the way {hn} (longest {hmax} ms, {hover} over the cap), outages over a second {hout}",
+                    "viewer: stream sound waited {}..{} ms (mean {}) before the speakers over the last {period} s, {} cuts ({} ms of sound), {} ms caught up by playing faster, {} ms filled by playing slower, stamps ahead of the clock by up to {} ms, ran dry {runs_dry} times, keeps {keep} ms; holds on the way {hn} (longest {hmax} ms, {hover} over the cap), outages over a second {hout}",
                     if m.0 == u64::MAX { 0 } else { m.0 },
                     m.1,
                     sum / n.max(1),
                     m.2,
                     m.3,
                     m.6 / 1000,
+                    slowed_report.swap(0, std::sync::atomic::Ordering::Relaxed) / 1000,
                     m.5
                 );
             }
@@ -649,8 +745,22 @@ mod tests {
         assert!(shorten(&d[..40 * 4], 2, 24).is_none(), "too short to take from");
     }
 
-    /// One hold does not raise the wait kept; two do (the second longest + 20 ms, at most the
-    /// cap); they are forgotten after the window.
+    /// 5 % onto a 10 ms stereo piece: 24 frames longer, and no step in it bigger than the sine's
+    /// own (a join at a matching place, not a click).
+    #[test]
+    fn lengthen_keeps_the_wave_smooth() {
+        let d = sine(480, 2);
+        let out = lengthen(&d, 2, 24).unwrap();
+        assert_eq!(out.len(), (480 + 24) * 2 * 2);
+        let step = |v: &[i32]| v.chunks_exact(2).map(|f| f[0]).collect::<Vec<_>>().windows(2).map(|w| (w[1] - w[0]).abs()).max().unwrap();
+        let (a, b) = (step(&samples(&d)), step(&samples(&out)));
+        assert!(b as f32 <= a as f32 * 1.2, "steps {a} -> {b}");
+        assert!(lengthen(&d[..40 * 4], 2, 24).is_none(), "too short to add to");
+    }
+
+    /// One hold does not raise the wait kept; two do (the longest + 40 ms, at most the cap: the
+    /// second longest let 252 ms holds among 230 ms ones run the queue dry, 2026-12-11; spoiled
+    /// with STREAMER_DEBUG_RESERVE_SECOND); they are forgotten after the window.
     #[test]
     fn reserve_follows_holds() {
         let t = Instant::now();
@@ -660,9 +770,11 @@ mod tests {
         r.note_gap(150, t);
         assert_eq!(r.target(20, t), 20, "one hold: not yet");
         r.note_gap(120, t + Duration::from_secs(10));
-        assert_eq!(r.target(20, t + Duration::from_secs(10)), 140);
+        assert_eq!(r.target(20, t + Duration::from_secs(10)), 190, "the longest: 150");
+        r.note_gap(252, t + Duration::from_secs(15));
+        assert_eq!(r.target(20, t + Duration::from_secs(15)), 292, "a longer one among them is covered");
         r.note_gap(400, t + Duration::from_secs(20));
-        assert_eq!(r.target(20, t + Duration::from_secs(20)), 170, "second longest: 150");
+        assert_eq!(r.target(20, t + Duration::from_secs(20)), 400, "the cap");
         r.note_gap(390, t + Duration::from_secs(21));
         assert_eq!(r.target(20, t + Duration::from_secs(21)), 400, "the cap");
         r.note_gap(5000, t + Duration::from_secs(150));
