@@ -2,6 +2,11 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.5.0-beta.4
+
+- **Stream sound no longer runs dry after a network hold.** When a sound packet was lost among those a hold let through at once, the pair's connection waited 150-190 ms for it and held all the sound behind it: the sound ran out and ~0.25-0.4 s were cut. It now goes on at once (the viewer needs this version).
+- **Updates when GitHub refuses the check.** GitHub's API allows 60 checks an hour per address, which many people may share (403); the app then reads the releases feed instead.
+
 ## 0.5.0-beta.3
 
 - **Lost video is sent again between two 0.5 apps.** Video packets lost on the way (a full router queue during a network hold) were never resent over the pair's connection: the picture broke until the next key frame. They are now resent, as on a stream's own connection. Both the streamer and the viewer need this version.
