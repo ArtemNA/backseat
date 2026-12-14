@@ -200,13 +200,27 @@ const BUSY_WAIT: Duration = Duration::from_secs(3);
 /// characters Windows refuses, not a reserved device name, not too long.
 pub fn safe_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("");
-    let s: String = base.chars().filter(|c| !c.is_control() && !"<>:\"|?*".contains(*c)).collect();
-    let mut s = s.trim().trim_end_matches(['.', ' ']).to_string();
+    // Text-direction marks go too: "photo\u{202E}gpj.exe" shows as "photoexe.jpg" (0.5).
+    // STREAMER_DEBUG_KEEP_BIDI: kept (the spoiled variant).
+    let keep_bidi = std::env::var_os("STREAMER_DEBUG_KEEP_BIDI").is_some();
+    let s: String = base.chars().filter(|c| !c.is_control() && !"<>:\"|?*".contains(*c) && (keep_bidi || !is_bidi(*c)) && !is_invisible(*c) && !is_ignorable(*c)).collect();
+    // Runs of spaces (any kind) as one: "invoice.pdf" and 200 spaces before ".exe" hid the
+    // real ending past the card's edge (round 1 of the 0.5 review).
+    let mut one = String::with_capacity(s.len());
+    for c in s.chars() {
+        let c = if c.is_whitespace() { ' ' } else { c };
+        if !(c == ' ' && one.ends_with(' ')) {
+            one.push(c);
+        }
+    }
+    let mut s = one.trim().trim_end_matches(['.', ' ']).to_string();
     if s.is_empty() || s.chars().all(|c| c == '.') {
         s = "file".into();
     }
     let stem = s.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
-    let reserved = ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str()) || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit());
+    // Superscript digits count too (COM¹, LPT³), and the console's own names.
+    let num = |rest: &str| rest.chars().count() == 1 && rest.chars().all(|c| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³'));
+    let reserved = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str()) || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT")).is_some_and(num);
     if reserved {
         s = format!("_{s}");
     }
@@ -215,9 +229,454 @@ pub fn safe_name(name: &str) -> String {
             Some((a, b)) if b.chars().count() <= 10 => (a.to_string(), format!(".{b}")),
             _ => (s.clone(), String::new()),
         };
-        s = stem.chars().take(120 - ext.chars().count()).collect::<String>() + &ext;
+        s = stem.chars().take(120 - ext.chars().count()).collect::<String>().trim_end_matches(['.', ' ']).to_string() + &ext;
+        s = s.trim_end_matches(['.', ' ']).to_string();
     }
     s
+}
+
+/// A member's name as shown: at most `MAX_NAME` characters, no control, invisible or
+/// text-direction ones, runs of spaces as one (`protocol::clean_name`).
+pub fn shown_name(name: &str) -> String {
+    protocol::clean_name(name, crate::model::MAX_NAME)
+}
+
+/// A member's name as compared for the keys known with it: as shown, in lower case, letters
+/// that look like Latin ones taken as those ("Bоb" with a Cyrillic "о" is "bob"): two names
+/// that read the same are one (round 7 of the 0.5 review).
+pub fn name_key(name: &str) -> String {
+    let mark = |c: &char| matches!(c, '\u{0300}'..='\u{036F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}' | '\u{FE20}'..='\u{FE2F}');
+    // Unicode's confusable skeleton (UTS #39: what each character looks like) before and after
+    // lower case (rounds 13-14), then our
+    // own folds (case, I/l/1, O/0, marks) on top (round 9 of the review, the user's call).
+    // STREAMER_DEBUG_NO_SKELETON: our folds alone (the spoiled variant).
+    let shown = shown_name(name);
+    let base: String = if std::env::var_os("STREAMER_DEBUG_NO_SKELETON").is_some() {
+        shown
+    } else {
+        // Both ways round, so neither a capital ("К" is "K" only before lower case) nor a small
+        // letter ("m" is "rn" only after it) slips through (rounds 13-14 of the review).
+        let first: String = unicode_security::skeleton(&shown).collect();
+        unicode_security::skeleton(&first.to_lowercase()).collect()
+    };
+    base.chars()
+        .map(|c| {
+            let n = c as u32;
+            match n {
+                // Full-width forms: the ASCII ones.
+                0xFF01..=0xFF5E => char::from_u32(n - 0xFEE0).unwrap_or(c),
+                // Mathematical letters and digits (bold, italic, script...): the plain ones.
+                0x1D400..=0x1D6A3 => {
+                    let i = (n - 0x1D400) % 52;
+                    char::from_u32(if i < 26 { 'A' as u32 + i } else { 'a' as u32 + i - 26 }).unwrap_or(c)
+                }
+                0x1D7CE..=0x1D7FF => char::from_u32('0' as u32 + (n - 0x1D7CE) % 10).unwrap_or(c),
+                _ => c,
+            }
+        })
+        .flat_map(char::to_lowercase)
+        // Accents and other marks on a letter go, written apart or in one ("Zoë" is "zoe"
+        // either way: round 9), after lower case ("İ" gives "i" and a mark).
+        .filter(|c| !mark(c))
+        .flat_map(|c| -> Vec<char> {
+            match c {
+                // Ligatures: their letters.
+                'ﬀ' => vec!['f', 'f'],
+                'ﬁ' => vec!['f', 'l'],
+                'ﬂ' => vec!['f', 'l'],
+                'ﬃ' => vec!['f', 'f', 'l'],
+                'ﬄ' => vec!['f', 'f', 'l'],
+                'ﬅ' | 'ﬆ' => vec!['s', 't'],
+                c => vec![fold(c)],
+            }
+        })
+        .collect::<String>()
+        // "rn" reads as "m" (the skeleton's "m" is "rn"; a look-alike folded to "m" is "m"): one
+        // form for both (round 13).
+        .replace("rn", "m")
+}
+
+/// One letter as compared (`name_key`): one that looks like a Latin one (Cyrillic, Greek,
+/// Cherokee, Armenian, small capitals, Roman numerals, letterlike symbols, accented letters),
+/// as that one; "I", "l" and "1" alike, "O" and "0" alike.
+fn fold(c: char) -> char {
+    match c {
+        'а' | 'α' | 'ɑ' | 'ᴀ' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'ạ' | 'ꭺ' => 'a',
+        'в' | 'β' | 'ʙ' | 'ℬ' | 'ꮟ' | 'ᏼ' | 'ꮴ' | 'ß' | 'ƅ' => 'b',
+        'с' | 'ϲ' | 'ᴄ' | 'ⅽ' | 'ç' | 'ć' | 'č' | 'ℂ' | 'ꮯ' => 'c',
+        'ԁ' | 'ᴅ' | 'ⅾ' | 'ď' | 'đ' | 'ꭰ' => 'd',
+        'е' | 'ё' | 'ε' | 'ᴇ' | 'ꞓ' | 'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ė' | 'ę' | 'ě' | 'ℯ' | 'ℰ' | 'ꭼ' => 'e',
+        'ℱ' | 'ꜰ' => 'f',
+        'ɡ' | 'ɢ' | 'ğ' | 'ℊ' => 'g',
+        'һ' | 'н' | 'η' | 'ʜ' | 'հ' | 'ℎ' | 'ℋ' | 'ℌ' | 'ℍ' | 'ꮋ' => 'h',
+        // "I" and "l" read alike in many fonts: one letter ("BiII" is "bill").
+        'і' | 'ї' | 'ι' | 'ı' | 'ӏ' | 'i' | 'l' | '|' | '1' | 'ɪ' | 'ʟ' | 'ⅰ' | 'ⅼ' | 'ì' | 'í' | 'î' | 'ï' | 'ī' | 'į' | 'ĺ' | 'ľ' | 'ł' | 'ℐ' | 'ℑ' | 'ℒ' | 'ℓ' | 'լ' => 'l',
+        'ј' | 'ᴊ' => 'j',
+        'к' | 'κ' | 'ᴋ' | 'ķ' | 'ĸ' => 'k',
+        'м' | 'ᴍ' | 'ⅿ' | 'ℳ' | 'ꮇ' | 'ʍ' => 'm',
+        'ո' | 'π' | 'ɴ' | 'ñ' | 'ń' | 'ň' | 'ℕ' => 'n',
+        'о' | 'ο' | 'օ' | '0' | 'ᴏ' | 'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ő' | 'ọ' | 'ℴ' => 'o',
+        'р' | 'ρ' | 'ᴘ' | 'ℙ' | 'ꮲ' => 'p',
+        'ԛ' | 'ℚ' => 'q',
+        'ʀ' | 'ŕ' | 'ř' | 'ℛ' | 'ℜ' | 'ℝ' | 'ꭱ' => 'r',
+        'ѕ' | 'ꜱ' | 'ś' | 'š' | 'ş' | 'ꮪ' => 's',
+        'т' | 'τ' | 'ᴛ' | 'ť' | 'ꭲ' => 't',
+        'ս' | 'υ' | 'μ' | 'ᴜ' | 'ù' | 'ú' | 'û' | 'ü' | 'ū' | 'ů' | 'ű' | 'ų' => 'u',
+        'ν' | 'ѵ' | 'ᴠ' | 'ⅴ' | 'ꮩ' => 'v',
+        'ԝ' | 'ᴡ' | 'ꮃ' | 'ω' => 'w',
+        'х' | 'χ' | 'ⅹ' => 'x',
+        'у' | 'γ' | 'ү' | 'ʏ' | 'ý' | 'ÿ' => 'y',
+        'ζ' | 'ᴢ' | 'ź' | 'ż' | 'ž' | 'ℤ' | 'ꮓ' => 'z',
+        c => c,
+    }
+}
+
+fn is_invisible(c: char) -> bool {
+    protocol::is_invisible(c)
+}
+
+fn is_ignorable(c: char) -> bool {
+    protocol::is_ignorable(c)
+}
+
+fn is_bidi(c: char) -> bool {
+    protocol::is_bidi(c)
+}
+
+/// Types that run something when opened (programs, scripts, shortcuts, installers, Office
+/// files with macros, disk images that open as drives).
+const DANGEROUS: &[&str] = &[
+    "exe", "msi", "msp", "bat", "cmd", "com", "scr", "pif", "cpl", "msc", "dll", "sys", "ps1", "psm1", "psd1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "lnk", "url", "scf", "reg", "inf", "jar", "appx", "msix", "appinstaller", "application", "appref-ms", "gadget", "docm", "dotm", "xlsm", "xltm", "xlam", "pptm", "potm", "ppam", "sldm", "iso", "img", "vhd", "vhdx", "chm", "xll", "library-ms", "search-ms", "settingcontent-ms",
+    // Round 1 of the 0.5 review: more that run or leak on open.
+    "diagcab", "msu", "mst", "cab", "xbap", "website", "wsc", "sct", "ws", "ps1xml", "ps2", "ps2xml", "psc1", "psc2", "msh", "msh1", "msh2", "mshxml", "msh1xml", "msh2xml", "jnlp", "rdp", "theme", "themepack", "deskthemepack", "hlp", "mde", "accde", "adp", "py", "pyw", "pyz", "doc", "xls", "ppt", "dot", "xlt", "vb", "shs", "shb", "mad", "maf", "mag", "mam", "maq", "mar", "mas", "mat", "mau", "mav", "maw", "mda", "mdb", "mdt", "mdw", "mdz", "ins", "isp", "its", "crt", "der", "cer", "vsix", "xpi", "oxt", "msixbundle", "appxbundle", "wsb", "htm", "html", "xhtml", "mht", "mhtml", "svg", "svgz", "ade", "bas", "cnt", "fxp", "grp", "hpj", "mcf", "prf", "prg", "vsmacros", "vsw",
+];
+
+/// What the first bytes of a file say it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sniff {
+    Image,
+    /// A program (Windows' "MZ", ELF, Mach-O), a shortcut, a script with "#!".
+    Program,
+    Other,
+}
+
+/// What a file's first bytes say it is (16 bytes read).
+pub fn sniff(path: &Path) -> Sniff {
+    let mut b = [0u8; 16];
+    let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut b)).unwrap_or(0);
+    sniff_bytes(&b[..n])
+}
+
+pub fn sniff_bytes(b: &[u8]) -> Sniff {
+    let starts = |p: &[u8]| b.starts_with(p);
+    if starts(b"\x89PNG\r\n\x1a\n") || starts(b"\xff\xd8\xff") || starts(b"GIF87a") || starts(b"GIF89a") || starts(b"BM") || (starts(b"RIFF") && b.len() >= 12 && &b[8..12] == b"WEBP") {
+        return Sniff::Image;
+    }
+    if starts(b"MZ") || starts(b"\x7fELF") || starts(b"\xcf\xfa\xed\xfe") || starts(b"\xfe\xed\xfa\xcf") || starts(b"#!") || starts(b"L\x00\x00\x00\x01\x14\x02\x00") {
+        return Sniff::Program;
+    }
+    Sniff::Other
+}
+
+/// A sound or video file by its name: what the player offers to play.
+pub fn media_name(name: &str) -> Option<&'static str> {
+    let n = safe_name(name).to_ascii_lowercase();
+    match n.rsplit_once('.').map(|(_, e)| e).unwrap_or("") {
+        "mp4" | "m4v" | "mov" | "webm" | "mkv" => Some("video"),
+        "mp3" | "m4a" | "aac" | "ogg" | "oga" | "opus" | "wav" | "flac" => Some("audio"),
+        _ => None,
+    }
+}
+
+/// Whether what is inside is a sound or video container the player takes (MP4/MOV/M4A,
+/// Matroska/WebM, Ogg, MP3, WAV, FLAC, ADTS AAC) - never by the name alone: a program named
+/// "clip.mp4" is not played.
+pub fn media_inside(b: &[u8]) -> bool {
+    let at = |o: usize, p: &[u8]| b.len() >= o + p.len() && &b[o..o + p.len()] == p;
+    at(4, b"ftyp")
+        || at(0, b"\x1a\x45\xdf\xa3")
+        || at(0, b"OggS")
+        || at(0, b"ID3")
+        || (b.len() >= 2 && b[0] == 0xff && (b[1] & 0xe0) == 0xe0)
+        || (at(0, b"RIFF") && at(8, b"WAVE"))
+        || at(0, b"fLaC")
+}
+
+/// `media_inside` for a file here (its first 16 bytes).
+pub fn media_file(path: &Path) -> bool {
+    let mut b = [0u8; 16];
+    let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut b)).unwrap_or(0);
+    media_inside(&b[..n])
+}
+
+/// How safe a file from someone else looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Assessment {
+    /// It can run something (by its type, or by what is inside).
+    pub dangerous: bool,
+    /// Its name says a picture, but inside it is not one.
+    pub mismatch: bool,
+}
+
+/// The most frames an animation may have (each is a picture of its own in GPUI, also when
+/// tiny: 1x1 GIFs of a million frames fit in 16 MB; round 4 of the 0.5 review).
+pub const MAX_FRAMES: u64 = 2000;
+
+/// "gif" or "webp" by a file's first bytes.
+pub fn sniff_kind(path: &Path) -> Option<&'static str> {
+    use std::io::Read;
+    let mut b = [0u8; 12];
+    std::fs::File::open(path).ok()?.read_exact(&mut b).ok()?;
+    if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if b.starts_with(b"RIFF") && &b[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+/// How many frames an animated GIF or WebP has, by walking its blocks (nothing is decoded);
+/// 1 for a still one, None when it is neither or cut short. GPUI decodes every frame of one
+/// to a full-size picture: a 5 MB GIF of 100000 one-pixel frames would fill the memory (round 1
+/// of the 0.5 review).
+pub fn animation_frames(path: &Path) -> Option<u64> {
+    use std::io::{BufReader, Read, Seek, SeekFrom};
+    let mut r = BufReader::new(std::fs::File::open(path).ok()?);
+    let mut head = [0u8; 12];
+    r.read_exact(&mut head).ok()?;
+    let byte = |r: &mut BufReader<std::fs::File>| -> Option<u8> {
+        let mut b = [0u8; 1];
+        r.read_exact(&mut b).ok().map(|_| b[0])
+    };
+    if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        // The screen descriptor: 7 bytes (6 in `head` after the signature), its colour table.
+        let (sw, sh) = (u16::from_le_bytes([head[6], head[7]]), u16::from_le_bytes([head[8], head[9]]));
+        r.seek(SeekFrom::Start(10)).ok()?;
+        let flags = byte(&mut r)?;
+        r.seek_relative(2).ok()?;
+        if flags & 0x80 != 0 {
+            r.seek_relative(3 * (1i64 << ((flags & 7) + 1))).ok()?;
+        }
+        let skip_blocks = |r: &mut BufReader<std::fs::File>| -> Option<()> {
+            loop {
+                let mut n = [0u8; 1];
+                r.read_exact(&mut n).ok()?;
+                if n[0] == 0 {
+                    return Some(());
+                }
+                r.seek_relative(n[0] as i64).ok()?;
+            }
+        };
+        let mut frames = 0u64;
+        loop {
+            match byte(&mut r) {
+                Some(0x21) => {
+                    // Only the extensions GIF has: another one stops a decoder that then
+                    // tries it again for ever (round 2 of the 0.5 review).
+                    let label = byte(&mut r)?;
+                    if !matches!(label, 0x01 | 0xF9 | 0xFE | 0xFF) {
+                        return None;
+                    }
+                    // A graphic control block is 4 bytes and ends there (another size stops
+                    // the decoder the same way: round 3).
+                    if label == 0xF9 {
+                        let mut g = [0u8; 6];
+                        r.read_exact(&mut g).ok()?;
+                        if g[0] != 4 || g[5] != 0 {
+                            return None;
+                        }
+                        continue;
+                    }
+                    skip_blocks(&mut r)?;
+                }
+                Some(0x2C) => {
+                    let mut d = [0u8; 9];
+                    r.read_exact(&mut d).ok()?;
+                    // Within the screen: a frame bigger than it is allocated whole by the
+                    // decoder (65535x65535 in a 1x1 picture: 17 GB, round 3).
+                    let (x, y, fw, fh) = (u16::from_le_bytes([d[0], d[1]]) as u32, u16::from_le_bytes([d[2], d[3]]) as u32, u16::from_le_bytes([d[4], d[5]]) as u32, u16::from_le_bytes([d[6], d[7]]) as u32);
+                    if x + fw > sw as u32 || y + fh > sh as u32 {
+                        return None;
+                    }
+                    if d[8] & 0x80 != 0 {
+                        r.seek_relative(3 * (1i64 << ((d[8] & 7) + 1))).ok()?;
+                    }
+                    // The LZW code size a decoder takes (1 to 11; others stop it for ever).
+                    if !(1..=11).contains(&byte(&mut r)?) {
+                        return None;
+                    }
+                    skip_blocks(&mut r)?;
+                    frames += 1;
+                    if frames > MAX_FRAMES {
+                        return None;
+                    }
+                }
+                // Its end: only a whole file counts; anything else is not shown as a picture.
+                Some(0x3B) => return (frames > 0).then_some(frames),
+                _ => return None,
+            }
+        }
+    }
+    if head.starts_with(b"RIFF") && &head[8..12] == b"WEBP" {
+        // Each picture's own size (its VP8 or VP8L header) must be the canvas's, or its
+        // animation frame's: a 1x1 canvas over a 16383x16383 picture was decoded whole by GPUI
+        // (about 400 MB) before it was refused (round 4 of the 0.5 review).
+        fn u24(b: &[u8]) -> u32 {
+            b[0] as u32 | (b[1] as u32) << 8 | (b[2] as u32) << 16
+        }
+        // A bitstream chunk's size: VP8 (lossy) or VP8L (lossless).
+        fn dims(kind: &[u8], p: &[u8]) -> Option<(u32, u32)> {
+            match kind {
+                b"VP8 " if p.len() >= 10 && p[3..6] == [0x9d, 0x01, 0x2a] => Some((u16::from_le_bytes([p[6], p[7]]) as u32 & 0x3fff, u16::from_le_bytes([p[8], p[9]]) as u32 & 0x3fff)),
+                b"VP8L" if p.len() >= 5 && p[0] == 0x2f => {
+                    let b = u32::from_le_bytes([p[1], p[2], p[3], p[4]]);
+                    Some(((b & 0x3fff) + 1, ((b >> 14) & 0x3fff) + 1))
+                }
+                _ => None,
+            }
+        }
+        let chunk = |r: &mut BufReader<std::fs::File>| -> Option<([u8; 4], u32)> {
+            let mut c = [0u8; 8];
+            r.read_exact(&mut c).ok()?;
+            Some(([c[0], c[1], c[2], c[3]], u32::from_le_bytes([c[4], c[5], c[6], c[7]])))
+        };
+        let mut canvas: Option<(u32, u32)> = None;
+        let mut frames = 0u64;
+        let mut first = true;
+        while let Some((kind, size)) = chunk(&mut r) {
+            // VP8X first and only once: a decoder takes the first one's canvas (a second one
+            // here let a 16383x16383 picture pass for a 1x1 canvas, round 5 of the review).
+            if &kind == b"VP8X" && (!first || canvas.is_some()) {
+                return None;
+            }
+            first = false;
+            let padded = size as i64 + (size & 1) as i64;
+            match &kind {
+                b"VP8X" => {
+                    let mut p = [0u8; 10];
+                    r.read_exact(&mut p).ok()?;
+                    canvas = Some((u24(&p[4..7]) + 1, u24(&p[7..10]) + 1));
+                    r.seek_relative(padded - 10).ok()?;
+                }
+                // A lossless picture is no picture of ours to show: its decoder allocates by its
+                // Huffman groups, up to about 1.3 GB for a 1x1 one (round 6 of the review).
+                b"VP8L" if std::env::var_os("STREAMER_DEBUG_PICTURE_ANY").is_none() => return None,
+                b"ALPH" => {
+                    let mut b = [0u8; 1];
+                    r.read_exact(&mut b).ok()?;
+                    // Its alpha compressed losslessly: the same decoder.
+                    if b[0] & 3 == 1 && std::env::var_os("STREAMER_DEBUG_PICTURE_ANY").is_none() {
+                        return None;
+                    }
+                    r.seek_relative(padded - 1).ok()?;
+                }
+                b"VP8 " | b"VP8L" => {
+                    let mut p = [0u8; 10];
+                    let n = (size as usize).min(10);
+                    r.read_exact(&mut p[..n]).ok()?;
+                    let d = dims(&kind, &p[..n])?;
+                    if canvas.is_some_and(|c| c != d) {
+                        return None;
+                    }
+                    r.seek_relative(padded - n as i64).ok()?;
+                }
+                b"ANMF" => {
+                    frames += 1;
+                    let (cw, ch) = canvas?;
+                    if size < 16 {
+                        return None;
+                    }
+                    let mut h = [0u8; 16];
+                    r.read_exact(&mut h).ok()?;
+                    let (x, y, fw, fh) = (u24(&h[0..3]) * 2, u24(&h[3..6]) * 2, u24(&h[6..9]) + 1, u24(&h[9..12]) + 1);
+                    if x + fw > cw || y + fh > ch {
+                        return None;
+                    }
+                    // Its own chunks: the picture's size must be the frame's.
+                    let mut left = size as i64 - 16;
+                    while left >= 8 {
+                        let (k, sz) = chunk(&mut r)?;
+                        let pad = sz as i64 + (sz & 1) as i64;
+                        left -= 8 + pad;
+                        // Its chunks within it, or it is no picture of ours.
+                        if left < 0 {
+                            return None;
+                        }
+                        if &k == b"VP8L" && std::env::var_os("STREAMER_DEBUG_PICTURE_ANY").is_none() {
+                            return None;
+                        }
+                        if &k == b"ALPH" {
+                            let mut b = [0u8; 1];
+                            r.read_exact(&mut b).ok()?;
+                            if b[0] & 3 == 1 && std::env::var_os("STREAMER_DEBUG_PICTURE_ANY").is_none() {
+                                return None;
+                            }
+                            r.seek_relative(pad - 1).ok()?;
+                            continue;
+                        }
+                        if &k == b"VP8 " || &k == b"VP8L" {
+                            let mut p = [0u8; 10];
+                            let n = (sz as usize).min(10);
+                            r.read_exact(&mut p[..n]).ok()?;
+                            if dims(&k, &p[..n])? != (fw, fh) {
+                                return None;
+                            }
+                            r.seek_relative(pad - n as i64).ok()?;
+                        } else {
+                            r.seek_relative(pad).ok()?;
+                        }
+                    }
+                    r.seek_relative(left.max(0) + (size & 1) as i64).ok()?;
+                }
+                _ => r.seek_relative(padded).ok()?,
+            }
+            if frames > MAX_FRAMES {
+                return None;
+            }
+        }
+        return Some(frames.max(1));
+    }
+    None
+}
+
+/// Said for a file whose id came with two different files.
+pub const CLASH: &str = "two different files came with this id: not downloaded";
+
+/// Whether the name alone says it can run something.
+pub fn dangerous_name(name: &str) -> bool {
+    let n = safe_name(name).to_ascii_lowercase();
+    let ext = n.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    DANGEROUS.contains(&ext)
+}
+
+/// A file here: its name and what is inside (`path`).
+pub fn assess(name: &str, path: &Path) -> Assessment {
+    // STREAMER_DEBUG_NO_SNIFF: by the name only (the spoiled variant).
+    if std::env::var_os("STREAMER_DEBUG_NO_SNIFF").is_some() {
+        return Assessment { dangerous: dangerous_name(name), mismatch: false };
+    }
+    let inside = sniff(path);
+    let picture = mime_of(&safe_name(name)).starts_with("image/");
+    Assessment { dangerous: dangerous_name(name) || inside == Sniff::Program, mismatch: picture && inside != Sniff::Image }
+}
+
+/// Marks a downloaded file as from the internet (its Zone.Identifier stream, as browsers do):
+/// Windows, SmartScreen and Office then treat it so. STREAMER_DEBUG_NO_MOTW: not (spoiled).
+pub fn mark_from_internet(path: &Path) {
+    if std::env::var_os("STREAMER_DEBUG_NO_MOTW").is_some() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let mut ads = path.as_os_str().to_owned();
+        ads.push(":Zone.Identifier");
+        if let Err(e) = std::fs::write(std::path::PathBuf::from(ads), "[ZoneTransfer]\r\nZoneId=3\r\n") {
+            eprintln!("chat: the file not marked as from the internet: {e}");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
 }
 
 /// `dir\name`, or `dir\name (1).ext` and so on when taken.
@@ -328,11 +787,11 @@ impl Engine {
             }
         }
         for (p, xfer, rate) in tell {
-            (self.send)(p, &crate::engine::frame_frate(xfer, rate));
+            self.send_frame(p, &crate::engine::frame_frate(xfer, rate));
         }
     }
 
-    /// Tests only: files up to ytes go at full speed (instead of FULL_SPEED_UP_TO).
+    /// Tests only: files up to n bytes go at full speed (instead of FULL_SPEED_UP_TO).
     #[cfg(test)]
     fn set_full_speed_up_to(&self, bytes: u64) {
         self.files.full_up_to.store(bytes.saturating_add(1), Ordering::SeqCst);
@@ -383,15 +842,34 @@ impl Engine {
             return d.state.clone();
         }
         let local = self.read(|s| s.local(file_id)).ok().flatten();
+        if !local.as_ref().is_some_and(|l| l.mine) && self.id_clash(file_id) {
+            return FileState::Failed { why: CLASH.into() };
+        }
         match local {
             Some(l) if l.path.exists() => FileState::Done { path: l.path },
             _ => FileState::Remote,
         }
     }
 
+    /// Whose a file is: its first message's owner (a card of another owner's with this id is not
+    /// that file: it is never downloaded or shown as done for it, round 2 of the 0.5 review).
+    pub fn file_owner(&self, file_id: &str) -> Option<String> {
+        let m = self.read(|s| s.file_message(file_id)).ok().flatten()?;
+        m.files.into_iter().find(|f| f.file_id == file_id).map(|f| f.owner)
+    }
+
+    /// Its owner sent two different files under `file_id` (`ChatStore::file_clash`).
+    /// STREAMER_DEBUG_FILE_CLASH_OK: not looked at, as before (the spoiled variant).
+    fn id_clash(&self, file_id: &str) -> bool {
+        std::env::var_os("STREAMER_DEBUG_FILE_CLASH_OK").is_none() && self.read(|s| s.file_clash(file_id)).unwrap_or(true)
+    }
+
     /// Downloads a file (from where its part stopped, if there is one). Its owner offline:
     /// it waits and starts when they come.
     pub fn download(&self, file_id: &str) -> Result<(), String> {
+        if self.id_clash(file_id) {
+            return Err(CLASH.into());
+        }
         if matches!(self.file_state(file_id), FileState::Done { .. }) {
             return Ok(());
         }
@@ -491,10 +969,10 @@ impl Engine {
             (d.xfer, if std::env::var_os("STREAMER_DEBUG_CHAT_NO_RESUME").is_some() { 0 } else { d.received }, stop_old, d.asked)
         };
         if let Some((old, x)) = stop_old {
-            (self.send)(old, &crate::engine::frame_fstop(x));
+            self.send_frame(old, &crate::engine::frame_fstop(x));
         }
         eprintln!("chat: asking for file {} from byte {offset}{}", &file_id[..8.min(file_id.len())], if rate > 0 { format!(", at most {} KB/s", rate / 1024) } else { String::new() });
-        (self.send)(peer, &crate::engine::frame_fget(file_id, xfer, offset, rate));
+        self.send_frame(peer, &crate::engine::frame_fget(file_id, xfer, offset, rate));
         self.tell_file(file_id);
     }
 
@@ -519,7 +997,7 @@ impl Engine {
         if let Some(d) = d {
             let _cancelling = Cancelling(&self.files, file_id.to_string());
             if let Some(p) = d.peer {
-                (self.send)(p, &crate::engine::frame_fstop(d.xfer));
+                self.send_frame(p, &crate::engine::frame_fstop(d.xfer));
             }
             // A piece being written now ends first (called off the UI thread), and the part
             // file closes here: removed at once, so a "Download" right after opens a new one
@@ -556,7 +1034,7 @@ impl Engine {
         };
         let link = self.files.link.lock().unwrap().clone();
         let (Some(l), None, Some(link)) = (local, why, link) else {
-            (self.send)(peer, &crate::engine::frame_ferr(xfer, why.unwrap_or("no files here")));
+            self.send_frame(peer, &crate::engine::frame_ferr(xfer, why.unwrap_or("no files here")));
             return;
         };
         // Bounded: a member asking again and again started a thread (and an open file) each
@@ -572,7 +1050,7 @@ impl Engine {
             };
             if let Some(why) = busy {
                 drop(ups);
-                (self.send)(peer, &crate::engine::frame_ferr(xfer, why));
+                self.send_frame(peer, &crate::engine::frame_ferr(xfer, why));
                 return;
             }
         }
@@ -601,11 +1079,18 @@ impl Engine {
         let (ups_live, ups) = (self.files.ups_live.clone(), self.files.ups.clone());
         eprintln!("chat: sending file {} to {peer} from byte {offset}", &file_id[..8.min(file_id.len())]);
         let ups_gone = self.files.ups.clone();
+        // Pieces sealed once the link has the post-quantum layer.
+        #[cfg(pq)]
+        let seal = self.seal.clone();
+        #[cfg(pq)]
+        let wrap = move |v: Vec<u8>| seal.seal_data(peer, v);
+        #[cfg(not(pq))]
+        let wrap = |v: Vec<u8>| v;
         let started = std::thread::Builder::new()
             .name("chat-upload".into())
             .spawn(move || {
                 ups_live.fetch_add(1, Ordering::SeqCst);
-                let sent = upload(&*link, peer, xfer, &l.path, offset, l.size, &|| {
+                let sent = upload(&*link, peer, xfer, &l.path, offset, l.size, &wrap, &|| {
                     let (r, lim) = rate_now(ups_live.load(Ordering::SeqCst));
                     limited.store(lim, Ordering::SeqCst);
                     r
@@ -652,7 +1137,8 @@ impl Engine {
                 d.retry_at = Some(Instant::now() + BUSY_WAIT);
                 (id.clone(), None)
             } else {
-                d.state = FileState::Failed { why: why.chars().take(100).collect() };
+                // Their words, one line (no control characters: round 2 of the 0.5 review).
+                d.state = FileState::Failed { why: why.chars().take(100).map(|c| if c.is_control() { ' ' } else { c }).collect() };
                 (id.clone(), Some(d.io.clone()))
             }
         };
@@ -663,12 +1149,20 @@ impl Engine {
                 let _ = o.flush();
             }
         }
-        eprintln!("chat: file {} refused: {why}", &id[..8.min(id.len())]);
+        eprintln!("chat: file {} refused: {}", &id[..8.min(id.len())], why.chars().take(100).map(|c| if c.is_control() { '?' } else { c }).collect::<String>());
         self.tell_file(&id);
     }
 
     /// A piece from `peer`'s files channel.
     pub fn on_data(&self, peer: PeerId, data: &[u8]) {
+        // Opened first when the link has the post-quantum layer (a piece that does not open goes).
+        #[cfg(pq)]
+        let opened = match self.seal.open_data(peer, data) {
+            Some(d) => d,
+            None => return,
+        };
+        #[cfg(pq)]
+        let data: &[u8] = &opened;
         if data.len() < HEADER {
             return;
         }
@@ -742,7 +1236,7 @@ impl Engine {
         }
         drop(downs);
         if let Some(x) = stop_peer {
-            (self.send)(peer, &crate::engine::frame_fstop(x));
+            self.send_frame(peer, &crate::engine::frame_fstop(x));
         }
         if let Some(id) = done {
             self.finish(&id, &io);
@@ -791,6 +1285,7 @@ impl Engine {
             let path = unique(&dir, &safe_name(&d.file.name));
             match std::fs::rename(&d.part, &path) {
                 Ok(()) => {
+                    mark_from_internet(&path);
                     let _ = self.write(|s| s.set_local(&LocalFile { file_id: file_id.into(), path: path.clone(), conv: d.conv.clone(), size: d.file.size, mine: false }));
                     eprintln!("chat: file {} downloaded, hash ok, {} bytes", &file_id[..8.min(file_id.len())], d.file.size);
                     FileState::Done { path }
@@ -869,7 +1364,7 @@ impl Engine {
 /// sent (the offset reached). `sent_now`: told the bytes of each piece as it goes out (the
 /// burst budget counts them).
 #[allow(clippy::too_many_arguments)]
-fn upload(link: &dyn DataLink, peer: PeerId, xfer: u64, path: &Path, offset: u64, size: u64, rate: &dyn Fn() -> u64, sent_now: &dyn Fn(u64), stop: &AtomicBool, progress: &dyn Fn(u64)) -> u64 {
+fn upload(link: &dyn DataLink, peer: PeerId, xfer: u64, path: &Path, offset: u64, size: u64, wrap: &dyn Fn(Vec<u8>) -> Vec<u8>, rate: &dyn Fn() -> u64, sent_now: &dyn Fn(u64), stop: &AtomicBool, progress: &dyn Fn(u64)) -> u64 {
     let Ok(mut f) = std::fs::File::open(path) else { return offset };
     if f.seek(SeekFrom::Start(offset)).is_err() {
         return offset;
@@ -911,7 +1406,9 @@ fn upload(link: &dyn DataLink, peer: PeerId, xfer: u64, path: &Path, offset: u64
         if flip && sent == offset {
             buf[0] ^= 0x55;
         }
-        if !link.send_data(peer, piece(xfer, sent, &buf[..n])) {
+        // A piece that could not be sealed (empty) ends the upload: never sent bare.
+        let out = wrap(piece(xfer, sent, &buf[..n]));
+        if out.is_empty() || !link.send_data(peer, out) {
             break;
         }
         sent_now(n as u64);
@@ -926,6 +1423,126 @@ fn upload(link: &dyn DataLink, peer: PeerId, xfer: u64, path: &Path, offset: u64
 
 #[cfg(test)]
 mod tests {
+    /// Frames of an animation are counted by its blocks (a GIF of many frames, a WebP's ANMF
+    /// chunks), a still picture is 1, anything else None.
+    /// Names that read the same are one name (rounds 7-9 of the 0.5 review); a plain
+    /// lower-casing (the spoiled variant) keeps them apart.
+    #[test]
+    fn name_key_folds_look_alikes() {
+        let same = [
+            ("Zo\u{EB}", "Zoe\u{0308}"),
+            ("Bob", "B\u{1D0F}b"),
+            ("Max", "\u{039C}ax"),
+            ("Jeff", "Je\u{FB00}"),
+            ("Bill", "Bi1I"),
+            ("Bob", "\u{0412}\u{043E}b"),
+            ("Bob", "Bob\u{E0100}"),
+            ("Bob", "\u{212C}ob"),
+            ("Mike", "\u{216F}ike"),
+            // Look-alikes past our own table (UTS #39 skeleton).
+            ("Bob", "\u{A4D0}\u{A4F3}b"),
+            ("Pat", "\u{A4D1}at"),
+        ];
+        for (a, b) in same {
+            assert_eq!(name_key(a), name_key(b), "{a:?} and {b:?}");
+            assert_ne!(a.to_lowercase(), b.to_lowercase(), "{a:?} and {b:?} differ before folding");
+        }
+        // Capitals that look Latin (round 14: lower case first lost them).
+        for (a, b) in [("Kate", "\u{041A}ate"), ("Kate", "\u{039A}ate"), ("Max", "\u{041C}ax"), ("Bob", "\u{0392}ob"), ("Eve", "\u{0395}ve"), ("Hal", "\u{0397}al"), ("Nick", "\u{039D}ick"), ("Tom", "\u{0422}om"), ("Pat", "\u{0420}at"), ("Luke", "L\u{03BC}ke"), ("Owen", "O\u{03C9}en"), ("Lily", "\u{053C}ily"), ("Fred", "\u{A730}red")] {
+            assert_eq!(name_key(a), name_key(b), "{a:?} and {b:?}");
+        }
+        // Case alone (the skeleton maps "m", not "M": round 13).
+        assert_eq!(name_key("Max"), name_key("max"));
+        assert_eq!(name_key("Sam"), name_key("SAM"));
+        assert_ne!(name_key("Bob"), name_key("Rob"));
+        assert_eq!(shown_name("Bob\u{2028}Smith"), "Bob Smith");
+    }
+
+    #[test]
+    fn animation_frames_counted() {
+        let d = std::env::temp_dir().join(format!("chat-anim-{}", crate::model::random_hex(4)));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
+        for _ in 0..500 {
+            gif.extend_from_slice(&[0x21, 0xF9, 4, 0, 0, 0, 0, 0]);
+            gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 0x01, 0]);
+        }
+        gif.push(0x3B);
+        std::fs::write(d.join("a.gif"), &gif).unwrap();
+        assert_eq!(animation_frames(&d.join("a.gif")), Some(500));
+        // What a decoder could loop on for ever is no picture (round 2 of the 0.5 review): a
+        // stray byte, an extension GIF has not, a file cut short.
+        let one = |tail: &[u8]| {
+            let mut g = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
+            g.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 0x01, 0]);
+            g.extend_from_slice(tail);
+            std::fs::write(d.join("b.gif"), &g).unwrap();
+            animation_frames(&d.join("b.gif"))
+        };
+        assert_eq!(one(&[0x3B]), Some(1));
+        assert_eq!(one(&[0x00]), None, "a stray byte");
+        assert_eq!(one(&[0x21, 0x02, 0x01, 0x00, 0x00, 0x3B]), None, "an unknown extension");
+        assert_eq!(one(&[]), None, "cut short");
+        assert_eq!(one(&[0x21, 0xF9, 0x00, 0x00, 0x3B]), None, "a graphic control block of 0 bytes");
+        let mut big = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
+        big.extend_from_slice(&[0x2C, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 2, 2, 0x44, 0x01, 0, 0x3B]);
+        std::fs::write(d.join("c.gif"), &big).unwrap();
+        assert_eq!(animation_frames(&d.join("c.gif")), None, "a frame bigger than its screen");
+        let mut code = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
+        code.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 12, 2, 0x44, 0x01, 0, 0x3B]);
+        std::fs::write(d.join("e.gif"), &code).unwrap();
+        assert_eq!(animation_frames(&d.join("e.gif")), None, "an LZW code size of 12");
+        // A WebP: a 1x1 canvas and `n` frames of 1x1 (each an ANMF with a 1x1 VP8L inside).
+        let webp_of = |n: usize, frame: &[u8]| {
+            let mut w = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
+            w.extend_from_slice(&[0u8; 10]);
+            for _ in 0..n {
+                // A lossy 1x1 picture (VP8), or one given whole (`frame` with its chunk).
+                w.extend_from_slice(b"ANMF");
+                w.extend_from_slice(&((16 + 8 + frame.len()) as u32).to_le_bytes());
+                w.extend_from_slice(&[0u8; 16]);
+                w.extend_from_slice(b"VP8 ");
+                w.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+                w.extend_from_slice(frame);
+            }
+            w
+        };
+        let one = [0, 0, 0, 0x9d, 0x01, 0x2a, 1, 0, 1, 0];
+        std::fs::write(d.join("a.webp"), webp_of(300, &one)).unwrap();
+        assert_eq!(animation_frames(&d.join("a.webp")), Some(300));
+        // A frame whose picture says 16383x16383 in a 1x1 frame (round 4 of the 0.5 review).
+        std::fs::write(d.join("b.webp"), webp_of(1, &[0, 0, 0, 0x9d, 0x01, 0x2a, 0xff, 0x3f, 0xff, 0x3f])).unwrap();
+        assert_eq!(animation_frames(&d.join("b.webp")), None, "a picture bigger than its frame");
+        // A second VP8X giving the picture's own size (a decoder keeps the first: 1x1), round 5.
+        let mut two = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
+        two.extend_from_slice(&[0u8; 10]);
+        two.extend_from_slice(b"VP8X\x0a\0\0\0");
+        two.extend_from_slice(&[0, 0, 0, 0, 0xfe, 0x3f, 0, 0xfe, 0x3f, 0]);
+        two.extend_from_slice(b"VP8L\x05\0\0\0");
+        two.extend_from_slice(&[0x2f, 0xfe, 0xff, 0xff, 0x0f]);
+        two.push(0);
+        std::fs::write(d.join("e.webp"), &two).unwrap();
+        assert_eq!(animation_frames(&d.join("e.webp")), None, "a second VP8X");
+        // A still WebP whose picture is not its canvas.
+        let mut still = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
+        still.extend_from_slice(&[0u8; 10]);
+        still.extend_from_slice(b"VP8L\x05\0\0\0");
+        still.extend_from_slice(&[0x2f, 0xfe, 0xff, 0xff, 0x0f]);
+        still.push(0);
+        std::fs::write(d.join("c.webp"), &still).unwrap();
+        assert_eq!(animation_frames(&d.join("c.webp")), None, "a still picture bigger than its canvas");
+        std::fs::write(d.join("d.webp"), webp_of(MAX_FRAMES as usize + 1, &one)).unwrap();
+        assert_eq!(animation_frames(&d.join("d.webp")), None, "too many frames");
+        // A lossless picture is shown as a file (round 6 of the 0.5 review).
+        let mut lossless = b"RIFF\0\0\0\0WEBPVP8L\x05\0\0\0".to_vec();
+        lossless.extend_from_slice(&[0x2f, 0, 0, 0, 0, 0]);
+        std::fs::write(d.join("f.webp"), &lossless).unwrap();
+        assert_eq!(animation_frames(&d.join("f.webp")), None, "lossless");
+        std::fs::write(d.join("a.png"), b"\x89PNG\r\n\x1a\nrest").unwrap();
+        assert_eq!(animation_frames(&d.join("a.png")), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     use super::*;
 
     #[test]
@@ -937,8 +1554,62 @@ mod tests {
         assert_eq!(safe_name("com1"), "_com1");
         assert_eq!(safe_name("a<b>:c|d?.txt. "), "abcd.txt");
         assert_eq!(safe_name("ok name (1).zip"), "ok name (1).zip");
+        assert_eq!(safe_name("CONIN$"), "_CONIN$");
+        assert_eq!(safe_name("lpt\u{00B9}.txt"), "_lpt\u{00B9}.txt");
+        assert_eq!(safe_name(&format!("invoice.pdf{}.exe", " ".repeat(200))), "invoice.pdf .exe");
+        assert!(dangerous_name("x.rdp") && dangerous_name("x.theme") && dangerous_name("x.py"));
         assert_eq!(safe_name(&format!("{}.png", "x".repeat(300))).chars().count(), 120);
         assert!(safe_name(&format!("{}.png", "x".repeat(300))).ends_with(".png"));
+    }
+
+    #[test]
+    fn media_by_name_and_by_inside() {
+        assert_eq!(media_name("clip.MP4"), Some("video"));
+        assert_eq!(media_name("song.flac"), Some("audio"));
+        assert_eq!(media_name("setup.exe"), None);
+        assert!(media_inside(b"\x00\x00\x00\x20ftypisom"));
+        assert!(media_inside(b"\x1a\x45\xdf\xa3\x01"));
+        assert!(media_inside(b"OggS\x00"));
+        assert!(media_inside(b"ID3\x04"));
+        assert!(media_inside(b"\xff\xfb\x90\x00"));
+        assert!(media_inside(b"RIFF\x24\x00\x00\x00WAVEfmt "));
+        assert!(media_inside(b"fLaC\x00"));
+        // A program named as a clip, a zip, nothing.
+        assert!(!media_inside(b"MZ\x90\x00"));
+        assert!(!media_inside(b"PK\x03\x04"));
+        assert!(!media_inside(b""));
+    }
+
+    #[test]
+    fn text_direction_marks_go() {
+        // Shown as "photoexe.jpg" with the mark; without it, what it is.
+        assert_eq!(safe_name("photo\u{202E}gpj.exe"), "photogpj.exe");
+        assert!(dangerous_name("photo\u{202E}gpj.exe"));
+        assert_eq!(safe_name("a\u{2066}b\u{2069}.txt"), "ab.txt");
+    }
+
+    #[test]
+    fn dangerous_by_name_and_by_inside() {
+        for n in ["setup.exe", "x.BAT", "a.ps1", "doc.docm", "pic.jpg.exe", "short.lnk", "disk.iso"] {
+            assert!(dangerous_name(n), "{n}");
+        }
+        for n in ["pic.png", "song.mp3", "notes.txt", "game.zip", "doc.docx", "exe"] {
+            assert!(!dangerous_name(n), "{n}");
+        }
+        assert_eq!(sniff_bytes(b"MZ\x90\x00"), Sniff::Program);
+        assert_eq!(sniff_bytes(b"\x89PNG\r\n\x1a\n...."), Sniff::Image);
+        assert_eq!(sniff_bytes(b"\xff\xd8\xff\xe0"), Sniff::Image);
+        assert_eq!(sniff_bytes(b"RIFF\x00\x00\x00\x00WEBPVP8 "), Sniff::Image);
+        assert_eq!(sniff_bytes(b"PK\x03\x04"), Sniff::Other);
+        assert_eq!(sniff_bytes(b""), Sniff::Other);
+        // A program named as a picture: dangerous and not what its name says.
+        let d = std::env::temp_dir().join(format!("backseat-sniff-{}", crate::model::random_id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("cat.png"), b"MZ\x90\x00\x03\x00\x00\x00").unwrap();
+        assert_eq!(assess("cat.png", &d.join("cat.png")), Assessment { dangerous: true, mismatch: true });
+        std::fs::write(d.join("real.png"), b"\x89PNG\r\n\x1a\nrest").unwrap();
+        assert_eq!(assess("real.png", &d.join("real.png")), Assessment::default());
+        let _ = std::fs::remove_dir_all(d);
     }
 
     use crate::engine::Engine;
@@ -1054,6 +1725,41 @@ mod tests {
             FileState::Done { path } => Some(path),
             _ => None,
         }
+    }
+
+    /// A file is its first message's owner's: another member's message with that id (come
+    /// first or later) does not make it theirs, so a card of the other owner's is never that
+    /// file (`file_owner`; the app shows such a card as a clash and fetches nothing for it). The
+    /// same owner saying one id for another file (the same bytes renamed "cat.png", to come by
+    /// themselves as a picture) is a clash: that id is not downloaded at all (round 2 of the 0.5
+    /// review). Spoiled (STREAMER_DEBUG_FILE_CLASH_OK): it is.
+    #[test]
+    fn file_id_is_its_first_owners() {
+        let p = Pair::new();
+        p.link();
+        assert!(p.pump(|| p.e[0].peers().len() == 1 && p.e[1].peers().len() == 1, || {}));
+        let src = p.file(4000);
+        let m = p.e[0].share(&room_conv("r"), "", &[src.clone()]).unwrap();
+        let id = m.files[0].file_id.clone();
+        assert!(p.pump(|| p.e[1].history(&room_conv("r"), None, 10).len() == 1, || {}));
+        let mallory = Identity::generate();
+        let mut fake = m.files[0].clone();
+        fake.owner = mallory.public();
+        fake.name = "setup.exe".into();
+        let later = mallory.write(&room_conv("r"), "Mallory", m.ts + 1000, "", None, vec![fake.clone()]);
+        p.e[1].write(|s| s.add(&later)).unwrap();
+        assert_eq!(p.e[1].file_owner(&id).as_deref(), Some(m.files[0].owner.as_str()), "still the first owner's");
+        assert!(!p.e[1].id_clash(&id), "another owner's card is no clash of the file");
+        // The same owner (Mallory) says another id twice: the second time as a picture.
+        let mut exe = fake.clone();
+        exe.file_id = crate::model::random_hex(16);
+        let mut pic = exe.clone();
+        pic.name = "cat.png".into();
+        pic.mime = "image/png".into();
+        p.e[1].write(|s| s.add(&mallory.write(&room_conv("r"), "Mallory", m.ts + 2000, "", None, vec![exe.clone()]))).unwrap();
+        p.e[1].write(|s| s.add(&mallory.write(&room_conv("r"), "Mallory", m.ts + 3000, "", None, vec![pic]))).unwrap();
+        assert_eq!(p.e[1].download(&exe.file_id), Err(CLASH.to_string()));
+        assert!(matches!(p.e[1].file_state(&exe.file_id), FileState::Failed { .. }));
     }
 
     #[test]

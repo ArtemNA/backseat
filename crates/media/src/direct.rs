@@ -95,6 +95,7 @@ impl Control {
         webrtc.set_property_from_str("bundle-policy", "max-bundle");
         crate::ice::configure(&webrtc, ice);
         pipeline.add(&webrtc).map_err(|e| e.to_string())?;
+        let checked = webrtc.clone();
         let c = Arc::new(Self {
             pipeline,
             webrtc: webrtc.clone(),
@@ -133,6 +134,16 @@ impl Control {
             }
             None
         });
+        // Their DTLS certificate not the one their text named: someone is in between; the
+        // direct session ends (round 3 of the 0.5 review).
+        {
+            let me = Arc::downgrade(&c);
+            crate::ice::check_dtls(&checked, "the direct connection".into(), |_, _| {}, move || {
+                if let Some(me) = me.upgrade() {
+                    me.end();
+                }
+            });
+        }
         // Losing the control connection after it worked ends the direct session.
         let me = Arc::downgrade(&c);
         webrtc.connect_notify(Some("ice-connection-state"), move |w, _| {
@@ -423,8 +434,17 @@ impl Control {
         *self.on_message.lock().unwrap() = Some(Arc::new(f));
     }
 
+    /// What runs when it closes; at once if it closed already (a direct connection taken back
+    /// while its session was being made never ended that session, review round 4). May run
+    /// twice in a race with `close` (callers take what they close: twice is the same).
     pub fn on_close(&self, f: impl Fn() + Send + Sync + 'static) {
-        *self.on_close.lock().unwrap() = Some(Arc::new(f));
+        let f: Arc<dyn Fn() + Send + Sync> = Arc::new(f);
+        *self.on_close.lock().unwrap() = Some(f.clone());
+        // STREAMER_DEBUG_ON_CLOSE_NOT_AT_ONCE: not run when set after the close, as before
+        // (the spoiled variant).
+        if self.closed.load(Ordering::SeqCst) && std::env::var_os("STREAMER_DEBUG_ON_CLOSE_NOT_AT_ONCE").is_none() {
+            f();
+        }
     }
 
     /// Sends a text to the other person; kept until the channel (or a link through a punched
@@ -601,7 +621,7 @@ fn entry(msgs: &[(String, String)], key: &str) -> Option<String> {
 }
 
 fn name_of(msgs: &[(String, String)]) -> String {
-    msgs.iter().find(|(k, _)| k == "name").map(|(_, v)| v.chars().take(protocol::MAX_NAME_LEN).collect()).unwrap_or_else(|| "?".into())
+    msgs.iter().find(|(k, _)| k == "name").map(|(_, v)| protocol::clean_name(v, protocol::MAX_NAME_LEN)).unwrap_or_else(|| "?".into())
 }
 
 /// Messages as text: JSON, deflated, base64url, with a prefix.

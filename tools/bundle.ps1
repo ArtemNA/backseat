@@ -35,12 +35,17 @@ $plugins = @(
   # Data channels of a direct connection (no server).
   'sctp',
   # Voice chat: echo canceller and echo probe, and the mixer of the shared sound output.
-  'webrtcdsp', 'audiomixer'
+  'webrtcdsp', 'audiomixer',
+  # The chat's player (0.5): containers, parsers and decoders without FFmpeg (Windows' own
+  # decoders through Media Foundation, the GPU's through d3d11, VP8/VP9 with libvpx).
+  'playback', 'typefindfunctions', 'isomp4', 'matroska', 'audioparsers', 'mediafoundation',
+  'wavparse', 'flac', 'ogg', 'vorbis', 'mpg123', 'vpx', 'opusparse', 'id3demux', 'videoconvertscale'
 )
 # License folders under share\licenses for the libraries that end up in the folder.
 $licenses = @(
   'gstreamer-1.0', 'gst-plugins-base-1.0', 'gst-plugins-bad-1.0', 'glib', 'libffi',
-  'proxy-libintl', 'pcre2', 'zlib', 'orc', 'opus', 'libnice', 'libsrtp', 'openssl', 'dav1d', 'gst-plugins-rs', 'webrtc-audio-processing'
+  'proxy-libintl', 'pcre2', 'zlib', 'orc', 'opus', 'libnice', 'libsrtp', 'openssl', 'dav1d', 'gst-plugins-rs', 'webrtc-audio-processing',
+  'flac', 'libogg', 'libvorbis', 'libvpx', 'mpg123'
 )
 $vcRuntime = '^(vcruntime140(_1)?|msvcp140(_\d)?|concrt140)\.dll$'
 

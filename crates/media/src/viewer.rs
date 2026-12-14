@@ -47,6 +47,8 @@ pub struct JitterReport {
     pub lost: u64,
     /// Packets that arrived after their deadline and were thrown away.
     pub late: u64,
+    /// Of `lost`, the video's on the one connection (0 on a stream's own connection).
+    pub lost_video: u64,
 }
 
 /// Told when the connection `w` with the streamer fails (`was_up`: it had worked).
@@ -108,6 +110,8 @@ pub struct Viewer {
     /// The video codec and the decoder in use ("AV1", "dav1ddec"), once video arrives.
     pub video_codec: Arc<Mutex<Option<(String, String)>>>,
     jitterbuffers: Arc<Mutex<Vec<gst::Element>>>,
+    /// Of them, the video's on the one connection (`LinkIn` knows their route).
+    video_jbs: Arc<Mutex<Vec<gst::Element>>>,
     /// Video RTP bytes and packets out of webrtcbin, counted here: webrtcbin's own statistics
     /// lose the stream after a network stall of a few seconds (the session drops its sources).
     video_rtp: Arc<(AtomicU64, AtomicU64)>,
@@ -230,6 +234,7 @@ impl Viewer {
         }));
         let stats = ViewerStats::default();
         let jitterbuffers = Arc::new(Mutex::new(Vec::new()));
+        let video_jbs: Arc<Mutex<Vec<gst::Element>>> = Arc::default();
         let lag = Arc::new(crate::catchup::LagWatch::default());
         let ask: Arc<dyn Fn(std::time::Duration) + Send + Sync> = {
             let link = link.clone();
@@ -307,7 +312,7 @@ impl Viewer {
                     a.muted.store(m, Ordering::SeqCst);
                 }
                 if let Some(v) = volume {
-                    a.volume.store((v.clamp(0.0, 1.0) * 100.0).round() as u32, Ordering::SeqCst);
+                    a.volume.store((v.clamp(0.0, MAX_VOLUME) * 100.0).round() as u32, Ordering::SeqCst);
                 }
                 if let Some(p) = p.upgrade() {
                     a.apply(&p);
@@ -390,12 +395,10 @@ impl Viewer {
                 smooth: Mutex::default(),
                 adopt: Box::new(move |jb: &gst::Element| {
                     jb.set_property("latency", latency);
-                    // NACK, as the stream's own connection has (webrtcbin sets it there from the
-                    // transceiver; in the bundle it cannot tell this source's transceiver).
-                    jb.set_property("do-retransmission", true);
                     adopt_jitterbuffer(jb, &transit, &jbs, (lag.clone(), ask.clone()), true)
                 }),
                 probes: Mutex::default(),
+                video_jbs: video_jbs.clone(),
             })
         };
         parts.push(Box::new(move |webrtc: &gst::Element| {
@@ -447,6 +450,7 @@ impl Viewer {
             audio,
             video_codec,
             jitterbuffers,
+            video_jbs,
             video_rtp,
             lag,
             link_in,
@@ -465,6 +469,9 @@ impl Viewer {
 
     pub fn jitter_report(&self) -> JitterReport {
         let mut r = JitterReport::default();
+        for jb in self.video_jbs.lock().unwrap().iter() {
+            r.lost_video += jb.property::<gst::Structure>("stats").get::<u64>("num-lost").unwrap_or(0);
+        }
         for jb in self.jitterbuffers.lock().unwrap().iter() {
             let s = jb.property::<gst::Structure>("stats");
             r.pushed += s.get::<u64>("num-pushed").unwrap_or(0);
@@ -730,7 +737,7 @@ impl Viewer {
 
     /// This stream's sound level, 0..1 (1: as received), as the video window's slider sets it.
     pub fn set_volume(&self, v: f32) {
-        let new = (v.clamp(0.0, 1.0) * 100.0).round() as u32;
+        let new = (v.clamp(0.0, MAX_VOLUME) * 100.0).round() as u32;
         if self.audio.volume.swap(new, Ordering::SeqCst) == new {
             return;
         }
@@ -768,6 +775,14 @@ impl Viewer {
         (0, 0)
     }
 
+    /// Presses of L in the picture so far (the app's offer of a longer delay).
+    pub fn offer_keys(&self) -> u64 {
+        #[cfg(windows)]
+        return self.render.offer_keys.load(Ordering::Relaxed);
+        #[cfg(not(windows))]
+        0
+    }
+
     /// Quieter while another watched stream is the highlighted one (DUCKED), without
     /// touching the user's own volume (kept for new watches).
     pub fn set_ducked(&self, on: bool) {
@@ -786,7 +801,10 @@ impl Viewer {
 
     /// Applies one signaling message from the host.
     pub fn on_message(&self, link: &Arc<dyn Outbox>, clock: &HostClock, kind: &str, payload: &str) {
-        if (self.never_answer && kind == "offer") || (self.no_ice && kind == "ice") {
+        // A watch over the pair's link takes no connection of the stream's own (round 6 of the
+        // review: a server could offer one in the streamer's name).
+        let on_link = self.via_link.lock().unwrap().is_some() && std::env::var_os("STREAMER_DEBUG_MEDIA_UNPROVEN").is_none();
+        if (self.never_answer && kind == "offer") || (self.no_ice && kind == "ice") || (on_link && matches!(kind, "offer" | "ice")) {
             return;
         }
         match kind {
@@ -915,6 +933,34 @@ struct LinkIn {
     /// What `adopt` put on the pair's jitter buffers: they serve the next watch too
     /// (`crate::link::Continuous`), so it comes off when this one ends (`release`).
     probes: Mutex<Vec<(gst::Pad, gst::PadProbeId)>>,
+    /// The viewer's list of the video's jitter buffers (`Viewer::jitter_report`).
+    video_jbs: Arc<Mutex<Vec<gst::Element>>>,
+}
+
+/// Tests (STREAMER_DEBUG_SOUND_GAPS): logs each gap of 80 ms or more between buffers on `pad`,
+/// with the time since the process started and the RTP sequence numbers around it.
+fn gap_probe(pad: &gst::Pad, label: &'static str) {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let t0 = *T0.get_or_init(Instant::now);
+    let last = Mutex::new(None::<(Instant, Option<u16>)>);
+    pad.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+        if let Some(ev) = info.event() {
+            if ev.structure().is_some_and(|s| s.name() == "GstRTPPacketLost") {
+                eprintln!("sound gaps: {label}: at {} ms a packet lost: {:?}", t0.elapsed().as_millis(), ev.structure().map(|s| s.to_string()));
+            }
+            return gst::PadProbeReturn::Ok;
+        }
+        let Some(b) = info.buffer() else { return gst::PadProbeReturn::Ok };
+        let seq = gst_rtp::RTPBuffer::from_buffer_readable(b).ok().map(|r| r.seq());
+        let now = Instant::now();
+        if let Some((t, s)) = last.lock().unwrap().replace((now, seq)) {
+            let gap = now.duration_since(t).as_millis();
+            if gap >= 80 {
+                eprintln!("sound gaps: {label}: at {} ms nothing for {gap} ms (seq {s:?} then {seq:?})", t0.elapsed().as_millis());
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
 }
 
 /// STREAMER_DEBUG_LINK_SOUND_BY_ARRIVAL: the stream sound timed by arrival, as before (tests).
@@ -936,8 +982,40 @@ impl crate::link::Receiver for LinkIn {
         if route == crate::link::Route::Sound {
             crate::platform::pro_audio_pad(&jb.static_pad("src").unwrap(), "stream sound jitter buffer");
         }
+        // NACK for the video, as the stream's own connection has it (webrtcbin sets it there from
+        // the transceiver; in the bundle it cannot tell this source's transceiver). Not for the
+        // sound: nothing resends it (no RTX for it in the description; RED rebuilds a lost
+        // packet), so a request would only be waited for.
+        jb.set_property("do-retransmission", route == crate::link::Route::Video);
+        if route == crate::link::Route::Sound && std::env::var_os("STREAMER_DEBUG_SOUND_GAPS").is_some() {
+            gap_probe(&jb.static_pad("sink").unwrap(), "jitter buffer in");
+            gap_probe(&jb.static_pad("src").unwrap(), "jitter buffer out");
+        }
         if let Some(p) = (self.adopt)(jb) {
             self.probes.lock().unwrap().push(p);
+        }
+        // The sound's jitter buffer keeps no clock of its own ("none": its times from the RTP
+        // times alone). Its times are not used here (`SoundTimes` gives the sound its own, and
+        // nothing after it waits for them), but in "slave" mode, the connection's default, a
+        // packet lost among those a network hold let through at once was waited for 150-190 ms
+        // (its 40 ms counted from where its clock put that packet), and all the sound behind it
+        // with it: the queue before the speakers ran dry and ~400 ms were cut after (a friend's
+        // stream, 2026-12-11; with "none" the sound stopped only as long as the holds).
+        // STREAMER_DEBUG_LINK_SOUND_SLAVE: "slave" as before (the spoiled variant).
+        // STREAMER_DEBUG_SOUND_JB_PROPS: other settings for it (experiments).
+        if route == crate::link::Route::Sound {
+            if std::env::var_os("STREAMER_DEBUG_LINK_SOUND_SLAVE").is_none() {
+                jb.set_property_from_str("mode", "none");
+            }
+            if let Ok(props) = std::env::var("STREAMER_DEBUG_SOUND_JB_PROPS") {
+                apply_props(jb.upcast_ref(), &props);
+            }
+        }
+        if route == crate::link::Route::Video {
+            let mut v = self.video_jbs.lock().unwrap();
+            if !v.contains(jb) {
+                v.push(jb.clone());
+            }
         }
     }
 
@@ -999,6 +1077,9 @@ impl crate::link::Receiver for LinkIn {
                     }
                     gst::PadProbeReturn::Ok
                 });
+                if route == crate::link::Route::Sound && std::env::var_os("STREAMER_DEBUG_SOUND_GAPS").is_some() {
+                    gap_probe(&src.static_pad("src").unwrap(), "into the viewer");
+                }
                 (self.pad_added)(&src.static_pad("src").unwrap(), Some(caps));
                 // Playing whatever the pipeline is in: the branch just added waits in PAUSED for
                 // its first buffer, which a live source in PAUSED never gives (synced to the
@@ -1402,6 +1483,25 @@ struct VideoDelay {
     stalls: Arc<AtomicU64>,
     /// The last frame was over 20 ms late: a run of them is one hold.
     in_hold: std::sync::atomic::AtomicBool,
+    /// This stall was counted as a noticeable one already.
+    big_counted: std::sync::atomic::AtomicBool,
+}
+
+/// When noticeable stalls (100 ms or more over the reserve) were seen, on any stream watched.
+static BIG_STALLS: Mutex<std::collections::VecDeque<Instant>> = Mutex::new(std::collections::VecDeque::new());
+
+fn note_big_stall() {
+    let mut v = BIG_STALLS.lock().unwrap();
+    v.push_back(Instant::now());
+    while v.len() > 64 {
+        v.pop_front();
+    }
+}
+
+/// Noticeable stalls of the pictures watched over the last `within`.
+pub fn big_stalls(within: std::time::Duration) -> usize {
+    let now = Instant::now();
+    BIG_STALLS.lock().unwrap().iter().filter(|t| now.duration_since(**t) <= within).count()
 }
 
 #[cfg(windows)]
@@ -1428,7 +1528,7 @@ impl VideoDelay {
             );
         });
         let arrival = std::env::var_os("STREAMER_DEBUG_VIDEO_ARRIVAL_PACE").is_some();
-        Self { want, off, arrival, path: Mutex::new(FramePath::new(now)), state: Mutex::new((0.0, now, now)), pending: Arc::default(), tx: Mutex::new(None), remote, most, uncovered, in_stall: Default::default(), own: Default::default(), no_own: std::env::var_os("STREAMER_DEBUG_VIDEO_NO_OWN_RESERVE").is_some(), reserve_now: stats.video_reserve_ms.clone(), holds: stats.video_holds.clone(), stalls: stats.video_stalls.clone(), in_hold: Default::default() }
+        Self { want, off, arrival, path: Mutex::new(FramePath::new(now)), state: Mutex::new((0.0, now, now)), pending: Arc::default(), tx: Mutex::new(None), remote, most, uncovered, in_stall: Default::default(), own: Default::default(), no_own: std::env::var_os("STREAMER_DEBUG_VIDEO_NO_OWN_RESERVE").is_some(), reserve_now: stats.video_reserve_ms.clone(), holds: stats.video_holds.clone(), stalls: stats.video_stalls.clone(), in_hold: Default::default(), big_counted: Default::default() }
     }
 
     fn push(&self, remote: &crate::videoproc::Remote, f: crate::videolink::Frame) {
@@ -1485,6 +1585,13 @@ impl VideoDelay {
                 self.stalls.fetch_add(1, Ordering::Relaxed);
             } else if !uncovered {
                 self.in_stall.store(false, Ordering::Relaxed);
+            }
+            // A noticeable stall (100 ms or more over the reserve), once per stall: the app offers
+            // the longer delay mode when they come often (`big_stalls`).
+            if uncovered && late_ms - s.0 >= 100.0 && !self.big_counted.swap(true, Ordering::Relaxed) {
+                note_big_stall();
+            } else if !uncovered {
+                self.big_counted.store(false, Ordering::Relaxed);
             }
             let held = !self.arrival && late_ms > 20.0;
             if self.in_hold.swap(held, Ordering::Relaxed) != held && held {
@@ -1558,7 +1665,7 @@ static ON_SOUND: std::sync::OnceLock<Box<dyn Fn(bool, u32) + Send + Sync>> = std
 
 /// The sound new watches start with (the app sets what it saved).
 pub fn set_sound_default(muted: bool, volume: u32) {
-    *SOUND.lock().unwrap() = (muted, volume.min(100));
+    *SOUND.lock().unwrap() = (muted, volume.min(200));
 }
 
 /// Called after every change of a stream's sound, to save it. Set once.
@@ -1581,6 +1688,46 @@ impl Audio {
             v.set_property("volume", self.volume.load(Ordering::SeqCst) as f64 / 100.0 * duck);
         }
     }
+}
+
+/// A stream's loudest volume: 200 % (the user's ask 2026-12-08; it was 100 %).
+pub const MAX_VOLUME: f32 = 2.0;
+
+/// The stream's volume element with float samples before it and a limiter after it: over
+/// 100 % (up to 200 %, 2026-12-08) the louder parts are bent down softly instead of clipped.
+/// STREAMER_DEBUG_NO_LIMITER: none (the spoiled variant: what is over full scale is cut off).
+fn float_volume(volume: gst::Element) -> Result<Vec<gst::Element>, String> {
+    let f32caps = make("capsfilter")?;
+    f32caps.set_property("caps", gst::Caps::builder("audio/x-raw").field("format", "F32LE").build());
+    if std::env::var_os("STREAMER_DEBUG_NO_LIMITER").is_none() {
+        volume.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, |_, info| {
+            if let Some(gst::PadProbeData::Buffer(b)) = &mut info.data {
+                let over = b.map_readable().is_ok_and(|m| m.as_slice().as_chunks::<4>().0.iter().any(|c| f32::from_le_bytes(*c).abs() > LIMIT_KNEE));
+                if over {
+                    if let Ok(mut m) = b.make_mut().map_writable() {
+                        for c in m.as_mut_slice().as_chunks_mut::<4>().0 {
+                            *c = soft_limit(f32::from_le_bytes(*c)).to_le_bytes();
+                        }
+                    }
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
+    Ok(vec![make("audioconvert")?, f32caps, volume])
+}
+
+/// Where the limiter starts to bend (full scale is 1.0).
+const LIMIT_KNEE: f32 = 0.8;
+
+/// Below the knee as it is; above it bent towards full scale, never past it.
+fn soft_limit(x: f32) -> f32 {
+    let a = x.abs();
+    if a <= LIMIT_KNEE {
+        return x;
+    }
+    let room = 1.0 - LIMIT_KNEE;
+    (LIMIT_KNEE + room * ((a - LIMIT_KNEE) / room).tanh()).copysign(x)
 }
 
 fn add_audio(
@@ -1717,7 +1864,8 @@ fn add_audio(
     }
     let chain = if let Some((tail, input)) = shared_tail {
         *audio.output.lock().unwrap() = Some(input);
-        let mut c = vec![depay.clone(), decoder.clone(), make("audioconvert")?, volume];
+        let mut c = vec![depay.clone(), decoder.clone(), make("audioconvert")?];
+        c.extend(float_volume(volume)?);
         c.extend(tail);
         c
     } else {
@@ -1727,7 +1875,8 @@ fn add_audio(
         if paced {
             c.push(crate::playout::wait_queue(pipeline, audio.video_wait.clone()));
         }
-        c.push(volume);
+        c.extend(float_volume(volume)?);
+        c.push(make("audioconvert")?);
         // Tests only: STREAMER_DEBUG_STREAM_SINK_RATE=44100 resamples to that rate first, as
         // for speakers that run at it (the resampler's own timestamp tolerance then applies);
         // a shared-mode device takes only its own rate, so a second resampler goes back to it.
@@ -2109,5 +2258,59 @@ mod frame_path_tests {
         // 4 s with nothing, then 200 ms slower.
         let l = p.late_ms(t0 + Duration::from_millis(20 + 30 * 16 + 4000 + 200), (30 * 16 + 4000) * MS);
         assert!(l < 0.5, "a window later: {l}");
+    }
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use gst::prelude::*;
+
+    /// A sine at 0.6 of full scale through the stream's volume at 100 % and at 200 %: at 200 %
+    /// it is louder, and no sample goes past full scale (the limiter). Spoiled:
+    /// STREAMER_DEBUG_NO_LIMITER (then 200 % reaches 1.2).
+    fn peak_and_rms(volume: f64) -> (f32, f32) {
+        crate::init();
+        let p = gst::Pipeline::new();
+        let src = gst::ElementFactory::make("audiotestsrc").property("num-buffers", 50i32).property("volume", 0.6f64).property("freq", 440f64).build().unwrap();
+        let s16 = gst::ElementFactory::make("capsfilter").property("caps", gst::Caps::builder("audio/x-raw").field("format", "S16LE").field("channels", 2i32).field("rate", 48_000i32).build()).build().unwrap();
+        let vol = gst::ElementFactory::make("volume").build().unwrap();
+        vol.set_property("volume", volume);
+        let mut chain = vec![src, s16];
+        chain.extend(super::float_volume(vol).unwrap());
+        let sink = gst_app::AppSink::builder().sync(false).build();
+        let samples = std::sync::Arc::new(std::sync::Mutex::new(Vec::<f32>::new()));
+        let s2 = samples.clone();
+        sink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |a| {
+                    let smp = a.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    if let Some(m) = smp.buffer().and_then(|b| b.map_readable().ok()) {
+                        s2.lock().unwrap().extend(m.as_slice().as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)));
+                    }
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+        chain.push(sink.upcast());
+        let refs: Vec<&gst::Element> = chain.iter().collect();
+        p.add_many(&refs).unwrap();
+        gst::Element::link_many(&refs).unwrap();
+        p.set_state(gst::State::Playing).unwrap();
+        let bus = p.bus().unwrap();
+        let _ = bus.timed_pop_filtered(gst::ClockTime::from_seconds(10), &[gst::MessageType::Eos, gst::MessageType::Error]);
+        let _ = p.set_state(gst::State::Null);
+        let v = samples.lock().unwrap();
+        let peak = v.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let rms = (v.iter().map(|x| x * x).sum::<f32>() / v.len().max(1) as f32).sqrt();
+        (peak, rms)
+    }
+
+    #[test]
+    fn twice_as_loud_never_past_full_scale() {
+        let (p1, r1) = peak_and_rms(1.0);
+        let (p2, r2) = peak_and_rms(2.0);
+        assert!((p1 - 0.6).abs() < 0.02, "100 %: as it came ({p1})");
+        assert!(p2 <= 1.0, "200 %: never past full scale ({p2})");
+        assert!(r2 > r1 * 1.3, "200 %: louder ({r1} -> {r2})");
     }
 }

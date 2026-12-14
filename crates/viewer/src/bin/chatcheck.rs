@@ -281,9 +281,16 @@ fn main() {
                             println!("chatupload {} to {peer} done {size}", &file_id[..8]);
                         }
                     }
+                    chat::Event::Direct { name, what, .. } => println!("chatdirect {what} from {name}"),
+                    chat::Event::KeyChanged { name, .. } => println!("chatkeychanged {name}"),
+                    chat::Event::InBetween { name, .. } => println!("chatinbetween {name}"),
+                    chat::Event::Seen { .. } => {}
                 },
             ));
             println!("chatcheck: chat as {}", &e.my_key()[..12]);
+            // Link proofs name their link (both DTLS fingerprints), as the app's.
+            let wl = Arc::downgrade(&chat);
+            e.set_binding(move |id| wl.upgrade().and_then(|c| c.binding(id)));
             let w = Arc::downgrade(&e);
             chat.on_link(move |id, open| {
                 if let Some(e) = w.upgrade() {
@@ -420,8 +427,11 @@ fn main() {
             let mut away: Vec<u64> = s.away_peers().into_iter().collect();
             away.sort();
             let away: Vec<String> = away.iter().map(|x| x.to_string()).collect();
+            let mut indirect: Vec<u64> = s.direct_peers().into_iter().collect();
+            indirect.sort();
+            let indirect: Vec<String> = indirect.iter().map(|x| x.to_string()).collect();
             let peers: Vec<String> = s.peers().iter().filter(|p| p.id != s.id).map(|p| format!("{}={}", p.id, p.name)).collect();
-            println!("chat: t {} links [{}] got [{}] away [{}] peers [{}] data out {} KB in {} KB", el.as_secs(), states.join(" "), counts.join(" "), away.join(" "), peers.join(" "), data_out / 1024, data_in.load(std::sync::atomic::Ordering::Relaxed) / 1024);
+            println!("chat: t {} links [{}] got [{}] away [{}] peers [{}] direct [{}] data out {} KB in {} KB", el.as_secs(), states.join(" "), counts.join(" "), away.join(" "), peers.join(" "), indirect.join(" "), data_out / 1024, data_in.load(std::sync::atomic::Ordering::Relaxed) / 1024);
         }
     }
     if let Some(e) = &engine {

@@ -104,6 +104,8 @@ fn connect(peer: &str) -> Result<std::net::TcpStream, String> {
 }
 
 fn main() {
+    // A tool with no chat: it proves nothing on its links (as a 0.4 one).
+    media::link::no_proofs();
     let args = match parse() {
         Ok(a) => a,
         Err(e) => {

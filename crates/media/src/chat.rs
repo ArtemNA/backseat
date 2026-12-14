@@ -91,6 +91,16 @@ struct Link {
     handled: Arc<AtomicBool>,
     /// The chat channel opened at least once.
     was_open: Arc<AtomicBool>,
+    /// Both DTLS certificates' SHA-256, in order, once checked (`ice::check_dtls`; `binding`).
+    bind: Arc<Mutex<Option<String>>>,
+    /// Its media may go: the other side proved who it is on this link (`proofed`), or it is a
+    /// 0.4 one (`seen`); read by the media (`link::Peer::proven`).
+    proven: Arc<AtomicBool>,
+    /// The other side proved who it is on this link (`proven`).
+    proofed: AtomicBool,
+    /// Still the link with its member: cleared as it closes, so its chat frames still queued
+    /// are dropped, never handled as the next link's (round 5 of the review).
+    alive: Arc<AtomicBool>,
     /// Tests only: the relay the media of this link goes through (`crate::netsim`).
     relay: Option<Arc<crate::netsim::LossRelay>>,
 }
@@ -261,6 +271,11 @@ pub struct ChatLinks {
     on_data: Arc<Mutex<Option<OnData>>>,
     on_clock: Arc<Mutex<Option<OnClock>>>,
     stopped: AtomicBool,
+    /// A chat proves who is on each link (`require_proof`): its media waits for that.
+    need_proof: AtomicBool,
+    /// What each member said in its chat hello (`seen`): true for a 0.5 one (or one seen with a
+    /// 0.5 link before): its media only over the link it proves itself on.
+    modes: Mutex<HashMap<PeerId, bool>>,
     me_weak: std::sync::OnceLock<Weak<ChatLinks>>,
     /// Links with a member in a row that did not open (reset when one was up): `retry_wait`.
     tries: Mutex<HashMap<PeerId, u32>>,
@@ -306,7 +321,7 @@ fn no_reconnect() -> bool {
 impl ChatLinks {
     pub fn new(me: PeerId, ice: IceConfig, puncher: Arc<Puncher>, out: impl Fn(PeerId) -> Arc<dyn Outbox> + Send + Sync + 'static) -> Arc<Self> {
         let _ = epoch();
-        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), kinds: Mutex::default(), told: Mutex::default(), peers: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), on_data: Arc::default(), on_clock: Arc::default(), stopped: AtomicBool::new(false), me_weak: Default::default(), tries: Mutex::default(), last_up: Mutex::default(), remaking: Mutex::default(), needs_hole: Mutex::default(), making: Mutex::default(), made: std::sync::Condvar::new() });
+        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), kinds: Mutex::default(), told: Mutex::default(), peers: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), on_data: Arc::default(), on_clock: Arc::default(), stopped: AtomicBool::new(false), need_proof: AtomicBool::new(false), modes: Mutex::default(), me_weak: Default::default(), tries: Mutex::default(), last_up: Mutex::default(), remaking: Mutex::default(), needs_hole: Mutex::default(), making: Mutex::default(), made: std::sync::Condvar::new() });
         let _ = c.me_weak.set(Arc::downgrade(&c));
         // The other side started punching for our link (its failure came first): join in. Also
         // for an open link on a punched hole that went quiet (its break, seen there first: it
@@ -380,14 +395,129 @@ impl ChatLinks {
         self.files_channel(id).map(|ch| ch.property::<u64>("buffered-amount"))
     }
 
+    /// What ties a chat proof to this very link (0.5, rounds 2 and 3 of the review): the SHA-256
+    /// of both DTLS certificates the link really uses, in order. Someone passing a proof on from
+    /// another link (a member in between, or a server holding the DTLS) has other ones there.
+    /// None: DTLS not up yet, or their certificate not the one they named (`ice::dtls_ok`).
+    /// STREAMER_DEBUG_NO_LINK_BINDING: none, as before.
+    pub fn binding(&self, id: PeerId) -> Option<String> {
+        if std::env::var_os("STREAMER_DEBUG_NO_LINK_BINDING").is_some() {
+            return None;
+        }
+        // As checked once the link came up (`ice::check_dtls`, on its own thread), never read
+        // from webrtcbin here; the chat's frames wait for it on their own thread (`attach`).
+        self.links.lock().unwrap().get(&id).and_then(|l| l.bind.lock().unwrap().clone())
+    }
+
+    /// From now on each new link's media waits until its other side proved who it is there
+    /// (`proven`, told by the chat): a chat that checks proofs calls this before links open.
+    pub fn require_proof(&self) {
+        self.need_proof.store(true, Ordering::SeqCst);
+        // Links made before (no chat yet to prove anything on them) wait too (round 5).
+        let modes = self.modes.lock().unwrap().clone();
+        for (id, l) in self.links.lock().unwrap().iter() {
+            l.proven.store(modes.get(id) == Some(&false) || l.proofed.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+    }
+
+    /// What the member with `id` said in its chat hello: `strict` for a 0.5 one (or one seen with
+    /// a 0.5 link before).
+    pub fn seen(&self, id: PeerId, strict: bool) {
+        // Only ever stricter: a later hello or version cannot loosen it (a server could send one
+        // in someone's name, round 6 of the review).
+        let now = {
+            let mut m = self.modes.lock().unwrap();
+            let e = m.entry(id).or_insert(strict);
+            *e |= strict;
+            *e
+        };
+        // A 0.4 one's media goes without proofs (as before); a strict one's waits for its proof.
+        if let Some(l) = self.links.lock().unwrap().get(&id) {
+            l.proven.store(!now || l.proofed.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+    }
+
+    /// The member with `id` proved a key that is not the one known for its name (held until
+    /// the user trusts it): strict, and its media waits (round 7 of the review: one taken for a
+    /// 0.4 one went on).
+    pub fn hold(&self, id: PeerId) {
+        self.seen(id, true);
+    }
+
+    /// A trusted 0.4 member proved itself on the link `on` (or the user trusted a held one):
+    /// its media goes the 0.4 way, on that link only, checked and set in one step (rounds 9 and
+    /// 12 of the review).
+    pub fn loosen_on(&self, id: PeerId, on: &LinkToken) {
+        let links = self.links.lock().unwrap();
+        let Some(l) = links.get(&id).filter(|l| Arc::ptr_eq(&l.alive, &on.0) && l.alive.load(Ordering::SeqCst)) else { return };
+        self.modes.lock().unwrap().insert(id, false);
+        l.proofed.store(true, Ordering::SeqCst);
+        l.proven.store(true, Ordering::SeqCst);
+    }
+
+    /// The member with `id` left: what it said goes with it (an id the server gives again later
+    /// is someone new).
+    pub fn forget_mode(&self, id: PeerId) {
+        self.modes.lock().unwrap().remove(&id);
+    }
+
+    /// Whether the member with `id` takes media only over the pair's proven link (Some(true): a
+    /// 0.5 one), any way as before (Some(false): 0.4), or not known yet (no chat hello). Without a
+    /// chat that asks for proofs: any way (round 5 of the review, the user's call).
+    pub fn strict(&self, id: PeerId) -> Option<bool> {
+        if !self.need_proof.load(Ordering::SeqCst) || std::env::var_os("STREAMER_DEBUG_MEDIA_UNPROVEN").is_some() {
+            return Some(false);
+        }
+        self.modes.lock().unwrap().get(&id).copied()
+    }
+
+    /// The other side of the link `on` (`current_link`, the one its proof came on) proved who
+    /// it is: its media may go. Nothing if the link with `id` is another one by now (made anew
+    /// while the proof was being checked: round 11 of the review).
+    pub fn proven_on(&self, id: PeerId, on: &LinkToken) {
+        // Checked and set in one step under the links' lock: a remake between the two would
+        // get this proof (round 12 of the review).
+        let links = self.links.lock().unwrap();
+        match links.get(&id).filter(|l| Arc::ptr_eq(&l.alive, &on.0) && l.alive.load(Ordering::SeqCst)) {
+            Some(l) => {
+                l.proofed.store(true, Ordering::SeqCst);
+                if !l.proven.swap(true, Ordering::SeqCst) {
+                    eprintln!("chat: {id} proved itself on its link; media may go");
+                }
+            }
+            None => eprintln!("chat: {id}'s proof came on a link that is gone; its media waits for the next"),
+        }
+    }
+
+    /// What the members left in the room are: the others' modes go (one that left while we
+    /// were away from the server, its id someone else's next: round 11 of the review).
+    pub fn keep_modes(&self, here: &[PeerId]) {
+        self.modes.lock().unwrap().retain(|id, _| here.contains(id));
+    }
+
+    /// Someone is in between on the link with `id` (its proof names other certificates): it is
+    /// made anew (on a thread of its own).
+    pub fn in_between(&self, id: PeerId) {
+        let w = self.links.lock().unwrap().get(&id).map(|l| l.webrtc.clone());
+        if let Some(w) = w {
+            // As a failed try (longer waits each time), not as a link that was up (at once):
+            // someone in between who stays would have it made anew again and again (round 5).
+            eprintln!("chat: someone is in between on the link with {id}; it is made anew");
+            self.failed(id, w, false);
+        }
+    }
+
     /// Links opening (their chat channel) and closing.
     pub fn on_link(&self, f: impl Fn(PeerId, bool) + Send + Sync + 'static) {
         *self.on_link.lock().unwrap() = Some(Arc::new(f));
     }
 
     fn closed(&self, id: PeerId, l: &Link) {
+        l.alive.store(false, Ordering::SeqCst);
         if l.was_open.load(Ordering::SeqCst) {
-            if let Some(f) = self.on_link.lock().unwrap().clone() {
+            // Not under the lock while it runs (a hook may take a while: round 10).
+            let f = self.on_link.lock().unwrap().clone();
+            if let Some(f) = f {
                 f(id, false);
             }
         }
@@ -419,7 +549,7 @@ impl ChatLinks {
             }
             told.insert(id, Instant::now());
         }
-        Prefixed { inner: (self.out)(id), tag: "m/" }.send("v", crate::link::VERSION);
+        Prefixed { inner: (self.out)(id), tag: "m/" }.send("v", crate::link::version());
     }
 
     /// Tells `id` we have chat (they connect with us; see the module's comment). To a member
@@ -455,7 +585,12 @@ impl ChatLinks {
 
     /// `id` is gone from the room: its link closes and what we knew of it goes.
     pub fn gone(&self, id: PeerId) {
+        // What it said goes too, on every way out (a reconnect's list without it kept a 0.4
+        // one's mode for whoever the server gave the id to next: round 10 of the review).
+        self.forget_mode(id);
         self.remove(id);
+        // Again: a frame meanwhile (its link stopping) may have said one.
+        self.forget_mode(id);
         self.kinds.lock().unwrap().remove(&id);
         self.told.lock().unwrap().remove(&id);
         self.peers.lock().unwrap().remove(&id);
@@ -490,6 +625,12 @@ impl ChatLinks {
         };
         for (id, queued, hello) in late {
             eprintln!("chat: {id} did not tell its version in {} s: an older version, the old chat link", crate::link::DECIDE_AFTER.as_secs());
+            // Says nothing of its media: only its chat hello does (a server could keep a 0.5
+            // one's version back: round 7 of the review, the user's call). Tests only:
+            // STREAMER_DEBUG_OLD_BY_SIGNALING: taken for a 0.4 one (tools have no chat).
+            if old_by_signaling() {
+                self.seen(id, false);
+            }
             if hello {
                 self.out(id).send("hi", "");
             }
@@ -515,6 +656,18 @@ impl ChatLinks {
             kinds.insert(from, Kind::Unified);
             was
         };
+        // Its version: 2 or more (0.5) makes it strict. A lower one loosens nothing: only its
+        // chat hello can (a server could say 1 in a 0.5 one's name: round 7 of the review, the
+        // user's call). Tests only: STREAMER_DEBUG_OLD_BY_SIGNALING: 1 lets its media go (tools).
+        if kind == "v" {
+            let digits: String = payload.trim().chars().take_while(|c| c.is_ascii_digit()).take(9).collect();
+            let v: u32 = digits.parse().unwrap_or(0);
+            if v >= 2 {
+                self.seen(from, true);
+            } else if old_by_signaling() {
+                self.seen(from, false);
+            }
+        }
         if was != 2 {
             eprintln!("chat: {from} has the one connection (version {})", if kind == "v" { payload } else { "?" });
             if was == 1 {
@@ -892,6 +1045,20 @@ impl ChatLinks {
         }
         crate::ice::configure(&webrtc, &ice);
         pipeline.add(&webrtc).map_err(|e| e.to_string())?;
+        // Their DTLS certificate checked once it is up: someone in between, the link fails and
+        // is made anew (round 3 of the 0.5 review).
+        // Both certificates kept for the chat's link proofs (`binding`), made on that check's own
+        // thread, never read from webrtcbin on a data channel's.
+        let bind: Arc<Mutex<Option<String>>> = Arc::default();
+        {
+            let (me, this, keep) = (self.me_weak.get().cloned().unwrap_or_default(), webrtc.downgrade(), bind.clone());
+            let good = move |a: String, b: String| *keep.lock().unwrap() = Some(if a <= b { format!("{a}|{b}") } else { format!("{b}|{a}") });
+            crate::ice::check_dtls(&webrtc, format!("link {id}"), good, move || {
+                if let (Some(c), Some(w)) = (me.upgrade(), this.upgrade()) {
+                    c.failed(id, w, true);
+                }
+            });
+        }
         // The one connection: every media transceiver now, fed later (`crate::link`).
         let media = if unified {
             let m = crate::link::Media::new(&pipeline, &webrtc)?;
@@ -929,6 +1096,10 @@ impl ChatLinks {
             sent: Arc::new(Mutex::new(Instant::now())),
             handled: Arc::default(),
             was_open: Arc::default(),
+            bind,
+            proven: Arc::new(AtomicBool::new(!self.need_proof.load(Ordering::SeqCst) || self.modes.lock().unwrap().get(&id) == Some(&false))),
+            proofed: AtomicBool::new(false),
+            alive: Arc::new(AtomicBool::new(true)),
             relay: relay.clone(),
         };
         let out = self.out(id);
@@ -970,7 +1141,7 @@ impl ChatLinks {
                 }
             });
         }
-        let hooks = Hooks { id, chat: link.chat.clone(), files: link.files.clone(), heard: link.heard.clone(), was_open: link.was_open.clone(), on_text: self.on_text.clone(), on_link: self.on_link.clone(), on_data: self.on_data.clone(), on_clock: self.on_clock.clone() };
+        let hooks = Hooks { id, chat: link.chat.clone(), files: link.files.clone(), heard: link.heard.clone(), was_open: link.was_open.clone(), on_text: self.on_text.clone(), on_link: self.on_link.clone(), on_data: self.on_data.clone(), on_clock: self.on_clock.clone(), bind: link.bind.clone(), alive: link.alive.clone() };
         {
             let h = hooks.clone();
             webrtc.connect("on-data-channel", false, move |v| {
@@ -983,7 +1154,7 @@ impl ChatLinks {
         crate::drain_bus(&pipeline, "chat");
         pipeline.set_state(gst::State::Playing).map_err(|e| format!("chat link: {e}"))?;
         if let (Some(p), Some(m)) = (&peer, &link.media) {
-            p.attach(&webrtc, m, link.hole.is_some());
+            p.attach(&webrtc, m, link.hole.is_some(), link.proven.clone());
         }
         if offerer {
             for label in ["chat", "files"] {
@@ -1327,6 +1498,10 @@ struct Hooks {
     on_link: Arc<Mutex<Option<OnLink>>>,
     on_data: Arc<Mutex<Option<OnData>>>,
     on_clock: Arc<Mutex<Option<OnClock>>>,
+    /// The link's checked certificates (`Link::bind`).
+    bind: Arc<Mutex<Option<String>>>,
+    /// `Link::alive`.
+    alive: Arc<AtomicBool>,
 }
 
 impl Hooks {
@@ -1334,7 +1509,9 @@ impl Hooks {
         *self.heard.lock().unwrap() = Instant::now();
         if !self.was_open.swap(true, Ordering::SeqCst) {
             eprintln!("chat: link with {} open", self.id);
-            if let Some(f) = self.on_link.lock().unwrap().clone() {
+            // Not under the lock while it runs (a hook may take a while: round 10).
+            let f = self.on_link.lock().unwrap().clone();
+            if let Some(f) = f {
                 f(self.id, true);
             }
         }
@@ -1344,6 +1521,50 @@ impl Hooks {
         match ch.label().as_deref() {
             Some("chat") => {
                 let (heard, on_text, on_clock, id, wch) = (self.heard.clone(), self.on_text.clone(), self.on_clock.clone(), self.id, ch.downgrade());
+                // The chat's frames go to a thread of this link's, in order: webrtcbin's own
+                // thread never waits for the chat (it holds webrtcbin's lock: reading webrtcbin
+                // or waiting for its certificate check there froze the link, rounds 3 and 4 of
+                // the review). That thread hands them on once the link's certificates are
+                // checked (`Link::bind`, what its proofs name), 10 s at most.
+                // At most 512 frames wait (a member flooding them while its link is not checked
+                // yet, or faster than the chat takes them: dropped, round 5 of the review).
+                let (tx, rx) = std::sync::mpsc::sync_channel::<String>(512);
+                let full_said = AtomicBool::new(false);
+                {
+                    let (bind, on_text, alive) = (self.bind.clone(), on_text.clone(), self.alive.clone());
+                    let spawned = std::thread::Builder::new().name(format!("chat-in-{id}")).spawn(move || {
+                        let since = Instant::now();
+                        let mut ready = false;
+                        for t in rx {
+                            // A closed link's frames are not the next link's.
+                            if !alive.load(Ordering::SeqCst) {
+                                continue;
+                            }
+                            while !ready && alive.load(Ordering::SeqCst) && bind.lock().unwrap().is_none() && since.elapsed() < Duration::from_secs(30) {
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                            if !alive.load(Ordering::SeqCst) {
+                                continue;
+                            }
+                            if !ready && bind.lock().unwrap().is_none() {
+                                eprintln!("chat: link {id}: its certificates not checked in 30 s; its proofs will not hold");
+                            }
+                            ready = true;
+                            // Not under the lock while it runs (a hook may take a while: round 10).
+                            // What it proves is this link's (`current_link`), never one made
+                            // after it under the same id (round 11 of the review).
+                            let f = on_text.lock().unwrap().clone();
+                            if let Some(f) = f {
+                                CURRENT.with(|c| *c.borrow_mut() = Some(LinkToken(alive.clone())));
+                                f(id, t);
+                                CURRENT.with(|c| *c.borrow_mut() = None);
+                            }
+                        }
+                    });
+                    if let Err(e) = spawned {
+                        eprintln!("chat: link {id}: no thread for its chat ({e}); its chat will not work");
+                    }
+                }
                 ch.connect("on-message-string", false, move |v| {
                     *heard.lock().unwrap() = Instant::now();
                     if let Ok(Some(t)) = v[1].get::<Option<String>>() {
@@ -1353,8 +1574,11 @@ impl Hooks {
                                 ch.emit_by_name::<()>("send-string", &[&Some(r)]);
                             }
                         } else if t != KA {
-                            if let Some(f) = on_text.lock().unwrap().clone() {
-                                f(id, t);
+                            if let Err(std::sync::mpsc::TrySendError::Full(_)) = tx.try_send(t) {
+                                // Said once a link (a flood would fill the log).
+                                if !full_said.swap(true, Ordering::Relaxed) {
+                                    eprintln!("chat: link {id}: too many frames waiting; dropped");
+                                }
                             }
                         }
                     }
@@ -1372,12 +1596,18 @@ impl Hooks {
                 }
             }
             Some("files") => {
-                let (heard, on_data, id) = (self.heard.clone(), self.on_data.clone(), self.id);
+                let (heard, on_data, id, alive) = (self.heard.clone(), self.on_data.clone(), self.id, self.alive.clone());
                 ch.connect("on-message-data", false, move |v| {
+                    // A closed link's pieces are not the next link's (round 11).
+                    if !alive.load(Ordering::SeqCst) {
+                        return None;
+                    }
                     // Data counts as hearing the other side too (a big download keeps it busy).
                     *heard.lock().unwrap() = Instant::now();
                     if let Ok(Some(b)) = v[1].get::<Option<gst::glib::Bytes>>() {
-                        if let Some(f) = on_data.lock().unwrap().clone() {
+                        // Not under the lock while it runs (a hook may take a while: round 10).
+                        let f = on_data.lock().unwrap().clone();
+                        if let Some(f) = f {
                             f(id, b.to_vec());
                         }
                     }
@@ -1413,4 +1643,24 @@ mod tests {
         let w: Vec<u64> = (1..=9).map(|n| retry_wait(n).as_secs()).collect();
         assert_eq!(w, vec![0, 15, 30, 60, 120, 240, 300, 300, 300]);
     }
+}
+
+/// Tests only: a member's signaling (version 1, or none) says it is a 0.4 one, as in round 6
+/// (tools such as host.exe have no chat to say so).
+fn old_by_signaling() -> bool {
+    std::env::var_os("STREAMER_DEBUG_OLD_BY_SIGNALING").is_some()
+}
+
+/// Which link a chat frame being handled came on (`current_link`).
+#[derive(Clone)]
+pub struct LinkToken(Arc<AtomicBool>);
+
+thread_local! {
+    static CURRENT: std::cell::RefCell<Option<LinkToken>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The link the chat frame now being handled came on (on its `chat-in` thread; None elsewhere):
+/// what a proof proves is that link's (`ChatLinks::proven_on`).
+pub fn current_link() -> Option<LinkToken> {
+    CURRENT.with(|c| c.borrow().clone())
 }

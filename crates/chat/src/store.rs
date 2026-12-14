@@ -38,6 +38,14 @@ pub trait ChatStore: Send {
     fn convs(&self) -> Result<Vec<(String, i64)>, String>;
     /// The message a file was shared with.
     fn file_message(&self, file_id: &str) -> Result<Option<Message>, String>;
+    /// Its owner sent two different files under this id (another content, size or name): it is
+    /// not downloaded (round 2 of the 0.5 review: the same bytes said again as "cat.png" came by
+    /// themselves as a picture). Another owner's file with the same id does not count here: a
+    /// file is its first message's (`file_message`), a card of another owner's is not it.
+    fn file_clash(&self, file_id: &str) -> Result<bool, String> {
+        let _ = file_id;
+        Ok(false)
+    }
     /// Where a file is on this computer (ours, shared; or downloaded here). Not synced.
     fn set_local(&mut self, f: &LocalFile) -> Result<(), String>;
     fn local(&self, file_id: &str) -> Result<Option<LocalFile>, String>;
@@ -48,6 +56,31 @@ pub trait ChatStore: Send {
     /// go through this one.
     fn reader(&self) -> Option<Reader> {
         None
+    }
+    /// The ML-DSA public key kept for the member with Ed25519 `key` (hex), if any; empty: they
+    /// were seen with a 0.5 link but no layer (0.5: such a member's links must keep both).
+    fn pinned_pq(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        let _ = key;
+        Ok(None)
+    }
+    /// Keeps `pq` as `key`'s ML-DSA public key, in place of one kept before (a new key bound by
+    /// the same Ed25519 key: the user's call 2026-12-10, "accept and show").
+    fn pin_pq(&mut self, key: &str, pq: &[u8]) -> Result<(), String> {
+        let _ = (key, pq);
+        Ok(())
+    }
+    /// The keys known proving themselves as `name` in the chat `scope` (a room's): the
+    /// same name with another key is someone else, or someone in between (round 6 of the 0.5
+    /// review, the user's call: "remember the key by its name").
+    /// More than one when the user trusted another (a second PC, two people of one name: round 7).
+    fn name_keys(&self, scope: &str, name: &str) -> Result<Vec<String>, String> {
+        let _ = (scope, name);
+        Ok(vec![])
+    }
+    /// Keeps `key` as one for `name` in `scope` (the first seen, or one the user trusted).
+    fn add_name_key(&mut self, scope: &str, name: &str, key: &str) -> Result<(), String> {
+        let _ = (scope, name, key);
+        Ok(())
     }
 }
 
@@ -149,6 +182,28 @@ fn e(err: rusqlite::Error) -> String {
     err.to_string()
 }
 
+/// A copy of the chat store at `src` into a new file `dst` (SQLite's VACUUM INTO: whole and
+/// consistent while the app writes to it).
+pub fn copy_db(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    let db = Connection::open(src).map_err(e)?;
+    db.busy_timeout(std::time::Duration::from_secs(5)).map_err(e)?;
+    let _ = std::fs::remove_file(dst);
+    db.execute("VACUUM INTO ?1", params![dst.to_string_lossy()]).map_err(e)?;
+    Ok(())
+}
+
+/// Whether `path` is a chat store: SQLite, whole, with the messages table.
+pub fn check_db(path: &std::path::Path) -> Result<(), String> {
+    use rusqlite::OpenFlags;
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(e)?;
+    let ok: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0)).map_err(e)?;
+    if ok != "ok" {
+        return Err(format!("damaged: {ok}"));
+    }
+    db.query_row("SELECT count(*) FROM messages", [], |r| r.get::<_, i64>(0)).map_err(e)?;
+    Ok(())
+}
+
 impl SqliteStore {
     pub fn open(path: &std::path::Path) -> Result<Self, String> {
         if let Some(dir) = path.parent() {
@@ -181,6 +236,9 @@ impl SqliteStore {
              CREATE INDEX IF NOT EXISTS messages_conv ON messages (conv, day, ts);
              CREATE TABLE IF NOT EXISTS acks (id TEXT NOT NULL, by_key TEXT NOT NULL, PRIMARY KEY (id, by_key));
              CREATE TABLE IF NOT EXISTS files (file_id TEXT PRIMARY KEY, msg_id TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS file_clash (file_id TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS pq_keys (key TEXT PRIMARY KEY, pq BLOB NOT NULL, since INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS known_names (scope TEXT NOT NULL, name TEXT NOT NULL, key TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY (scope, name, key));
              CREATE TABLE IF NOT EXISTS local_files (file_id TEXT PRIMARY KEY, path TEXT NOT NULL, conv TEXT NOT NULL, size INTEGER NOT NULL, mine INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS search (id TEXT PRIMARY KEY, conv TEXT NOT NULL, ts INTEGER NOT NULL, who TEXT NOT NULL, body TEXT NOT NULL, has INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS search_ts ON search (ts);",
@@ -221,6 +279,25 @@ fn parse(json: String) -> Option<Message> {
 }
 
 impl ChatStore for SqliteStore {
+    fn pinned_pq(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        use rusqlite::OptionalExtension;
+        self.db.query_row("SELECT pq FROM pq_keys WHERE key = ?1", [key], |r| r.get::<_, Vec<u8>>(0)).optional().map_err(|e| e.to_string())
+    }
+
+    fn name_keys(&self, scope: &str, name: &str) -> Result<Vec<String>, String> {
+        let mut q = self.db.prepare_cached("SELECT key FROM known_names WHERE scope = ?1 AND name = ?2").map_err(|e| e.to_string())?;
+        let rows = q.query_map(rusqlite::params![scope, name], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    fn add_name_key(&mut self, scope: &str, name: &str, key: &str) -> Result<(), String> {
+        self.db.execute("INSERT OR IGNORE INTO known_names (scope, name, key, since) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![scope, name, key, crate::now_ms()]).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    fn pin_pq(&mut self, key: &str, pq: &[u8]) -> Result<(), String> {
+        self.db.execute("INSERT OR REPLACE INTO pq_keys (key, pq, since) VALUES (?1, ?2, ?3)", rusqlite::params![key, pq, crate::now_ms()]).map(|_| ()).map_err(|e| e.to_string())
+    }
+
     fn add(&mut self, m: &Message) -> Result<bool, String> {
         let json = serde_json::to_string(m).map_err(|x| x.to_string())?;
         // One transaction: readers (their own connections) see the message with its files and
@@ -230,7 +307,14 @@ impl ChatStore for SqliteStore {
         if n == 1 {
             index(&tx, m)?;
             for f in &m.files {
-                // The first message with a file id keeps it (another cannot take it over).
+                // The first message with a file id keeps it (another cannot take it over); one
+                // with it for another file marks the id as a clash (`file_clash`).
+                use rusqlite::OptionalExtension;
+                let first: Option<String> = tx.query_row("SELECT m.json FROM files f JOIN messages m ON m.id = f.msg_id WHERE f.file_id = ?1", params![f.file_id], |r| r.get(0)).optional().map_err(e)?;
+                let other = first.and_then(parse).and_then(|o| o.files.into_iter().find(|x| x.file_id == f.file_id));
+                if other.is_some_and(|o| o.owner == f.owner && (o.sha256 != f.sha256 || o.size != f.size || o.name != f.name || o.mime != f.mime)) {
+                    tx.execute("INSERT OR IGNORE INTO file_clash (file_id) VALUES (?1)", params![f.file_id]).map_err(e)?;
+                }
                 tx.execute("INSERT OR IGNORE INTO files (file_id, msg_id) VALUES (?1, ?2)", params![f.file_id, m.id]).map_err(e)?;
             }
         }
@@ -305,6 +389,11 @@ impl ChatStore for SqliteStore {
     fn set_local(&mut self, f: &LocalFile) -> Result<(), String> {
         self.db.execute("INSERT OR REPLACE INTO local_files (file_id, path, conv, size, mine) VALUES (?1, ?2, ?3, ?4, ?5)", params![f.file_id, f.path.to_string_lossy(), f.conv, f.size as i64, f.mine]).map_err(e)?;
         Ok(())
+    }
+
+    fn file_clash(&self, file_id: &str) -> Result<bool, String> {
+        use rusqlite::OptionalExtension;
+        Ok(self.db.query_row("SELECT 1 FROM file_clash WHERE file_id = ?1", params![file_id], |_| Ok(())).optional().map_err(e)?.is_some())
     }
 
     fn local(&self, file_id: &str) -> Result<Option<LocalFile>, String> {
@@ -398,6 +487,21 @@ mod tests {
         assert_eq!(s.prune(day0 + DAY_MS).unwrap(), 3);
         assert_eq!(s.list("room:x", None, 10).unwrap(), vec![m3]);
         assert_eq!(s.acks(&m1.id).unwrap(), 0);
+    }
+
+    /// The ML-DSA key kept for a member: the last one given (a new one replaces it).
+    #[test]
+    fn pq_key_pinned_latest() {
+        let p = std::env::temp_dir().join(format!("chat-pin-{}.db", crate::model::random_hex(4)));
+        let mut s = SqliteStore::open(&p).unwrap();
+        assert_eq!(s.pinned_pq("k1").unwrap(), None);
+        s.pin_pq("k1", b"first").unwrap();
+        s.pin_pq("k1", b"second").unwrap();
+        drop(s);
+        assert_eq!(SqliteStore::open(&p).unwrap().pinned_pq("k1").unwrap().as_deref(), Some(&b"second"[..]));
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{ext}", p.display()));
+        }
     }
 
     #[test]

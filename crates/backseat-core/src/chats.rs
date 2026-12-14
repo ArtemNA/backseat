@@ -58,6 +58,36 @@ struct State {
     uploads: HashMap<String, HashMap<u64, (u64, u64)>>,
     /// File limits now (bytes a second: all uploads together, each download; 0: none).
     caps: (u64, u64),
+    /// The direct connection's pair (`chat::pair_id` of both keys), once the other proved
+    /// their key; None before and outside a direct connection.
+    direct_pair: Option<String>,
+    /// Files come here since the start: what is inside them (`chat::files::assess`).
+    assessed: HashMap<String, chat::files::Assessment>,
+    /// Members whose post-quantum key changed during this run (`Event::KeyChanged`).
+    key_changed: std::collections::HashSet<String>,
+    /// Members proven with another key than the one known for their name in that room: their
+    /// media waits for the user's "Trust" (round 6 of the review).
+    held: Vec<Held>,
+    /// Members whose link was held by someone in between during this run (`Event::InBetween`).
+    in_between: std::collections::HashSet<String>,
+}
+
+/// How safe a file from someone else looks: by what is inside, when it came since the start;
+/// else by its name only.
+pub fn file_assessment(file_id: &str, name: &str) -> chat::files::Assessment {
+    let seen = state().lock().unwrap().assessed.get(file_id).copied().unwrap_or_default();
+    chat::files::Assessment { dangerous: seen.dangerous || chat::files::dangerous_name(name), mismatch: seen.mismatch }
+}
+
+/// The pair of the direct connection now: the same for both sides and for every connection
+/// of the same two installs. None until the other side has proved its key (a few seconds).
+pub fn direct_pair() -> Option<String> {
+    state().lock().unwrap().direct_pair.clone()
+}
+
+/// The direct connection ended: no pair until the next one proves its other side.
+pub(crate) fn clear_direct_pair() {
+    state().lock().unwrap().direct_pair = None;
 }
 
 fn state() -> &'static Mutex<State> {
@@ -65,7 +95,7 @@ fn state() -> &'static Mutex<State> {
     S.get_or_init(Default::default)
 }
 
-fn dir() -> Option<std::path::PathBuf> {
+pub(crate) fn dir() -> Option<std::path::PathBuf> {
     if let Some(d) = std::env::var_os("STREAMER_CHAT_DIR") {
         return Some(d.into());
     }
@@ -111,8 +141,11 @@ pub fn attach(s: &Arc<Session>, name: &str) {
     // "room" chat is one of its own, never shown.
     let room_conv = if s.direct { chat::room_conv(&format!("direct-{}", chat::model::random_id())) } else { chat::room_conv(&room) };
     let weak_links = Arc::downgrade(&links);
+    let links_for_events = Arc::downgrade(&links);
     let my = id.public();
     let ev_room = room.clone();
+    let direct = s.direct;
+    let session = Arc::downgrade(s);
     let engine = Arc::new_cyclic(|weak: &Weak<Engine>| {
         let weak = weak.clone();
         Engine::new(
@@ -125,9 +158,83 @@ pub fn attach(s: &Arc<Session>, name: &str) {
                 l.send_text(to, f);
             }
         },
-        move |e| on_event(&ev_room, &my, &weak, e),
+        move |e| {
+            // The links hear who proved themselves on them (their media may go), and who did
+            // not hold (someone in between: made anew).
+            if let Some(l) = links_for_events.upgrade() {
+                match &e {
+                    Event::Peer { peer, key, name, trusted, old } => {
+                        // The link this proof came on: what follows is that link's only (one
+                        // made anew meanwhile proved nothing: round 11 of the review). None
+                        // (not a link's frame): nothing goes.
+                        let on = media::chat::current_link();
+                        // The name the room shows for it (the server's) reads as the one it
+                        // proved itself with: else a server could show anyone as "Bob" (round 7
+                        // of the review). STREAMER_DEBUG_NAME_KEY_ANY: not checked (spoiled).
+                        // (Not on a direct connection: its other side is named by its invite.)
+                        // A link from an id the room does not list yet waits for it (3 s at most;
+                        // not listed then: held, as another name: round 9 of the review).
+                        let listed = || session.upgrade().and_then(|s| s.peers().into_iter().find(|x| x.id == *peer)).map(|x| chat::files::shown_name(&x.name).chars().take(protocol::MAX_NAME_LEN).collect::<String>());
+                        let shown = if direct {
+                            None
+                        } else {
+                            let t = std::time::Instant::now();
+                            loop {
+                                match listed() {
+                                    Some(n) => break Some(n),
+                                    None if t.elapsed() < std::time::Duration::from_secs(3) => std::thread::sleep(std::time::Duration::from_millis(100)),
+                                    // Never a name anyone has (one called "?" matched it: round 13).
+                                    None => break None,
+                                }
+                            }
+                        };
+                        let unlisted = !direct && shown.is_none();
+                        let other = if unlisted { Some("?".to_string()) } else { shown.filter(|n| chat::files::name_key(n) != chat::files::name_key(name) && std::env::var_os("STREAMER_DEBUG_NAME_KEY_ANY").is_none()) };
+                        if *trusted && other.is_none() {
+                            // A 0.4 one's media as before only now: proven here, its name holds.
+                            // Still listed (it may have left during the wait: its id is someone
+                            // else's next: round 10).
+                            match &on {
+                                Some(on) => {
+                                    if *old && (direct || listed().is_some()) {
+                                        l.loosen_on(*peer, on);
+                                    }
+                                    l.proven_on(*peer, on);
+                                }
+                                None => eprintln!("chat: {peer} proved itself off its link; nothing goes"),
+                            }
+                        } else {
+                            // Another key than the ones known for that name here, or another
+                            // name: its media waits (even one taken for a 0.4 one: round 7) for
+                            // the user's "Trust" (`trust_held`).
+                            if let Some(n) = &other {
+                                eprintln!("chat: {peer} proved itself as another name than the room shows ({}); its media waits for the user", crate::api::loggable(n));
+                            }
+                            l.hold(*peer);
+                            let mut st = state().lock().unwrap();
+                            st.held.retain(|h| !(h.room == ev_room && h.peer == *peer));
+                            st.held.push(Held { room: ev_room.clone(), peer: *peer, key: key.clone(), name: name.clone(), shown: other, old: *old, on, links: Arc::downgrade(&l), session: session.clone() });
+                            drop(st);
+                            bump();
+                        }
+                    }
+                    Event::PeerGone { peer } => {
+                        state().lock().unwrap().held.retain(|h| !(h.room == ev_room && h.peer == *peer));
+                    }
+                    Event::InBetween { peer, .. } => l.in_between(*peer),
+                    Event::Seen { peer, strict } => l.seen(*peer, *strict),
+                    _ => {}
+                }
+            }
+            on_event(&ev_room, &my, direct, &weak, e)
+        },
     )
     });
+    // Link proofs name their link (both DTLS certificates: rounds 2-3 of the 0.5 review), and
+    // its media waits for that proof (round 4, the user's call).
+    let wl = Arc::downgrade(&links);
+    engine.set_binding(move |peer| wl.upgrade().and_then(|l| l.binding(peer)));
+    links.require_proof();
     let w = Arc::downgrade(&engine);
     links.on_link(move |peer, open| {
         if let Some(e) = w.upgrade() {
@@ -155,7 +262,14 @@ pub fn attach(s: &Arc<Session>, name: &str) {
     engine.set_file_caps(caps.0, caps.1);
     // The old engine (a room joined again) is dropped after the lock: closing its store
     // and readers is not done while the UI waits on the chat state.
-    let old = state().lock().unwrap().rooms.insert(room, RoomChat { session: Arc::downgrade(s), engine });
+    let old = {
+        let mut st = state().lock().unwrap();
+        // A new direct connection: no pair until its other side proves its key.
+        if s.direct {
+            st.direct_pair = None;
+        }
+        st.rooms.insert(room, RoomChat { session: Arc::downgrade(s), engine })
+    };
     drop(old);
     start_ticker();
     GEN.fetch_add(1, Ordering::SeqCst);
@@ -190,6 +304,7 @@ fn start_ticker() {
         .name("chat-tick".into())
         .spawn(|| loop {
             std::thread::sleep(std::time::Duration::from_secs(5));
+            crate::dm_direct::prune();
             let engines: Vec<Arc<Engine>> = state().lock().unwrap().rooms.values().map(|r| r.engine.clone()).collect();
             for e in engines {
                 e.tick();
@@ -211,14 +326,20 @@ fn auto_picture(f: &chat::FileRef, by_mime: bool) -> bool {
 /// 2026-12-02). A download only asks; how many come at once is the owner's (`chat::files`:
 /// past its bound it says "busy" and they are asked again). Waiting for each here held every
 /// room's pictures behind an owner away or slow. At most 200 wait; more come on a click.
-fn auto_download(engine: Weak<Engine>, file_id: String) {
-    type Job = (Weak<Engine>, String);
+fn auto_download(engine: Weak<Engine>, file_id: String, author: String) {
+    type Job = (Weak<Engine>, String, String);
     static QUEUE: std::sync::OnceLock<std::sync::mpsc::SyncSender<Job>> = std::sync::OnceLock::new();
     let tx = QUEUE.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(200);
         let _ = std::thread::Builder::new().name("chat-auto-pictures".into()).spawn(move || {
-            for (w, id) in rx {
+            for (w, id, author) in rx {
                 let Some(e) = w.upgrade() else { continue };
+                // Only the author's own file: an id first said by someone else is theirs, never
+                // this message's (round 2 of the 0.5 review). STREAMER_DEBUG_FOREIGN_FILE_OK: any.
+                if e.file_owner(&id).as_deref() != Some(author.as_str()) && std::env::var_os("STREAMER_DEBUG_FOREIGN_FILE_OK").is_none() {
+                    eprintln!("chat: a picture's id is another member's file; not downloaded");
+                    continue;
+                }
                 if let Err(err) = e.download(&id) {
                     eprintln!("chat: picture not downloaded: {err}");
                 }
@@ -226,18 +347,110 @@ fn auto_download(engine: Weak<Engine>, file_id: String) {
         });
         tx
     });
-    if tx.try_send((engine, file_id)).is_err() {
+    if tx.try_send((engine, file_id, author)).is_err() {
         eprintln!("chat: too many pictures waiting; this one comes on a click");
     }
 }
 
-fn on_event(room: &str, my: &str, engine: &Weak<Engine>, e: Event) {
+/// Whether the member with `key` came with a new security (post-quantum) key during this run.
+pub fn key_changed(key: &str) -> bool {
+    state().lock().unwrap().key_changed.contains(key)
+}
+
+/// A member proven with a key other than the one known for its name (`State::held`).
+struct Held {
+    room: String,
+    peer: u64,
+    key: String,
+    name: String,
+    /// The name the room shows for it when not the one it proved itself with.
+    shown: Option<String>,
+    /// Its hello said 0.4: trusted, its media goes the 0.4 way.
+    old: bool,
+    /// The link it proved itself on: trusted, only that one's media goes.
+    on: Option<media::chat::LinkToken>,
+    links: Weak<media::chat::ChatLinks>,
+    session: Weak<Session>,
+}
+
+/// Members whose key is not the one known for their name: (room, key, name). Their voice and
+/// stream wait for `trust_held`.
+pub fn held_keys() -> Vec<HeldKey> {
+    state().lock().unwrap().held.iter().map(|h| HeldKey { room: h.room.clone(), peer: h.peer, key: h.key.clone(), name: h.name.clone(), shown: h.shown.clone() }).collect()
+}
+
+/// A member held (`held_keys`): its room, key, the name it proved itself with and, when the
+/// room shows another, that one.
+pub struct HeldKey {
+    pub room: String,
+    pub peer: u64,
+    pub key: String,
+    pub name: String,
+    pub shown: Option<String>,
+}
+
+/// The user trusts the new key of the member held in `room` with `key`: kept for its name, its
+/// media goes. Off the UI's thread (it writes the store).
+pub fn trust_held(room: &str, peer: u64, key: &str) {
+    let h = {
+        let mut st = state().lock().unwrap();
+        let i = st.held.iter().position(|h| h.room == room && h.peer == peer && h.key == key);
+        i.map(|i| st.held.remove(i))
+    };
+    let Some(h) = h else { return };
+    if let Some((e, _)) = engine(room) {
+        // Its key for the name it proved itself with. Another name the room shows is not
+        // kept for it: trusted for now only (else a click made anyone that name: round 8).
+        if h.shown.is_none() {
+            e.trust(&h.name, &h.key);
+        }
+    }
+    if let Some(l) = h.links.upgrade() {
+        // A 0.4 one: its media the 0.4 way, as one trusted from the start (round 9).
+        if let Some(on) = &h.on {
+            if h.old {
+                l.loosen_on(h.peer, on);
+            }
+            l.proven_on(h.peer, on);
+        }
+    }
+    // Its voice offer while held was not taken: started over.
+    if let Some(s) = h.session.upgrade() {
+        s.restart_voice_with(h.peer);
+    }
+    eprintln!("chat: the user trusted a member's new key ({})", crate::api::loggable(&h.name));
+    bump();
+}
+
+/// Whether someone was in between on a link with the member with `key` during this run.
+pub fn in_between(key: &str) -> bool {
+    state().lock().unwrap().in_between.contains(key)
+}
+
+fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event) {
     // STREAMER_DEBUG_FILE_GEN_ALL: a file's progress rereads everything (the spoiled variant).
     let progress = matches!(e, Event::Upload { .. } | Event::File { .. }) && std::env::var_os("STREAMER_DEBUG_FILE_GEN_ALL").is_none();
+    let mut direct_step = None;
+    // Whether files from its author may come by themselves here (0.5: only once allowed, for
+    // the person or the room; a "no" anywhere stops them). Looked up before the chat's lock:
+    // a direct connection's room is its pair, read under that same lock.
+    let auto_allowed = match &e {
+        Event::Message { msg, .. } if msg.author != my => crate::file_rights::auto_ok(&msg.author, crate::file_rights::room_scope(room).as_deref(), crate::server_of_room(room).as_deref()),
+        _ => false,
+    };
+    // A file come here: what is inside it, looked at once (16 bytes), off the UI's thread.
+    let assessed = match &e {
+        Event::File { file_id, state: chat::FileState::Done { path } } => Some((file_id.clone(), chat::files::assess(&path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), path))),
+        _ => None,
+    };
     let mut st = state().lock().unwrap();
+    if let Some((id, a)) = assessed {
+        st.assessed.insert(id, a);
+    }
     match e {
         Event::Message { msg, live } => {
-            // Pictures up to 5 MB from others come by themselves (shown in the chat). A picture
+            // Pictures up to 5 MB from others come by themselves once allowed (`auto_allowed`,
+            // 0.5; before: always), shown in the chat. A picture
             // by its name's extension, never by the type the sender wrote: "setup.exe" said to
             // be image/png came to the Downloads folder with no click (review 2026-12-02).
             // STREAMER_DEBUG_CHAT_AUTO_BY_MIME: by the sender's type (the spoiled variant).
@@ -245,12 +458,12 @@ fn on_event(room: &str, my: &str, engine: &Weak<Engine>, e: Event) {
             let auto: Vec<String> = msg
                 .files
                 .iter()
-                .filter(|f| std::env::var_os("STREAMER_DEBUG_CHAT_NO_AUTO").is_none() && msg.author != my && f.size <= chat::files::AUTO_IMAGE)
+                .filter(|f| auto_allowed && std::env::var_os("STREAMER_DEBUG_CHAT_NO_AUTO").is_none() && msg.author != my && f.size <= chat::files::AUTO_IMAGE)
                 .filter(|f| auto_picture(f, by_mime))
                 .map(|f| f.file_id.clone())
                 .collect();
             for id in auto {
-                auto_download(engine.clone(), id);
+                auto_download(engine.clone(), id, msg.author.clone());
             }
             st.names.insert(msg.author.clone(), msg.name.clone());
             // A private chat is one, whichever room it came through (it lives on "Home").
@@ -275,15 +488,42 @@ fn on_event(room: &str, my: &str, engine: &Weak<Engine>, e: Event) {
                 }
             }
         }
+        Event::Seen { .. } => {}
         Event::Peer { key, name, .. } => {
+            // Proven on a link now: no one in between there (a notice raised by someone who
+            // only said this key goes, round 5 of the review).
+            st.in_between.remove(&key);
+            // A direct connection has one other side: the pair is theirs and ours.
+            if direct && key != my {
+                // STREAMER_DEBUG_PAIR_RANDOM: a new id each connection, as the hidden
+                // "direct-<random>" chat had (the spoiled variant).
+                let pair = if std::env::var_os("STREAMER_DEBUG_PAIR_RANDOM").is_some() { format!("pair:{}", chat::model::random_id()) } else { chat::pair_id(my, &key) };
+                if st.direct_pair.is_none() {
+                    eprintln!("chat: direct pair {pair}");
+                    st.direct_pair = Some(pair);
+                }
+            }
             st.names.insert(key, name);
         }
         Event::Upload { file_id, peer, sent, size } => {
             st.uploads.entry(file_id).or_default().insert(peer, (sent, size));
         }
+        Event::Direct { key, name, what, id, text, .. } => direct_step = Some((key, name, what, id, text)),
+        Event::InBetween { key, name, .. } => {
+            eprintln!("chat: someone is in between on the link with a member ({})", crate::api::loggable(&name));
+            st.in_between.insert(key);
+        }
+        Event::KeyChanged { key, name } => {
+            eprintln!("chat: the security key of a member changed ({})", crate::api::loggable(&name));
+            st.key_changed.insert(key);
+        }
         Event::Delivered { .. } | Event::PeerGone { .. } | Event::File { .. } => {}
     }
     drop(st);
+    // A direct connection's step from a private chat: handled out of the chat's lock.
+    if let Some((key, name, what, id, text)) = direct_step {
+        crate::dm_direct::on_step(room, &key, &name, &what, &id, &text);
+    }
     if progress {
         FILE_GEN.fetch_add(1, Ordering::SeqCst);
     } else {
@@ -299,6 +539,126 @@ fn engine(room: &str) -> Option<(Arc<Engine>, bool)> {
     let st = state().lock().unwrap();
     let r = st.rooms.get(room)?;
     Some((r.engine.clone(), r.session.upgrade().is_some()))
+}
+
+/// Sends a direct connection's step to `key` over room `room`'s chat links (`dm_direct`).
+pub(crate) fn send_direct(room: &str, key: &str, what: &str, id: &str, text: &str) -> bool {
+    engine(room).filter(|(_, alive)| *alive).is_some_and(|(e, _)| e.send_direct(key, what, id, text))
+}
+
+/// Whether an animated picture (GIF or WebP) of `w`x`h` may be drawn: its blocks sound
+/// (`chat::files::animation_frames`), and decoded once here, as GPUI would, within 512 MB and
+/// with all its frames at full size within 256 MB, without an error (a decoder error GPUI only
+/// logs and tries again for ever: rounds 2 and 3 of the 0.5 review); the file 16 MB at most.
+/// Counted once per file as it is now (its size and time), on one worker off the UI's thread:
+/// None until then (the chat is drawn again when it is known).
+pub fn animation_ok(path: &std::path::Path, w: u32, h: u32) -> Option<bool> {
+    type Key = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
+    static SEEN: OnceLock<Mutex<HashMap<Key, Option<bool>>>> = OnceLock::new();
+    static WORK: OnceLock<Option<std::sync::mpsc::Sender<(Key, u32, u32)>>> = OnceLock::new();
+    let meta = std::fs::metadata(path).ok()?;
+    let key: Key = (path.to_path_buf(), meta.len(), meta.modified().ok());
+    let seen = SEEN.get_or_init(Default::default);
+    if let Some(v) = seen.lock().unwrap().get(&key) {
+        return *v;
+    }
+    let work = WORK.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(Key, u32, u32)>();
+        std::thread::Builder::new()
+            .name("chat-animations".into())
+            .spawn(move || {
+                for (key, w, h) in rx {
+                    // A decoder that panics takes nothing down: that file is no picture.
+                    let ok = key.1 <= 16 << 20 && std::panic::catch_unwind(|| animation_decodes(&key.0, w, h)).unwrap_or_else(|_| {
+                        eprintln!("chat: an animation's decoder broke; shown as a file");
+                        false
+                    });
+                    SEEN.get_or_init(Default::default).lock().unwrap().insert(key, Some(ok));
+                    bump();
+                }
+            })
+            .map_err(|e| eprintln!("chat: no thread for animations ({e}): they show as files"))
+            .ok()
+            .map(|_| tx)
+    });
+    let Some(tx) = work else {
+        seen.lock().unwrap().insert(key, Some(false));
+        return Some(false);
+    };
+    seen.lock().unwrap().insert(key.clone(), None);
+    if tx.send((key.clone(), w, h)).is_err() {
+        seen.lock().unwrap().insert(key, Some(false));
+        return Some(false);
+    }
+    None
+}
+
+/// `animation_ok`'s check: the walk, then every frame decoded (none kept).
+fn animation_decodes(path: &std::path::Path, w: u32, h: u32) -> bool {
+    use image::AnimationDecoder as _;
+    const BUDGET: u64 = 256 << 20;
+    if std::env::var_os("STREAMER_DEBUG_ANIMATION_ANY").is_some() {
+        return true;
+    }
+    if !chat::files::animation_frames(path).is_some_and(|n| n.saturating_mul(w as u64 * h as u64 * 4) <= BUDGET) {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else { return false };
+    let r = std::io::BufReader::new(file);
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(512 << 20);
+    limits.max_image_width = Some(w);
+    limits.max_image_height = Some(h);
+    let frames: Box<dyn Iterator<Item = image::ImageResult<image::Frame>>> = match chat::files::sniff_kind(path) {
+        Some("gif") => match image::codecs::gif::GifDecoder::new(r) {
+            Ok(mut d) => {
+                if image::ImageDecoder::set_limits(&mut d, limits).is_err() {
+                    return false;
+                }
+                Box::new(d.into_frames())
+            }
+            Err(_) => return false,
+        },
+        Some("webp") => match image::codecs::webp::WebPDecoder::new(r) {
+            Ok(mut d) => {
+                if image::ImageDecoder::set_limits(&mut d, limits).is_err() {
+                    return false;
+                }
+                if !d.has_animation() {
+                    return true;
+                }
+                Box::new(d.into_frames())
+            }
+            Err(_) => return false,
+        },
+        _ => return false,
+    };
+    let mut n = 0u64;
+    for f in frames {
+        if f.is_err() {
+            return false;
+        }
+        n += 1;
+        if n.saturating_mul(w as u64 * h as u64 * 4) > BUDGET {
+            return false;
+        }
+    }
+    n > 0
+}
+
+/// The UI draws the chat again (`chat_gen`).
+pub(crate) fn bump() {
+    GEN.fetch_add(1, Ordering::SeqCst);
+}
+
+/// The last name seen for a key.
+pub fn name_of(key: &str) -> Option<String> {
+    state().lock().unwrap().names.get(key).cloned()
+}
+
+/// Our name in room `room`'s chat.
+pub(crate) fn my_name_in(room: &str) -> Option<String> {
+    engine(room).map(|(e, _)| e.my_name())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -565,6 +925,11 @@ pub fn chat_share(room: &str, conv: &str, text: &str, paths: &[std::path::PathBu
 
 pub fn chat_file_state(room: &str, file_id: &str) -> chat::FileState {
     engine(room).map(|(e, _)| e.file_state(file_id)).unwrap_or(chat::FileState::Remote)
+}
+
+/// Whose file `file_id` is here: its first message's owner (`Engine::file_owner`).
+pub fn chat_file_owner(room: &str, file_id: &str) -> Option<String> {
+    engine(room).and_then(|(e, _)| e.file_owner(file_id))
 }
 
 pub fn chat_download(room: &str, file_id: &str) -> Result<(), String> {

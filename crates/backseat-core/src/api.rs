@@ -204,7 +204,7 @@ const REFUSED_LOG_EVERY: Duration = Duration::from_secs(30);
 
 /// Text from a request made safe for one log line: no line breaks or other control
 /// characters, at most 120 characters.
-fn loggable(s: &str) -> String {
+pub(crate) fn loggable(s: &str) -> String {
     s.chars().take(120).map(|c| if c.is_control() { '?' } else { c }).collect()
 }
 

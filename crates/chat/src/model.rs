@@ -33,9 +33,32 @@ pub struct Embed {
 }
 
 impl Embed {
+    /// Sizes only, as in 0.4: what is shown or opened is checked where it is (`web_url`,
+    /// `thumb_kind_ok`). Checked here, a 0.4 member's message with a WebP preview did not hold and
+    /// was asked for again at every resync (round 2 of the 0.5 review).
     fn in_bounds(&self) -> bool {
         self.url.len() <= 2048 && self.site.chars().count() <= 64 && self.title.chars().count() <= 300 && self.description.chars().count() <= 400 && self.thumb.as_ref().is_none_or(|t| t.len() <= MAX_THUMB)
     }
+}
+
+/// A web address (http or https): a preview's link is opened with the system's handler, and
+/// any other scheme (file:, \server\share, search-ms:, a program's own) could open or run
+/// something else with a click (round 1 of the 0.5 review).
+/// STREAMER_DEBUG_EMBED_ANY: any (the spoiled variant).
+pub fn web_url(u: &str) -> bool {
+    if std::env::var_os("STREAMER_DEBUG_EMBED_ANY").is_some() {
+        return true;
+    }
+    let l = u.trim_start().to_ascii_lowercase();
+    // No backslash (browsers read it as "/": the host shown would not be the one opened) and no
+    // direction marks.
+    (l.starts_with("https://") || l.starts_with("http://")) && !u.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\' || matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+}
+
+/// A preview's picture (base64) is a PNG or a JPEG, as `Embed::thumb` says: an animated GIF or
+/// WebP of thousands of frames fits in 40 KB and fills the memory when drawn (round 1).
+pub fn thumb_kind_ok(b64: &str) -> bool {
+    std::env::var_os("STREAMER_DEBUG_EMBED_ANY").is_some() || b64.starts_with("iVBORw0KGgo") || b64.starts_with("/9j/")
 }
 
 /// A file attached to a message: only where to get it. The bytes stay with its owner (and
@@ -147,6 +170,18 @@ pub fn dm_conv(a: &str, b: &str) -> String {
     }
 }
 
+/// "pair:<sha256 of both keys>": the two installs, the same for both and every time (lower
+/// key first), whichever server or connection brought them together. What a direct
+/// connection's own settings (files allowed and the like) are kept under.
+pub fn pair_id(a: &str, b: &str) -> String {
+    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+    let mut h = Sha256::new();
+    h.update(lo.as_bytes());
+    h.update(b":");
+    h.update(hi.as_bytes());
+    format!("pair:{}", hex(&h.finalize()))
+}
+
 /// The two keys of a private chat.
 pub fn dm_keys(conv: &str) -> Option<(&str, &str)> {
     let rest = conv.strip_prefix("dm:")?;
@@ -170,28 +205,145 @@ pub(crate) fn random_hex(n: usize) -> String {
 #[derive(Clone)]
 pub struct Identity {
     key: SigningKey,
+    /// The post-quantum second key (0.5, ML-DSA-65), kept beside this one (`pq_path`) and bound
+    /// to it by its signature (`pq_binding`). None: none yet (a key from a profile without one).
+    #[cfg(pq)]
+    pq: Option<std::sync::Arc<crate::pq::SignKey>>,
+}
+
+/// What the Ed25519 key signs to bind its ML-DSA key: this, then the ML-DSA public key.
+pub const PQ_BIND_CONTEXT: &[u8] = b"backseat pq key v1\n";
+
+/// Where the ML-DSA key of the key in `path` is kept: beside it, `<name>.pq` (hex).
+pub fn pq_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".pq");
+    path.with_file_name(name)
+}
+
+/// Whether `binding` is `key`'s (Ed25519, hex) signature binding `pq_public` to it.
+pub fn verify_pq_binding(key: &str, pq_public: &[u8], binding: &str) -> bool {
+    let mut data = PQ_BIND_CONTEXT.to_vec();
+    data.extend_from_slice(pq_public);
+    verify_sig(key, &data, binding)
 }
 
 impl Identity {
     pub fn generate() -> Self {
         let mut b = [0u8; 32];
         getrandom::getrandom(&mut b).expect("system random");
-        Self { key: SigningKey::from_bytes(&b) }
+        Self::from_key(SigningKey::from_bytes(&b))
     }
 
-    /// The key in `path` (64 hex digits), made and saved there the first time.
+    fn from_key(key: SigningKey) -> Self {
+        Self {
+            key,
+            #[cfg(pq)]
+            pq: None,
+        }
+    }
+
+    /// The key in `path` (64 hex digits), made and saved there the first time; its ML-DSA key
+    /// beside it (`pq_path`) too, made the first time it is missing (a key from before 0.5).
     pub fn load_or_create(path: &std::path::Path) -> std::io::Result<Self> {
+        let mut id = None;
         if let Ok(s) = std::fs::read_to_string(path) {
             if let Some(b) = unhex(s.trim()).and_then(|b| <[u8; 32]>::try_from(b).ok()) {
-                return Ok(Self { key: SigningKey::from_bytes(&b) });
+                id = Some(Self::from_key(SigningKey::from_bytes(&b)));
             }
         }
-        let id = Self::generate();
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(path, hex(&id.key.to_bytes()))?;
+        let id = match id {
+            Some(id) => id,
+            None => {
+                let id = Self::generate();
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                std::fs::write(path, hex(&id.key.to_bytes()))?;
+                id
+            }
+        };
+        #[cfg(pq)]
+        // Without the layer when its key cannot be had (a locked file, an old libcrypto): the
+        // chat goes on (round 2 of the 0.5 review: the whole chat was off).
+        let id = match id.clone().with_pq_from(&pq_path(path)) {
+            Ok(i) => i,
+            Err(e) => {
+                eprintln!("chat: no post-quantum key ({e}); the chat goes on without the layer");
+                id
+            }
+        };
         Ok(id)
+    }
+
+    /// The ML-DSA key in `p` (hex), made and saved there when missing or unreadable.
+    #[cfg(pq)]
+    pub fn with_pq_from(mut self, p: &std::path::Path) -> std::io::Result<Self> {
+        let io = |e: String| std::io::Error::other(e);
+        let kept = std::fs::read_to_string(p).ok().and_then(|s| unhex(s.trim())).and_then(|b| crate::pq::SignKey::from_bytes(&b).ok());
+        let k = match kept {
+            Some(k) => k,
+            None => {
+                // One there that does not read is kept aside, never written over (round 1 of
+                // the 0.5 review): its owner may still want it back.
+                if p.exists() {
+                    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                    let aside = p.with_extension(format!("pq.unreadable-{stamp}"));
+                    eprintln!("chat: the post-quantum key file does not read; kept aside, a new one made");
+                    std::fs::copy(p, &aside)?;
+                }
+                let k = crate::pq::SignKey::generate().map_err(io)?;
+                let tmp = p.with_extension("pq.tmp");
+                std::fs::write(&tmp, hex(&k.to_bytes().map_err(io)?))?;
+                std::fs::rename(&tmp, p)?;
+                k
+            }
+        };
+        self.pq = Some(std::sync::Arc::new(k));
+        Ok(self)
+    }
+
+    /// Whether `s` is an ML-DSA key as kept in its file (hex; where the layer is built, one that
+    /// loads): an import takes no other (round 1 of the 0.5 review).
+    pub fn pq_key_ok(s: &str) -> bool {
+        let Some(b) = unhex(s.trim()) else { return false };
+        #[cfg(pq)]
+        return crate::pq::SignKey::from_bytes(&b).is_ok();
+        #[cfg(not(pq))]
+        !b.is_empty()
+    }
+
+    /// A key as kept in its file (64 hex digits), if it is one (no ML-DSA key: `with_pq_from`).
+    pub fn from_secret_hex(s: &str) -> Option<Self> {
+        let b = <[u8; 32]>::try_from(unhex(s.trim())?).ok()?;
+        Some(Self::from_key(SigningKey::from_bytes(&b)))
+    }
+
+    /// The ML-DSA public key, when there is one.
+    pub fn pq_public(&self) -> Option<Vec<u8>> {
+        #[cfg(pq)]
+        return self.pq.as_ref().and_then(|k| k.public().ok());
+        #[cfg(not(pq))]
+        None
+    }
+
+    /// The Ed25519 signature binding the ML-DSA public key to this key (`verify_pq_binding`).
+    pub fn pq_binding(&self) -> Option<String> {
+        let p = self.pq_public()?;
+        let mut data = PQ_BIND_CONTEXT.to_vec();
+        data.extend_from_slice(&p);
+        Some(self.sign(&data))
+    }
+
+    /// An ML-DSA signature over `data`, when there is a key.
+    pub fn pq_sign(&self, data: &[u8]) -> Option<Vec<u8>> {
+        #[cfg(pq)]
+        return self.pq.as_ref().and_then(|k| k.sign(data).ok());
+        #[cfg(not(pq))]
+        {
+            let _ = data;
+            None
+        }
     }
 
     /// The public key, hex.
@@ -243,6 +395,49 @@ pub fn verify_sig(key: &str, data: &[u8], sig: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// A preview's link is opened only when it is a web address and its picture shown only when
+    /// it is a PNG or JPEG (round 1 of the 0.5 review: a link to \server\share or search-ms:
+    /// was opened with the system's handler on a click; an animated picture filled the memory).
+    /// The message itself still holds (a 0.4 member's with a WebP preview, round 2).
+    /// Spoiled (STREAMER_DEBUG_EMBED_ANY): any.
+    #[test]
+    fn previews_web_only() {
+        let me = Identity::generate();
+        let e = |url: &str, thumb: Option<&str>| Embed { url: url.into(), site: "YouTube".into(), title: "clip".into(), description: String::new(), thumb: thumb.map(String::from) };
+        assert!(web_url("https://www.youtube.com/watch?v=x") && web_url("http://example.com/a"));
+        for bad in [r"\203.0.113.5\s\clip.exe", "file:///C:/Windows/System32/calc.exe", r"search-ms:query=x&crumb=location:\a\b", "steam://run/1", "https://a.b/ c", r"https://evil.example\@youtube.com/watch", "https://a.b/\u{202E}gpj"] {
+            assert!(!web_url(bad), "{bad}");
+        }
+        assert!(thumb_kind_ok("/9j/4AAQ") && thumb_kind_ok("iVBORw0KGgoAAA"));
+        assert!(!thumb_kind_ok("R0lGODlh") && !thumb_kind_ok("UklGRg"), "GIF, WebP");
+        assert!(me.write_with("room:r", "A", 1, "x", None, vec![e("https://a.b/", Some("UklGRg"))]).verify().is_ok(), "a 0.4 message with a WebP preview holds");
+    }
+
+    /// The ML-DSA key is made beside the key file once and read back the same; its binding holds
+    /// for this key only.
+    #[cfg(pq)]
+    #[test]
+    fn pq_key_kept_and_bound() {
+        let dir = std::env::temp_dir().join(format!("chat-pq-{}", random_hex(4)));
+        let p = dir.join("chat.key");
+        let a = Identity::load_or_create(&p).unwrap();
+        let pa = a.pq_public().expect("a pq key");
+        assert!(pq_path(&p).is_file(), "kept beside chat.key");
+        let again = Identity::load_or_create(&p).unwrap();
+        assert_eq!(again.pq_public().unwrap(), pa, "the same key after a restart");
+        assert_eq!(again.public(), a.public());
+        let b = a.pq_binding().unwrap();
+        assert!(verify_pq_binding(&a.public(), &pa, &b));
+        let other = Identity::generate();
+        assert!(!verify_pq_binding(&other.public(), &pa, &b), "another member's key");
+        let mut wrong = pa.clone();
+        wrong[0] ^= 1;
+        assert!(!verify_pq_binding(&a.public(), &wrong, &b), "another pq key");
+        let sig = a.pq_sign(b"transcript").unwrap();
+        assert!(crate::pq::verify(&pa, b"transcript", &sig));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn signed_message_verifies_and_tampering_does_not() {
         let id = Identity::generate();
@@ -276,6 +471,16 @@ mod tests {
         assert_eq!(bad.len(), 32);
         assert_eq!(id.write("room:abc", "Ann", 1, "", None, vec![f(&bad)]).verify(), Err("bad file"));
         assert_eq!(id.write("room:abc", "Ann", 1, "", None, vec![f(&format!("../../{}", "0".repeat(26)))]).verify(), Err("bad file"));
+    }
+
+    #[test]
+    fn pair_id_is_the_same_both_ways_and_apart_for_other_pairs() {
+        let (a, b, c) = (Identity::generate().public(), Identity::generate().public(), Identity::generate().public());
+        assert_eq!(pair_id(&a, &b), pair_id(&b, &a));
+        assert_ne!(pair_id(&a, &b), pair_id(&a, &c));
+        assert!(pair_id(&a, &b).starts_with("pair:") && pair_id(&a, &b).len() == 5 + 64);
+        // Fixed for given keys: the same id on any later run.
+        assert_eq!(pair_id(&"1".repeat(64), &"0".repeat(64)), pair_id(&"0".repeat(64), &"1".repeat(64)));
     }
 
     #[test]

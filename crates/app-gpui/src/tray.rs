@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-const ICON: &[u8] = include_bytes!("../../app/icons/icon.png");
+const ICON: &[u8] = include_bytes!("../icons/icon.png");
 
 thread_local! {
     /// The menu's items, to put them in the UI language when it changes (UI thread only).

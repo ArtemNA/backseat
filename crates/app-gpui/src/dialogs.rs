@@ -114,6 +114,8 @@ pub enum SetTab {
     Watch,
     Voice,
     Updates,
+    /// Who may send files that come by themselves (0.5, `core::file_rights`).
+    Files,
     /// Remote control (the local API): apart from the rest, so its token is not on screen
     /// whenever the settings are open (on a stream, say).
     Remote,
@@ -135,6 +137,14 @@ pub struct SettingsState {
     sounding: Vec<String>,
     /// The API token is shown (hidden behind dots until asked).
     pub token_shown: bool,
+    /// Profile: export with the chat history.
+    pub profile_history: bool,
+    /// Profile: a file picked to import, checked, waiting for "Import and restart".
+    pub profile_pending: Option<(std::path::PathBuf, core::profile::Info)>,
+    /// Profile: what the last export or import said.
+    pub profile_status: String,
+    /// Profile: a picker or an export runs (one at a time).
+    pub profile_busy: bool,
 }
 
 #[derive(Default)]
@@ -1002,6 +1012,26 @@ impl Shell {
         self.dialogs.rename.as_ref().map(|(_, name)| name.focus_handle(cx).is_focused(window))
     }
 
+    /// The room our name at the bottom renames: the open one, connected (not a direct
+    /// connection: no room keeps a name there).
+    pub(crate) fn rename_me_room(&self) -> Option<crate::Room> {
+        if self.snap.direct.is_some() || !self.snap.connected {
+            return None;
+        }
+        self.current.clone()
+    }
+
+    /// Our name at the bottom clicked: "Change my name" for the open room.
+    /// STREAMER_DEBUG_NAME_CLICK_NONE: the click does nothing (the spoiled variant).
+    pub(crate) fn rename_me(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::env::var_os("STREAMER_DEBUG_NAME_CLICK_NONE").is_some() {
+            return;
+        }
+        if let Some(r) = self.rename_me_room() {
+            self.open_rename(r, window, cx);
+        }
+    }
+
     pub fn open_rename(&mut self, r: crate::Room, window: &mut Window, cx: &mut Context<Self>) {
         let name = cx.new(|cx| InputState::new(window, cx).default_value(r.name.clone()));
         name.focus_handle(cx).focus(window, cx);
@@ -1110,7 +1140,7 @@ impl Shell {
         let update = self.update.clone().or_else(|| self.dialogs.settings.as_ref().and_then(|s| s.update.clone())).or_else(|| self.dialogs.last_update.clone());
         let (threshold, sub) = self.threshold_slider(window, cx);
         subs.push(sub);
-        self.dialogs.settings = Some(SettingsState { tab, server, prefs, status: String::new(), update, scroll: ScrollHandle::new(), _subs: subs, threshold, sounding: Vec::new(), token_shown: false, send_logs: false });
+        self.dialogs.settings = Some(SettingsState { tab, server, prefs, status: String::new(), update, scroll: ScrollHandle::new(), _subs: subs, threshold, sounding: Vec::new(), token_shown: false, send_logs: false, profile_history: true, profile_pending: None, profile_status: String::new(), profile_busy: false });
         self.dialogs.open = Some(Open::Settings);
         // Programs playing sound: listed off the UI thread (every speaker's sessions), shown
         // when ready. STREAMER_DEBUG_SOUNDING_SYNC: listed here, as before (the spoiled variant).
@@ -1155,6 +1185,206 @@ impl Shell {
                 eprintln!("test: settings list stream.res first line {}", p.labels.first().map(|l| l.to_string()).unwrap_or_default());
             }
         }
+        cx.notify();
+    }
+
+    /// Settings, Files: the rights given (`core::file_rights`), each with "Remove"; a "never"
+    /// first. Read on each draw (a small list kept in memory, no disk).
+    fn files_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        use core::file_rights::{Right, Scope};
+        let mut rights = core::file_rights::list();
+        rights.sort_by_key(|(s, r, _)| (*r != Right::Deny, s.clone()));
+        let rows = rights.into_iter().enumerate().map(|(i, (scope, right, name))| {
+            let (kind, what) = match &scope {
+                Scope::Person(k) => (t("set.files_person"), if name.is_empty() { k.chars().take(8).collect() } else { name.clone() }),
+                Scope::Room(r) => (t("set.files_room"), if name.is_empty() { r.clone() } else { name.clone() }),
+                Scope::Server(s) => (t("set.files_server"), s.clone()),
+            };
+            let deny = right == Right::Deny;
+            div()
+                .id(("file-right", i))
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(rgb(color::rail()))
+                .child(div().w(px(90.)).flex_none().text_xs().text_color(rgb(color::muted())).child(kind))
+                .child(div().flex_1().min_w_0().truncate().text_color(rgb(color::bright())).child(what))
+                .child(div().flex_none().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(if deny { 0xff8a8f } else { 0x7ad18f })).child(t(if deny { "set.files_deny" } else { "set.files_allow" })))
+                .child(Button::new(("file-right-remove", i)).cursor_pointer().small().ghost().label(t("set.files_remove")).on_click(cx.listener(move |_, _, _, cx| {
+                    let scope = scope.clone();
+                    cx.background_executor().spawn(async move { core::file_rights::set(&scope, None, "") }).detach();
+                    cx.notify();
+                })))
+        });
+        let rows: Vec<_> = rows.collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(small(t("set.files_hint")))
+            .when(rows.is_empty(), |d| d.child(div().text_color(rgb(color::muted())).child(t("set.files_none"))))
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// Settings, General: moving the chat profile (key, and the history if wanted) to another
+    /// PC (`core::profile`).
+    fn profile_section(&self, cx: &mut Context<Self>) -> Div {
+        let Some(st) = self.dialogs.settings.as_ref() else { return div() };
+        let short = |k: &str| k.chars().take(8).collect::<String>();
+        let me = core::chats::my_key().map(|k| short(&k)).unwrap_or_else(|| "-".into());
+        let busy = st.profile_busy;
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::muted())).child(tu("set.profile")))
+            .child(small(tf("set.profile_hint", &[("key", &me)])))
+            .child(Checkbox::new("set-profile-history").cursor_pointer().label(t("set.profile_history")).checked(st.profile_history).on_click(cx.listener(|s, v: &bool, _, cx| {
+                if let Some(st) = s.dialogs.settings.as_mut() {
+                    st.profile_history = *v;
+                }
+                cx.notify();
+            })))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(Button::new("set-profile-export").cursor_pointer().label(t("set.profile_export")).disabled(busy).on_click(cx.listener(|s, _, w, cx| s.profile_pick(false, w, cx))))
+                    .child(Button::new("set-profile-import").cursor_pointer().label(t("set.profile_import")).disabled(busy).on_click(cx.listener(|s, _, w, cx| s.profile_pick(true, w, cx)))),
+            )
+            .child(div().text_xs().text_color(rgb(0xf0d48a)).child(t("set.profile_warn")));
+        if let Some((_, info)) = &st.profile_pending {
+            let history = if info.db_bytes == 0 { t("set.profile_no_history") } else { tf("set.profile_with_history", &[("mb", &format!("{:.1}", info.db_bytes as f64 / 1e6))]) };
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(color::rail()))
+                    .child(div().text_color(rgb(color::bright())).child(tf("set.profile_confirm", &[("key", &short(&info.public)), ("history", &history)])))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(Button::new("set-profile-apply").cursor_pointer().danger().label(t("set.profile_apply")).on_click(cx.listener(|s, _, _, cx| s.profile_apply(cx))))
+                            .child(Button::new("set-profile-cancel").cursor_pointer().ghost().label(t("set.profile_cancel")).on_click(cx.listener(|s, _, _, cx| {
+                                if let Some(st) = s.dialogs.settings.as_mut() {
+                                    st.profile_pending = None;
+                                }
+                                cx.notify();
+                            }))),
+                    ),
+            );
+        }
+        if !st.profile_status.is_empty() {
+            col = col.child(small(st.profile_status.clone()));
+        }
+        col
+    }
+
+    /// Export (a place to save to, then the file written) or import (a file, then checked and
+    /// shown for "Import and restart"): the picker on a thread of its own, the work off the UI
+    /// thread too.
+    fn profile_pick(&mut self, import: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(st) = self.dialogs.settings.as_mut() else { return };
+        if st.profile_busy {
+            return;
+        }
+        st.profile_busy = true;
+        st.profile_pending = None;
+        st.profile_status.clear();
+        let history = st.profile_history;
+        // The picker sits under the video windows: they hide while it is open (as the chat's).
+        self.chat.picking = true;
+        self.sync_videos_hidden(cx);
+        let owner = crate::hwnd().0 as isize;
+        let title = t(if import { "set.profile_import" } else { "set.profile_export" }).trim_end_matches('…').to_string();
+        const EXT: &str = "backseat-profile";
+        let kind = if import { crate::picker::Kind::One(EXT) } else { crate::picker::Kind::Save(format!("backseat.{EXT}"), EXT) };
+        let stuck = t("chat.picker_stuck").to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let picked = crate::picker::pick_one(owner, &title, kind);
+            let r: Result<Option<(std::path::PathBuf, core::profile::Info)>, String> = match picked {
+                Ok(crate::picker::Picked::Files(p)) if !p.is_empty() => {
+                    let path = p[0].clone();
+                    let r = if import { core::profile::check(&path) } else { core::profile::export(&path, history) };
+                    r.map(|info| Some((path, info)))
+                }
+                Ok(crate::picker::Picked::NotShown) => Err(stuck),
+                Ok(_) => Ok(None),
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(r);
+        });
+        let task = cx.background_executor().spawn(async move { rx.recv().unwrap_or(Ok(None)) });
+        cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
+            let r = task.await;
+            let _ = this.update_in(cx, |s, _, cx| {
+                s.chat.picking = false;
+                s.sync_videos_hidden(cx);
+                if let Some(st) = s.dialogs.settings.as_mut() {
+                    st.profile_busy = false;
+                    match r {
+                        Ok(Some((path, info))) if import => st.profile_pending = Some((path, info)),
+                        Ok(Some((path, _))) => st.profile_status = tf("set.profile_exported", &[("path", &path.display())]).to_string(),
+                        Ok(None) => {}
+                        Err(e) => st.profile_status = tf("set.profile_failed", &[("e", &e)]).to_string(),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// "Import and restart": the picked profile is put next to the current one, then the app
+    /// starts again (the new start puts it in place, `core::profile::apply_staged`).
+    /// The import (reading and checking the whole file: seconds for a big history) and the new
+    /// start run off the UI thread; then the app leaves its rooms and quits, as Quit does. A
+    /// new start that failed: the import made ready goes (`unstage`), nothing changes.
+    fn profile_apply(&mut self, cx: &mut Context<Self>) {
+        let Some(st) = self.dialogs.settings.as_mut() else { return };
+        if st.profile_busy {
+            return;
+        }
+        let Some((path, _)) = st.profile_pending.take() else { return };
+        st.profile_busy = true;
+        // Seconds for a big history: said, not a panel that just went.
+        st.profile_status = t("set.profile_importing").to_string();
+        let task = cx.background_executor().spawn(async move {
+            // A half-made import leaves nothing behind (`import` takes its own files away).
+            core::profile::import(&path)?;
+            core::profile::restart().inspect_err(|_| core::profile::unstage())
+        });
+        let app = self.core.clone();
+        cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+            let r = task.await;
+            let _ = this.update(cx, |s, cx| {
+                match r {
+                    Ok(()) => {
+                        // Gone from the screen first: leaving every room takes a moment.
+                        crate::hide_main_window();
+                        core::leave_everything(&app, std::time::Duration::from_millis(500));
+                        cx.quit();
+                    }
+                    Err(e) => {
+                        if let Some(st) = s.dialogs.settings.as_mut() {
+                            st.profile_busy = false;
+                            st.profile_status = tf("set.profile_failed", &[("e", &e)]).to_string();
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1459,11 +1689,18 @@ impl Shell {
                     set_setting("chat.files_full", serde_json::Value::Bool(*v));
                     cx.notify();
                 })))
+                // Watching: a longer delay against a network that holds streams back (0.5).
+                .child(Checkbox::new("set-high-latency").cursor_pointer().label(t("set.high_latency")).checked(crate::delay_ui::saved()).on_click(cx.listener(|_, v: &bool, _, cx| {
+                    crate::delay_ui::set_saved(*v);
+                    cx.notify();
+                })))
+                .child(small(t("set.high_latency_hint")))
                 .child(Checkbox::new("set-autostart").cursor_pointer().label(t("set.autostart")).checked(crate::autostart::wanted()).on_click(cx.listener(|_, v: &bool, _, cx| {
                     set_setting("autostart", serde_json::Value::Bool(*v));
                     crate::autostart::sync();
                     cx.notify();
                 })))
+                .child(self.profile_section(cx))
                 // Developer mode: the logs, the remote control tab, sending the logs to someone.
                 .child(Checkbox::new("set-dev").cursor_pointer().label(t("set.dev")).checked(dev_mode()).on_click(cx.listener(|s, v: &bool, _, cx| {
                     set_setting("dev", serde_json::Value::Bool(*v));
@@ -1653,6 +1890,7 @@ impl Shell {
                     .into_any_element()
             }
             SetTab::Remote => self.render_api_settings(cx),
+            SetTab::Files => self.files_page(cx),
             SetTab::Updates => div()
                 .flex()
                 .flex_col()
@@ -1707,7 +1945,7 @@ impl Shell {
                     .gap_4()
                     .px_6()
                     .pb_4()
-                    .child(div().w(px(150.)).flex_none().flex().flex_col().gap_1().child(tab_button(SetTab::General, "tab-general", t("set.general"), cx)).child(tab_button(SetTab::Stream, "tab-stream", t("set.stream"), cx)).child(tab_button(SetTab::Watch, "tab-watch", t("set.watch"), cx)).child(tab_button(SetTab::Voice, "tab-voice", t("set.voice"), cx)).child(tab_button(SetTab::Updates, "tab-updates", t("set.updates"), cx)).when(dev_mode() || crate::api::load().enabled, |d| d.child(tab_button(SetTab::Remote, "tab-remote", t("set.remote"), cx))))
+                    .child(div().w(px(150.)).flex_none().flex().flex_col().gap_1().child(tab_button(SetTab::General, "tab-general", t("set.general"), cx)).child(tab_button(SetTab::Stream, "tab-stream", t("set.stream"), cx)).child(tab_button(SetTab::Watch, "tab-watch", t("set.watch"), cx)).child(tab_button(SetTab::Voice, "tab-voice", t("set.voice"), cx)).child(tab_button(SetTab::Files, "tab-files", t("set.files"), cx)).child(tab_button(SetTab::Updates, "tab-updates", t("set.updates"), cx)).when(dev_mode() || crate::api::load().enabled, |d| d.child(tab_button(SetTab::Remote, "tab-remote", t("set.remote"), cx))))
                     .child(crate::scroll_y(div().id("set-page").overflow_y_scroll().track_scroll(&st.scroll).child(div().pb_2().pr_3().child(page)), &st.scroll).flex_1().min_w_0()),
             )
             .child(div().px_6().py_4().flex().justify_end().bg(rgb(color::side())).child(Button::new("set-close").cursor_pointer().primary().label(t("set.close")).on_click(cx.listener(|s, _, _, cx| s.close_dialog(cx)))))
@@ -1867,6 +2105,7 @@ pub fn test_dialogs(window: &mut Window, cx: &mut Context<Shell>) {
                 "watch" => SetTab::Watch,
                 "voice" | "voicetest" => SetTab::Voice,
                 "updates" => SetTab::Updates,
+                "files" => SetTab::Files,
                 "remote" => SetTab::Remote,
                 _ => SetTab::General,
             };

@@ -11,6 +11,11 @@ use std::io::Read;
 const LATEST: &str = "https://api.github.com/repos/ArtemNA/backseat/releases/latest";
 /// The recent releases, pre-releases included (for betas).
 const RECENT: &str = "https://api.github.com/repos/ArtemNA/backseat/releases?per_page=30";
+/// The releases as a feed: not the API, so not under its limit of 60 requests an hour for
+/// everyone behind one address (a friend's check got 403 there, 2026-12-11).
+const ATOM: &str = "https://github.com/ArtemNA/backseat/releases.atom";
+/// Where a release's files are: DOWNLOAD/<tag>/<file>.
+const DOWNLOAD: &str = "https://github.com/ArtemNA/backseat/releases/download";
 /// Every release with its notes ("what's new"), for the settings' link.
 pub const RELEASES_PAGE: &str = "https://github.com/ArtemNA/backseat/releases";
 const AGENT: &str = concat!("Backseat/", env!("CARGO_PKG_VERSION"));
@@ -115,9 +120,107 @@ fn get_text(url: &str) -> Result<String, String> {
 }
 
 /// The latest release; with `betas`, the newest of the recent releases with an installer,
-/// pre-releases included. STREAMER_UPDATE_URL / STREAMER_UPDATE_LIST_URL point at other JSON
-/// in the same shapes (tests).
+/// pre-releases included. From GitHub's API; when that fails (403: its hourly limit for an
+/// address, which many people may share), from the releases feed (`check_feed`).
+/// STREAMER_DEBUG_UPDATE_NO_FEED: the API only, as before (the spoiled variant).
 pub fn check(betas: bool) -> Result<Release, String> {
+    match check_api(betas) {
+        Ok(r) => Ok(r),
+        Err(e) if std::env::var_os("STREAMER_DEBUG_UPDATE_NO_FEED").is_some() => Err(e),
+        Err(e) => {
+            eprintln!("update: GitHub's API failed ({e}); the releases feed instead");
+            check_feed(betas).map_err(|f| format!("{e}; the releases feed: {f}"))
+        }
+    }
+}
+
+/// The newest release in the releases feed (betas only with `betas`: a tag with a pre-release
+/// part, as ours are) whose installer is there. The feed names no files: they are where every
+/// release has them (`DOWNLOAD`). STREAMER_UPDATE_ATOM_URL / STREAMER_UPDATE_DOWNLOAD_URL point
+/// elsewhere (tests).
+fn check_feed(betas: bool) -> Result<Release, String> {
+    let url = std::env::var("STREAMER_UPDATE_ATOM_URL").unwrap_or_else(|_| ATOM.to_string());
+    let base = std::env::var("STREAMER_UPDATE_DOWNLOAD_URL").unwrap_or_else(|_| DOWNLOAD.to_string());
+    let mut entries: Vec<FeedEntry> = feed_entries(&get_text(&url)?).into_iter().filter(|e| betas || !is_beta(&e.tag)).collect();
+    entries.sort_by(|a, b| version(&b.tag).cmp(&version(&a.tag)));
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    // A release may have no installer (yet): the next one down, a few at most.
+    for e in entries.into_iter().take(3) {
+        let latest = e.tag.trim_start_matches(['v', 'V']).to_string();
+        let name = format!("backseat-setup-{latest}.exe");
+        let link = format!("{base}/{}/{name}", e.tag);
+        if !reachable(&link) {
+            eprintln!("update: {} has no installer at {link}", e.tag);
+            continue;
+        }
+        return Ok(Release {
+            newer: is_newer(&latest, &current),
+            current,
+            latest,
+            notes: e.notes.chars().take(4000).collect(),
+            page: e.page,
+            installer: Some((name, link)),
+            sums: Some(format!("{base}/{}/SHA256SUMS.txt", e.tag)),
+        });
+    }
+    Err("no release with an installer in the feed".into())
+}
+
+/// Whether a file answers (its headers only: the body is not read).
+fn reachable(url: &str) -> bool {
+    agent().get(url).header("User-Agent", AGENT).call().is_ok()
+}
+
+#[derive(Debug, PartialEq)]
+struct FeedEntry {
+    tag: String,
+    page: String,
+    notes: String,
+}
+
+/// The entries of GitHub's releases feed: the tag (the end of its id), the page, the notes as
+/// text.
+fn feed_entries(xml: &str) -> Vec<FeedEntry> {
+    let between = |s: &str, a: &str, b: &str| -> Option<String> {
+        let i = s.find(a)? + a.len();
+        Some(s[i..i + s[i..].find(b)?].to_string())
+    };
+    xml.split("<entry>")
+        .skip(1)
+        .filter_map(|e| {
+            let id = between(e, "<id>", "</id>")?;
+            let tag = id.rsplit('/').next()?.trim().to_string();
+            if tag.is_empty() {
+                return None;
+            }
+            let page = between(e, "<link rel=\"alternate\" type=\"text/html\" href=\"", "\"").map(|h| unescape(&h)).unwrap_or_default();
+            let notes = between(e, "<content type=\"html\">", "</content>").map(|c| html_text(&unescape(&c))).unwrap_or_default();
+            Some(FeedEntry { tag: unescape(&tag), page, notes })
+        })
+        .collect()
+}
+
+fn unescape(s: &str) -> String {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&#x27;", "'").replace("&amp;", "&")
+}
+
+/// HTML notes as plain text: list items as "- ", paragraphs and items on lines of their own.
+fn html_text(html: &str) -> String {
+    let html = html.replace("<li>", "- ").replace("</li>", "\n").replace("</p>", "\n").replace("<br>", "\n");
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    unescape(&out).lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n")
+}
+
+fn check_api(betas: bool) -> Result<Release, String> {
     let json = if betas {
         let url = std::env::var("STREAMER_UPDATE_LIST_URL").unwrap_or_else(|_| RECENT.to_string());
         let list: serde_json::Value = serde_json::from_str(&get_text(&url)?).map_err(|e| e.to_string())?;
@@ -258,5 +361,106 @@ mod tests {
         let list = serde_json::json!([rel("v0.2.27-beta.2", false, true), rel("v0.2.27", false, true)]);
         assert_eq!(newest(&list).unwrap()["tag_name"], "v0.2.27");
         assert!(newest(&serde_json::json!([])).is_none());
+    }
+
+    /// A piece of GitHub's releases feed (as it was on 2026-12-11).
+    const FEED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Repository/1448619232/v9.9.9-beta.1</id>
+    <link rel="alternate" type="text/html" href="https://github.com/ArtemNA/backseat/releases/tag/v9.9.9-beta.1"/>
+    <title>9.9.9-beta.1</title>
+    <content type="html">&lt;ul&gt;
+&lt;li&gt;&lt;strong&gt;Lost video is sent again.&lt;/strong&gt; The pair&#39;s connection &amp;amp; more.&lt;/li&gt;
+&lt;/ul&gt;</content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1448619232/v9.9.8</id>
+    <link rel="alternate" type="text/html" href="https://github.com/ArtemNA/backseat/releases/tag/v9.9.8"/>
+    <content type="html">&lt;p&gt;Stable.&lt;/p&gt;</content>
+  </entry>
+</feed>"#;
+
+    #[test]
+    fn feed_entries_read() {
+        let e = feed_entries(FEED);
+        assert_eq!(e.len(), 2);
+        assert_eq!(e[0].tag, "v9.9.9-beta.1");
+        assert_eq!(e[0].page, "https://github.com/ArtemNA/backseat/releases/tag/v9.9.9-beta.1");
+        assert_eq!(e[0].notes, "- Lost video is sent again. The pair's connection & more.");
+        assert_eq!(e[1].tag, "v9.9.8");
+        assert_eq!(e[1].notes, "Stable.");
+    }
+
+    /// A local server as GitHub: the API answers 403 (its limit), the feed and the files are
+    /// there. The check takes the feed; betas on: the beta, off: the release; the download's
+    /// hash checks out. With STREAMER_DEBUG_UPDATE_NO_FEED (as before) the check fails.
+    #[test]
+    fn feed_when_the_api_refuses() {
+        use std::io::{BufRead, BufReader, Write};
+        let installer: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let hash = Sha256::digest(&installer).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (inst, hash2) = (installer.clone(), hash.clone());
+        std::thread::spawn(move || {
+            for c in listener.incoming() {
+                let Ok(mut c) = c else { continue };
+                let mut line = String::new();
+                let mut r = BufReader::new(c.try_clone().unwrap());
+                if r.read_line(&mut line).is_err() {
+                    continue;
+                }
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                let (status, body): (&str, Vec<u8>) = match path.as_str() {
+                    "/feed" => ("200 OK", FEED.as_bytes().to_vec()),
+                    p if p.ends_with("/backseat-setup-9.9.9-beta.1.exe") || p.ends_with("/backseat-setup-9.9.8.exe") => ("200 OK", inst.clone()),
+                    p if p.ends_with("/SHA256SUMS.txt") => {
+                        let v = if p.contains("beta") { "9.9.9-beta.1" } else { "9.9.8" };
+                        ("200 OK", format!("{hash2} *backseat-setup-{v}.exe\n").into_bytes())
+                    }
+                    p if p.starts_with("/api") => ("403 Forbidden", b"{\"message\":\"API rate limit exceeded\"}".to_vec()),
+                    _ => ("404 Not Found", vec![]),
+                };
+                let _ = write!(c, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = c.write_all(&body);
+            }
+        });
+        // Only this test sets these (the others read no environment).
+        std::env::set_var("STREAMER_UPDATE_URL", format!("{base}/api/latest"));
+        std::env::set_var("STREAMER_UPDATE_LIST_URL", format!("{base}/api/list"));
+        std::env::set_var("STREAMER_UPDATE_ATOM_URL", format!("{base}/feed"));
+        std::env::set_var("STREAMER_UPDATE_DOWNLOAD_URL", format!("{base}/dl"));
+        let r = check(true).expect("the feed when the API refuses");
+        assert_eq!(r.latest, "9.9.9-beta.1");
+        assert!(r.newer);
+        assert_eq!(r.page, "https://github.com/ArtemNA/backseat/releases/tag/v9.9.9-beta.1");
+        assert_eq!(r.installer.as_ref().unwrap().1, format!("{base}/dl/v9.9.9-beta.1/backseat-setup-9.9.9-beta.1.exe"));
+        let path = download(&r).expect("downloaded and checked");
+        assert_eq!(std::fs::read(&path).unwrap(), installer);
+        let _ = std::fs::remove_file(&path);
+        let r = check(false).unwrap();
+        assert_eq!(r.latest, "9.9.8");
+        std::env::set_var("STREAMER_DEBUG_UPDATE_NO_FEED", "1");
+        let e = check(true).unwrap_err();
+        std::env::remove_var("STREAMER_DEBUG_UPDATE_NO_FEED");
+        assert!(e.contains("403"), "{e}");
+    }
+
+    /// The real feed and files (network; run by hand with --ignored): the API given as a
+    /// broken address, so the feed answers.
+    #[test]
+    #[ignore]
+    fn real_feed() {
+        std::env::set_var("STREAMER_UPDATE_LIST_URL", "https://api.github.com/repos/ArtemNA/backseat/no-such-list");
+        let r = check(true).expect("the real feed");
+        eprintln!("real feed: latest {} newer {} page {} installer {:?} sums {:?}\nnotes: {}", r.latest, r.newer, r.page, r.installer, r.sums, r.notes);
+        assert!(r.installer.is_some() && r.sums.is_some());
     }
 }

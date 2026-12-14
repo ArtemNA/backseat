@@ -7,11 +7,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use windows::core::HSTRING;
+use windows::core::{Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{ERROR_CANCELLED, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Shell::{FileOpenDialog, FOLDERID_Downloads, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, SHGetKnownFolderPath, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH};
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::{FileOpenDialog, FileSaveDialog, FOLDERID_Downloads, IFileDialog, IFileOpenDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName, SHGetKnownFolderPath, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH};
 use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetClassNameW, IsWindowVisible, PostMessageW, WM_CLOSE};
 
 /// How long the picker may take to show itself.
@@ -28,17 +29,54 @@ pub enum Picked {
 /// STREAMER_DEBUG_PICKER_STUCK: closed after `WAIT` even when shown (the gate's way to see the
 /// closing work without a stuck folder).
 pub fn pick(owner: isize, title: &str) -> Result<Picked, String> {
+    with_com(|| unsafe { show(owner, title, Kind::Files) })
+}
+
+/// What the picker is for.
+#[derive(Clone)]
+pub enum Kind {
+    /// Files to send (several at once).
+    Files,
+    /// One file of the given extension (no dot) to open.
+    One(&'static str),
+    /// A new file to write: its suggested name and extension.
+    Save(String, &'static str),
+}
+
+/// One file (`Kind::One` or `Kind::Save`); blocks, as `pick`.
+pub fn pick_one(owner: isize, title: &str, kind: Kind) -> Result<Picked, String> {
+    with_com(|| unsafe { show(owner, title, kind) })
+}
+
+fn with_com(f: impl FnOnce() -> Result<Picked, String>) -> Result<Picked, String> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().map_err(|e| e.to_string())?;
-        let r = show(owner, title);
+        let r = f();
         CoUninitialize();
         r
     }
 }
 
-unsafe fn show(owner: isize, title: &str) -> Result<Picked, String> {
-    let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
-    dialog.SetOptions(FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM).map_err(|e| e.to_string())?;
+unsafe fn show(owner: isize, title: &str, kind: Kind) -> Result<Picked, String> {
+    let dialog: IFileDialog = match &kind {
+        Kind::Save(..) => CoCreateInstance::<_, IFileSaveDialog>(&FileSaveDialog, None, CLSCTX_ALL).map_err(|e| e.to_string())?.cast().map_err(|e| e.to_string())?,
+        _ => CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_ALL).map_err(|e| e.to_string())?.cast().map_err(|e| e.to_string())?,
+    };
+    let options = match &kind {
+        Kind::Files => FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM,
+        Kind::One(_) => FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM,
+        Kind::Save(..) => FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM,
+    };
+    dialog.SetOptions(options).map_err(|e| e.to_string())?;
+    if let Kind::One(ext) | Kind::Save(_, ext) = &kind {
+        let name = HSTRING::from(format!("Backseat (*.{ext})"));
+        let spec = HSTRING::from(format!("*.{ext}"));
+        let _ = dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) }]);
+        let _ = dialog.SetDefaultExtension(&HSTRING::from(*ext));
+    }
+    if let Kind::Save(name, _) = &kind {
+        let _ = dialog.SetFileName(&HSTRING::from(name.as_str()));
+    }
     let _ = dialog.SetTitle(&HSTRING::from(title));
     let _ = dialog.SetOkButtonLabel(&HSTRING::from(title));
     // Downloads, always (SetFolder wins over the folder remembered from last time).
@@ -97,7 +135,14 @@ unsafe fn show(owner: isize, title: &str) -> Result<Picked, String> {
         }
         return Err(e.to_string());
     }
-    let results = dialog.GetResults().map_err(|e| e.to_string())?;
+    if !matches!(kind, Kind::Files) {
+        let item = dialog.GetResult().map_err(|e| e.to_string())?;
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(|e| e.to_string())?;
+        let path = PathBuf::from(name.to_string().unwrap_or_default());
+        CoTaskMemFree(Some(name.0 as _));
+        return Ok(Picked::Files(vec![path]));
+    }
+    let results = dialog.cast::<IFileOpenDialog>().map_err(|e| e.to_string())?.GetResults().map_err(|e| e.to_string())?;
     let n = results.GetCount().map_err(|e| e.to_string())?;
     let mut paths = vec![];
     for i in 0..n {

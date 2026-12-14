@@ -1803,6 +1803,15 @@ impl Host {
                 if let Some(bin) = w.downcast_ref::<gst::Bin>() {
                     for e in bin.iterate_recurse().into_iter().flatten() {
                         if e.factory().is_some_and(|f| f.name() == "rtprtxsend") {
+                            if std::env::var_os("STREAMER_DEBUG_STATS").is_some() {
+                                eprintln!(
+                                    "stats {}: max-size-time {} ms, max-size-packets {}, payload-type-map {:?}",
+                                    e.name(),
+                                    e.property::<u32>("max-size-time"),
+                                    e.property::<u32>("max-size-packets"),
+                                    e.property::<Option<gst::Structure>>("payload-type-map").map(|s| s.to_string()),
+                                );
+                            }
                             q.rtx_requests += e.property::<u32>("num-rtx-requests") as u64;
                             q.rtx_packets += e.property::<u32>("num-rtx-packets") as u64;
                         }

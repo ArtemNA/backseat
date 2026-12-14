@@ -8,11 +8,17 @@ pub mod engine;
 pub mod files;
 pub mod markup;
 pub mod model;
+/// The post-quantum layer's primitives (0.5; Windows, where libcrypto comes with GStreamer).
+#[cfg(pq)]
+pub mod pq;
+/// The post-quantum layer on a chat link (handshake parts, sealed frames and pieces).
+#[cfg(pq)]
+pub mod seal;
 pub mod store;
 
 pub use engine::{Engine, Event, SendError};
 pub use files::{DataLink, FileState};
-pub use model::{dm_conv, dm_keys, room_conv, Embed, FileRef, Identity, Message, MAX_FILES};
+pub use model::{dm_conv, dm_keys, pair_id, room_conv, Embed, FileRef, Identity, Message, MAX_FILES};
 pub use store::{ChatStore, DaySum, LocalFile, Search, SqliteStore, HAS_CODE, HAS_FILE, HAS_IMAGE, HAS_LINK};
 
 /// Messages are kept this long; older ones are pruned (here and by every member).

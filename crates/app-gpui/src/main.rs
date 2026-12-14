@@ -21,6 +21,9 @@ mod mylink;
 mod theater;
 mod dialog_window;
 mod game_ui;
+mod direct_ui;
+mod delay_ui;
+mod player_ui;
 mod tray;
 mod autostart;
 mod api;
@@ -174,6 +177,8 @@ struct Shell {
     pub(crate) installing: Option<String>,
     /// The "version X is available" bar was closed (this run).
     update_hidden: bool,
+    /// The bar offering the longer delay for this session is up (`delay_ui`).
+    pub(crate) delay_offer: bool,
     /// Temporary rooms that ended while this app ran: never put back on the rail.
     ended: Vec<String>,
     /// The chat (the middle of the window, or Home's).
@@ -244,8 +249,9 @@ impl Shell {
         let join = join::Join::new(window, cx);
         let chat = chat_ui::ChatPanel::new(window, cx);
         let search = search_ui::SearchPanel::new(window, cx);
-        let mut shell = Shell { core, notice_hold: Default::default(), snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, voice_menu: None, link_menu: None, dialog_win: None, dialog_win_busy: false, main_win: Some(window.window_handle()), link_at: None, my_link: Default::default(), game_menu: None, link_tip: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), over_seen: Default::default(), search };
+        let mut shell = Shell { core, notice_hold: Default::default(), snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, delay_offer: false, voice_menu: None, link_menu: None, dialog_win: None, dialog_win_busy: false, main_win: Some(window.window_handle()), link_at: None, my_link: Default::default(), game_menu: None, link_tip: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), over_seen: Default::default(), search };
         voice_ui::apply_settings(&shell.core);
+        delay_ui::apply();
         shell.keep_rooms();
         // Streams start with the sound as it was last left (muted stays muted after a restart).
         {
@@ -269,7 +275,10 @@ impl Shell {
             shell.handle_link(&link, cx);
         // With a saved room, start in the last one opened. Not when a test joins by itself.
         } else if ["STREAMER_APP_AUTOJOIN", "STREAMER_APP_TEST_DIRECT", "STREAMER_APP_TEST_FORM"].iter().all(|k| std::env::var_os(k).is_none() || (*k == "STREAMER_APP_TEST_FORM" && std::env::var(k).is_ok_and(|v| v.starts_with("show")))) {
-            let start = last.as_ref().and_then(|l| shell.rooms.iter().find(|r| r.same(l))).or(shell.rooms.last()).cloned();
+            // Not a room the user went offline in (or left): it stays so until opened by hand
+            // (0.5); the last one not offline instead. STREAMER_DEBUG_START_OFFLINE: as before.
+            let online = |r: &&Room| std::env::var_os("STREAMER_DEBUG_START_OFFLINE").is_some() || !core::is_offline(&shell.core, &r.server, &r.room, &r.name);
+            let start = last.as_ref().and_then(|l| shell.rooms.iter().find(|r| r.same(l))).filter(online).or_else(|| shell.rooms.iter().rev().find(online)).cloned();
             if let Some(r) = start {
                 shell.open_room(r, cx);
             }
@@ -362,9 +371,16 @@ impl Shell {
         testing::test_thumb_tabs(window, cx);
         testing::test_ui_actions(window, cx);
         testing::test_watch_ui(window, cx);
+        testing::test_chat_only(window, cx);
         testing::test_theater_dm(window, cx);
+        testing::test_dm_direct(window, cx);
         testing::test_settings_again(window, cx);
         testing::on_main(window, cx);
+        // The file rights read once off the UI's thread (a locked file is retried there, never
+        // on the first menu drawn: round 4 of the 0.5 review).
+        std::thread::spawn(|| {
+            let _ = core::file_rights::list();
+        });
         shell.start_updates(cx);
         shell
     }
@@ -378,6 +394,10 @@ impl Shell {
         // The highlighted stream of several: a click on its picture; its sound at its volume.
         self.sync_stage_focus();
         self.refresh_link();
+        // An invite to a direct connection declined, expired, failed: said under the header.
+        self.dm_direct_news();
+        player_ui::test_report();
+        self.delay_offer_tick(cx);
         // A video window that shows fewer frames than come: said over that video (under its
         // badge), not in a line over the videos that came and went and moved them (2026-12-04).
         // STREAMER_DEBUG_NOTICE_LINE: in the line, as before (the spoiled variant).
@@ -404,6 +424,11 @@ impl Shell {
             let line = self.error.clone().or_else(|| self.snap.reconnecting.then(|| t("notice.reconnecting").to_string()));
             let notices = match line.filter(|_| std::env::var_os("STREAMER_DEBUG_LINE_IN_FLOW").is_none()) {
                 Some(l) => self.snap.watches.iter().map(|w| (w.streamer, l.clone())).collect(),
+                None => notices,
+            };
+            // The longer delay offer over the pictures too (fullscreen hides the bar): first.
+            let notices = match self.delay_offer_notice() {
+                Some(o) => self.snap.watches.iter().map(|w| (w.streamer, o.clone())).collect(),
                 None => notices,
             };
             core::video_notices(&self.core, &notices);
@@ -635,6 +660,39 @@ impl Shell {
                             this.copy_invite(&r2, cx);
                         })))
                         .child(item("rm-rename", t("rooms.rename"), false).on_click(cx.listener(move |this, _, w, cx| this.rename_from_menu(r3.clone(), w, cx))))
+                        // Files here (0.5): pictures come by themselves, or never by themselves
+                        // (here, or from the whole server); a second click takes it back.
+                        .child({
+                            let (scope, server) = (core::file_rights::Scope::Room(core::file_rights::room_scope_of(&r.server, &r.room)), core::file_rights::Scope::Server(core::built_in().map(String::from).unwrap_or(r.server.clone())));
+                            let room_right = core::file_rights::get(&scope);
+                            let server_deny = core::file_rights::get(&server) == Some(core::file_rights::Right::Deny);
+                            let mark = |on: bool, s: SharedString| SharedString::from(if on { format!("✓ {s}") } else { s.to_string() });
+                            let label = r.label();
+                            let (s1, s2, s3, l1, l2, l3) = (scope.clone(), scope.clone(), server.clone(), label.clone(), label.clone(), r.server.clone());
+                            let set = move |this: &mut Shell, scope: core::file_rights::Scope, right: Option<core::file_rights::Right>, name: String, cx: &mut Context<Shell>| {
+                                this.room_menu = None;
+                                cx.background_executor().spawn(async move { core::file_rights::set(&scope, right, &name) }).detach();
+                                cx.notify();
+                            };
+                            use core::file_rights::Right::{Allow, Deny};
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(item("rm-files-allow", mark(room_right == Some(Allow), t("files.room_allow")), false).on_click(cx.listener(move |this, _, _, cx| set(this, s1.clone(), (room_right != Some(Allow)).then_some(Allow), l1.clone(), cx))))
+                                .child(item("rm-files-deny", mark(room_right == Some(Deny), t("files.room_deny")), false).on_click(cx.listener(move |this, _, _, cx| set(this, s2.clone(), (room_right != Some(Deny)).then_some(Deny), l2.clone(), cx))))
+                                .child(item("rm-files-server", mark(server_deny, t("files.server_deny")), false).on_click(cx.listener(move |this, _, _, cx| set(this, s3.clone(), (!server_deny).then_some(Deny), l3.clone(), cx))))
+                        })
+                        // Offline here: no connection at all (not even the chat) until opened.
+                        .when(!core::is_offline(&self.core, &r.server, &r.room, &r.name), |d| {
+                            let r5 = r.clone();
+                            d.child(item("rm-offline", t("rooms.offline"), false).tooltip({
+                                let tip = t("rooms.offline_tip");
+                                move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+                            }).on_click(cx.listener(move |this, _, _, cx| {
+                                this.room_menu = None;
+                                this.go_offline(&r5, cx);
+                            })))
+                        })
                         .child(item("rm-remove", t("rooms.remove"), true).on_click(cx.listener(move |this, _, _, cx| {
                             this.room_menu = None;
                             this.forget_room(&r4);
@@ -803,6 +861,17 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    /// "Go offline here" (the room's menu): left, open or in the background, and not joined in
+    /// the background again until opened (`core::go_offline`).
+    pub(crate) fn go_offline(&mut self, r: &Room, cx: &mut Context<Self>) {
+        let open = self.current.as_ref().is_some_and(|c| c.same(r));
+        core::go_offline(&self.core, &r.server, &r.room, &r.name);
+        if open {
+            self.current = None;
+        }
+        self.tick(cx);
     }
 
     pub(crate) fn leave(&mut self, cx: &mut Context<Self>) {
@@ -1071,6 +1140,10 @@ impl Shell {
             return;
         }
         // Esc first closes a picture shown big.
+        if key == "escape" && core::player::view().is_some() {
+            self.close_player(cx);
+            return;
+        }
         if key == "escape" && self.chat.lightbox.take().is_some() {
             cx.notify();
             return;
@@ -1398,6 +1471,11 @@ impl Render for Shell {
             .text_color(rgb(color::text()))
             .bg(rgb(color::main()))
             .children(self.update_bar(cx))
+            .children(self.delay_bar(cx))
+            // A direct connection asked for in a private chat: invites to us, ours waiting.
+            .children(self.dm_direct_bar(cx))
+            // A member whose key is not the one known for their name: "Trust" (round 6).
+            .children(self.key_bar(cx))
             // Theater mode: the highlighted stream on the whole window, nothing else.
             .when(theater, |d| d.child(self.theater_view(window, cx)))
             .when(!theater && self.narrow(), |d| d.child(self.narrow_body(window, cx)))
@@ -1437,6 +1515,8 @@ impl Render for Shell {
             .children(game_menu)
             .children(link_menu)
             .children(lightbox)
+            // A sound or video file from the chat playing.
+            .children(self.player_overlay(window, cx))
             .children(link_tip)
             .children(dialog)
             .into_any_element()
@@ -1604,6 +1684,26 @@ fn main() {
     // Started as the video process of a watched stream: that and nothing else.
     #[cfg(windows)]
     media::videoproc::run_if_asked();
+    // STREAMER_APP_TEST_PROFILE "export|FILE" (with the history; then quits) or "import|FILE"
+    // (taken as "Import and restart" takes it; this start puts it in place): the settings'
+    // buttons without Windows' file picker (a crutch, on purpose: no dialog on the hidden
+    // desktop to click).
+    if let Some((what, file)) = std::env::var("STREAMER_APP_TEST_PROFILE").ok().as_deref().and_then(|v| v.split_once('|')).map(|(a, b)| (a.to_string(), std::path::PathBuf::from(b))) {
+        match what.as_str() {
+            "export" => {
+                match core::profile::export(&file, true) {
+                    Ok(i) => eprintln!("test: profile exported {} history {} bytes", &i.public[..8], i.db_bytes),
+                    Err(e) => eprintln!("test: profile export failed: {e}"),
+                }
+                return;
+            }
+            "import" => match core::profile::import(&file) {
+                Ok(i) => eprintln!("test: profile import staged {} history {} bytes", &i.public[..8], i.db_bytes),
+                Err(e) => eprintln!("test: profile import failed: {e}"),
+            },
+            _ => {}
+        }
+    }
     let Some(core) = core::start(|_, _| show_main_window()) else { return };
     testing::apply_test_prefs();
     i18n::init();

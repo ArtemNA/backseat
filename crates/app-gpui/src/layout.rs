@@ -75,6 +75,10 @@ pub struct Layout {
     pub theater_box_said: bool,
     /// The chat was put back to the room's as theater came on (`theater_chat_to_room`).
     pub theater_chat_done: bool,
+    /// Watching, the "Chat only" tab (0.5 item 7): the chat on the whole middle, the stream still
+    /// going (its sound plays, its picture hidden), a bar over the chat says so. Not kept: each
+    /// watch starts on the stream.
+    pub chat_only: bool,
     /// The highlight and the watches it was last sent for.
     focus_sent: Option<(Option<u64>, Vec<u64>)>,
     /// A drag of a column's edge: (which: 0 the side panel, 1 the people), pointer x at its
@@ -111,6 +115,7 @@ impl Default for Layout {
             theater_main: None,
             theater_box_said: false,
             theater_chat_done: false,
+            chat_only: false,
         }
     }
 }
@@ -192,7 +197,24 @@ impl Shell {
         if self.narrow() {
             return self.layout.drawer || self.chat.home || studio || self.search.open || self.layout.tab == 2 || (self.layout.tab == 0 && self.layout.stage_folded);
         }
-        self.chat.home || studio || self.layout.stage_folded
+        self.chat.home || studio || self.layout.stage_folded || self.chat_only()
+    }
+
+    /// The "Chat only" tab is on (a wide or medium window: a narrow one has its own tabs).
+    /// STREAMER_DEBUG_CHAT_ONLY_VIDEO: the stream's picture stays shown under it (the spoiled
+    /// variant of `chat-only-gate`).
+    pub fn chat_only(&self) -> bool {
+        self.layout.chat_only && !self.narrow() && std::env::var_os("STREAMER_DEBUG_CHAT_ONLY_VIDEO").is_none()
+    }
+
+    /// The "Stream" / "Chat only" tabs while watching.
+    pub fn set_chat_only(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.layout.studio = false;
+        if self.layout.chat_only != on {
+            self.layout.chat_only = on;
+            eprintln!("layout: chat only {}", if on { "on" } else { "off" });
+        }
+        cx.notify();
     }
 
     /// STREAMER_DEBUG_NO_NARROW: never (the width gate's spoiled variant).
@@ -496,7 +518,16 @@ impl Shell {
             .child(avatar(me))
             // Live: only the time (with the buttons beside it the words did not fit), the words
             // on hover.
-            .child(div().flex_1().min_w_0().flex().flex_col().child(div().truncate().text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD).child(me.to_string())).child(match &self.snap.live {
+            // Our name: a click changes it in the open room (as the room menu's "Change my
+            // name"; a direct connection has no room to keep it in).
+            .child(div().flex_1().min_w_0().flex().flex_col().child({
+                let name = div().id("me-name").truncate().text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD).child(me.to_string());
+                if self.rename_me_room().is_some() {
+                    name.cursor_pointer().hover(|s| s.underline()).tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t("rooms.rename")).build(w, cx)).on_click(cx.listener(|s, _, w, cx| s.rename_me(w, cx))).into_any_element()
+                } else {
+                    name.into_any_element()
+                }
+            }).child(match &self.snap.live {
                 Some(l) => {
                     let tip = crate::room::live_for(l.since_secs);
                     div().id("live-time").truncate().text_xs().text_color(rgb(0xff9aa0)).child(format!("● {}", crate::room::clock(l.since_secs))).tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx)).into_any_element()
@@ -624,7 +655,7 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .child(div().truncate().text_color(rgb(if me { color::bright() } else { color::text() })).child(if me { format!("{} ({})", p.name, t("room.you")) } else { p.name.clone() }))
-                        .when(p.away && !me, |d| d.child(div().id(SharedString::from(format!("away-{id}"))).truncate().text_xs().text_color(rgb(color::muted())).child(t("room.away"))))
+                        .when(p.away && !me, |d| d.child(div().id(SharedString::from(format!("away-{id}"))).truncate().text_xs().text_color(rgb(color::muted())).child(t(if p.direct { "room.in_direct" } else { "room.away" }))))
                         // The game they play (they share it here), as Discord's "Playing".
                         .when_some(p.game.clone().filter(|_| !p.away || me), |d, g| d.child(div().id(SharedString::from(format!("playing-{id}"))).truncate().text_xs().text_color(rgb(color::muted())).child(crate::i18n::tf("room.playing", &[("game", &g)])))),
                 )
@@ -653,6 +684,13 @@ impl Shell {
         let live = self.snap.live.clone();
         let studio = self.layout.studio && live.is_some();
         let unread = chats::chat_unread_rooms().get(&self.snap.room).copied().unwrap_or(0);
+        // Nothing watched any more: the next watch starts on the stream.
+        if watched.is_empty() && self.layout.chat_only {
+            self.layout.chat_only = false;
+        }
+        // Watching (not narrow): "Stream" and "Chat only" in place of the room's chat tab.
+        let watch_tabs = !watched.is_empty() && !self.narrow();
+        let chat_only = self.layout.chat_only;
         let tab = |id: &'static str, label: String, on: bool| {
             div()
                 .id(id)
@@ -676,10 +714,16 @@ impl Shell {
             .gap_1()
             .border_b_1()
             .border_color(rgb(color::line()))
-            .child(tab("tab-chat", format!("# {}", t("chat.room")), !studio).when(unread > 0 && studio, |d| d.child(badge(unread))).on_click(cx.listener(|s, _, _, cx| {
-                s.layout.studio = false;
-                cx.notify();
-            })))
+            .when(!watch_tabs, |d| {
+                d.child(tab("tab-chat", format!("# {}", t("chat.room")), !studio).when(unread > 0 && studio, |d| d.child(badge(unread))).on_click(cx.listener(|s, _, _, cx| {
+                    s.layout.studio = false;
+                    cx.notify();
+                })))
+            })
+            .when(watch_tabs, |d| {
+                d.child(tab("tab-stream", format!("▶ {}", t("lay.tab_stream")), !studio && !chat_only).on_click(cx.listener(|s, _, _, cx| s.set_chat_only(false, cx))))
+                    .child(tab("tab-chat-only", format!("# {}", t("lay.tab_chat_only")), !studio && chat_only).when(unread > 0 && !chat_only, |d| d.child(badge(unread))).on_click(cx.listener(|s, _, _, cx| s.set_chat_only(true, cx))))
+            })
             .when(live.is_some(), |d| {
                 d.child(tab("tab-studio", t("lay.studio").to_string(), studio).child(div().px_1().rounded_sm().bg(rgb(color::live())).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child("LIVE")).on_click(cx.listener(|s, _, _, cx| {
                     s.layout.studio = true;
@@ -746,7 +790,8 @@ impl Shell {
         let avail = f32::from(window.viewport_size().height) - 48. - 60.;
         let stage_h = self.layout.stage_h.clamp(STAGE_MIN, (avail - CHAT_MIN).max(STAGE_MIN));
         let stage_h = if narrow { stage_h.min(MINI_H) } else { stage_h };
-        let folded = self.layout.stage_folded;
+        let chat_only = self.chat_only();
+        let folded = self.layout.stage_folded || chat_only;
         // The chat folded: the streams take the height (not in a narrow window).
         // STREAMER_DEBUG_NO_CHAT_FOLD: never (the width gate's spoiled variant).
         let ye = self.stream_first();
@@ -754,8 +799,34 @@ impl Shell {
         let chat_folded = !ye && self.layout.chat_folded && !watched.is_empty() && !narrow && !folded && std::env::var_os("STREAMER_DEBUG_NO_CHAT_FOLD").is_none();
         let names = watched.iter().map(|p| p.name.clone()).collect::<Vec<_>>().join(", ");
         let fps = watched.first().and_then(|p| self.snap.watches.iter().find(|w| w.streamer == p.id)).map(|w| w.shown_fps);
+        let sound_on = watched.iter().any(|p| self.snap.watches.iter().any(|w| w.streamer == p.id && !w.muted));
         let stage = (!watched.is_empty()).then(|| {
-            if folded {
+            if chat_only {
+                // "Chat only": the stream goes on; this bar says so and brings it back.
+                div()
+                    .id("chat-only-bar")
+                    .flex_none()
+                    .mx_4()
+                    .mt_3()
+                    .h(px(44.))
+                    .px_3()
+                    .rounded_lg()
+                    .bg(rgb(color::code()))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(color::hover())))
+                    .child(div().size_2().flex_none().rounded_full().bg(rgb(color::live())))
+                    .child(div().flex_1().min_w_0().truncate().text_color(rgb(color::bright())).child(format!(
+                        "▶ {} · {}",
+                        tf("lay.watching_who", &[("who", &names)]),
+                        t(if sound_on { "lay.sound_on" } else { "lay.sound_off" })
+                    )))
+                    .child(div().flex_none().px_2().py_1().rounded_md().bg(rgb(color::select())).text_color(rgb(color::bright())).child(t("lay.back_to_stream")))
+                    .on_click(cx.listener(|s, _, _, cx| s.set_chat_only(false, cx)))
+                    .into_any_element()
+            } else if folded {
                 div()
                     .id("stage-folded")
                     .flex_none()
@@ -1159,6 +1230,7 @@ impl Shell {
             && self.snap.connected
             && !(self.layout.studio && self.snap.live.is_some())
             && !self.layout.stage_folded
+            && !self.chat_only()
             && core::chats::enabled()
             && self.snap.peers.iter().any(|p| p.streaming && p.id != me && p.watching)
             && std::env::var_os("STREAMER_DEBUG_OLD_LAYOUT").is_none()

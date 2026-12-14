@@ -26,7 +26,26 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The version of this connection told to others ("m/v").
+/// What the one connection is, as 0.4 said it: "1".
 pub const VERSION: &str = "1";
+
+static PROOFS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// A tool with no chat (host.exe, viewer.exe: tests only) proves nothing on its links: it says
+/// it is a 0.4 one, whose media goes without proofs.
+pub fn no_proofs() {
+    PROOFS.store(false, Ordering::SeqCst);
+}
+
+/// Our version as told to members ("m/v"): "2" from 0.5 (its media only over a link it proved
+/// itself on: `ChatLinks::strict`), "1" from 0.4 and from tools with no chat.
+pub fn version() -> &'static str {
+    if PROOFS.load(Ordering::SeqCst) {
+        "2"
+    } else {
+        "1"
+    }
+}
 /// A member that has not told its version by then is an older one.
 pub const DECIDE_AFTER: Duration = Duration::from_secs(2);
 
@@ -76,6 +95,104 @@ pub fn off() -> bool {
     std::env::var_os("STREAMER_DEBUG_NO_UNIFIED").is_some()
 }
 
+/// The (payload type, its RTX payload type) pairs a description names: "a=fmtp:X apt=Y".
+fn rtx_pairs(sdp: &str) -> Vec<(u32, u32)> {
+    sdp.lines()
+        .filter_map(|l| {
+            let rest = l.trim().strip_prefix("a=fmtp:")?;
+            let (rtx, params) = rest.split_once(' ')?;
+            let apt = params.split(';').find_map(|p| p.trim().strip_prefix("apt="))?;
+            Some((apt.trim().parse().ok()?, rtx.parse().ok()?))
+        })
+        .collect()
+}
+
+/// `map` (an "application/x-rtp-pt-map": payload type to its RTX one) with what it lacks of
+/// `pairs`, or None when it lacks nothing.
+fn completed_map(map: Option<&gst::StructureRef>, pairs: &[(u32, u32)]) -> Option<gst::Structure> {
+    let mut out = map.map(|m| m.to_owned()).unwrap_or_else(|| gst::Structure::new_empty("application/x-rtp-pt-map"));
+    let mut added = false;
+    for (pt, rtx) in pairs {
+        if !out.has_field(pt.to_string().as_str()) {
+            out.set(pt.to_string().as_str(), *rtx);
+            added = true;
+        }
+    }
+    added.then_some(out)
+}
+
+/// The one connection's video m-line carries three formats, each with its own RED and RTX
+/// payload types, but webrtcbin gives its retransmission elements a map with one RED of them
+/// (109, AV1's), while the video's RED encoder sends 101 (H.264's) whatever the format: the
+/// sender kept no video packet to resend and answered no NACK (0 of 144 asked, against 56 of
+/// 56 on a stream's own connection, which has one format). Every loss of the pair's video went
+/// unrepaired (a friend's 0.1-0.3%, broken frames until a key frame, 2026-12-11). Here each
+/// retransmission element's map gets every pair the descriptions name. Read off the thread
+/// that set the map: webrtcbin may hold its own lock there, and reading its descriptions takes
+/// it. STREAMER_DEBUG_LINK_RTX_MAP_AS_IS: the maps as webrtcbin made them (the spoiled variant).
+fn complete_rtx_maps(webrtc: &gst::Element) {
+    if std::env::var_os("STREAMER_DEBUG_LINK_RTX_MAP_AS_IS").is_some() {
+        return;
+    }
+    let Some(bin) = webrtc.downcast_ref::<gst::Bin>() else { return };
+    let w = webrtc.downgrade();
+    bin.connect_deep_element_added(move |_, _, e| {
+        if !e.factory().is_some_and(|f| f.name() == "rtprtxsend" || f.name() == "rtprtxreceive") {
+            return;
+        }
+        // Each time webrtcbin sets the map; and from now on, as it may have set it before the
+        // element came in (then no notify comes), until both descriptions are there.
+        let w2 = w.clone();
+        e.connect_notify(Some("payload-type-map"), move |e, _| {
+            let (w, e) = (w2.clone(), e.downgrade());
+            let _ = std::thread::Builder::new().name("link-rtx-map".into()).spawn(move || {
+                fill_rtx_map(&w, &e);
+            });
+        });
+        let (w, e) = (w.clone(), e.downgrade());
+        let _ = std::thread::Builder::new().name("link-rtx-map".into()).spawn(move || {
+            for _ in 0..150 {
+                match fill_rtx_map(&w, &e) {
+                    None => return,
+                    Some(true) => return,
+                    Some(false) => std::thread::sleep(std::time::Duration::from_millis(200)),
+                }
+            }
+        });
+    });
+}
+
+/// Adds to `e`'s map what the connection's descriptions name and it lacks. None: either is
+/// gone; Some(true): both descriptions were there (whether anything lacked or not); Some(false):
+/// not yet.
+fn fill_rtx_map(w: &gst::glib::WeakRef<gst::Element>, e: &gst::glib::WeakRef<gst::Element>) -> Option<bool> {
+    let (webrtc, e) = (w.upgrade()?, e.upgrade()?);
+    let mut pairs = vec![];
+    let mut sides = (false, false);
+    for (p, local) in [("current-local-description", true), ("pending-local-description", true), ("current-remote-description", false), ("pending-remote-description", false)] {
+        if let Some(d) = webrtc.property::<Option<gst_webrtc::WebRTCSessionDescription>>(p) {
+            pairs.extend(rtx_pairs(&d.sdp().as_text().unwrap_or_default()));
+            if local {
+                sides.0 = true;
+            } else {
+                sides.1 = true;
+            }
+        }
+    }
+    let map = e.property::<Option<gst::Structure>>("payload-type-map");
+    // Only onto a map webrtcbin made (an empty one: nothing agreed to resend yet).
+    if map.as_ref().is_some_and(|m| m.n_fields() > 0) {
+        if let Some(full) = completed_map(map.as_deref(), &pairs) {
+            eprintln!("link: {} resends for {full} (webrtcbin's map: {})", e.name(), map.map(|m| m.to_string()).unwrap_or_default());
+            // Its notify comes again: by then nothing lacks, and it stops.
+            e.set_property("payload-type-map", &full);
+        }
+    } else {
+        return Some(false);
+    }
+    Some(sides.0 && sides.1)
+}
+
 fn rtp(media: &str, enc: &str, rate: i32, pt: i32) -> gst::Structure {
     let mut s = gst::Structure::builder("application/x-rtp").field("media", media).field("encoding-name", enc).field("clock-rate", rate).field("payload", pt).build();
     if enc == "H264" {
@@ -108,6 +225,7 @@ impl Media {
     /// RED encoders get their copy (`fec::copies`) as webrtcbin makes them.
     pub fn new(pipeline: &gst::Pipeline, webrtc: &gst::Element) -> Result<Self, String> {
         crate::fec::copies(webrtc);
+        complete_rtx_maps(webrtc);
         let mut srcs = vec![];
         for r in ROUTES {
             let src = gst_app::AppSrc::builder().name(format!("link-{r:?}").to_lowercase()).is_live(true).format(gst::Format::Time).do_timestamp(true)
@@ -230,6 +348,10 @@ pub struct Peer {
     /// The current connection is up right now (`crate::ice::live`): read often (the UI), no
     /// property read of webrtcbin.
     live: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
+    /// The current connection's other side proved who it is on it (the chat's link proof,
+    /// `ChatLinks::proven`): no media goes before (the user's call 2026-12-10, round 4 of the
+    /// review: a server in between the connection got the voice and the stream).
+    proven: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// The stream's routes as one source each for the pair (`Continuous`).
     continuous: Mutex<[Option<Continuous>; 3]>,
     /// The connection's jitter buffers and their routes: each watch sets up those there
@@ -340,6 +462,10 @@ impl Peer {
         if !self.live() && !*EARLY.get_or_init(|| std::env::var_os("STREAMER_DEBUG_LINK_SEND_EARLY").is_some()) {
             return false;
         }
+        // Not to someone not proven on this connection (STREAMER_DEBUG_MEDIA_UNPROVEN: as before).
+        if !self.proven() {
+            return false;
+        }
         let Some(src) = now.as_ref().and_then(|(_, m)| m.srcs.iter().find(|(r, _)| *r == route).map(|(_, s)| s)) else { return false };
         let i = ROUTES.iter().position(|x| *x == route).unwrap_or(0);
         let r = if ssrc_per_watch() {
@@ -363,6 +489,13 @@ impl Peer {
     /// The current connection, if any.
     pub fn webrtc(&self) -> Option<gst::Element> {
         self.now.lock().unwrap().as_ref().map(|(w, _)| w.clone())
+    }
+
+    /// The other side proved who it is on the current connection (the chat's link proof); no
+    /// media goes to it or is taken from it before (rounds 4 and 5 of the review, the user's
+    /// call). STREAMER_DEBUG_MEDIA_UNPROVEN: always, as before.
+    pub fn proven(&self) -> bool {
+        std::env::var_os("STREAMER_DEBUG_MEDIA_UNPROVEN").is_some() || self.proven.lock().unwrap().as_ref().is_some_and(|p| p.load(Ordering::SeqCst))
     }
 
     /// The current connection is up right now, from a flag (for the UI, read often).
@@ -421,7 +554,8 @@ impl Peer {
     }
 
     /// The connection `webrtc` (just made, playing) is the one now.
-    pub(crate) fn attach(self: &Arc<Self>, webrtc: &gst::Element, media: &Media, hole: bool) {
+    pub(crate) fn attach(self: &Arc<Self>, webrtc: &gst::Element, media: &Media, hole: bool, proven: Arc<std::sync::atomic::AtomicBool>) {
+        *self.proven.lock().unwrap() = Some(proven);
         let bridge = key_bridge();
         // Key frame requests (the other side's PLI, which webrtcbin sends up as
         // GstForceKeyUnit) end at our appsrc: on to the sender's pipeline. Without this the
@@ -519,6 +653,11 @@ impl Peer {
                     .new_sample(move |s| {
                         let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                         let Some(peer) = me.upgrade() else { return Ok(gst::FlowSuccess::Ok) };
+                        // Nothing taken from someone not proven on this connection: someone in
+                        // between could send its own voice or video under their name.
+                        if !peer.proven() {
+                            return Ok(gst::FlowSuccess::Ok);
+                        }
                         match peer.receiver_for(route) {
                             Some(r) => r.sample(stream, route, &sample, s.upcast_ref()),
                             None => {
@@ -625,6 +764,26 @@ pub fn mlines(sdp: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pairs of the one connection's video m-line (as webrtcbin offered it, 2026-12-11), and
+    /// webrtcbin's map completed with the RED payload types it lacked.
+    #[test]
+    fn rtx_maps_get_every_pair() {
+        let sdp = "m=video 0 UDP/TLS/RTP/SAVPF 96 98 100 101 102 103 104 105 106 107 108 109 112 113 114\r\n\
+                   a=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1\r\na=rtpmap:101 red/90000\r\n\
+                   a=rtpmap:103 rtx/90000\r\na=fmtp:103 apt=96\r\na=rtpmap:104 rtx/90000\r\na=fmtp:104 apt=101\r\n\
+                   a=fmtp:107 apt=98\r\na=fmtp:108 apt=105\r\na=fmtp:113 apt=100\r\na=fmtp:114 apt=109\r\n";
+        let pairs = rtx_pairs(sdp);
+        assert_eq!(pairs, vec![(96, 103), (101, 104), (98, 107), (105, 108), (100, 113), (109, 114)]);
+        gst::init().unwrap();
+        let webrtcbins: gst::Structure = "application/x-rtp-pt-map, 109=(uint)114, 96=(uint)103, 98=(uint)107, 100=(uint)113".parse().unwrap();
+        let full = completed_map(Some(&webrtcbins), &pairs).expect("101 and 105 lacked");
+        assert_eq!(full.get::<u32>("101").unwrap(), 104);
+        assert_eq!(full.get::<u32>("105").unwrap(), 108);
+        assert_eq!(full.get::<u32>("109").unwrap(), 114);
+        // Complete: nothing to add.
+        assert!(completed_map(Some(&full), &pairs).is_none());
+    }
 
     /// Packets of 10 ms sent in clumps (two at once every 20 ms, then late by up to 21 ms):
     /// their times come out evenly 10 ms apart, never after arrival, never back.

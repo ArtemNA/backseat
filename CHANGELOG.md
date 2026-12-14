@@ -2,6 +2,60 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.5.0
+
+Safer chat, files and connections, a player for received files, and steadier streams on a network that holds packets back. Works with friends still on 0.4 (with them everything goes as in 0.4; the new protection works between people who both have 0.5).
+
+**Protection**
+
+- **Chat and files are sealed with a post-quantum key exchange** (X25519 + ML-KEM-768) and signed keys (ML-DSA-65 beside Ed25519). Every connection checks the other side's certificate; between people on 0.5, voice and stream start only after the other side has proved who they are on that very connection, so a server in between gets nothing.
+- **A name keeps its key in a room.** If someone shows up under a name already known there (or one that only looks the same) with another key, a red bar says so, and their voice and stream wait until you press **Trust**.
+- **Files never come by themselves until you allow it:** pictures up to 5 MB from a person or in a room you allowed; "Never from …" beats any "Always". Settings, Files lists what you allowed. Downloaded files are marked as from the internet; names that could fool you are cleaned.
+
+**Watching**
+
+- **Streams freeze much less on a network that holds packets back now and then** (Wi-Fi, a busy upload). The reserve covers the longest hold seen (plus 40 ms) and refills by playing 5 % slower (not heard) instead of running dry; lost video is sent again over the connection with a friend (before, it broke until the next key frame); and a lost sound packet no longer holds back all the sound after it.
+- **A longer delay mode** (up to 1 s) is offered after frequent freezes, in fullscreen too.
+- **Stream volume up to 200 %.**
+- **Chat only** tab while watching: the chat on the whole middle, the stream keeps playing behind a bar.
+- The video window no longer shows as a second window on the taskbar.
+
+**Also**
+
+- **Direct connection from a person's menu** or their private chat, and the same person keeps the same private chat on every server.
+- **Player** for sound and video files you received, with fullscreen.
+- **Change your name** from the panel at the bottom. **Move your chat profile** to another PC (Settings, General, Profile).
+- Updates still work when GitHub limits checks from your address (many people may share one): the app reads the releases feed instead.
+- GStreamer 1.28.9.
+
+## 0.5.0-beta.4
+
+- **Stream sound no longer runs dry after a network hold.** When a sound packet was lost among those a hold let through at once, the pair's connection waited 150-190 ms for it and held all the sound behind it: the sound ran out and ~0.25-0.4 s were cut. It now goes on at once (the viewer needs this version).
+- **Updates when GitHub refuses the check.** GitHub's API allows 60 checks an hour per address, which many people may share (403); the app then reads the releases feed instead.
+
+## 0.5.0-beta.3
+
+- **Lost video is sent again between two 0.5 apps.** Video packets lost on the way (a full router queue during a network hold) were never resent over the pair's connection: the picture broke until the next key frame. They are now resent, as on a stream's own connection. Both the streamer and the viewer need this version.
+
+## 0.5.0-beta.2
+
+- **Streams freeze less on a network that holds packets back now and then** (Wi-Fi, a busy upload). The sound's reserve was refilled only after it ran out, and each hold ate a little of it, so after a few holds of ~250 ms the stream froze although the reserve said 260 ms. It now covers the longest hold seen (plus 40 ms), and when holds have eaten into it, the sound plays 5 % slower (the pitch kept, not heard) until it is full again; the picture waits with it.
+
+## 0.5.0-beta.1
+
+A test build of 0.5. It talks to 0.4 too; the new protection works between people who both have 0.5.
+
+- **Safer chat, files, voice and stream.** Chat and files are sealed with a post-quantum key exchange (X25519 + ML-KEM-768) and signed keys (ML-DSA-65 beside Ed25519). Each connection checks the other side's certificate; between people on 0.5, voice and stream start only after the other side has proved who they are on that very connection, so a server in between gets nothing.
+- **A name keeps its key in a room.** If someone shows up under a name already known there (or one that only looks the same) with another key, a red bar says so, and their voice and stream wait until you press **Trust**.
+- **Files never come by themselves until you allow it:** pictures up to 5 MB from a person or in a room you allowed; "Never from …" beats any "Always". Settings, Files lists what you allowed. Downloaded files are marked as from the internet; names that could fool you are cleaned.
+- **Direct connection from a person's menu** or their private chat, and the same person keeps the same private chat on every server.
+- **Player** for sound and video files you received, with fullscreen.
+- **Chat only** tab while watching: the chat on the whole middle, the stream keeps playing behind a bar.
+- **Stream volume up to 200 %.** A **longer delay** mode (up to 1 s) is offered after frequent freezes, in fullscreen too.
+- **Change your name** from the panel at the bottom. **Move your chat profile** to another PC (Settings, General, Profile).
+- The video window no longer shows as a second window on the taskbar.
+- GStreamer 1.28.9.
+
 ## 0.4.1
 
 A fix for voices that crackle on some PCs. Works with everyone on 0.4.0 and 0.3.

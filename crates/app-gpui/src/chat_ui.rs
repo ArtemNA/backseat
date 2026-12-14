@@ -78,6 +78,9 @@ pub struct ChatPanel {
     placeholder: String,
     /// Files' states here, read with the messages.
     files: HashMap<String, FileState>,
+    /// Cards whose file id is another owner's file (`chats::chat_file_owner`): (id, owner).
+    /// Never that file: shown as a clash, nothing fetched for them (round 2 of the 0.5 review).
+    foreign: HashSet<(String, String)>,
     /// Files being hashed before they are shared.
     pub(crate) preparing: usize,
     /// "Home" (private chats) is open instead of a room; `conv` is the private chat there.
@@ -114,6 +117,9 @@ pub struct ChatPanel {
     img_cache: Option<(String, Entity<gpui::RetainAllImageCache>)>,
     /// Pictures' sizes in pixels by file, read once from their headers (None: unreadable).
     dims: std::cell::RefCell<HashMap<std::path::PathBuf, Option<(u32, u32)>>>,
+    /// Animations whose frames are still being counted (`chats::animation_ok`): their size, so
+    /// the file is not read again at each draw meanwhile.
+    dims_wait: std::cell::RefCell<HashMap<std::path::PathBuf, (u32, u32)>>,
     /// Messages' text parsed (by message id), for those shown.
     parsed: std::cell::RefCell<HashMap<String, std::rc::Rc<Vec<Block>>>>,
     _sub: Subscription,
@@ -128,7 +134,7 @@ impl ChatPanel {
             }
         });
         let open = settings().get("chat.open").and_then(|v| v.as_bool()).unwrap_or(true);
-        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, follow: true, last_max: px(0.), last_off: px(0.), reported: String::new(), placeholder: String::new(), files: HashMap::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, reading: false, asked_seen: 0, need_full: true, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], lightbox: None, img_cache: None, dims: Default::default(), parsed: Default::default(), _sub }
+        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, follow: true, last_max: px(0.), last_off: px(0.), reported: String::new(), placeholder: String::new(), files: HashMap::new(), foreign: HashSet::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, reading: false, asked_seen: 0, need_full: true, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], lightbox: None, img_cache: None, dims: Default::default(), dims_wait: Default::default(), parsed: Default::default(), _sub }
     }
 
     /// The chat on screen.
@@ -213,6 +219,7 @@ struct ChatRead {
     dms: Vec<chats::DmItem>,
     msgs: Vec<MsgView>,
     files: HashMap<String, FileState>,
+    foreign: HashSet<(String, String)>,
 }
 
 /// Reads the chat (off the UI thread). STREAMER_DEBUG_CHAT_READ_SLOW_MS=<ms>: it takes that
@@ -223,7 +230,7 @@ fn read_chat(ask: ChatAsk) -> ChatRead {
     }
     if !ask.full {
         let files = ask.files.iter().map(|f| (f.clone(), chats::chat_file_state(&ask.via, f))).collect();
-        return ChatRead { ask, convs: vec![], peers: vec![], dms: vec![], msgs: vec![], files };
+        return ChatRead { ask, convs: vec![], peers: vec![], dms: vec![], msgs: vec![], files, foreign: HashSet::new() };
     }
     let convs = chats::chat_convs(&ask.room);
     let peers = chats::chat_peers(&ask.room);
@@ -232,7 +239,15 @@ fn read_chat(ask: ChatAsk) -> ChatRead {
     let via = if !ask.home { ask.room.clone() } else { dms.iter().find(|d| d.conv == ask.conv).and_then(|d| d.via.clone()).or_else(chats::chat_any_room).unwrap_or_default() };
     let msgs = chats::chat_messages(&via, &ask.conv, SHOWN);
     let files = msgs.iter().flat_map(|m| m.files.iter()).map(|f| (f.file_id.clone(), chats::chat_file_state(&via, &f.file_id))).collect();
-    ChatRead { ask, convs, peers, dms, msgs, files }
+    // STREAMER_DEBUG_FOREIGN_FILE_OK: none marked (the spoiled variant).
+    let foreign = msgs
+        .iter()
+        .filter(|m| !m.mine && std::env::var_os("STREAMER_DEBUG_FOREIGN_FILE_OK").is_none())
+        .flat_map(|m| m.files.iter())
+        .filter(|f| chats::chat_file_owner(&via, &f.file_id).is_some_and(|o| o != f.owner))
+        .map(|f| (f.file_id.clone(), f.owner.clone()))
+        .collect();
+    ChatRead { ask, convs, peers, dms, msgs, files, foreign }
 }
 
 impl Shell {
@@ -365,6 +380,7 @@ impl Shell {
             }
         }
         p.files = r.files;
+        p.foreign = r.foreign;
         p.parsed.borrow_mut().retain(|id, _| msgs.iter().any(|m| &m.id == id));
         p.msgs = msgs;
     }
@@ -566,9 +582,41 @@ impl Shell {
         .detach();
     }
 
+    /// "Always from <name>" (`person`) or "Always in this room" on a picture waiting for a click:
+    /// the right is kept (`core::file_rights`) and this picture comes now as well.
+    pub(crate) fn allow_files(&mut self, person: Option<(String, String)>, file_id: String, cx: &mut Context<Self>) {
+        let room = self.chat.via();
+        let label = self.current.as_ref().map(|r| r.label()).unwrap_or_default();
+        let work = move || {
+            let scope = match person {
+                Some((key, name)) => Some((backseat_core::file_rights::Scope::Person(key), name)),
+                // A direct connection whose pair is not known yet: no right kept, but this
+                // picture still comes (round 1 of the 0.5 review: the click did nothing).
+                None => backseat_core::file_rights::room_scope(&room).map(|s| (backseat_core::file_rights::Scope::Room(s), label)),
+            };
+            if let Some((scope, name)) = scope {
+                backseat_core::file_rights::set(&scope, Some(backseat_core::file_rights::Right::Allow), &name);
+            }
+            if let Err(e) = chats::chat_download(&room, &file_id) {
+                eprintln!("chat: not downloaded: {e}");
+            }
+        };
+        // Off the UI thread: the rights file is written, the download asked for.
+        cx.background_executor().spawn(async move { work() }).detach();
+        cx.notify();
+    }
+
     /// A file's button: download (a partial one is hashed again first: seconds per GB),
     /// cancel, full speed, show in Explorer. Off the UI thread; drawn again when done.
     fn file_do(&mut self, file_id: String, what: &'static str, cx: &mut Context<Self>) {
+        // "Play" (0.5): a sound or video file here, in the player over the chat.
+        if what == "play" {
+            if let Some(FileState::Done { path }) = self.chat.files.get(&file_id).cloned() {
+                let name = self.chat.msgs.iter().flat_map(|m| m.files.iter()).find(|f| f.file_id == file_id).map(|f| f.name.clone()).unwrap_or_default();
+                self.open_player(path, name, cx);
+            }
+            return;
+        }
         let room = self.chat.via();
         let run = move || -> Result<(), String> {
             match what {
@@ -923,7 +971,11 @@ impl Shell {
         } else {
             !p.peers.is_empty()
         };
-        let notice = p.error.clone().or_else(|| (!can_send).then(|| t("chat.nobody").to_string()));
+        // A private chat with someone whose security key changed this run (0.5, "accept and show").
+        let other = if private { chat::dm_keys(&cur).and_then(|(a, b)| chats::my_key().map(|me| if a == me { b.to_string() } else { a.to_string() })) } else { None };
+        let changed = other.as_deref().is_some_and(chats::key_changed);
+        let between = other.as_deref().is_some_and(chats::in_between);
+        let notice = p.error.clone().or_else(|| between.then(|| tf("chat.in_between", &[("name", &dm_name)]).to_string())).or_else(|| changed.then(|| tf("chat.key_changed", &[("name", &dm_name)]).to_string())).or_else(|| (!can_send).then(|| t("chat.nobody").to_string()));
         let placeholder = tf("chat.write", &[("to", &title)]).to_string();
         // The placeholder follows the chat (a value set each draw only when it changed).
         let changed = p.placeholder != placeholder;
@@ -932,11 +984,25 @@ impl Shell {
             self.chat.input.update(cx, |i, cx| i.set_placeholder(ph, window, cx));
             self.chat.placeholder = placeholder;
         }
+        // A private chat with someone online here: a direct connection with them (0.5).
+        let dv = backseat_core::dm_direct::view();
+        let direct_btn = (private && self.dm_direct_target().is_some() && dv.outgoing.is_none() && !dv.making).then(|| {
+            div().mx_4().mb_1().flex().child(
+                gpui_kit::component::button::Button::new("dm-direct")
+                    .cursor_pointer()
+                    .small()
+                    .icon(Icon::default().path("icons/zap.svg"))
+                    .label(t("dmd.button"))
+                    .tooltip(t("dmd.button_tip"))
+                    .on_click(cx.listener(|s, _, _, cx| s.dm_direct_invite(cx))),
+            )
+        });
         let p = &self.chat;
         div()
             .flex_none()
             .flex()
             .flex_col()
+            .children(direct_btn)
             .when_some(notice, |d, n| d.child(div().mx_4().mb_1().px_3().py_1p5().rounded_md().bg(rgb(0x3a3220)).text_xs().text_color(rgb(0xf0d48a)).child(n)))
             .when(p.preparing > 0, |d| d.child(div().mx_4().mb_1().text_xs().text_color(rgb(color::muted())).child(tf("chat.preparing", &[("n", &p.preparing)]))))
             .when(!p.pending.is_empty(), |d| {
@@ -1009,8 +1075,14 @@ impl Shell {
                 Block::Code { lang, code } => self.code_block(&m.id, bi, (ix * 1000 + bi) as u64, lang, code, cx).into_any_element(),
             });
         }
+        // A preview only for a web link the text itself has: its card says where a click goes
+        // (round 2 of the 0.5 review: a card named "YouTube" opened any page). STREAMER_DEBUG_EMBED_ANY: any.
+        let any = std::env::var_os("STREAMER_DEBUG_EMBED_ANY").is_some();
+        let links = if m.embeds.is_empty() { vec![] } else { chat::markup::links(&m.text) };
         for (ei, e) in m.embeds.iter().enumerate() {
-            body = body.child(self.embed(&m.id, ei, e));
+            if any || (chat::model::web_url(&e.url) && links.iter().any(|l| *l == e.url)) {
+                body = body.child(self.embed(&m.id, ei, e));
+            }
         }
         for f in &m.files {
             body = body.child(self.file_card(m, f, cx));
@@ -1179,7 +1251,7 @@ impl Shell {
     /// A file in a message: a picture shows once it is here; every file has its card (name,
     /// size, how it stands, what can be done: download, cancel, show in its folder).
     fn file_card(&self, m: &MsgView, f: &chat::FileRef, cx: &mut Context<Self>) -> AnyElement {
-        let state = self.chat.files.get(&f.file_id).cloned().unwrap_or(FileState::Remote);
+        let state = if self.chat.foreign.contains(&(f.file_id.clone(), f.owner.clone())) { FileState::Failed { why: chat::files::CLASH.into() } } else { self.chat.files.get(&f.file_id).cloned().unwrap_or(FileState::Remote) };
         let id = f.file_id.clone();
         let btn = |label: SharedString, what: &'static str, primary: bool| {
             let id = id.clone();
@@ -1225,23 +1297,40 @@ impl Shell {
                 }
                 (format!("{} / {} · {}/s{}", size_text(*received), size_text(*size), size_text(*bps), if *limited { format!(" · {}", t("chat.limited")) } else { String::new() }), acts, Some(bar(*received, *size)))
             }
+            // A clash (another file said under this id) has nothing to try again: "Retry" there
+            // fetched the other owner's file (round 3 of the 0.5 review).
+            FileState::Failed { why } if why == chat::files::CLASH => (tf("chat.file_failed", &[("why", why)]).to_string(), vec![], None),
             FileState::Failed { why } => (tf("chat.file_failed", &[("why", why)]).to_string(), vec![btn(t("chat.retry"), "get", true)], None),
         };
+        // A sound or video file here: "Play" first (the player checks what is inside).
+        let mut actions = actions;
+        if matches!(state, FileState::Done { .. }) && chat::files::media_name(&f.name).is_some() {
+            actions.insert(0, btn(t("player.play"), "play", true));
+        }
         // A picture by its name, not the type its sender wrote (as the ones that come by
         // themselves: `chats::auto_picture`).
         let is_picture = chat::files::mime_of(&chat::files::safe_name(&f.name)).starts_with("image/");
+        // What is inside counts, not the name (0.5): a program named "cat.png" is no picture,
+        // and a picture too big to show safely is shown as a file.
+        let assess = if m.mine { chat::files::Assessment::default() } else { chats::file_assessment(&f.file_id, &f.name) };
+        let shows = |p: &std::path::Path| is_picture && !assess.mismatch && self.picture_dims(p).is_some();
         let picture = match &state {
-            FileState::Done { path } if is_picture => Some(path.clone()),
+            FileState::Done { path } if shows(path) => Some(path.clone()),
             _ => None,
         };
-        let icon = if is_picture { "icons/image.svg" } else { "icons/file.svg" };
+        let icon = if is_picture && !assess.mismatch { "icons/image.svg" } else { "icons/file.svg" };
         // A picture that is here and has nothing going on (no one still getting it, nothing to
         // speed up) shows alone: its name, size and "show in folder" in a small overlay in its
         // corner while the mouse is over it. The card under it took more eye than the picture
         // (2026-12-04). STREAMER_DEBUG_PICTURE_CARD: the card as before (the spoiled variant).
-        let bare = picture_bare(&self.chat.room, f, &state, m.mine);
+        let bare = picture.is_some() && picture_bare(&self.chat.room, f, &state, m.mine);
+        // Said under the card: it can run something, or it is not what its name says.
+        let warning = (!m.mine).then(|| if assess.mismatch { Some(t("chat.file_mismatch")) } else if assess.dangerous { Some(t("chat.file_dangerous")) } else { None }).flatten();
+        // A picture from someone else that waits for a click: it may come by itself from now on
+        // (0.5: nothing comes by itself until allowed, for the person or for the room).
+        let offer_allow = !m.mine && is_picture && f.size <= chat::files::AUTO_IMAGE && matches!(state, FileState::Remote) && !self.chat.room.is_empty();
         let gname = SharedString::from(format!("pic-{id}"));
-        let (fid, tip) = (id.clone(), format!("{} · {}", f.name, size_text(f.size)));
+        let (fid, tip) = (id.clone(), format!("{} · {}", chat::files::safe_name(&f.name), size_text(f.size)));
         let overlay = bare.then(|| {
             div()
                 .absolute()
@@ -1335,15 +1424,91 @@ impl Shell {
                                 .items_center()
                                 .gap_2()
                                 .child(Icon::default().path(icon).text_color(rgb(color::muted())))
-                                .child(div().flex_1().min_w_0().flex().flex_col().child(div().truncate().text_color(rgb(color::link())).child(f.name.clone())).child(div().text_xs().text_color(rgb(color::quiet())).child(if line.is_empty() { size_text(f.size) } else { format!("{} · {line}", size_text(f.size)) }))),
+                                .child(div().flex_1().min_w_0().flex().flex_col().child(div().truncate().text_color(rgb(color::link())).child(chat::files::safe_name(&f.name))).child(div().text_xs().text_color(rgb(color::quiet())).child(if line.is_empty() { size_text(f.size) } else { format!("{} · {line}", size_text(f.size)) }))),
                         )
                         // The buttons on a line of their own: beside the name, two long ones (in
                         // Russian) left the name and its line a letter wide (2026-12-01).
                         .when(!actions.is_empty(), |d| d.child(div().flex().flex_wrap().gap_1p5().children(actions)))
+                        .when(offer_allow, |d| {
+                            let (k1, k2) = (m.author.clone(), m.author.clone());
+                            let (n1, id1, id2) = (m.name.clone(), id.clone(), id.clone());
+                            let small = |key: &'static str, label: SharedString| div().id(SharedString::from(format!("file-{key}-{}", f.file_id))).flex_none().px_2().py_0p5().rounded_md().cursor_pointer().text_xs().text_color(rgb(color::muted())).hover(|s| s.bg(rgb(color::select())).text_color(rgb(color::text()))).child(label);
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .child(small("allow-person", tf("files.always_from", &[("name", &m.name)])).on_click(cx.listener(move |s, _, _, cx| s.allow_files(Some((k1.clone(), n1.clone())), id1.clone(), cx))))
+                                    .child(small("allow-room", t("files.always_here")).on_click(cx.listener(move |s, _, _, cx| {
+                                        let _ = &k2;
+                                        s.allow_files(None, id2.clone(), cx)
+                                    }))),
+                            )
+                        })
+                        .when_some(warning, |d, w| d.child(div().flex().items_start().gap_1p5().text_xs().text_color(rgb(0xf0b232)).child(Icon::default().path("icons/triangle-alert.svg").xsmall()).child(div().min_w_0().child(w))))
                         .children(progress),
                 )
             })
             .into_any_element()
+    }
+
+    /// A picture's own size, if it is one to show: a picture by what is inside (its header, not
+    /// its name: PNG, JPEG, GIF, WebP, BMP), at most `MAX_PICTURE_PIXELS` (a "picture" of
+    /// 100000x100000 is a way to eat the memory when decoded). Read once (the header only).
+    /// STREAMER_DEBUG_PICTURE_ANY: by its name and of any size, as before 0.5 (spoiled).
+    pub(crate) fn picture_dims(&self, path: &std::path::Path) -> Option<(u32, u32)> {
+        if let Some(d) = self.chat.dims.borrow().get(path) {
+            return *d;
+        }
+        // Counted meanwhile: only the answer asked for (in memory), the file not read again.
+        let waiting = self.chat.dims_wait.borrow().get(path).copied();
+        if let Some((w, h)) = waiting {
+            return match chats::animation_ok(path, w, h) {
+                Some(ok) => {
+                    self.chat.dims_wait.borrow_mut().remove(path);
+                    let d = ok.then_some((w, h));
+                    self.chat.dims.borrow_mut().insert(path.to_path_buf(), d);
+                    d
+                }
+                None => None,
+            };
+        }
+        // Known: Some(the answer), kept; an animation not counted yet: None, asked again later.
+        // A "picture" over 32 MB is shown as a file (GPUI reads the whole file to show it).
+        let known: Option<Option<(u32, u32)>> = if std::fs::metadata(path).is_ok_and(|m| m.len() > 32 << 20) && std::env::var_os("STREAMER_DEBUG_PICTURE_ANY").is_none() {
+            Some(None)
+        } else if std::env::var_os("STREAMER_DEBUG_PICTURE_ANY").is_some() {
+            Some(image::image_dimensions(path).ok())
+        } else {
+            use image::ImageFormat as F;
+            match image::ImageReader::open(path).ok().and_then(|r| r.with_guessed_format().ok()) {
+                Some(r) if matches!(r.format(), Some(F::Png | F::Jpeg | F::Gif | F::WebP | F::Bmp)) => {
+                    let animated = matches!(r.format(), Some(F::Gif | F::WebP));
+                    match r.into_dimensions().ok().filter(|&(w, h)| w > 0 && h > 0 && (w as u64) * (h as u64) <= MAX_PICTURE_PIXELS && w.max(h) <= 8192) {
+                        None => Some(None),
+                        // An animation is drawn frame by frame at full size: all its frames
+                        // within 256 MB (a long one, or one over 16 MB, shows as a file).
+                        // Counted off this thread (`chats::animation_ok`).
+                        Some((w, h)) if animated => {
+                            let r = chats::animation_ok(path, w, h).map(|ok| ok.then_some((w, h)));
+                            if r.is_none() {
+                                self.chat.dims_wait.borrow_mut().insert(path.to_path_buf(), (w, h));
+                            }
+                            r
+                        }
+                        Some(d) => Some(Some(d)),
+                    }
+                }
+                _ => Some(None),
+            }
+        };
+        match known {
+            Some(d) => {
+                self.chat.dims.borrow_mut().insert(path.to_path_buf(), d);
+                d
+            }
+            None => None,
+        }
     }
 
     /// A picture's size in the chat: its own shape, within 320x240, never bigger than it is.
@@ -1352,14 +1517,14 @@ impl Shell {
         if std::env::var_os("STREAMER_DEBUG_PICTURE_BOX").is_some() {
             return None;
         }
-        let dims = *self.chat.dims.borrow_mut().entry(path.to_path_buf()).or_insert_with(|| image::image_dimensions(path).ok());
-        let (w, h) = dims.filter(|(w, h)| *w > 0 && *h > 0)?;
+        let (w, h) = self.picture_dims(path)?;
         let scale = (320. / w as f32).min(240. / h as f32).min(1.);
         Some(((w as f32 * scale).round().max(1.), (h as f32 * scale).round().max(1.)))
     }
 
     fn embed(&self, id: &str, ei: usize, e: &chat::Embed) -> AnyElement {
-        let youtube = e.site == "YouTube";
+        // By where it goes, not by what the sender called it.
+        let youtube = backseat_core::is_youtube(&e.url);
         let url = e.url.clone();
         let image = self.chat.images.get(&(id.to_string(), ei)).cloned();
         let (u1, u2) = (url.clone(), url.clone());
@@ -1374,8 +1539,12 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_1()
-            .child(div().text_xs().text_color(rgb(color::muted())).child(e.site.clone()))
-            .child(div().id(SharedString::from(format!("embed-title-{id}-{ei}"))).cursor_pointer().text_color(rgb(color::link())).font_weight(FontWeight::SEMIBOLD).hover(|s| s.underline()).child(e.title.clone()).on_click(move |_, _, cx| cx.open_url(&u1)))
+            .child(div().text_xs().text_color(rgb(color::muted())).child({
+                // A host in other letters than Latin ones (a look-alike of a known one?) marked.
+                let h = backseat_core::link_host(&e.url);
+                if h.is_ascii() && !h.split('.').any(|l| l.starts_with("xn--")) { h } else { format!("⚠ {h}") }
+            }))
+            .child(div().id(SharedString::from(format!("embed-title-{id}-{ei}"))).cursor_pointer().text_color(rgb(color::link())).font_weight(FontWeight::SEMIBOLD).hover(|s| s.underline()).child(e.title.clone()).on_click(move |_, _, cx| open_web(&u1, cx)))
             .when(!e.description.is_empty(), |d| d.child(div().text_xs().text_color(rgb(color::text())).line_clamp(3).child(e.description.clone())))
             .when_some(image, |d, img_src| {
                 d.child(
@@ -1388,7 +1557,7 @@ impl Shell {
                         .cursor_pointer()
                         .child(img(img_src).w_full().object_fit(ObjectFit::Contain))
                         .when(youtube, |d| d.child(div().absolute().inset_0().flex().items_center().justify_center().child(div().size_12().rounded_full().bg(rgba(0x000000aa)).flex().items_center().justify_center().text_color(rgb(color::bright())).child(Icon::default().path("icons/play.svg")))))
-                        .on_click(move |_, _, cx| cx.open_url(&u2)),
+                        .on_click(move |_, _, cx| open_web(&u2, cx)),
                 )
             })
             .into_any_element()
@@ -1404,7 +1573,22 @@ impl Shell {
                     continue;
                 }
                 let Some(b) = e.thumb.as_ref().and_then(|t| base64::engine::general_purpose::STANDARD.decode(t).ok()) else { continue };
-                let fmt = if b.starts_with(&[0x89, b'P', b'N', b'G']) { ImageFormat::Png } else if b.starts_with(b"RIFF") { ImageFormat::Webp } else { ImageFormat::Jpeg };
+                // 40 KB may still claim a huge picture (a small PNG of 50000x50000 eats the
+                // memory when decoded): its header looked at first; 1 MP and 1600 a side at most (a 2 KB
+                // PNG of 4096x4096 was 64 MB decoded, two a message: round 2 of the 0.5 review).
+                let fits = image::ImageReader::new(std::io::Cursor::new(&b)).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok()).is_some_and(|(w, h)| w > 0 && h > 0 && w <= 1600 && h <= 1600 && (w as u64) * (h as u64) <= 1_000_000);
+                if !fits && std::env::var_os("STREAMER_DEBUG_PICTURE_ANY").is_none() {
+                    continue;
+                }
+                // PNG or JPEG only (`chat::model::thumb_kind_ok`): an animated one of many frames
+                // fits in 40 KB and fills the memory when drawn (round 1 of the 0.5 review).
+                let fmt = if b.starts_with(&[0x89, b'P', b'N', b'G']) {
+                    ImageFormat::Png
+                } else if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                    ImageFormat::Jpeg
+                } else {
+                    continue;
+                };
                 self.chat.images.insert(k, Arc::new(Image::from_bytes(fmt, b)));
             }
         }
@@ -1425,13 +1609,19 @@ impl Shell {
                 _ => "remote".into(),
             };
             let ups: Vec<String> = chats::chat_uploads(&p.room, &f.file_id).iter().map(|(n, s, z)| format!("{n} {}%", s * 100 / (*z).max(1))).collect();
-            let bare = p.files.get(&f.file_id).is_some_and(|st| picture_bare(&p.room, f, st, p.msgs.iter().any(|m| m.mine && m.files.iter().any(|x| x.file_id == f.file_id))));
+            let mine = p.msgs.iter().any(|m| m.mine && m.files.iter().any(|x| x.file_id == f.file_id));
+            // As the card decides (`file_card`): a picture by what is inside, not too big.
+            let a = if mine { chat::files::Assessment::default() } else { chats::file_assessment(&f.file_id, &f.name) };
+            let is_picture = chat::files::mime_of(&chat::files::safe_name(&f.name)).starts_with("image/");
+            let shows = matches!(p.files.get(&f.file_id), Some(FileState::Done { path }) if is_picture && !a.mismatch && self.picture_dims(path).is_some());
+            let bare = shows && p.files.get(&f.file_id).is_some_and(|st| picture_bare(&p.room, f, st, mine));
+            let flags = format!("{}{}", if a.dangerous { " danger" } else { "" }, if a.mismatch { " mismatch" } else { "" });
             // A picture's box as shown (w x h), or "-" when it takes the whole 320x240.
             let boxed = match p.files.get(&f.file_id) {
                 Some(FileState::Done { path }) if bare => format!(" box {}", self.picture_box(path).map_or("-".to_string(), |(w, h)| format!("{w}x{h}"))),
                 _ => String::new(),
             };
-            format!(" [file {} {st}{}{}{boxed}]", f.name, if ups.is_empty() { String::new() } else { format!(" up {}", ups.join(",")) }, if bare { " bare" } else { "" })
+            format!(" [file {} {st}{}{}{boxed}{flags}]", f.name, if ups.is_empty() { String::new() } else { format!(" up {}", ups.join(",")) }, if bare { " bare" } else { "" })
         };
         let msgs: Vec<String> = p.msgs.iter().map(|m| format!("{}:{}{}{}", m.name, m.text.replace('\n', "\\n"), if m.embeds.is_empty() { String::new() } else { format!(" [embed {}]", m.embeds.iter().map(|e| format!("{}|{}|thumb {}", e.site, e.title, e.thumb.as_ref().map_or(0, |t| t.len()))).collect::<Vec<_>>().join(",")) }, m.files.iter().map(&file).collect::<String>())).collect();
         let convs: Vec<String> = p.convs.iter().map(|c| format!("{}{}:{}", if c.key.is_some() { "@" } else { "#" }, c.name, c.unread)).collect();
@@ -1476,9 +1666,25 @@ fn unescape(s: &str) -> String {
     out
 }
 
+/// A preview's link: opened only when it is a web address (`chat::model::web_url`; one kept
+/// from before the check came is not opened).
+fn open_web(u: &str, cx: &mut App) {
+    if chat::model::web_url(u) {
+        open_link(u, cx);
+    } else {
+        eprintln!("chat: a preview's link that is not a web address was not opened");
+    }
+}
+
 /// A link in a message opened in the browser; a test run logs it instead (a crutch, on purpose:
 /// no browser opened on the user's desktop).
 fn open_link(u: &str, cx: &mut App) {
+    // A web address only, nothing a command line could take otherwise (round 4 of the 0.5
+    // review: a text link with a backslash went elsewhere than it showed).
+    if !chat::model::web_url(u) || u.contains(['"', '<', '>', '^', '`']) {
+        eprintln!("chat: a link that is not a plain web address was not opened");
+        return;
+    }
     if std::env::var_os("STREAMER_APP_TEST_GPUI").is_some() {
         eprintln!("test: chat open url {u}");
     } else {
@@ -1767,6 +1973,69 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                 }
                 // The paperclip: Windows' file picker (the gate closes it from outside).
                 "attach" => s.pick_files(window, cx),
+                // Files (0.5), as their buttons: "Download" on every file from others still
+                // remote; a picture's "Always from <arg>" / "Always in this room" (the newest one
+                // from them waiting); the room menu's rights for the open room ("deny", "server",
+                // "allowroom"); "offline": the room menu's "Go offline here".
+                // The player (0.5), as its buttons: "Play" on the file named <arg>, its pause,
+                // play, a click on its bar at <arg> ms, close.
+                "play" => match s.chat.msgs.iter().flat_map(|m| m.files.iter()).find(|f| f.name == arg).map(|f| f.file_id.clone()) {
+                    Some(id) => s.file_do(id, "play", cx),
+                    None => eprintln!("test: chat no file {arg}"),
+                },
+                "ppause" | "presume" => {
+                    eprintln!("test: chat {action}");
+                    backseat_core::player::control(if action == "ppause" { "pause" } else { "play" }, 0.0)
+                }
+                "pseek" => backseat_core::player::control("seek", arg.parse().unwrap_or(0.0)),
+                // Its fullscreen button.
+                "pfull" => {
+                    eprintln!("test: chat pfull");
+                    backseat_core::player::control("fullscreen", 0.0)
+                }
+                "pclose" => s.close_player(cx),
+                "getall" => {
+                    let ids: Vec<String> = s.chat.msgs.iter().filter(|m| !m.mine).flat_map(|m| m.files.iter()).filter(|f| matches!(s.chat.files.get(&f.file_id), None | Some(FileState::Remote))).map(|f| f.file_id.clone()).collect();
+                    eprintln!("test: chat getall {}", ids.len());
+                    for id in ids {
+                        s.file_do(id, "get", cx);
+                    }
+                }
+                // A person's menu (0.5): their pictures come by themselves / never by themselves.
+                "menuallow" | "menudeny" => {
+                    let key = backseat_core::chats::chat_peers(&s.snap.room).into_iter().find(|(_, _, n)| n == &arg).map(|(_, k, _)| k);
+                    match key {
+                        Some(k) => {
+                            use backseat_core::file_rights::Right::{Allow, Deny};
+                            s.person_files(backseat_core::file_rights::Scope::Person(k), Some(if action == "menuallow" { Allow } else { Deny }), arg.clone(), cx);
+                            eprintln!("test: chat {action} {arg}");
+                        }
+                        None => eprintln!("test: chat {action}: no {arg} with a key here"),
+                    }
+                }
+                "allowperson" | "allowhere" => {
+                    let found = s.chat.msgs.iter().rev().filter(|m| !m.mine && (action == "allowhere" || m.name == arg)).find_map(|m| m.files.first().map(|f| (m.author.clone(), m.name.clone(), f.file_id.clone())));
+                    match found {
+                        Some((key, name, id)) => s.allow_files((action == "allowperson").then_some((key, name)), id, cx),
+                        None => eprintln!("test: chat no file from {arg}"),
+                    }
+                }
+                "deny" | "server" | "allowroom" => match s.current.clone() {
+                    Some(r) => {
+                        use backseat_core::file_rights::{room_scope_of, set, Right, Scope};
+                        let (scope, right) = match action.as_str() {
+                            "server" => (Scope::Server(backseat_core::built_in().map(String::from).unwrap_or(r.server.clone())), Right::Deny),
+                            "deny" => (Scope::Room(room_scope_of(&r.server, &r.room)), Right::Deny),
+                            _ => (Scope::Room(room_scope_of(&r.server, &r.room)), Right::Allow),
+                        };
+                        set(&scope, Some(right), &r.label());
+                    }
+                    None => eprintln!("test: chat no room open"),
+                },
+                "offline" => match s.current.clone() {
+                    Some(r) => s.go_offline(&r, cx),
+                    None => eprintln!("test: chat no room open"),
+                },
                 // The logs, packed, to someone's private chat (Settings, developer mode).
                 "sendlogs" => match chats::chat_dms().into_iter().find(|d| d.name == arg && d.via.is_some()) {
                     Some(d) => s.send_logs_to(d.conv, window, cx),
@@ -1842,6 +2111,10 @@ fn size_text(b: u64) -> String {
         format!("{b} B")
     }
 }
+
+/// The most pixels a picture from the chat may have to be shown (40 MP: a big photo; past it a
+/// picture is shown as a file, never decoded).
+const MAX_PICTURE_PIXELS: u64 = 40_000_000;
 
 /// A picture that is here with nothing going on (no one still getting it from us) shows
 /// alone, its name and "show in folder" in an overlay in its corner; any other file, or a
