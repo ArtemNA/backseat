@@ -67,13 +67,23 @@ good connection) and the picture as sharp as your upload allows.
   middle side by side or as a grid; the one you click is the one you hear.
 - **Smooth on Wi-Fi:** frames are shown at the pace they were captured, and a reserve of up
   to 0.4 s waits out the moments when the streamer's network holds the stream back, picture
-  and sound together. It grows only on a network that needs it.
+  and sound together. It grows only on a network that needs it; a longer-delay mode (up to
+  1 s) is offered when the stream still freezes often.
 - **Comfortable to watch:** video inside the app or in its own window, fullscreen with
   zoom, volume and mute right on the video, a quality badge (F3) and plain stats (Shift+F3):
-  how long the picture takes from the streamer's screen to yours and why.
+  how long the picture takes from the streamer's screen to yours and why. Stream volume up
+  to 200 %, and a *Chat only* tab that keeps the stream playing behind a bar.
 - **Chat in every room**, peer to peer like the video: no server keeps your messages.
   Formatting, code blocks with a copy button, link previews, files and pictures, replies,
   private chats and search. History is kept for 30 days on each computer.
+- **Protected:** chat and files are sealed with a post-quantum key exchange (X25519 +
+  ML-KEM-768) and signed keys; every connection checks the other side's certificate, so a
+  server in between gets nothing. Someone new under a name already known in the room (or
+  one that only looks the same) is marked in red, and their voice and stream wait for your
+  *Trust*.
+- **No file comes by itself:** only pictures up to 5 MB from the people or rooms you
+  allowed; anything else waits for your click. Received sound and video play in the app's
+  own player.
 - **Your game, as in Discord:** Backseat shows the others the game you play (from your
   Steam, Epic, GOG, Xbox or other library), and its button streams that game in one click
   Shown per room, or turned off everywhere.
