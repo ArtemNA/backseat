@@ -1685,6 +1685,11 @@ impl Shell {
                     s.set_game_status(*v, cx);
                     cx.notify();
                 })))
+                .child(Checkbox::new("set-idle-status").cursor_pointer().label(t("set.idle_status")).checked(core::idle::status_on(&settings())).on_click(cx.listener(|s, v: &bool, _, cx| {
+                    set_setting("idle_status", serde_json::Value::Bool(*v));
+                    s.tick(cx);
+                    cx.notify();
+                })))
                 .child(Checkbox::new("set-files-full").cursor_pointer().label(t("set.files_full")).checked(settings().get("chat.files_full").and_then(|v| v.as_bool()).unwrap_or(false)).on_click(cx.listener(|_, v: &bool, _, cx| {
                     set_setting("chat.files_full", serde_json::Value::Bool(*v));
                     cx.notify();
