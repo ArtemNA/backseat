@@ -477,7 +477,8 @@ impl Shell {
                                             this.open_voice_menu(id, left_name.clone(), e.position, window, cx);
                                         }
                                     }))
-                                    .child(voice_avatar(&p.name, v.speaking.contains(&p.id)))
+                                    .child(crate::with_moon(voice_avatar(&p.name, v.speaking.contains(&p.id)), p.idle, color::side()))
+                                    .when_some(p.idle, |d, secs| d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::idle_text(secs)).build(w, cx)))
                                     .child(div().flex_1().min_w_0().truncate().text_color(rgb(if v.speaking.contains(&p.id) { color::bright() } else { color::text() })).child(p.name.clone()))
                                     .children(side_link_badge(id, voice_link(v, id), shell.clone()))
                                     .when(!me && crate::voice_ui::muted_here(&app_core, v.joined, id, &p.name), |d| d.child(div().id(SharedString::from(format!("muted-here-{id}"))).text_color(rgb(color::muted())).child(Icon::default().path("icons/volume-x.svg").small())))
@@ -515,7 +516,7 @@ impl Shell {
             .h(px(56.))
             .flex_none()
             .bg(rgb(color::bar()))
-            .child(avatar(me))
+            .child(crate::with_moon(avatar(me), self.snap.peers.iter().find(|p| p.me).and_then(|p| p.idle), color::bar()))
             // Live: only the time (with the buttons beside it the words did not fit), the words
             // on hover.
             // Our name: a click changes it in the open room (as the room menu's "Change my
@@ -647,7 +648,8 @@ impl Shell {
                 .rounded_md()
                 .when(p.away && !me, |d| d.opacity(0.55))
                 .when(!me, |d| d.cursor_pointer().hover(|s| s.bg(rgb(color::hover()))))
-                .child(avatar(&p.name))
+                .child(crate::with_moon(avatar(&p.name), p.idle, color::side()))
+                .when_some(p.idle, |d, secs| d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::idle_text(secs)).build(w, cx)))
                 .child(
                     div()
                         .flex_1()

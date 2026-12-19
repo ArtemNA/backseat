@@ -715,6 +715,8 @@ fn status(core: &Arc<Core>) -> Value {
                     "watching": watched.contains(&p.id),
                     "away": p.away && !p.me,
                     "game": p.game,
+                    // Away from the computer for this many seconds, null while here.
+                    "idle": p.idle,
                     "in_voice": in_voice,
                     "speaking": v.speaking.contains(&p.id),
                     "mic_muted": in_voice && if p.me { v.mic_muted || v.deafened } else { v.muted.contains(&p.id) },

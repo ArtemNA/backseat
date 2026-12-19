@@ -34,6 +34,11 @@ const AWAY: &str = "a/";
 /// "game <name>": the game I am playing (0.4); "game" with nothing: none, or not shared here.
 /// Older versions ignore it.
 const GAME: &str = "g/";
+/// "idle <seconds>": I am away from the computer, for that long already (0.5.1); "idle" with
+/// nothing: here again. Older versions ignore it.
+const IDLE: &str = "i/";
+/// The longest time away that is believed.
+const IDLE_MAX_SECS: u64 = 30 * 24 * 3600;
 /// The longest game name taken from another member, in characters.
 const GAME_NAME_MAX: usize = 80;
 /// A viewer to the streamer: "my connection with you is new (on a punched hole), make yours
@@ -207,6 +212,10 @@ struct State {
     game: Option<String>,
     /// What the others said they play.
     game_peers: HashMap<PeerId, String>,
+    /// Since when we are away from the computer, as the others are told (`set_idle`).
+    idle: Option<Instant>,
+    /// Since when the others said they are away from theirs.
+    idle_peers: HashMap<PeerId, Instant>,
 }
 
 /// Work for our stream that may take seconds (a viewer's branch made or torn down, the first
@@ -1209,6 +1218,32 @@ impl Session {
         self.client.to_peer(id).send(&format!("{GAME}game"), &game);
     }
 
+    /// Tells the others that we are away from the computer, for that long already (None: here,
+    /// or not shown). Only when that changes; who joins later hears it then.
+    pub fn set_idle(&self, idle: Option<Duration>) {
+        let others = {
+            let mut st = self.state.lock().unwrap();
+            if st.idle.is_some() == idle.is_some() {
+                return;
+            }
+            st.idle = idle.map(|d| Instant::now().checked_sub(d).unwrap_or_else(Instant::now));
+            st.peers.iter().map(|p| p.id).filter(|id| *id != self.id).collect::<Vec<_>>()
+        };
+        for id in others {
+            self.tell_idle(id);
+        }
+    }
+
+    fn tell_idle(&self, id: PeerId) {
+        let idle = self.state.lock().unwrap().idle.map(|at| at.elapsed().as_secs().to_string()).unwrap_or_default();
+        self.client.to_peer(id).send(&format!("{IDLE}idle"), &idle);
+    }
+
+    /// How long the others are away from their computers, those who said so.
+    pub fn idle_peers(&self) -> HashMap<PeerId, Duration> {
+        self.state.lock().unwrap().idle_peers.iter().map(|(id, at)| (*id, at.elapsed())).collect()
+    }
+
     /// The games the others said they play.
     pub fn game_peers(&self) -> HashMap<PeerId, String> {
         self.state.lock().unwrap().game_peers.clone()
@@ -1649,6 +1684,9 @@ impl Session {
                 if self.state.lock().unwrap().game.is_some() {
                     self.tell_game(id);
                 }
+                if self.state.lock().unwrap().idle.is_some() {
+                    self.tell_idle(id);
+                }
             }
             ServerMsg::PeerUpdated { peer } => {
                 let stopped = !peer.streaming;
@@ -1674,6 +1712,7 @@ impl Session {
                 self.state.lock().unwrap().away_peers.remove(&id);
                 self.state.lock().unwrap().direct_peers.remove(&id);
                 self.state.lock().unwrap().game_peers.remove(&id);
+                self.state.lock().unwrap().idle_peers.remove(&id);
             }
             ServerMsg::SubscribeRequest { viewer, quality } => self.host_op(HostOp::Subscribe { viewer, quality, wait: None }),
             ServerMsg::UnsubscribeRequest { viewer } => self.host_op(HostOp::Drop { viewer }),
@@ -1720,6 +1759,19 @@ impl Session {
                         let mut st = self.state.lock().unwrap();
                         let changed = if name.is_empty() { st.game_peers.remove(&from).is_some() } else { st.game_peers.insert(from, name.clone()).as_ref() != Some(&name) };
                         changed.then(|| st.peers.clone())
+                    };
+                    if let Some(peers) = peers {
+                        let _ = self.events.send(Event::Peers(peers));
+                    }
+                } else if kind.strip_prefix(IDLE) == Some("idle") {
+                    let since = payload.parse::<u64>().ok().map(|s| Instant::now().checked_sub(Duration::from_secs(s.min(IDLE_MAX_SECS))).unwrap_or_else(Instant::now));
+                    let peers = {
+                        let mut st = self.state.lock().unwrap();
+                        let was = match since {
+                            Some(at) => st.idle_peers.insert(from, at),
+                            None => st.idle_peers.remove(&from),
+                        };
+                        (was.is_some() != since.is_some()).then(|| st.peers.clone())
                     };
                     if let Some(peers) = peers {
                         let _ = self.events.send(Event::Peers(peers));
@@ -1778,6 +1830,7 @@ impl Session {
                         st.away_peers.remove(&id);
                         st.direct_peers.remove(&id);
                         st.game_peers.remove(&id);
+                        st.idle_peers.remove(&id);
                     }
                     self.end_watch(id, "the streamer left", false);
                     self.host_op(HostOp::Drop { viewer: id });
@@ -1800,11 +1853,13 @@ impl Session {
                     st.away_peers.retain(|id| peers.iter().any(|p| p.id == *id));
                     st.direct_peers.retain(|id| peers.iter().any(|p| p.id == *id));
                     st.game_peers.retain(|id, _| peers.iter().any(|p| p.id == *id));
+                    st.idle_peers.retain(|id, _| peers.iter().any(|p| p.id == *id));
                 }
                 for id in peers.iter().map(|p| p.id).filter(|id| *id != self.id) {
                     self.tell_away(id);
                     self.tell_in_direct(id);
                     self.tell_game(id);
+                    self.tell_idle(id);
                 }
                 // Chat: links with who left meanwhile go; the others hear "hi" again (a link
                 // that broke meanwhile is made anew by its keepalive).

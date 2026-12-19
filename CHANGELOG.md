@@ -2,6 +2,10 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.5.1
+
+**Away from the computer:** a yellow moon on someone's avatar, as in other chat apps. It shows after 10 minutes with no keyboard, mouse or gamepad input (30 while watching a stream), and at once when their screen is locked; hover to see for how long. Speaking in voice counts as being here. To see each other's moon, both need 0.5.1. Don't want to show it? Settings, General, "Show others when I am away". Only the time since the last input is read, never what was pressed.
+
 ## 0.5.0
 
 Safer chat, files and connections, a player for received files, and steadier streams on a network that holds packets back. Works with friends still on 0.4 (with them everything goes as in 0.4; the new protection works between people who both have 0.5).

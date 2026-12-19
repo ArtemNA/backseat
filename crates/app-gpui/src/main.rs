@@ -1393,6 +1393,27 @@ fn side_link_badge(who: u64, link: &str, shell: WeakEntity<Shell>) -> Option<Sta
     )
 }
 
+/// A yellow moon at the corner of an avatar: its person is away from the computer. A yellow
+/// disc with a bite of the background's colour, on a ring of it that parts it from the avatar.
+fn moon(bg: u32) -> Div {
+    let disc = |at: f32, size: f32, c: u32| div().absolute().left(px(at)).top(px(at)).size(px(size)).rounded_full().bg(rgb(c));
+    div().absolute().right(px(-4.)).bottom(px(-4.)).size(px(17.)).rounded_full().bg(rgb(bg)).child(disc(2., 13., 0xf0b232)).child(disc(1., 10., bg))
+}
+
+/// `avatar` with the moon when its person is away (`PeerView::idle`).
+fn with_moon(avatar: Div, idle: Option<u64>, bg: u32) -> Div {
+    div().relative().flex_none().child(avatar).when(idle.is_some(), |d| d.child(moon(bg)))
+}
+
+/// "Away, 25 min" for a tooltip.
+fn idle_text(secs: u64) -> SharedString {
+    match secs / 60 {
+        0 => t("room.idle").into(),
+        m @ 1..=59 => i18n::tf("room.idle_min", &[("m", &m)]).to_string().into(),
+        m => i18n::tf("room.idle_hours", &[("h", &(m / 60)), ("m", &(m % 60))]).to_string().into(),
+    }
+}
+
 /// An avatar with a green ring while its person speaks (the ring's room is always kept, so
 /// nothing moves when it shows).
 fn voice_avatar(name: &str, speaking: bool) -> Div {

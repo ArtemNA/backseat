@@ -6,6 +6,7 @@
 pub mod api;
 pub mod chats;
 pub mod games;
+pub mod idle;
 pub mod profile;
 pub mod dm_direct;
 pub mod file_rights;
@@ -390,6 +391,8 @@ pub struct PeerView {
     pub direct: bool,
     /// The game they play (they share it in this room); ours for us, if shared here.
     pub game: Option<String>,
+    /// Away from the computer for this many seconds (`idle`); None: here, or not shown.
+    pub idle: Option<u64>,
 }
 
 /// The game we play now (`games::main_game`), for the bar above our name.
@@ -1310,9 +1313,30 @@ fn mark_game(app: &App) -> Option<GameNow> {
     game.map(|(hwnd, name, shown, exe)| GameNow { hwnd, name, exe, shown, status, shared: status && shown && open.as_ref().is_some_and(|s| games::shared_in(&settings, &s.room)) })
 }
 
+/// Tells every room that we are away from the computer (`idle::now`), unless the settings say
+/// not to. Only changes are sent (`Session::set_idle`).
+fn mark_idle(app: &App) -> Option<u64> {
+    let mut all: Vec<Arc<Session>> = app.background.lock().unwrap().iter().map(|(_, s)| s.clone()).collect();
+    all.extend(app.session.lock().unwrap().clone());
+    let watching = all.iter().any(|s| !s.watching().is_empty());
+    let speaking = voice_session(app).and_then(|s| s.voice()).is_some_and(|v| v.transmitting() && v.mic_db() > SPEAKING_DB);
+    let idle = idle::now(watching, speaking);
+    let shown = match state_load().get("settings") {
+        Some(serde_json::Value::Object(m)) => idle::status_on(m),
+        _ => true,
+    };
+    // STREAMER_DEBUG_NO_IDLE: never told (the spoiled variant).
+    let idle = idle.filter(|_| shown && std::env::var_os("STREAMER_DEBUG_NO_IDLE").is_none());
+    for s in all {
+        s.set_idle(idle);
+    }
+    idle.map(|d| d.as_secs())
+}
+
 fn snapshot_with(app: &App, take: bool) -> Snapshot {
     mark_away(app);
     let game = mark_game(app);
+    let my_idle = mark_idle(app);
     let s = app.session.lock().unwrap().clone();
     let (notice, link) = if take { (app.notice.lock().unwrap().take(), app.link.lock().unwrap().take()) } else { (None, None) };
     let Some(s) = s else {
@@ -1322,11 +1346,12 @@ fn snapshot_with(app: &App, take: bool) -> Snapshot {
     let away = s.away_peers();
     let in_direct = s.direct_peers();
     let games = s.game_peers();
+    let idle = s.idle_peers();
     let mine = game.as_ref().filter(|g| g.shared).map(|g| g.name.clone());
     let peers = s
         .peers()
         .into_iter()
-        .map(|p| PeerView { me: p.id == s.id, watching: watching.contains(&p.id), away: away.contains(&p.id), direct: in_direct.contains(&p.id), game: if p.id == s.id { mine.clone() } else { games.get(&p.id).cloned() }, id: p.id, name: p.name, streaming: p.streaming })
+        .map(|p| PeerView { me: p.id == s.id, watching: watching.contains(&p.id), away: away.contains(&p.id), direct: in_direct.contains(&p.id), game: if p.id == s.id { mine.clone() } else { games.get(&p.id).cloned() }, idle: if p.id == s.id { my_idle } else { idle.get(&p.id).map(|d| d.as_secs()) }, id: p.id, name: p.name, streaming: p.streaming })
         .collect();
     Snapshot {
         connected: true,

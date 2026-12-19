@@ -867,3 +867,80 @@ pub fn downloads_dir() -> Option<std::path::PathBuf> {
 pub fn downloads_dir() -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(std::env::var_os("HOME")?).join("Downloads"))
 }
+
+/// How long ago the last key or mouse input was, in the whole of Windows.
+#[cfg(windows)]
+pub fn since_input() -> std::time::Duration {
+    use windows::Win32::System::SystemInformation::GetTickCount;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut i = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    unsafe {
+        if !GetLastInputInfo(&mut i).as_bool() {
+            return std::time::Duration::ZERO;
+        }
+        // Both wrap every 49.7 days.
+        std::time::Duration::from_millis(GetTickCount().wrapping_sub(i.dwTime) as u64)
+    }
+}
+
+/// The screen is locked (Win+L).
+#[cfg(windows)]
+pub fn screen_locked() -> bool {
+    use windows::Win32::System::RemoteDesktop::*;
+    let mut buf = windows::core::PWSTR::null();
+    let mut len = 0u32;
+    unsafe {
+        if WTSQuerySessionInformationW(None, WTS_CURRENT_SESSION, WTSSessionInfoEx, &mut buf, &mut len).is_err() || buf.is_null() {
+            return false;
+        }
+        let locked = len as usize >= std::mem::size_of::<WTSINFOEXW>() && {
+            let info = &*(buf.0 as *const WTSINFOEXW);
+            info.Level == 1 && info.Data.WTSInfoExLevel1.SessionFlags as u32 == WTS_SESSIONSTATE_LOCK
+        };
+        WTSFreeMemory(buf.0 as _);
+        locked
+    }
+}
+
+/// A gamepad's button, trigger or stick is held right now (Windows does not count gamepads as
+/// input). Sticks past a wide dead zone only: a worn one that drifts is nobody playing. Xbox
+/// gamepads and those that act as one; others are not seen.
+#[cfg(windows)]
+pub fn gamepad_in_use() -> bool {
+    use windows::Win32::UI::Input::XboxController::*;
+    (0..4).any(|i| {
+        let mut s = XINPUT_STATE::default();
+        if unsafe { XInputGetState(i, &mut s) } != 0 {
+            return false;
+        }
+        let g = s.Gamepad;
+        let stick = |v: i16| (v as i32).abs() > 12000;
+        g.wButtons.0 != 0 || g.bLeftTrigger > 60 || g.bRightTrigger > 60 || [g.sThumbLX, g.sThumbLY, g.sThumbRX, g.sThumbRY].into_iter().any(stick)
+    })
+}
+
+#[cfg(not(windows))]
+pub fn since_input() -> std::time::Duration {
+    std::time::Duration::ZERO
+}
+#[cfg(not(windows))]
+pub fn screen_locked() -> bool {
+    false
+}
+#[cfg(not(windows))]
+pub fn gamepad_in_use() -> bool {
+    false
+}
+
+#[cfg(all(test, windows))]
+mod idle_tests {
+    /// By hand, at an unlocked computer: what Windows really says, and how long asking takes.
+    #[test]
+    #[ignore]
+    fn real_idle() {
+        let at = std::time::Instant::now();
+        let (input, locked, pad) = (super::since_input(), super::screen_locked(), super::gamepad_in_use());
+        println!("input {input:?} ago, locked {locked}, gamepad {pad}, asked in {:?}", at.elapsed());
+        assert!(!locked);
+    }
+}
