@@ -5,6 +5,7 @@
 
 pub mod api;
 pub mod chats;
+pub mod come_back;
 pub mod games;
 pub mod idle;
 pub mod profile;
@@ -84,6 +85,8 @@ pub struct App {
     /// A direct connection made from a private chat: the room open before it (its place's
     /// key), kept in the background meanwhile and opened again when it ends.
     direct_return: Mutex<Option<String>>,
+    /// What to start again after a lost connection or a restart (`come_back`).
+    come_back: come_back::ComeBack,
 }
 
 /// A saved room to keep connected (`keep_rooms`).
@@ -271,7 +274,8 @@ fn join_background(app: &Arc<App>, r: KeptRoom, after: std::time::Duration) {
                     // wait and starts the backoff over.
                     let gen = a.keep_gen.load(std::sync::atomic::Ordering::SeqCst);
                     let t = std::time::Instant::now();
-                    while t.elapsed() < wait && a.keep_gen.load(std::sync::atomic::Ordering::SeqCst) == gen {
+                    // Something is to come back there: tried more often.
+                    while t.elapsed() < if come_back::waits_for(&a, &key) { wait.min(std::time::Duration::from_secs(5)) } else { wait } && a.keep_gen.load(std::sync::atomic::Ordering::SeqCst) == gen {
                         std::thread::sleep(std::time::Duration::from_millis(500));
                     }
                     wait = if a.keep_gen.load(std::sync::atomic::Ordering::SeqCst) == gen { (wait * 2).min(std::time::Duration::from_secs(300)) } else { std::time::Duration::from_secs(10) };
@@ -344,6 +348,11 @@ pub fn leave_for_good(app: &App, wait: std::time::Duration) {
     let s = app.session.lock().unwrap().take();
     let key = app.joined.lock().unwrap().take();
     let direct = app.direct.lock().unwrap().take();
+    // On purpose: what we did there does not come back (the room open, or being joined again).
+    let place = key.clone().or_else(|| app.rejoin_key.lock().unwrap().clone().filter(|_| s.is_none()));
+    if let Some(k) = &place {
+        come_back::left(app, k);
+    }
     if s.is_none() && key.is_none() && direct.is_none() {
         return;
     }
@@ -559,6 +568,11 @@ pub fn join_voice(app: &Arc<App>) -> Result<(), String> {
     // A Leave of the voice asked just before (`in_order`) is done first.
     settle()?;
     let s = app.session.lock().unwrap().clone().ok_or("not in a room")?;
+    join_voice_of(app, s)
+}
+
+/// `join_voice` in the room of `s`: the open one, or (`come_back`) one in the background.
+fn join_voice_of(app: &Arc<App>, s: Arc<Session>) -> Result<(), String> {
     // Joined by the user: a rejoin still running from a settings change is no longer theirs
     // to finish or undo (it saw "left" and took down the voice joined here).
     // STREAMER_DEBUG_JOIN_KEEPS_REJOIN: it is (the spoiled variant).
@@ -704,6 +718,16 @@ fn room_alive(app: &App, s: &Arc<Session>) -> bool {
 }
 
 pub fn leave_voice(app: &App) {
+    // Nor must `come_back`: told before (stopping takes a moment) and after the voice went (it
+    // notes what runs).
+    come_back::voice_left(app);
+    struct Left<'a>(&'a App);
+    impl Drop for Left<'_> {
+        fn drop(&mut self) {
+            come_back::voice_left(self.0);
+        }
+    }
+    let _left = Left(app);
     // A rejoin still opening the microphone must not bring the voice back.
     app.rejoin.lock().unwrap().1 = true;
     *app.voice_built.lock().unwrap() = None;
@@ -1709,6 +1733,7 @@ pub fn install_update(app: &App) -> Result<bool, String> {
     eprintln!("update: downloaded and checked {}", path.display());
     update::run_installer(&path)?;
     if std::env::var_os("STREAMER_UPDATE_DRY").is_none() {
+        come_back::updating(app);
         leave_everything(app, std::time::Duration::from_millis(500));
         return Ok(true);
     }
@@ -2065,6 +2090,12 @@ fn watch_events(app: &Arc<App>, s: &Arc<Session>, events: std::sync::mpsc::Recei
             let here = is_open_session(&a, &mine) || mine.upgrade().is_some_and(|s| s.busy());
             // What changed is noted either way (no stale sound on coming back), heard only here.
             event_cue(&a, &e, &mut heard, here);
+            match &e {
+                Event::WatchEnded { streamer, reason } => come_back::watch_ended(&a, mine.upgrade().as_deref(), *streamer, reason),
+                Event::LiveEnded { .. } => come_back::live_ended(&a),
+                Event::Error(m) if m == protocol::temp::ENDED => come_back::left_room(&a, &room),
+                _ => {}
+            }
             match e {
                 // A watch or our stream that ended is news wherever it was (the watch is gone
                 // by the time this comes, so the room no longer counts as busy).
@@ -2194,8 +2225,8 @@ fn keep_again(app: &Arc<App>, key: &str) {
 }
 
 /// Joins the room of `key` (`resume_key`) again after the server lost our place: every 2 s
-/// for up to a minute, unless another room is opened meanwhile. Watches, our stream and voice
-/// do not come back (everyone's ids changed with the place). Gives up with "lost".
+/// for a minute, then every 5 s for as long as what we did there may come back
+/// (`come_back::OUTAGE`), unless another room is opened meanwhile. Gives up with "lost".
 fn rejoin(app: &Arc<App>, key: String) {
     let mut parts = key.splitn(3, '|');
     let (Some(server), Some(room), Some(name)) = (parts.next(), parts.next(), parts.next()) else { return };
@@ -2212,8 +2243,14 @@ fn rejoin(app: &Arc<App>, key: String) {
         }
         let _clear = Clear(a.clone());
         let mut ok = false;
-        for attempt in 1..=30 {
-            std::thread::sleep(std::time::Duration::from_secs(2));
+        let since = std::time::Instant::now();
+        // STREAMER_DEBUG_NO_COME_BACK: a minute, as before (the spoiled variant).
+        let limit = if std::env::var_os("STREAMER_DEBUG_NO_COME_BACK").is_some() { std::time::Duration::from_secs(60) } else { come_back::OUTAGE };
+        for attempt in 1.. {
+            if since.elapsed() > limit {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(if since.elapsed().as_secs() < 60 { 2 } else { 5 }));
             let open = a.session.lock().unwrap().is_some();
             let joined = a.joined.lock().unwrap().is_some();
             if open || joined {
@@ -2310,6 +2347,7 @@ fn step_away(app: &App) {
 /// Watching or streaming in the open room ends it in the background rooms (one room at a
 /// time), which then close keeping their place.
 fn quiet_background(app: &App) {
+    come_back::active_here(app);
     // Looked at in place: a room taken out of the list meanwhile looked "not present" to a
     // background join, which then joined it a second time.
     let rooms: Vec<(String, Arc<Session>)> = app.background.lock().unwrap().clone();
@@ -2337,6 +2375,7 @@ fn quiet_background(app: &App) {
 
 /// Leaves a room kept in the background (taken off the list, renamed).
 pub fn leave_background(app: &App, room: &str) {
+    come_back::left_room(app, room);
     let gone: Vec<(String, Arc<Session>)> = {
         let mut bg = app.background.lock().unwrap();
         let (gone, keep) = std::mem::take(&mut *bg).into_iter().partition(|(_, s)| s.room == room);
@@ -2354,6 +2393,7 @@ pub fn leave_background(app: &App, room: &str) {
 /// The app quits: every room is left, the open one and those in the background.
 pub fn leave_everything(app: &App, wait: std::time::Duration) {
     app.quitting.store(true, std::sync::atomic::Ordering::SeqCst);
+    come_back::quit(app);
     let rooms: Vec<(String, Arc<Session>)> = std::mem::take(&mut *app.background.lock().unwrap());
     // All at once, each on its own thread; then waited for (the app ends after this).
     for (k, s) in rooms {
@@ -2812,8 +2852,11 @@ pub fn live_anywhere(app: &App) -> Option<(String, GoLive)> {
 /// Stops our stream wherever it runs. A room in the background kept only for it has nothing
 /// left to do there: it closes keeping its place, as one switched away from idle does.
 pub fn end_live_anywhere(app: &App) {
-    let Some(s) = live_session(app) else { return };
+    let Some(s) = live_session(app) else { return come_back::live_ended(app) };
+    // Before too: stopping takes a moment, and it must not start again meanwhile.
+    come_back::live_ended(app);
     s.stop_streaming();
+    come_back::live_ended(app);
     if !s.busy() {
         let idle = {
             let mut bg = app.background.lock().unwrap();
@@ -2929,10 +2972,12 @@ pub fn preview_frame(app: &App) -> Option<(u32, u32, Vec<u8>)> {
 }
 
 pub fn end_live(app: &App) {
+    come_back::live_ended(app);
     let s = app.session.lock().unwrap().clone();
     if let Some(s) = s {
         s.stop_streaming();
     }
+    come_back::live_ended(app);
 }
 
 /// A watch's settings: the stream's sound through the shared output only if asked
@@ -2957,6 +3002,7 @@ pub fn watch(app: &App, streamer: u64, quality: Option<String>) -> Result<(), St
 }
 
 pub fn unwatch(app: &App, streamer: u64) {
+    come_back::unwatched(app, streamer);
     let s = app.session.lock().unwrap().clone();
     if let Some(s) = s {
         s.unwatch(streamer);

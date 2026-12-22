@@ -229,7 +229,9 @@ pub fn test_ui_stress(window: &mut Window, cx: &mut Context<Shell>) {
 /// turns the microphone off at +8 s and on at +12 s as its button does, and prints once a
 /// second who is in voice and who is speaking, by name.
 pub fn test_voice(window: &mut Window, cx: &mut Context<Shell>) {
-    if std::env::var_os("STREAMER_APP_TEST_VOICE").is_none() {
+    // STREAMER_APP_TEST_VOICE_NO_JOIN: only the tone, nothing pressed (the voice comes back by
+    // itself).
+    if std::env::var_os("STREAMER_APP_TEST_VOICE").is_none() || std::env::var_os("STREAMER_APP_TEST_VOICE_NO_JOIN").is_some() {
         return;
     }
     cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {

@@ -364,6 +364,20 @@ pub fn windows() -> Vec<WindowInfo> {
     Vec::new()
 }
 
+/// The process of a window (None: no such window).
+#[cfg(windows)]
+pub fn window_pid(hwnd: u64) -> Option<u32> {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(windows::Win32::Foundation::HWND(hwnd as usize as *mut core::ffi::c_void), Some(&mut pid)) };
+    (pid != 0).then_some(pid)
+}
+
+#[cfg(not(windows))]
+pub fn window_pid(_hwnd: u64) -> Option<u32> {
+    None
+}
+
 /// Addresses of virtual machine and container adapters (Hyper-V and WSL, VirtualBox,
 /// VMware, Docker): a direct connection's text leaves them out, as the other person can
 /// never reach them. VPN adapters (Radmin, Hamachi, ZeroTier, Tailscale) stay: two friends
