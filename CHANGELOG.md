@@ -2,6 +2,16 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.5.2
+
+**Back where you were, by itself.**
+
+- **The connection dropped** (up to 10 minutes): when it returns, you are back in the room, in voice, watching the same streams, and your own stream goes on.
+- **The app crashed or was updated,** and runs again within 5 minutes: back in the room, in voice and watching. A microphone that was off stays off, and your own stream never starts by itself.
+- **A streamer who dropped out** and streams again within 10 minutes is watched again.
+
+Leaving the room or voice, stopping a stream or quitting the app is still final: nothing comes back after that. Works no matter which version your friends have.
+
 ## 0.5.1
 
 **Away from the computer:** a yellow moon on someone's avatar, as in other chat apps. It shows after 10 minutes with no keyboard, mouse or gamepad input (30 while watching a stream), and at once when their screen is locked; hover to see for how long. Speaking in voice counts as being here. To see each other's moon, both need 0.5.1. Don't want to show it? Settings, General, "Show others when I am away". Only the time since the last input is read, never what was pressed.

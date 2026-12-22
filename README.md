@@ -54,6 +54,9 @@ good connection) and the picture as sharp as your upload allows.
   were when you come back. Such a room has a green dot on the left. Every room in your
   list stays connected, so switching is instant; there the others see you as
   *In another room*.
+- **Comes back by itself.** After a lost connection (up to 10 minutes) you are back in the
+  room, in voice and at the stream you watched, and your own stream goes on. After a crash
+  or an update (up to 5 minutes) too, except your own stream.
 - **Sharp and smooth.** 720p, 1080p or 1440p at 30 or 60 fps, 2 to 50 Mbit/s, encoded on
   your graphics card (NVIDIA, AMD or Intel) in AV1, H.265 or H.264.
 - **Each viewer chooses.** Viewers can ask for less than you stream (for a slow
