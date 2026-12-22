@@ -252,6 +252,8 @@ impl Shell {
         let mut shell = Shell { core, notice_hold: Default::default(), snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, delay_offer: false, voice_menu: None, link_menu: None, dialog_win: None, dialog_win_busy: false, main_win: Some(window.window_handle()), link_at: None, my_link: Default::default(), game_menu: None, link_tip: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), over_seen: Default::default(), search };
         voice_ui::apply_settings(&shell.core);
         delay_ui::apply();
+        // Before any room opens: what the app did when it went down moments ago comes back.
+        core::come_back::start(&shell.core);
         shell.keep_rooms();
         // Streams start with the sound as it was last left (muted stays muted after a restart).
         {
