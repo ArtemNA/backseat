@@ -264,7 +264,10 @@ A build can have one server built in, with no server field in the app: pass
 `-Server wss://HOST/ws` to `tools\installer.ps1`.
 
 Releases are built by the `release` workflow in `.github/workflows` when a tag `vX.Y.Z`
-is pushed, with the notes from `CHANGELOG.md`.
+is pushed, with the notes from `CHANGELOG.md`. Their checksums are signed (Ed25519), and the
+app installs a stable update only with a valid signature; a fork needs a key of its own
+(`tools\update-key.ps1`, then the secret `UPDATE_SIGNING_KEY`). The `mirror` workflow then
+points the copy on SourceForge, which the app uses when GitHub fails, at the new release.
 
 ## License
 

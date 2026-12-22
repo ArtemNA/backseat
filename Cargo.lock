@@ -652,6 +652,7 @@ version = "0.5.2"
 dependencies = [
  "base64 0.22.1",
  "chat",
+ "ed25519-dalek",
  "gstreamer",
  "image",
  "media",
