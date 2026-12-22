@@ -2,7 +2,7 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
-## Unreleased
+## 0.5.3
 
 **Updates that get through.** When GitHub does not answer or its download stops, the app takes the update from a mirror on SourceForge. A slow connection no longer breaks the download after a minute.
 
