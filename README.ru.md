@@ -271,7 +271,10 @@ $env:GSTREAMER_1_0_ROOT_MSVC_X86_64 = 'C:\path\to\gstreamer\1.0\msvc_x86_64\'
 `-Server wss://HOST/ws` в `tools\installer.ps1`.
 
 Релизы собирает workflow `release` в `.github/workflows`, когда в репозиторий приходит тег
-`vX.Y.Z`; заметки берутся из `CHANGELOG.md`.
+`vX.Y.Z`; заметки берутся из `CHANGELOG.md`. Их контрольные суммы подписаны (Ed25519), и стабильное
+обновление приложение ставит только с верной подписью; форку нужен свой ключ
+(`tools\update-key.ps1`, затем секрет `UPDATE_SIGNING_KEY`). Затем workflow `mirror`
+переключает на новый релиз копию на SourceForge, которую приложение берёт, когда GitHub недоступен.
 
 ## Лицензия
 

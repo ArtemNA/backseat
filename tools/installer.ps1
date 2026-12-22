@@ -7,6 +7,8 @@ param([switch]$NoBundle, [string]$Server = '')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
+# An app without the key could never take a stable update.
+if (-not (Get-Content "$root\crates\backseat-core\update-key.pub" -Raw).Contains('BEGIN PUBLIC KEY')) { throw 'no release key yet: run tools\update-key.ps1 once' }
 if (-not $NoBundle) {
   & "$PSScriptRoot\bundle.ps1" -Server $Server
   if ($LASTEXITCODE) { throw 'bundle failed' }

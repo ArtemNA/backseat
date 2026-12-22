@@ -43,6 +43,13 @@ jobs:
           }
           "version=$v" >> $env:GITHUB_OUTPUT
 
+      # Now, not after an hour of building: installed apps refuse a release without it.
+      - name: Check the signing key
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: ./tools/sign-release.ps1 -Check
+
       - name: Cache GStreamer installer
         id: gst-cache
         uses: actions/cache@v4
@@ -98,6 +105,12 @@ jobs:
           [IO.File]::WriteAllText("$PWD\dist\SHA256SUMS.txt", "$hash  $name`n")
           Get-Content dist\SHA256SUMS.txt
 
+      - name: Sign the checksums
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: ./tools/sign-release.ps1 dist\SHA256SUMS.txt
+
       - uses: actions/upload-artifact@v4
         with:
           name: backseat-setup-${{ steps.version.outputs.version }}
@@ -124,7 +137,7 @@ jobs:
             $notes = ($lines -join "`n").Trim()
           }
           # The symbols go with it: a user's crash record can be read only with this build's.
-          $ghArgs = @($env:GITHUB_REF_NAME, "dist/backseat-setup-$env:VERSION.exe", 'dist/SHA256SUMS.txt', "dist/backseat-symbols-$env:VERSION.zip",
+          $ghArgs = @($env:GITHUB_REF_NAME, "dist/backseat-setup-$env:VERSION.exe", 'dist/SHA256SUMS.txt', 'dist/SHA256SUMS.txt.sig', "dist/backseat-symbols-$env:VERSION.zip",
                     '--title', "Backseat $env:VERSION", '--verify-tag')
           # A version with a "-" (0.2.27-beta.1) is a beta: a pre-release, which GitHub's
           # "latest" (what the app checks without betas) leaves out.
@@ -137,3 +150,13 @@ jobs:
           }
           gh release create @ghArgs
           if ($LASTEXITCODE) { throw 'gh release create failed' }
+
+  mirror:
+    needs: windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/mirror.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets:
+      SOURCEFORGE_USER: ${{ secrets.SOURCEFORGE_USER }}
+      SOURCEFORGE_SSH_KEY: ${{ secrets.SOURCEFORGE_SSH_KEY }}

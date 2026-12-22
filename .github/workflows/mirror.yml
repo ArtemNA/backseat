@@ -1,0 +1,65 @@
+# Points the SourceForge mirror at a stable release that is already on GitHub
+# (tools/publish-mirror.sh). release.yml calls it after every release; by hand when that
+# failed: Actions -> mirror -> Run workflow -> the tag ("files" also uploads them, for a
+# release SourceForge's integration missed). Without the secrets it does nothing.
+name: mirror
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+      files:
+        type: boolean
+        default: false
+    secrets:
+      SOURCEFORGE_USER:
+        required: false
+      SOURCEFORGE_SSH_KEY:
+        required: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the latest release, e.g. v1.0.0
+        required: true
+      files:
+        description: Upload the release's files too (the integration missed them)
+        type: boolean
+        default: false
+
+permissions:
+  contents: write # the release notes
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SOURCEFORGE_USER: ${{ secrets.SOURCEFORGE_USER }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        if: env.SOURCEFORGE_USER != ''
+
+      - name: Point the mirror at the release
+        if: env.SOURCEFORGE_USER != ''
+        env:
+          SOURCEFORGE_SSH_KEY: ${{ secrets.SOURCEFORGE_SSH_KEY }}
+          FILES: ${{ inputs.files && '1' || '' }}
+        run: |
+          install -m 600 /dev/null "$RUNNER_TEMP/mirror.key"
+          printf '%s\n' "$SOURCEFORGE_SSH_KEY" | tr -d '\r' > "$RUNNER_TEMP/mirror.key"
+          SOURCEFORGE_KEY_FILE="$RUNNER_TEMP/mirror.key" bash tools/publish-mirror.sh "$TAG"
+
+      - name: Name the mirror in the release notes
+        if: env.SOURCEFORGE_USER != ''
+        run: |
+          page="https://sourceforge.net/projects/backseat/files/$TAG/"
+          gh release view "$TAG" --json body --jq .body > notes.md
+          if ! grep -qF "$page" notes.md; then
+            printf '\nDownload from GitHub stops? The same files are on the [mirror](%s).\n' "$page" >> notes.md
+            gh release edit "$TAG" --notes-file notes.md
+          fi
