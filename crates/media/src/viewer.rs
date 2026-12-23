@@ -2,12 +2,10 @@
 
 use crate::clock::HostClock;
 use crate::config::ViewerConfig;
-use crate::host::add_ice;
 use crate::platform;
 use crate::signal::Outbox;
 use crate::stats::Series;
 use gst::prelude::*;
-use gst_webrtc::{WebRTCSDPType, WebRTCSessionDescription};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -47,46 +45,24 @@ pub struct JitterReport {
     pub lost: u64,
     /// Packets that arrived after their deadline and were thrown away.
     pub late: u64,
-    /// Of `lost`, the video's on the one connection (0 on a stream's own connection).
+    /// Of `lost`, the video's.
     pub lost_video: u64,
 }
-
-/// Told when the connection `w` with the streamer fails (`was_up`: it had worked).
-pub type FailHook = Arc<dyn Fn(gst::Element, bool) + Send + Sync>;
 
 /// How the connection with the streamer stands, for the UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Link {
     Connecting,
+    /// Not up, and a hole is being punched for it.
     Punching,
     Direct,
     Punched,
-    /// No connection could be made (or it broke for good).
-    Failed,
 }
 
 pub struct Viewer {
     pub pipeline: gst::Pipeline,
     /// Wi-Fi's low-latency mode while watching (`platform::WifiGuard`).
     _wifi: crate::platform::WifiGuard,
-    /// The connection with the streamer: replaced by `rebuild` (on a punched hole) while no
-    /// media has come through it yet; the window, decoder and sound stay.
-    webrtc: Mutex<gst::Element>,
-    /// Sets up a new webrtcbin as the first one was (signals, jitter buffers, ICE).
-    setup: Arc<dyn Fn(&gst::Element, &crate::config::IceConfig) + Send + Sync>,
-    /// The punched hole the connection uses, if any (told to ICE once the offer is in).
-    hole: Mutex<Option<crate::punch::Pinned>>,
-    /// The current connection's failure is being (or was) handled.
-    handled: std::sync::atomic::AtomicBool,
-    /// A failure of the current connection told while an early punch held `handled`.
-    missed: Mutex<Option<bool>>,
-    on_failed: Arc<Mutex<Option<FailHook>>>,
-    /// The ICE settings the watch started with.
-    ice: crate::config::IceConfig,
-    /// Media came through the connection (its branches are built): it is not replaced then.
-    media_came: Arc<std::sync::atomic::AtomicBool>,
-    /// A punch for this connection is running (set by whoever punches).
-    pub punching: std::sync::atomic::AtomicBool,
     pub stats: ViewerStats,
     #[cfg(windows)]
     pub window_closed: Arc<std::sync::atomic::AtomicBool>,
@@ -98,32 +74,23 @@ pub struct Viewer {
     /// The video process crashed too often and gave up.
     #[cfg(windows)]
     pub video_failed: Arc<std::sync::atomic::AtomicBool>,
-    /// Test-only loss on the path from the host.
-    pub relay: Option<Arc<crate::netsim::LossRelay>>,
-    /// Set when no direct connection could be made.
-    pub ice_failed: Arc<std::sync::atomic::AtomicBool>,
-    /// The streamer's offer arrived. Failed without it: the streamer never answered the
-    /// request to watch, so the network was never tried.
-    pub offered: Arc<std::sync::atomic::AtomicBool>,
     /// Sound off for this stream (the stream itself keeps coming).
     audio: Arc<Audio>,
     /// The video codec and the decoder in use ("AV1", "dav1ddec"), once video arrives.
     pub video_codec: Arc<Mutex<Option<(String, String)>>>,
     jitterbuffers: Arc<Mutex<Vec<gst::Element>>>,
-    /// Of them, the video's on the one connection (`LinkIn` knows their route).
+    /// Of them, the video's (`LinkIn` knows their route).
     video_jbs: Arc<Mutex<Vec<gst::Element>>>,
     /// Video RTP bytes and packets out of webrtcbin, counted here: webrtcbin's own statistics
     /// lose the stream after a network stall of a few seconds (the session drops its sources).
     video_rtp: Arc<(AtomicU64, AtomicU64)>,
     /// How far behind the video is, and catch-up requests sent.
     pub lag: Arc<crate::catchup::LagWatch>,
-    /// The stream as it comes over the pair's one connection (0.4, `crate::link`).
+    /// The pair's one connection, which the stream comes over (`crate::link`), and what takes it
+    /// there.
+    peer: Arc<crate::link::Peer>,
     link_in: Arc<LinkIn>,
-    /// The pair's one connection carries this stream: its own connection is not used.
-    via_link: Mutex<Option<Arc<crate::link::Peer>>>,
-    /// Set with `via_link`: the own connection is not used, its failure is not told.
-    own_unused: Arc<std::sync::atomic::AtomicBool>,
-    never_answer: bool,
+    never_take: bool,
 }
 
 /// Receive-side RTP counters for video, since the session started.
@@ -169,68 +136,10 @@ pub struct RenderReport {
 }
 
 impl Viewer {
-    pub fn new(cfg: ViewerConfig, clock: HostClock, link: Arc<dyn Outbox>) -> Result<Self, String> {
+    /// The stream of the member at the other end of `peer`; `link`: messages to them.
+    pub fn new(cfg: ViewerConfig, clock: HostClock, link: Arc<dyn Outbox>, peer: Arc<crate::link::Peer>) -> Result<Self, String> {
         let pipeline = gst::Pipeline::with_name("viewer");
         crate::drain_bus(&pipeline, "viewer");
-        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let offered = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let on_failed: Arc<Mutex<Option<FailHook>>> = Arc::default();
-        let own_unused: Arc<std::sync::atomic::AtomicBool> = Arc::default();
-        // What each connection (webrtcbin) gets, the first one and any made later.
-        type Part = Box<dyn Fn(&gst::Element) + Send + Sync>;
-        let mut parts: Vec<Part> = vec![];
-        {
-            let (f, o, h, turn, latency, unused) = (failed.clone(), offered.clone(), on_failed.clone(), cfg.ice.turn.is_some(), cfg.latency_ms, own_unused.clone());
-            parts.push(Box::new(move |webrtc: &gst::Element| {
-                let (f, o, h, w) = (f.clone(), o.clone(), h.clone(), webrtc.downgrade());
-                let _ = crate::ice::watch_unless(webrtc, "the streamer".into(), turn, unused.clone(), move |was_up| {
-                    if !o.load(Ordering::SeqCst) {
-                        eprintln!("viewer: the streamer never answered the request to watch; the network was not tried");
-                    }
-                    // Whoever listens (the session) says when it gives up (`give_up`): it may
-                    // punch a hole and connect again first.
-                    let hook = h.lock().unwrap().clone();
-                    match (hook, w.upgrade()) {
-                        (Some(hook), Some(w)) => hook(w, was_up),
-                        (None, Some(_)) => f.store(true, Ordering::SeqCst),
-                        // Gone: it was replaced (`rebuild`), and this is its late timer. Not
-                        // the new connection's failure.
-                        (_, None) => {}
-                    }
-                });
-                webrtc.set_property("latency", latency);
-                crate::fec::watch_video_fec(webrtc);
-                webrtc.connect("on-new-transceiver", false, |v| {
-                    if let Ok(t) = v[1].get::<gst_webrtc::WebRTCRTPTransceiver>() {
-                        t.set_property("do-nack", true);
-                        // RED for the sound where the streamer offers it (`crate::fec`).
-                        crate::fec::accept(&t);
-                    }
-                    None
-                });
-            }));
-        }
-        let relay = cfg.impair.active().then(|| crate::netsim::LossRelay::start(cfg.impair));
-        // STREAMER_DEBUG_ICE_NO_CANDIDATES (tests): our candidates are not sent.
-        let (l, r, no_ice) = (link.clone(), relay.clone(), std::env::var_os("STREAMER_DEBUG_ICE_NO_CANDIDATES").is_some());
-        parts.push(Box::new(move |webrtc: &gst::Element| {
-        let (l, r) = (l.clone(), r.clone());
-        webrtc.connect("on-ice-candidate", false, move |v| {
-            let mline = v[1].get::<u32>().unwrap();
-            let mut cand = v[2].get::<String>().unwrap();
-            if no_ice {
-                return None;
-            }
-            if let Some(r) = &r {
-                match r.rewrite_local(&cand) {
-                    Some(c) => cand = c,
-                    None => return None,
-                }
-            }
-            l.send("ice", &format!("{mline} {cand}"));
-            None
-        });
-        }));
         let stats = ViewerStats::default();
         let jitterbuffers = Arc::new(Mutex::new(Vec::new()));
         let video_jbs: Arc<Mutex<Vec<gst::Element>>> = Arc::default();
@@ -243,13 +152,6 @@ impl Viewer {
                 link.send(crate::catchup::MSG, &d.as_millis().to_string());
             })
         };
-        {
-            let (transit, jbs, lag, ask) = (stats.transit.clone(), jitterbuffers.clone(), lag.clone(), ask.clone());
-            parts.push(Box::new(move |webrtc: &gst::Element| {
-                tune_jitterbuffer(webrtc, transit.clone(), jbs.clone(), (lag.clone(), ask.clone()));
-                crate::diag::watch_jitterbuffers(webrtc, "stream".into());
-            }));
-        }
 
         // The video in a process of its own (decoder and window): a fault in the GPU driver
         // ends only that process. STREAMER_VIDEO_IN_PROCESS: here, as before.
@@ -315,17 +217,10 @@ impl Viewer {
             // Its controls start as the saved sound, not at full volume.
             w.sync_audio(audio.muted.load(Ordering::SeqCst), audio.volume.load(Ordering::SeqCst) as f32 / 100.0);
         }
-        let media_came: Arc<std::sync::atomic::AtomicBool> = Arc::default();
-        let mc = media_came.clone();
-        // A stream that came: a pad of the connection, or of an appsrc fed from the pair's one
-        // connection (`LinkIn`), whose caps are told (it has none before data flows).
-        let pad_added: PadAdded = Arc::new(move |pad: &gst::Pad, caps: Option<gst::Caps>| {
-            if pad.direction() != gst::PadDirection::Src {
-                return;
-            }
-            mc.store(true, Ordering::SeqCst);
+        // A stream that came: the pad of an appsrc fed from the pair's one connection (`LinkIn`),
+        // whose caps are told (it has none before data flows).
+        let pad_added: PadAdded = Arc::new(move |pad: &gst::Pad, caps: gst::Caps| {
             let Some(pipeline) = pipeline_weak.upgrade() else { return };
-            let Some(caps) = caps.or_else(|| pad.current_caps()) else { return };
             let s = caps.structure(0).unwrap();
             let media = s.get::<&str>("media").unwrap_or("");
             let encoding = s.get::<&str>("encoding-name").unwrap_or("").to_ascii_lowercase();
@@ -376,7 +271,7 @@ impl Viewer {
             let latency = cfg.latency_ms;
             Arc::new(LinkIn {
                 pipeline: pipeline.downgrade(),
-                pad_added: pad_added.clone(),
+                pad_added,
                 srcs: Mutex::default(),
                 from: Mutex::default(),
                 backs: Arc::default(),
@@ -384,40 +279,15 @@ impl Viewer {
                 smooth: Mutex::default(),
                 adopt: Box::new(move |jb: &gst::Element| {
                     jb.set_property("latency", latency);
-                    adopt_jitterbuffer(jb, &transit, &jbs, (lag.clone(), ask.clone()), true)
+                    adopt_jitterbuffer(jb, &transit, &jbs, (lag.clone(), ask.clone()))
                 }),
                 probes: Mutex::default(),
                 video_jbs: video_jbs.clone(),
             })
         };
-        parts.push(Box::new(move |webrtc: &gst::Element| {
-            let h = pad_added.clone();
-            webrtc.connect_pad_added(move |_, pad| h(pad, None));
-        }));
-        let setup: Arc<dyn Fn(&gst::Element, &crate::config::IceConfig) + Send + Sync> = Arc::new(move |webrtc, ice| {
-            webrtc.set_property_from_str("bundle-policy", "max-bundle");
-            crate::ice::configure(webrtc, ice);
-            for p in &parts {
-                p(webrtc);
-            }
-        });
-        let webrtc = gst::ElementFactory::make("webrtcbin").build().map_err(|e| e.to_string())?;
-        crate::netsim::dark_all(&webrtc);
-        setup(&webrtc, &cfg.ice);
-        pipeline.add(&webrtc).unwrap();
-
         Ok(Self {
             pipeline,
             _wifi: crate::platform::WifiGuard::hold(),
-            webrtc: Mutex::new(webrtc),
-            setup,
-            hole: Mutex::default(),
-            handled: Default::default(),
-            missed: Mutex::default(),
-            on_failed,
-            ice: cfg.ice.clone(),
-            media_came,
-            punching: Default::default(),
             stats,
             #[cfg(windows)]
             window_closed: match &remote {
@@ -433,19 +303,15 @@ impl Viewer {
             },
             #[cfg(windows)]
             window,
-            relay,
-            ice_failed: failed,
-            offered,
             audio,
             video_codec,
             jitterbuffers,
             video_jbs,
             video_rtp,
             lag,
+            peer,
             link_in,
-            via_link: Default::default(),
-            own_unused,
-            never_answer: cfg.debug_never_answer,
+            never_take: cfg.debug_never_take,
         })
     }
 
@@ -482,10 +348,10 @@ impl Viewer {
         (bytes > 0).then_some(NetCounters { bytes, received: j.pushed, lost: j.lost })
     }
 
-    /// Video receive counters from webrtcbin, or None before the stream starts.
+    /// Video receive counters from webrtcbin, or None when it has none (before the stream starts).
     pub fn inbound(&self) -> Option<Inbound> {
         let promise = gst::Promise::new();
-        let w = self.via_link.lock().unwrap().as_ref().and_then(|p| p.webrtc()).unwrap_or_else(|| self.webrtc());
+        let w = self.peer.webrtc()?;
         w.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
         if promise.wait() != gst::PromiseResult::Replied {
             return None;
@@ -532,155 +398,32 @@ impl Viewer {
         None
     }
 
-    /// Takes the stream from the pair's one connection with the streamer (`crate::link`):
-    /// whatever comes there goes to this watch from now on, before the streamer says it
-    /// sends it there (`via_link`).
-    pub fn receive_from(&self, peer: &Arc<crate::link::Peer>) {
-        peer.set_receiver(crate::link::Route::Video, self.link_in.clone() as Arc<dyn crate::link::Receiver>);
-    }
-
-    /// The streamer sends this stream over the one connection (it said "via"): its own
-    /// connection is not used (no offer comes to it), and how the connection stands is the
-    /// one connection's.
-    pub fn via_link(&self, peer: Arc<crate::link::Peer>) {
-        *self.via_link.lock().unwrap() = Some(peer);
-        self.own_unused.store(true, Ordering::SeqCst);
-    }
-
-    /// Whether the stream comes over the one connection.
-    pub fn on_link(&self) -> bool {
-        self.via_link.lock().unwrap().is_some()
-    }
-
-    /// Stops taking the stream from the one connection (the watch ended).
-    pub fn leave_link(&self, peer: &Arc<crate::link::Peer>) {
-        peer.clear_receiver(&(self.link_in.clone() as Arc<dyn crate::link::Receiver>));
+    /// Stops taking the stream from the pair's connection (the watch ended).
+    pub fn leave_link(&self) {
+        self.peer.clear_receiver(&(self.link_in.clone() as Arc<dyn crate::link::Receiver>));
         self.link_in.release();
-    }
-
-    /// The connection with the streamer now.
-    pub fn webrtc(&self) -> gst::Element {
-        self.webrtc.lock().unwrap().clone()
-    }
-
-    /// `f(connection, was_up)` when a connection with the streamer fails.
-    pub fn on_failed(&self, f: FailHook) {
-        *self.on_failed.lock().unwrap() = Some(f);
-    }
-
-    /// No connection with the streamer could be made (`ice_failed`).
-    pub fn give_up(&self) {
-        self.ice_failed.store(true, Ordering::SeqCst);
-    }
-
-    /// Takes the failure of connection `w` to handle: false when it is no longer the
-    /// connection, or its failure is handled already.
-    pub fn claim(&self, w: &gst::Element) -> bool {
-        let cur = self.webrtc.lock().unwrap();
-        *cur == *w && !self.handled.swap(true, Ordering::SeqCst)
-    }
-
-    /// The failure of the current connection is not handled after all (it came up meanwhile):
-    /// a later failure of it is handled again.
-    pub fn unclaim(&self) {
-        self.handled.store(false, Ordering::SeqCst);
-    }
-
-    /// Media came through a connection of this watch (its decoding branches are built).
-    pub fn media_came(&self) -> bool {
-        self.media_came.load(Ordering::SeqCst)
-    }
-
-    /// `claim`, or when another holds it, `note` (its `was_up`) kept in the same
-    /// step: an early punch giving the claim back (`unclaim_taking_missed`, same lock) always
-    /// sees the note.
-    pub fn claim_or_note(&self, w: &gst::Element, note: Option<bool>) -> bool {
-        let cur = self.webrtc.lock().unwrap();
-        if *cur != *w {
-            return false;
-        }
-        if self.handled.swap(true, Ordering::SeqCst) {
-            if let Some(was_up) = note {
-                *self.missed.lock().unwrap() = Some(was_up);
-            }
-            return false;
-        }
-        true
-    }
-
-    /// Gives back the claim and returns a failure noted meanwhile (its `was_up`).
-    pub fn unclaim_taking_missed(&self) -> Option<bool> {
-        let _cur = self.webrtc.lock().unwrap();
-        self.handled.store(false, Ordering::SeqCst);
-        self.missed.lock().unwrap().take()
-    }
-
-    /// The current connection is on a punched hole.
-    pub fn on_hole(&self) -> bool {
-        self.hole.lock().unwrap().is_some()
-    }
-
-    /// Whether the connection is up now.
-    pub fn connected(&self) -> bool {
-        use gst_webrtc::WebRTCICEConnectionState as State;
-        let w = match self.via_link.lock().unwrap().as_ref() {
-            Some(p) => match p.webrtc() {
-                Some(w) => w,
-                None => return false,
-            },
-            None => self.webrtc(),
-        };
-        matches!(w.property::<State>("ice-connection-state"), State::Connected | State::Completed)
     }
 
     /// How the connection stands. STREAMER_DEBUG_LINK_NO_HOLE: a hole is not told (tests).
     pub fn link(&self) -> Link {
-        if self.connected() {
-            let hole = match self.via_link.lock().unwrap().as_ref() {
-                Some(p) => p.on_hole(),
-                None => self.hole.lock().unwrap().is_some(),
-            } && std::env::var_os("STREAMER_DEBUG_LINK_NO_HOLE").is_none();
+        if self.peer.up() {
+            let hole = self.peer.on_hole() && std::env::var_os("STREAMER_DEBUG_LINK_NO_HOLE").is_none();
             if hole { Link::Punched } else { Link::Direct }
-        } else if self.ice_failed.load(Ordering::SeqCst) {
-            Link::Failed
-        } else if self.punching.load(Ordering::SeqCst) {
+        } else if self.peer.punching() {
             Link::Punching
         } else {
             Link::Connecting
         }
     }
 
-    /// Replaces the connection with a new one on the punched `hole`, for a connection that
-    /// never came up: no media came through it, so nothing else changes. The streamer is
-    /// asked to start over afterwards (its offer comes to the new one).
-    pub fn rebuild(&self, hole: crate::punch::Pinned) -> Result<(), String> {
-        let mut ice = self.ice.clone();
-        ice.pinned = Some(hole);
-        let ice = &ice;
-        let new = gst::ElementFactory::make("webrtcbin").build().map_err(|e| e.to_string())?;
-        crate::netsim::dark_all(&new);
-        (self.setup)(&new, ice);
-        self.pipeline.add(&new).map_err(|e| e.to_string())?;
-        let old = {
-            let mut cur = self.webrtc.lock().unwrap();
-            *self.hole.lock().unwrap() = ice.pinned;
-            self.handled.store(false, Ordering::SeqCst);
-            *self.missed.lock().unwrap() = None;
-            self.ice_failed.store(false, Ordering::SeqCst);
-            self.offered.store(false, Ordering::SeqCst);
-            std::mem::replace(&mut *cur, new.clone())
-        };
-        let _ = old.set_state(gst::State::Null);
-        let _ = self.pipeline.remove(&old);
-        new.sync_state_with_parent().map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
+    /// Plays, and takes the stream from the pair's connection: whatever comes there goes to
+    /// this watch from now on, before the streamer says it sends it.
     pub fn start(&self) -> Result<(), String> {
-        self.pipeline
-            .set_state(gst::State::Playing)
-            .map(|_| ())
-            .map_err(|e| format!("cannot start viewer pipeline: {e}"))
+        self.pipeline.set_state(gst::State::Playing).map_err(|e| format!("cannot start viewer pipeline: {e}"))?;
+        if !self.never_take {
+            self.peer.set_receiver(crate::link::Route::Video, self.link_in.clone() as Arc<dyn crate::link::Receiver>);
+        }
+        Ok(())
     }
 
     /// Turns this stream's sound off or on, now and for an audio branch made later.
@@ -774,48 +517,12 @@ impl Viewer {
     }
 
     /// Applies one signaling message from the host.
-    pub fn on_message(&self, link: &Arc<dyn Outbox>, clock: &HostClock, kind: &str, payload: &str) {
-        // A watch over the pair's link takes no connection of the stream's own (round 6 of the
-        // review: a server could offer one in the streamer's name).
-        let on_link = self.via_link.lock().unwrap().is_some() && std::env::var_os("STREAMER_DEBUG_MEDIA_UNPROVEN").is_none();
-        if (self.never_answer && kind == "offer") || (on_link && matches!(kind, "offer" | "ice")) {
-            return;
-        }
-        match kind {
-            "offer" => {
-                self.offered.store(true, Ordering::SeqCst);
-                let Ok(sdp) = gst_sdp::SDPMessage::parse_buffer(payload.as_bytes()) else { return };
-                let offer = WebRTCSessionDescription::new(WebRTCSDPType::Offer, sdp);
-                let webrtc = self.webrtc();
-                webrtc.emit_by_name::<()>("set-remote-description", &[&offer, &None::<gst::Promise>]);
-                // A punched hole: its address as a candidate (ICE knows no other way there).
-                crate::ice::add_pinned(&webrtc, *self.hole.lock().unwrap());
-                let (w, l) = (webrtc.clone(), link.clone());
-                let promise = gst::Promise::with_change_func(move |reply| {
-                    let Ok(Some(reply)) = reply else { return };
-                    let Ok(answer) = reply.get::<WebRTCSessionDescription>("answer") else { return };
-                    w.emit_by_name::<()>("set-local-description", &[&answer, &None::<gst::Promise>]);
-                    l.send("answer", &crate::ice::sdp_out(answer.sdp().as_text().unwrap()));
-                });
-                webrtc.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &promise]);
+    pub fn on_message(&self, clock: &HostClock, kind: &str, payload: &str) {
+        if kind == "pong" {
+            // Through the signaling server: its round trip, for the stream's details.
+            if let Some(rtt) = clock.on_pong(payload) {
+                clock.note_server_rtt(rtt);
             }
-            "ice" => match &self.relay {
-                None => add_ice(&self.webrtc(), payload),
-                Some(r) => {
-                    if let Some((mline, cand)) = payload.split_once(' ') {
-                        if let Some(c) = r.rewrite_remote(cand) {
-                            add_ice(&self.webrtc(), &format!("{mline} {c}"));
-                        }
-                    }
-                }
-            },
-            "pong" => {
-                // Through the signaling server: its round trip, for the stream's details.
-                if let Some(rtt) = clock.on_pong(payload) {
-                    clock.note_server_rtt(rtt);
-                }
-            }
-            _ => {}
         }
     }
 }
@@ -831,26 +538,7 @@ const SESSION_DEFAULTS: &str = "bandwidth=50000000,rtcp-fraction=0.05";
 /// real gaps gave 0 there and still recovered all of 5% random loss.
 const JB_DEFAULTS: &str = "rtx-next-seqnum=false";
 
-/// Defaults above, plus experiment overrides: STREAMER_JB_PROPS for rtpjitterbuffer
-/// and STREAMER_SESSION_PROPS for RTPSession, both as "name=value,...".
 type LagHook = (Arc<crate::catchup::LagWatch>, Arc<dyn Fn(std::time::Duration) + Send + Sync>);
-
-fn tune_jitterbuffer(webrtc: &gst::Element, transit: Arc<Mutex<Vec<Series>>>, jbs: Arc<Mutex<Vec<gst::Element>>>, lag: LagHook) {
-    let Some(rtpbin) = webrtc.downcast_ref::<gst::Bin>().and_then(|b| b.by_name("rtpbin")) else {
-        eprintln!("viewer: no rtpbin inside webrtcbin, tuning ignored");
-        return;
-    };
-    rtpbin.connect("new-jitterbuffer", false, move |v| {
-        let rtpbin = v[0].get::<gst::Element>().unwrap();
-        let jb = v[1].get::<gst::Element>().unwrap();
-        let session = v[2].get::<u32>().unwrap();
-        let _ = adopt_jitterbuffer(&jb, &transit, &jbs, lag.clone(), false);
-        if let Some(s) = rtpbin.emit_by_name::<Option<gst::glib::Object>>("get-internal-session", &[&session]) {
-            tune_session(&s);
-        }
-        None
-    });
-}
 
 fn apply_props(obj: &gst::glib::Object, props: &str) {
     for kv in props.split(',').filter(|s| !s.is_empty()) {
@@ -860,27 +548,27 @@ fn apply_props(obj: &gst::glib::Object, props: &str) {
     }
 }
 
-/// The receive budget of an RTP session (`SESSION_DEFAULTS`, STREAMER_SESSION_PROPS): a
-/// viewer's own connection, and the pair's one connection (`crate::link`).
+/// The receive budget of the RTP session of the pair's one connection (`crate::link`):
+/// `SESSION_DEFAULTS`, plus experiment overrides: STREAMER_SESSION_PROPS as "name=value,...".
 pub(crate) fn tune_session(session: &gst::glib::Object) {
     apply_props(session, &format!("{SESSION_DEFAULTS},{}", std::env::var("STREAMER_SESSION_PROPS").unwrap_or_default()));
 }
 
-/// A jitter buffer of the stream: its settings (`JB_DEFAULTS`, STREAMER_JB_PROPS), its
+/// A jitter buffer of the stream: its settings (`JB_DEFAULTS`, STREAMER_JB_PROPS likewise), its
 /// counters, and its transit and lag watch.
-fn adopt_jitterbuffer(jb: &gst::Element, transit: &Arc<Mutex<Vec<Series>>>, jbs: &Arc<Mutex<Vec<gst::Element>>>, lag: LagHook, link: bool) -> Option<(gst::Pad, gst::PadProbeId)> {
+fn adopt_jitterbuffer(jb: &gst::Element, transit: &Arc<Mutex<Vec<Series>>>, jbs: &Arc<Mutex<Vec<gst::Element>>>, lag: LagHook) -> Option<(gst::Pad, gst::PadProbeId)> {
     apply_props(jb.upcast_ref(), &format!("{JB_DEFAULTS},{}", std::env::var("STREAMER_JB_PROPS").unwrap_or_default()));
     jbs.lock().unwrap().push(jb.clone());
     let series = Series::default();
     transit.lock().unwrap().push(series.clone());
-    watch_transit(jb, series, lag, link)
+    watch_transit(jb, series, lag)
 }
 
-type PadAdded = Arc<dyn Fn(&gst::Pad, Option<gst::Caps>) + Send + Sync>;
+type PadAdded = Arc<dyn Fn(&gst::Pad, gst::Caps) + Send + Sync>;
 
 /// The stream over the pair's one connection (`crate::link::Receiver`): each source that comes
-/// gets an appsrc here (timed by arrival, as the connection's own pads are), linked as a pad of
-/// the viewer's own connection would be (`pad_added`).
+/// gets an appsrc here (timed by arrival, as the connection's own pads are) and its branch
+/// (`pad_added`).
 struct LinkIn {
     pipeline: gst::glib::WeakRef<gst::Pipeline>,
     pad_added: PadAdded,
@@ -925,8 +613,8 @@ impl crate::link::Receiver for LinkIn {
         if route == crate::link::Route::Sound {
             crate::platform::pro_audio_pad(&jb.static_pad("src").unwrap(), "stream sound jitter buffer");
         }
-        // NACK for the video, as the stream's own connection has it (webrtcbin sets it there from
-        // the transceiver; in the bundle it cannot tell this source's transceiver). Not for the
+        // NACK for the video (webrtcbin sets it from the transceiver, but in the bundle it cannot
+        // tell this source's). Not for the
         // sound: nothing resends it (no RTX for it in the description; RED rebuilds a lost
         // packet), so a request would only be waited for.
         jb.set_property("do-retransmission", route == crate::link::Route::Video);
@@ -1012,7 +700,7 @@ impl crate::link::Receiver for LinkIn {
                     }
                     gst::PadProbeReturn::Ok
                 });
-                (self.pad_added)(&src.static_pad("src").unwrap(), Some(caps));
+                (self.pad_added)(&src.static_pad("src").unwrap(), caps);
                 // Playing whatever the pipeline is in: the branch just added waits in PAUSED for
                 // its first buffer, which a live source in PAUSED never gives (synced to the
                 // pipeline, it stood there).
@@ -1045,7 +733,7 @@ impl crate::link::Receiver for LinkIn {
 /// jitterbuffer input, which is right after the network. A constant clock offset cancels out
 /// in the spread.
 /// Returns its probe (taken off when a jitter buffer of the pair outlives the watch).
-fn watch_transit(jb: &gst::Element, transit: Series, (lag, ask): LagHook, link: bool) -> Option<(gst::Pad, gst::PadProbeId)> {
+fn watch_transit(jb: &gst::Element, transit: Series, (lag, ask): LagHook) -> Option<(gst::Pad, gst::PadProbeId)> {
     let pad = jb.static_pad("sink")?;
     let epoch = Instant::now();
     // (last RTP timestamp, unwrapped high bits); None until the first video packet.
@@ -1054,10 +742,7 @@ fn watch_transit(jb: &gst::Element, transit: Series, (lag, ask): LagHook, link: 
         let Some(buf) = info.buffer() else { return gst::PadProbeReturn::Ok };
         let Ok(rtp) = gst_rtp::RTPBuffer::from_buffer_readable(buf) else { return gst::PadProbeReturn::Ok };
         let ts = rtp.timestamp();
-        // Its own connection's video is always 96; the one connection's is the codec's.
-        let pt = rtp.payload_type();
-        // Not the codec's on its own: its FEC may take 98 or 100 there (review 2026-12-03).
-        let video = if link { crate::link::route_of(pt as i32) == Some(crate::link::Route::Video) } else { pt as u32 == crate::host::VIDEO_PT };
+        let video = crate::link::route_of(rtp.payload_type() as i32) == Some(crate::link::Route::Video);
         let mut st = state.lock().unwrap();
         let (last, wraps) = st.get_or_insert((ts, 0));
         // Packets may arrive out of order; only a big jump counts as a wrap.

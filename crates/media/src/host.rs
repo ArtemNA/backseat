@@ -1,5 +1,5 @@
 //! Host: one capture, one encoder per quality that some viewer watches (a layer), fan-out
-//! through each layer's `tee` to one webrtcbin per viewer. The host's settings are the
+//! through each layer's `tee` to the pair's one connection with each viewer (`crate::link`). The host's settings are the
 //! ceiling; viewers may ask for less and move between layers at keyframes.
 
 use crate::clock;
@@ -7,16 +7,13 @@ use crate::config::{HostConfig, Quality, Source};
 use crate::platform;
 use crate::signal::Outbox;
 use gst::prelude::*;
-use gst_webrtc::{WebRTCRTPTransceiver, WebRTCSDPType, WebRTCSessionDescription};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-pub const VIDEO_PT: u32 = 96;
 /// Signaling message kind: a viewer asks for a quality, as "720p30 4000" (kbit/s optional).
 pub const QUALITY_MSG: &str = "quality";
-const AUDIO_PT: u32 = 111;
 
 #[derive(Default)]
 pub struct HostStats {
@@ -69,11 +66,6 @@ pub struct Host {
     preview: Mutex<Option<Preview>>,
     /// The capture failed for good (its window closed).
     lost: Arc<SourceLost>,
-    /// Holes punched for viewers, for their next connection (good for a moment only).
-    pinned: Mutex<HashMap<u64, (crate::punch::Pinned, std::time::Instant)>>,
-    on_viewer_failed: Arc<Mutex<Option<ViewerFailHook>>>,
-    /// Tells whether a punch with a viewer is probing now (an early one too), for the UI.
-    probing: Mutex<Option<Arc<dyn Fn(u64) -> bool + Send + Sync>>>,
 }
 
 /// The capture failed (its window was closed): the stream cannot go on with it. Told once,
@@ -174,11 +166,9 @@ pub struct ViewerQuality {
 
 /// Everything one viewer adds to the pipeline.
 struct Branch {
-    /// Its own connection; None when it goes over the pair's one connection (`linked`).
-    webrtc: Option<gst::Element>,
-    /// The pair's one connection carries it (0.4, `crate::link`).
-    linked: Option<Arc<crate::link::Peer>>,
-    /// Queues and payloaders, one pair per tee.
+    /// The pair's one connection, which carries it (`crate::link`).
+    peer: Arc<crate::link::Peer>,
+    /// Queues, payloaders and the ways out to the connection, one of each per tee.
     elements: Vec<gst::Element>,
     /// Tee request pads feeding this branch, audio only; video is in `video`.
     tee_pads: Vec<(gst::Element, gst::Pad)>,
@@ -193,35 +183,13 @@ struct Branch {
     /// pushing into a branch still in NULL gets FLUSHING and passes it up, which stopped
     /// the layer, the capture tee and the capture (stress test, 2026-11-06).
     unlinked: Vec<(gst::Pad, gst::Pad)>,
-    /// The punched hole this branch's connection uses, if any (told to ICE with the answer).
-    hole: Option<crate::punch::Pinned>,
-    /// Its connection's failure is being (or was) handled.
-    handled: Arc<AtomicBool>,
-    /// A punch for its connection is running.
-    punching: Arc<AtomicBool>,
-    /// The viewer's "restart" was taken (once per branch).
-    restarted: AtomicBool,
-    /// A failure told while an early punch held `handled` (its `was_up`).
-    missed: Mutex<Option<bool>>,
-    /// Its connection's failure was told (not only an early punch holding it).
-    failure_seen: AtomicBool,
 }
 
-impl Branch {
-    /// The connection it goes over now: its own, or the pair's one connection.
-    fn conn(&self) -> Option<gst::Element> {
-        match &self.linked {
-            Some(p) => p.webrtc(),
-            None => self.webrtc.clone(),
-        }
-    }
-}
-
-/// The end of a viewer branch over the one connection: each RTP packet to the connection's
-/// way in for `route` (`crate::link::Peer::send`), dropped while there is none.
 /// Makes the names of viewers' elements unique (one left behind keeps its name).
 static BRANCH_SERIAL: AtomicU64 = AtomicU64::new(0);
 
+/// The end of a viewer branch: each RTP packet to the connection's way in for `route`
+/// (`crate::link::Peer::send`), dropped while there is none.
 pub(crate) fn link_sink(peer: &Arc<crate::link::Peer>, route: crate::link::Route, id: u64) -> gst::Element {
     let sink = gst_app::AppSink::builder().name(format!("viewer-{id}-{route:?}-{}", BRANCH_SERIAL.fetch_add(1, Ordering::Relaxed)).to_lowercase()).sync(false).async_(false).enable_last_sample(false).qos(false).build();
     let p = peer.clone();
@@ -236,9 +204,6 @@ pub(crate) fn link_sink(peer: &Arc<crate::link::Peer>, route: crate::link::Route
     );
     sink.upcast()
 }
-
-/// Told when the connection `w` with viewer `id` fails (`was_up`: it had worked).
-pub type ViewerFailHook = Arc<dyn Fn(u64, gst::Element, bool) + Send + Sync>;
 
 /// The capture as a pipeline description. The caps end in a named capsfilter, not bare caps:
 /// a description that ends in caps parses inside the whole pipeline (`Host::new`) but not as
@@ -1094,9 +1059,6 @@ impl Host {
             layers: Mutex::default(),
             preview: Mutex::default(),
             lost,
-            pinned: Mutex::default(),
-            on_viewer_failed: Arc::default(),
-            probing: Mutex::default(),
         })
     }
 
@@ -1651,7 +1613,7 @@ impl Host {
     /// viewer with problems. Only that viewer is affected by them (decision D1).
     pub fn viewer_quality(&self) -> Vec<ViewerQuality> {
         let webrtcs: Vec<(u64, gst::Element, Arc<crate::catchup::Gate>)> =
-            self.viewers.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|(id, b)| Some((*id, b.conn()?, b.gate.clone()))).collect();
+            self.viewers.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|(id, b)| Some((*id, b.peer.webrtc()?, b.gate.clone()))).collect();
         webrtcs
             .into_iter()
             .map(|(id, w, gate)| {
@@ -1713,15 +1675,6 @@ impl Host {
             .collect()
     }
 
-    /// Adds one viewer branch and starts negotiation over the link. The first viewer starts
-    /// capture and encoding; until then the host uses no encoder and sends nothing.
-    /// `want`: the quality to start at, clamped to the host's; None is the host's own.
-    pub fn add_viewer(&self, id: u64, link: Arc<dyn Outbox>, want: Option<Quality>, via: Option<Arc<crate::link::Peer>>) -> Result<(), String> {
-        let _changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
-        self.add_viewer_changing(id, link, want, via)
-    }
-
-    /// `add_viewer`, with `changes` held by the caller.
     /// A stuck stream (`wedged`): the pipeline's stop would wait on the stuck part, so the
     /// capture, the sound capture, the layers' encoders and the preview are stopped each on
     /// their own (a viewer's branch is behind a leaky queue: they do not wait on it).
@@ -1751,7 +1704,11 @@ impl Host {
         self.stopped.load(Ordering::SeqCst) || (self.wedged.load(Ordering::SeqCst) && self.wedge_told.swap(true, Ordering::SeqCst))
     }
 
-    fn add_viewer_changing(&self, id: u64, link: Arc<dyn Outbox>, want: Option<Quality>, via: Option<Arc<crate::link::Peer>>) -> Result<(), String> {
+    /// Adds one viewer, its stream going over the pair's connection `peer`. The first viewer
+    /// starts capture and encoding; until then the host uses no encoder and sends nothing.
+    /// `want`: the quality to start at, clamped to the host's; None is the host's own.
+    pub fn add_viewer(&self, id: u64, want: Option<Quality>, peer: Arc<crate::link::Peer>) -> Result<(), String> {
+        let _changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
         if self.stopped.load(Ordering::SeqCst) {
             return Err("the stream has ended".into());
         }
@@ -1772,7 +1729,7 @@ impl Host {
             eprintln!("timeline {:>9.1} ms: add viewer {id}", since_start_ms());
         }
         let start = want.map_or(self.ceiling(), |w| w.clamp_to(self.ceiling()));
-        let mut branch = self.build_branch(id, link, start, via)?;
+        let mut branch = self.build_branch(id, start, peer)?;
         branch.want = want.filter(|w| *w != self.ceiling());
         if viewers.is_empty() {
             // Bounded, as a stop: a capture that hangs starting leaves the stream stuck
@@ -1795,7 +1752,7 @@ impl Host {
                 }
             });
         }
-        for e in branch.webrtc.iter().chain(&branch.elements) {
+        for e in &branch.elements {
             e.sync_state_with_parent().map_err(|e| e.to_string())?;
         }
         for (src, sink) in branch.unlinked.drain(..) {
@@ -1817,133 +1774,20 @@ impl Host {
         Ok(())
     }
 
-    /// `f(viewer)`: whether a punch with that viewer is probing now (shown as punching).
-    pub fn on_probing(&self, f: Arc<dyn Fn(u64) -> bool + Send + Sync>) {
-        *self.probing.lock().unwrap() = Some(f);
-    }
-
-    /// `f(viewer, connection, was_up)` when a connection with a viewer fails.
-    pub fn on_viewer_failed(&self, f: ViewerFailHook) {
-        *self.on_viewer_failed.lock().unwrap() = Some(f);
-    }
-
-    /// Takes the failure of connection `w` with `id` to punch for: its "punching" flag, or
-    /// None when `w` is no longer that viewer's connection, its failure is handled already,
-    /// or it was on a punched hole already (punching again would go round and round).
-    /// `note`: a failure's `was_up` (None for an early punch): kept for `unclaim_viewer` when
-    /// another holds the claim, in the same step (the viewers lock).
-    pub fn claim_viewer(&self, id: u64, w: &gst::Element, note: Option<bool>) -> Option<Arc<AtomicBool>> {
-        let viewers = self.viewers.lock().unwrap_or_else(|e| e.into_inner());
-        let b = viewers.get(&id).filter(|b| b.webrtc.as_ref() == Some(w))?;
-        if note.is_some() {
-            b.failure_seen.store(true, Ordering::SeqCst);
-        }
-        if b.hole.is_some() {
-            // On a hole already: no punch for it (and no claim, so nothing shows as held).
-            return None;
-        }
-        if b.handled.swap(true, Ordering::SeqCst) {
-            if let Some(was_up) = note {
-                *b.missed.lock().unwrap() = Some(was_up);
-            }
-            return None;
-        }
-        Some(b.punching.clone())
-    }
-
-    /// Gives back the claim on connection `w` with `id` (an early punch was not needed): its
-    /// failure is handled when it comes.
-    /// Returns a failure of it told meanwhile (`claim_viewer`), to handle now.
-    pub fn unclaim_viewer(&self, id: u64, w: &gst::Element) -> Option<bool> {
-        let viewers = self.viewers.lock().unwrap_or_else(|e| e.into_inner());
-        let b = viewers.get(&id).filter(|b| b.webrtc.as_ref() == Some(w))?;
-        b.handled.store(false, Ordering::SeqCst);
-        let missed = b.missed.lock().unwrap().take();
-        missed
-    }
-
-    /// The connection with viewer `id` now, and whether it is up.
-    pub fn viewer_connection(&self, id: u64) -> Option<(gst::Element, bool)> {
-        use gst_webrtc::WebRTCICEConnectionState as State;
-        // None over the one connection: that one punches and makes itself anew (`crate::chat`).
-        let w = self.viewers.lock().unwrap_or_else(|e| e.into_inner()).get(&id).and_then(|b| b.webrtc.clone())?;
-        let up = matches!(w.property::<State>("ice-connection-state"), State::Connected | State::Completed);
-        Some((w, up))
-    }
-
-    /// Drops a hole kept for viewer `id` (one it did not use), unless its "restart" was taken
-    /// meanwhile (that one builds the new branch on the hole): checked and done under the
-    /// viewers lock, as `restart_viewer` takes it.
-    pub fn unpin(&self, id: u64, w: &gst::Element) {
-        let viewers = self.viewers.lock().unwrap_or_else(|e| e.into_inner());
-        if viewers.get(&id).is_some_and(|b| b.webrtc.as_ref() == Some(w) && !b.restarted.load(Ordering::SeqCst)) {
-            self.pinned.lock().unwrap().remove(&id);
-        }
-    }
-
-    /// Keeps a hole punched for viewer `id` for its next connection (`restart_viewer`).
-    pub fn set_pinned(&self, id: u64, hole: crate::punch::Pinned) {
-        let mut p = self.pinned.lock().unwrap();
-        p.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(15));
-        p.insert(id, (hole, std::time::Instant::now()));
-    }
-
-    /// Builds viewer `id`'s branch again (a new connection, on a hole punched for it if one
-    /// is kept), at the quality it has; the viewer asked for it ("restart"), having made a
-    /// new connection itself. Only for a connection that never came up.
-    pub fn restart_viewer(&self, id: u64, link: Arc<dyn Outbox>) -> Result<(), String> {
-        use gst_webrtc::WebRTCICEConnectionState as State;
-        let _changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
-        let (webrtc, want) = {
-            let viewers = self.viewers.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(b) = viewers.get(&id) else { return Err(format!("no viewer {id}")) };
-            let Some(webrtc) = b.webrtc.clone() else { return Err(format!("viewer {id}: restart refused (over the one connection)")) };
-            // On a punched hole already: its failure is final (punching again would go round).
-            if b.hole.is_some() {
-                return Err(format!("viewer {id}: restart refused (on a punched hole already)"));
-            }
-            // Only after our side of it failed too (and so punched), once per branch: a
-            // viewer cannot make us take its branch down again and again.
-            // Not while our punch for it runs either (its hole is not kept yet).
-            // And only with a hole kept for it (our punch for it came through): a viewer
-            // cannot make us take a healthy branch down while an early punch holds it.
-            let kept = self.pinned.lock().unwrap().get(&id).is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(15));
-            // (or after a real failure of it, as before: a viewer whose punch came through
-            // while ours did not gets its try).
-            if !b.handled.load(Ordering::SeqCst) || b.punching.load(Ordering::SeqCst) || !(kept || b.failure_seen.load(Ordering::SeqCst)) || b.restarted.swap(true, Ordering::SeqCst) {
-                return Err(format!("viewer {id}: restart refused (not failed here, or done already)"));
-            }
-            (webrtc, b.want)
-        };
-        if matches!(webrtc.property::<State>("ice-connection-state"), State::Connected | State::Completed) {
-            return Err(format!("viewer {id}: the connection is up"));
-        }
-        eprintln!("host: viewer {id} asked to start over");
-        self.remove_viewer_changing(id);
-        self.add_viewer_changing(id, link, want, None)
-    }
-
     /// How each viewer's connection stands. STREAMER_DEBUG_LINK_NO_HOLE: a hole is not told.
     pub fn viewer_links(&self) -> Vec<(u64, crate::viewer::Link)> {
         use crate::viewer::Link;
-        use gst_webrtc::WebRTCICEConnectionState as State;
         let no_hole = std::env::var_os("STREAMER_DEBUG_LINK_NO_HOLE").is_some();
-        let probing = self.probing.lock().unwrap().clone();
         // The elements' state is read outside the lock (one viewer's busy element must not
         // hold up the others).
-        let branches: Vec<_> = self.viewers.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(id, b)| (*id, b.conn(), b.hole.is_some() || b.linked.as_ref().is_some_and(|p| p.on_hole()), b.punching.clone(), b.failure_seen.load(Ordering::SeqCst))).collect();
-        branches
+        let peers: Vec<_> = self.viewers.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(id, b)| (*id, b.peer.clone())).collect();
+        peers
             .into_iter()
-            .map(|(id, webrtc, hole, punching, failure_seen)| {
-                let state = webrtc.map_or(State::New, |w| w.property::<State>("ice-connection-state"));
-                let up = matches!(state, State::Connected | State::Completed);
-                let link = if up {
-                    if hole && !no_hole { Link::Punched } else { Link::Direct }
-                } else if punching.load(Ordering::SeqCst) || probing.as_ref().is_some_and(|f| f(id)) {
+            .map(|(id, p)| {
+                let link = if p.up() {
+                    if p.on_hole() && !no_hole { Link::Punched } else { Link::Direct }
+                } else if p.punching() {
                     Link::Punching
-                } else if failure_seen || state == State::Failed {
-                    // Failed, and no punch for it now: nothing more to come for this one.
-                    Link::Failed
                 } else {
                     Link::Connecting
                 };
@@ -1967,8 +1811,8 @@ impl Host {
         if debug_timeline() {
             eprintln!("timeline {:>9.1} ms: remove viewer {id}", since_start_ms());
         }
-        if let (Some(peer), Some(out)) = (&branch.linked, branch.elements.first()) {
-            peer.clear_sender(crate::link::Route::Video, out);
+        if let Some(out) = branch.elements.first() {
+            branch.peer.clear_sender(crate::link::Route::Video, out);
         }
         {
             let mut v = branch.video.lock().unwrap();
@@ -2001,11 +1845,9 @@ impl Host {
             }
         }
         trace("remove_viewer: to NULL");
-        // webrtcbin first: a branch that never finished negotiating blocks its input, and
-        // stopping the queue first would deadlock on that push. Waited for a while only: a
-        // stop that hangs (dtlsenc) leaves the branch behind, not the caller (the stream's
-        // end, the next viewer) for good.
-        if !null_within(branch.webrtc.iter().chain(&branch.elements).cloned().collect(), &format!("viewer {id}'s branch")) {
+        // Waited for a while only: a stop that hangs leaves the branch behind, not the caller
+        // (the stream's end, the next viewer) for good.
+        if !null_within(branch.elements.clone(), &format!("viewer {id}'s branch")) {
             self.wedged.store(true, Ordering::SeqCst);
             // The layer's tee pads go anyway: one left linked to the stuck branch could hold
             // up the layer's other viewers.
@@ -2022,20 +1864,13 @@ impl Host {
             }
             return;
         }
-        // Links inside the branch and webrtcbin's request pads keep every element alive,
-        // with webrtcbin's ICE sockets (stage 3: ~0.6 MB and 2 handles leaked per viewer).
-        for e in branch.webrtc.iter().chain(&branch.elements) {
+        // Links inside the branch keep every element alive.
+        for e in &branch.elements {
             for pad in e.pads() {
                 if let Some(peer) = pad.peer() {
                     let _ = if pad.direction() == gst::PadDirection::Src { pad.unlink(&peer) } else { peer.unlink(&pad) };
                 }
             }
-        }
-        if let Some(w) = &branch.webrtc {
-            for pad in w.sink_pads() {
-                w.release_request_pad(&pad);
-            }
-            let _ = self.pipeline.remove(w);
         }
         for e in &branch.elements {
             let _ = self.pipeline.remove(e);
@@ -2082,66 +1917,12 @@ impl Host {
         }
     }
 
-    fn build_branch(&self, id: u64, link: Arc<dyn Outbox>, start: Quality, via: Option<Arc<crate::link::Peer>>) -> Result<Branch, String> {
-        if let Some(peer) = via {
-            return self.build_linked_branch(id, start, peer);
-        }
-        let webrtc = gst::ElementFactory::make("webrtcbin")
-            // Unique: a branch left behind (`wedged`) keeps its name in the pipeline.
-            .name(format!("viewer-{id}-{}", BRANCH_SERIAL.fetch_add(1, Ordering::Relaxed)))
-            .build()
-            .unwrap();
-        webrtc.set_property_from_str("bundle-policy", "max-bundle");
-        // A hole punched for this viewer (its connection failed before): its port, once.
-        let mut ice = self.cfg().ice;
-        ice.pinned = self.pinned.lock().unwrap().remove(&id).filter(|(_, at)| at.elapsed() < Duration::from_secs(15)).map(|(p, _)| p);
-        if let Some(p) = ice.pinned {
-            eprintln!("host: connecting with viewer {id} through a punched hole (local port {})", p.port);
-        }
-        crate::ice::configure(&webrtc, &ice);
-        let (hook, w) = (self.on_viewer_failed.clone(), webrtc.downgrade());
-        let _ = crate::ice::watch(&webrtc, format!("viewer {id}"), ice.turn.is_some(), move |was_up| {
-            let f = hook.lock().unwrap().clone();
-            if let (Some(f), Some(w)) = (f, w.upgrade()) {
-                f(id, w, was_up);
-            }
-        });
-
-        let l = link.clone();
-        // Tests only: STREAMER_DEBUG_ICE_NO_CANDIDATES: our candidates are not sent (a
-        // connection without a punched hole fails, as between two NATs).
-        let send_candidates = std::env::var_os("STREAMER_DEBUG_ICE_NO_CANDIDATES").is_none();
-        webrtc.connect("on-ice-candidate", false, move |v| {
-            let mline = v[1].get::<u32>().unwrap();
-            let cand = v[2].get::<String>().unwrap();
-            if send_candidates {
-                l.send("ice", &format!("{mline} {cand}"));
-            }
-            None
-        });
-
-        let offered = Arc::new(AtomicBool::new(false));
-        webrtc.connect("on-negotiation-needed", false, move |v| {
-            if offered.swap(true, Ordering::SeqCst) {
-                return None;
-            }
-            let w = v[0].get::<gst::Element>().unwrap();
-            if let Some(t) = w.emit_by_name::<Option<WebRTCRTPTransceiver>>("get-transceiver", &[&0i32]) {
-                t.set_property("do-nack", true);
-            }
-            let (w2, l) = (w.clone(), link.clone());
-            let promise = gst::Promise::with_change_func(move |reply| {
-                let Ok(Some(reply)) = reply else { return };
-                let Ok(offer) = reply.get::<WebRTCSessionDescription>("offer") else { return };
-                w2.emit_by_name::<()>("set-local-description", &[&offer, &None::<gst::Promise>]);
-                l.send("offer", &crate::ice::sdp_out(offer.sdp().as_text().unwrap()));
-            });
-            w.emit_by_name::<()>("create-offer", &[&None::<gst::Structure>, &promise]);
-            None
-        });
-
-        self.pipeline.add(&webrtc).map_err(|e| format!("viewer {id}: {e}"))?;
-        let video_pay = make_pay(&format!("rtp{}pay", self.cfg().codec.short()), VIDEO_PT);
+    /// A viewer's branch: the payloaders' packets go to the ways in of the pair's one connection
+    /// (`link_sink`), with the pair's payload types.
+    fn build_branch(&self, id: u64, start: Quality, peer: Arc<crate::link::Peer>) -> Result<Branch, String> {
+        use crate::link::Route;
+        let codec = self.cfg().codec.short();
+        let video_pay = make_pay(&format!("rtp{codec}pay"), crate::link::video_pt(codec));
         // H.26x payloaders: parameter sets with every key frame, no waiting to aggregate.
         if video_pay.has_property("config-interval") {
             video_pay.set_property("config-interval", -1i32);
@@ -2150,82 +1931,6 @@ impl Host {
             video_pay.set_property_from_str("aggregate-mode", "zero-latency");
         }
         // A viewer starts on the quality it subscribed with, and may change it later.
-        let tee = self.layer_tee(start)?;
-        let video_queue = branch_queue();
-        crate::diag::watch_queue_drops(&video_queue, format!("viewer {id} video"));
-        self.pipeline.add_many([&video_queue, &video_pay]).unwrap();
-        gst::Element::link_many([&video_queue, &video_pay, &webrtc]).unwrap();
-        // ULPFEC for the picture (`crate::fec::video`), before the offer.
-        if let Some(t) = video_pay.static_pad("src").and_then(|p| p.peer()).and_then(|p| p.property::<Option<WebRTCRTPTransceiver>>("transceiver")) {
-            crate::fec::video(&t);
-        }
-        let video_in = video_queue.static_pad("sink").unwrap();
-        let pad = request_tee_pad(&tee);
-        let unlinked = vec![(pad.clone(), video_in.clone())];
-        let video = VideoLink { quality: start, tee, pad, pending: None, retired: vec![] };
-        let mut branch = Branch {
-            want: None,
-            webrtc: Some(webrtc.clone()),
-            linked: None,
-            elements: vec![video_pay, video_queue.clone()],
-            tee_pads: vec![],
-            // STREAMER_DEBUG_NO_JOIN_KEY: deltas go out from the start (the spoiled variant).
-            gate: Arc::new(if join_key_off() { Default::default() } else { crate::catchup::Gate::starting() }),
-            video: Arc::new(Mutex::new(video)),
-            video_in,
-            unlinked,
-            hole: ice.pinned,
-            handled: Arc::default(),
-            punching: Arc::default(),
-            restarted: AtomicBool::new(false),
-            missed: Mutex::default(),
-            failure_seen: AtomicBool::new(false),
-        };
-        // Between the queue and the payloader, so dropped frames leave no gaps in RTP
-        // sequence numbers.
-        let gate = branch.gate.clone();
-        let key_pad = video_queue.static_pad("sink").unwrap();
-        let queue_src = video_queue.static_pad("src").unwrap();
-        queue_src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-            let Some(buf) = info.buffer() else { return gst::PadProbeReturn::Ok };
-            let pass = gate.pass(!buf.flags().contains(gst::BufferFlags::DELTA_UNIT));
-            if gate.take_key_request() {
-                ask_key_after_pause(&key_pad);
-            }
-            if pass {
-                gst::PadProbeReturn::Ok
-            } else {
-                gst::PadProbeReturn::Drop
-            }
-        });
-        if self.cfg().audio {
-            let pay = make_pay("rtpopuspay", AUDIO_PT);
-            crate::diag::watch_send(&pay, format!("stream sound to viewer {id}"));
-            self.feed(&mut branch, "atee", pay.clone(), &webrtc);
-            // The sound with a copy of the packet before in each (`crate::fec`): on its
-            // transceiver, before the offer.
-            crate::fec::copies(&webrtc);
-            if let Some(t) = pay.static_pad("src").and_then(|p| p.peer()).and_then(|p| p.property::<Option<WebRTCRTPTransceiver>>("transceiver")) {
-                crate::fec::sound(&t);
-            }
-        }
-        Ok(branch)
-    }
-
-    /// A viewer's branch over the pair's one connection (`crate::link`): as the other, but the
-    /// payloaders' packets go to the connection's own ways in (appsink here, `Peer::send`),
-    /// with the pair's payload types; no connection of its own, so no offer, ICE or punch
-    /// (the one connection does those, and its FEC is set there).
-    fn build_linked_branch(&self, id: u64, start: Quality, peer: Arc<crate::link::Peer>) -> Result<Branch, String> {
-        use crate::link::Route;
-        let codec = self.cfg().codec.short();
-        let video_pay = make_pay(&format!("rtp{codec}pay"), crate::link::video_pt(codec));
-        if video_pay.has_property("config-interval") {
-            video_pay.set_property("config-interval", -1i32);
-        }
-        if video_pay.has_property("aggregate-mode") {
-            video_pay.set_property_from_str("aggregate-mode", "zero-latency");
-        }
         let tee = self.layer_tee(start)?;
         let video_queue = branch_queue();
         crate::diag::watch_queue_drops(&video_queue, format!("viewer {id} video"));
@@ -2239,21 +1944,17 @@ impl Host {
         let video = VideoLink { quality: start, tee, pad, pending: None, retired: vec![] };
         let mut branch = Branch {
             want: None,
-            webrtc: None,
-            linked: Some(peer.clone()),
+            peer: peer.clone(),
             elements: vec![video_out, video_pay, video_queue.clone()],
             tee_pads: vec![],
+            // STREAMER_DEBUG_NO_JOIN_KEY: deltas go out from the start (the spoiled variant).
             gate: Arc::new(if join_key_off() { Default::default() } else { crate::catchup::Gate::starting() }),
             video: Arc::new(Mutex::new(video)),
             video_in,
             unlinked,
-            hole: None,
-            handled: Arc::default(),
-            punching: Arc::default(),
-            restarted: AtomicBool::new(false),
-            missed: Mutex::default(),
-            failure_seen: AtomicBool::new(false),
         };
+        // Between the queue and the payloader, so dropped frames leave no gaps in RTP
+        // sequence numbers.
         let gate = branch.gate.clone();
         let key_pad = video_queue.static_pad("sink").unwrap();
         video_queue.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, info| {
@@ -2280,8 +1981,7 @@ impl Host {
         Ok(branch)
     }
 
-    /// Links tee -> leaky queue -> payloader -> `to` (the branch's webrtcbin, or its way
-    /// into the one connection).
+    /// Links tee -> leaky queue -> payloader -> `to` (the way out to the connection).
     fn feed(&self, branch: &mut Branch, tee: &str, pay: gst::Element, to: &gst::Element) {
         let queue = branch_queue();
         // Leaky: a full queue drops its oldest buffer, silently but for this (0.2.24's half
@@ -2299,26 +1999,8 @@ impl Host {
 
     /// Applies one signaling message from viewer `id`.
     pub fn on_message(&self, id: u64, link: &dyn Outbox, kind: &str, payload: &str) {
-        let Some((webrtc, gate, hole)) = self.viewers.lock().unwrap_or_else(|e| e.into_inner()).get(&id).map(|b| (b.webrtc.clone(), b.gate.clone(), b.hole)) else {
-            return;
-        };
+        let Some(gate) = self.viewers.lock().unwrap_or_else(|e| e.into_inner()).get(&id).map(|b| b.gate.clone()) else { return };
         match kind {
-            // Its own connection's: none over the one connection (`crate::chat` has those).
-            "answer" | "ice" if webrtc.is_none() => {}
-            "answer" => {
-                let Some(webrtc) = &webrtc else { return };
-                if let Ok(sdp) = gst_sdp::SDPMessage::parse_buffer(payload.as_bytes()) {
-                    let answer = WebRTCSessionDescription::new(WebRTCSDPType::Answer, sdp);
-                    webrtc.emit_by_name::<()>("set-remote-description", &[&answer, &None::<gst::Promise>]);
-                    // A punched hole: the viewer's address there as a candidate.
-                    crate::ice::add_pinned(webrtc, hole);
-                }
-            }
-            "ice" => {
-                if let Some(w) = &webrtc {
-                    add_ice(w, payload);
-                }
-            }
             QUALITY_MSG => match Quality::parse_request(payload, self.ceiling()).and_then(|want| self.set_quality(id, want)) {
                 Ok(q) => println!("host: viewer {id} asked for {}, gets {q}", payload.trim()),
                 Err(e) => eprintln!("host: viewer {id} quality request {}: {e}", payload.trim()),
@@ -2648,10 +2330,10 @@ pub fn add_ice(webrtc: &gst::Element, payload: &str) {
 #[cfg(test)]
 mod source_tests {
     use super::*;
-    use crate::config::{Codec, IceConfig, VideoMode};
+    use crate::config::{Codec, VideoMode};
 
     fn cfg(source: Source) -> HostConfig {
-        HostConfig { mode: VideoMode::parse("1080p60").unwrap(), kbit: 8000, codec: Codec::H264, keyframe_secs: 2, audio: false, audio_pid: None, audio_exclude: vec![], source, ice: IceConfig::default() }
+        HostConfig { mode: VideoMode::parse("1080p60").unwrap(), kbit: 8000, codec: Codec::H264, keyframe_secs: 2, audio: false, audio_pid: None, audio_exclude: vec![], source }
     }
 
     /// The watch restarts the captures when the mix is silent or much quieter than a capture

@@ -513,93 +513,6 @@ pub fn watch_send(pay: &gst::Element, label: String) {
     });
 }
 
-/// At `webrtc`'s sockets, once a minute: how late its RTP packets (clock
-/// `rate`) came in off the network, before decryption and the jitter buffer (the RTP header
-/// is not encrypted); and how long ours took from capture to the socket (running time less
-/// the timestamp, after encryption). With "diag delay" (at the jitter buffer) and "diag send"
-/// (at the payloader): a delay seen at the jitter buffer and not at the socket is our own
-/// receiving; one at the other side's socket and not its payloader is its sending.
-/// Every RTP packet counts: the connection carries one sound (Opus, or Opus inside RED with
-/// its own payload type: `crate::fec`; RED's timestamp is the newest piece's). RTCP is left out
-/// (its packet types 192-223 read as payload types 64-95, RFC 5761).
-pub fn watch_sockets(webrtc: &gst::Element, label: String, rate: u32) {
-    let ours_pt = |pt: u8| !(64..=95).contains(&pt);
-    if off() {
-        return;
-    }
-    let Some(bin) = webrtc.downcast_ref::<gst::Bin>() else { return };
-    let delay: Arc<Mutex<Delay>> = Arc::default();
-    // (packets, max ms, over 50 ms, over 150 ms)
-    let out: Arc<Mutex<(u64, f64, u64, u64)>> = Arc::default();
-    let (d, o) = (delay.clone(), out.clone());
-    let start = Instant::now();
-    bin.connect_deep_element_added(move |_, _, e| {
-        let Some(f) = e.factory() else { return };
-        if f.name() == "nicesrc" {
-            let d = d.clone();
-            if let Some(pad) = e.static_pad("src") {
-                pad.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST, move |_, info| {
-                    let arrival = start.elapsed().as_secs_f64() * 1000.0;
-                    let one = |b: &gst::BufferRef| {
-                        if let Ok(rtp) = gst_rtp::RTPBuffer::from_buffer_readable(b) {
-                            if ours_pt(rtp.payload_type()) {
-                                d.lock().unwrap().feed(rate, rtp.timestamp(), arrival);
-                            }
-                        }
-                    };
-                    match &info.data {
-                        Some(gst::PadProbeData::Buffer(b)) => one(b),
-                        Some(gst::PadProbeData::BufferList(l)) => l.iter().for_each(|b| one(b)),
-                        _ => {}
-                    }
-                    gst::PadProbeReturn::Ok
-                });
-            }
-        } else if f.name() == "nicesink" {
-            let (o, el) = (o.clone(), e.downgrade());
-            if let Some(pad) = e.static_pad("sink") {
-                pad.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST, move |_, info| {
-                    let Some(now) = el.upgrade().and_then(|e| e.current_running_time()) else { return gst::PadProbeReturn::Ok };
-                    let one = |b: &gst::BufferRef| {
-                        // RTP of ours only (RTCP and others have no capture time to go by).
-                        let ours = gst_rtp::RTPBuffer::from_buffer_readable(b).is_ok_and(|r| ours_pt(r.payload_type()));
-                        if let (true, Some(ts)) = (ours, b.pts()) {
-                            let ms = (now.nseconds() as f64 - ts.nseconds() as f64) / 1e6;
-                            let mut s = o.lock().unwrap();
-                            s.0 += 1;
-                            s.1 = s.1.max(ms);
-                            s.2 += u64::from(ms > 50.0);
-                            s.3 += u64::from(ms > 150.0);
-                        }
-                    };
-                    match &info.data {
-                        Some(gst::PadProbeData::Buffer(b)) => one(b),
-                        Some(gst::PadProbeData::BufferList(l)) => l.iter().for_each(|b| one(b)),
-                        _ => {}
-                    }
-                    gst::PadProbeReturn::Ok
-                });
-            }
-        }
-    });
-    let weak = webrtc.downgrade();
-    let _ = std::thread::Builder::new().name("diag-sockets".into()).spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(60));
-        if weak.upgrade().is_none() {
-            return;
-        }
-        let (n, max, over) = delay.lock().unwrap().take();
-        if n > 0 {
-            eprintln!("diag delay {label} at the socket: last minute {n} packets, late on the way by up to {max:.0} ms; over 50 ms {}, over 150 ms {}, over 300 ms {}", over[0], over[1], over[2]);
-        }
-        let (n, max, o50, o150) = std::mem::take(&mut *out.lock().unwrap());
-        if n > 0 {
-            eprintln!("diag send {label} at the socket: last minute {n} packets, from capture to the socket up to {max:.0} ms; over 50 ms {o50}, over 150 ms {o150}");
-        }
-    });
-}
-
-/// Counts what a leaky queue throws away (its "overrun"), logged once a minute when any.
 /// Once, when `sink` has its format: the rate, channels and sample format it takes. A rate
 /// other than the stream's 48 kHz means a resampler before it (its own timestamp tolerance,
 /// ~31 ms at 48 kHz in, applies to every break in the stream's timing).
@@ -728,6 +641,7 @@ pub fn cpu_minute() {
     });
 }
 
+/// Counts what a leaky queue throws away (its "overrun"), logged once a minute when any.
 pub fn watch_queue_drops(queue: &gst::Element, name: String) {
     let n = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let n2 = n.clone();

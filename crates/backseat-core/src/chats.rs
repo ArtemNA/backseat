@@ -154,7 +154,7 @@ pub fn attach(s: &Arc<Session>, name: &str) {
             // not hold (someone in between: made anew).
             if let Some(l) = links_for_events.upgrade() {
                 match &e {
-                    Event::Peer { peer, key, name, trusted, old } => {
+                    Event::Peer { peer, key, name, trusted } => {
                         // The link this proof came on: what follows is that link's only (one
                         // made anew meanwhile proved nothing: round 11 of the review). None
                         // (not a link's frame): nothing goes.
@@ -181,29 +181,20 @@ pub fn attach(s: &Arc<Session>, name: &str) {
                         let unlisted = !direct && shown.is_none();
                         let other = if unlisted { Some("?".to_string()) } else { shown.filter(|n| chat::files::name_key(n) != chat::files::name_key(name)) };
                         if *trusted && other.is_none() {
-                            // A 0.4 one's media as before only now: proven here, its name holds.
-                            // Still listed (it may have left during the wait: its id is someone
-                            // else's next: round 10).
                             match &on {
-                                Some(on) => {
-                                    if *old && (direct || listed().is_some()) {
-                                        l.loosen_on(*peer, on);
-                                    }
-                                    l.proven_on(*peer, on);
-                                }
+                                Some(on) => l.proven_on(*peer, on),
                                 None => eprintln!("chat: {peer} proved itself off its link; nothing goes"),
                             }
                         } else {
                             // Another key than the ones known for that name here, or another
-                            // name: its media waits (even one taken for a 0.4 one: round 7) for
-                            // the user's "Trust" (`trust_held`).
+                            // name: its media waits for the user's
+                            // "Trust" (`trust_held`).
                             if let Some(n) = &other {
                                 eprintln!("chat: {peer} proved itself as another name than the room shows ({}); its media waits for the user", crate::api::loggable(n));
                             }
-                            l.hold(*peer);
                             let mut st = state().lock().unwrap();
                             st.held.retain(|h| !(h.room == ev_room && h.peer == *peer));
-                            st.held.push(Held { room: ev_room.clone(), peer: *peer, key: key.clone(), name: name.clone(), shown: other, old: *old, on, links: Arc::downgrade(&l), session: session.clone() });
+                            st.held.push(Held { room: ev_room.clone(), peer: *peer, key: key.clone(), name: name.clone(), shown: other, on, links: Arc::downgrade(&l), session: session.clone() });
                             drop(st);
                             bump();
                         }
@@ -212,7 +203,6 @@ pub fn attach(s: &Arc<Session>, name: &str) {
                         state().lock().unwrap().held.retain(|h| !(h.room == ev_room && h.peer == *peer));
                     }
                     Event::InBetween { peer, .. } => l.in_between(*peer),
-                    Event::Seen { peer, strict } => l.seen(*peer, *strict),
                     _ => {}
                 }
             }
@@ -351,8 +341,6 @@ struct Held {
     name: String,
     /// The name the room shows for it when not the one it proved itself with.
     shown: Option<String>,
-    /// Its hello said 0.4: trusted, its media goes the 0.4 way.
-    old: bool,
     /// The link it proved itself on: trusted, only that one's media goes.
     on: Option<media::chat::LinkToken>,
     links: Weak<media::chat::ChatLinks>,
@@ -392,11 +380,7 @@ pub fn trust_held(room: &str, peer: u64, key: &str) {
         }
     }
     if let Some(l) = h.links.upgrade() {
-        // A 0.4 one: its media the 0.4 way, as one trusted from the start (round 9).
         if let Some(on) = &h.on {
-            if h.old {
-                l.loosen_on(h.peer, on);
-            }
             l.proven_on(h.peer, on);
         }
     }
@@ -471,7 +455,6 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
                 }
             }
         }
-        Event::Seen { .. } => {}
         Event::Peer { key, name, .. } => {
             // Proven on a link now: no one in between there (a notice raised by someone who
             // only said this key goes, round 5 of the review).

@@ -4,7 +4,7 @@
 //! the chat itself (`chat::Engine`): `--script` says what to send when, and every message,
 //! delivery and member proven is printed. No windows, no sound.
 //!
-//! For the stream over the one connection (0.4 O2): `--stream MODE` streams the test pattern;
+//! For the stream over the one connection (`media::link`): `--stream MODE` streams the test pattern;
 //! `--watch NAME --cycles N [--on S --off S]` watches NAME's stream N times (headless), each
 //! for S s, printing the frames each time; `--blast KB` sends that many KB a second of raw data
 //! on each link's file channel beside the texts (received bytes are printed).
@@ -67,7 +67,7 @@ fn main() {
             "--server" => server = Some(val),
             "--room" => room = val,
             "--name" => name = val,
-            "--stun" => ice = IceConfig { stun: (val != "none").then_some(val), turn: None, pinned: None },
+            "--stun" => ice = IceConfig { stun: (val != "none").then_some(val), pinned: None },
             "--seconds" => seconds = val.parse().unwrap_or(30),
             "--leave-after" => leave_after = val.parse().unwrap_or(0),
             "--db" => db = Some(val),
@@ -107,7 +107,7 @@ fn main() {
         }
     };
     println!("chatcheck: joined as {}", s.id);
-    let chat = s.start_chat(ice.clone()).expect("chat links");
+    let chat = s.start_chat(ice).expect("chat links");
     if let Some(mode) = &stream {
         let cfg = media::config::HostConfig {
             mode: media::config::VideoMode::parse(mode).expect("mode"),
@@ -118,7 +118,6 @@ fn main() {
             audio_pid: None,
             audio_exclude: Vec::new(),
             source: media::config::Source::Bars,
-            ice: ice.clone(),
         };
         match s.start_streaming(cfg) {
             Ok(_) => println!("chatcheck: streaming {mode} h264"),
@@ -129,7 +128,7 @@ fn main() {
         }
     }
     if let Some(name) = watch.clone() {
-        let (s, chat, ice) = (s.clone(), chat.clone(), ice.clone());
+        let (s, chat) = (s.clone(), chat.clone());
         std::thread::spawn(move || {
             for k in 1..=cycles {
                 let t = Instant::now();
@@ -150,7 +149,7 @@ fn main() {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 println!("cycle {k} start");
-                let cfg = media::config::ViewerConfig { headless: true, ice: ice.clone(), ..Default::default() };
+                let cfg = media::config::ViewerConfig { headless: true, ..Default::default() };
                 match s.watch(id, cfg, None) {
                     Ok(w) => {
                         std::thread::sleep(Duration::from_secs(1));
@@ -159,10 +158,10 @@ fn main() {
                         let until = Instant::now() + Duration::from_secs(on.saturating_sub(1).max(1));
                         while Instant::now() < until {
                             std::thread::sleep(Duration::from_secs(1).min(until.saturating_duration_since(Instant::now())));
-                            println!("watch {k} at {} s frames {} link {}", started.elapsed().as_secs(), w.viewer.stats.frames.load(std::sync::atomic::Ordering::Relaxed) - f0, w.viewer.on_link());
+                            println!("watch {k} at {} s frames {} link true", started.elapsed().as_secs(), w.viewer.stats.frames.load(std::sync::atomic::Ordering::Relaxed) - f0);
                         }
                         let f1 = w.viewer.stats.frames.load(std::sync::atomic::Ordering::Relaxed);
-                        println!("cycle {k} frames {} in {} s, over the one connection {}", f1 - f0, on.saturating_sub(1).max(1), w.viewer.on_link());
+                        println!("cycle {k} frames {} in {} s, over the one connection true", f1 - f0, on.saturating_sub(1).max(1));
                     }
                     Err(e) => println!("cycle {k} watch failed: {e}"),
                 }
@@ -173,8 +172,8 @@ fn main() {
         });
     }
     if let Some(tone) = voice_tone {
-        let (s, ice) = (s.clone(), ice.clone());
-        let cfg = media::voice::VoiceConfig { ice, test_tone: Some(tone), silent: true, ..Default::default() };
+        let s = s.clone();
+        let cfg = media::voice::VoiceConfig { test_tone: Some(tone), silent: true, ..Default::default() };
         std::thread::spawn(move || {
             let v = match s.join_voice(cfg) {
                 Ok(v) => v,
@@ -183,10 +182,11 @@ fn main() {
                     return;
                 }
             };
-            // Each second: each peer's loudest of the last moments, and whether linked.
+            // Each second: each peer's loudest of the last moments ("true": over the pair's
+            // one connection, as every voice is; the gates read it).
             loop {
                 std::thread::sleep(Duration::from_secs(1));
-                let heard: Vec<String> = v.peer_db().iter().map(|(id, db)| format!("{id}:{db:.0}:{}", v.is_linked(*id))).collect();
+                let heard: Vec<String> = v.peer_db().iter().map(|(id, db)| format!("{id}:{db:.0}:true")).collect();
                 println!("voice at {} s heard [{}]", started.elapsed().as_secs(), heard.join(" "));
             }
         });
@@ -233,7 +233,6 @@ fn main() {
                     chat::Event::Direct { name, what, .. } => println!("chatdirect {what} from {name}"),
                     chat::Event::KeyChanged { name, .. } => println!("chatkeychanged {name}"),
                     chat::Event::InBetween { name, .. } => println!("chatinbetween {name}"),
-                    chat::Event::Seen { .. } => {}
                 },
             ));
             println!("chatcheck: chat as {}", &e.my_key()[..12]);

@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// Tests only: the impairment for this process's one connections (`crate::chat`), as the
-/// viewer's own connection has with `--debug-loss` and the like; set before the links are made.
+/// Tests only: the impairment for this process's one connections (`crate::chat`):
+/// viewer.exe's `--debug-loss` and the like, STREAMER_DEBUG_NET_*; set before the links are made.
 static LINK_IMPAIR: std::sync::OnceLock<Impairment> = std::sync::OnceLock::new();
 /// The relay of the latest one connection made with it (for the viewer's report).
 static LINK_RELAY: Mutex<Option<Arc<LossRelay>>> = Mutex::new(None);
@@ -498,16 +498,9 @@ pub fn dark_all(webrtc: &gst::Element) {
     });
 }
 
-/// Tests only: drops `pct` % of the RTP packets `webrtc` sends, at its socket (after RED and
-/// encryption, as a lossy network would; RTCP, STUN and DTLS pass). For a connection without the
-/// test relay (voice: STREAMER_DEBUG_VOICE_SEND_LOSS).
-pub fn drop_sent(webrtc: &gst::Element, pct: f64) {
-    drop_sent_of(webrtc, pct, None)
-}
-
-/// `drop_sent`, only for RTP of the payload types `only` (the voice's on the pair's one
-/// connection, where the stream and the chat go too).
-pub fn drop_sent_of(webrtc: &gst::Element, pct: f64, only: Option<&'static [u8]>) {
+/// Tests only: drops `pct` % of the RTP packets of the payload types `only` that `webrtc` sends,
+/// at its socket (after RED and encryption, as a lossy network would; RTCP, STUN and DTLS pass).
+pub fn drop_sent_of(webrtc: &gst::Element, pct: f64, only: &'static [u8]) {
     use gst::prelude::*;
     let Some(bin) = webrtc.downcast_ref::<gst::Bin>() else { return };
     bin.connect_deep_element_added(move |_, _, e| {
@@ -528,7 +521,7 @@ pub fn drop_sent_of(webrtc: &gst::Element, pct: f64, only: Option<&'static [u8]>
         });
         let drop_one = move |b: &gst::BufferRef| -> bool {
             let Ok(m) = b.map_readable() else { return false };
-            if !is_rtp(&m) || only.is_some_and(|o| !o.contains(&(m[1] & 0x7f))) {
+            if !is_rtp(&m) || !only.contains(&(m[1] & 0x7f)) {
                 return false;
             }
             let mut x = rng.load(Ordering::Relaxed);

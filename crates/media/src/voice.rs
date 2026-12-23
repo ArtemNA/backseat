@@ -1,20 +1,18 @@
 //! Voice chat in a room: everyone in voice talks with everyone else in voice, each pair over
-//! its own WebRTC connection (a mesh: rooms are small, ~32 kbit/s per pair). One member's bad
+//! its one connection (`crate::link`; a mesh: rooms are small, ~32 kbit/s per pair). One member's bad
 //! link stays on its own pairs: its send queue drops, and the mixer does not wait for it.
 //!
 //! microphone -> webrtcdsp (echo, noise, gain) -> volume (mute) -> opusenc -> tee
-//!     tee -> leaky queue -> rtpopuspay -> webrtcbin (one per peer)
-//! webrtcbin -> depay -> opusdec -> volume (per peer) -> audiomixer
+//!     tee -> leaky queue -> rtpopuspay -> the pair's connection (one per peer)
+//! the pair's connection -> depay -> opusdec -> volume (per peer) -> audiomixer
 //!     audiomixer -> webrtcechoprobe (what the speakers play, for the echo canceller)
 //!                -> volume (deafen) -> speakers
 //!
 //! The speakers are played by this process, and the stream's system-sound capture leaves
 //! out our own process tree (host.rs), so the voices never go into a stream.
 
-use crate::config::IceConfig;
 use crate::signal::Outbox;
 use gst::prelude::*;
-use gst_webrtc::{WebRTCSDPType, WebRTCSessionDescription};
 use protocol::PeerId;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,7 +25,6 @@ const RATE: i32 = 48_000;
 
 #[derive(Clone, Debug)]
 pub struct VoiceConfig {
-    pub ice: IceConfig,
     /// Opus bitrate.
     pub kbit: u32,
     /// Receive jitter buffer, ms.
@@ -45,7 +42,7 @@ pub struct VoiceConfig {
 
 impl Default for VoiceConfig {
     fn default() -> Self {
-        Self { ice: IceConfig::default(), kbit: 32, latency_ms: 60, test_tone: None, silent: false, mic: None, dsp: DspConfig::default() }
+        Self { kbit: 32, latency_ms: 60, test_tone: None, silent: false, mic: None, dsp: DspConfig::default() }
     }
 }
 
@@ -158,7 +155,7 @@ impl Level {
     }
 
     /// dBFS of the last 100 ms of sound (-100: nothing, or nothing for 600 ms). 600, not 300: a
-    /// voice on its own connection can reach the mixer in clumps, ~290 ms with nothing between
+    /// voice can reach the mixer in clumps, ~290 ms with nothing between
     /// (see the stamping in `receive`), and read as silence at 300 (2026-12-03). Muted or gated
     /// sound still comes (silent pieces), so a speaker still goes quiet at once.
     pub fn db(&self) -> f64 {
@@ -192,25 +189,9 @@ impl Level {
 }
 
 struct Peer {
-    /// Its own connection; None over the pair's one connection (`linked`).
-    webrtc: Option<gst::Element>,
-    /// The pair's one connection carries it (0.4, `crate::link`), and what takes its sound.
-    linked: Option<(Arc<crate::link::Peer>, Arc<VoiceIn>)>,
-    /// The connection is (or was) up.
-    up: Arc<AtomicBool>,
-    /// The connection is up right now (`ice::live`), for the UI.
-    live: Arc<AtomicBool>,
-    /// We made the offer (and start the connection over when it fails).
-    offerer: bool,
-    /// Its failure is being (or was) handled: punched or started over once, whether its own
-    /// failure or the other side's punch came first.
-    handled: Arc<AtomicBool>,
-    /// A failure told while an early punch held `handled` (its `was_up`): handled when that
-    /// punch ends without a hole.
-    missed: Arc<Mutex<Option<bool>>>,
-    /// The punched hole this connection uses, if any (its address is told to ICE once the
-    /// other side's description is in).
-    hole: Option<crate::punch::Pinned>,
+    /// The pair's one connection, which carries it (`crate::link`), and what takes its sound there.
+    pair: Arc<crate::link::Peer>,
+    vin: Arc<VoiceIn>,
     /// Send side: queue and payloader, and the tee pad feeding them.
     send: Vec<gst::Element>,
     tee_pad: gst::Pad,
@@ -294,7 +275,7 @@ pub const JOIN: &str = "join";
 pub enum Link {
     /// Being made (or made again after it broke).
     Connecting,
-    /// The direct connection failed; a hole in the NAT is being punched.
+    /// Not up; a hole in the NAT is being punched for it.
     Punching,
     /// Up, the usual way.
     Direct,
@@ -305,10 +286,6 @@ pub enum Link {
 pub struct Voice {
     /// Wi-Fi's low-latency mode while in voice (`platform::WifiGuard`).
     _wifi: crate::platform::WifiGuard,
-    /// Punches a hole when a peer's direct connection fails, and the holes got so far
-    /// (`crate::punch`).
-    puncher: Mutex<Option<Arc<crate::punch::Puncher>>>,
-    pinned: Arc<Mutex<HashMap<PeerId, (crate::punch::Pinned, Instant)>>>,
     /// The process's shared output pipeline: the voice lives inside it (one clock, the
     /// peers' sound straight into its mixer, the echo probe next to the canceller).
     pipeline: gst::Pipeline,
@@ -351,8 +328,6 @@ pub struct Voice {
     out_ms: std::sync::atomic::AtomicU64,
     /// Voice activity threshold (`Gate`): below it for a while, silence goes out.
     gate: Arc<Gate>,
-    /// This voice itself, for the threads that reconnect a peer.
-    me: Mutex<std::sync::Weak<Voice>>,
     /// Told when the microphone fails (unplugged, taken away).
     on_mic_error: Arc<Mutex<Option<Box<dyn Fn(String) + Send + Sync>>>>,
 }
@@ -461,7 +436,7 @@ impl Drop for Adding<'_> {
 impl Voice {
     /// Before building `id`'s connection: checked and claimed under the `peers` lock, then
     /// built without it, so the UI's readers do not wait for
-    /// webrtcbin to be made and started. A second add of the same id meanwhile waits for the
+    /// it to be made and started. A second add of the same id meanwhile waits for the
     /// first and then looks again (as it waited for the lock before): it finds the peer, or
     /// builds it itself if the first one failed.
     fn claim(&self, id: PeerId) -> Claim<'_> {
@@ -772,8 +747,7 @@ impl Voice {
                 f(e);
             }
         })));
-        let v = Arc::new(Self { _wifi: crate::platform::WifiGuard::hold(), puncher: Mutex::default(), pinned: Arc::default(), pipeline, mixer, mic_pipe, mic: send.to_vec(), mute, tee, room_stop, cfg, peers: Mutex::default(), adding: Mutex::default(), added: std::sync::Condvar::new(), mic_level, raw_level, stopped: AtomicBool::new(false), deafened: Arc::default(), mic_muted: AtomicBool::new(false), transmit: AtomicBool::new(true), volumes: Arc::default(), muted_peers: Arc::default(), lat: Mutex::default(), mic_ms, mic_mean: Mutex::default(), out_ms: Default::default(), gate, me: Mutex::default(), on_mic_error });
-        *v.me.lock().unwrap() = Arc::downgrade(&v);
+        let v = Arc::new(Self { _wifi: crate::platform::WifiGuard::hold(), pipeline, mixer, mic_pipe, mic: send.to_vec(), mute, tee, room_stop, cfg, peers: Mutex::default(), adding: Mutex::default(), added: std::sync::Condvar::new(), mic_level, raw_level, stopped: AtomicBool::new(false), deafened: Arc::default(), mic_muted: AtomicBool::new(false), transmit: AtomicBool::new(true), volumes: Arc::default(), muted_peers: Arc::default(), lat: Mutex::default(), mic_ms, mic_mean: Mutex::default(), out_ms: Default::default(), gate, on_mic_error });
         let me = Arc::downgrade(&v);
         let _ = std::thread::Builder::new().name("voice-latency".into()).spawn(move || loop {
             std::thread::sleep(LAT_EVERY);
@@ -786,262 +760,9 @@ impl Voice {
         Ok(v)
     }
 
-    /// Who punches holes for this voice (the session's). When a peer starts punching first
-    /// (its connection failed before ours noticed), ours joins in at once.
-    pub fn set_puncher(&self, p: Arc<crate::punch::Puncher>) {
-        let me = self.me.lock().unwrap().clone();
-        p.on_info("voice", move |id, _| {
-            let Some(v) = me.upgrade() else { return };
-            v.wait_added(id);
-            let found = v.peers.lock().unwrap().get(&id).filter(|p| !p.up.load(Ordering::SeqCst)).and_then(|p| Some((p.webrtc.clone()?, p.offerer)));
-            if let Some((w, offerer)) = found {
-                eprintln!("voice: {id} started punching; joining in");
-                v.failed(id, w, offerer, false);
-            }
-        });
-        *self.puncher.lock().unwrap() = Some(p);
-    }
-
-    /// Whether `w` is still the connection with `id` (not removed or replaced meanwhile).
-    fn current(&self, id: PeerId, w: &gst::Element) -> bool {
-        self.peers.lock().unwrap().get(&id).is_some_and(|p| p.webrtc.as_ref() == Some(w))
-    }
-
-    /// The connection `w` with `id` failed (`was_up`: it had worked). A connection that never
-    /// came up: both sides punch a hole (`crate::punch`) and keep it for this peer; then the
-    /// offering side starts the connection over (the other one follows its "hi") on that
-    /// hole, or as before when punching did not work. One that worked and broke (a network
-    /// blip) is started over at once as before. On a thread of its own (not the element's
-    /// streaming thread); nothing is done for a connection replaced meanwhile, before or after
-    /// the punch. STREAMER_DEBUG_PUNCH_OFF: no punching.
-    fn failed(self: &Arc<Self>, id: PeerId, w: gst::Element, offerer: bool, was_up: bool) {
-        self.punch_for(id, w, offerer, was_up, false);
-    }
-
-    /// The failure handling of `failed`, or (`early`) a punch at the start of a connection,
-    /// beside the direct try, when the NAT kinds say so (`Puncher::punch_early`); when they
-    /// do not, the connection is left to its direct try (its failure is handled later).
-    fn punch_for(self: &Arc<Self>, id: PeerId, w: gst::Element, offerer: bool, was_up: bool, early: bool) {
-        let me = Arc::downgrade(self);
-        std::thread::spawn(move || {
-            let Some(v) = me.upgrade() else { return };
-            // This connection, once: a second call (its own failure after the other side's
-            // punch, or the other way round) leaves it to the first.
-            v.wait_added(id);
-            let found = v.peers.lock().unwrap().get(&id).filter(|p| p.webrtc.as_ref() == Some(&w)).map(|p| (p.handled.clone(), p.missed.clone()));
-            let Some((handled, missed)) = found else { return };
-            {
-                // Under the `missed` lock, as the early punch gives the claim back: a failure
-                // noted here is always seen there.
-                let mut m = missed.lock().unwrap();
-                if handled.swap(true, Ordering::SeqCst) {
-                    if !early {
-                        *m = Some(was_up);
-                    }
-                    return;
-                }
-            }
-            let puncher = v.puncher.lock().unwrap().clone();
-            let punch = puncher.filter(|_| !was_up && std::env::var_os("STREAMER_DEBUG_PUNCH_OFF").is_none());
-            drop(v);
-            let mut started = Instant::now();
-            let hole = if early {
-                match punch.as_ref().map(|p| p.punch_early(id, "voice")) {
-                    Some(Ok(Some(hole))) => Some(hole),
-                    // Not needed (or no puncher, or one running): the direct try goes on; a
-                    // failure of it told meanwhile is handled now.
-                    _ => {
-                        let failed = {
-                            let mut m = missed.lock().unwrap();
-                            handled.store(false, Ordering::SeqCst);
-                            m.take()
-                        };
-                        let failed = failed.filter(|_| !crate::punch::missed_off());
-                        if let (Some(was_up), Some(v)) = (failed, me.upgrade()) {
-                            v.punch_for(id, w, offerer, was_up, false);
-                        }
-                        return;
-                    }
-                }
-            } else {
-                loop {
-                match punch.as_ref().map(|p| p.punch(id, "voice")) {
-                    // One punch at a time with a peer: one is running for a connection before
-                    // this one (it replaced that one meanwhile). Wait for it to end, then punch
-                    // for this one; still running after that, start over without a hole.
-                    Some(Err(crate::punch::Busy)) => {
-                        let p = punch.as_ref().unwrap();
-                        let t = Instant::now();
-                        while p.busy(id, "voice") && t.elapsed() < Duration::from_secs(40) {
-                            std::thread::sleep(Duration::from_millis(200));
-                        }
-                        if !me.upgrade().is_some_and(|v| v.current(id, &w)) {
-                            return;
-                        }
-                        if p.busy(id, "voice") {
-                            break None;
-                        }
-                        started = Instant::now();
-                    }
-                    Some(Ok(hole)) => break hole,
-                    None => break None,
-                }
-            }
-            };
-            let Some(v) = me.upgrade() else { return };
-            if !v.current(id, &w) {
-                eprintln!("voice: the connection with {id} changed while punching; leaving it");
-                return;
-            }
-            match hole {
-                Some(hole) => {
-                    {
-                        let mut pinned = v.pinned.lock().unwrap();
-                        pinned.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(15));
-                        pinned.insert(id, (hole, Instant::now()));
-                    }
-                    // The other side rebuilds when our "hi" comes: only once its hole is kept
-                    // too (it says "done"), or it would start on a random port.
-                    let p = punch.as_ref().unwrap();
-                    if offerer {
-                        drop(v);
-                        // An early one: in short steps, not past a failure noted meanwhile (the
-                        // other side's punch after its failure: it has no hole).
-                        let done = if early {
-                            let t = Instant::now();
-                            loop {
-                                if p.wait_done(id, "voice", started, Duration::from_millis(200)) {
-                                    break true;
-                                }
-                                if p.failure_info_since(id, "voice", started) || t.elapsed() >= Duration::from_secs(8) {
-                                    break false;
-                                }
-                            }
-                        } else {
-                            p.wait_done(id, "voice", started, Duration::from_secs(8))
-                        };
-                        if !done {
-                            if early {
-                                // The other side got no hole of its own: no new connection on
-                                // ours (it would not come up), the direct try goes on; give the
-                                // claim (and the hole) back and handle a failure noted meanwhile.
-                                eprintln!("voice: {id} got no hole of its own; going on without ours");
-                                let failed = {
-                                    let mut m = missed.lock().unwrap();
-                                    handled.store(false, Ordering::SeqCst);
-                                    m.take()
-                                };
-                                if let Some(v) = me.upgrade() {
-                                    v.pinned.lock().unwrap().remove(&id);
-                                    if let Some(was_up) = failed.filter(|_| !crate::punch::missed_off()) {
-                                        v.punch_for(id, w, offerer, was_up, false);
-                                    }
-                                }
-                                return;
-                            }
-                            eprintln!("voice: {id} did not say its hole is ready; starting over anyway");
-                        }
-                    } else {
-                        p.send_done(id, "voice");
-                        // An early hole: the offerer, with its own, starts over at once (its
-                        // "hi" replaces this connection). One that does not came out without
-                        // a hole: give the claim back (and the hole up) after a while, or at
-                        // once when a failure is noted (its punch after the failure waits for
-                        // ours only a few seconds), and handle it.
-                        if early {
-                            drop(v);
-                            let waiting = || me.upgrade().is_some_and(|v| v.current(id, &w));
-                            let t = Instant::now();
-                            while waiting() && !p.failure_info_since(id, "voice", started) && t.elapsed() < Duration::from_secs(10) {
-                                std::thread::sleep(Duration::from_millis(200));
-                            }
-                            if waiting() {
-                                eprintln!("voice: {id} did not start over on its hole; going on without ours");
-                                let failed = {
-                                    let mut m = missed.lock().unwrap();
-                                    handled.store(false, Ordering::SeqCst);
-                                    m.take()
-                                };
-                                if let Some(v) = me.upgrade() {
-                                    v.pinned.lock().unwrap().remove(&id);
-                                    if let Some(was_up) = failed.filter(|_| !crate::punch::missed_off()) {
-                                        v.punch_for(id, w, offerer, was_up, false);
-                                    }
-                                }
-                            }
-                        }
-                        return;
-                    }
-                }
-                None => {
-                    v.pinned.lock().unwrap().remove(&id);
-                    drop(v);
-                    std::thread::sleep(Duration::from_secs(1));
-                }
-            }
-            // Not one that never came up and is up now (late candidates while punching): it
-            // works, keep it, and a later failure of it is handled again (`ice::watch` tells it
-            // once more). One that broke is started over as before.
-            if offerer {
-                if !was_up {
-                    handled.store(false, Ordering::SeqCst);
-                    use gst_webrtc::WebRTCICEConnectionState as State;
-                    let state = w.property::<State>("ice-connection-state");
-                    if matches!(state, State::Connected | State::Completed) {
-                        eprintln!("voice: the connection with {id} came up meanwhile; keeping it");
-                        return;
-                    }
-                    // A failure told after the reset (it came up and broke meanwhile) has its
-                    // own handler now: one start over, not two.
-                    if handled.swap(true, Ordering::SeqCst) {
-                        return;
-                    }
-                }
-                if let Some(v) = me.upgrade() {
-                    if v.current(id, &w) {
-                        v.reconnect(id);
-                    }
-                }
-            }
-        });
-    }
-
-    /// This peer's ICE settings: ours, with its punched hole if there is one (taken: a hole
-    /// is used once; a later connection that fails punches a new one).
-    fn ice_for(&self, id: PeerId) -> crate::config::IceConfig {
-        let mut ice = self.cfg.ice.clone();
-        // A hole is good for a moment only (the NAT drops it if nothing uses it): one left
-        // from a punch whose connection never came (the other side went on without it) is
-        // not taken later.
-        ice.pinned = self.pinned.lock().unwrap().remove(&id).filter(|(_, at)| at.elapsed() < Duration::from_secs(15)).map(|(p, _)| p);
-        ice
-    }
-
     /// `f` is told the microphone's error (it was unplugged or another program took it).
     pub fn on_mic_error(&self, f: impl Fn(String) + Send + Sync + 'static) {
         *self.on_mic_error.lock().unwrap() = Some(Box::new(f));
-    }
-
-    /// The connection with `id` failed (ICE failed or never connected): the offering side
-    /// starts it over and asks the other to do the same ("hi" "join"). Once per failure;
-    /// the new connection is watched again.
-    fn reconnect(&self, id: PeerId) {
-        if self.stopped.load(Ordering::SeqCst) {
-            return;
-        }
-        let Some(link) = self.peers.lock().unwrap().get(&id).map(|p| p.link.clone()) else { return };
-        eprintln!("voice: the connection with {id} failed, starting it over");
-        self.remove_peer(id);
-        link.send("hi", JOIN);
-        if let Err(e) = self.add_peer(id, link, true) {
-            eprintln!("voice: reconnecting with {id}: {e}");
-        }
-    }
-
-    /// A TURN server of the voice's own: the one connection has none, so the voice keeps
-    /// its own connections.
-    pub fn has_turn(&self) -> bool {
-        self.cfg.ice.turn.is_some()
     }
 
     pub fn has(&self, id: PeerId) -> bool {
@@ -1053,11 +774,13 @@ impl Voice {
         self.peers.lock().unwrap().keys().copied().collect()
     }
 
-    /// Opens a connection to `id`. The side with the lower id offers.
-    pub fn add_peer(&self, id: PeerId, link: Arc<dyn Outbox>, offerer: bool) -> Result<(), String> {
-        // Claimed, not held, while the connection is made: the session may ask for the same
-        // peer from two threads at once (our join meeting their "hi"), and the second one must
-        // find it (`claim`); the UI's readers meanwhile do not wait.
+    /// Voice with `id` over the pair's one connection (`pair`, `crate::link`): our sound goes to
+    /// its voice way in, theirs comes from it into the mixer. Nothing to negotiate, punch or
+    /// start over here: the one connection does that. `link`: messages to them.
+    pub fn add_peer(&self, id: PeerId, link: Arc<dyn Outbox>, pair: Arc<crate::link::Peer>) -> Result<(), String> {
+        // Claimed, not held, while the chain is made: the session may ask for the same peer from
+        // two threads at once, and the second one must find it (`claim`); the UI's readers
+        // meanwhile do not wait.
         let _adding = match self.claim(id) {
             Claim::Skip => return Ok(()),
             Claim::Free(a) => a,
@@ -1065,132 +788,34 @@ impl Voice {
         if let Some(d) = add_slow() {
             std::thread::sleep(d);
         }
-        let webrtc = gst::ElementFactory::make("webrtcbin").name(format!("voice-{id}")).build().map_err(|e| e.to_string())?;
-        crate::netsim::dark_all(&webrtc);
-        webrtc.set_property_from_str("bundle-policy", "max-bundle");
-        webrtc.set_property("latency", self.cfg.latency_ms);
-        crate::fec::copies(&webrtc);
-        // Tests only: STREAMER_DEBUG_VOICE_SEND_LOSS=<pct>: that share of what we send is lost.
-        if let Some(pct) = std::env::var("STREAMER_DEBUG_VOICE_SEND_LOSS").ok().and_then(|v| v.parse::<f64>().ok()) {
-            crate::netsim::drop_sent(&webrtc, pct);
-        }
-        // The jitter buffers kept rtpbin's own 200 ms whatever webrtcbin was told, and in the
-        // shared output that latency is everyone's: a watched stream's sound came 170 ms later
-        // while anyone was in voice (output latency 210 ms against 40). Set on each one.
-        crate::diag::watch_jitterbuffers(&webrtc, format!("voice {id}"));
-        crate::diag::watch_sockets(&webrtc, format!("voice {id}"), 48_000);
-        if let Some(rtpbin) = webrtc.downcast_ref::<gst::Bin>().and_then(|b| b.by_name("rtpbin")) {
-            let ms = self.cfg.latency_ms;
-            rtpbin.connect("new-jitterbuffer", false, move |v| {
-                if let Ok(jb) = v[1].get::<gst::Element>() {
-                    if let Some(p) = jb.static_pad("src") {
-                        crate::platform::pro_audio_pad(&p, "voice jitter buffer");
-                    }
-                    jb.set_property("latency", ms);
-                }
-                None
-            });
-        }
-        let ice = self.ice_for(id);
-        if let Some(p) = ice.pinned {
-            eprintln!("voice: connecting with {id} through a punched hole (local port {})", p.port);
-        }
-        crate::ice::configure(&webrtc, &ice);
-        // A failed connection: see `failed` (punching, starting over).
-        let me = self.me.lock().unwrap().clone();
-        let this = webrtc.downgrade();
-        let live = crate::ice::live(&webrtc);
-        let up = crate::ice::watch(&webrtc, format!("voice {id}"), self.cfg.ice.turn.is_some(), move |was_up| {
-            // On a thread of its own: this runs on webrtcbin's, and the voice taken here may
-            // be the last reference (stopping it there would wait on that very thread).
-            let (me, this) = (me.clone(), this.clone());
-            std::thread::spawn(move || {
-                if let (Some(v), Some(w)) = (me.upgrade(), this.upgrade()) {
-                    v.failed(id, w, offerer, was_up);
-                }
-            });
-        });
-        let l = link.clone();
-        // Tests only: STREAMER_DEBUG_ICE_NO_CANDIDATES: our candidates are not sent, so a
-        // connection without a punched hole fails (two processes on one machine would
-        // otherwise always connect directly).
-        let send_candidates = std::env::var_os("STREAMER_DEBUG_ICE_NO_CANDIDATES").is_none();
-        webrtc.connect("on-ice-candidate", false, move |v| {
-            let mline = v[1].get::<u32>().unwrap();
-            let cand = v[2].get::<String>().unwrap();
-            if send_candidates {
-                l.send("ice", &format!("{mline} {cand}"));
-            }
-            None
-        });
-        if offerer {
-            let (offered, l) = (Arc::new(AtomicBool::new(false)), link.clone());
-            webrtc.connect("on-negotiation-needed", false, move |v| {
-                if offered.swap(true, Ordering::SeqCst) {
-                    return None;
-                }
-                let w = v[0].get::<gst::Element>().unwrap();
-                let (w2, l) = (w.clone(), l.clone());
-                let promise = gst::Promise::with_change_func(move |reply| {
-                    let Ok(Some(reply)) = reply else { return };
-                    let Ok(offer) = reply.get::<WebRTCSessionDescription>("offer") else { return };
-                    w2.emit_by_name::<()>("set-local-description", &[&offer, &None::<gst::Promise>]);
-                    l.send("offer", &crate::ice::sdp_out(offer.sdp().as_text().unwrap()));
-                });
-                w.emit_by_name::<()>("create-offer", &[&None::<gst::Structure>, &promise]);
-                None
-            });
-        }
         let level = Arc::new(Level::default());
         let recv: Arc<Mutex<Option<(Vec<gst::Element>, gst::Pad)>>> = Arc::default();
-        let (pw, mixer, r, lv, vols, deaf, muted) = (self.pipeline.downgrade(), self.mixer.clone(), recv.clone(), level.clone(), self.volumes.clone(), self.deafened.clone(), self.muted_peers.clone());
-        webrtc.connect_pad_added(move |_, pad| {
-            if pad.direction() != gst::PadDirection::Src {
-                return;
-            }
-            let Some(p) = pw.upgrade() else { return };
-            let playing = r.lock().unwrap().as_ref().map(|(chain, _)| chain[0].clone());
-            if let Some(depay) = playing.as_ref() {
-                second_stream(&p, depay, pad, id);
-                return;
-            }
-            let volume = vols.lock().unwrap().get(&id).copied().unwrap_or(1.0);
-            let off = deaf.load(Ordering::SeqCst) || muted.lock().unwrap().contains(&id);
-            let names = if playing.is_some() { id ^ (1 << 63) } else { id };
-            match receive(&p, &mixer, pad, names, &lv, volume, off) {
-                Ok(_) if playing.is_some() => {}
-                Ok(chain) => *r.lock().unwrap() = Some(chain),
-                Err(e) => eprintln!("voice: cannot play {id}: {e}"),
-            }
+        let vin = Arc::new(VoiceIn {
+            id,
+            pipeline: self.pipeline.downgrade(),
+            mixer: self.mixer.clone(),
+            level: level.clone(),
+            volumes: self.volumes.clone(),
+            deafened: self.deafened.clone(),
+            muted: self.muted_peers.clone(),
+            latency_ms: self.cfg.latency_ms,
+            src: Mutex::default(),
+            closed: AtomicBool::new(false),
+            recv: recv.clone(),
+            times: Mutex::default(),
         });
-
+        pair.set_receiver(crate::link::Route::Voice, vin.clone() as Arc<dyn crate::link::Receiver>);
         let (queue, pay, hold_q) = send_chain()?;
-        self.pipeline.add_many([&webrtc, &queue, &pay]).map_err(|e| e.to_string())?;
-        match &hold_q {
-            Some(h) => {
-                self.pipeline.add(h).map_err(|e| e.to_string())?;
-                gst::Element::link_many([&queue, &pay, h, &webrtc]).map_err(|e| e.to_string())?;
-                h.sync_state_with_parent().map_err(|e| e.to_string())?;
-            }
-            None => gst::Element::link_many([&queue, &pay, &webrtc]).map_err(|e| e.to_string())?,
-        }
-        // The format up front: webrtcbin offers only once it knows what the pad carries, and
-        // waiting for the first sound lost the offer now and then (a microphone that is slow
-        // to open, the echo bot's delay): the two sides never connected.
-        let rtp_caps = gst::Caps::builder("application/x-rtp")
-            .field("media", "audio")
-            .field("encoding-name", "OPUS")
-            .field("clock-rate", 48000i32)
-            .field("payload", VOICE_PT as i32)
-            .build();
-        let into_webrtc = hold_q.as_ref().and_then(|h| h.static_pad("src")).or_else(|| pay.static_pad("src"));
-        if let Some(t) = into_webrtc.and_then(|p| p.peer()).and_then(|p| p.property::<Option<gst_webrtc::WebRTCRTPTransceiver>>("transceiver")) {
-            t.set_property("codec-preferences", &rtp_caps);
-            // Each packet with a copy of the one before (`crate::fec`), offering or answering;
-            // its timestamps made even for that (`fec::voice_timestamps`).
-            crate::fec::sound(&t);
-        }
-        for e in [&webrtc, &pay, &queue] {
+        let sink = crate::host::link_sink(&pair, crate::link::Route::Voice, id);
+        let mut send = vec![queue.clone(), pay.clone()];
+        send.extend(hold_q.clone());
+        send.push(sink.clone());
+        self.pipeline.add_many(&send).map_err(|e| e.to_string())?;
+        let mut chain = vec![&queue, &pay];
+        chain.extend(hold_q.as_ref());
+        chain.push(&sink);
+        gst::Element::link_many(chain).map_err(|e| e.to_string())?;
+        for e in &send {
             e.sync_state_with_parent().map_err(|e| e.to_string())?;
         }
         crate::diag::watch_send(&pay, format!("voice to {id}"));
@@ -1215,97 +840,15 @@ impl Voice {
         if std::env::var_os("STREAMER_DEBUG_VOICE_NO_SEND").is_none() {
             tee_pad.link(&queue.static_pad("sink").unwrap()).map_err(|e| format!("voice {id}: {e:?}"))?;
         }
-        let early = ice.pinned.is_none().then(|| webrtc.clone());
         // A voice stopped meanwhile waits for this build (`stop`) and then removes it.
-        let mut peers = self.peers.lock().unwrap();
-        peers.insert(id, Peer { webrtc: Some(webrtc), linked: None, up, live, offerer, handled: Arc::default(), missed: Arc::default(), hole: ice.pinned, send: vec![queue, pay], tee_pad, recv, level, link, send_ms });
-        // A connection made again starts with no delay parts of the last one.
-        self.lat.lock().unwrap().remove(&id);
-        eprintln!("voice: connecting with {id} ({})", if offerer { "offering" } else { "answering" });
-        // Not on a punched hole: punch at once beside the direct try, if the NAT kinds say so.
-        if let (Some(w), Some(v)) = (early, self.me.lock().unwrap().upgrade()) {
-            v.punch_for(id, w, offerer, false, true);
-        }
-        Ok(())
-    }
-
-    /// Voice with `id` over the pair's one connection (`peer`, `crate::link`): our sound goes
-    /// to its voice way in, theirs comes from it into the mixer as from a connection of its
-    /// own. Nothing to negotiate, punch or start over here: the one connection does that.
-    pub fn add_peer_linked(&self, id: PeerId, link: Arc<dyn Outbox>, peer: Arc<crate::link::Peer>, offerer: bool) -> Result<(), String> {
-        // Claimed, not held, while the chain is made (as `add_peer`).
-        let _adding = match self.claim(id) {
-            Claim::Skip => return Ok(()),
-            Claim::Free(a) => a,
-        };
-        if let Some(d) = add_slow() {
-            std::thread::sleep(d);
-        }
-        let level = Arc::new(Level::default());
-        let recv: Arc<Mutex<Option<(Vec<gst::Element>, gst::Pad)>>> = Arc::default();
-        let vin = Arc::new(VoiceIn {
-            id,
-            pipeline: self.pipeline.downgrade(),
-            mixer: self.mixer.clone(),
-            level: level.clone(),
-            volumes: self.volumes.clone(),
-            deafened: self.deafened.clone(),
-            muted: self.muted_peers.clone(),
-            latency_ms: self.cfg.latency_ms,
-            src: Mutex::default(),
-            closed: AtomicBool::new(false),
-            recv: recv.clone(),
-            times: Mutex::default(),
-        });
-        peer.set_receiver(crate::link::Route::Voice, vin.clone() as Arc<dyn crate::link::Receiver>);
-        let (queue, pay, hold_q) = send_chain()?;
-        let sink = crate::host::link_sink(&peer, crate::link::Route::Voice, id);
-        let mut send = vec![queue.clone(), pay.clone()];
-        send.extend(hold_q.clone());
-        send.push(sink.clone());
-        self.pipeline.add_many(&send).map_err(|e| e.to_string())?;
-        let mut chain = vec![&queue, &pay];
-        chain.extend(hold_q.as_ref());
-        chain.push(&sink);
-        gst::Element::link_many(chain).map_err(|e| e.to_string())?;
-        for e in &send {
-            e.sync_state_with_parent().map_err(|e| e.to_string())?;
-        }
-        crate::diag::watch_send(&pay, format!("voice to {id}"));
-        let send_ms: Arc<Mutex<(f64, u32)>> = Arc::default();
-        {
-            let (sm, el) = (send_ms.clone(), pay.downgrade());
-            pay.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-                if let (Some(now), Some(pts)) = (el.upgrade().and_then(|e| e.current_running_time()), info.buffer().and_then(|b| b.pts())) {
-                    let ms = (now.nseconds() as f64 - pts.nseconds() as f64) / 1e6;
-                    if (0.0..2000.0).contains(&ms) {
-                        let mut s = sm.lock().unwrap();
-                        s.0 += ms;
-                        s.1 += 1;
-                    }
-                }
-                gst::PadProbeReturn::Ok
-            });
-        }
-        let tee_pad = self.tee.request_pad_simple("src_%u").unwrap();
-        if std::env::var_os("STREAMER_DEBUG_VOICE_NO_SEND").is_none() {
-            tee_pad.link(&queue.static_pad("sink").unwrap()).map_err(|e| format!("voice {id}: {e:?}"))?;
-        }
-        let up = Arc::new(AtomicBool::new(true));
-        let mut peers = self.peers.lock().unwrap();
-        peers.insert(id, Peer { webrtc: None, linked: Some((peer, vin)), up: up.clone(), live: up, offerer, handled: Arc::default(), missed: Arc::default(), hole: None, send, tee_pad, recv, level, link, send_ms });
+        self.peers.lock().unwrap().insert(id, Peer { pair, vin, send, tee_pad, recv, level, link, send_ms });
+        // A voice made again starts with no delay parts of the last one.
         self.lat.lock().unwrap().remove(&id);
         eprintln!("voice: {id} over the one connection");
         Ok(())
     }
 
-    /// Whether the voice with `id` goes over the pair's one connection.
-    pub fn is_linked(&self, id: PeerId) -> bool {
-        self.wait_added(id);
-        self.peers.lock().unwrap().get(&id).is_some_and(|p| p.linked.is_some())
-    }
-
-    /// Closes the connection to `id`.
+    /// Ends the voice with `id`.
     pub fn remove_peer(&self, id: PeerId) {
         // One being built is removed once built (as when the build held the lock).
         self.wait_added(id);
@@ -1323,20 +866,12 @@ impl Voice {
             let _ = rx.recv_timeout(Duration::from_millis(500));
         }
         tee.release_request_pad(&p.tee_pad);
-        if let Some(w) = &p.webrtc {
-            let _ = w.set_state(gst::State::Null);
-        }
-        if let Some((peer, vin)) = &p.linked {
-            peer.clear_receiver(&(vin.clone() as Arc<dyn crate::link::Receiver>));
-            // No chain after this; one being built now is waited for (it is in `recv` then).
-            vin.closed.store(true, Ordering::SeqCst);
-            drop(vin.src.lock().unwrap());
-        }
+        p.pair.clear_receiver(&(p.vin.clone() as Arc<dyn crate::link::Receiver>));
+        // No chain after this; one being built now is waited for (it is in `recv` then).
+        p.vin.closed.store(true, Ordering::SeqCst);
+        drop(p.vin.src.lock().unwrap());
         for e in &p.send {
             let _ = e.set_state(gst::State::Null);
-        }
-        if let Some(w) = &p.webrtc {
-            let _ = self.pipeline.remove(w);
         }
         for e in &p.send {
             let _ = self.pipeline.remove(e);
@@ -1354,44 +889,14 @@ impl Voice {
         eprintln!("voice: {id} gone");
     }
 
-    /// One signaling message from `id`: offer, answer, ice.
+    /// One signaling message from `id`: their part of the delay to us (`report_latency`).
     pub fn on_message(&self, id: PeerId, kind: &str, payload: &str) {
-        // Their part of the delay to us (`report_latency`).
         if kind == "lat" {
             if let Ok(ms) = payload.trim().parse::<f64>() {
                 if ms.is_finite() && (0.0..10_000.0).contains(&ms) && self.has(id) {
                     self.lat.lock().unwrap().entry(id).or_default().theirs = Some((ms, Instant::now()));
                 }
             }
-            return;
-        }
-        // Over the one connection there is nothing to negotiate here (the session moves a
-        // peer whose offer comes anyway to a connection of its own first: `is_linked`). An
-        // answer to the offer of a connection still being built waits for it.
-        self.wait_added(id);
-        let Some((Some(webrtc), link, hole)) = self.peers.lock().unwrap().get(&id).map(|p| (p.webrtc.clone(), p.link.clone(), p.hole)) else { return };
-        match kind {
-            "offer" => {
-                let Ok(sdp) = gst_sdp::SDPMessage::parse_buffer(payload.as_bytes()) else { return };
-                webrtc.emit_by_name::<()>("set-remote-description", &[&WebRTCSessionDescription::new(WebRTCSDPType::Offer, sdp), &None::<gst::Promise>]);
-                crate::ice::add_pinned(&webrtc, hole);
-                let w = webrtc.clone();
-                let promise = gst::Promise::with_change_func(move |reply| {
-                    let Ok(Some(reply)) = reply else { return };
-                    let Ok(answer) = reply.get::<WebRTCSessionDescription>("answer") else { return };
-                    w.emit_by_name::<()>("set-local-description", &[&answer, &None::<gst::Promise>]);
-                    link.send("answer", &crate::ice::sdp_out(answer.sdp().as_text().unwrap()));
-                });
-                webrtc.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &promise]);
-            }
-            "answer" => {
-                if let Ok(sdp) = gst_sdp::SDPMessage::parse_buffer(payload.as_bytes()) {
-                    webrtc.emit_by_name::<()>("set-remote-description", &[&WebRTCSessionDescription::new(WebRTCSDPType::Answer, sdp), &None::<gst::Promise>]);
-                    crate::ice::add_pinned(&webrtc, hole);
-                }
-            }
-            "ice" => crate::host::add_ice(&webrtc, payload),
-            _ => {}
         }
     }
 
@@ -1465,7 +970,7 @@ impl Voice {
             .lock()
             .unwrap()
             .iter()
-            .map(|(id, p)| (*id, p.webrtc.clone().or_else(|| p.linked.as_ref().and_then(|(l, _)| l.webrtc())), p.link.clone(), p.send_ms.clone()))
+            .map(|(id, p)| (*id, p.pair.webrtc(), p.link.clone(), p.send_ms.clone()))
             .collect();
         // Capture to the encoder, the mean since the last report (kept when no sound went).
         let mic = std::mem::take(&mut *self.mic_ms.lock().unwrap());
@@ -1578,28 +1083,18 @@ impl Voice {
     /// How the connection with each peer stands, for the UI. STREAMER_DEBUG_LINK_NO_HOLE
     /// (tests only, the spoiled variant): a punched hole is not told.
     pub fn links(&self) -> Vec<(PeerId, Link)> {
-        let puncher = self.puncher.lock().unwrap().clone();
         let no_hole = std::env::var_os("STREAMER_DEBUG_LINK_NO_HOLE").is_some();
-        // From a flag set on ICE state changes, not a property of its webrtcbin: the UI asks
-        // 6-7 times a second, and a property read waits on webrtcbin's lock (a slow or stuck
-        // operation would hold up the whole window).
-        let peers: Vec<(PeerId, bool, bool)> = self
-            .peers
+        // From flags, not a property of its webrtcbin: the UI asks 6-7 times a second, and a
+        // property read waits on webrtcbin's lock (a slow or stuck operation would hold up the
+        // whole window).
+        self.peers
             .lock()
             .unwrap()
             .iter()
-            .map(|(id, p)| match &p.linked {
-                Some((l, _)) => (*id, l.live(), l.on_hole()),
-                None => (*id, p.live.load(Ordering::SeqCst), p.hole.is_some()),
-            })
-            .collect();
-        peers
-            .iter()
-            .map(|(id, up, hole)| {
-                let up = *up;
-                let link = if up {
-                    if *hole && !no_hole { Link::Punched } else { Link::Direct }
-                } else if puncher.as_ref().is_some_and(|x| x.probing(*id, "voice")) {
+            .map(|(id, p)| {
+                let link = if p.pair.live() {
+                    if p.pair.on_hole() && !no_hole { Link::Punched } else { Link::Direct }
+                } else if p.pair.punching() {
                     Link::Punching
                 } else {
                     Link::Connecting
@@ -1627,8 +1122,7 @@ impl Voice {
                 a = self.added.wait(a).unwrap();
             }
         }
-        // Side by side: each waits up to 500 ms for a gap on its tee pad and for its
-        // webrtcbin to stop; one after another that was 0.5 s and more per peer.
+        // Side by side: each waits up to 500 ms for a gap on its tee pad.
         let ids = self.peer_ids();
         if ids.len() > 1 {
             std::thread::scope(|s| {
@@ -1658,10 +1152,8 @@ impl Drop for Voice {
     }
 }
 
-/// Mean square of S16 samples, 0..1.
 /// A peer's sound over the pair's one connection (`crate::link::Receiver`): into the shared
-/// pipeline by an appsrc, timed as its own connection's jitter buffer would (`SoundTimes`),
-/// then on as from that connection (`receive`).
+/// pipeline by an appsrc, timed as a jitter buffer would (`SoundTimes`), then `receive`.
 struct VoiceIn {
     id: PeerId,
     pipeline: gst::glib::WeakRef<gst::Pipeline>,
@@ -1672,7 +1164,7 @@ struct VoiceIn {
     muted: Arc<Mutex<std::collections::HashSet<PeerId>>>,
     latency_ms: u32,
     src: Mutex<Option<gst_app::AppSrc>>,
-    /// Set by `remove_peer` (`close`): no chain is built after.
+    /// Set by `remove_peer`: no chain is built after.
     closed: AtomicBool,
     recv: Arc<Mutex<Option<(Vec<gst::Element>, gst::Pad)>>>,
     times: Mutex<crate::link::SoundTimes>,
@@ -1681,7 +1173,8 @@ struct VoiceIn {
 impl crate::link::Receiver for VoiceIn {
     fn jitterbuffer(&self, _route: crate::link::Route, jb: &gst::Element) {
         crate::platform::pro_audio_pad(&jb.static_pad("src").unwrap(), "voice jitter buffer");
-        // As on a connection of its own (`add_peer`): the voice's wait, not rtpbin's 200 ms.
+        // The voice's wait, not rtpbin's 200 ms: in the shared output that latency is everyone's (a
+        // watched stream's sound came 170 ms later while anyone was in voice).
         jb.set_property("latency", self.latency_ms);
     }
 
@@ -1903,72 +1396,6 @@ impl Drain {
     }
 }
 
-/// A second stream on a voice connection's one audio line (a new SSRC; seen once in 132 runs
-/// with a punch, cause not found). Left unlinked, its pad stops the connection's whole receive
-/// (not-linked: nothing heard until the connection is made anew), so it never is: an Opus one
-/// is played from now on (a sender that went on under another SSRC) and the one before goes
-/// to a fakesink; anything else goes to a fakesink. One stream plays at a time: never the same
-/// voice twice.
-fn second_stream(pipeline: &gst::Pipeline, depay: &gst::Element, pad: &gst::Pad, id: PeerId) {
-    let caps = pad.current_caps();
-    let s = caps.as_ref().and_then(|c| c.structure(0));
-    let ssrc = s.and_then(|s| s.get::<u32>("ssrc").ok());
-    let opus = s.and_then(|s| s.get::<&str>("encoding-name").ok()).is_some_and(|n| n.eq_ignore_ascii_case("OPUS"));
-    let drop_into = |p: &gst::Pad| {
-        let f = gst::ElementFactory::make("fakesink").property("sync", false).property("async", false).build().unwrap();
-        if pipeline.add(&f).is_ok() {
-            let _ = f.sync_state_with_parent();
-            let _ = p.link(&f.static_pad("sink").unwrap());
-        }
-    };
-    let sink = depay.static_pad("sink").unwrap();
-    match (opus, sink.peer()) {
-        (true, Some(old)) => {
-            eprintln!("voice: {id} sends a second stream (ssrc {ssrc:?}); playing it, the one before is dropped");
-            // Each stream has its own thread (its jitter buffer's): the swap is made between
-            // the old one's buffers, and done before this returns (the new pad pushes then).
-            let f = gst::ElementFactory::make("fakesink").property("sync", false).property("async", false).build().unwrap();
-            let _ = pipeline.add(&f);
-            let _ = f.sync_state_with_parent();
-            let (tx, rx) = std::sync::mpsc::channel();
-            let (new, sink2) = (pad.clone(), sink.clone());
-            // Either the probe swaps, or (not run within 500 ms) the new stream is dropped and
-            // the probe, running later, does nothing: never both (both streams ended in
-            // fakesinks, review 2026-12-03).
-            let taken = Arc::new(AtomicBool::new(false));
-            let t = taken.clone();
-            old.add_probe(gst::PadProbeType::IDLE, move |old, _| {
-                if t.swap(true, Ordering::SeqCst) {
-                    return gst::PadProbeReturn::Remove;
-                }
-                let _ = old.unlink(&sink2);
-                let _ = old.link(&f.static_pad("sink").unwrap());
-                let _ = tx.send(new.link(&sink2).is_ok());
-                gst::PadProbeReturn::Remove
-            });
-            let linked = match rx.recv_timeout(Duration::from_millis(500)) {
-                Ok(ok) => ok,
-                // Not run yet: given up. Running now: its answer.
-                Err(_) if !taken.swap(true, Ordering::SeqCst) => false,
-                Err(_) => rx.recv().unwrap_or(false),
-            };
-            if !linked {
-                eprintln!("voice: {id}: cannot play the second stream");
-                drop_into(pad);
-            }
-        }
-        (true, None) => {
-            if pad.link(&sink).is_err() {
-                drop_into(pad);
-            }
-        }
-        (false, _) => {
-            eprintln!("voice: {id} sends a second stream (ssrc {ssrc:?}, not Opus); dropped");
-            drop_into(pad);
-        }
-    }
-}
-
 /// A peer's audio: depay -> decode -> the wait queue -> its volume -> the shared mixer (same
 /// pipeline).
 fn receive(pipeline: &gst::Pipeline, mixer: &gst::Element, pad: &gst::Pad, id: PeerId, level: &Arc<Level>, volume: f64, deaf: bool) -> Result<(Vec<gst::Element>, gst::Pad), String> {
@@ -2184,14 +1611,13 @@ mod tests {
     fn peers_readable_while_a_peer_is_built() {
         use std::sync::Arc;
         use std::time::{Duration, Instant};
-        // Not the machine's Wi-Fi mode (`platform::WifiGuard`), no STUN server, nothing heard.
+        // Not the machine's Wi-Fi mode (`platform::WifiGuard`), nothing heard.
         std::env::set_var("STREAMER_NO_WIFI_STREAMING_MODE", "1");
         if std::env::var_os("STREAMER_DEBUG_VOICE_ADD_SLOW_MS").is_none() {
             std::env::set_var("STREAMER_DEBUG_VOICE_ADD_SLOW_MS", "800");
         }
         crate::init();
         let cfg = super::VoiceConfig {
-            ice: crate::config::IceConfig { stun: None, turn: None, pinned: None },
             test_tone: Some(440.0),
             silent: true,
             dsp: super::DspConfig { echo_cancel: false, deepfilter: false, ..Default::default() },
@@ -2200,7 +1626,7 @@ mod tests {
         let v = super::Voice::new(cfg).unwrap();
         let add = |id: u64| {
             let v = v.clone();
-            std::thread::spawn(move || v.add_peer(id, Arc::new(Quiet), true))
+            std::thread::spawn(move || v.add_peer(id, Arc::new(Quiet), Default::default()))
         };
 
         // Readers during a build.
@@ -2235,7 +1661,7 @@ mod tests {
         fourth.join().unwrap().unwrap();
         eprintln!("stop with two peers (one being built) took {:?}", t.elapsed());
         assert!(v.peer_ids().is_empty(), "{:?}", v.peer_ids());
-        v.add_peer(10, Arc::new(Quiet), true).unwrap();
+        v.add_peer(10, Arc::new(Quiet), Default::default()).unwrap();
         assert!(v.peer_ids().is_empty());
     }
 }

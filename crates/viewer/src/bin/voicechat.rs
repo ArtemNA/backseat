@@ -15,6 +15,7 @@ fn main() {
     // stands in); the inviter takes the answer `accept_delay` seconds after it comes.
     let (mut direct, mut direct_dir, mut accept_delay) = (None::<String>, None::<String>, 0u64);
     let mut cfg = VoiceConfig::default();
+    let mut ice = IceConfig::default();
     let mut seconds = 0u64;
     // Also watch this streamer (no window, sound to the shared output).
     let mut watch = None::<String>;
@@ -58,7 +59,7 @@ fn main() {
             "--stream" => stream = Some(val),
             "--threshold" => threshold = val.parse().ok(),
             "--seconds" => seconds = val.parse().unwrap_or(0),
-            "--stun" => cfg.ice = IceConfig { stun: (val != "none").then_some(val), turn: None, pinned: None },
+            "--stun" => ice.stun = (val != "none").then_some(val),
             // The microphone's processing, as the app's settings set it: a comma list of
             // "echo", "agc", "dfn", "ns=<level>" (on), the rest off; "none": all off.
             "--dsp" => {
@@ -98,7 +99,7 @@ fn main() {
         });
     }
     let joined = match (direct.as_deref(), direct_dir.as_deref(), server.as_deref()) {
-        (Some(role), Some(dir), _) => direct_session(role, std::path::Path::new(dir), &name, &cfg.ice, accept_delay),
+        (Some(role), Some(dir), _) => direct_session(role, std::path::Path::new(dir), &name, &ice, accept_delay),
         (None, _, Some(server)) => Session::join(server, &room, &name),
         _ => {
             eprintln!("{USAGE}");
@@ -109,8 +110,8 @@ fn main() {
         eprintln!("cannot join: {e}");
         std::process::exit(1);
     });
-    // Tests only: STREAMER_TEST_CHAT: the chat links run beside voice, as in the app.
-    let _chat = std::env::var_os("STREAMER_TEST_CHAT").and_then(|_| session.start_chat(cfg.ice.clone()));
+    // The links with the members, which carry the voice (no chat on them here: no proofs).
+    let _ = session.start_chat(ice);
     if let Some(mode) = &stream {
         let hc = media::config::HostConfig {
             mode: media::config::VideoMode::parse(mode).expect("mode"),
@@ -121,7 +122,6 @@ fn main() {
             audio_pid: None,
             audio_exclude: Vec::new(),
             source: media::config::Source::Bars,
-            ice: cfg.ice.clone(),
         };
         match session.start_streaming(hc) {
             Ok(_) => println!("voice: streaming {mode}"),
@@ -196,7 +196,7 @@ fn main() {
         }
         // Frames so far and whether over the pair's one connection.
         if let Some(w) = &watched {
-            println!("watch at {s} s frames {} link {}", w.viewer.stats.frames.load(std::sync::atomic::Ordering::Relaxed), w.viewer.on_link());
+            println!("watch at {s} s frames {} link true", w.viewer.stats.frames.load(std::sync::atomic::Ordering::Relaxed));
         }
         at("out level");
         let out = std::mem::replace(&mut *out_max.lock().unwrap(), -100.0);

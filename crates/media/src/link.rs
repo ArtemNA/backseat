@@ -13,11 +13,6 @@
 //!   the pair's one SRTP encoder ("replay"), and everything in that direction with it;
 //! - the answering side sets each transceiver from the offer to sendrecv before asking for
 //!   its sink pad (`sink_N` binds to m-line N), else webrtcbin refuses the pad.
-//!
-//! Which members have it: "m/v" (`VERSION`) to each member; only 0.4 answers. One that does
-//! not answer in `DECIDE_AFTER` is an older version, and the chat link with it is the old one
-//! (`crate::chat`). STREAMER_DEBUG_NO_UNIFIED: as 0.3.1 (never says it, ignores "m/"): the
-//! spoiled variant for the gate, and a stand-in for an old peer.
 
 use gst::prelude::*;
 use gst_webrtc::{WebRTCRTPTransceiver, WebRTCRTPTransceiverDirection as Dir};
@@ -25,29 +20,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// The version of this connection told to others ("m/v").
-/// What the one connection is, as 0.4 said it: "1".
-pub const VERSION: &str = "1";
-
-static PROOFS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// A tool with no chat (host.exe, viewer.exe: tests only) proves nothing on its links: it says
-/// it is a 0.4 one, whose media goes without proofs.
-pub fn no_proofs() {
-    PROOFS.store(false, Ordering::SeqCst);
-}
-
 /// Our version as told to members ("m/v"): "2" from 0.5 (its media only over a link it proved
-/// itself on: `ChatLinks::strict`), "1" from 0.4 and from tools with no chat.
-pub fn version() -> &'static str {
-    if PROOFS.load(Ordering::SeqCst) {
-        "2"
-    } else {
-        "1"
-    }
-}
-/// A member that has not told its version by then is an older one.
-pub const DECIDE_AFTER: Duration = Duration::from_secs(2);
+/// itself on); 0.4 said "1", and is not talked to.
+pub const VERSION: &str = "2";
 
 pub const VOICE_PT: i32 = 111;
 pub const SOUND_PT: i32 = 110;
@@ -85,11 +60,6 @@ pub fn route_of(pt: i32) -> Option<Route> {
     }
 }
 
-/// No one connection: behave as 0.3.1 (tests).
-pub fn off() -> bool {
-    std::env::var_os("STREAMER_DEBUG_NO_UNIFIED").is_some()
-}
-
 /// The (payload type, its RTX payload type) pairs a description names: "a=fmtp:X apt=Y".
 fn rtx_pairs(sdp: &str) -> Vec<(u32, u32)> {
     sdp.lines()
@@ -120,7 +90,7 @@ fn completed_map(map: Option<&gst::StructureRef>, pairs: &[(u32, u32)]) -> Optio
 /// payload types, but webrtcbin gives its retransmission elements a map with one RED of them
 /// (109, AV1's), while the video's RED encoder sends 101 (H.264's) whatever the format: the
 /// sender kept no video packet to resend and answered no NACK (0 of 144 asked, against 56 of
-/// 56 on a stream's own connection, which has one format). Every loss of the pair's video went
+/// 56 on a connection with one format). Every loss of the pair's video went
 /// unrepaired (a friend's 0.1-0.3%, broken frames until a key frame, 2026-12-11). Here each
 /// retransmission element's map gets every pair the descriptions name. Read off the thread
 /// that set the map: webrtcbin may hold its own lock there, and reading its descriptions takes
@@ -259,8 +229,7 @@ impl Media {
         for (i, (r, src)) in self.srcs.iter().enumerate() {
             let t = webrtc.emit_by_name::<Option<WebRTCRTPTransceiver>>("get-transceiver", &[&(i as i32)]).ok_or_else(|| format!("the offer has no m-line {i} ({r:?})"))?;
             t.set_property("direction", Dir::Sendrecv);
-            // What this side sends gets its FEC as the offering side's does (`accept` alone
-            // sends none: the answering side may be the one streaming).
+            // What this side sends gets its FEC as the offering side's does.
             match r {
                 Route::Video => {
                     t.set_property("do-nack", true);
@@ -329,12 +298,13 @@ pub struct Peer {
     sent: [std::sync::atomic::AtomicBool; 3],
     failed: [std::sync::atomic::AtomicBool; 3],
     /// Where each route's packets come from in our other pipeline (the host's branch): key
-    /// frame requests from the other side go up to it, as they go up from webrtcbin to the
-    /// encoder on a connection of its own.
+    /// frame requests from the other side go up to it.
     senders: Mutex<Vec<(Route, gst::glib::WeakRef<gst::Element>)>>,
     /// The current connection sits on a punched hole.
     hole: std::sync::atomic::AtomicBool,
-    /// The current connection is up right now (`crate::ice::live`): read often (the UI), no
+    /// Whether a hole is being punched for the pair now (`crate::chat` sets it).
+    pub(crate) probing: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
+    /// The current connection is up right now (`crate::ice::ready`): read often (the UI), no
     /// property read of webrtcbin.
     live: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// The current connection's other side proved who it is on it (the chat's link proof,
@@ -444,7 +414,7 @@ impl Peer {
         if !self.live() {
             return false;
         }
-        // Not to someone not proven on this connection (STREAMER_DEBUG_MEDIA_UNPROVEN: as before).
+        // Not to someone not proven on this connection.
         if !self.proven() {
             return false;
         }
@@ -471,9 +441,9 @@ impl Peer {
 
     /// The other side proved who it is on the current connection (the chat's link proof); no
     /// media goes to it or is taken from it before (rounds 4 and 5 of the review, the user's
-    /// call). STREAMER_DEBUG_MEDIA_UNPROVEN: always, as before.
+    /// call), where proofs are asked for (`ChatLinks::require_proof`).
     pub fn proven(&self) -> bool {
-        std::env::var_os("STREAMER_DEBUG_MEDIA_UNPROVEN").is_some() || self.proven.lock().unwrap().as_ref().is_some_and(|p| p.load(Ordering::SeqCst))
+        self.proven.lock().unwrap().as_ref().is_some_and(|p| p.load(Ordering::SeqCst))
     }
 
     /// The current connection is up right now, from a flag (for the UI, read often).
@@ -490,6 +460,11 @@ impl Peer {
     /// The current connection sits on a punched hole.
     pub fn on_hole(&self) -> bool {
         self.hole.load(Ordering::Relaxed)
+    }
+
+    /// A hole is being punched for the pair now.
+    pub fn punching(&self) -> bool {
+        self.probing.get().is_some_and(|f| f())
     }
 
     /// `r` takes what comes on `route` and the routes with it (the stream: video and sound;

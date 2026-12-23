@@ -2743,7 +2743,6 @@ fn live_config(req: &GoLive) -> Result<HostConfig, String> {
         audio_pid: if req.audio == "app" { req.audio_pid } else { None },
         audio_exclude: req.audio_exclude.clone(),
         source,
-        ice: IceConfig::default(),
     })
 }
 
@@ -2913,13 +2912,7 @@ pub fn preview_frame(app: &App) -> Option<(u32, u32, Vec<u8>)> {
 /// A watch's settings: the stream's sound through the shared output only if asked
 /// (`VoiceSettings::stream_echo`).
 fn viewer_config(app: &App) -> ViewerConfig {
-    let mut cfg = ViewerConfig { shared_audio: app.voice_settings.lock().unwrap().stream_echo, ..Default::default() };
-    // Tests only: STREAMER_DEBUG_NET_LOSS=<percent> drops that share of the stream's packets
-    // on the way in (as viewer.exe --debug-loss), for the app's own viewer.
-    if let Some(p) = std::env::var("STREAMER_DEBUG_NET_LOSS").ok().and_then(|v| v.parse::<f64>().ok()) {
-        cfg.impair.loss_pct = p;
-    }
-    cfg
+    ViewerConfig { shared_audio: app.voice_settings.lock().unwrap().stream_echo, ..Default::default() }
 }
 
 /// Watches a streamer in the open room. Blocks: run it off the UI thread (creating the

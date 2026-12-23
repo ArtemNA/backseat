@@ -12,7 +12,7 @@
 //! agent is told the other side's punched address as one more candidate.
 //!
 //! The two sides talk through the server like for everything else ("p/" signals): each sends
-//! "info <kind> <address>" for a slot (e.g. "voice"), then both punch.
+//! "info <kind> <address>" for a slot (`SLOT`), then both punch.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
@@ -44,27 +44,9 @@ const STUN_SERVERS: [&str; 2] = ["stun.l.google.com:19302", "stun.cloudflare.com
 /// The hard side's sockets. Fewer outside Windows: a macOS app may have only 256 file
 /// descriptors in all.
 const SOCKETS: usize = if cfg!(windows) { 256 } else { 128 };
-/// The slots punching is for (messages for others are ignored): "voice", and "w<id>" for
-/// watching the stream of member <id> (both sides name it by the streamer, so two members
-/// watching each other's streams punch two holes, not one). Between `me` and `from`, the
-/// streamer is one of them.
-fn slot_ok(slot: &str, me: PeerId, from: PeerId) -> bool {
-    slot == "voice" || slot == "chat" || slot == watch_slot(me) || slot == watch_slot(from)
-}
-
-/// The slot for watching the stream of `streamer`.
-pub fn watch_slot(streamer: PeerId) -> String {
-    format!("w{streamer}")
-}
-
-/// What a slot is for: "voice", "chat" or "watch" (its hook in `Puncher::on_info`).
-fn slot_class(slot: &str) -> &'static str {
-    match slot {
-        "voice" => "voice",
-        "chat" => "chat",
-        _ => "watch",
-    }
-}
+/// What is punched for: the pair's one connection (messages for other slots, 0.4's own voice and
+/// stream connections, are ignored).
+pub const SLOT: &str = "chat";
 /// How long a punch may take before it is given up.
 const PUNCH_FOR: Duration = Duration::from_secs(15);
 /// Probes the easy side sends in a round at most. Each is an entry in its router's NAT table
@@ -155,12 +137,6 @@ fn kind_of(sock: &UdpSocket, rng: &mut Rng) -> Option<Kind> {
     // one costs a round of probing for nothing.
     let b = b?;
     Some(if b != a { Kind::Hard(ip) } else { Kind::Easy(a) })
-}
-
-/// Tests only: STREAMER_DEBUG_NO_MISSED: a failure told while an early punch ran is dropped
-/// (the spoiled variant).
-pub fn missed_off() -> bool {
-    std::env::var_os("STREAMER_DEBUG_NO_MISSED").is_some()
 }
 
 fn info_text(k: Kind) -> String {
@@ -587,8 +563,6 @@ pub enum Punched {
 /// One session's punching: talks to the others through `send`, hears them through
 /// `on_message`.
 pub struct Puncher {
-    /// Our member id.
-    me: PeerId,
     send: Send,
     /// What came from each peer: ("info:<slot>" or "done:<slot>") -> (payload, when).
     heard: Mutex<HashMap<(PeerId, String), (String, Instant)>>,
@@ -605,10 +579,10 @@ pub struct Puncher {
     /// Told when a peer's "info" comes and no punch with it for that slot is running: the
     /// other side's connection failed first, and ours may start punching now instead of
     /// waiting for its own failure (more than INFO_WAIT apart, neither side punched).
-    on_info: Mutex<HashMap<&'static str, InfoHook>>,
+    on_info: Mutex<Option<InfoHook>>,
 }
 
-type InfoHook = Arc<dyn Fn(PeerId, &str) + std::marker::Send + Sync>;
+type InfoHook = Arc<dyn Fn(PeerId) + std::marker::Send + Sync>;
 
 /// Takes a running punch off the set however it ends.
 struct Running<'a>(&'a Puncher, (PeerId, String));
@@ -619,14 +593,13 @@ impl Drop for Running<'_> {
 }
 
 impl Puncher {
-    pub fn new(me: PeerId, send: Send) -> Arc<Self> {
-        Arc::new(Self { me, send, heard: Mutex::default(), heard_cv: std::sync::Condvar::new(), failed: Mutex::default(), running: Mutex::default(), early_running: Mutex::default(), join_after: Mutex::default(), probing: Mutex::default(), on_info: Mutex::default() })
+    pub fn new(send: Send) -> Arc<Self> {
+        Arc::new(Self { send, heard: Mutex::default(), heard_cv: std::sync::Condvar::new(), failed: Mutex::default(), running: Mutex::default(), early_running: Mutex::default(), join_after: Mutex::default(), probing: Mutex::default(), on_info: Mutex::default() })
     }
 
-    /// `f(peer, slot)` when a peer's "info" comes for a slot of `class` ("voice", "chat" or "watch")
-    /// while we are not punching with it for that slot.
-    pub fn on_info(&self, class: &'static str, f: impl Fn(PeerId, &str) + std::marker::Send + Sync + 'static) {
-        self.on_info.lock().unwrap().insert(class, Arc::new(f));
+    /// `f(peer)` when a peer's "info" comes while we are not punching with it.
+    pub fn on_info(&self, f: impl Fn(PeerId) + std::marker::Send + Sync + 'static) {
+        *self.on_info.lock().unwrap() = Some(Arc::new(f));
     }
 
     /// A "p/" message from `from` (the "p/" taken off `kind`): "info:<slot>" or "done:<slot>".
@@ -634,7 +607,7 @@ impl Puncher {
         // "early:<slot>": the info of a punch at the start of a connection (`punch_early`),
         // its own kind: nobody joins it (only "info", a failure, is joined), an early punch
         // takes only it, and older versions drop it.
-        let known = kind.split_once(':').is_some_and(|(k, slot)| (k == "info" || k == "done" || k == "early") && slot_ok(slot, self.me, from));
+        let known = kind.split_once(':').is_some_and(|(k, slot)| (k == "info" || k == "done" || k == "early") && slot == SLOT);
         if !known || payload.len() > 100 {
             return;
         }
@@ -647,7 +620,7 @@ impl Puncher {
         self.heard_cv.notify_all();
         drop(h);
         if let Some(slot) = kind.strip_prefix("info:") {
-            let hook = self.on_info.lock().unwrap().get(slot_class(slot)).cloned();
+            let hook = self.on_info.lock().unwrap().clone();
             // STREAMER_DEBUG_PUNCH_NO_JOIN: we wait for our own failure (the spoiled variant).
             let join = std::env::var_os("STREAMER_DEBUG_PUNCH_NO_JOIN").is_none();
             let key = (from, slot.to_string());
@@ -658,7 +631,7 @@ impl Puncher {
                     self.join_after.lock().unwrap().insert(key);
                 }
             } else if let (Some(f), true) = (hook, join) {
-                f(from, slot);
+                f(from);
             }
         }
     }
@@ -778,9 +751,8 @@ impl Puncher {
         // connection back). With a hole of ours too: the other side has none, and the hook
         // notes that, so our wait for its new connection ends at once.
         if join && std::env::var_os("STREAMER_DEBUG_PUNCH_NO_JOIN").is_none() {
-            if let Some(f) = self.on_info.lock().unwrap().get(slot_class(slot)).cloned() {
-                let slot = slot.to_string();
-                std::thread::spawn(move || f(peer, &slot));
+            if let Some(f) = self.on_info.lock().unwrap().clone() {
+                std::thread::spawn(move || f(peer));
             }
         }
         let mut f = self.failed.lock().unwrap();
@@ -936,27 +908,31 @@ mod tests {
 
     #[test]
     fn slots_are_checked() {
-        assert!(slot_ok("voice", 1, 2) && slot_ok("w1", 1, 2) && slot_ok("w2", 1, 2));
-        assert!(!slot_ok("w3", 1, 2) && !slot_ok("watch", 1, 2) && !slot_ok("w", 1, 2) && !slot_ok("x", 1, 2));
-        assert_eq!((slot_class("voice"), slot_class("w7")), ("voice", "watch"));
+        let p = Puncher::new(Arc::new(|_, _, _| {}));
+        for kind in ["info:chat", "info:voice", "info:w1", "done:chat", "done:w2", "early:chat", "x:chat", "chat"] {
+            p.on_message(7, kind, "hard 5.6.7.8");
+        }
+        let mut heard: Vec<String> = p.heard.lock().unwrap().keys().map(|(_, k)| k.clone()).collect();
+        heard.sort();
+        assert_eq!(heard, ["done:chat", "early:chat", "info:chat"]);
     }
 
     #[test]
     fn a_second_punch_is_busy() {
-        let p = Puncher::new(1, Arc::new(|_, _, _| {}));
-        p.running.lock().unwrap().insert((7, "voice".to_string()));
-        assert_eq!(p.punch(7, "voice"), Err(Busy));
-        assert!(p.busy(7, "voice"));
+        let p = Puncher::new(Arc::new(|_, _, _| {}));
+        p.running.lock().unwrap().insert((7, "chat".to_string()));
+        assert_eq!(p.punch(7, "chat"), Err(Busy));
+        assert!(p.busy(7, "chat"));
         // Given up on: told as no hole, and the slot is free again after.
         p.running.lock().unwrap().clear();
         p.failed.lock().unwrap().insert(7, (2, Instant::now()));
-        assert_eq!(p.punch(7, "voice"), Ok(None));
-        assert!(!p.busy(7, "voice"));
+        assert_eq!(p.punch(7, "chat"), Ok(None));
+        assert!(!p.busy(7, "chat"));
     }
 
     #[test]
     fn pauses_grow_and_a_peer_that_punches_is_joined() {
-        let p = Puncher::new(1, Arc::new(|_, _, _| {}));
+        let p = Puncher::new(Arc::new(|_, _, _| {}));
         let left = |n: u32, ago: u64| {
             p.failed.lock().unwrap().insert(7, (n, Instant::now() - Duration::from_secs(ago)));
             p.pause_left(7, "chat").as_secs_f64().ceil() as u64
