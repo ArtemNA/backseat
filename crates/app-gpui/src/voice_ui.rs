@@ -2,10 +2,10 @@
 //! member's volume (right click on them in the voice list), kept by name in the settings.
 
 use crate::i18n::{t, tf};
-use crate::{color, set_setting, settings, Shell};
+use crate::{color, set_setting, settings, ui, Shell};
 use backseat_core as core;
 use gpui_kit::component::button::ButtonVariants as _;
-use gpui_kit::component::Sizable as _;
+use gpui_kit::component::Icon;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -203,6 +203,9 @@ pub struct VoiceMenu {
     at: Point<Pixels>,
     slider: Entity<SliderState>,
     percent: f32,
+    /// The voice's delay by its parts, and the choice about their pictures, unfolded.
+    lat_open: bool,
+    files_open: bool,
     _sub: Subscription,
 }
 
@@ -264,7 +267,7 @@ impl Shell {
             }
             cx.notify();
         });
-        self.voice_menu = Some(VoiceMenu { id, name, at, slider, percent, _sub: sub });
+        self.voice_menu = Some(VoiceMenu { id, name, at, slider, percent, lat_open: false, files_open: false, _sub: sub });
         cx.notify();
     }
 
@@ -285,7 +288,10 @@ impl Shell {
         self.person_direct_invite(key, cx);
     }
 
+    /// A person's card: who they are, write to them, how loud they are here, their pictures,
+    /// a direct connection, and how late their voice comes.
     pub fn render_voice_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use core::file_rights::{self, Right, Scope};
         let m = self.voice_menu.as_ref()?;
         let close = |this: &mut Shell, cx: &mut Context<Shell>| {
             this.voice_menu = None;
@@ -295,188 +301,186 @@ impl Shell {
         // Their chat key (online here with a chat); a direct connection only from a room, none
         // waiting or being made already.
         let person_key = core::chats::chat_peers(&self.snap.room).into_iter().find(|(p, _, _)| *p == id).map(|(_, k, _)| k);
-        let pname = name.clone();
         let dv = core::dm_direct::view();
         let direct_ok = self.snap.direct.is_none() && self.snap.connected && dv.outgoing.is_none() && !dv.making;
-        Some(
-            div()
-                .id("voice-menu-backdrop")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| close(this, cx)))
-                .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| close(this, cx)))
-                .child(
-                    div()
-                        .id("voice-menu")
-                        .absolute()
-                        .left(m.at.x)
-                        .top(m.at.y)
-                        .w(px(240.))
-                        .p_3()
-                        .gap_2()
-                        .rounded_lg()
-                        .bg(rgb(color::popup()))
-                        .border_1()
-                        .border_color(rgb(color::line()))
-                        .flex()
-                        .flex_col()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(name.clone()))
-                        // Mouth to ear with them, renewed every 2 s, in a box of its own: the
-                        // whole first, then its parts ("?" for one not known yet: their side
-                        // comes from them, an older version tells nothing).
-                        .children(core::peer_latency(&self.core, id).map(|l| {
-                            let ms = |v: Option<f64>| v.map(|v| format!("{v:.0} {}", t("unit.ms"))).unwrap_or_else(|| "?".into());
-                            let known = l.theirs.is_some() && l.network.is_some();
-                            let row = |label: SharedString, value: String, strong: bool| {
-                                div()
-                                    .flex()
-                                    .justify_between()
-                                    .gap_2()
-                                    .text_xs()
-                                    .child(div().text_color(rgb(if strong { color::text() } else { color::muted() })).child(label))
-                                    .child(div().when(strong, |d| d.font_weight(FontWeight::BOLD)).text_color(rgb(if strong { color::bright() } else { color::text() })).child(value))
-                            };
+        let peer = self.snap.peers.iter().find(|p| p.id == id);
+        let in_voice = self.snap.voice.members.contains(&id);
+        let what = peer.map(|p| match (&p.game, p.idle) {
+            _ if p.away => t(if p.direct { "room.in_direct" } else { "room.away" }),
+            (Some(g), _) => tf("room.playing", &[("game", g)]),
+            (None, Some(secs)) => crate::idle_text(secs),
+            _ if p.streaming => t("person.live"),
+            _ if in_voice => t("person.in_voice"),
+            _ => t("person.online"),
+        });
+        let who = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_2()
+            .pt_2()
+            .pb_2p5()
+            .child(crate::with_moon(crate::avatar(&name).size(px(40.)).text_size(px(17.)), peer.and_then(|p| p.idle), color::popup()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(name.clone()))
+                    .children(what.map(|w| div().truncate().text_xs().text_color(rgb(color::muted())).child(w))),
+            );
+        // Their chat box focused in the main window (`in_main_window`).
+        let write = div().px_2().pb_2().child(
+            gpui_kit::component::button::Button::new("voice-write")
+                .cursor_pointer()
+                .primary()
+                .w_full()
+                .icon(Icon::default().path("icons/message-square.svg"))
+                .label(t("voice.write"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.voice_menu = None;
+                    cx.notify();
+                    this.in_main_window(window, cx, move |s, w, cx| s.message_person(id, w, cx));
+                })),
+        );
+        let changed = (m.percent - 100.0).abs() >= 0.5;
+        let reset_name = name.clone();
+        let volume = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_2()
+            .pt_1()
+            .pb_1p5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(13.))
+                    .child(div().flex_1().child(t("person.volume")))
+                    .when(changed, |d| {
+                        d.child(
                             div()
-                                .id("voice-latency")
-                                .mt_1()
-                                .p_2()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(rgb(color::line()))
-                                .bg(rgb(color::side()))
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(row(t("lat.total"), format!("{} {:.0} {}", if known { "≈" } else { "≥" }, l.total(), t("unit.ms")), true))
-                                .child(row(t("lat.theirs"), ms(l.theirs), false))
-                                .child(row(t("lat.network"), ms(l.network), false))
-                                .child(row(t("lat.buffer"), ms(Some(l.buffer)), false))
-                                .child(row(t("lat.output"), ms(Some(l.output)), false))
-                        }))
-                        .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::muted())).child(tf("voice.volume", &[("n", &format!("{:.0}", m.percent))])))
-                        .child(div().cursor_pointer().child(Slider::new(&m.slider)))
-                        .child({
-                            // Their sound off for us only; the volume above stays.
-                            let joined = self.snap.voice.joined;
-                            let on = muted_here(&self.core, joined, id, &name);
-                            let n = name.clone();
-                            div()
-                                .id("voice-mute")
-                                .self_start()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
+                                .id("voice-volume-reset")
                                 .cursor_pointer()
                                 .text_xs()
-                                .text_color(rgb(if on { color::live() } else { color::muted() }))
-                                .hover(|s| s.bg(rgb(color::hover())))
-                                .child({
-                                    use gpui_kit::component::Sizable as _;
-                                    gpui_kit::component::Icon::default().path(if on { "icons/volume-x.svg" } else { "icons/volume-2.svg" }).small()
-                                })
-                                .child(t(if on { "voice.unmute_member" } else { "voice.mute_member" }))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let joined = this.snap.voice.joined;
-                                    let on = !muted_here(&this.core, joined, id, &n);
-                                    if joined {
-                                        core::set_peer_muted(&this.core, id, on);
+                                .text_color(rgb(color::link()))
+                                .hover(|s| s.underline())
+                                .child(t("voice.reset"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    core::set_peer_volume(&this.core, id, 1.0);
+                                    save_volume(&reset_name, 100.0);
+                                    if let Some(m) = this.voice_menu.as_mut() {
+                                        m.percent = 100.0;
+                                        m.slider.update(cx, |s, cx| s.set_value(100.0, window, cx));
                                     }
-                                    save_muted(&n, on);
                                     cx.notify();
-                                }))
-                        })
-                        .when((m.percent - 100.0).abs() >= 0.5, |d| {
-                            d.child(
-                                div()
-                                    .id("voice-volume-reset")
-                                    .self_start()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .text_color(rgb(color::muted()))
-                                    .hover(|s| s.bg(rgb(color::hover())).text_color(rgb(color::bright())))
-                                    .child(t("voice.reset"))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        core::set_peer_volume(&this.core, id, 1.0);
-                                        save_volume(&name, 100.0);
-                                        if let Some(m) = this.voice_menu.as_mut() {
-                                            m.percent = 100.0;
-                                            m.slider.update(cx, |s, cx| s.set_value(100.0, window, cx));
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                        })
-                        // Their files (0.5): pictures from them come by themselves, or never by
-                        // themselves (on every server: a person is their chat key); a second
-                        // click takes it back. Only with their key known (online with a chat).
-                        .children(person_key.clone().map(|key| {
-                            use core::file_rights::{Right::{Allow, Deny}, Scope};
-                            let scope = Scope::Person(key);
-                            let right = core::file_rights::get(&scope);
-                            let row = |id: &'static str, on: bool, label: SharedString| {
-                                div()
-                                    .id(id)
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .text_color(rgb(if on { color::bright() } else { color::muted() }))
-                                    .hover(|s| s.bg(rgb(color::hover())).text_color(rgb(color::bright())))
-                                    .child(if on { format!("✓ {label}") } else { label.to_string() })
-                            };
-                            let set = move |this: &mut Shell, scope: Scope, right: Option<core::file_rights::Right>, name: String, cx: &mut Context<Shell>| {
-                                this.voice_menu = None;
-                                this.person_files(scope, right, name, cx);
-                            };
-                            let (s1, s2, n1, n2) = (scope.clone(), scope, pname.clone(), pname.clone());
-                            div()
-                                .flex()
-                                .flex_col()
-                                .child(row("person-files-allow", right == Some(Allow), tf("files.person_allow", &[("name", &pname)])).on_click(cx.listener(move |this, _, _, cx| set(this, s1.clone(), (right != Some(Allow)).then_some(Allow), n1.clone(), cx))))
-                                .child(row("person-files-deny", right == Some(Deny), tf("files.person_deny", &[("name", &pname)])).on_click(cx.listener(move |this, _, _, cx| set(this, s2.clone(), (right != Some(Deny)).then_some(Deny), n2.clone(), cx))))
-                        }))
-                        // A direct connection with them (0.5): as the button in their private
-                        // chat, which opens with it (its bars say what happens).
-                        .children(person_key.clone().filter(|_| direct_ok).map(|key| {
-                            gpui_kit::component::button::Button::new("person-direct")
-                                .cursor_pointer()
-                                .small()
-                                .w_full()
-                                .icon(gpui_kit::component::Icon::default().path("icons/zap.svg"))
-                                .label(t("dmd.button"))
-                                .tooltip(t("dmd.button_tip"))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.voice_menu = None;
-                                    cx.notify();
-                                    let key = key.clone();
-                                    this.in_main_window(window, cx, move |s, w, cx| s.person_direct(id, key, w, cx));
-                                }))
-                        }))
-                        // A private message to them (Home, their chat).
-                        .child(
-                            gpui_kit::component::button::Button::new("voice-write")
-                                .cursor_pointer()
-                                .primary()
-                                .small()
-                                .w_full()
-                                .label(t("voice.write"))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.voice_menu = None;
-                                    cx.notify();
-                                    // Its chat box focused in the main window (`in_main_window`).
-                                    this.in_main_window(window, cx, move |s, w, cx| s.message_person(id, w, cx));
                                 })),
-                        ),
+                        )
+                    })
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(format!("{:.0}%", m.percent))),
+            )
+            .child(div().cursor_pointer().child(Slider::new(&m.slider)));
+        // Their sound off for us only; the volume above stays.
+        let off = muted_here(&self.core, self.snap.voice.joined, id, &name);
+        let n = name.clone();
+        let mute = ui::item("voice-mute", if off { "icons/volume-x.svg" } else { "icons/volume-2.svg" }, t(if off { "voice.unmute_member" } else { "voice.mute_member" }), None)
+            .when(off, |d| d.text_color(rgb(ui::DANGER_TEXT)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let joined = this.snap.voice.joined;
+                let on = !muted_here(&this.core, joined, id, &n);
+                if joined {
+                    core::set_peer_muted(&this.core, id, on);
+                }
+                save_muted(&n, on);
+                cx.notify();
+            }));
+        // Their pictures (0.5), on every server: a person is their chat key. Only with their key
+        // known (online with a chat).
+        let files_open = m.files_open;
+        let files = person_key.clone().map(|key| {
+            let scope = Scope::Person(key);
+            let right = file_rights::get(&scope);
+            let now = t(match right {
+                None => "files.ask",
+                Some(Right::Allow) => "files.allow",
+                Some(Right::Deny) => "files.deny",
+            });
+            let choice = |id: &'static str, key: &str, want: Option<Right>, cx: &mut Context<Self>| {
+                let (scope, name) = (scope.clone(), name.clone());
+                div().pl(px(26.)).child(ui::radio(id, t(key), right == want).on_click(cx.listener(move |this, _, _, cx| {
+                    this.voice_menu = None;
+                    this.person_files(scope.clone(), want, name.clone(), cx);
+                })))
+            };
+            div()
+                .flex()
+                .flex_col()
+                .child(ui::item("person-files", "icons/image.svg", t("files.person_pictures"), Some(now)).child(ui::chevron(if files_open { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" })).on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(m) = this.voice_menu.as_mut() {
+                        m.files_open = !m.files_open;
+                    }
+                    cx.notify();
+                })))
+                .when(files_open, |d| {
+                    d.child(choice("person-files-ask", "files.ask", None, cx))
+                        .child(choice("person-files-allow", "files.allow", Some(Right::Allow), cx))
+                        .child(choice("person-files-deny", "files.deny", Some(Right::Deny), cx))
+                })
+        });
+        // A direct connection with them (0.5): as the button in their private chat, which opens
+        // with it (its bars say what happens).
+        let direct = person_key.filter(|_| direct_ok).map(|key| {
+            ui::item("person-direct", "icons/zap.svg", t("dmd.button"), Some(t("person.direct_hint"))).on_click(cx.listener(move |this, _, window, cx| {
+                this.voice_menu = None;
+                cx.notify();
+                let key = key.clone();
+                this.in_main_window(window, cx, move |s, w, cx| s.person_direct(id, key, w, cx));
+            }))
+        });
+        // Mouth to ear with them, renewed every 2 s: the whole, and on a click its parts ("?"
+        // for one not known yet: their side comes from them, an older version tells nothing).
+        let lat_open = m.lat_open;
+        let latency = core::peer_latency(&self.core, id).filter(|_| in_voice).map(|l| {
+            let ms = |v: Option<f64>| v.map(|v| format!("{v:.0} {}", t("unit.ms"))).unwrap_or_else(|| "?".into());
+            let known = l.theirs.is_some() && l.network.is_some();
+            let part = |label: SharedString, value: String| div().flex().justify_between().gap_2().pl(px(34.)).pr_2().py(px(2.)).text_xs().child(div().text_color(rgb(color::muted())).child(label)).child(div().child(value));
+            div()
+                .flex()
+                .flex_col()
+                .child(ui::hr())
+                .child(
+                    ui::item("voice-latency", "icons/activity.svg", t("person.latency"), None)
+                        .child(div().flex_none().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(format!("{} {:.0} {}", if known { "≈" } else { "≥" }, l.total(), t("unit.ms"))))
+                        .child(ui::chevron(if lat_open { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" }))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(m) = this.voice_menu.as_mut() {
+                                m.lat_open = !m.lat_open;
+                            }
+                            cx.notify();
+                        })),
                 )
+                .when(lat_open, |d| {
+                    d.child(part(t("lat.theirs"), ms(l.theirs)))
+                        .child(part(t("lat.network"), ms(l.network)))
+                        .child(part(t("lat.buffer"), ms(Some(l.buffer))))
+                        .child(part(t("lat.output"), ms(Some(l.output))))
+                })
+        });
+        let more = files.is_some() || direct.is_some();
+        let card = ui::menu("voice-menu", 272.)
+            .child(who)
+            .child(write)
+            .when(in_voice, |d| d.child(volume).child(mute))
+            .when(in_voice && more, |d| d.child(ui::hr()))
+            .children(files)
+            .children(direct)
+            .children(latency);
+        Some(
+            ui::backdrop("voice-menu-backdrop")
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| close(this, cx)))
+                .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| close(this, cx)))
+                .child(ui::at(m.at, card))
                 .into_any_element(),
         )
     }

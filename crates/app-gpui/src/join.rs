@@ -8,7 +8,7 @@ use backseat_core as core;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
-use gpui_kit::component::IndexPath;
+use gpui_kit::component::{Icon, IndexPath, Sizable as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::Disableable as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -51,6 +51,11 @@ pub struct Step {
 
 pub struct Join {
     pub open: bool,
+    /// The first page: the name and the two ways in. What a way needs (a code, a room's name)
+    /// is asked for on its own page.
+    pub start: bool,
+    /// A code that came with an invite's link: shown as said, not typed.
+    pub invited: bool,
     pub mode: Mode,
     pub role: Role,
     pub server: Entity<InputState>,
@@ -282,10 +287,12 @@ impl Join {
         });
         Join {
             open: false,
+            start: true,
+            invited: false,
             mode: Mode::Create,
             role: Role::Invite,
             server: cx.new(|cx| InputState::new(window, cx).default_value(server)),
-            name: cx.new(|cx| InputState::new(window, cx).placeholder(t("connect.name")).default_value(name)),
+            name: cx.new(|cx| InputState::new(window, cx).placeholder(t("join.name_hint")).default_value(name)),
             title: cx.new(|cx| InputState::new(window, cx).placeholder(t("join.room_title"))),
             code: cx.new(|cx| InputState::new(window, cx).placeholder("K7Q2-9XMB-4TQ1")),
             incoming: cx.new(|cx| TextareaState::new(window, cx).rows(4)),
@@ -311,8 +318,22 @@ impl Shell {
 
     pub fn open_join(&mut self, cx: &mut Context<Self>) {
         self.join.open = true;
+        self.join.start = true;
+        self.join.invited = false;
         self.join.error = None;
         cx.notify();
+    }
+
+    /// One of the first page's ways in.
+    fn way_in(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        self.join.start = false;
+        self.join.invited = false;
+        self.set_mode(mode, cx);
+        // Straight to typing: the name first, if there is none yet.
+        let field = if self.field(&self.join.name.clone(), cx).is_empty() { &self.join.name } else { match mode { Mode::Create => &self.join.title, _ => &self.join.code } };
+        if mode != Mode::Direct {
+            field.clone().update(cx, |i, cx| i.focus(window, cx));
+        }
     }
 
     fn field(&self, state: &Entity<InputState>, cx: &App) -> String {
@@ -395,7 +416,8 @@ impl Shell {
                         state.insert("join".into(), r.to_json());
                         let _ = core::state_save(&serde_json::Value::Object(state).to_string());
                         s.join.open = false;
-                        s.error = None;
+                        s.clear_problem();
+                        s.failed = None;
                     }
                     Err(e) => s.join.error = Some(s.join_error(&r.room, &e)),
                 }
@@ -535,55 +557,134 @@ impl Shell {
         let mode = j.mode;
         let back = self.snap.connected || !self.rooms.is_empty();
         let label = |text: SharedString| div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::muted())).child(text);
-        let server_row = core::built_in().is_none() && mode != Mode::Direct;
-        // Like the webview: the darkest page, the form a card on it, fields darker than the card.
-        crate::scroll_y(div().id("join-page").size_full().bg(rgb(color::rail())).overflow_y_scroll().track_scroll(&self.join.scroll).child(div().min_h_full().flex().flex_col().items_center().child(
+        // A test (or a direct connection ending) sets the way itself: its page then.
+        let start = j.start && mode == Mode::Create && !j.busy && j.error.is_none();
+        let server_row = core::built_in().is_none() && mode != Mode::Direct && !start;
+        let name = div().flex().flex_col().gap_2().child(label(tu("connect.name"))).child(sunk(Input::new(&j.name)));
+        let way = |id: &'static str, icon: &'static str, title: &str, about: &str, main: bool| {
             div()
-                .my_auto()
-                .py_8()
-                .flex_none()
+                .id(id)
+                .px_4()
+                .py(px(14.))
+                .flex()
+                .items_center()
+                .gap(px(14.))
+                .rounded_lg()
+                .border_1()
+                .border_color(rgb(color::strong()))
+                .bg(rgb(color::soft()))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(color::hover())))
+                .child(div().size_10().flex_none().rounded_full().flex().items_center().justify_center().bg(rgb(if main { color::accent() } else { color::select() })).text_color(rgb(if main { color::on_accent() } else { color::bright() })).child(Icon::default().path(icon).size_5()))
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(t(title))).child(div().text_size(px(13.)).text_color(rgb(color::muted())).child(t(about))))
+                .child(crate::ui::chevron("icons/chevron-right.svg"))
+        };
+        let hero = |title: SharedString, about: Option<SharedString>| div().flex().flex_col().gap_1p5().child(div().text_size(px(22.)).font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(title)).children(about.map(|a| div().text_color(rgb(color::muted())).child(a)));
+        let error = j.error.clone().map(|e| div().p_2().rounded_md().bg(rgb(0x3b2326)).text_color(rgb(0xffb4b4)).child(e));
+        let page = if start {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(18.))
+                .child(hero("Backseat".into(), Some(t("join.about"))))
+                .child(name)
                 .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(way("m-code", "icons/ticket.svg", "join.code_mode", "join.code_about", true).on_click(cx.listener(|s, _, w, cx| s.way_in(Mode::Code, w, cx))))
+                        .child(way("m-create", "icons/plus.svg", "join.create_mode", "join.create_about", false).on_click(cx.listener(|s, _, w, cx| s.way_in(Mode::Create, w, cx)))),
+                )
+                .child(
+                    div().flex().justify_center().child(
+                        div()
+                            .id("m-direct")
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .text_size(px(13.))
+                            .text_color(rgb(color::link()))
+                            .hover(|s| s.underline())
+                            .child(Icon::default().path("icons/zap.svg").small())
+                            .child(t("join.direct"))
+                            .child(crate::beta())
+                            .on_click(cx.listener(|s, _, w, cx| s.way_in(Mode::Direct, w, cx))),
+                    ),
+                )
+        } else {
+            let title = match mode {
+                Mode::Create => t("join.create_mode"),
+                Mode::Code if j.invited => t("join.invited"),
+                Mode::Code => t("join.code_mode"),
+                Mode::Direct => t("join.direct"),
+            };
+            let about = match mode {
+                Mode::Code if j.invited => Some(tf("join.invited_about", &[("code", &j.code.read(cx).value())])),
+                Mode::Create => Some(t("join.create_about")),
+                _ => None,
+            };
+            let submit = (mode != Mode::Direct).then(|| {
+                Button::new("join-submit")
+                    .cursor_pointer()
+                    .primary()
+                    .disabled(self.join.busy)
+                    .label(t(if self.join.busy { "direct.connecting" } else if mode == Mode::Create { "join.create" } else { "join.enter" }))
+                    .on_click(cx.listener(|s, _, _, cx| s.submit(cx)))
+            });
             div()
-                .w(px(440.))
-                .p(px(28.))
-                .rounded(px(12.))
-                .bg(rgb(color::main()))
                 .flex()
                 .flex_col()
                 .gap(px(14.))
-                .child(div().text_size(px(20.)).font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(t("connect.title")))
+                .child(hero(title, about))
                 .when(server_row, |d| d.child(label(tu("connect.server"))).child(sunk(Input::new(&j.server))))
-                .child(label(tu("connect.name")))
-                .child(sunk(Input::new(&j.name)))
-                .child(
-                    seg_bar()
-                        .child(seg("m-create", t("join.create_mode"), mode == Mode::Create).on_click(cx.listener(|s, _, _, cx| s.set_mode(Mode::Create, cx))))
-                        .child(seg("m-code", t("join.code_mode"), mode == Mode::Code).on_click(cx.listener(|s, _, _, cx| s.set_mode(Mode::Code, cx))))
-                        .child(seg("m-direct", t("join.direct"), mode == Mode::Direct).child(crate::beta()).on_click(cx.listener(|s, _, _, cx| s.set_mode(Mode::Direct, cx)))),
-                )
+                .child(name)
                 .when(mode == Mode::Create, |d| d.child(label(tu("join.room_title"))).child(sunk(Input::new(&j.title))))
-                .when(mode == Mode::Code, |d| d.child(label(tu("join.code"))).child(sunk(Input::new(&j.code))))
+                .when(mode == Mode::Code && !j.invited, |d| d.child(label(tu("join.code"))).child(sunk(Input::new(&j.code))))
                 .when(mode == Mode::Direct, |d| d.child(self.render_direct(cx)))
-                .child(label(tu("connect.language")))
-                .child(sunk(Select::new(&j.lang)).cursor_pointer())
-                .when_some(j.error.clone(), |d, e| d.child(div().p_2().rounded_md().bg(rgb(0x3b2326)).text_color(rgb(0xffb4b4)).child(e)))
-                .when(mode != Mode::Direct, |d| {
-                    d.child(
-                        Button::new("join-submit").cursor_pointer()
-                            .primary()
-                            .disabled(self.join.busy)
-                            .label(t(if self.join.busy { "direct.connecting" } else if mode == Mode::Create { "join.create" } else { "join.enter" }))
-                            .on_click(cx.listener(|s, _, _, cx| s.submit(cx))),
-                    )
-                })
-                .when(back, |d| {
-                    d.child(Button::new("join-back").cursor_pointer().label(t("join.back")).on_click(cx.listener(|s, _, _, cx| {
-                        s.join.open = false;
-                        cx.notify();
-                    })))
-                })
-                .child(Button::new("join-settings").cursor_pointer().ghost().label(t("set.open")).on_click(cx.listener(|s, _, w, cx| s.open_settings(crate::dialogs::SetTab::General, w, cx)))),
-                ),
+                .children(error)
+                .children(submit)
+        };
+        // One step back: to the first page, then to the rooms there are.
+        let back = (!start || back).then(|| {
+            Button::new("join-back").cursor_pointer().ghost().small().icon(Icon::default().path("icons/arrow-left.svg")).label(t("join.back")).on_click(cx.listener(move |s, _, _, cx| {
+                if start || s.join.start {
+                    s.join.open = false;
+                } else {
+                    s.join.start = true;
+                    s.join.invited = false;
+                    s.join.mode = Mode::Create;
+                }
+                s.join.error = None;
+                cx.notify();
+            }))
+        });
+        // Like the webview: the darkest page, the form a card on it, fields darker than the card.
+        crate::scroll_y(div().id("join-page").size_full().bg(rgb(color::rail())).overflow_y_scroll().track_scroll(&self.join.scroll).child(div().min_h_full().flex().flex_col().items_center().child(
+            div().my_auto().py_8().flex_none().child(
+                div()
+                    .w(px(440.))
+                    .p(px(28.))
+                    .rounded(px(12.))
+                    .bg(rgb(color::main()))
+                    .flex()
+                    .flex_col()
+                    .gap(px(18.))
+                    .when_some(back, |d, b| d.child(div().flex().ml(px(-8.)).child(b)))
+                    .child(page)
+                    .child(div().h(px(1.)).bg(rgb(color::line())))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Icon::default().path("icons/languages.svg").small().text_color(rgb(color::muted())))
+                            .child(div().w(px(150.)).child(sunk(Select::new(&self.join.lang).small()).cursor_pointer()))
+                            .child(div().flex_1())
+                            .child(Button::new("join-settings").cursor_pointer().ghost().small().icon(Icon::default().path("icons/settings.svg")).label(t("set.open")).on_click(cx.listener(|s, _, w, cx| s.open_settings(crate::dialogs::SetTab::General, w, cx)))),
+                    ),
+            ),
         ))
         , &self.join.scroll).size_full()
     }

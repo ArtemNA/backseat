@@ -173,7 +173,8 @@ impl Shell {
             .child(div().w(px(1.)).h(px(18.)).bg(rgb(color::line())))
             .children(others.iter().map(|p| switch(p, cx)))
             .child(div().flex_1())
-            .child(div().text_xs().text_color(rgb(color::quiet())).child(t("theater.hint")))
+            .children(main.as_ref().and_then(|p| self.snap.watches.iter().find(|w| w.streamer == p.id)).map(|w| self.sound_control(w, true, cx)))
+            .children(main.as_ref().map(|p| self.fullscreen_button(p.id, cx)))
             .child(Button::new("theater-exit").cursor_pointer().small().icon(Icon::default().path("icons/minimize.svg")).label(t("theater.exit")).on_click(cx.listener(|s, _, _, cx| s.set_theater(false, cx))));
         let picture = div()
             .flex_1()

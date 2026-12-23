@@ -67,6 +67,12 @@ pub fn follow_main() {
     }
 }
 
+/// A menu's or dialog's window is over `window`.
+pub fn covers(window: isize) -> bool {
+    let d = DIALOG_HWND.load(Ordering::SeqCst);
+    d != 0 && d != window
+}
+
 /// The main window's message for `follow_main`, and whether one is on its way.
 const FOLLOW: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x52;
 static FOLLOW_ASKED: AtomicBool = AtomicBool::new(false);
@@ -99,7 +105,7 @@ impl Render for DialogView {
             s.update(cx, |s, cx| match kind {
                 Shows::Dialog(_) => s.render_dialog(cx),
                 // One menu is open at a time; each draws its own see-through backdrop.
-                Shows::Menu => s.render_voice_menu(cx).or_else(|| s.render_room_menu(cx)).or_else(|| s.render_link_menu(window, cx)).or_else(|| s.render_game_menu(window, cx)),
+                Shows::Menu => s.render_voice_menu(cx).or_else(|| s.render_room_menu(cx)).or_else(|| s.render_link_menu(window, cx)).or_else(|| s.render_game_menu(window, cx)).or_else(|| s.render_watch_menu(cx)).or_else(|| s.render_msg_menu(cx)),
             })
         });
         // Nothing focused in the window (just opened, or the field that had it made again):
@@ -133,10 +139,7 @@ impl Shell {
         // A dialog open: no menu of ours over it (it would show nowhere, then come back when
         // the dialog closed).
         if self.dialogs.open.is_some() && self.menu_open() {
-            self.voice_menu = None;
-            self.room_menu = None;
-            self.link_menu = None;
-            self.game_menu = None;
+            self.drop_menus();
         }
         // Closed: the next one may try its own window again.
         if self.dialogs.open.is_none() && !self.menu_open() {
@@ -205,9 +208,10 @@ impl Shell {
         self.dialogs.open.filter(|k| windowed(*k)).map(Shows::Dialog).or_else(|| (self.dialogs.open.is_none() && self.menu_open() && menus_windowed()).then_some(Shows::Menu))
     }
 
-    /// A menu of ours is open (a voice member's, a room's, my link's, the game's sharing).
+    /// A menu of ours is open (a person's, a room's, my link's, the game's sharing, a stream's
+    /// quality or "…", a message's).
     pub(crate) fn menu_open(&self) -> bool {
-        self.voice_menu.is_some() || self.room_menu.is_some() || self.link_menu.is_some() || self.game_menu.is_some()
+        self.voice_menu.is_some() || self.room_menu.is_some() || self.link_menu.is_some() || self.game_menu.is_some() || self.watch_menu.is_some() || self.chat.menu.is_some()
     }
 
     /// Our menus are drawn in the main window itself (under the videos: they hide).
@@ -256,11 +260,17 @@ impl Shell {
     }
 
     pub(crate) fn close_menus(&mut self, cx: &mut Context<Self>) {
+        self.drop_menus();
+        cx.notify();
+    }
+
+    fn drop_menus(&mut self) {
         self.voice_menu = None;
         self.room_menu = None;
         self.link_menu = None;
         self.game_menu = None;
-        cx.notify();
+        self.watch_menu = None;
+        self.chat.menu = None;
     }
 
     /// Whether a dialog is drawn in the main window itself (under the videos: they hide).
@@ -346,6 +356,7 @@ fn open(shell: WeakEntity<Shell>, kind: Shows, cx: &mut App) -> Option<DialogWin
             own(hwnd);
             ACTIVATE.store(false, Ordering::SeqCst);
             DIALOG_HWND.store(hwnd, Ordering::SeqCst);
+            crate::tip::clear();
             eprintln!("dialog: {kind:?} in its own window");
             Some(DialogWin { handle, kind, hwnd })
         }

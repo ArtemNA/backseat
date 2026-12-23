@@ -143,8 +143,7 @@ impl Shell {
             // A second click while the first one's step runs ("busy"): nothing to say.
             if let Err(e) = task.await.filter_busy() {
                 let _ = this.update(cx, |s, cx| {
-                    s.error = Some(tf("dmd.failed_now", &[("e", &e)]).to_string());
-                    s.error_since = Some(std::time::Instant::now());
+                    s.problem(tf("dmd.failed_now", &[("e", &e)]), None);
                     cx.notify();
                 });
             }
@@ -160,8 +159,7 @@ impl Shell {
             Some(("failed", e)) => tf("dmd.failed", &[("name", &name), ("e", &e)]),
             _ => tf(&format!("dmd.{what}"), &[("name", &name)]),
         };
-        self.error = Some(text.to_string());
-        self.error_since = Some(std::time::Instant::now());
+        self.problem(text, None);
     }
 }
 

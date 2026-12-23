@@ -51,6 +51,9 @@ pub struct WatchStats {
     /// (then `embedded` is false too, but nothing is popped out yet).
     pub popped: bool,
     pub muted: bool,
+    /// How loud it is here, percent (100: as it comes). For the app, not the local API.
+    #[serde(skip)]
+    pub volume: u32,
     /// "AV1 · GPU", "AV1 · CPU (dav1d)", "H265 · GPU"; empty before video arrives.
     pub codec: String,
     /// The connection with the streamer: "connecting", "punching" (through the NAT),
@@ -175,6 +178,7 @@ impl Sampler {
                     x.popped = !st.embedded;
                 }
                 x.muted = w.viewer.muted();
+                x.volume = (w.viewer.volume() * 100.0).round() as u32;
             }
         }
         watches
@@ -392,6 +396,7 @@ fn sample(inner: &Mutex<Inner>) {
             embedded: st.embedded,
             popped: w.viewer.window.is_some() && !st.embedded,
             muted: w.viewer.muted(),
+            volume: (w.viewer.volume() * 100.0).round() as u32,
             link,
             codec: w
                 .viewer

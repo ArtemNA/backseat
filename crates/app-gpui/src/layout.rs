@@ -5,7 +5,7 @@
 //! "Variant 1+3".
 
 use crate::i18n::{t, tf, tu};
-use crate::{avatar, color, icon_button, row, set_setting, settings, side_link_badge, voice_avatar, voice_link, Room, Shell};
+use crate::{avatar, color, icon_button, row, set_setting, settings, voice_avatar, voice_link, Room, Shell};
 use backseat_core::{self as core, chats, PeerView};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Icon, Sizable as _};
@@ -185,6 +185,39 @@ fn channel(id: SharedString, on: bool) -> Stateful<Div> {
         .cursor_pointer()
         .when(on, |d| d.bg(rgb(color::select())).text_color(rgb(color::bright())))
         .when(!on, |d| d.text_color(rgb(color::muted())).hover(|s| s.bg(rgb(color::hover())).text_color(rgb(color::bright()))))
+}
+
+/// Someone live, in the side panel: their picture, their name, the game.
+fn live_row(id: SharedString, who: &str, title: String, game: Option<String>, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .mx_2()
+        .px_2()
+        .py_1p5()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .rounded_md()
+        .cursor_pointer()
+        .when(on, |d| d.bg(rgb(color::select())))
+        .hover(|s| s.bg(rgb(color::hover())))
+        .child(avatar(who).size(px(28.)).text_xs())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(title))
+                        .child(div().size(px(7.)).flex_none().rounded_full().bg(rgb(color::live()))),
+                )
+                .children(game.map(|g| div().truncate().text_xs().text_color(rgb(color::muted())).child(g))),
+        )
 }
 
 impl Shell {
@@ -386,7 +419,9 @@ impl Shell {
     pub fn side_room(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let direct = self.snap.direct.is_some();
         let title = if direct { t("direct.title").to_string() } else { self.snap.title.clone().or_else(|| self.current.as_ref().map(Room::label)).unwrap_or_else(|| "Backseat".into()) };
-        let invite = self.current.clone().filter(|_| self.snap.connected && self.snap.direct.is_none());
+        // The open room: its name opens its menu, and its invite is one click away.
+        let open = self.current.clone().filter(|_| self.snap.connected && !direct);
+        let copied = open.as_ref().is_some_and(|r| self.just_copied(&r.room));
         let me = self.snap.peers.iter().find(|p| p.me).map(|p| p.name.clone()).or_else(|| self.current.as_ref().map(|c| c.name.clone())).unwrap_or_default();
         let live = self.snap.live.is_some();
         let studio = self.layout.studio && live;
@@ -394,7 +429,6 @@ impl Shell {
         let streams: Vec<PeerView> = self.snap.peers.iter().filter(|p| p.streaming && !p.me).cloned().collect();
         let v = &self.snap.voice;
         let in_voice: Vec<PeerView> = self.snap.peers.iter().filter(|p| v.members.contains(&p.id)).cloned().collect();
-        let shell = cx.entity().downgrade();
         let app_core = self.core.clone();
         div()
             .w(px(self.layout.side_w))
@@ -407,17 +441,44 @@ impl Shell {
                 div()
                     .h_12()
                     .flex_none()
-                    .px_4()
+                    .pl_2()
+                    .pr_2()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1()
                     .border_b_1()
                     .border_color(rgb(color::line()))
-                    .child(div().flex_1().min_w_0().flex().items_center().overflow_hidden().whitespace_nowrap().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(title).when(direct, |d| d.child(crate::beta())))
-                    .when_some(invite, |d, r| {
-                        d.child(icon_button("invite", "icons/user-plus.svg", t("room.invite"), color::bright()).on_click(cx.listener(move |this, _, _, cx| this.copy_invite(&r, cx))))
+                    .child({
+                        let name = div()
+                            .id("room-name")
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(32.))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .rounded_md()
+                            .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(title))
+                            .when(direct, |d| d.child(crate::beta()));
+                        match open.clone() {
+                            Some(r) => name
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(color::hover())))
+                                .child(crate::ui::chevron("icons/chevron-down.svg"))
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                                    s.room_menu = Some((r.clone(), point(e.position.x.min(px(88.)), e.position.y + px(20.))));
+                                    cx.notify();
+                                })),
+                            None => name,
+                        }
                     })
-                    .when(self.snap.connected, |d| d.child(icon_button("leave", "icons/log-out.svg", t("room.leave"), color::live()).on_click(cx.listener(|this, _, _, cx| this.leave(cx))))),
+                    .when_some(open, |d, r| {
+                        let (icon, tip) = if copied { ("icons/check.svg", "room.invite_copied") } else { ("icons/user-plus.svg", "room.invite") };
+                        d.child(icon_button("invite", icon, t(tip), color::bright()).when(copied, |b| b.text_color(rgb(color::green()))).on_click(cx.listener(move |this, e: &ClickEvent, _, cx| this.copy_invite_at(&r, e.position(), cx))))
+                    })
+                    // A direct connection has no menu: it ends here.
+                    .when(direct && self.snap.connected, |d| d.child(icon_button("leave", "icons/log-out.svg", t("room.leave"), color::live()).on_click(cx.listener(|this, _, _, cx| this.leave(cx))))),
             )
             .child(
                 div()
@@ -432,18 +493,22 @@ impl Shell {
                                 s.open_conv(None, w, cx);
                             })))
                             .child(section(tf("room.live", &[("n", &(streams.len() + live as usize))]).to_string()))
+                            // Ours first: its page (what we show, who watches).
                             .when(live, |d| {
-                                d.child(channel("ch-studio".into(), studio).child(div().size_2().rounded_full().bg(rgb(color::live()))).child(div().flex_1().truncate().child(t("lay.your_stream"))).child(div().text_xs().text_color(rgb(color::muted())).child(t("lay.studio"))).on_click(cx.listener(|s, _, _, cx| {
+                                let game = self.snap.game.as_ref().map(|g| g.name.clone());
+                                d.child(live_row("ch-studio".into(), &me, t("lay.your_stream").to_string(), game, studio).on_click(cx.listener(|s, _, _, cx| {
                                     s.layout.studio = true;
                                     cx.notify();
                                 })))
                             })
                             .children(streams.iter().map(|p| {
                                 let id = p.id;
-                                channel(SharedString::from(format!("ch-live-{id}")), false)
-                                    .child(div().size_2().rounded_full().bg(rgb(color::live())))
-                                    .child(div().flex_1().truncate().child(p.name.clone()))
-                                    .child(div().text_xs().text_color(rgb(if p.watching { color::text() } else { color::accent() })).child(t(if p.watching { "lay.watching" } else { "card.watch" })))
+                                live_row(SharedString::from(format!("ch-live-{id}")), &p.name, p.name.clone(), p.game.clone(), false)
+                                    .child(if p.watching {
+                                        div().flex_none().text_xs().text_color(rgb(color::muted())).child(t("lay.watching"))
+                                    } else {
+                                        div().flex_none().h(px(26.)).px_2p5().flex().items_center().rounded_md().bg(rgb(color::accent())).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::on_accent())).child(t("card.watch"))
+                                    })
                                     .on_click(cx.listener(move |s, _, _, cx| {
                                         s.layout.studio = false;
                                         s.chat.home = false;
@@ -478,23 +543,32 @@ impl Shell {
                                         }
                                     }))
                                     .child(crate::with_moon(voice_avatar(&p.name, v.speaking.contains(&p.id)), p.idle, color::side()))
-                                    .when_some(p.idle, |d, secs| d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::idle_text(secs)).build(w, cx)))
+                                    .when_some(p.idle, |d, secs| d.tooltip(crate::tip::tip(crate::idle_text(secs))))
                                     .child(div().flex_1().min_w_0().truncate().text_color(rgb(if v.speaking.contains(&p.id) { color::bright() } else { color::text() })).child(p.name.clone()))
-                                    .children(side_link_badge(id, voice_link(v, id), shell.clone()))
+                                    .children(crate::link_badge(format!("voice-link-{id}"), voice_link(v, id)))
                                     .when(!me && crate::voice_ui::muted_here(&app_core, v.joined, id, &p.name), |d| d.child(div().id(SharedString::from(format!("muted-here-{id}"))).text_color(rgb(color::muted())).child(Icon::default().path("icons/volume-x.svg").small())))
                                     .when(muted, |d| d.child(div().text_color(rgb(color::live())).child(Icon::default().path("icons/mic-off.svg").small())))
                                     .when(deaf, |d| d.child(div().text_color(rgb(color::live())).child(Icon::default().path("icons/headphone-off.svg").small())))
                             }))
                             .when(!v.joined, |d| {
                                 d.child(
-                                    row()
+                                    div()
                                         .id("join-voice")
                                         .mx_2()
-                                        .px_2()
+                                        .mt_1p5()
+                                        .h(px(36.))
+                                        .px_3()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.))
                                         .rounded_md()
+                                        .border_1()
+                                        .border_color(rgb(0x2f6b52))
+                                        .bg(rgb(0x1d3a2f))
                                         .cursor_pointer()
-                                        .text_color(rgb(color::muted()))
-                                        .hover(|s| s.bg(rgb(color::hover())).text_color(rgb(color::bright())))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0x8fe3bd))
+                                        .hover(|s| s.bg(rgb(0x24493b)).text_color(rgb(0xb5f2d6)))
                                         .child(Icon::default().path("icons/headphones.svg").small())
                                         .child(t("voice.join"))
                                         .on_click(cx.listener(|s, _, _, cx| s.join_voice(cx))),
@@ -506,50 +580,79 @@ impl Shell {
             .when(self.snap.connected && (self.snap.voice.joined || self.snap.voice.elsewhere.is_some()), |d| d.child(self.voice_bar(cx)))
             // The game we play, above our name (as Discord).
             .children(self.game_bar(self.act.live.is_some(), cx))
-            // Live anywhere (a room in the background too): its buttons, not "Go live".
-            .child(self.user_bar(&me, self.act.live.is_some(), cx))
+            .children(self.live_block(cx))
+            .child(self.user_bar(&me, cx))
     }
 
-    /// Our name, live or not, the settings, and "Go live".
-    fn user_bar(&self, me: &str, live: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The app's main button over our name: "Start streaming"; live anywhere (a room in the
+    /// background too): since when, how many watch, and changing or ending it.
+    fn live_block(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let live = self.act.live.is_some();
+        if !live && !self.snap.connected {
+            return None;
+        }
+        let block = div().flex_none().px_3().py(px(10.)).bg(rgb(color::bar()));
+        if !live {
+            return Some(block.child(Button::new("go-live").cursor_pointer().primary().w_full().icon(Icon::default().path("icons/screen-share.svg")).label(t("room.go_live")).on_click(cx.listener(|s, _, w, cx| s.open_golive(false, w, cx)))));
+        }
+        let head = self.snap.live.as_ref().map(|l| {
+            let tip = crate::room::live_for(l.since_secs);
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .pb_2()
+                .child(div().size_2().flex_none().rounded_full().bg(rgb(color::live())))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(t("live.on_air")))
+                .child(div().id("live-time").flex_none().text_xs().text_color(rgb(color::muted())).tooltip(crate::tip::tip(tip)).child(format!("{} · {}", tf("live.watching", &[("n", &l.viewers.len())]), crate::room::clock(l.since_secs))))
+        });
+        Some(
+            block.children(head).child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(Button::new("change-live").cursor_pointer().w_full().label(t("live.change")).on_click(cx.listener(|s, _, w, cx| s.open_golive(true, w, cx)))))
+                    .child(div().flex_1().min_w_0().child(Button::new("end-live").cursor_pointer().danger().w_full().label(t("live.finish")).on_click(cx.listener(|s, _, _, cx| {
+                        let c = s.core.clone();
+                        s.in_order_then_tick(move || core::end_live_anywhere(&c), cx);
+                    })))),
+            ),
+        )
+    }
+
+    /// Our name, how our connection stands, the settings.
+    fn user_bar(&self, me: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let lost = self.snap.reconnecting || self.failed.is_some();
         row()
             .h(px(56.))
             .flex_none()
+            .pr_2()
             .bg(rgb(color::bar()))
             .child(crate::with_moon(avatar(me), self.snap.peers.iter().find(|p| p.me).and_then(|p| p.idle), color::bar()))
-            // Live: only the time (with the buttons beside it the words did not fit), the words
-            // on hover.
             // Our name: a click changes it in the open room (as the room menu's "Change my
             // name"; a direct connection has no room to keep it in).
-            .child(div().flex_1().min_w_0().flex().flex_col().child({
-                let name = div().id("me-name").truncate().text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD).child(me.to_string());
-                if self.rename_me_room().is_some() {
-                    name.cursor_pointer().hover(|s| s.underline()).tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t("rooms.rename")).build(w, cx)).on_click(cx.listener(|s, _, w, cx| s.rename_me(w, cx))).into_any_element()
-                } else {
-                    name.into_any_element()
-                }
-            }).child(match &self.snap.live {
-                Some(l) => {
-                    let tip = crate::room::live_for(l.since_secs);
-                    div().id("live-time").truncate().text_xs().text_color(rgb(0xff9aa0)).child(format!("● {}", crate::room::clock(l.since_secs))).tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx)).into_any_element()
-                }
-                None if live => div().truncate().text_xs().text_color(rgb(0xff9aa0)).child("● LIVE").into_any_element(),
-                // In a room: how our connection stands (a click: everyone's, "My connection").
-                None if self.snap.connected => self.link_line(cx).into_any_element(),
-                None => div().truncate().text_xs().text_color(rgb(color::muted())).child(t("room.not_live")).into_any_element(),
-            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child({
+                        let name = div().id("me-name").truncate().text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD).child(me.to_string());
+                        if self.rename_me_room().is_some() {
+                            name.cursor_pointer().hover(|s| s.underline()).tooltip(crate::tip::tip(t("rooms.rename"))).on_click(cx.listener(|s, _, w, cx| s.rename_me(w, cx))).into_any_element()
+                        } else {
+                            name.into_any_element()
+                        }
+                    })
+                    // In a room: how our connection stands (a click: everyone's, "My connection").
+                    .children(if lost {
+                        Some(div().truncate().text_xs().text_color(rgb(crate::ui::AMBER)).child(format!("● {}", t("link.none"))).into_any_element())
+                    } else {
+                        self.snap.connected.then(|| self.link_line(cx).into_any_element())
+                    }),
+            )
             .child(icon_button("settings-btn", "icons/settings.svg", t("set.open"), color::bright()).on_click(cx.listener(|s, _, w, cx| s.open_settings(crate::dialogs::SetTab::General, w, cx))))
-            .when(self.snap.connected && !live, |d| {
-                d.child(Button::new("go-live").cursor_pointer().primary().small().icon(Icon::default().path("icons/monitor.svg")).tooltip(t("room.go_live")).on_click(cx.listener(|s, _, w, cx| s.open_golive(false, w, cx))))
-            })
-            // Live: change the stream's settings, or end it, where it was started.
-            .when(live, |d| {
-                d.child(Button::new("change-live").cursor_pointer().small().icon(Icon::default().path("icons/sliders-horizontal.svg")).tooltip(t("live.change")).on_click(cx.listener(|s, _, w, cx| s.open_golive(true, w, cx))))
-                    .child(Button::new("end-live").cursor_pointer().danger().small().icon(Icon::default().path("icons/monitor-off.svg")).tooltip(t("live.end")).on_click(cx.listener(|s, _, _, cx| {
-                        let c = s.core.clone();
-                        s.in_order_then_tick(move || core::end_live_anywhere(&c), cx);
-                    })))
-            })
     }
 
     /// Home's side panel: every private chat, newest first, then people online in a shared
@@ -593,7 +696,8 @@ impl Shell {
             .children(self.activity_lines(cx))
             // Voice, wherever it is, shows on Home too (as Discord's "Voice Connected").
             .when(self.snap.voice.joined || self.snap.voice.elsewhere.is_some(), |d| d.child(self.voice_bar(cx)))
-            .child(self.user_bar(&me, self.act.live.is_some(), cx))
+            .children(self.live_block(cx))
+            .child(self.user_bar(&me, cx))
     }
 
     /// Home's middle: the private chat on screen.
@@ -649,7 +753,7 @@ impl Shell {
                 .when(p.away && !me, |d| d.opacity(0.55))
                 .when(!me, |d| d.cursor_pointer().hover(|s| s.bg(rgb(color::hover()))))
                 .child(crate::with_moon(avatar(&p.name), p.idle, color::side()))
-                .when_some(p.idle, |d, secs| d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::idle_text(secs)).build(w, cx)))
+                .when_some(p.idle, |d, secs| d.tooltip(crate::tip::tip(crate::idle_text(secs))))
                 .child(
                     div()
                         .flex_1()
@@ -662,7 +766,11 @@ impl Shell {
                         .when_some(p.game.clone().filter(|_| !p.away || me), |d, g| d.child(div().id(SharedString::from(format!("playing-{id}"))).truncate().text_xs().text_color(rgb(color::muted())).child(crate::i18n::tf("room.playing", &[("game", &g)])))),
                 )
                 .when(p.streaming, |d| d.child(div().px_1p5().rounded_sm().bg(rgb(color::live())).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child("LIVE")))
-                .when(!me, |d| d.on_click(cx.listener(move |s, _, w, cx| s.message_person(id, w, cx))))
+                .when(!me, |d| {
+                    let name = p.name.clone();
+                    d.on_click(cx.listener(move |s, _, w, cx| s.message_person(id, w, cx)))
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |s, e: &MouseDownEvent, w, cx| s.open_voice_menu(id, name.clone(), e.position, w, cx)))
+                })
         };
         div()
             .id("people")
@@ -765,12 +873,8 @@ impl Shell {
             tf("hint.background", &[("name", &name), ("shown", &w.shown_fps.round()), ("rx", &w.received_fps.round())]).to_string()
         });
         let hint = if self.snap.reconnecting { Some(t("notice.reconnecting").to_string()) } else { hint };
-        let notice = self.error.clone();
-        let line = match (&notice, &hint) {
-            (Some(n), _) => Some((n.clone(), 0x3b2326, 0xffb4b4)),
-            (None, Some(h)) => Some((h.clone(), 0x3a3220, 0xf0d48a)),
-            _ => None,
-        };
+        let line = self.error.clone().map(|n| (n, 0x3b2326, 0xffb4b4)).or(hint.map(|h| (h, 0x3a3220, 0xf0d48a)));
+        let row = self.notice_row(cx);
         if studio {
             let l = live.clone().unwrap();
             // Narrow: the header's buttons (change, end) at the top of the panel instead.
@@ -785,7 +889,7 @@ impl Shell {
                         s.in_order_then_tick(move || core::end_live_anywhere(&c), cx);
                     })))
             });
-            let body = crate::scroll_y(div().id("below").overflow_y_scroll().track_scroll(&self.room.below).child(div().px_4().py_4().flex().flex_col().gap_4().children(buttons).when_some(line, |d, (text, bg, fg)| d.child(div().p_3().rounded_md().bg(rgb(bg)).text_color(rgb(fg)).child(text))).child(self.live_panel(&l, cx))), &self.room.below).flex_1().min_h_0();
+            let body = crate::scroll_y(div().id("below").overflow_y_scroll().track_scroll(&self.room.below).child(div().px_4().py_4().flex().flex_col().gap_4().children(buttons).children(row).child(self.live_panel(&l, cx))), &self.room.below).flex_1().min_h_0();
             return div().flex_1().h_full().min_w_0().bg(rgb(color::main())).flex().flex_col().child(header).child(body).into_any_element();
         }
         // The stage's height: as dragged, but the chat keeps at least CHAT_MIN.
@@ -899,8 +1003,8 @@ impl Shell {
                     .into_any_element()
             }
         });
-        // Stream-first: who else is live shows in the side panel's list, not over the streams.
-        let also = self.also_live(&others, cx).filter(|_| !ye);
+        // Who else is live shows in the side panel; a narrow window has it in a drawer.
+        let also = self.also_live(&others, cx).filter(|_| narrow);
         let chat = if ye {
             if history {
                 // The chat is in its column on the right.
@@ -963,18 +1067,7 @@ impl Shell {
         let overflow = self.room.overflow.clone();
         let center = self.room.center.clone();
         let stage_shown = !watched.is_empty() && !folded && !self.room.videos_hidden;
-        let floating = line.clone().filter(|_| !stage_shown && std::env::var_os("STREAMER_DEBUG_LINE_IN_FLOW").is_none()).map(|(text, bg, fg)| {
-            let tip = text.clone();
-            div()
-                .absolute()
-                .top(px(56.))
-                .left_0()
-                .right_0()
-                .px_4()
-                .flex()
-                .justify_center()
-                .child(div().id("below-line").max_w_full().h(px(30.)).flex().items_center().px_3().rounded_md().shadow_md().bg(rgb(bg)).text_color(rgb(fg)).text_xs().tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)).child(div().min_w_0().truncate().child(text)))
-        });
+        let row = row.filter(|_| !stage_shown && std::env::var_os("STREAMER_DEBUG_LINE_IN_FLOW").is_none());
         div()
             .id("center")
             .relative()
@@ -985,10 +1078,11 @@ impl Shell {
             .flex()
             .flex_col()
             .child(header)
-            // An error or "reconnecting": floating under the header, over what is there, instead
-            // of a line that came and went and moved the videos and the chat (2026-12-04). Over
-            // shown videos it is said on them (the video windows lie above this one).
-            // STREAMER_DEBUG_LINE_IN_FLOW: a line in the layout, as before (the spoiled variant).
+            // An error or "reconnecting": a row under the header that covers nothing (the chat
+            // gives it the height). Never with a video shown: it would move the picture
+            // (2026-12-04), so it is said on the video then.
+            // STREAMER_DEBUG_LINE_IN_FLOW: a line with the video too (the spoiled variant).
+            .when_some(row, |d, r| d.child(div().flex_none().px_4().pt_2().child(r)))
             .when_some(line.filter(|_| std::env::var_os("STREAMER_DEBUG_LINE_IN_FLOW").is_some()), |d, (text, bg, fg)| {
                 d.child(div().id("below-line").mx_4().mt_2().h(px(30.)).flex_none().flex().items_center().px_3().rounded_md().bg(rgb(bg)).text_color(rgb(fg)).text_xs().child(div().min_w_0().truncate().child(text)))
             })
@@ -1010,8 +1104,6 @@ impl Shell {
                 .h(px(0.))
                 .flex_none(),
             )
-            // The floating line, drawn over the rest.
-            .children(floating)
             // Dragging the stage's edge: anywhere over the middle, until the button is let go.
             .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
                 if let Some((y0, h0)) = s.layout.drag {
@@ -1136,7 +1228,7 @@ impl Shell {
         } else if self.snap.connected && !self.joining {
             if core::chats::enabled() { self.center_room(window, cx) } else { self.render_room(cx) }
         } else {
-            self.main().into_any_element()
+            self.main(cx).into_any_element()
         };
         let voice = (self.snap.connected && (self.snap.voice.joined || self.snap.voice.elsewhere.is_some())).then(|| self.voice_bar(cx));
         let drawer = self.layout.drawer.then(|| {

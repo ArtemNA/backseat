@@ -165,19 +165,42 @@ impl ChatPanel {
 }
 
 /// Local time of a message: "14:05", or "29.11 14:05" on another day.
-pub(crate) fn when(ts: i64) -> String {
+fn local(ms: i64) -> Option<windows::Win32::Foundation::SYSTEMTIME> {
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-    let local = |ms: i64| -> Option<SYSTEMTIME> {
-        let ft = (ms as u64 + 11_644_473_600_000) * 10_000;
-        let f = FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 };
-        let (mut utc, mut loc) = (SYSTEMTIME::default(), SYSTEMTIME::default());
-        unsafe {
-            FileTimeToSystemTime(&f, &mut utc).ok()?;
-            SystemTimeToTzSpecificLocalTime(None, &utc, &mut loc).ok()?;
-        }
-        Some(loc)
-    };
+    let ft = (ms as u64 + 11_644_473_600_000) * 10_000;
+    let f = FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 };
+    let (mut utc, mut loc) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    unsafe {
+        FileTimeToSystemTime(&f, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut loc).ok()?;
+    }
+    Some(loc)
+}
+
+/// The day of a time here, to tell one day's messages from the next's.
+fn day_of(ts: i64) -> (u16, u16, u16) {
+    local(ts).map(|d| (d.wYear, d.wMonth, d.wDay)).unwrap_or_default()
+}
+
+/// "today", "yesterday", "Monday, 21 December" (another year: with it).
+fn day_text(ts: i64) -> SharedString {
+    let day = day_of(ts);
+    let now = chat::now_ms();
+    if day == day_of(now) {
+        return t("chat.today");
+    }
+    if day == day_of(now - 24 * 3600 * 1000) {
+        return t("chat.yesterday");
+    }
+    let Some(d) = local(ts) else { return SharedString::default() };
+    let (weekdays, months) = (t("chat.weekdays"), t("chat.months"));
+    let pick = |list: &str, i: usize| list.split(',').nth(i).unwrap_or_default().to_string();
+    let text = tf("chat.day", &[("weekday", &pick(&weekdays, d.wDayOfWeek as usize)), ("day", &d.wDay), ("month", &pick(&months, (d.wMonth as usize).saturating_sub(1)))]);
+    if day.0 == day_of(now).0 { text } else { format!("{text} {}", d.wYear).into() }
+}
+
+pub(crate) fn when(ts: i64) -> String {
     let (Some(m), Some(now)) = (local(ts), local(chat::now_ms())) else { return String::new() };
     if (m.wYear, m.wMonth, m.wDay) == (now.wYear, now.wMonth, now.wDay) {
         format!("{:02}:{:02}", m.wHour, m.wMinute)
@@ -721,53 +744,28 @@ impl Shell {
         cx.notify();
     }
 
-    pub fn render_msg_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn render_msg_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let m = self.chat.menu.clone()?;
-        let items = self.msg_menu_items(&m);
-        // Kept inside the window.
-        let size = window.viewport_size();
-        let (w, h) = (px(220.), px(12. + 34. * items.len() as f32));
-        let at = point(m.at.x.min(size.width - w - px(4.)).max(px(0.)), m.at.y.min(size.height - h - px(4.)).max(px(0.)));
         let close = |this: &mut Shell, cx: &mut Context<Shell>| {
             this.chat.menu = None;
             cx.notify();
         };
+        let items = self.msg_menu_items(&m).into_iter().map(|(key, label)| {
+            let icon = match key {
+                "reply" => "icons/reply.svg",
+                "dm" => "icons/message-square.svg",
+                "copy_link" => "icons/link.svg",
+                _ => "icons/copy.svg",
+            };
+            // It acts on the message box, in the main window.
+            crate::ui::item(SharedString::from(format!("msg-menu-{key}")), icon, label, None).on_click(cx.listener(move |this, _, window, cx| this.in_main_window(window, cx, move |s, w, cx| s.msg_menu_pick(key, w, cx))))
+        });
+        let card = crate::ui::menu("msg-menu", 236.).children(items);
         Some(
-            div()
-                .id("msg-menu-backdrop")
-                .absolute()
-                .inset_0()
-                .occlude()
+            crate::ui::backdrop("msg-menu-backdrop")
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| close(this, cx)))
                 .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| close(this, cx)))
-                .child(
-                    div()
-                        .id("msg-menu")
-                        .absolute()
-                        .left(at.x)
-                        .top(at.y)
-                        .w(w)
-                        .p_1p5()
-                        .rounded_lg()
-                        .bg(rgb(color::popup()))
-                        .border_1()
-                        .border_color(rgb(color::line()))
-                        .flex()
-                        .flex_col()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .children(items.into_iter().map(|(key, label)| {
-                            div()
-                                .id(SharedString::from(format!("msg-menu-{key}")))
-                                .px_3()
-                                .py_1p5()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .text_color(rgb(color::text()))
-                                .hover(|s| s.bg(rgb(0x3b6fd8)).text_color(rgb(color::bright())))
-                                .child(label)
-                                .on_click(cx.listener(move |this, _, window, cx| this.msg_menu_pick(key, window, cx)))
-                        })),
-                )
+                .child(crate::ui::at(m.at, card))
                 .into_any_element(),
         )
     }
@@ -870,16 +868,24 @@ impl Shell {
         // can be scrolled to by its message's index.
         let mut list = div().id("chat-scroll").overflow_y_scroll().track_scroll(&p.scroll).flex().flex_col().pb_2();
         let mut prev: Option<&MsgView> = None;
+        // "Delivered" only by our last message; one not delivered yet says so wherever it is.
+        let last_mine = p.msgs.iter().rposition(|m| m.mine);
         for (i, m) in p.msgs.iter().enumerate() {
             let new_here = new_ix == Some(i);
             // A new group when the author changes or 5 minutes passed (or after the line).
-            let head = new_here || prev.is_none_or(|x| x.author != m.author || m.ts - x.ts > 5 * 60_000);
-            let msg = self.message(i, m, head, me_weak.clone(), window, cx);
-            list = list.child(if new_here {
+            let new_day = prev.is_none_or(|x| day_of(x.ts) != day_of(m.ts));
+            let head = new_here || new_day || prev.is_none_or(|x| x.author != m.author || m.ts - x.ts > 5 * 60_000);
+            let msg = self.message(i, m, head, last_mine == Some(i), me_weak.clone(), window, cx);
+            // (One child per message, so its index is the message's. The first one takes what is
+            // free above: a short conversation starts by the message box, at the bottom.)
+            list = list.child(if new_here || new_day || i == 0 {
+                let line = || div().flex_1().h(px(1.)).bg(rgb(color::line()));
                 div()
                     .flex()
                     .flex_col()
-                    .child(
+                    .when(i == 0, |d| d.mt_auto())
+                    .when(new_day, |d| d.child(div().mx_4().mt_3().mb_1().flex().items_center().gap_3().child(line()).child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::muted())).child(day_text(m.ts))).child(line())))
+                    .when(new_here, |d| d.child(
                         div()
                             .id("new-line")
                             .mx_4()
@@ -889,7 +895,7 @@ impl Shell {
                             .gap_2()
                             .child(div().flex_1().h(px(1.)).bg(rgb(color::live())))
                             .child(div().px_1p5().rounded_sm().bg(rgb(color::live())).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child(t("chat.new"))),
-                    )
+                    ))
                     .child(msg)
                     .into_any_element()
             } else {
@@ -987,15 +993,16 @@ impl Shell {
         // A private chat with someone online here: a direct connection with them (0.5).
         let dv = backseat_core::dm_direct::view();
         let direct_btn = (private && self.dm_direct_target().is_some() && dv.outgoing.is_none() && !dv.making).then(|| {
-            div().mx_4().mb_1().flex().child(
+            div().mx_4().mb_1().flex().child(crate::tip::over(
+                "dm-direct-tip",
+                t("dmd.button_tip"),
                 gpui_kit::component::button::Button::new("dm-direct")
                     .cursor_pointer()
                     .small()
                     .icon(Icon::default().path("icons/zap.svg"))
                     .label(t("dmd.button"))
-                    .tooltip(t("dmd.button_tip"))
                     .on_click(cx.listener(|s, _, _, cx| s.dm_direct_invite(cx))),
-            )
+            ))
         });
         let p = &self.chat;
         div()
@@ -1061,7 +1068,7 @@ impl Shell {
                     .child(crate::icon_button("chat-send", "icons/send.svg", t("chat.send"), color::bright()).mb_1().when(p.sending, |d| d.opacity(0.5)).on_click(cx.listener(|s, _, w, cx| s.send_chat(w, cx)))),
             )
     }
-    fn message(&self, ix: usize, m: &MsgView, head: bool, shell: WeakEntity<Shell>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn message(&self, ix: usize, m: &MsgView, head: bool, last_mine: bool, shell: WeakEntity<Shell>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let _ = window;
         let group: SharedString = format!("msg-{}", m.id).into();
         // Parsed once per message, not at every draw (the window redraws ~5 times a second
@@ -1089,7 +1096,48 @@ impl Shell {
         }
         // (Copying is on code blocks only: a whole message's copy button was clutter.)
         let menu = MsgMenu { at: point(px(0.), px(0.)), selected: String::new(), link: None, name: m.name.clone(), author: m.author.clone(), mine: m.mine, text: m.text.clone() };
-        let status = m.mine.then(|| if m.delivered > 0 { tf("chat.delivered", &[("n", &m.delivered)]).to_string() } else { t("chat.sent").to_string() });
+        // Ours: not with anyone yet (always said), or with how many (the last one only).
+        let status = match (m.mine, m.delivered) {
+            (false, _) => None,
+            (true, 0) => Some((t("chat.sent"), "icons/clock.svg", color::muted())),
+            (true, n) => last_mine.then(|| (tf("chat.delivered", &[("n", &n)]), "icons/check.svg", color::muted())),
+        };
+        let (reply, more) = (menu.clone(), menu.clone());
+        let tool = |id: String, icon: &'static str, tip: SharedString| {
+            div()
+                .id(SharedString::from(id))
+                .size(px(26.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .cursor_pointer()
+                .text_color(rgb(color::text()))
+                .hover(|s| s.bg(rgb(color::hover())).text_color(rgb(color::bright())))
+                .tooltip(crate::tip::tip(tip))
+                .child(Icon::default().path(icon).small())
+        };
+        // What can be done with a message, by it while the pointer is on it.
+        let tools = div()
+            .absolute()
+            .right_5()
+            .top(px(-14.))
+            .h(px(32.))
+            .px(px(3.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(color::line()))
+            .bg(rgb(color::popup()))
+            .invisible()
+            .group_hover(group.clone(), |s| s.visible())
+            .child(tool(format!("reply-{}", m.id), "icons/reply.svg", t("chat.menu_reply")).on_click(cx.listener(move |s, _, window, cx| {
+                s.chat.menu = Some(reply.clone());
+                s.msg_menu_pick("reply", window, cx);
+            })))
+            .child(tool(format!("more-{}", m.id), "icons/ellipsis.svg", t("tile.more")).on_click(cx.listener(move |s, e: &ClickEvent, window, cx| s.open_msg_menu(more.clone(), e.position(), window, cx))));
         div()
             .id(SharedString::from(format!("m-{}", m.id)))
             .group(group)
@@ -1098,8 +1146,6 @@ impl Shell {
             // A little air between messages, more between authors.
             .when(head, |d| d.pt_4())
             .py_1()
-            // Ours stand apart: a faint tint and a line in the accent colour on the left.
-            .when(m.mine, |d| d.bg(tint(color::accent(), 0.07)).border_l_2().border_color(tint(color::accent(), 0.6)))
             .hover(|s| s.bg(rgb(color::soft())))
             .on_mouse_down(MouseButton::Right, cx.listener(move |s, e: &MouseDownEvent, window, cx| s.open_msg_menu(menu.clone(), e.position, window, cx)))
             .flex()
@@ -1111,10 +1157,11 @@ impl Shell {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .when(head, |d| d.child(div().flex().items_baseline().gap_2().child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(if m.mine { color::link() } else { color::bright() })).child(m.name.clone())).child(div().text_xs().text_color(rgb(color::quiet())).child(when(m.ts))).when_some(status.clone(), |d, s| d.child(div().text_xs().text_color(rgb(color::quiet())).child(s)))))
-                    .when(!head && status.is_some(), |d| d)
-                    .child(body),
+                    .when(head, |d| d.child(div().flex().items_baseline().gap_2().child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(m.name.clone())).child(div().text_xs().text_color(rgb(color::muted())).child(when(m.ts)))))
+                    .child(body)
+                    .children(status.map(|(text, icon, c)| div().pt_0p5().flex().items_center().gap_1().text_xs().text_color(rgb(c)).child(Icon::default().path(icon).xsmall()).child(text))),
             )
+            .child(tools)
             .into_any_element()
     }
 
@@ -1361,10 +1408,7 @@ impl Shell {
                         .cursor_pointer()
                         .hover(|s| s.bg(rgba(0xffffff26)))
                         .child(Icon::default().path("icons/folder-open.svg").small())
-                        .tooltip({
-                            let label = t("chat.show_folder");
-                            move |w, cx| gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(w, cx)
-                        })
+                        .tooltip(crate::tip::tip(t("chat.show_folder")))
                         .on_click(cx.listener(move |s, _, _, cx| {
                             // Not the lightbox under it as well.
                             cx.stop_propagation();
@@ -1924,8 +1968,7 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                 "room" => s.open_conv(None, window, cx),
                 // An error said in the room (as a failed action says one).
                 "error" => {
-                    s.error = Some(arg.clone());
-                    s.error_since = Some(Instant::now());
+                    s.problem(arg.clone(), None);
                 }
                 // Search: the box's text, a filter by name (files, images, links, code, day,
                 // week), every chat or this one, and the first result opened.

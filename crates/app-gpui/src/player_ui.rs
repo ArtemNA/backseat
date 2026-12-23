@@ -58,8 +58,7 @@ impl Shell {
             if let Err(e) = task.await {
                 eprintln!("player: not opened: {e}");
                 let _ = this.update(cx, |s, cx| {
-                    s.error = Some(tf("player.failed", &[("e", &e)]).to_string());
-                    s.error_since = Some(std::time::Instant::now());
+                    s.problem(tf("player.failed", &[("e", &e)]), None);
                     cx.notify();
                 });
             }
