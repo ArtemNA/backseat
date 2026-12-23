@@ -206,7 +206,7 @@ checksum = "d301b3b94cb4b2f23d7917810addbbaff90738e0ca2be692bd027e70d7e0330c"
 
 [[package]]
 name = "app-gpui"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "backseat-core",
  "base64 0.22.1",
@@ -648,7 +648,7 @@ dependencies = [
 
 [[package]]
 name = "backseat-core"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "base64 0.22.1",
  "chat",
@@ -1011,7 +1011,7 @@ dependencies = [
 
 [[package]]
 name = "chat"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -3628,7 +3628,7 @@ dependencies = [
 
 [[package]]
 name = "host"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "gstreamer",
  "media",
@@ -4702,7 +4702,7 @@ dependencies = [
 
 [[package]]
 name = "media"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "base64 0.22.1",
  "deep_filter",
@@ -4917,7 +4917,7 @@ dependencies = [
 
 [[package]]
 name = "nat"
-version = "0.5.3"
+version = "0.5.4"
 
 [[package]]
 name = "native-tls"
@@ -6210,7 +6210,7 @@ dependencies = [
 
 [[package]]
 name = "protocol"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -7273,7 +7273,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "axum",
  "futures-util",
@@ -8828,7 +8828,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "viewer"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "chat",
  "gstreamer",
