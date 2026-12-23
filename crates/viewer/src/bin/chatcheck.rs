@@ -232,6 +232,7 @@ fn main() {
                     }
                     chat::Event::Direct { name, what, .. } => println!("chatdirect {what} from {name}"),
                     chat::Event::KeyChanged { name, .. } => println!("chatkeychanged {name}"),
+                    chat::Event::TooOld { peer } => println!("chattooold {peer}"),
                     chat::Event::InBetween { name, .. } => println!("chatinbetween {name}"),
                 },
             ));

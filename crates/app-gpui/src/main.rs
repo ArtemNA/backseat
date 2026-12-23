@@ -177,6 +177,8 @@ struct Shell {
     pub(crate) installing: Option<String>,
     /// The "version X is available" bar was closed (this run).
     update_hidden: bool,
+    /// Members whose "runs an old version" bar was closed.
+    pub(crate) old_hidden: std::collections::HashSet<u64>,
     /// The bar offering the longer delay for this session is up (`delay_ui`).
     pub(crate) delay_offer: bool,
     /// Temporary rooms that ended while this app ran: never put back on the rail.
@@ -249,7 +251,7 @@ impl Shell {
         let join = join::Join::new(window, cx);
         let chat = chat_ui::ChatPanel::new(window, cx);
         let search = search_ui::SearchPanel::new(window, cx);
-        let mut shell = Shell { core, notice_hold: Default::default(), snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, delay_offer: false, voice_menu: None, link_menu: None, dialog_win: None, dialog_win_busy: false, main_win: Some(window.window_handle()), link_at: None, my_link: Default::default(), game_menu: None, link_tip: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), over_seen: Default::default(), search };
+        let mut shell = Shell { core, notice_hold: Default::default(), snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, old_hidden: Default::default(), delay_offer: false, voice_menu: None, link_menu: None, dialog_win: None, dialog_win_busy: false, main_win: Some(window.window_handle()), link_at: None, my_link: Default::default(), game_menu: None, link_tip: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), over_seen: Default::default(), search };
         voice_ui::apply_settings(&shell.core);
         delay_ui::apply();
         // Before any room opens: what the app did when it went down moments ago comes back.
@@ -1494,6 +1496,8 @@ impl Render for Shell {
             .children(self.dm_direct_bar(cx))
             // A member whose key is not the one known for their name: "Trust" (round 6).
             .children(self.key_bar(cx))
+            // Members we have no connection with because of their version.
+            .children(self.old_version_bar(cx))
             // Theater mode: the highlighted stream on the whole window, nothing else.
             .when(theater, |d| d.child(self.theater_view(window, cx)))
             .when(!theater && self.narrow(), |d| d.child(self.narrow_body(window, cx)))

@@ -545,6 +545,22 @@ impl ChatLinks {
         p
     }
 
+    /// `id` runs a version before 0.5 (its version, or its chat's hello, says so): no link with
+    /// it, one made before that was known goes.
+    pub fn too_old(&self, id: PeerId) {
+        if matches!(self.kinds.lock().unwrap().insert(id, Kind::Old), Some(Kind::Old)) {
+            return;
+        }
+        eprintln!("chat: {id} runs a version before 0.5: no link with it");
+        // Not on this thread: it may be the link's own, which closing it waits for.
+        let me = self.me_weak.get().cloned().unwrap_or_default();
+        std::thread::spawn(move || {
+            if let Some(c) = me.upgrade() {
+                c.remove(id);
+            }
+        });
+    }
+
     /// `id` runs a version before 0.5 (surely: `Age::Old`).
     pub fn is_old(&self, id: PeerId) -> bool {
         self.kinds.lock().unwrap().get(&id).and_then(|k| k.age()) == Some(Age::Old)
@@ -586,20 +602,18 @@ impl ChatLinks {
             let digits: String = payload.trim().chars().take_while(|c| c.is_ascii_digit()).take(9).collect();
             digits.parse::<u32>().unwrap_or(0) < 2
         };
+        // Also one taken for a newer one: 0.4's "hi" may come before its version (two threads of
+        // it send them).
+        if old {
+            self.too_old(from);
+            self.tell_version(from, TELL_AGAIN);
+            return;
+        }
         let new = {
             let mut kinds = self.kinds.lock().unwrap();
             let k = kinds.entry(from).or_insert_with(Kind::asked);
             match k {
                 Kind::Known => false,
-                _ if old => {
-                    if !matches!(k, Kind::Old) {
-                        eprintln!("chat: {from} runs a version before 0.5 (says {payload:?}): no link with it");
-                    }
-                    *k = Kind::Old;
-                    drop(kinds);
-                    self.tell_version(from, TELL_AGAIN);
-                    return;
-                }
                 // Its version said it is old: nothing more of it is taken (a newer "v" is: it
                 // came back updated under the same id).
                 Kind::Old if kind != "v" => return,
@@ -1644,6 +1658,25 @@ mod tests {
         // Gone while we were away from the server: nothing kept for whoever gets the id next.
         c.keep(&[1, 4]);
         assert!(c.outdated().is_empty() && c.peer(4).is_some());
+        c.stop();
+    }
+
+    /// 0.4's "hi" before its version: the link made on it goes once the version comes.
+    #[test]
+    fn a_version_that_comes_late_still_counts() {
+        gst::init().unwrap();
+        let c = ChatLinks::new(1, IceConfig::default(), Puncher::new(Arc::new(|_, _, _| {})), |_| Arc::new(Kept(Arc::default())));
+        c.on_message(4, "hi", "");
+        assert!(c.links.lock().unwrap().contains_key(&4));
+        c.on_message(4, "v", "1");
+        assert!(c.is_old(4) && c.peer(4).is_none());
+        let t = Instant::now();
+        while c.links.lock().unwrap().contains_key(&4) && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(c.links.lock().unwrap().is_empty(), "its link is gone");
+        c.on_message(4, "hi", "");
+        assert!(c.links.lock().unwrap().is_empty(), "and none is made");
         c.stop();
     }
 

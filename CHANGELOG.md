@@ -2,6 +2,10 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.6.0
+
+**Only 0.5 and later talk to each other now.** Versions before 0.5 no longer connect with this one: no chat, voice or stream with them. When a friend in your room still has one, a bar at the top says who, so you can ask them to update (in their app: Settings, Updates). Your own rooms, chat history, keys and settings stay as they are, whatever version you update from.
+
 ## 0.5.4
 
 **Back together sooner after a break.** Some pairs of friends can only reach each other through a hole punched in both routers' protection. When the network between them lost packets for a few minutes, the app tried twice, then waited 3 minutes and meanwhile made only direct tries, which cannot work for such a pair. Now it keeps punching, with short pauses (10 seconds at first, a minute at most), joins in when the friend's app starts first, and does so even when only one side noticed the break. It works best when both have 0.5.4.

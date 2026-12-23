@@ -142,6 +142,8 @@ pub enum Event {
     /// A member's proof on link `peer` does not hold for this link (it names other DTLS
     /// certificates, or is not theirs): someone is in between (round 4 of the review).
     InBetween { peer: PeerId, key: String, name: String },
+    /// A member's hello is one of a version before 0.5: not taken.
+    TooOld { peer: PeerId },
     /// A member (proven `key`) sent a direct connection's step (`Frame::Direct`).
     Direct { peer: PeerId, key: String, name: String, what: String, id: String, text: String },
 }
@@ -811,6 +813,7 @@ impl Engine {
             }
             if v < 2 {
                 eprintln!("chat: {peer} said hello as a version before 0.5; not taken");
+                events.push(Event::TooOld { peer });
                 return;
             }
             // One hello a link: a second one (never sent by us) would make our nonce and
@@ -1280,7 +1283,7 @@ mod tests {
         n.engines[&1].on_frame(9, &frame(&Frame::Hello { key, name: "B".into(), nonce: "00".repeat(16), v: 0, pq: None }));
         n.engines[&1].on_frame(9, &frame(&Frame::Proof { sig: "00".into(), v: 0, pq: None }));
         assert!(n.queue.lock().unwrap().is_empty() && n.engines[&1].peers().is_empty());
-        assert!(n.events[&1].lock().unwrap().is_empty());
+        assert!(matches!(n.events[&1].lock().unwrap()[..], [Event::TooOld { peer: 9 }]), "the links are told");
     }
 
     #[test]

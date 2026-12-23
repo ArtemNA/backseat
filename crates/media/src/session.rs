@@ -185,6 +185,9 @@ fn msg_kind(m: &ServerMsg) -> String {
 pub const DIRECT_INVITER: PeerId = 1;
 pub const DIRECT_INVITED: PeerId = 2;
 
+/// In the error of a watch of someone whose version is too old (the UI says it its own way).
+pub const OLD_VERSION: &str = "runs a version before 0.5";
+
 pub struct Session {
     client: Arc<ServerClient>,
     /// A direct session: the server's part is played by a control connection to the one
@@ -492,7 +495,7 @@ impl Session {
                 break p;
             }
             if chat.is_old(streamer) {
-                return Err(format!("{streamer} runs a version before 0.5: no stream"));
+                return Err(format!("{streamer} {OLD_VERSION}: no stream"));
             }
             if since.elapsed() >= Duration::from_secs(60) {
                 return Err(format!("the pair's connection with {streamer} is not up in 60 s: no stream"));

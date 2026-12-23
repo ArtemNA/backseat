@@ -149,7 +149,8 @@ impl Shell {
             let result = result.map(|_| ()).or_else(|e| if e.starts_with("already watching") { Ok(()) } else { Err(e) });
             let _ = this.update(cx, |s, cx| {
                 if let Err(e) = &result {
-                    s.error = Some(tf("notice.error", &[("msg", e)]).to_string());
+                    let name = s.snap.peers.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_default();
+                    s.error = Some(if e.contains(core::OLD_VERSION) { tf("version.old", &[("names", &name)]) } else { tf("notice.error", &[("msg", e)]) }.to_string());
                 }
                 s.tick(cx);
             });

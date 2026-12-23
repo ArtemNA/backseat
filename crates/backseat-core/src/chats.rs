@@ -203,6 +203,7 @@ pub fn attach(s: &Arc<Session>, name: &str) {
                         state().lock().unwrap().held.retain(|h| !(h.room == ev_room && h.peer == *peer));
                     }
                     Event::InBetween { peer, .. } => l.in_between(*peer),
+                    Event::TooOld { peer } => l.too_old(*peer),
                     _ => {}
                 }
             }
@@ -475,6 +476,8 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
             st.uploads.entry(file_id).or_default().insert(peer, (sent, size));
         }
         Event::Direct { key, name, what, id, text, .. } => direct_step = Some((key, name, what, id, text)),
+        // The links know (`attach`), the UI reads it there.
+        Event::TooOld { .. } => {}
         Event::InBetween { key, name, .. } => {
             eprintln!("chat: someone is in between on the link with a member ({})", crate::api::loggable(&name));
             st.in_between.insert(key);

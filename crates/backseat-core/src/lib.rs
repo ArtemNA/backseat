@@ -13,6 +13,7 @@ pub mod dm_direct;
 pub mod file_rights;
 pub mod player;
 mod preview;
+pub use media::session::OLD_VERSION;
 pub use preview::{is_youtube, link_host};
 pub mod sampler;
 pub mod update;
@@ -401,6 +402,9 @@ pub struct PeerView {
     pub game: Option<String>,
     /// Away from the computer for this many seconds (`idle`); None: here, or not shown.
     pub idle: Option<u64>,
+    /// No connection with them because of their version: surely before 0.5 (true), or they never
+    /// said it (false: older still, or the server loses their messages).
+    pub outdated: Option<bool>,
 }
 
 /// The game we play now (`games::main_game`), for the bar above our name.
@@ -1350,11 +1354,12 @@ fn snapshot_with(app: &App, take: bool) -> Snapshot {
     let in_direct = s.direct_peers();
     let games = s.game_peers();
     let idle = s.idle_peers();
+    let outdated: std::collections::HashMap<u64, bool> = s.chat().map(|c| c.outdated().into_iter().map(|(id, age)| (id, age == media::chat::Age::Old)).collect()).unwrap_or_default();
     let mine = game.as_ref().filter(|g| g.shared).map(|g| g.name.clone());
     let peers = s
         .peers()
         .into_iter()
-        .map(|p| PeerView { me: p.id == s.id, watching: watching.contains(&p.id), away: away.contains(&p.id), direct: in_direct.contains(&p.id), game: if p.id == s.id { mine.clone() } else { games.get(&p.id).cloned() }, idle: if p.id == s.id { my_idle } else { idle.get(&p.id).map(|d| d.as_secs()) }, id: p.id, name: p.name, streaming: p.streaming })
+        .map(|p| PeerView { me: p.id == s.id, watching: watching.contains(&p.id), away: away.contains(&p.id), direct: in_direct.contains(&p.id), game: if p.id == s.id { mine.clone() } else { games.get(&p.id).cloned() }, idle: if p.id == s.id { my_idle } else { idle.get(&p.id).map(|d| d.as_secs()) }, outdated: outdated.get(&p.id).copied(), id: p.id, name: p.name, streaming: p.streaming })
         .collect();
     Snapshot {
         connected: true,
