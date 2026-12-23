@@ -217,8 +217,21 @@ impl Filter {
         }
     }
     fn lets_in(&self, from: SocketAddr) -> bool {
-        !self.strict || self.sent.contains(&from)
+        (!self.strict || self.sent.contains(&from)) && !deaf()
     }
+}
+
+/// Tests only: STREAMER_DEBUG_PUNCH_DEAF=<from>-<to>: between those seconds after the first
+/// punch nothing that comes in is heard on the easy side: a path that loses one side's packets
+/// (2026-12-23: the friend heard our probes each time, we heard none of his answers).
+fn deaf() -> bool {
+    static AT: std::sync::OnceLock<Option<(Instant, f64, f64)>> = std::sync::OnceLock::new();
+    AT.get_or_init(|| {
+        let v = std::env::var("STREAMER_DEBUG_PUNCH_DEAF").ok()?;
+        let (a, b) = v.split_once('-')?;
+        Some((Instant::now(), a.parse().ok()?, b.parse().ok()?))
+    })
+    .is_some_and(|(t, a, b)| (a..b).contains(&t.elapsed().as_secs_f64()))
 }
 
 /// After a hole: tells the other side for a moment, so one lost packet does not leave it
@@ -530,10 +543,46 @@ pub type Send = Arc<dyn Fn(PeerId, &str, &str) + std::marker::Send + Sync>;
 #[derive(Debug, PartialEq)]
 pub struct Busy;
 
-/// After this many punches in a row with a peer that did not come through, no more for a
-/// while (a peer that cannot be punched cost 15 s of probing every round).
-const GIVE_UP_AFTER: u32 = 2;
-const GIVE_UP_FOR: Duration = Duration::from_secs(180);
+/// STREAMER_DEBUG_PUNCH_OLD_RETRY: 0.5.3's retries (the spoiled variant): 180 s without a punch
+/// after two that did not come through, a direct try after every one.
+pub fn old_retry() -> bool {
+    std::env::var_os("STREAMER_DEBUG_PUNCH_OLD_RETRY").is_some()
+}
+
+/// The pause after `fails` punches in a row with a peer that did not come through (each costs
+/// up to 3000 probes): none after the first, then longer each time, a minute at most. It was
+/// 180 s at once after two: a path that lost one side's packets for 2 to 4 minutes (2026-12-23,
+/// four times in 20 minutes) was back before the next punch.
+fn pause_after(fails: u32) -> Duration {
+    if old_retry() {
+        return Duration::from_secs(if fails >= 2 { 180 } else { 0 });
+    }
+    Duration::from_secs(match fails {
+        0 | 1 => 0,
+        2 => 10,
+        3 => 20,
+        4 => 40,
+        _ => 60,
+    })
+}
+
+/// The longest pause when the other side has started a punch meanwhile (we join it): short at
+/// first, then a little longer (each round leaves up to 3000 entries in our router's table).
+fn pause_when_asked(fails: u32) -> Duration {
+    Duration::from_secs(if fails <= 3 { 10 } else { 20 })
+}
+
+/// How a punch ended (`Puncher::punch_told`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Punched {
+    Hole(Pinned),
+    /// Probed, and nothing came through.
+    Nothing,
+    /// No probing: the other side (or the STUN servers) did not answer.
+    Unanswered,
+    /// No hole can be made between these two (one public address, or both NATs change ports).
+    NoWay,
+}
 
 /// One session's punching: talks to the others through `send`, hears them through
 /// `on_message`.
@@ -664,7 +713,28 @@ impl Puncher {
     /// their connection failed). Blocks up to ~25 s; None when it did not work, Busy when one
     /// is running already. The sockets are closed on return, the port is free for the ICE agent.
     pub fn punch(&self, peer: PeerId, slot: &str) -> Result<Option<Pinned>, Busy> {
+        self.punch_told(peer, slot).map(hole)
+    }
+
+    /// `punch`, telling why there is no hole.
+    pub fn punch_told(&self, peer: PeerId, slot: &str) -> Result<Punched, Busy> {
         self.punch_with(peer, slot, false)
+    }
+
+    /// How long until a punch with `peer` may run again (`pause_after`; at most
+    /// `pause_when_asked` since the last one when they started one for `slot` after it).
+    pub fn pause_left(&self, peer: PeerId, slot: &str) -> Duration {
+        let Some((n, at)) = self.failed.lock().unwrap().get(&peer).copied() else { return Duration::ZERO };
+        let mut pause = pause_after(n);
+        if !old_retry() && self.failure_info_since(peer, slot, at) {
+            pause = pause.min(pause_when_asked(n));
+        }
+        pause.saturating_sub(at.elapsed())
+    }
+
+    /// Whether `peer` started a punch for `slot` so lately that one of ours now would meet it.
+    pub fn asked_lately(&self, peer: PeerId, slot: &str) -> bool {
+        Instant::now().checked_sub(INFO_WAIT).is_some_and(|t| self.failure_info_since(peer, slot, t))
     }
 
     /// A punch at the start of a connection, beside the direct try: the two sides tell each
@@ -677,26 +747,25 @@ impl Puncher {
         if std::env::var_os("STREAMER_DEBUG_PUNCH_NO_EARLY").is_some() {
             return Ok(None);
         }
-        self.punch_with(peer, slot, true)
+        self.punch_with(peer, slot, true).map(hole)
     }
 
-    fn punch_with(&self, peer: PeerId, slot: &str, early: bool) -> Result<Option<Pinned>, Busy> {
+    fn punch_with(&self, peer: PeerId, slot: &str, early: bool) -> Result<Punched, Busy> {
         let key = (peer, slot.to_string());
         if !self.running.lock().unwrap().insert(key.clone()) {
             return Err(Busy);
         }
         let guard = Running(self, key.clone());
-        if let Some((n, at)) = self.failed.lock().unwrap().get(&peer).copied() {
-            if n >= GIVE_UP_AFTER && at.elapsed() < GIVE_UP_FOR {
-                eprintln!("punch: {slot} with {peer}: not again yet ({n} in a row did not come through)");
-                return Ok(None);
-            }
+        if !self.pause_left(peer, slot).is_zero() {
+            let n = self.failed.lock().unwrap().get(&peer).map_or(0, |f| f.0);
+            eprintln!("punch: {slot} with {peer}: not again yet ({n} in a row did not come through)");
+            return Ok(Punched::Nothing);
         }
         if early {
             self.early_running.lock().unwrap().insert(key.clone());
             self.join_after.lock().unwrap().remove(&key);
         }
-        let (got, tried) = self.punch_once(peer, slot, early);
+        let got = self.punch_once(peer, slot, early);
         // `running` first: an info coming after this is joined at once (not busy); one that
         // came while it ran was marked in `join_after`.
         drop(guard);
@@ -716,18 +785,18 @@ impl Puncher {
         }
         let mut f = self.failed.lock().unwrap();
         match got {
-            Some(_) => {
+            Punched::Hole(_) => {
                 f.remove(&peer);
             }
             // Only probing that came to nothing counts (not a STUN server or a peer that did
             // not answer: those say nothing about whether a hole can be made).
             // An early punch does not count: the punch after the failure that may follow is
             // the real try (else one failed connection would stop punching with this peer).
-            None if tried && !early => {
+            Punched::Nothing if !early => {
                 let e = f.entry(peer).or_insert((0, Instant::now()));
                 *e = (e.0 + 1, Instant::now());
             }
-            None => {}
+            _ => {}
         }
         Ok(got)
     }
@@ -752,16 +821,15 @@ impl Puncher {
         }
     }
 
-    /// The hole, and whether probing ran at all.
-    fn punch_once(&self, peer: PeerId, slot: &str, early: bool) -> (Option<Pinned>, bool) {
+    fn punch_once(&self, peer: PeerId, slot: &str, early: bool) -> Punched {
         let mut rng = Rng::new();
         // Theirs counts if it came lately: they may have started a moment before us. Older
         // ones are from an earlier round and name a socket long closed.
         let fresh = Instant::now().checked_sub(INFO_WAIT).unwrap_or_else(Instant::now);
-        let Ok(first) = bind() else { return (None, false) };
+        let Ok(first) = bind() else { return Punched::Unanswered };
         let Some(mine) = kind_of(&first, &mut rng) else {
             eprintln!("punch: {slot} with {peer}: no answer from the STUN servers");
-            return (None, false);
+            return Punched::Unanswered;
         };
         let kind = if early { "early" } else { "info" };
         (self.send)(peer, &format!("{kind}:{slot}"), &info_text(mine));
@@ -769,7 +837,7 @@ impl Puncher {
         // named a socket of an early punch, closed since), nor the other way round.
         let Some(theirs) = self.wait_for(peer, &format!("{kind}:{slot}"), fresh, INFO_WAIT).and_then(|p| parse_info(&p)) else {
             eprintln!("punch: {slot} with {peer}: the other side did not answer");
-            return (None, false);
+            return Punched::Unanswered;
         };
         let ip = |k: Kind| match k {
             Kind::Easy(a) => a.ip(),
@@ -777,12 +845,12 @@ impl Puncher {
         };
         if ip(mine) == ip(theirs) && local_test().is_none() {
             eprintln!("punch: {slot} with {peer}: the same public address (one network); no hole to punch");
-            return (None, false);
+            return Punched::NoWay;
         }
         let pair = matches!((mine, theirs), (Kind::Easy(_), Kind::Hard(_)) | (Kind::Hard(_), Kind::Easy(_)));
         if early && !pair {
             eprintln!("punch: {slot} with {peer}: {} to {}: a direct connection may work; punching only if it fails", kind_name(mine), kind_name(theirs));
-            return (None, false);
+            return Punched::Unanswered;
         }
         if early {
             eprintln!("punch: {slot} with {peer}: {} to {}: punching at once", kind_name(mine), kind_name(theirs));
@@ -796,7 +864,7 @@ impl Puncher {
             if std::env::var_os("STREAMER_DEBUG_PUNCH_EARLY_FAIL").is_some() {
                 std::thread::sleep(Duration::from_secs(12));
                 eprintln!("punch: {slot} with {peer}: early punch failed (test)");
-                return (None, false);
+                return Punched::Unanswered;
             }
         }
         let key = (peer, slot.to_string());
@@ -823,7 +891,7 @@ impl Puncher {
                 // failed direct try may still follow).
                 let Some(_turn) = HardTurn::take(until - Duration::from_secs(1)) else {
                     eprintln!("punch: {slot} with {peer}: no turn among the hard-side punches in time; skipped");
-                    return (None, false);
+                    return Punched::Unanswered;
                 };
                 let mut socks = vec![first];
                 socks.extend((1..SOCKETS).filter_map(|_| bind().ok()));
@@ -834,7 +902,7 @@ impl Puncher {
             }
             (Kind::Hard(_), Kind::Hard(_)) => {
                 eprintln!("punch: {slot} with {peer}: both sides behind a NAT that changes ports; cannot punch");
-                return (None, false);
+                return Punched::NoWay;
             }
         };
         // Tests only: STREAMER_DEBUG_PUNCH_EARLY_DROP: an early hole is dropped here (one side's
@@ -844,7 +912,14 @@ impl Puncher {
             Some(p) => eprintln!("punch: {slot} with {peer}: through in {} ms ({:?} to {:?}), local port {}", t0.elapsed().as_millis(), kind_name(mine), kind_name(theirs), p.port),
             None => eprintln!("punch: {slot} with {peer}: nothing came through in {} s ({:?} to {:?})", PUNCH_FOR.as_secs(), kind_name(mine), kind_name(theirs)),
         }
-        (got, true)
+        got.map_or(Punched::Nothing, Punched::Hole)
+    }
+}
+
+fn hole(p: Punched) -> Option<Pinned> {
+    match p {
+        Punched::Hole(h) => Some(h),
+        _ => None,
     }
 }
 
@@ -874,9 +949,27 @@ mod tests {
         assert!(p.busy(7, "voice"));
         // Given up on: told as no hole, and the slot is free again after.
         p.running.lock().unwrap().clear();
-        p.failed.lock().unwrap().insert(7, (GIVE_UP_AFTER, Instant::now()));
+        p.failed.lock().unwrap().insert(7, (2, Instant::now()));
         assert_eq!(p.punch(7, "voice"), Ok(None));
         assert!(!p.busy(7, "voice"));
+    }
+
+    #[test]
+    fn pauses_grow_and_a_peer_that_punches_is_joined() {
+        let p = Puncher::new(1, Arc::new(|_, _, _| {}));
+        let left = |n: u32, ago: u64| {
+            p.failed.lock().unwrap().insert(7, (n, Instant::now() - Duration::from_secs(ago)));
+            p.pause_left(7, "chat").as_secs_f64().ceil() as u64
+        };
+        assert_eq!((left(1, 0), left(2, 0), left(3, 0), left(4, 0), left(5, 0), left(50, 0)), (0, 10, 20, 40, 60, 60));
+        assert_eq!(left(5, 45), 15);
+        // They started one after our last: no longer than 20 s since that one.
+        left(5, 4);
+        p.on_message(7, "info:chat", "hard 5.6.7.8");
+        assert!(p.asked_lately(7, "chat"));
+        assert_eq!(p.pause_left(7, "chat").as_secs_f64().ceil() as u64, 16);
+        // One from before it changes nothing.
+        assert_eq!(left(5, 0), 60);
     }
 
     #[test]

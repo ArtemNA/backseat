@@ -2,6 +2,10 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.5.4
+
+**Back together sooner after a break.** Some pairs of friends can only reach each other through a hole punched in both routers' protection. When the network between them lost packets for a few minutes, the app tried twice, then waited 3 minutes and meanwhile made only direct tries, which cannot work for such a pair. Now it keeps punching, with short pauses (10 seconds at first, a minute at most), joins in when the friend's app starts first, and does so even when only one side noticed the break. It works best when both have 0.5.4.
+
 ## 0.5.3
 
 **Updates that get through.** When GitHub does not answer or its download stops, the app takes the update from a mirror on SourceForge. A slow connection no longer breaks the download after a minute.

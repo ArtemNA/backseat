@@ -17,7 +17,7 @@
 //! and its "t/" messages that came meanwhile are handled then.
 
 use crate::config::IceConfig;
-use crate::punch::{Pinned, Puncher};
+use crate::punch::{Pinned, Punched, Puncher};
 use crate::signal::Outbox;
 use gst::prelude::*;
 use gst_webrtc::{WebRTCDataChannel, WebRTCDataChannelState, WebRTCSDPType, WebRTCSessionDescription};
@@ -63,6 +63,10 @@ fn hole_first() -> bool {
 fn early_on() -> bool {
     std::env::var_os("STREAMER_DEBUG_LINK_NO_EARLY").is_none()
 }
+/// A link on a hole made this long ago is taken as broken when the other side punches anew.
+const ONE_WAY_AFTER: Duration = Duration::from_secs(10);
+/// Punches in a row the other side did not answer before the offering side makes a direct try.
+const UNANSWERED_MAX: u32 = 5;
 /// What a keepalive is, on the chat channel (application messages never take this form).
 const KA: &str = "ka";
 
@@ -334,7 +338,11 @@ impl ChatLinks {
                 let open = l.was_open.load(Ordering::SeqCst);
                 // The pair, not this link: one side's hole may have been too old to use for its link.
                 let on_hole = l.hole.is_some() || c.needs_hole.lock().unwrap().contains(&id);
-                let quiet_on_hole = open && hole_first() && on_hole && l.heard.lock().unwrap().elapsed() >= KEEPALIVE + Duration::from_secs(1);
+                // Quiet for us too, or a link open for a while that broke for them alone: the path
+                // lost only what we send (2026-12-23; their punch had no answer, a direct try
+                // followed). Not one just made: their word may be about the link before it.
+                let one_way = !crate::punch::old_retry() && l.made.elapsed() >= ONE_WAY_AFTER;
+                let quiet_on_hole = open && hole_first() && on_hole && (one_way || l.heard.lock().unwrap().elapsed() >= KEEPALIVE + Duration::from_secs(1));
                 (!open || quiet_on_hole).then(|| (l.webrtc.clone(), open))
             });
             if let Some((w, open)) = found {
@@ -732,6 +740,17 @@ impl ChatLinks {
                 stop_pipeline(&p);
             }
         }
+        // Tests only: STREAMER_DEBUG_CHAT_ONE_WAY_AT=<s>: that many seconds after the links
+        // started, this side takes every open link as silent once, while the other sides still
+        // hear us (a path that loses one side's packets, 2026-12-23).
+        static ONE_WAY: AtomicBool = AtomicBool::new(false);
+        let at = std::env::var("STREAMER_DEBUG_CHAT_ONE_WAY_AT").ok().and_then(|v| v.parse::<f64>().ok());
+        if at.is_some_and(|k| epoch().elapsed().as_secs_f64() >= k) && !ONE_WAY.swap(true, Ordering::SeqCst) {
+            eprintln!("chat: (test) nothing is heard on any link now");
+            for l in self.links.lock().unwrap().values() {
+                *l.heard.lock().unwrap() = Instant::now() - DEAD_AFTER;
+            }
+        }
         let mut dead = vec![];
         let mut stuck = vec![];
         let mut up = vec![];
@@ -843,7 +862,13 @@ impl ChatLinks {
                     // Theirs broke: the offering side makes it anew (not one just made).
                     "again" if has => {
                         if offerer && age.is_some_and(|a| a >= AGAIN_AFTER) {
-                            self.reconnect(from);
+                            // A pair that needs a hole: a new hole, not a direct try (it fails, and
+                            // it cut off the punch the other side had started, 2026-12-23).
+                            let l = self.links.lock().unwrap().get(&from).map(|l| (l.webrtc.clone(), l.was_open.load(Ordering::SeqCst)));
+                            match l {
+                                Some((w, was_up)) if self.hole_only(from) => self.failed(from, w, was_up),
+                                _ => self.reconnect(from),
+                            }
                         }
                     }
                     // Ours is being made anew right now (`reconnect`, on another thread: the old
@@ -1298,6 +1323,9 @@ impl ChatLinks {
                 while Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(500));
                     let Some(c) = me.upgrade() else { return };
+                    if c.hole_only(id) && c.puncher.asked_lately(id, "chat") {
+                        break;
+                    }
                     if !current(&c) || c.stopped.load(Ordering::SeqCst) {
                         return;
                     }
@@ -1313,7 +1341,12 @@ impl ChatLinks {
                 eprintln!("chat: the link with {id} went through a punched hole; punching anew at once");
             }
             let punch = (!was_up || anew) && std::env::var_os("STREAMER_DEBUG_PUNCH_OFF").is_none();
-            if punch {
+            if punch && c.hole_only(id) {
+                drop(c);
+                if !Self::punch_until_through(&me, id, &w, offerer) {
+                    return;
+                }
+            } else if punch {
                 // One chat punch a minute in the whole process (see CHAT_PUNCHED).
                 // The one-a-minute rule is for background links; one lately open punches now
                 // (and counts as the minute's punch).
@@ -1404,6 +1437,112 @@ impl ChatLinks {
                 }
             }
         });
+    }
+
+    /// Whether the pair with `id` comes up through a hole only (its last open link did): its
+    /// tries are punches. The one connection only (an older version's link as before).
+    fn hole_only(&self, id: PeerId) -> bool {
+        !crate::punch::old_retry() && hole_first() && std::env::var_os("STREAMER_DEBUG_PUNCH_OFF").is_none() && self.unified(id) && self.needs_hole.lock().unwrap().contains(&id)
+    }
+
+    /// The failed link `w` with `id`, of a pair that needs a hole: punches until both sides have
+    /// one (the offering side then makes the link on it), with the puncher's pauses. No direct try
+    /// in between: it cannot work for such a pair, and it replaced the link the other side was
+    /// punching for (2026-12-23: 25 direct tries in 3 minutes, no punch). True: a direct try is
+    /// due after all (no hole can be made between the two any more, or the offering side had no
+    /// answer UNANSWERED_MAX times). False: a new link is made or on its way, or this is over.
+    fn punch_until_through(me: &Weak<Self>, id: PeerId, w: &gst::Element, offerer: bool) -> bool {
+        let on = || me.upgrade().filter(|c| !c.stopped.load(Ordering::SeqCst) && c.links.lock().unwrap().get(&id).is_some_and(|l| &l.webrtc == w));
+        let step = Duration::from_millis(300);
+        let mut unanswered = 0;
+        let mut told = Duration::ZERO;
+        loop {
+            // The puncher's pause; and for a link not open lately one chat punch a minute in the
+            // whole process (CHAT_PUNCHED), but for one the other side has started.
+            loop {
+                let Some(c) = on() else { return false };
+                let mut left = c.puncher.pause_left(id, "chat");
+                if left.is_zero() {
+                    let mut last = CHAT_PUNCHED.lock().unwrap();
+                    if c.recently_up(id) || c.puncher.asked_lately(id, "chat") {
+                        *last = Some(Instant::now());
+                    } else {
+                        left = chat_punch_wait(Instant::now(), &mut last, CHAT_PUNCH_EVERY);
+                    }
+                }
+                if left.is_zero() {
+                    break;
+                }
+                if told.is_zero() {
+                    told = left;
+                    eprintln!("chat: punching for {id} again in {} s", left.as_secs_f64().ceil());
+                }
+                drop(c);
+                std::thread::sleep(left.min(step));
+            }
+            told = Duration::ZERO;
+            let Some(c) = on() else { return false };
+            let puncher = c.puncher.clone();
+            drop(c);
+            let started = Instant::now();
+            let got = match puncher.punch_told(id, "chat") {
+                Ok(got) => got,
+                // One for the link before this one still runs.
+                Err(crate::punch::Busy) => {
+                    std::thread::sleep(step);
+                    continue;
+                }
+            };
+            let Some(c) = on() else { return false };
+            match got {
+                Punched::Hole(hole) => {
+                    unanswered = 0;
+                    c.pinned.lock().unwrap().insert(id, (hole, Instant::now()));
+                    if !offerer {
+                        puncher.send_done(id, "chat");
+                    }
+                    drop(c);
+                    if offerer {
+                        // Only on both holes: a link on ours alone fails.
+                        if puncher.wait_done(id, "chat", started, Duration::from_secs(8)) {
+                            if let Some(c) = on() {
+                                c.reconnect(id);
+                            }
+                            return false;
+                        }
+                    } else {
+                        // Their new link replaces this one.
+                        let until = Instant::now() + Duration::from_secs(10);
+                        while Instant::now() < until {
+                            if on().is_none() {
+                                return false;
+                            }
+                            std::thread::sleep(step);
+                        }
+                    }
+                    let Some(c) = on() else { return false };
+                    c.pinned.lock().unwrap().remove(&id);
+                    eprintln!("chat: only our side has a hole with {id}; punching again");
+                }
+                Punched::Nothing => unanswered = 0,
+                Punched::NoWay => {
+                    c.needs_hole.lock().unwrap().remove(&id);
+                    return true;
+                }
+                Punched::Unanswered => {
+                    unanswered += 1;
+                    if offerer && unanswered >= UNANSWERED_MAX {
+                        return true;
+                    }
+                    if !offerer {
+                        // Their link may still stand: ours broke.
+                        c.out(id).send("hi", "again");
+                    }
+                    drop(c);
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+        }
     }
 
     /// Whether the link with `id` was open within RECENT_UP (STREAMER_DEBUG_LINK_RETRY_BACKOFF:
