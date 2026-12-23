@@ -210,11 +210,15 @@ pub(crate) fn settings() -> serde_json::Map<String, serde_json::Value> {
 }
 
 pub(crate) fn set_setting(key: &str, value: serde_json::Value) {
-    let mut state = core::state_load();
-    let mut s = settings();
-    s.insert(key.into(), value);
-    state.insert("settings".into(), serde_json::Value::Object(s));
-    if let Err(e) = core::state_save(&serde_json::Value::Object(state).to_string()) {
+    let saved = core::state_update(|state| {
+        let mut s = match state.remove("settings") {
+            Some(serde_json::Value::Object(m)) => m,
+            _ => Default::default(),
+        };
+        s.insert(key.into(), value);
+        state.insert("settings".into(), serde_json::Value::Object(s));
+    });
+    if let Err(e) = saved {
         eprintln!("state: {e}");
     }
 }
@@ -242,9 +246,9 @@ impl Shell {
         rooms.retain(|r| !copies(r, &all));
         if rooms.len() != before {
             eprintln!("rooms: {} copies with no server dropped", before - rooms.len());
-            let mut st = state.clone();
-            st.insert("rooms".into(), serde_json::Value::Array(rooms.iter().map(Room::to_json).collect()));
-            let _ = core::state_save(&serde_json::Value::Object(st).to_string());
+            let _ = core::state_update(|st| {
+                st.insert("rooms".into(), serde_json::Value::Array(rooms.iter().map(Room::to_json).collect()));
+            });
         }
         let last = state.get("lastRoom").and_then(Room::from_json);
         let snap = core::snapshot(&core);
@@ -756,9 +760,9 @@ impl Shell {
     fn forget_room(&mut self, r: &Room) {
         self.rooms.retain(|x| !x.same(r));
         core::leave_background(&self.core, &r.room);
-        let mut state = core::state_load();
-        state.insert("rooms".into(), serde_json::Value::Array(self.rooms.iter().map(Room::to_json).collect()));
-        let _ = core::state_save(&serde_json::Value::Object(state).to_string());
+        let _ = core::state_update(|state| {
+            state.insert("rooms".into(), serde_json::Value::Array(self.rooms.iter().map(Room::to_json).collect()));
+        });
         self.keep_rooms();
     }
 
@@ -782,9 +786,9 @@ impl Shell {
         for x in self.rooms.iter_mut().filter(|x| x.same(r)) {
             *x = next.clone();
         }
-        let mut state = core::state_load();
-        state.insert("rooms".into(), serde_json::Value::Array(self.rooms.iter().map(Room::to_json).collect()));
-        let _ = core::state_save(&serde_json::Value::Object(state).to_string());
+        let _ = core::state_update(|state| {
+            state.insert("rooms".into(), serde_json::Value::Array(self.rooms.iter().map(Room::to_json).collect()));
+        });
         // Joining again after a lost connection counts too: that rejoin is under the old name.
         let reopen = self.current.as_ref().is_some_and(|c| c.same(r)) && (self.snap.connected || self.snap.reconnecting);
         if reopen {
@@ -868,6 +872,14 @@ impl Shell {
     /// "Go offline here" (the room's menu): left, open or in the background, and not joined in
     /// the background again until opened (`core::go_offline`).
     pub(crate) fn go_offline(&mut self, r: &Room, cx: &mut Context<Self>) {
+        // Not while a room is being joined: that join (of this room) would end after it and
+        // bring the room back.
+        if self.joining || self.join.busy {
+            self.error = Some(t("rooms.offline_wait").to_string());
+            self.error_since = Some(std::time::Instant::now());
+            cx.notify();
+            return;
+        }
         let open = self.current.as_ref().is_some_and(|c| c.same(r));
         core::go_offline(&self.core, &r.server, &r.room, &r.name);
         if open {
@@ -888,10 +900,11 @@ impl Shell {
             Some(x) => *x = r.clone(),
             None => self.rooms.push(r.clone()),
         }
-        let mut state = core::state_load();
-        state.insert("rooms".into(), serde_json::Value::Array(self.rooms.iter().map(Room::to_json).collect()));
-        state.insert("lastRoom".into(), r.to_json());
-        if let Err(e) = core::state_save(&serde_json::Value::Object(state).to_string()) {
+        let saved = core::state_update(|state| {
+            state.insert("rooms".into(), serde_json::Value::Array(self.rooms.iter().map(Room::to_json).collect()));
+            state.insert("lastRoom".into(), r.to_json());
+        });
+        if let Err(e) = saved {
             eprintln!("state: {e}");
         }
         self.keep_rooms();
@@ -1211,6 +1224,9 @@ impl Shell {
 
     /// "Update now" from the bar at the top.
     fn install_update_now(&mut self, cx: &mut Context<Self>) {
+        if self.installing.is_some() {
+            return;
+        }
         self.installing = self.update.as_ref().map(|u| u.latest.clone());
         let core = self.core.clone();
         let task = cx.background_executor().spawn(async move { core::install_update(&core) });

@@ -81,6 +81,8 @@ pub struct App {
     keep_gen: std::sync::atomic::AtomicU64,
     /// The place `rejoin` is joining again, while it runs (a Leave meanwhile marks it left).
     rejoin_key: Mutex<Option<String>>,
+    /// The number of the newest `rejoin`: an earlier one still waiting between tries stops.
+    rejoin_gen: std::sync::atomic::AtomicU64,
     /// The app is quitting: no room joins in the background any more.
     quitting: std::sync::atomic::AtomicBool,
     /// A direct connection made from a private chat: the room open before it (its place's
@@ -124,17 +126,19 @@ fn load_left(app: &App) {
 /// Marks a kept room left on purpose (`left`), or opened again; saved, so a restart keeps it.
 fn set_left(app: &App, key: &str, left: bool) {
     load_left(app);
-    let keys: Vec<String> = {
+    {
         let mut l = app.left_rooms.lock().unwrap();
         let changed = if left { l.insert(key.to_string()) } else { l.remove(key) };
         if !changed {
             return;
         }
-        l.iter().cloned().collect()
-    };
-    let mut st = state_load();
-    st.insert("leftRooms".into(), serde_json::Value::Array(keys.into_iter().map(serde_json::Value::String).collect()));
-    if let Err(e) = state_save(&serde_json::Value::Object(st).to_string()) {
+    }
+    // The list as it is once ours is the turn to write: of two at once the last has both.
+    let saved = state_update(|st| {
+        let keys = app.left_rooms.lock().unwrap().iter().cloned().map(serde_json::Value::String).collect();
+        st.insert("leftRooms".into(), serde_json::Value::Array(keys));
+    });
+    if let Err(e) = saved {
         eprintln!("state: {e}");
     }
 }
@@ -1383,12 +1387,38 @@ fn snapshot_with(app: &App, take: bool) -> Snapshot {
     }
 }
 
+/// Whether `c` is the direct connection now.
+fn is_direct(app: &App, c: &Arc<media::direct::Control>) -> bool {
+    app.direct.lock().unwrap().as_ref().is_some_and(|(d, _)| Arc::ptr_eq(d, c))
+}
+
+/// A pasted-text direct connection that did not start: forgotten (left in `app.direct`, every
+/// later room was refused as "busy" to rejoin and invites from private chats too).
+fn drop_direct(app: &App, c: &Arc<media::direct::Control>) {
+    let d = {
+        let mut d = app.direct.lock().unwrap();
+        if d.as_ref().is_some_and(|(d, _)| Arc::ptr_eq(d, c)) { d.take() } else { None }
+    };
+    let c = d.map_or_else(|| c.clone(), |(c, _)| c);
+    std::thread::spawn(move || c.close());
+}
+
 /// Makes a session of a direct connection the open one.
 fn install_direct(app: &Arc<App>, control: Arc<media::direct::Control>, name: &str, other: &str, inviter: bool) -> Result<(), String> {
     let c = control.clone();
     let (s, events) = Session::direct(control, name, other, inviter)?;
+    {
+        let mut open = app.session.lock().unwrap();
+        // Another room was opened (or this was left) while the texts were made: that stays. The
+        // direct session took its place, and the room went on unseen.
+        if open.is_some() || !is_direct(app, &c) {
+            drop(open);
+            std::thread::spawn(move || s.leave());
+            return Err("left meanwhile".into());
+        }
+        *open = Some(s.clone());
+    }
     chats::attach(&s, name);
-    *app.session.lock().unwrap() = Some(s.clone());
     let mine = Arc::downgrade(&s);
     app.sampler.attach(s);
     let a = app.clone();
@@ -1509,14 +1539,14 @@ pub fn direct_invite(app: &Arc<App>, name: &str) -> Result<String, String> {
     leave_for_good(app, std::time::Duration::from_millis(300));
     let control = media::direct::Control::new(&IceConfig::default())?;
     *app.direct.lock().unwrap() = Some((control.clone(), name.to_string()));
-    control.invite(name, std::time::Duration::from_secs(8))
+    control.invite(name, std::time::Duration::from_secs(8)).inspect_err(|_| drop_direct(app, &control))
 }
 
 /// Direct connection, the inviting side: the friend's answer. Connects in a moment.
 pub fn direct_accept(app: &Arc<App>, text: &str) -> Result<(), String> {
     let (control, name) = app.direct.lock().unwrap().clone().ok_or("make an invite first")?;
     let other = control.accept(text)?;
-    install_direct(app, control, &name, &other, true)
+    install_direct(app, control.clone(), &name, &other, true).inspect_err(|_| drop_direct(app, &control))
 }
 
 /// Direct connection, the invited side: takes the invite, returns our answer text.
@@ -1525,9 +1555,8 @@ pub fn direct_answer(app: &Arc<App>, text: &str, name: &str) -> Result<String, S
     leave_for_good(app, std::time::Duration::from_millis(300));
     let control = media::direct::Control::new(&IceConfig::default())?;
     *app.direct.lock().unwrap() = Some((control.clone(), name.to_string()));
-    let (answer, other) = control.answer(text, name, std::time::Duration::from_secs(8))?;
-    install_direct(app, control, name, &other, false)?;
-    Ok(answer)
+    let made = control.answer(text, name, std::time::Duration::from_secs(8)).and_then(|(answer, other)| install_direct(app, control.clone(), name, &other, false).map(|_| answer));
+    made.inspect_err(|_| drop_direct(app, &control))
 }
 
 const BUILT_IN_SERVER: Option<&str> = option_env!("STREAMER_SERVER_URL");
@@ -1609,9 +1638,19 @@ pub fn state_file() -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Backseat").join("state.json"))
 }
 
+/// Changes the state file: read, changed by `f` and written as one step. The UI and the rooms'
+/// threads both change it: read and written apart, the later write dropped the other's change.
+pub fn state_update(f: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) -> Result<(), String> {
+    static TURN: Mutex<()> = Mutex::new(());
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut m = state_load();
+    f(&mut m);
+    state_save(&serde_json::Value::Object(m).to_string())
+}
+
 /// Writes the state file whole: a temporary file first, then a rename over the old one.
 /// `json` must be a JSON object; it is written as given, so keys keep their order.
-pub fn state_save(json: &str) -> Result<(), String> {
+fn state_save(json: &str) -> Result<(), String> {
     let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
     if !value.is_object() {
         return Err("the state is not a JSON object".into());
@@ -1703,6 +1742,20 @@ pub fn check_update(app: &App) -> Result<update::Release, String> {
 /// Downloads the release found by `check_update`, checks it and starts the installer.
 /// Returns true when the app must quit now so the installer can replace its files. Blocks.
 pub fn install_update(app: &App) -> Result<bool, String> {
+    // One at a time (the start's own, the bar's button and the settings' one): a second wrote
+    // the same file while the first ran it. Kept once the installer runs: we quit then.
+    static ONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Err("an update is being installed already".into());
+    }
+    let r = install_update_one(app);
+    if !matches!(r, Ok(true)) {
+        ONE.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    r
+}
+
+fn install_update_one(app: &App) -> Result<bool, String> {
     let r = app.release.lock().unwrap().clone().filter(|r| r.newer).ok_or("no newer release")?;
     let path = update::download(&r).inspect_err(|e| eprintln!("update: {e}"))?;
     eprintln!("update: downloaded and checked {}", path.display());
@@ -2200,14 +2253,17 @@ fn rejoin(app: &Arc<App>, key: String) {
     let a = app.clone();
     a.rejoining.store(true, std::sync::atomic::Ordering::SeqCst);
     *a.rejoin_key.lock().unwrap() = Some(key.clone());
+    let gen = a.rejoin_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
-        struct Clear(Arc<App>);
+        struct Clear(Arc<App>, u64);
         impl Drop for Clear {
             fn drop(&mut self) {
-                *self.0.rejoin_key.lock().unwrap() = None;
+                if self.0.rejoin_gen.load(std::sync::atomic::Ordering::SeqCst) == self.1 {
+                    *self.0.rejoin_key.lock().unwrap() = None;
+                }
             }
         }
-        let _clear = Clear(a.clone());
+        let _clear = Clear(a.clone(), gen);
         let mut ok = false;
         let since = std::time::Instant::now();
         // STREAMER_DEBUG_NO_COME_BACK: a minute, as before (the spoiled variant).
@@ -2217,6 +2273,13 @@ fn rejoin(app: &Arc<App>, key: String) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_secs(if since.elapsed().as_secs() < 60 { 2 } else { 5 }));
+            // A room was opened and lost its connection too between two looks here: that one is
+            // being joined again now, not ours (`rejoin_cancelled` was reset for it).
+            if a.rejoin_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                eprintln!("rooms: a newer rejoin runs; not rejoining {room}");
+                keep_again(&a, &key);
+                return;
+            }
             let open = a.session.lock().unwrap().is_some();
             let joined = a.joined.lock().unwrap().is_some();
             if open || joined {
@@ -3460,4 +3523,35 @@ mod voice_room_tests {
         super::leave_everything(&app, Duration::from_millis(300));
     }
 
+}
+
+#[cfg(test)]
+mod state_tests {
+    /// Two threads change the state file at once (the UI a setting, a room's thread the rooms
+    /// left): nothing of either is lost.
+    #[test]
+    fn changes_at_once_are_all_kept() {
+        let dir = std::env::temp_dir().join(format!("bs-state-{}", std::process::id()));
+        std::env::set_var("STREAMER_APP_TEST_STATE_FILE", "1");
+        std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &dir);
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    for i in 0..25 {
+                        super::state_update(|m| {
+                            m.insert(format!("{t}-{i}"), true.into());
+                        })
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let m = super::state_load();
+        let lost: Vec<String> = (0..4).flat_map(|t| (0..25).map(move |i| format!("{t}-{i}"))).filter(|k| !m.contains_key(k)).collect();
+        assert!(lost.is_empty(), "lost: {lost:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

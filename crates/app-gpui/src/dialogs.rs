@@ -69,6 +69,8 @@ pub struct GoLiveState {
     pub sources: Option<Sources>,
     /// (screen tab, id) -> picture and program icon.
     pub(crate) thumbs: HashMap<(bool, u64), (Option<Arc<Image>>, Option<Arc<Image>>)>,
+    /// Pictures being taken now, for the windows' and the monitors' tab.
+    thumbs_busy: [bool; 2],
     pub pick: Option<u64>,
     pub res: &'static str,
     pub fps: &'static str,
@@ -178,13 +180,13 @@ pub fn upload_limit() -> f64 {
 }
 
 fn set_upload_limit(v: f64) {
-    let mut state = core::state_load();
-    if v > 0.0 {
-        state.insert("uploadLimit".into(), serde_json::json!(v));
-    } else {
-        state.remove("uploadLimit");
-    }
-    let _ = core::state_save(&serde_json::Value::Object(state).to_string());
+    let _ = core::state_update(|state| {
+        if v > 0.0 {
+            state.insert("uploadLimit".into(), serde_json::json!(v));
+        } else {
+            state.remove("uploadLimit");
+        }
+    });
 }
 
 fn pref(section: &str, key: &str) -> String {
@@ -367,6 +369,7 @@ impl Shell {
             screen: true,
             sources: None,
             thumbs: HashMap::new(),
+            thumbs_busy: [false; 2],
             pick: None,
             res: "1080",
             fps: "60",
@@ -599,7 +602,14 @@ impl Shell {
             return;
         }
         let Some(s) = &g.sources else { return };
+        // One round per tab at a time: with a window that answers slowly they piled up.
+        if g.thumbs_busy[screen as usize] {
+            return;
+        }
         let ids: Vec<u64> = if screen { s.monitors.iter().map(|m| m.handle).collect() } else { s.windows.iter().map(|w| w.hwnd).collect() };
+        if let Some(g) = self.dialogs.golive.as_mut() {
+            g.thumbs_busy[screen as usize] = true;
+        }
         let task = cx.background_executor().spawn(async move {
             core::thumbnails(if screen { "monitor" } else { "window" }, ids).into_iter().map(|t| (t.id, t.image.as_deref().and_then(decode_data_url), t.icon.as_deref().and_then(decode_data_url))).collect::<Vec<_>>()
         });
@@ -607,6 +617,7 @@ impl Shell {
             let shots = task.await;
             let _ = this.update(cx, |s, cx| {
                 if let Some(g) = s.dialogs.golive.as_mut() {
+                    g.thumbs_busy[screen as usize] = false;
                     for (id, image, icon) in shots {
                         if image.is_some() || icon.is_some() {
                             g.thumbs.insert((screen, id), (image, icon));
@@ -1523,6 +1534,9 @@ impl Shell {
     }
 
     fn install_update(&mut self, cx: &mut Context<Self>) {
+        if self.installing.is_some() {
+            return;
+        }
         if let Some(s) = self.dialogs.settings.as_mut() {
             s.status = t("set.installing").to_string();
             self.installing = s.update.as_ref().map(|u| u.latest.clone());
@@ -1534,8 +1548,10 @@ impl Shell {
             let _ = this.update(cx, |s, cx| {
                 match r {
                     Ok(true) => cx.quit(),
-                    Ok(false) => {}
+                    Ok(false) => s.installing = None,
                     Err(e) => {
+                        // The bar at the top said "downloading" for good after a failed one.
+                        s.installing = None;
                         if let Some(st) = s.dialogs.settings.as_mut() {
                             st.status = tf("set.failed", &[("e", &e)]).to_string();
                         }

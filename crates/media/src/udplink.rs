@@ -175,7 +175,13 @@ impl UdpLink {
                 let mut inn = In::default();
                 let mut heard = Instant::now();
                 // A ping at once: the other side hears us (and uses the link) without waiting.
-                let mut pinged = Instant::now().checked_sub(PING_EVERY).unwrap_or_else(Instant::now);
+                // Before the first read, not after it: a read that ends by its time limit may lose
+                // a datagram that comes just then (Windows), and with both sides started together
+                // that was the other's first ping; the next one is `PING_EVERY` later.
+                if let Some(l) = weak.upgrade() {
+                    let _ = l.sock.send_to(&l.frame(PING, 0, &[]), l.peer());
+                }
+                let mut pinged = Instant::now();
                 let mut buf = vec![0u8; 2048];
                 loop {
                     let Some(l) = weak.upgrade() else { return };

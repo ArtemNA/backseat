@@ -785,6 +785,12 @@ impl Engine {
         let (mut out, mut events, mut later, mut writes) = (vec![], vec![], vec![], vec![]);
         {
             let mut i = self.inner.lock().unwrap();
+            // A link starts with a hello. Anything else from someone unknown is of a link closed
+            // while it was on its way here: taken, it left a peer behind, and the next link then
+            // sent no hello of ours (`ensure_peer`), so they never knew us.
+            if !matches!(f, Frame::Hello { .. }) && !i.peers.contains_key(&peer) {
+                return;
+            }
             self.ensure_peer(&mut i, peer, &mut out);
             self.handle(&mut i, peer, f, sealed, &bind, now, &mut out, &mut events, &mut later, &mut writes);
         }
@@ -1015,6 +1021,23 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicI64, Ordering};
     use std::sync::Arc;
+
+    /// A frame of a link that closed while the frame was on its way leaves no peer behind: the
+    /// next link says hello.
+    #[test]
+    fn a_late_frame_of_a_closed_link_is_dropped() {
+        let sent: Arc<Mutex<Vec<String>>> = Arc::default();
+        let s2 = sent.clone();
+        let e = Engine::new(Identity::generate(), "A", room_conv("r"), Box::new(SqliteStore::memory().unwrap()), move |_, t| s2.lock().unwrap().push(t.to_string()), |_| {});
+        let hellos = || sent.lock().unwrap().iter().filter(|t| t.contains("\"k\":\"hello\"")).count();
+        e.link_open(2);
+        assert_eq!(hellos(), 1);
+        e.link_closed(2);
+        e.on_frame(2, &frame(&Frame::Get { ids: vec![] }));
+        assert_eq!(hellos(), 1, "nobody is there to say hello to");
+        e.link_open(2);
+        assert_eq!(hellos(), 2, "the new link says hello");
+    }
 
     /// Engines on an in-memory network: frames queue up and are delivered by `pump`.
     struct Net {

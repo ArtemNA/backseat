@@ -6,6 +6,16 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **Only 0.5 and later talk to each other now.** Versions before 0.5 no longer connect with this one: no chat, voice or stream with them. When a friend in your room still has one, a bar at the top says who, so you can ask them to update (in their app: Settings, Updates). Your own rooms, chat history, keys and settings stay as they are, whatever version you update from.
 
+**Fixed**
+
+- A connection with a friend that took long to open was sometimes closed right after it opened, or a later break of it went unnoticed.
+- A stream could stop for everyone when a viewer left just as their quality changed.
+- Turning the sound off just as someone joined voice did not always silence them.
+- "Go offline" while the room was still opening brought it back; settings changed at the same moment as a room was left could be lost.
+- After a failed update the bar kept saying "Downloading"; pressing the button twice no longer installs twice.
+- A direct connection that failed to start no longer blocks the next one.
+- A chat key file that cannot be read is never replaced by a new one; a damaged one is kept beside it.
+
 ## 0.5.4
 
 **Back together sooner after a break.** Some pairs of friends can only reach each other through a hole punched in both routers' protection. When the network between them lost packets for a few minutes, the app tried twice, then waited 3 minutes and meanwhile made only direct tries, which cannot work for such a pair. Now it keeps punching, with short pauses (10 seconds at first, a minute at most), joins in when the friend's app starts first, and does so even when only one side noticed the break. It works best when both have 0.5.4.

@@ -1205,6 +1205,12 @@ impl crate::link::Receiver for VoiceIn {
                 match receive(&p, &self.mixer, &src.static_pad("src").unwrap(), id, &self.level, volume, off) {
                     Ok((mut chain, pad)) => {
                         chain.push(src.clone().upcast());
+                        // Set again now that it can be found by name: a "sound off", mute or
+                        // volume while the chain was built went to no element.
+                        if let Some(v) = p.by_name(&format!("vvol-{id}")) {
+                            v.set_property("volume", self.volumes.lock().unwrap().get(&id).copied().unwrap_or(1.0));
+                            v.set_property("mute", self.deafened.load(Ordering::SeqCst) || self.muted.lock().unwrap().contains(&id));
+                        }
                         *self.recv.lock().unwrap() = Some((chain, pad));
                     }
                     Err(e) => {

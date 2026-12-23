@@ -318,6 +318,8 @@ pub struct Peer {
     jbs: Mutex<Vec<(Route, gst::glib::WeakRef<gst::Element>)>>,
     /// When media was last taken in by the current connection (`ms`): the watchdog's half.
     pushed: AtomicU64,
+    /// Since when it has gone in with no second's pause.
+    pushing_since: AtomicU64,
     /// When an RTP or RTCP packet last left the current connection's socket (`crate::ice::rtp_out`).
     rtp_out: Mutex<Option<Arc<AtomicU64>>>,
 }
@@ -425,7 +427,10 @@ impl Peer {
             None => push(src, sample),
         };
         if r.is_ok() {
-            self.pushed.store(ms(), Ordering::Relaxed);
+            let now = ms();
+            if now.saturating_sub(self.pushed.swap(now, Ordering::Relaxed)) >= 1000 {
+                self.pushing_since.store(now, Ordering::Relaxed);
+            }
         }
         // The first packet of each route, and each failure while it goes on, said once.
         if !self.sent[i].swap(true, Ordering::Relaxed) || (r.is_err() && !self.failed[i].swap(true, Ordering::Relaxed)) {
@@ -545,7 +550,10 @@ impl Peer {
         let now = ms();
         let pushed = self.pushed.load(Ordering::Relaxed);
         let Some(out) = self.rtp_out.lock().unwrap().as_ref().map(|o| o.load(Ordering::Relaxed)) else { return false };
-        pushed > 0 && now.saturating_sub(pushed) < 1000 && now.saturating_sub(out) >= after.as_millis() as u64
+        // As long as media has gone in: at a start after a pause the last one out is old while
+        // the first packet is still on its way, and a good link was made anew.
+        let since = self.pushing_since.load(Ordering::Relaxed);
+        nothing_leaves(now, pushed, since, out, after.as_millis() as u64)
     }
 
     /// The connection `webrtc` closed: nothing goes to it any more (unless a newer one is in).
@@ -713,9 +721,24 @@ pub fn mlines(sdp: &str) -> String {
     sdp.lines().filter_map(|l| l.strip_prefix("m=")).filter_map(|l| l.split(' ').next()).collect::<Vec<_>>().join(" ")
 }
 
+/// `Peer::stuck` in numbers (ms): media went in within the last second and without a pause for
+/// `after`, and nothing went out for `after`.
+fn nothing_leaves(now: u64, pushed: u64, since: u64, out: u64, after: u64) -> bool {
+    pushed > 0 && now.saturating_sub(pushed) < 1000 && now.saturating_sub(since) >= after && now.saturating_sub(out) >= after
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Media that starts after a pause is not "stuck" while its first packet is on its way.
+    #[test]
+    fn a_start_after_a_pause_is_not_stuck() {
+        assert!(!nothing_leaves(100_000, 100_000, 100_000, 90_000, 5000), "just started");
+        assert!(nothing_leaves(105_000, 104_990, 100_000, 90_000, 5000), "5 s in, nothing out");
+        assert!(!nothing_leaves(105_000, 104_990, 100_000, 104_995, 5000), "it goes out");
+        assert!(!nothing_leaves(105_000, 103_000, 100_000, 90_000, 5000), "nothing goes in now");
+    }
 
     /// The pairs of the one connection's video m-line (as webrtcbin offered it, 2026-12-11), and
     /// webrtcbin's map completed with the RED payload types it lacked.

@@ -1161,12 +1161,26 @@ impl ChatLinks {
         let Some(me) = self.me_weak.get().cloned() else { return };
         std::thread::spawn(move || {
             let Some(c) = me.upgrade() else { return };
-            let found = c.links.lock().unwrap().get(&id).filter(|l| l.webrtc == w).map(|l| (l.handled.clone(), l.offerer, l.hole.is_some()));
-            let Some((handled, offerer, on_hole)) = found else { return };
+            let found = c.links.lock().unwrap().get(&id).filter(|l| l.webrtc == w).map(|l| (l.handled.clone(), l.offerer, l.hole.is_some(), l.was_open.clone()));
+            let Some((handled, offerer, on_hole, was_open)) = found else { return };
             if handled.swap(true, Ordering::SeqCst) || no_reconnect() {
                 return;
             }
-            let current = |c: &ChatLinks| c.links.lock().unwrap().get(&id).is_some_and(|l| l.webrtc == w);
+            // A link not open in its time that opened while this waited or punched is kept, and a
+            // later break of it handled anew: it was torn down here, or, with `handled` left
+            // set, never found broken again.
+            let never_open = !was_open.load(Ordering::SeqCst);
+            let opened = {
+                let handled = handled.clone();
+                move || {
+                    let o = never_open && was_open.load(Ordering::SeqCst);
+                    if o && handled.swap(false, Ordering::SeqCst) {
+                        eprintln!("chat: the link with {id} opened after all; kept");
+                    }
+                    o
+                }
+            };
+            let current = |c: &ChatLinks| c.links.lock().unwrap().get(&id).is_some_and(|l| l.webrtc == w) && !opened();
             // A link that never opened: waits longer each time in a row.
             let tries = {
                 let mut t = c.tries.lock().unwrap();
@@ -1206,7 +1220,7 @@ impl ChatLinks {
             let punch = (!was_up || anew) && std::env::var_os("STREAMER_DEBUG_PUNCH_OFF").is_none();
             if punch && c.hole_only(id) {
                 drop(c);
-                if !Self::punch_until_through(&me, id, &w, offerer) {
+                if !Self::punch_until_through(&me, id, &w, offerer, never_open, &opened) {
                     return;
                 }
             } else if punch {
@@ -1259,7 +1273,11 @@ impl ChatLinks {
                 return;
             }
             if offerer {
-                c.reconnect(id);
+                if !never_open {
+                    c.reconnect(id);
+                } else if !c.reconnect_unopened(id, &w) {
+                    opened();
+                }
             } else {
                 // Ours broke and theirs may not have noticed: ask them, and listen for their
                 // new offer. Asked again if nothing comes (their "again" rule: once per 3 s).
@@ -1310,8 +1328,8 @@ impl ChatLinks {
     /// punching for (2026-12-23: 25 direct tries in 3 minutes, no punch). True: a direct try is
     /// due after all (no hole can be made between the two any more, or the offering side had no
     /// answer UNANSWERED_MAX times). False: a new link is made or on its way, or this is over.
-    fn punch_until_through(me: &Weak<Self>, id: PeerId, w: &gst::Element, offerer: bool) -> bool {
-        let on = || me.upgrade().filter(|c| !c.stopped.load(Ordering::SeqCst) && c.links.lock().unwrap().get(&id).is_some_and(|l| &l.webrtc == w));
+    fn punch_until_through(me: &Weak<Self>, id: PeerId, w: &gst::Element, offerer: bool, never_open: bool, opened: &dyn Fn() -> bool) -> bool {
+        let on = || me.upgrade().filter(|c| !c.stopped.load(Ordering::SeqCst) && c.links.lock().unwrap().get(&id).is_some_and(|l| &l.webrtc == w) && !opened());
         let step = Duration::from_millis(300);
         let mut unanswered = 0;
         let mut told = Duration::ZERO;
@@ -1365,7 +1383,11 @@ impl ChatLinks {
                         // Only on both holes: a link on ours alone fails.
                         if puncher.wait_done(id, "chat", started, Duration::from_secs(8)) {
                             if let Some(c) = on() {
-                                c.reconnect(id);
+                                if !never_open {
+                                    c.reconnect(id);
+                                } else if !c.reconnect_unopened(id, w) {
+                                    opened();
+                                }
                             }
                             return false;
                         }
@@ -1677,6 +1699,26 @@ mod tests {
         assert!(c.links.lock().unwrap().is_empty(), "its link is gone");
         c.on_message(4, "hi", "");
         assert!(c.links.lock().unwrap().is_empty(), "and none is made");
+        c.stop();
+    }
+
+    /// A link not open in its time that opens while the next try is waited for is kept, and a
+    /// later break of it is handled (`handled` is not left set).
+    #[test]
+    fn a_link_that_opens_late_is_kept() {
+        gst::init().unwrap();
+        let c = ChatLinks::new(1, IceConfig::default(), Puncher::new(Arc::new(|_, _, _| {})), |_| Arc::new(Kept(Arc::default())));
+        c.connect(4);
+        let (w, handled, was_open) = c.links.lock().unwrap().get(&4).map(|l| (l.webrtc.clone(), l.handled.clone(), l.was_open.clone())).expect("a link");
+        // The second in a row: the next try is 15 s away.
+        c.tries.lock().unwrap().insert(4, 1);
+        c.failed(4, w.clone(), false);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(handled.load(Ordering::SeqCst));
+        was_open.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(!handled.load(Ordering::SeqCst), "a later break is handled anew");
+        assert!(c.links.lock().unwrap().get(&4).is_some_and(|l| l.webrtc == w), "the same link");
         c.stop();
     }
 

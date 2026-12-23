@@ -1460,13 +1460,17 @@ impl Host {
         trace("housekeeping enter");
         let mut used = std::collections::HashSet::new();
         for b in viewers.values() {
-            let mut v = b.video.lock().unwrap();
-            for (tee, pad) in v.retired.drain(..) {
+            let retired: Vec<_> = {
+                let mut v = b.video.lock().unwrap();
+                used.insert(v.quality);
+                if let Some((q, ..)) = &v.pending {
+                    used.insert(*q);
+                }
+                v.retired.drain(..).collect()
+            };
+            // With the lock let go, as in `remove_viewer_changing`.
+            for (tee, pad) in retired {
                 release_tee_pad(&tee, &pad);
-            }
-            used.insert(v.quality);
-            if let Some((q, ..)) = &v.pending {
-                used.insert(*q);
             }
         }
         // While viewers remain the pipeline plays: park idle layers. Once it has stopped (no
@@ -1571,6 +1575,9 @@ impl Host {
         trace("set_quality: request pad");
         let pad = request_tee_pad(&tee);
         let (link, video_in) = (b.video.clone(), b.video_in.clone());
+        // Held until `pending` is set: a keyframe before that found nothing to hand over, and
+        // the probe went away with it.
+        let mut v = b.video.lock().unwrap();
         let probe = pad
             .add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
                 let Some(buf) = info.buffer() else { return gst::PadProbeReturn::Ok };
@@ -1581,6 +1588,10 @@ impl Host {
                 // continues sends this keyframe, with the new caps, to the viewer.
                 trace("handover enter");
                 let mut v = link.lock().unwrap();
+                // Another move since: that one's pad hands over, not this.
+                if v.pending.as_ref().is_some_and(|(_, _, p, _)| p != pad) {
+                    return gst::PadProbeReturn::Remove;
+                }
                 let Some((q, tee, ..)) = v.pending.take() else { return gst::PadProbeReturn::Remove };
                 let _ = v.pad.unlink(&video_in);
                 let _ = pad.link(&video_in);
@@ -1594,7 +1605,8 @@ impl Host {
                 gst::PadProbeReturn::Remove
             })
             .ok_or("cannot watch the new layer")?;
-        b.video.lock().unwrap().pending = Some((q, tee, pad, probe));
+        v.pending = Some((q, tee, pad, probe));
+        drop(v);
         trace("set_quality: pending set");
         // The previous target, if any, may now be unused.
         self.housekeeping_locked(&viewers);
@@ -1814,16 +1826,20 @@ impl Host {
         if let Some(out) = branch.elements.first() {
             branch.peer.clear_sender(crate::link::Route::Video, out);
         }
-        {
+        let gone = {
             let mut v = branch.video.lock().unwrap();
+            let mut gone: Vec<_> = v.retired.drain(..).collect();
             if let Some((_, tee, pad, probe)) = v.pending.take() {
                 pad.remove_probe(probe);
-                release_tee_pad(&tee, &pad);
-            }
-            for (tee, pad) in v.retired.drain(..) {
-                release_tee_pad(&tee, &pad);
+                gone.push((tee, pad));
             }
             branch.tee_pads.push((v.tee.clone(), v.pad.clone()));
+            gone
+        };
+        // Released with the lock let go: a release waits for the pad's thread, which may be in
+        // the handover probe (`move_viewer`), waiting for that lock.
+        for (tee, pad) in gone {
+            release_tee_pad(&tee, &pad);
         }
 
         trace("remove_viewer: wait idle");

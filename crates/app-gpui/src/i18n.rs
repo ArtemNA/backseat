@@ -65,9 +65,9 @@ pub fn current() -> String {
 pub fn set_language(id: &str) {
     let Some(id) = known(id) else { return };
     set_current(id);
-    let mut state = core::state_load();
-    state.insert("lang".into(), serde_json::Value::String(id.into()));
-    let _ = core::state_save(&serde_json::Value::Object(state).to_string());
+    let _ = core::state_update(|state| {
+        state.insert("lang".into(), serde_json::Value::String(id.into()));
+    });
 }
 
 fn lookup(key: &str) -> String {

@@ -389,9 +389,9 @@ impl Shell {
                     Ok(()) => {
                         s.current = Some(r.clone());
                         s.remember(&r);
-                        let mut state = core::state_load();
-                        state.insert("join".into(), r.to_json());
-                        let _ = core::state_save(&serde_json::Value::Object(state).to_string());
+                        let _ = core::state_update(|state| {
+                            state.insert("join".into(), r.to_json());
+                        });
                         s.join.open = false;
                         s.error = None;
                     }
