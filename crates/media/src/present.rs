@@ -297,8 +297,10 @@ struct WinState {
     audio: Option<AudioHandler>,
     /// Keys for what plays in the window (a file: pause, seek), else none.
     keys: Option<KeyHandler>,
-    /// The controls show until then (the mouse moved).
+    /// The controls show until then (the mouse moved near the bottom).
     controls_until: Option<std::time::Instant>,
+    /// The control under the mouse.
+    over: crate::controls::Lit,
     /// The volume bar is being dragged.
     dragging: bool,
     /// Fullscreen only: the wheel over the picture zooms in (to 4x) and out.
@@ -324,16 +326,16 @@ unsafe fn hide_controls(hwnd: HWND) {
 
 /// The controls' look while they show.
 fn controls_of(hwnd: HWND) -> Option<crate::controls::Look> {
-    let (audio, fullscreen) = {
+    let (audio, fullscreen, over) = {
         let map = WINDOWS.lock().unwrap();
         let st = map.get(&(hwnd.0 as isize))?;
         if !st.dragging && st.controls_until.is_none_or(|t| t < std::time::Instant::now()) {
             return None;
         }
-        (st.audio.clone()?, st.fullscreen.is_some())
+        (st.audio.clone()?, st.fullscreen.is_some(), st.over)
     };
     let (muted, volume) = audio(None, None);
-    Some(crate::controls::Look { muted, volume, fullscreen })
+    Some(crate::controls::Look { muted, volume, fullscreen, over })
 }
 
 /// The client size and DPI scale of a window.
@@ -343,12 +345,18 @@ unsafe fn client_and_scale(hwnd: HWND) -> ((u32, u32), f32) {
     (((rc.right - rc.left).max(0) as u32, (rc.bottom - rc.top).max(0) as u32), GetDpiForWindow(hwnd).max(96) as f32 / 96.0)
 }
 
+/// STREAMER_DEBUG_CONTROLS_ANYWHERE: the controls come up at any move over any video, inside
+/// the app too (as before 2026-12; the spoiled variant).
+fn controls_anywhere() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STREAMER_DEBUG_CONTROLS_ANYWHERE").is_some())
+}
+
 /// Sets the hand cursor when the pointer is on a control (mute, volume bar, fullscreen) of
 /// a window that has them. True when it did.
 unsafe fn controls_cursor(hwnd: HWND) -> bool {
     use crate::controls::Hit;
-    let has = WINDOWS.lock().unwrap().get(&(hwnd.0 as isize)).is_some_and(|st| st.audio.is_some());
-    if !has {
+    if controls_of(hwnd).is_none() {
         return false;
     }
     let mut p = windows::Win32::Foundation::POINT::default();
@@ -446,14 +454,29 @@ unsafe fn controls_mouse(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> bool {
     use crate::controls::Hit;
     use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
     let (x, y) = ((l.0 & 0xFFFF) as i16 as i32, ((l.0 >> 16) & 0xFFFF) as i16 as i32);
+    let (size, scale) = client_and_scale(hwnd);
     let (audio, showing, dragging) = {
         let mut map = WINDOWS.lock().unwrap();
         let Some(st) = map.get_mut(&(hwnd.0 as isize)) else { return false };
         let showing = st.controls_until.is_some_and(|t| t > std::time::Instant::now());
         // The wheel does not bring the panel up: it only zooms (fullscreen), and a notch near
         // the bottom set the volume once the panel showed (second review 2026-11-22).
-        if msg == WM_MOUSEMOVE || (msg == WM_MOUSEWHEEL && st.fullscreen.is_none() && wheel_volume()) {
+        // Inside the app the stream's bar has the same buttons: none over the picture. Out of
+        // it (fullscreen, a window of its own) they come up near the bottom, not at any move,
+        // and go as the mouse leaves for the picture.
+        let inside = st.fullscreen.is_none() && st.parent != 0 && !st.popped;
+        let here = controls_anywhere() || (!inside && crate::controls::near(size, scale, y));
+        if (msg == WM_MOUSEMOVE && here) || (msg == WM_MOUSEWHEEL && st.fullscreen.is_none() && wheel_volume()) {
             st.controls_until = Some(std::time::Instant::now() + CONTROLS_FOR);
+        } else if msg == WM_MOUSEMOVE {
+            st.controls_until = None;
+        }
+        if msg == WM_MOUSEMOVE {
+            st.over = match crate::controls::hit(size, scale, x, y) {
+                Hit::Mute => crate::controls::Lit::Mute,
+                Hit::Fullscreen => crate::controls::Lit::Fullscreen,
+                _ => crate::controls::Lit::None,
+            };
         }
         // Taken before the button-up clears it: cleared first, the button-up never saw a drag
         // and never let the mouse go, so every click anywhere kept coming here (the app and
@@ -466,7 +489,6 @@ unsafe fn controls_mouse(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> bool {
         let dragging = if std::env::var_os("STREAMER_DEBUG_KEEP_CAPTURE").is_some() { st.dragging } else { was };
         (st.audio.clone(), showing, dragging)
     };
-    let (size, scale) = client_and_scale(hwnd);
     // Fullscreen, the wheel over the picture zooms (to the point under the cursor). It sets the
     // volume nowhere: it did outside fullscreen and over the panel, and turned the sound by
     // accident (user's request 2026-11-28). The wheel's point comes in screen pixels.
@@ -1720,6 +1742,7 @@ unsafe fn run(
             audio: None,
             keys: None,
             controls_until: None,
+            over: Default::default(),
             dragging: false,
             zoom: Default::default(),
             pan: None,
@@ -1940,7 +1963,7 @@ unsafe fn run(
                             }
                         }
                         if let (Some(l), Some(c)) = (look, controls.as_mut()) {
-                            c.draw(&pcontext, &back, size, l);
+                            let _ = c.draw(&back, size, l);
                         }
                         drop(back);
                         if sc.Present(0, present_flags) != DXGI_ERROR_WAS_STILL_DRAWING {
@@ -2142,7 +2165,7 @@ unsafe fn run(
                 controls = crate::controls::Controls::new(&pdevice, scale).map_err(|e| eprintln!("controls: {e}")).ok();
             }
             if let Some(c) = controls.as_mut() {
-                c.draw(&pcontext, &back, size, look);
+                let _ = c.draw(&back, size, look);
             }
         }
         debug_shot(&pdevice, &pcontext, &back);
