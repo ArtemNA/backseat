@@ -7,7 +7,6 @@ publish.workspace = true
 # Everything the app does apart from drawing its window: rooms, the direct connection,
 # streaming and watching, short codes, the state file, updates. Both UIs use it.
 [dependencies]
-gst.workspace = true
 media.workspace = true
 protocol = { path = "../protocol" }
 ureq = "3"

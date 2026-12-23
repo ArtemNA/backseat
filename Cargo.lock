@@ -653,7 +653,6 @@ dependencies = [
  "base64 0.22.1",
  "chat",
  "ed25519-dalek",
- "gstreamer",
  "image",
  "media",
  "protocol",
@@ -1436,11 +1435,9 @@ dependencies = [
  "realfft",
  "rubato",
  "rust-ini",
- "rustfft",
  "tar",
  "thiserror 1.0.69",
  "tract-core",
- "tract-hir",
  "tract-onnx",
  "tract-pulse",
 ]
@@ -3630,9 +3627,7 @@ dependencies = [
 name = "host"
 version = "0.5.4"
 dependencies = [
- "gstreamer",
  "media",
- "protocol",
 ]
 
 [[package]]
@@ -8832,7 +8827,6 @@ version = "0.5.4"
 dependencies = [
  "chat",
  "gstreamer",
- "gstreamer-app",
  "media",
  "protocol",
 ]
