@@ -112,6 +112,10 @@ fn send(r: &Request) -> Reply {
         Err(e) => return e,
     };
     let previews = crate::settings().get("chat.previews").and_then(|v| v.as_bool()).unwrap_or(true);
+    // STREAMER_DEBUG_API_CHAT_NO_SEND: answers without sending (the API gate's spoiled run).
+    if std::env::var_os("STREAMER_DEBUG_API_CHAT_NO_SEND").is_some() {
+        return Reply::ok(json!({ "sent": true }));
+    }
     match chats::chat_send(&room, &conv, &text, previews) {
         Ok(()) => Reply::ok(json!({ "sent": true })),
         Err(e) => Reply::err(409, e),

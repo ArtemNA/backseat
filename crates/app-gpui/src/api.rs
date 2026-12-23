@@ -283,12 +283,16 @@ fn handle(core: &Arc<Core>, r: &Request) -> Reply {
             let v = core::voice_view(core);
             let shown = v.mic_muted || v.deafened;
             let on = field!(r.opt_bool("muted")).unwrap_or(!shown);
-            core::set_mic_muted(core, on);
+            if !spoiled() {
+                core::set_mic_muted(core, on);
+            }
             Reply::ok(status(core))
         }
         (_, true, ["voice", "deafen"]) => {
             let on = field!(r.opt_bool("deafened")).unwrap_or(!core::voice_view(core).deafened);
-            core::set_deafened(core, on);
+            if !spoiled() {
+                core::set_deafened(core, on);
+            }
             Reply::ok(status(core))
         }
         (_, true, ["voice", "members", id, "volume"]) => {
@@ -304,6 +308,9 @@ fn handle(core: &Arc<Core>, r: &Request) -> Reply {
             let Some(p) = snap.peers.iter().find(|p| p.id == id && !p.me).cloned() else { return Reply::err(404, "no such member (not you) in the open room") };
             let c = core.clone();
             let run = Cmd::Run(Box::new(move |s| {
+                if spoiled() {
+                    return Ok(());
+                }
                 core::set_peer_volume(&c, id, v / 100.0);
                 // Kept by name, as the voice menu keeps it: it comes back next time.
                 crate::voice_ui::save_volume(&p.name, v as f32);
@@ -366,6 +373,12 @@ fn open(core: &Arc<Core>, code: &str) -> Reply {
     }
 }
 
+/// Tests only: STREAMER_DEBUG_API_NO_EFFECT answers the changing calls without doing them
+/// (mute, deafen, volumes, quality, changing the stream), the spoiled run of the API gate.
+fn spoiled() -> bool {
+    std::env::var_os("STREAMER_DEBUG_API_NO_EFFECT").is_some()
+}
+
 fn check_quality(q: &str) -> Result<(), String> {
     use media::config::{Quality, VideoMode};
     let any = Quality::new(VideoMode::parse("1440p60")?, 50000);
@@ -392,7 +405,7 @@ fn watch(core: &Arc<Core>, id: u64, rest: &[&str], r: &Request) -> Reply {
             }
             // Already watched: only the quality, if one is asked for.
             if watching.is_some() {
-                if let Some(q) = q.as_ref() {
+                if let Some(q) = q.as_ref().filter(|_| !spoiled()) {
                     if let Err(e) = core::set_quality(core, id, q) {
                         return Reply::err(400, e);
                     }
@@ -416,6 +429,9 @@ fn watch(core: &Arc<Core>, id: u64, rest: &[&str], r: &Request) -> Reply {
         ["mute"] => {
             let Some(w) = watching else { return Reply::err(404, "not watching this stream") };
             let on = field!(r.opt_bool("muted")).unwrap_or(!w.viewer.muted());
+            if spoiled() {
+                return ok(core);
+            }
             match core::set_muted(core, id, on) {
                 Ok(()) => ok(core),
                 Err(e) => conflict(e),
@@ -428,6 +444,9 @@ fn watch(core: &Arc<Core>, id: u64, rest: &[&str], r: &Request) -> Reply {
             if watching.is_none() {
                 return Reply::err(404, "not watching this stream");
             }
+            if spoiled() {
+                return ok(core);
+            }
             match core::set_stream_volume(core, id, v as f32 / 100.0) {
                 Ok(()) => ok(core),
                 Err(e) => conflict(e),
@@ -437,6 +456,9 @@ fn watch(core: &Arc<Core>, id: u64, rest: &[&str], r: &Request) -> Reply {
             let Some(q) = field!(r.opt_str("quality")) else { return Reply::err(400, "\"quality\" is missing, e.g. \"720p30 4000\"") };
             if watching.is_none() {
                 return Reply::err(404, "not watching this stream");
+            }
+            if spoiled() {
+                return ok(core);
             }
             match core::set_quality(core, id, &q) {
                 Ok(()) => ok(core),
@@ -606,7 +628,9 @@ fn live(core: &Arc<Core>, r: &Request, update: bool) -> Reply {
         }
     }
     let req = GoLive { kind, id, audio, audio_pid: pid, audio_exclude: crate::dialogs::audio_exclude(), mode, kbit, codec: Some(codec) };
-    let done = if update {
+    let done = if update && spoiled() {
+        Ok(())
+    } else if update {
         core::update_live(core, req)
     } else {
         core::go_live(core, req)

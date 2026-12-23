@@ -1313,9 +1313,11 @@ fn mark_game(app: &App) -> Option<GameNow> {
     let open = app.session.lock().unwrap().clone();
     let mut all: Vec<Arc<Session>> = app.background.lock().unwrap().iter().map(|(_, s)| s.clone()).collect();
     all.extend(open.clone());
+    // STREAMER_DEBUG_NO_GAME_SHARE: test spoil, the game is never told to the others.
+    let spoil = std::env::var_os("STREAMER_DEBUG_NO_GAME_SHARE").is_some();
     let status = games::status_on(&settings);
     for s in all {
-        s.set_game(game.as_ref().filter(|g| status && g.2 && games::shared_in(&settings, &s.room)).map(|g| g.1.clone()));
+        s.set_game(game.as_ref().filter(|g| !spoil && status && g.2 && games::shared_in(&settings, &s.room)).map(|g| g.1.clone()));
     }
     game.map(|(hwnd, name, shown, exe)| GameNow { hwnd, name, exe, shown, status, shared: status && shown && open.as_ref().is_some_and(|s| games::shared_in(&settings, &s.room)) })
 }
