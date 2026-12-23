@@ -1853,26 +1853,13 @@ impl Host {
 
     /// Gives back the claim on connection `w` with `id` (an early punch was not needed): its
     /// failure is handled when it comes.
-    /// Returns a failure of it told meanwhile (`note_missed`), to handle now.
+    /// Returns a failure of it told meanwhile (`claim_viewer`), to handle now.
     pub fn unclaim_viewer(&self, id: u64, w: &gst::Element) -> Option<bool> {
         let viewers = self.viewers.lock().unwrap_or_else(|e| e.into_inner());
         let b = viewers.get(&id).filter(|b| b.webrtc.as_ref() == Some(w))?;
         b.handled.store(false, Ordering::SeqCst);
         let missed = b.missed.lock().unwrap().take();
         missed
-    }
-
-    /// Whether a failure of connection `w` with `id` was noted while held (`claim_viewer`).
-    pub fn missed_noted(&self, id: u64, w: &gst::Element) -> bool {
-        self.viewers.lock().unwrap_or_else(|e| e.into_inner()).get(&id).filter(|b| b.webrtc.as_ref() == Some(w)).is_some_and(|b| b.missed.lock().unwrap().is_some())
-    }
-
-    /// A failure of connection `w` with `id` came while its failure was held (an early
-    /// punch): kept for `unclaim_viewer`.
-    pub fn note_missed(&self, id: u64, w: &gst::Element, was_up: bool) {
-        if let Some(b) = self.viewers.lock().unwrap_or_else(|e| e.into_inner()).get(&id).filter(|b| b.webrtc.as_ref() == Some(w)) {
-            *b.missed.lock().unwrap() = Some(was_up);
-        }
     }
 
     /// The connection with viewer `id` now, and whether it is up.

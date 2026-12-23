@@ -148,8 +148,6 @@ struct Up {
 pub struct Files {
     link: Mutex<Option<Arc<dyn DataLink>>>,
     dir: Mutex<Option<PathBuf>>,
-    /// Bytes a second each upload may send (0: as fast as the channel takes them).
-    rate: Arc<AtomicU64>,
     downs: Mutex<HashMap<String, Down>>,
     /// Uploads asked for, until they end (removed then: they stayed for good, review
     /// 2026-12-01).
@@ -1027,9 +1025,9 @@ impl Engine {
         let stop = Arc::new(AtomicBool::new(false));
         let (recv, limited) = (Arc::new(AtomicU64::new(rate)), Arc::new(AtomicBool::new(false)));
         self.files.ups.lock().unwrap().insert(xfer, Up { peer, file_id: file_id.to_string(), stop: stop.clone(), recv: recv.clone(), limited: limited.clone() });
-        let (base, events, file_id) = (self.files.rate.clone(), self.events.clone(), file_id.to_string());
+        let (events, file_id) = (self.events.clone(), file_id.to_string());
         // What this upload may send now: the asker's limit, ours (shared by our limited uploads,
-        // none for a file sent at full speed), and the test rate, whichever is least.
+        // none for a file sent at full speed), whichever is less.
         let (caps, forced, fid, is_small) = (self.files.caps.clone(), self.files.forced.clone(), file_id.clone(), self.files.small(l.size));
         // A small file past our limit only while the shared burst budget lasts.
         let (burst, burst2) = (self.files.burst.clone(), self.files.burst.clone());
@@ -1042,9 +1040,8 @@ impl Engine {
             past_limit.store(burst_now, Ordering::SeqCst);
             let own = if free || burst_now { 0 } else { caps.lock().unwrap().0 / active.max(1) };
             let r = recv.load(Ordering::SeqCst);
-            let b = base.load(Ordering::SeqCst);
             let limited = own > 0 || r > 0;
-            ([own, r, b].into_iter().filter(|x| *x > 0).min().unwrap_or(0), limited)
+            ([own, r].into_iter().filter(|x| *x > 0).min().unwrap_or(0), limited)
         };
         let (ups_live, ups) = (self.files.ups_live.clone(), self.files.ups.clone());
         eprintln!("chat: sending file {} to {peer} from byte {offset}", &file_id[..8.min(file_id.len())]);

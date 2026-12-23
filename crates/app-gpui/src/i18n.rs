@@ -24,7 +24,7 @@ static STRINGS: LazyLock<Table> = LazyLock::new(|| {
 static LANG: Mutex<String> = Mutex::new(String::new());
 
 /// The first of the user's Windows display languages this app has, two letters ("uk" from
-/// "uk-UA"). The display languages, not the regional format: the webview UI follows them too.
+/// "uk-UA"). The display languages, not the regional format.
 fn system_language() -> Option<&'static str> {
     use windows::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
     let (mut count, mut len) = (0u32, 0u32);
@@ -61,7 +61,7 @@ pub fn current() -> String {
     LANG.lock().unwrap().clone()
 }
 
-/// The language picker: saves it like the webview does ("lang" in the state file).
+/// The language picker: saves it ("lang" in the state file).
 pub fn set_language(id: &str) {
     let Some(id) = known(id) else { return };
     set_current(id);
@@ -104,7 +104,7 @@ pub fn tf(key: &str, vars: &[(&str, &dyn std::fmt::Display)]) -> SharedString {
     out.into()
 }
 
-/// Upper case, as the webview's CSS shows labels ("text-transform: uppercase").
+/// Upper case, for labels.
 pub fn tu(key: &str) -> SharedString {
     lookup(key).to_uppercase().into()
 }

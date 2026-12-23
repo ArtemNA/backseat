@@ -119,7 +119,7 @@ impl Window {
     }
 
     /// Hides embedded video while the app shows something over it (a dialog): the
-    /// webview cannot draw above a child window.
+    /// UI cannot draw above a child window.
     pub fn set_hidden(&self, hidden: bool) {
         self.update(|st| st.hidden = hidden);
     }

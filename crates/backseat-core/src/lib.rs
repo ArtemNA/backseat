@@ -1,5 +1,5 @@
 //! What the app does apart from drawing its window: rooms, the direct connection (beta),
-//! streaming and watching, short codes, the state file and updates. The UI (Tauri or GPUI)
+//! streaming and watching, short codes, the state file and updates. The UI (app-gpui)
 //! calls these and shows `snapshot` once a second; a sampler thread keeps the numbers.
 //! Video goes to each viewer's own native window, never through the UI (decision D4).
 
@@ -1589,11 +1589,10 @@ pub fn shortcode_get(code: &str) -> Result<String, String> {
     r.inspect_err(|e| eprintln!("shortcode: get failed: {e}"))
 }
 
-/// The UI's saved rooms and settings (%LOCALAPPDATA%\Backseat\state.json). The Tauri UI
-/// mirrors its localStorage here; the GPUI UI keeps them only here.
+/// The UI's saved rooms and settings (%LOCALAPPDATA%\Backseat\state.json).
 pub fn state_file() -> Option<std::path::PathBuf> {
-    // Test runs keep their data apart from the real one, next to their own WebView2 profile
-    // (the webview UI's saved data in a test run): runs that share a profile share the file.
+    // Test runs keep their data apart from the real one, in the folder
+    // WEBVIEW2_USER_DATA_FOLDER names (the gates' name for it): runs that share it share the file.
     // The state gate (STREAMER_APP_TEST_STATE) uses the real place under its own LOCALAPPDATA.
     let testing = std::env::vars().any(|(k, _)| k.starts_with("STREAMER_APP_") && k != "STREAMER_APP_TEST_STATE");
     if testing && std::env::var_os("STREAMER_APP_TEST_STATE").is_none() {
@@ -2909,15 +2908,6 @@ pub fn set_preview_big(app: &App, big: bool) {
 pub fn preview_frame(app: &App) -> Option<(u32, u32, Vec<u8>)> {
     let s = app.session.lock().unwrap().clone()?;
     s.host()?.preview_frame()
-}
-
-pub fn end_live(app: &App) {
-    come_back::live_ended(app);
-    let s = app.session.lock().unwrap().clone();
-    if let Some(s) = s {
-        s.stop_streaming();
-    }
-    come_back::live_ended(app);
 }
 
 /// A watch's settings: the stream's sound through the shared output only if asked

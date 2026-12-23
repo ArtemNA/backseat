@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: viewer (--server ws://HOST:PORT/ws [--room NAME] [--name NAME] [--watch STREAMER] | \
---listen 0.0.0.0:7700) [--stun stun://HOST:PORT|none] [--turn turn://USER:PASS@HOST:PORT] [--latency 40] [--wait-keyframe] [--no-audio] [--audio-nosync] [--quality '720p30 4000'] [--decoder NAME] \
+--listen 0.0.0.0:7700) [--stun stun://HOST:PORT|none] [--turn turn://USER:PASS@HOST:PORT] [--latency 40] [--wait-keyframe] [--no-audio] [--quality '720p30 4000'] [--decoder NAME] \
 [--seconds 0] [--report-secs 5]";
 
 fn main() {
@@ -33,11 +33,8 @@ fn main() {
         match argv[i].as_str() {
             "--wait-keyframe" => cfg.wait_keyframe = true,
             "--no-audio" => cfg.audio = false,
-            "--audio-nosync" => cfg.audio_sync = false,
             // Test only: subscribes but never answers the offer, like a stuck peer.
             "--debug-never-answer" => cfg.debug_never_answer = true,
-            // Test only: ignore the host's ICE candidates, so no path can be found.
-            "--debug-no-ice" => cfg.debug_no_ice = true,
             // Test only: no window and no decoding, so the process does not touch the GPU.
             "--headless" => cfg.headless = true,
             key => {

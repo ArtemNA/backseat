@@ -1,6 +1,5 @@
 //! Dialogs over the window: going live (pick a screen or a program window, sound, quality;
-//! also changing the running stream) and the settings. Same rules as the webview UI
-//! (app.js: renderGoLive, openGoLive, openSettings, fillPrefs). While one is open the video
+//! also changing the running stream) and the settings. While one is open the video
 //! windows are hidden: they are native windows and would cover it.
 
 use crate::room::PRESETS;
@@ -193,7 +192,7 @@ fn pref(section: &str, key: &str) -> String {
 }
 
 fn set_pref(section: Option<&str>, key: &str, value: &str) {
-    // The language is the state file's own "lang", as the webview keeps it.
+    // The language is the state file's own "lang".
     if section.is_none() && key == "lang" {
         crate::i18n::set_language(value);
         return;
@@ -2129,7 +2128,7 @@ pub fn test_dialogs(window: &mut Window, cx: &mut Context<Shell>) {
             }
         }
         if let Some(g) = golive {
-            // 3 s after start, as the webview's driver (gates take pictures by that clock);
+            // 3 s after start (gates take pictures by that clock);
             // later only if the app is not in a room yet.
             ex.timer(Duration::from_secs(1)).await;
             for _ in 0..40 {

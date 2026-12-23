@@ -1,6 +1,4 @@
-//! Test drivers that press the UI's own controls, the way the webview's test drivers did
-//! (app.js: test_form, test_rooms, test_ui_stress, test_prefs), so the same gates run against
-//! this app. Each is off unless its STREAMER_APP_* variable is set.
+//! Test drivers that press the UI's own controls, for the gates. Each is off unless its STREAMER_APP_* variable is set.
 
 use crate::join::{Mode, Role};
 use crate::{dialogs, i18n, set_setting, settings, Shell};
@@ -43,7 +41,7 @@ pub fn on_main(window: &mut Window, cx: &mut Context<Shell>) {
     .detach();
 }
 
-/// What the window shows, in the webview driver's words (leave gate).
+/// What the window shows (leave gate).
 fn layout(s: &Shell) -> String {
     let header = s.snap.title.clone().or_else(|| s.current.as_ref().map(|c| c.label())).unwrap_or_else(|| i18n::t("lobby.title").to_string());
     format!("shell {} join {} rail {} header {} connected {} room {}", !s.join_shown(), s.join_shown(), s.rooms.len(), header, s.snap.connected, s.snap.room)

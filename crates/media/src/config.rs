@@ -196,8 +196,6 @@ pub struct ViewerConfig {
     pub wait_keyframe: bool,
     /// Decoder element override, for comparisons.
     pub decoder: Option<String>,
-    /// Audio sink follows stream timing (drift correction). Video never syncs.
-    pub audio_sync: bool,
     /// Tests only: receive video but do not decode or show it.
     pub headless: bool,
     /// Tests only: loss, a slow link or delay applied to traffic from the host.
@@ -205,8 +203,6 @@ pub struct ViewerConfig {
     pub ice: IceConfig,
     /// Tests only: never answer the offer, like a stuck peer.
     pub debug_never_answer: bool,
-    /// Tests only: neither send nor accept ICE candidates, so no path can exist.
-    pub debug_no_ice: bool,
     /// The stream's sound to the speakers through the shared output (with the voices), so
     /// a voice chat's echo canceller hears it too; ~20 ms later than through its own sink.
     /// Off: its own sink, as before voice chat existed.
@@ -220,12 +216,10 @@ impl Default for ViewerConfig {
             audio: true,
             wait_keyframe: false,
             decoder: None,
-            audio_sync: true,
             headless: false,
             impair: Default::default(),
             ice: IceConfig::default(),
             debug_never_answer: false,
-            debug_no_ice: false,
             shared_audio: false,
         }
     }

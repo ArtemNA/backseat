@@ -1,4 +1,4 @@
-//! Backseat with a native UI: GPUI and gpui-component instead of the webview. Everything
+//! Backseat's window: GPUI and gpui-component. Everything
 //! apart from the window is `backseat-core`. Stage 1: the window, rooms in the rail (from
 //! the state file), people in the open room, a 1 s refresh, the tray.
 
@@ -50,7 +50,7 @@ pub(crate) mod color {
     c!(rail, side, main, bar, hover, soft, select, line, strong, input, code, popup, text, muted, quiet, bright, accent, accent_hover, on_accent, link, live, green, punching);
 }
 
-/// A saved room, as the Tauri UI keeps it in the state file.
+/// A saved room, as the state file keeps it.
 #[derive(Clone, Debug, PartialEq)]
 struct Room {
     server: String,
@@ -77,7 +77,7 @@ impl Room {
     fn label(&self) -> String {
         self.title.clone().unwrap_or_else(|| self.room.clone())
     }
-    /// Two letters for the rail, like the webview UI: first letters of two words, else the
+    /// Two letters for the rail: first letters of two words, else the
     /// first two characters.
     fn initials(&self) -> String {
         initials(&self.label())
@@ -1282,7 +1282,7 @@ fn flash_on_unread(front: bool) {
     }
 }
 
-/// The "BETA" badge, like the webview's: small, bold, on orange.
+/// The "BETA" badge: small, bold, on orange.
 pub(crate) fn beta() -> Div {
     div().ml_1p5().px(px(5.)).py(px(1.)).rounded(px(4.)).bg(rgb(0xb5652a)).text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child("BETA")
 }

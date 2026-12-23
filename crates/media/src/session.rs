@@ -954,8 +954,7 @@ impl Session {
     }
 
     /// Ends `w` if it is still the watch of its streamer (checked and taken under one lock, so
-    /// a newer watch of the same streamer is never ended). `any`: whichever it is (the spoiled
-    /// variant of the gate).
+    /// a newer watch of the same streamer is never ended).
     fn end_watch_of(&self, w: &Arc<Watch>, reason: &str) {
         let taken = {
             let mut st = self.state.lock().unwrap();

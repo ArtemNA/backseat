@@ -290,7 +290,7 @@ fn badge_line(size: Option<(u32, u32)>, w: &WatchStats, _codec: &str) -> (String
     text.push_str(&format!("{rate:.0} fps{sep}{h}p"));
     (text, mode.is_some() && w.loss_pct < 2.0)
 }
-/// The UI language ("en", "uk", "ru"), set by the webview; for text drawn natively.
+/// The UI language ("en", "uk", "ru"), set by the UI; for text drawn natively.
 pub static UI_LANG: Mutex<String> = Mutex::new(String::new());
 
 /// The video window's line before the first frame.

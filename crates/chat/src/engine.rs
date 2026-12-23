@@ -420,10 +420,6 @@ impl Engine {
         &self.room
     }
 
-    pub fn set_name(&self, name: &str) {
-        *self.name.lock().unwrap() = name.into();
-    }
-
     /// The members who proved who they are: (peer, key, name).
     pub fn peers(&self) -> Vec<(PeerId, String, String)> {
         let i = self.inner.lock().unwrap();

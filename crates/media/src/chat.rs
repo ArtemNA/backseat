@@ -391,7 +391,7 @@ impl ChatLinks {
     /// What ties a chat proof to this very link (0.5, rounds 2 and 3 of the review): the SHA-256
     /// of both DTLS certificates the link really uses, in order. Someone passing a proof on from
     /// another link (a member in between, or a server holding the DTLS) has other ones there.
-    /// None: DTLS not up yet, or their certificate not the one they named (`ice::dtls_ok`).
+    /// None: DTLS not up yet, or their certificate not the one they named (`ice::dtls_verified`).
     pub fn binding(&self, id: PeerId) -> Option<String> {
         // As checked once the link came up (`ice::check_dtls`, on its own thread), never read
         // from webrtcbin here; the chat's frames wait for it on their own thread (`attach`).
@@ -518,7 +518,6 @@ impl ChatLinks {
         Arc::new(Prefixed { inner: (self.out)(id), tag })
     }
 
-    /// Whether the link with `id` is the one connection.
     /// Whether `id`'s version is known (old or new), so `peer` says for good whether there is
     /// a one connection with them.
     pub fn settled(&self, id: PeerId) -> bool {

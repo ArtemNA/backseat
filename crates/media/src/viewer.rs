@@ -124,7 +124,6 @@ pub struct Viewer {
     /// Set with `via_link`: the own connection is not used, its failure is not told.
     own_unused: Arc<std::sync::atomic::AtomicBool>,
     never_answer: bool,
-    no_ice: bool,
 }
 
 /// Receive-side RTP counters for video, since the session started.
@@ -213,7 +212,7 @@ impl Viewer {
         }
         let relay = cfg.impair.active().then(|| crate::netsim::LossRelay::start(cfg.impair));
         // STREAMER_DEBUG_ICE_NO_CANDIDATES (tests): our candidates are not sent.
-        let (l, r, no_ice) = (link.clone(), relay.clone(), cfg.debug_no_ice || std::env::var_os("STREAMER_DEBUG_ICE_NO_CANDIDATES").is_some());
+        let (l, r, no_ice) = (link.clone(), relay.clone(), std::env::var_os("STREAMER_DEBUG_ICE_NO_CANDIDATES").is_some());
         parts.push(Box::new(move |webrtc: &gst::Element| {
         let (l, r) = (l.clone(), r.clone());
         webrtc.connect("on-ice-candidate", false, move |v| {
@@ -365,7 +364,7 @@ impl Viewer {
                     }
                     add_video(&pipeline, pad, &encoding, &cfg2, &clock, &stats2, started, tail)
                 }
-                "audio" if cfg2.audio => add_audio(&pipeline, pad, &clock, &stats2, started, cfg2.audio_sync, cfg2.shared_audio, &audio2),
+                "audio" if cfg2.audio => add_audio(&pipeline, pad, &clock, &stats2, started, cfg2.shared_audio, &audio2),
                 _ => add_fakesink(&pipeline, pad),
             };
             if let Err(e) = result {
@@ -447,7 +446,6 @@ impl Viewer {
             via_link: Default::default(),
             own_unused,
             never_answer: cfg.debug_never_answer,
-            no_ice: cfg.debug_no_ice,
         })
     }
 
@@ -593,16 +591,7 @@ impl Viewer {
         self.media_came.load(Ordering::SeqCst)
     }
 
-    /// A failure of connection `w` came while its failure was held (an early punch): kept
-    /// for `take_missed`.
-    pub fn note_missed(&self, w: &gst::Element, was_up: bool) {
-        let cur = self.webrtc.lock().unwrap();
-        if *cur == *w {
-            *self.missed.lock().unwrap() = Some(was_up);
-        }
-    }
-
-    /// `claim`, or when another holds it, `note_missed` with `note` (its `was_up`) in the same
+    /// `claim`, or when another holds it, `note` (its `was_up`) kept in the same
     /// step: an early punch giving the claim back (`unclaim_taking_missed`, same lock) always
     /// sees the note.
     pub fn claim_or_note(&self, w: &gst::Element, note: Option<bool>) -> bool {
@@ -617,11 +606,6 @@ impl Viewer {
             return false;
         }
         true
-    }
-
-    /// Whether a failure of the current connection was noted while held.
-    pub fn missed_noted(&self) -> bool {
-        self.missed.lock().unwrap().is_some()
     }
 
     /// Gives back the claim and returns a failure noted meanwhile (its `was_up`).
@@ -794,7 +778,7 @@ impl Viewer {
         // A watch over the pair's link takes no connection of the stream's own (round 6 of the
         // review: a server could offer one in the streamer's name).
         let on_link = self.via_link.lock().unwrap().is_some() && std::env::var_os("STREAMER_DEBUG_MEDIA_UNPROVEN").is_none();
-        if (self.never_answer && kind == "offer") || (self.no_ice && kind == "ice") || (on_link && matches!(kind, "offer" | "ice")) {
+        if (self.never_answer && kind == "offer") || (on_link && matches!(kind, "offer" | "ice")) {
             return;
         }
         match kind {
@@ -1647,7 +1631,6 @@ fn add_audio(
     clock: &HostClock,
     stats: &ViewerStats,
     started: Instant,
-    audio_sync: bool,
     shared_audio: bool,
     audio: &Audio,
 ) -> Result<(), String> {
@@ -1688,7 +1671,7 @@ fn add_audio(
     volume.set_property("volume", audio.volume.load(Ordering::SeqCst) as f64 / 100.0 * if audio.ducked.load(Ordering::SeqCst) { DUCKED } else { 1.0 });
     // With sync the sink follows the stream timing and corrects clock drift between the
     // machines; without it audio piles up in front of the device (stage 1 on macOS: ~300 ms).
-    sink.set_property("sync", audio_sync);
+    sink.set_property("sync", true);
     // The device's default period, not its shortest (`playback::low_latency`: a 2 ms period on a
     // listener's device cost ~2 ms of every 10 ms).
     if sink.has_property("low-latency") {
@@ -1767,7 +1750,7 @@ fn add_audio(
     // A sound with no wait before the speakers: the picture waits for nothing and keeps no
     // reserve of its own (see `playout::SOUND_UNPACED`), once its branch is linked (a branch that
     // failed to build leaves the picture its own reserve). `wait_queue` sets the wait otherwise.
-    let paced = shared_tail.is_none() && audio_sync && !debug_level && crate::playout::on();
+    let paced = shared_tail.is_none() && !debug_level && crate::playout::on();
     if paced {
         audio.video_wait.store(0, Ordering::Relaxed);
     }
@@ -1780,7 +1763,7 @@ fn add_audio(
     } else {
         let mut c = vec![depay.clone(), decoder.clone(), make("audioconvert")?];
         // Waits before the speakers, stamped as it leaves (crate::playout), when played in
-        // time (with `audio_sync`, as on Windows) and not only measured.
+        // time and not only measured.
         if paced {
             c.push(crate::playout::wait_queue(pipeline, audio.video_wait.clone()));
         }
@@ -1881,7 +1864,7 @@ fn add_audio(
     audio.apply(pipeline);
     measure(&depay, &decoder, 48_000, clock, started, None, stats.audio_latency.clone());
     eprintln!(
-        "viewer: sound branch ready ({}, sync {audio_sync}, {} at {}%{})",
+        "viewer: sound branch ready ({}, {} at {}%{})",
         if own_sink.is_some() { "own output" } else { "shared output" },
         if audio.muted.load(Ordering::SeqCst) { "muted" } else { "on" },
         audio.volume.load(Ordering::SeqCst),

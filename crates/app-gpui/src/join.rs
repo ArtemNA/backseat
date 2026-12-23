@@ -1,6 +1,5 @@
 //! The join form: make a room, join one by its invite code, or a direct connection (beta)
 //! where two people swap two texts (or short codes for them) through any messenger.
-//! Same rules as the webview UI's form (app.js, renderJoinForm and renderDirectSteps).
 
 use crate::i18n::{t, tf, tu};
 use crate::{color, settings, set_setting, Room, Shell};
@@ -74,7 +73,7 @@ pub struct Join {
     pub pending_server: Option<String>,
     /// The page's scroll, so a tall form (the direct texts) scrolls inside the window.
     pub scroll: ScrollHandle,
-    /// The language, also on the form (as the webview had it), and its listener.
+    /// The language, also on the form, and its listener.
     pub lang: Entity<SelectState<Vec<SharedString>>>,
     _lang_sub: Subscription,
 }
@@ -535,7 +534,7 @@ impl Shell {
         let back = self.snap.connected || !self.rooms.is_empty();
         let label = |text: SharedString| div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::muted())).child(text);
         let server_row = core::built_in().is_none() && mode != Mode::Direct;
-        // Like the webview: the darkest page, the form a card on it, fields darker than the card.
+        // The darkest page, the form a card on it, fields darker than the card.
         crate::scroll_y(div().id("join-page").size_full().bg(rgb(color::rail())).overflow_y_scroll().track_scroll(&self.join.scroll).child(div().min_h_full().flex().flex_col().items_center().child(
             div()
                 .my_auto()
@@ -698,12 +697,12 @@ impl Shell {
 }
 
 /// A field on the darkest colour: gpui-component draws a dark-theme field see-through, so
-/// what is under it makes it darker than the card, as in the webview.
+/// what is under it makes it darker than the card.
 fn sunk(field: impl IntoElement) -> Div {
     div().rounded_md().bg(rgb(color::rail())).child(field)
 }
 
-/// A segmented switch like the webview's: options on a sunk strip, the chosen one lighter.
+/// A segmented switch: options on a sunk strip, the chosen one lighter.
 /// The whole width of the form, the options sharing it; a long name (in a translation)
 /// takes a second line instead of pushing out of the card.
 fn seg_bar() -> Div {
@@ -731,7 +730,7 @@ fn seg(id: &'static str, label: SharedString, on: bool) -> Stateful<Div> {
 
 /// Tests only: STREAMER_APP_TEST_DIRECT="invite|answer NAME DIR [code|nocode] [leave]" drives
 /// the direct form like a person; the texts go through files in DIR instead of a messenger.
-/// Reports in the same words as the webview's driver, so the same gate reads both.
+/// The gates read the words it reports in.
 pub fn test_direct(window: &mut Window, cx: &mut Context<Shell>) {
     let Ok(spec) = std::env::var("STREAMER_APP_TEST_DIRECT") else { return };
     let parts: Vec<String> = spec.split(' ').map(String::from).collect();
@@ -837,7 +836,7 @@ pub fn test_direct(window: &mut Window, cx: &mut Context<Shell>) {
 
 /// Tests only: STREAMER_APP_TEST_FORM="create|Room title|Name|server" or
 /// "code|K7Q2-...|Name|server" fills the join form and submits it, then reports the room it
-/// is in, in the webview driver's words.
+/// is in.
 pub fn test_form(window: &mut Window, cx: &mut Context<Shell>) {
     let Ok(spec) = std::env::var("STREAMER_APP_TEST_FORM") else { return };
     let p: Vec<String> = spec.split('|').map(String::from).collect();

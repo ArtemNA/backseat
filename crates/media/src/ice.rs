@@ -40,7 +40,7 @@ pub fn add_pinned(webrtc: &gst::Element, hole: Option<crate::punch::Pinned>) {
 /// The DTLS certificates this connection really uses, as SHA-256 of each (upper-case hex):
 /// (ours, theirs). From its data channels' transport, else its first media transceiver's.
 /// None until DTLS is up. webrtcbin itself never checks theirs against the fingerprint their
-/// offer or answer said (round 3 of the 0.5 review): `dtls_ok` does.
+/// offer or answer said (round 3 of the 0.5 review): `dtls_verified` does.
 pub fn dtls_certs(webrtc: &gst::Element) -> Option<(String, String)> {
     let dtls = webrtc
         .property::<Option<gst::glib::Object>>("sctp-transport")
@@ -66,14 +66,9 @@ fn pem_sha256(pem: &str) -> Option<String> {
 }
 
 /// Whether the other side's DTLS certificate is one their description named (`a=fingerprint`,
-/// sha-256); None until DTLS is up. False: someone in between (a signaling server answering with
-/// its own) holds the connection. STREAMER_DEBUG_DTLS_ANY: always true (the spoiled variant).
-pub fn dtls_ok(webrtc: &gst::Element) -> Option<bool> {
-    dtls_verified(webrtc).map(|r| r.is_ok())
-}
-
-/// `dtls_ok` with both certificates read in the same step: Ok((ours, theirs)) when theirs is the
-/// one they named, Err when not, None until DTLS is up.
+/// sha-256): Ok((ours, theirs)); None until DTLS is up. Err: someone in between (a signaling
+/// server answering with its own) holds the connection. STREAMER_DEBUG_DTLS_ANY: always Ok (the
+/// spoiled variant).
 pub fn dtls_verified(webrtc: &gst::Element) -> Option<Result<(String, String), ()>> {
     let (mine, theirs) = dtls_certs(webrtc)?;
     if std::env::var_os("STREAMER_DEBUG_DTLS_ANY").is_some() {
@@ -89,7 +84,7 @@ pub fn dtls_verified(webrtc: &gst::Element) -> Option<Result<(String, String), (
     Some(if named.contains(&theirs) { Ok((mine, theirs)) } else { Err(()) })
 }
 
-/// Once the connection is up (ICE and DTLS), checks the other side's certificate (`dtls_ok`)
+/// Once the connection is up (ICE and DTLS), checks the other side's certificate (`dtls_verified`)
 /// on a thread of its own (never on webrtcbin's or a data channel's: reading webrtcbin's
 /// properties there waits on its lock, held by whoever waits for that thread); `on_good` with
 /// both certificates' SHA-256 (ours, theirs) when it is the one they named, `on_bad` when not.

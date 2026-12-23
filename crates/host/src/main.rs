@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: host (--server ws://HOST:PORT/ws [--room NAME] [--name NAME] | --peer IP:PORT) \
-[--mode 1080p60] [--kbit 20000] [--codec h264|h265] [--keyframe-secs 2] [--source capture|bars|noise] \
+[--mode 1080p60] [--kbit 20000] [--codec h264|h265] [--source capture|bars|noise] \
 [--monitor -1] [--no-audio] [--stun stun://HOST:PORT|none] [--turn turn://USER:PASS@HOST:PORT] [--seconds 0] [--report-secs 5]";
 
 enum Target {
@@ -61,7 +61,6 @@ fn parse() -> Result<Args, String> {
             "--mode" => cfg.mode = VideoMode::parse(val)?,
             "--kbit" => cfg.kbit = num(val)? as u32,
             "--codec" => cfg.codec = Codec::parse(val)?,
-            "--keyframe-secs" => cfg.keyframe_secs = num(val)? as u32,
             "--source" => {
                 cfg.source = match val.as_str() {
                     "capture" => Source::Capture { monitor },
