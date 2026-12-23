@@ -216,11 +216,10 @@ fn looks_like_short(v: &str) -> bool {
 }
 
 /// Whether an invite's server is one we already use (a built-in server, the settings', or a
-/// saved room's): only then the app goes there by itself. Spoiled:
-/// STREAMER_DEBUG_TRUST_ANY_SERVER.
+/// saved room's): only then the app goes there by itself.
 pub fn server_known<'a>(server: &str, built_in: bool, ours: impl IntoIterator<Item = &'a str>) -> bool {
     let same = |a: &str| a.trim().trim_end_matches('/').eq_ignore_ascii_case(server.trim().trim_end_matches('/'));
-    built_in || std::env::var_os("STREAMER_DEBUG_TRUST_ANY_SERVER").is_some() || ours.into_iter().any(same)
+    built_in || ours.into_iter().any(same)
 }
 
 pub fn show_short(c: &str) -> String {

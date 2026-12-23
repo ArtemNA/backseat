@@ -31,8 +31,8 @@ async fn join(url: &str, room: &str, name: &str) -> (Ws, u64) {
     }
 }
 
-/// A frame header naming 16 MB: the server must refuse it at once, not wait for (and hold
-/// room for) 16 MB. Spoiled: STREAMER_DEBUG_ANY_FRAME_SIZE.
+/// A frame header naming 16 MB: the server must refuse it at once, not wait for (and hold room for)
+/// 16 MB.
 #[tokio::test]
 async fn huge_frame_header_is_refused_at_once() {
     let (_, addr) = start().await;
@@ -66,8 +66,7 @@ async fn huge_frame_header_is_refused_at_once() {
 }
 
 /// B stops reading while A sends it 64 KB signals: B is cut off once 1 MB waits for it
-/// (others see it leave), well before its idle timeout (4 s). Spoiled:
-/// STREAMER_DEBUG_QUEUE_LIMIT=1000000000.
+/// (others see it leave), well before its idle timeout (4 s).
 #[tokio::test]
 async fn a_client_that_stops_reading_is_cut_off() {
     let (url, _) = start().await;
@@ -97,7 +96,7 @@ async fn a_client_that_stops_reading_is_cut_off() {
     eprintln!("B cut off after {left_at:?}");
 }
 
-/// 1000 messages in a burst: the connection is closed. Spoiled: STREAMER_DEBUG_NO_RATE_LIMIT.
+/// 1000 messages in a burst: the connection is closed.
 #[tokio::test]
 async fn a_message_flood_closes_the_connection() {
     let (url, _) = start().await;

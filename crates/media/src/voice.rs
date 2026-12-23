@@ -82,8 +82,7 @@ impl DspConfig {
         // Only webrtcdsp's own level names: another (a newer version's choice in the shared
         // settings) panicked inside GStreamer's setter and took the app down.
         let noise = match noise {
-            // STREAMER_DEBUG_NOISE_UNCHECKED: no check, as before (a test's spoiled run).
-            Some(l) if !WEBRTC_LEVELS.contains(&l) && std::env::var_os("STREAMER_DEBUG_NOISE_UNCHECKED").is_none() => {
+            Some(l) if !WEBRTC_LEVELS.contains(&l) => {
                 eprintln!("voice: unknown noise suppression level {l:?}, none");
                 None
             }
@@ -162,11 +161,8 @@ impl Level {
     /// voice on its own connection can reach the mixer in clumps, ~290 ms with nothing between
     /// (see the stamping in `receive`), and read as silence at 300 (2026-12-03). Muted or gated
     /// sound still comes (silent pieces), so a speaker still goes quiet at once.
-    /// STREAMER_DEBUG_LEVEL_STALE_MS: another (tests; 300 is the old one).
     pub fn db(&self) -> f64 {
-        static STALE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let stale = *STALE.get_or_init(|| std::env::var("STREAMER_DEBUG_LEVEL_STALE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(600));
-        if epoch().elapsed().as_millis() as u64 > self.at.load(Ordering::Relaxed) + stale {
+        if epoch().elapsed().as_millis() as u64 > self.at.load(Ordering::Relaxed) + 600 {
             return -100.0;
         }
         match self.last.load(Ordering::Relaxed) {
@@ -436,14 +432,6 @@ fn mono_caps() -> gst::Element {
     gst::ElementFactory::make("capsfilter").property("caps", &caps).build().unwrap()
 }
 
-/// Tests only: STREAMER_DEBUG_VOICE_ADD_UNDER_LOCK: a peer's connection is built holding the
-/// `peers` lock, as before 2026-12-06 (the spoiled variant: the UI's 150 ms readers, `links`,
-/// `peer_db`, `peer_latency`, waited for every join).
-fn add_under_lock() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("STREAMER_DEBUG_VOICE_ADD_UNDER_LOCK").is_some())
-}
-
 /// Tests only: STREAMER_DEBUG_VOICE_ADD_SLOW_MS=<n>: building a peer's connection takes n ms
 /// more (a slow machine or device).
 fn add_slow() -> Option<Duration> {
@@ -455,8 +443,6 @@ fn add_slow() -> Option<Duration> {
 enum Claim<'a> {
     /// Nothing to build: the voice stopped, or the peer is there.
     Skip,
-    /// Built holding the `peers` lock (STREAMER_DEBUG_VOICE_ADD_UNDER_LOCK).
-    Held(std::sync::MutexGuard<'a, HashMap<PeerId, Peer>>),
     /// Built outside it; the id is in `adding` until this is dropped (after the insert).
     Free(Adding<'a>),
 }
@@ -474,7 +460,7 @@ impl Drop for Adding<'_> {
 
 impl Voice {
     /// Before building `id`'s connection: checked and claimed under the `peers` lock, then
-    /// (unless the test switch says so) built without it, so the UI's readers do not wait for
+    /// built without it, so the UI's readers do not wait for
     /// webrtcbin to be made and started. A second add of the same id meanwhile waits for the
     /// first and then looks again (as it waited for the lock before): it finds the peer, or
     /// builds it itself if the first one failed.
@@ -483,9 +469,6 @@ impl Voice {
             let peers = self.peers.lock().unwrap();
             if self.stopped.load(Ordering::SeqCst) || peers.contains_key(&id) {
                 return Claim::Skip;
-            }
-            if add_under_lock() {
-                return Claim::Held(peers);
             }
             // Lock order: `peers`, then `adding`.
             let mut a = self.adding.lock().unwrap();
@@ -629,7 +612,7 @@ impl Voice {
             None => {
                 let s = make("wasapi2src")?;
                 if s.has_property("low-latency") {
-                    s.set_property("low-latency", crate::playback::capture_low_latency());
+                    s.set_property("low-latency", false);
                 }
                 if let (Some(d), true) = (&cfg.mic, s.has_property("device")) {
                     s.set_property("device", d);
@@ -740,10 +723,9 @@ impl Voice {
         mic_level.watch(&mute.static_pad("src").unwrap());
         // The voice activity gate, after all the processing (canceller, denoiser) and before
         // mute: it opened on a whine the processing removes.
-        // STREAMER_DEBUG_GATE_BEFORE_PROCESSING: right after the canceller, as before.
         let gate = Arc::new(Gate::default());
         let g = gate.clone();
-        let gate_at = if std::env::var_os("STREAMER_DEBUG_GATE_BEFORE_PROCESSING").is_some() { 4 } else { inp.len() - 3 };
+        let gate_at = inp.len() - 3;
         inp[gate_at].static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, info| {
             if let Some(gst::PadProbeData::Buffer(ref mut b)) = info.data {
                 let b = b.make_mut();
@@ -1044,7 +1026,7 @@ impl Voice {
     /// starts it over and asks the other to do the same ("hi" "join"). Once per failure;
     /// the new connection is watched again.
     fn reconnect(&self, id: PeerId) {
-        if self.stopped.load(Ordering::SeqCst) || std::env::var_os("STREAMER_DEBUG_VOICE_NO_RECONNECT").is_some() {
+        if self.stopped.load(Ordering::SeqCst) {
             return;
         }
         let Some(link) = self.peers.lock().unwrap().get(&id).map(|p| p.link.clone()) else { return };
@@ -1076,10 +1058,9 @@ impl Voice {
         // Claimed, not held, while the connection is made: the session may ask for the same
         // peer from two threads at once (our join meeting their "hi"), and the second one must
         // find it (`claim`); the UI's readers meanwhile do not wait.
-        let (held, _adding) = match self.claim(id) {
+        let _adding = match self.claim(id) {
             Claim::Skip => return Ok(()),
-            Claim::Held(g) => (Some(g), None),
-            Claim::Free(a) => (None, Some(a)),
+            Claim::Free(a) => a,
         };
         if let Some(d) = add_slow() {
             std::thread::sleep(d);
@@ -1106,12 +1087,6 @@ impl Voice {
                         crate::platform::pro_audio_pad(&p, "voice jitter buffer");
                     }
                     jb.set_property("latency", ms);
-                    // Tests only: STREAMER_DEBUG_VOICE_JB_DROP: the jitter buffer drops what is late
-                    // (tried for the growing delay: three breaks a second; the gate's spoiled run
-                    // for its break counter).
-                    if std::env::var_os("STREAMER_DEBUG_VOICE_JB_DROP").is_some() {
-                        jb.set_property("drop-on-latency", true);
-                    }
                 }
                 None
             });
@@ -1175,10 +1150,7 @@ impl Voice {
             }
             let Some(p) = pw.upgrade() else { return };
             let playing = r.lock().unwrap().as_ref().map(|(chain, _)| chain[0].clone());
-            // STREAMER_DEBUG_VOICE_SECOND_BOTH (the spoiled variant): the second stream plays
-            // as well, on a chain of its own (the same voice twice).
-            let both = std::env::var_os("STREAMER_DEBUG_VOICE_SECOND_BOTH").is_some();
-            if let Some(depay) = playing.as_ref().filter(|_| !both) {
+            if let Some(depay) = playing.as_ref() {
                 second_stream(&p, depay, pad, id);
                 return;
             }
@@ -1222,7 +1194,6 @@ impl Voice {
             e.sync_state_with_parent().map_err(|e| e.to_string())?;
         }
         crate::diag::watch_send(&pay, format!("voice to {id}"));
-        second_ssrc_test(&pay);
         // Our part of the delay, told to them (`report_latency`).
         let send_ms: Arc<Mutex<(f64, u32)>> = Arc::default();
         {
@@ -1246,7 +1217,7 @@ impl Voice {
         }
         let early = ice.pinned.is_none().then(|| webrtc.clone());
         // A voice stopped meanwhile waits for this build (`stop`) and then removes it.
-        let mut peers = held.unwrap_or_else(|| self.peers.lock().unwrap());
+        let mut peers = self.peers.lock().unwrap();
         peers.insert(id, Peer { webrtc: Some(webrtc), linked: None, up, live, offerer, handled: Arc::default(), missed: Arc::default(), hole: ice.pinned, send: vec![queue, pay], tee_pad, recv, level, link, send_ms });
         // A connection made again starts with no delay parts of the last one.
         self.lat.lock().unwrap().remove(&id);
@@ -1263,10 +1234,9 @@ impl Voice {
     /// own. Nothing to negotiate, punch or start over here: the one connection does that.
     pub fn add_peer_linked(&self, id: PeerId, link: Arc<dyn Outbox>, peer: Arc<crate::link::Peer>, offerer: bool) -> Result<(), String> {
         // Claimed, not held, while the chain is made (as `add_peer`).
-        let (held, _adding) = match self.claim(id) {
+        let _adding = match self.claim(id) {
             Claim::Skip => return Ok(()),
-            Claim::Held(g) => (Some(g), None),
-            Claim::Free(a) => (None, Some(a)),
+            Claim::Free(a) => a,
         };
         if let Some(d) = add_slow() {
             std::thread::sleep(d);
@@ -1286,7 +1256,6 @@ impl Voice {
             closed: AtomicBool::new(false),
             recv: recv.clone(),
             times: Mutex::default(),
-            log: Mutex::default(),
         });
         peer.set_receiver(crate::link::Route::Voice, vin.clone() as Arc<dyn crate::link::Receiver>);
         let (queue, pay, hold_q) = send_chain()?;
@@ -1323,7 +1292,7 @@ impl Voice {
             tee_pad.link(&queue.static_pad("sink").unwrap()).map_err(|e| format!("voice {id}: {e:?}"))?;
         }
         let up = Arc::new(AtomicBool::new(true));
-        let mut peers = held.unwrap_or_else(|| self.peers.lock().unwrap());
+        let mut peers = self.peers.lock().unwrap();
         peers.insert(id, Peer { webrtc: None, linked: Some((peer, vin)), up: up.clone(), live: up, offerer, handled: Arc::default(), missed: Arc::default(), hole: None, send, tee_pad, recv, level, link, send_ms });
         self.lat.lock().unwrap().remove(&id);
         eprintln!("voice: {id} over the one connection");
@@ -1707,8 +1676,6 @@ struct VoiceIn {
     closed: AtomicBool,
     recv: Arc<Mutex<Option<(Vec<gst::Element>, gst::Pad)>>>,
     times: Mutex<crate::link::SoundTimes>,
-    /// STREAMER_DEBUG_VOICE_IN_LOG: (since, packets, first RTP time, first number, most behind ns).
-    log: Mutex<Option<(Instant, u32, u32, u16, i64)>>,
 }
 
 impl crate::link::Receiver for VoiceIn {
@@ -1716,9 +1683,6 @@ impl crate::link::Receiver for VoiceIn {
         crate::platform::pro_audio_pad(&jb.static_pad("src").unwrap(), "voice jitter buffer");
         // As on a connection of its own (`add_peer`): the voice's wait, not rtpbin's 200 ms.
         jb.set_property("latency", self.latency_ms);
-        if std::env::var_os("STREAMER_DEBUG_VOICE_JB_DROP").is_some() {
-            jb.set_property("drop-on-latency", true);
-        }
     }
 
     fn sample(&self, _stream: u64, route: crate::link::Route, sample: &gst::Sample, _back: &gst::Element) {
@@ -1767,20 +1731,6 @@ impl crate::link::Receiver for VoiceIn {
             (Some(ts), Some(now)) => Some(self.times.lock().unwrap().pts(ts, RATE, now)),
             _ => None,
         };
-        // Tests only: STREAMER_DEBUG_VOICE_IN_LOG: each second, packets in, their RTP time and
-        // numbers' steps, and how far behind now they are timed.
-        if std::env::var_os("STREAMER_DEBUG_VOICE_IN_LOG").is_some() {
-            if let (Some((ts, seq)), Some(pts), Some(now)) = (rtp, pts, src.current_running_time()) {
-                let mut l = self.log.lock().unwrap();
-                let (at, n, t0, s0, behind) = l.get_or_insert((Instant::now(), 0, ts, seq, 0));
-                *n += 1;
-                *behind = (*behind).max(now.nseconds() as i64 - pts.nseconds() as i64);
-                if at.elapsed() >= Duration::from_secs(1) {
-                    eprintln!("voice in {id}: {n} packets, rtp time +{} ms, numbers +{}, timed up to {} ms behind now", ts.wrapping_sub(*t0) / 48, seq.wrapping_sub(*s0), *behind / 1_000_000);
-                    *l = None;
-                }
-            }
-        }
         let _ = crate::link::push_at(&src, sample, pts);
     }
 }
@@ -1812,7 +1762,7 @@ fn send_chain() -> Result<(gst::Element, gst::Element, Option<gst::Element>), St
     let pay = make("rtpopuspay")?;
     pay.set_property("pt", VOICE_PT);
     crate::fec::voice_timestamps(&pay);
-        // Tests only: STREAMER_DEBUG_VOICE_SEND_HOLD="SECS MS[;SECS MS...]": that many seconds
+    // Tests only: STREAMER_DEBUG_VOICE_SEND_HOLD="SECS MS[;SECS MS...]": that many seconds
     // after the first packet, packets to a peer are held MS ms and then go at once, in order
     // (a Wi-Fi upload that retransmits).
     let hold_q = std::env::var("STREAMER_DEBUG_VOICE_SEND_HOLD").ok().map(|spec| {
@@ -1924,13 +1874,8 @@ impl Drain {
         v.get(1).map_or(Self::LOW_MS, |h| (h + 20).clamp(Self::LOW_MS, Self::CAP_MS))
     }
 
-    /// Whether a piece this loud counts as a pause. STREAMER_DEBUG_VOICE_DRAIN_ANY: every piece
-    /// does (the spoiled variant: speech is cut while draining).
+    /// Whether a piece this loud counts as a pause.
     fn quiet(&self, ms2: f64) -> bool {
-        static ANY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *ANY.get_or_init(|| std::env::var_os("STREAMER_DEBUG_VOICE_DRAIN_ANY").is_some()) {
-            return true;
-        }
         let floor = self.floors.iter().cloned().fold(f64::MAX, f64::min);
         ms2 < Self::QUIET.max((floor * 2.0).min(Self::QUIET_MAX))
     }
@@ -1951,43 +1896,11 @@ impl Drain {
         let quiet = self.quiet(ms2);
         let forced = level_ms > force;
         let drop = self.draining && (quiet || forced);
-        // STREAMER_DEBUG_VOICE_NO_FADE: no crossfade after a drop (spoiled: a splice clicks).
-        static NO_FADE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if drop && !*NO_FADE.get_or_init(|| std::env::var_os("STREAMER_DEBUG_VOICE_NO_FADE").is_some()) {
+        if drop {
             self.fade = true;
         }
         (drop, quiet)
     }
-}
-
-/// Tests only: STREAMER_DEBUG_VOICE_NEW_SSRC_AT=S: S seconds after its first packet, a voice
-/// connection's sender goes on under another SSRC (the other side's connection gets a second
-/// stream, as once in 132 runs with a punch, `second_stream`); with
-/// STREAMER_DEBUG_VOICE_NEW_SSRC_DUP, under both from then on (two streams at once).
-fn second_ssrc_test(pay: &gst::Element) {
-    let Some(at) = std::env::var("STREAMER_DEBUG_VOICE_NEW_SSRC_AT").ok().and_then(|v| v.parse::<f64>().ok()) else { return };
-    let dup = std::env::var_os("STREAMER_DEBUG_VOICE_NEW_SSRC_DUP").is_some();
-    let first = Mutex::new(None::<Instant>);
-    pay.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
-        let t = *first.lock().unwrap().get_or_insert_with(Instant::now);
-        if t.elapsed().as_secs_f64() < at {
-            return gst::PadProbeReturn::Ok;
-        }
-        let Some(b) = info.buffer_mut() else { return gst::PadProbeReturn::Ok };
-        let mut other = if dup { b.copy() } else { std::mem::replace(b, gst::Buffer::new()) };
-        if let Ok(mut r) = gst_rtp::RTPBuffer::from_buffer_writable(other.make_mut()) {
-            let s = r.ssrc() ^ 0x5a5a_5a5a;
-            r.set_ssrc(s);
-        }
-        if dup {
-            if let Some(peer) = pad.peer() {
-                let _ = peer.chain(other);
-            }
-        } else {
-            *b = other;
-        }
-        gst::PadProbeReturn::Ok
-    });
 }
 
 /// A second stream on a voice connection's one audio line (a new SSRC; seen once in 132 runs
@@ -1995,17 +1908,12 @@ fn second_ssrc_test(pay: &gst::Element) {
 /// (not-linked: nothing heard until the connection is made anew), so it never is: an Opus one
 /// is played from now on (a sender that went on under another SSRC) and the one before goes
 /// to a fakesink; anything else goes to a fakesink. One stream plays at a time: never the same
-/// voice twice. STREAMER_DEBUG_VOICE_SECOND_UNLINKED: left unlinked as before (the spoiled
-/// variant).
+/// voice twice.
 fn second_stream(pipeline: &gst::Pipeline, depay: &gst::Element, pad: &gst::Pad, id: PeerId) {
     let caps = pad.current_caps();
     let s = caps.as_ref().and_then(|c| c.structure(0));
     let ssrc = s.and_then(|s| s.get::<u32>("ssrc").ok());
     let opus = s.and_then(|s| s.get::<&str>("encoding-name").ok()).is_some_and(|n| n.eq_ignore_ascii_case("OPUS"));
-    if std::env::var_os("STREAMER_DEBUG_VOICE_SECOND_UNLINKED").is_some() {
-        eprintln!("voice: {id} sends a second stream (ssrc {ssrc:?}); left unlinked (test)");
-        return;
-    }
     let drop_into = |p: &gst::Pad| {
         let f = gst::ElementFactory::make("fakesink").property("sync", false).property("async", false).build().unwrap();
         if pipeline.add(&f).is_ok() {
@@ -2097,151 +2005,141 @@ fn receive(pipeline: &gst::Pipeline, mixer: &gst::Element, pad: &gst::Pad, id: P
     level.watch(&vol.static_pad("src").unwrap());
     // Into the mixer as it comes, stamped then, with no latency of its own: the mixer waits
     // for its slowest input, and with the voice's jitter buffer (60 ms) as that, a watched
-    // stream's sound came that much later while anyone was in voice. The jitter buffer still
-    // evens out the network before this point. STREAMER_DEBUG_VOICE_OWN_LATENCY: the old way.
-    if std::env::var_os("STREAMER_DEBUG_VOICE_OWN_LATENCY").is_none() {
-        let out = wait_q.static_pad("src").unwrap();
-        let (pw, qw) = (pipeline.downgrade(), wait_q.downgrade());
-        // How much sound waited in front of the mixer, logged once a minute: it grew when a
-        // voice's sound came faster than the mixer took it (a microphone's clock running fast;
-        // the delay grew until joining again, 2026-11-28). STREAMER_DEBUG_VOICE_WAIT_SECS:
-        // another period (tests).
-        let period = Duration::from_secs(std::env::var("STREAMER_DEBUG_VOICE_WAIT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60));
-        // (least wait, most wait, since, quiet pieces dropped, loud pieces dropped)
-        let wait = Mutex::new((u64::MAX, 0u64, Instant::now(), 0u64, 0u64));
-        // STREAMER_DEBUG_VOICE_NO_DRAIN: nothing dropped (the spoiled variant: the wait grows).
-        let drain = std::env::var_os("STREAMER_DEBUG_VOICE_NO_DRAIN").is_none().then(|| Arc::new(Mutex::new(Drain::new())));
-        // Holds on the way: sound arriving at the queue after a while with none.
-        if let Some(d) = drain.clone() {
-            let last_in: Mutex<Option<Instant>> = Mutex::new(None);
-            wait_q.static_pad("sink").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-                let now = Instant::now();
-                if let Some(prev) = last_in.lock().unwrap().replace(now) {
-                    d.lock().unwrap().note_gap(now.duration_since(prev).as_millis() as u64);
-                }
-                gst::PadProbeReturn::Ok
-            });
-        }
-        // What the mixer missed: sound that went into it later than the last piece ended (the
-        // queue ran dry), its gaps and their sum, logged with the wait.
-        let missing: Mutex<(Option<gst::ClockTime>, u64, u64)> = Mutex::new((None, 0, 0));
-        // Tests only: STREAMER_DEBUG_VOICE_ONSETS: logs when a sound starts after a pause on its
-        // way into the mixer (system clock), to measure mouth-to-mixer delay against the
-        // sender's "tone starts" lines.
-        let onsets = std::env::var_os("STREAMER_DEBUG_VOICE_ONSETS").is_some().then(|| std::sync::atomic::AtomicBool::new(false));
-        out.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-            let Some(p) = pw.upgrade() else { return gst::PadProbeReturn::Ok };
-            let (Some(clock), Some(base)) = (p.clock(), p.base_time()) else { return gst::PadProbeReturn::Ok };
-            if let Some(gst::PadProbeData::Buffer(ref mut b)) = info.data {
-                if let Some(now) = clock.time().checked_sub(base) {
-                    // The pile: the queue's span of timestamps, but no more than its pieces hold
-                    // (a jump in the timestamps alone read as seconds).
-                    let piece = b.duration().map(|d| d.mseconds()).unwrap_or(20);
-                    let ms = qw
-                        .upgrade()
-                        .map(|q| (q.property::<u64>("current-level-time") / 1_000_000).min(q.property::<u32>("current-level-buffers") as u64 * piece))
-                        .unwrap_or(0);
-                    let ms2 = b.map_readable().map(|m| mean_square_s16(m.as_slice())).unwrap_or(1.0);
-                    let cushion = drain.as_ref().map(|d| d.lock().unwrap().target()).unwrap_or(Drain::LOW_MS);
-                    let (dropped, quiet, fade) = match drain.as_ref() {
-                        Some(d) => {
-                            let mut d = d.lock().unwrap();
-                            let (dropped, quiet) = d.should_drop(ms, ms2);
-                            let fade = (!dropped && std::mem::take(&mut d.fade)).then_some(d.last);
-                            if !dropped {
-                                d.last = b.map_readable().ok().and_then(|m| m.as_slice().rchunks_exact(2).next().map(|c| i16::from_le_bytes([c[0], c[1]]))).unwrap_or(0);
-                            }
-                            (dropped, quiet, fade)
-                        }
-                        None => (false, true, None),
-                    };
-                    {
-                        let mut w = wait.lock().unwrap();
-                        w.0 = w.0.min(ms);
-                        w.1 = w.1.max(ms);
-                        if dropped {
-                            if quiet {
-                                w.3 += 1;
-                            } else {
-                                w.4 += 1;
-                            }
-                        }
-                        if w.2.elapsed() >= period {
-                            let (n, gone) = {
-                                let mut m = missing.lock().unwrap();
-                                let r = (m.1, m.2);
-                                m.1 = 0;
-                                m.2 = 0;
-                                r
-                            };
-                            crate::diag::cpu_minute();
-                            eprintln!("voice {id}: waited {}..{} ms before the mixer over the last {} s, {} pieces dropped to catch up ({} of them not quiet); {gone} ms of sound missing in {n} gaps; cushion {cushion} ms", w.0, w.1, period.as_secs(), w.3 + w.4, w.4);
-                            *w = (u64::MAX, 0, Instant::now(), 0, 0);
-                        }
+    // stream's sound came that much later while anyone was in voice. The jitter buffer still evens
+    // out the network before this point.
+    let out = wait_q.static_pad("src").unwrap();
+    let (pw, qw) = (pipeline.downgrade(), wait_q.downgrade());
+    // How much sound waited in front of the mixer, logged once a minute: it grew when a
+    // voice's sound came faster than the mixer took it (a microphone's clock running fast;
+    // the delay grew until joining again, 2026-11-28). STREAMER_DEBUG_VOICE_WAIT_SECS:
+    // another period (tests).
+    let period = Duration::from_secs(std::env::var("STREAMER_DEBUG_VOICE_WAIT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60));
+    // (least wait, most wait, since, quiet pieces dropped, loud pieces dropped)
+    let wait = Mutex::new((u64::MAX, 0u64, Instant::now(), 0u64, 0u64));
+    let drain = Arc::new(Mutex::new(Drain::new()));
+    // Holds on the way: sound arriving at the queue after a while with none.
+    {
+        let d = drain.clone();
+        let last_in: Mutex<Option<Instant>> = Mutex::new(None);
+        wait_q.static_pad("sink").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            let now = Instant::now();
+            if let Some(prev) = last_in.lock().unwrap().replace(now) {
+                d.lock().unwrap().note_gap(now.duration_since(prev).as_millis() as u64);
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
+    // What the mixer missed: sound that went into it later than the last piece ended (the
+    // queue ran dry), its gaps and their sum, logged with the wait.
+    let missing: Mutex<(Option<gst::ClockTime>, u64, u64)> = Mutex::new((None, 0, 0));
+    // Tests only: STREAMER_DEBUG_VOICE_ONSETS: logs when a sound starts after a pause on its
+    // way into the mixer (system clock), to measure mouth-to-mixer delay against the
+    // sender's "tone starts" lines.
+    let onsets = std::env::var_os("STREAMER_DEBUG_VOICE_ONSETS").is_some().then(|| std::sync::atomic::AtomicBool::new(false));
+    out.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        let Some(p) = pw.upgrade() else { return gst::PadProbeReturn::Ok };
+        let (Some(clock), Some(base)) = (p.clock(), p.base_time()) else { return gst::PadProbeReturn::Ok };
+        if let Some(gst::PadProbeData::Buffer(ref mut b)) = info.data {
+            if let Some(now) = clock.time().checked_sub(base) {
+                // The pile: the queue's span of timestamps, but no more than its pieces hold
+                // (a jump in the timestamps alone read as seconds).
+                let piece = b.duration().map(|d| d.mseconds()).unwrap_or(20);
+                let ms = qw
+                    .upgrade()
+                    .map(|q| (q.property::<u64>("current-level-time") / 1_000_000).min(q.property::<u32>("current-level-buffers") as u64 * piece))
+                    .unwrap_or(0);
+                let ms2 = b.map_readable().map(|m| mean_square_s16(m.as_slice())).unwrap_or(1.0);
+                let cushion = drain.lock().unwrap().target();
+                let (dropped, quiet, fade) = {
+                    let mut d = drain.lock().unwrap();
+                    let (dropped, quiet) = d.should_drop(ms, ms2);
+                    let fade = (!dropped && std::mem::take(&mut d.fade)).then_some(d.last);
+                    if !dropped {
+                        d.last = b.map_readable().ok().and_then(|m| m.as_slice().rchunks_exact(2).next().map(|c| i16::from_le_bytes([c[0], c[1]]))).unwrap_or(0);
                     }
+                    (dropped, quiet, fade)
+                };
+                {
+                    let mut w = wait.lock().unwrap();
+                    w.0 = w.0.min(ms);
+                    w.1 = w.1.max(ms);
                     if dropped {
-                        return gst::PadProbeReturn::Drop;
-                    }
-                    {
-                        let mut m = missing.lock().unwrap();
-                        if let Some(end) = m.0 {
-                            let late = now.saturating_sub(end).mseconds();
-                            if late > 10 {
-                                m.1 += 1;
-                                m.2 += late;
-                            }
-                        }
-                        // Pieces can go in back to back: the sound supplied ends after the last
-                        // end, not after this piece alone.
-                        m.0 = Some(m.0.map_or(now, |e| e.max(now)) + b.duration().unwrap_or(gst::ClockTime::from_mseconds(20)));
-                    }
-                    if let Some(was_loud) = &onsets {
-                        let loud = ms2 > 1e-3;
-                        if loud && !was_loud.swap(true, Ordering::Relaxed) {
-                            eprintln!("voice {id} test: sound heard at {} ns", gst::SystemClock::obtain().time().nseconds());
-                        } else if ms2 < 3e-4 {
-                            was_loud.store(false, Ordering::Relaxed);
+                        if quiet {
+                            w.3 += 1;
+                        } else {
+                            w.4 += 1;
                         }
                     }
-                    let b = b.make_mut();
-                    if let Some(last) = fade {
-                        // Mono at 48 kHz: 240 samples are 5 ms.
-                        if let Ok(mut m) = b.map_writable() {
-                            let n = (m.len() / 2).min(240);
-                            for (i, c) in m.as_mut_slice().chunks_exact_mut(2).take(n).enumerate() {
-                                let x = i16::from_le_bytes([c[0], c[1]]) as f32;
-                                let v = last as f32 + (x - last as f32) * i as f32 / n as f32;
-                                c.copy_from_slice(&(v as i16).to_le_bytes());
-                            }
-                        }
+                    if w.2.elapsed() >= period {
+                        let (n, gone) = {
+                            let mut m = missing.lock().unwrap();
+                            let r = (m.1, m.2);
+                            m.1 = 0;
+                            m.2 = 0;
+                            r
+                        };
+                        crate::diag::cpu_minute();
+                        eprintln!("voice {id}: waited {}..{} ms before the mixer over the last {} s, {} pieces dropped to catch up ({} of them not quiet); {gone} ms of sound missing in {n} gaps; cushion {cushion} ms", w.0, w.1, period.as_secs(), w.3 + w.4, w.4);
+                        *w = (u64::MAX, 0, Instant::now(), 0, 0);
                     }
-                    // Stamped "now": pieces that leave back to back (a pile) get about the same
-                    // time and the mixer lays them end to end, taking a pile at once and then
-                    // nothing while it plays (clumps every ~480 ms with a steady tone, own
-                    // connections, 2026-12-03; the level meter read them as silence). Stamping
-                    // each no earlier than the last one's end removed the clumps but put speech
-                    // 18 ms later (as mixed, 151 against 133 ms, 5 pairs): not taken.
-                    b.set_pts(now);
-                    b.set_dts(gst::ClockTime::NONE);
                 }
-            }
-            gst::PadProbeReturn::Ok
-        });
-        to_mix.static_pad("src").unwrap().add_probe(gst::PadProbeType::QUERY_UPSTREAM | gst::PadProbeType::PULL, |_, info| {
-            if let Some(gst::PadProbeData::Query(ref mut q)) = info.data {
-                if let gst::QueryViewMut::Latency(l) = q.view_mut() {
-                    let (live, _min, max) = l.result();
-                    l.set(live, gst::ClockTime::ZERO, max);
+                if dropped {
+                    return gst::PadProbeReturn::Drop;
                 }
+                {
+                    let mut m = missing.lock().unwrap();
+                    if let Some(end) = m.0 {
+                        let late = now.saturating_sub(end).mseconds();
+                        if late > 10 {
+                            m.1 += 1;
+                            m.2 += late;
+                        }
+                    }
+                    // Pieces can go in back to back: the sound supplied ends after the last
+                    // end, not after this piece alone.
+                    m.0 = Some(m.0.map_or(now, |e| e.max(now)) + b.duration().unwrap_or(gst::ClockTime::from_mseconds(20)));
+                }
+                if let Some(was_loud) = &onsets {
+                    let loud = ms2 > 1e-3;
+                    if loud && !was_loud.swap(true, Ordering::Relaxed) {
+                        eprintln!("voice {id} test: sound heard at {} ns", gst::SystemClock::obtain().time().nseconds());
+                    } else if ms2 < 3e-4 {
+                        was_loud.store(false, Ordering::Relaxed);
+                    }
+                }
+                let b = b.make_mut();
+                if let Some(last) = fade {
+                    // Mono at 48 kHz: 240 samples are 5 ms.
+                    if let Ok(mut m) = b.map_writable() {
+                        let n = (m.len() / 2).min(240);
+                        for (i, c) in m.as_mut_slice().chunks_exact_mut(2).take(n).enumerate() {
+                            let x = i16::from_le_bytes([c[0], c[1]]) as f32;
+                            let v = last as f32 + (x - last as f32) * i as f32 / n as f32;
+                            c.copy_from_slice(&(v as i16).to_le_bytes());
+                        }
+                    }
+                }
+                // Stamped "now": pieces that leave back to back (a pile) get about the same
+                // time and the mixer lays them end to end, taking a pile at once and then
+                // nothing while it plays (clumps every ~480 ms with a steady tone, own
+                // connections, 2026-12-03; the level meter read them as silence). Stamping
+                // each no earlier than the last one's end removed the clumps but put speech
+                // 18 ms later (as mixed, 151 against 133 ms, 5 pairs): not taken.
+                b.set_pts(now);
+                b.set_dts(gst::ClockTime::NONE);
             }
-            gst::PadProbeReturn::Ok
-        });
-    }
-    // Tests only: STREAMER_DEBUG_VOICE_MIX_GAPS: unevenness in what goes into the mixer (stamped
-    // as it goes; most of it is the network's rhythm, which the mixer evens out, not breaks).
-    if std::env::var_os("STREAMER_DEBUG_VOICE_MIX_GAPS").is_some() {
-        crate::diag::watch_ts(&to_mix.static_pad("src").unwrap(), format!("voice {id} into the mixer"));
-    }
+        }
+        gst::PadProbeReturn::Ok
+    });
+    to_mix.static_pad("src").unwrap().add_probe(gst::PadProbeType::QUERY_UPSTREAM | gst::PadProbeType::PULL, |_, info| {
+        if let Some(gst::PadProbeData::Query(ref mut q)) = info.data {
+            if let gst::QueryViewMut::Latency(l) = q.view_mut() {
+                let (live, _min, max) = l.result();
+                l.set(live, gst::ClockTime::ZERO, max);
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
     let mix_pad = mixer.request_pad_simple("sink_%u").ok_or("no mixer pad")?;
     to_mix.static_pad("src").unwrap().link(&mix_pad).map_err(|e| format!("{e:?}"))?;
     pad.link(&chain[0].static_pad("sink").unwrap()).map_err(|e| format!("{e:?}"))?;
@@ -2252,20 +2150,6 @@ fn receive(pipeline: &gst::Pipeline, mixer: &gst::Element, pad: &gst::Pad, id: P
         out.watch_level(&mix_pad, format!("voice {id}"));
     }
     eprintln!("voice: hearing {id}");
-    // STREAMER_DEBUG_VOICE_LATENCY: the latency each step of the receive chain reports.
-    if std::env::var_os("STREAMER_DEBUG_VOICE_LATENCY").is_some() {
-        let steps: Vec<(String, gst::Pad)> = std::iter::once(("webrtcbin".to_string(), pad.clone()))
-            .chain(chain.iter().filter_map(|e| e.static_pad("src").map(|p| (e.factory().map(|f| f.name().to_string()).unwrap_or_default(), p))))
-            .collect();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(3));
-            for (name, p) in steps {
-                let mut q = gst::query::Latency::new();
-                let ok = p.query(&mut q);
-                eprintln!("voice latency after {name}: ok {ok} min {} ms", q.result().1.mseconds());
-            }
-        });
-    }
     Ok((chain, mix_pad))
 }
 
@@ -2295,8 +2179,7 @@ mod tests {
     /// While a peer's connection is built (800 ms more by STREAMER_DEBUG_VOICE_ADD_SLOW_MS),
     /// the UI's readers of every peer do not wait for it; a second add of the same id, a
     /// removal of it and the voice's stop do, and end with one peer, none, none. One test: the
-    /// voices share the process's output. Spoiled: STREAMER_DEBUG_VOICE_ADD_UNDER_LOCK=1 (the
-    /// readers wait ~650 ms).
+    /// voices share the process's output.
     #[test]
     fn peers_readable_while_a_peer_is_built() {
         use std::sync::Arc;

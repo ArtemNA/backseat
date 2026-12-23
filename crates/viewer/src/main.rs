@@ -179,25 +179,22 @@ fn main() {
             let streamer = streamer.unwrap();
             // With chat links: their versions told first (up to 3 s), as in the app, where
             // watching starts later than joining.
-            // Then its one connection up, up to STREAMER_TEST_LINK_WAIT_SECS (5; not up: the
+            // Then its one connection up, up to 5 s (not up: the
             // stream gets a connection of its own).
             if let Some(c) = &chat {
                 let t = Instant::now();
                 while c.peer(streamer).is_none() && t.elapsed() < Duration::from_secs(3) {
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                let wait = std::env::var("STREAMER_TEST_LINK_WAIT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
                 let t = Instant::now();
-                while c.peer(streamer).is_some_and(|p| !p.up()) && t.elapsed() < Duration::from_secs(wait) {
+                while c.peer(streamer).is_some_and(|p| !p.up()) && t.elapsed() < Duration::from_secs(5) {
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
             println!("viewer: watching peer {streamer}");
-            // The quality rides on the subscription, so the stream starts at it.
-            // STREAMER_DEBUG_QUALITY_LATE asks only after subscribing: the spoiled variant.
-            let late = std::env::var_os("STREAMER_DEBUG_QUALITY_LATE").is_some();
-            // Probe only: STREAMER_DEBUG_PARENT="HWND X Y W H" puts the video inside another
-            // process's window at that slot, as the app's main window holds it.
+            // The quality rides on the subscription, so the stream starts at it. Probe only:
+            // STREAMER_DEBUG_PARENT="HWND X Y W H" puts the video inside another process's window
+            // at that slot, as the app's main window holds it.
             #[cfg(windows)]
             let parent: Vec<i64> = std::env::var("STREAMER_DEBUG_PARENT").unwrap_or_default().split_whitespace().filter_map(|v| v.parse().ok()).collect();
             #[cfg(windows)]
@@ -246,7 +243,7 @@ fn main() {
                     eprintln!("test: stream outputs {}, on a set device {}", d.len(), d.iter().filter(|x| x.is_some()).count());
                 });
             }
-            let w = s.watch(streamer, cfg, if late { None } else { quality.clone() }).unwrap_or_else(|e| {
+            let w = s.watch(streamer, cfg, quality.clone()).unwrap_or_else(|e| {
                 eprintln!("viewer: {e}");
                 std::process::exit(1);
             });
@@ -256,11 +253,6 @@ fn main() {
             }
             let s2 = s.clone();
             ask = Arc::new(move |q| s2.set_watch_quality(streamer, q));
-            if late {
-                if let Some(q) = &quality {
-                    ask(q);
-                }
-            }
             let g = gone.clone();
             std::thread::spawn(move || {
                 while let Ok(e) = events.recv() {

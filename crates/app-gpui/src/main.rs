@@ -271,15 +271,14 @@ impl Shell {
         }
         // Started by an invite link: that room. The first snapshot took the link, so the
         // refresh never saw it and a link that started the app opened nothing.
-        // STREAMER_DEBUG_IGNORE_START_LINK: the old way, the spoiled variant.
-        let start_link = shell.snap.link.take().filter(|_| std::env::var_os("STREAMER_DEBUG_IGNORE_START_LINK").is_none());
+        let start_link = shell.snap.link.take();
         if let Some(link) = start_link {
             shell.handle_link(&link, cx);
         // With a saved room, start in the last one opened. Not when a test joins by itself.
         } else if ["STREAMER_APP_AUTOJOIN", "STREAMER_APP_TEST_DIRECT", "STREAMER_APP_TEST_FORM"].iter().all(|k| std::env::var_os(k).is_none() || (*k == "STREAMER_APP_TEST_FORM" && std::env::var(k).is_ok_and(|v| v.starts_with("show")))) {
             // Not a room the user went offline in (or left): it stays so until opened by hand
-            // (0.5); the last one not offline instead. STREAMER_DEBUG_START_OFFLINE: as before.
-            let online = |r: &&Room| std::env::var_os("STREAMER_DEBUG_START_OFFLINE").is_some() || !core::is_offline(&shell.core, &r.server, &r.room, &r.name);
+            // (0.5); the last one not offline instead.
+            let online = |r: &&Room| !core::is_offline(&shell.core, &r.server, &r.room, &r.name);
             let start = last.as_ref().and_then(|l| shell.rooms.iter().find(|r| r.same(l))).filter(online).or_else(|| shell.rooms.iter().rev().find(online)).cloned();
             if let Some(r) = start {
                 shell.open_room(r, cx);
@@ -494,10 +493,9 @@ impl Shell {
         // Joined some other way (tests): remember what we are in.
         if self.snap.connected && !self.joining && !self.join.busy && self.current.as_ref().is_none_or(|c| c.room != self.snap.room) && !self.ended.contains(&self.snap.room) {
             let me = self.snap.peers.iter().find(|p| p.me).map(|p| p.name.clone()).unwrap_or_default();
-            // A saved room with this code is that room (its server is not in the snapshot): a
-            // new entry with no server put it on the rail twice. STREAMER_DEBUG_ROOM_COPY:
-            // the old way (the spoiled variant).
-            let saved = self.rooms.iter().find(|x| x.room == self.snap.room && x.name == me).cloned().filter(|_| std::env::var_os("STREAMER_DEBUG_ROOM_COPY").is_none());
+            // A saved room with this code is that room (its server is not in the snapshot): a new
+            // entry with no server put it on the rail twice.
+            let saved = self.rooms.iter().find(|x| x.room == self.snap.room && x.name == me).cloned();
             let r = match saved {
                 Some(mut x) => {
                     x.title = self.snap.title.clone().or(x.title);
@@ -1308,15 +1306,12 @@ pub(crate) fn icon_button(id: &'static str, icon: &'static str, tip: SharedStrin
 
 /// A vertical scroll area with its scrollbar on a layer over it, as gpui-kit's own scrollable
 /// does. Added inside the scrolled element (`vertical_scrollbar`), the bar was part of the
-/// content: it moved away with it, its thumb stuck at the top. The caller sizes the wrapper
-/// this returns (flex_1, a width); `area` fills it. STREAMER_DEBUG_OLD_SCROLLBAR: the old way.
+/// content: it moved away with it, its thumb stuck at the top. The caller sizes the wrapper this
+/// returns (flex_1, a width); `area` fills it.
 #[track_caller]
 pub(crate) fn scroll_y(area: Stateful<Div>, handle: &ScrollHandle) -> Div {
-    use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
+    use gpui_kit::component::scroll::Scrollbar;
     let wrap = div().relative().flex().flex_col().min_h_0().min_w_0();
-    if std::env::var_os("STREAMER_DEBUG_OLD_SCROLLBAR").is_some() {
-        return wrap.child(area.flex_1().min_h_0().vertical_scrollbar(handle));
-    }
     let bar = Scrollbar::vertical(handle).id(ElementId::CodeLocation(*std::panic::Location::caller())).viewport_from_layout();
     wrap.child(area.flex_1().min_h_0()).child(div().absolute().inset_0().child(bar))
 }
@@ -1522,15 +1517,15 @@ impl Render for Shell {
                     .child(if self.chat.home {
                         self.center_home(window, cx)
                     } else if self.snap.connected && !self.joining {
-                        if core::chats::enabled() { self.center_room(window, cx) } else { self.render_room(cx) }
+ self.center_room(window, cx)
                     } else {
                         self.main().into_any_element()
                     })
                     // Search results in place of the people (on Home too).
-                    .when(self.search.open && (self.chat.home || self.snap.connected) && !self.joining && core::chats::enabled(), |d| d.child(self.search_column(cx)))
+                    .when(self.search.open && (self.chat.home || self.snap.connected) && !self.joining, |d| d.child(self.search_column(cx)))
                     // Stream-first with its history open: the chat in place of the people.
                     .when(!self.search.open && self.stream_first() && self.layout.history, |d| d.child(self.col_edge("history-edge", 2, cx)).child(self.history_column(window, cx)))
-                    .when(!self.search.open && !self.chat.home && self.snap.connected && !self.joining && self.people_shown() && self.snap.direct.is_none() && core::chats::enabled(), |d| d.child(self.col_edge("people-edge", 1, cx)).child(self.people_column(cx))),
+                    .when(!self.search.open && !self.chat.home && self.snap.connected && !self.joining && self.people_shown() && self.snap.direct.is_none(), |d| d.child(self.col_edge("people-edge", 1, cx)).child(self.people_column(cx))),
             ))
             .children(menu)
             .children(voice_menu)
@@ -1645,12 +1640,11 @@ fn hwnd() -> windows::Win32::Foundation::HWND {
 
 /// Whether we are in front: GPUI's "active" and, on Windows, also Windows' own foreground
 /// window being ours (or a dialog of ours). GPUI's alone could stay on with another program in
-/// front: a room's chat on screen then made no sound for a new message (2026-12-01; on the
-/// hidden desktop of the tests it is on throughout). STREAMER_DEBUG_GPUI_FRONT: GPUI's alone
-/// (the spoiled variant).
+/// front: a room's chat on screen then made no sound for a new message (2026-12-01; on the hidden
+/// desktop of the tests it is on throughout).
 fn in_front(active: bool) -> bool {
     #[cfg(windows)]
-    if MAIN_HWND.load(Ordering::SeqCst) != 0 && std::env::var_os("STREAMER_DEBUG_GPUI_FRONT").is_none() {
+    if MAIN_HWND.load(Ordering::SeqCst) != 0 {
         use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetForegroundWindow, GA_ROOTOWNER};
         let fg = unsafe { GetForegroundWindow() };
         let ours = fg == hwnd() || unsafe { GetAncestor(fg, GA_ROOTOWNER) } == hwnd();
@@ -1735,7 +1729,7 @@ fn main() {
     }
     autostart::sync();
     // Started with Windows: the window stays hidden; the tray (or a later start) shows it.
-    let hidden = autostart::started_by_windows() && std::env::var_os("STREAMER_DEBUG_AUTOSTART_SHOWN").is_none();
+    let hidden = autostart::started_by_windows();
     gpui_kit::application().with_assets(AppAssets).run(move |cx: &mut App| {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);

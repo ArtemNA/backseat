@@ -236,18 +236,14 @@ pub fn take_output_breaks() -> Option<(u64, u64)> {
     HOOKED.load(Relaxed).then(|| (OUT_RESYNCS.swap(0, Relaxed), RESAMPLE_BREAKS.swap(0, Relaxed)))
 }
 
-/// At most 3 lines a minute of one warning (was 10: an AV1 stream's loss warnings were most of a log) (its category and first 40 characters with the
-/// numbers left out: a drift or skew value changes every time); the rest are counted and the
-/// count is told with the first line of the next minute. STREAMER_DEBUG_LIMIT_BY_TEXT: the
-/// whole text as it is, numbers too (the spoiled variant: nothing was limited).
+/// At most 3 lines a minute of one warning (was 10: an AV1 stream's loss warnings were most of a
+/// log) (its category and first 40 characters with the numbers left out: a drift or skew value
+/// changes every time); the rest are counted and the count is told with the first line of the next
+/// minute.
 fn limited(category: &str, text: &str) -> bool {
     use std::collections::HashMap;
     static SEEN: std::sync::Mutex<Option<HashMap<String, (std::time::Instant, u32, u64)>>> = std::sync::Mutex::new(None);
-    let words: String = if std::env::var_os("STREAMER_DEBUG_LIMIT_BY_TEXT").is_some() {
-        text.to_string()
-    } else {
-        text.chars().filter(|c| !c.is_ascii_digit() && !"+-:.".contains(*c)).take(40).collect()
-    };
+    let words: String = text.chars().filter(|c| !c.is_ascii_digit() && !"+-:.".contains(*c)).take(40).collect();
     let key = format!("{category} {words}");
     let mut g = SEEN.lock().unwrap();
     let map = g.get_or_insert_with(HashMap::new);
@@ -333,7 +329,7 @@ mod tests {
         }
         assert!(limited("testcat", "the same warning"));
         assert!(!limited("testcat", "another warning"));
-        // A changing number is the same warning. Spoiled: STREAMER_DEBUG_LIMIT_BY_TEXT.
+        // A changing number is the same warning.
         for i in 0..3 {
             assert!(!limited("skewcat", &format!("correct clock skew +0:00:00.0{i}0 > 0:00:00.020")));
         }

@@ -239,10 +239,9 @@ fn read_chat(ask: ChatAsk) -> ChatRead {
     let via = if !ask.home { ask.room.clone() } else { dms.iter().find(|d| d.conv == ask.conv).and_then(|d| d.via.clone()).or_else(chats::chat_any_room).unwrap_or_default() };
     let msgs = chats::chat_messages(&via, &ask.conv, SHOWN);
     let files = msgs.iter().flat_map(|m| m.files.iter()).map(|f| (f.file_id.clone(), chats::chat_file_state(&via, &f.file_id))).collect();
-    // STREAMER_DEBUG_FOREIGN_FILE_OK: none marked (the spoiled variant).
     let foreign = msgs
         .iter()
-        .filter(|m| !m.mine && std::env::var_os("STREAMER_DEBUG_FOREIGN_FILE_OK").is_none())
+        .filter(|m| !m.mine)
         .flat_map(|m| m.files.iter())
         .filter(|f| chats::chat_file_owner(&via, &f.file_id).is_some_and(|o| o != f.owner))
         .map(|f| (f.file_id.clone(), f.owner.clone()))
@@ -856,8 +855,7 @@ impl Shell {
         }
         self.chat.last_max = self.chat.scroll.max_offset().y;
         self.chat.last_off = -self.chat.scroll.offset().y;
-        // STREAMER_DEBUG_KEEP_IMAGES: one cache for good (the spoiled variant).
-        let img_key = if std::env::var_os("STREAMER_DEBUG_KEEP_IMAGES").is_some() { String::new() } else { self.chat.shown_key.clone() };
+        let img_key = self.chat.shown_key.clone();
         if self.chat.img_cache.as_ref().is_none_or(|(k, _)| *k != img_key) {
             self.chat.img_cache = Some((img_key, gpui::RetainAllImageCache::new(cx)));
         }
@@ -1076,11 +1074,10 @@ impl Shell {
             });
         }
         // A preview only for a web link the text itself has: its card says where a click goes
-        // (round 2 of the 0.5 review: a card named "YouTube" opened any page). STREAMER_DEBUG_EMBED_ANY: any.
-        let any = std::env::var_os("STREAMER_DEBUG_EMBED_ANY").is_some();
+        // (round 2 of the 0.5 review: a card named "YouTube" opened any page).
         let links = if m.embeds.is_empty() { vec![] } else { chat::markup::links(&m.text) };
         for (ei, e) in m.embeds.iter().enumerate() {
-            if any || (chat::model::web_url(&e.url) && links.iter().any(|l| *l == e.url)) {
+            if chat::model::web_url(&e.url) && links.iter().any(|l| *l == e.url) {
                 body = body.child(self.embed(&m.id, ei, e));
             }
         }
@@ -1455,7 +1452,6 @@ impl Shell {
     /// A picture's own size, if it is one to show: a picture by what is inside (its header, not
     /// its name: PNG, JPEG, GIF, WebP, BMP), at most `MAX_PICTURE_PIXELS` (a "picture" of
     /// 100000x100000 is a way to eat the memory when decoded). Read once (the header only).
-    /// STREAMER_DEBUG_PICTURE_ANY: by its name and of any size, as before 0.5 (spoiled).
     pub(crate) fn picture_dims(&self, path: &std::path::Path) -> Option<(u32, u32)> {
         if let Some(d) = self.chat.dims.borrow().get(path) {
             return *d;
@@ -1475,10 +1471,8 @@ impl Shell {
         }
         // Known: Some(the answer), kept; an animation not counted yet: None, asked again later.
         // A "picture" over 32 MB is shown as a file (GPUI reads the whole file to show it).
-        let known: Option<Option<(u32, u32)>> = if std::fs::metadata(path).is_ok_and(|m| m.len() > 32 << 20) && std::env::var_os("STREAMER_DEBUG_PICTURE_ANY").is_none() {
+        let known: Option<Option<(u32, u32)>> = if std::fs::metadata(path).is_ok_and(|m| m.len() > 32 << 20) {
             Some(None)
-        } else if std::env::var_os("STREAMER_DEBUG_PICTURE_ANY").is_some() {
-            Some(image::image_dimensions(path).ok())
         } else {
             use image::ImageFormat as F;
             match image::ImageReader::open(path).ok().and_then(|r| r.with_guessed_format().ok()) {
@@ -1577,7 +1571,7 @@ impl Shell {
                 // memory when decoded): its header looked at first; 1 MP and 1600 a side at most (a 2 KB
                 // PNG of 4096x4096 was 64 MB decoded, two a message: round 2 of the 0.5 review).
                 let fits = image::ImageReader::new(std::io::Cursor::new(&b)).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok()).is_some_and(|(w, h)| w > 0 && h > 0 && w <= 1600 && h <= 1600 && (w as u64) * (h as u64) <= 1_000_000);
-                if !fits && std::env::var_os("STREAMER_DEBUG_PICTURE_ANY").is_none() {
+                if !fits {
                     continue;
                 }
                 // PNG or JPEG only (`chat::model::thumb_kind_ok`): an animated one of many frames
@@ -2147,7 +2141,7 @@ fn pasted_files_in(item: &ClipboardItem, dir: Option<std::path::PathBuf>) -> Vec
             out.extend(p.paths().iter().filter(|p| p.is_file()).cloned());
         }
     }
-    if !out.is_empty() && std::env::var_os("STREAMER_DEBUG_PASTE_BOTH").is_none() {
+    if !out.is_empty() {
         return out;
     }
     for e in item.entries() {
@@ -2181,7 +2175,6 @@ mod paste_tests {
 
     /// A screenshot tool that puts the shot on the clipboard as a file and as a picture:
     /// one file is shared, not the same shot twice under two names.
-    /// STREAMER_DEBUG_PASTE_BOTH (the old way) shares both and fails this.
     #[test]
     fn file_and_picture_of_one_shot_share_once() {
         let dir = std::env::temp_dir().join(format!("backseat-paste-test-{}", std::process::id()));

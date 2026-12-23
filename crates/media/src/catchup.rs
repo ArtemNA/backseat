@@ -40,10 +40,6 @@ const BUCKET: Duration = Duration::from_secs(10);
 /// A lag that fell by more than this over `LAG_HOLD` is draining by itself.
 const DRAINING: Duration = Duration::from_millis(50);
 
-fn ignore_drain() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("STREAMER_DEBUG_CATCHUP_IGNORE_DRAIN").is_some())
-}
 
 /// Pause bounds on the host, whatever the viewer asks.
 /// The host pauses for this many times the reported lag: once (the queue drains while nothing
@@ -117,7 +113,7 @@ impl LagWatch {
         // on the way released faster than the stream, as a Wi-Fi link does). A pause would only
         // freeze the picture longer; look again over the next hold. STREAMER_DEBUG_CATCHUP_
         // IGNORE_DRAIN: ask anyway (the old way).
-        if lag + DRAINING < s.lag_at_over && !ignore_drain() {
+        if lag + DRAINING < s.lag_at_over {
             s.over_since = Some(now);
             s.lag_at_over = lag;
             return None;

@@ -767,8 +767,7 @@ impl Remote {
                         // Frames that already flow count from here, not from never: cleared, the
                         // mark came back only after a gap of 1 s, and a steady stream has none,
                         // so a stuck decoder went unnoticed (fifth review).
-                        // STREAMER_DEBUG_VP_STREAK_CLEARED: cleared (the spoiled variant).
-                        let flowing = h.sent.is_some_and(|s| s.elapsed() < Duration::from_secs(1)) && std::env::var_os("STREAMER_DEBUG_VP_STREAK_CLEARED").is_none();
+                        let flowing = h.sent.is_some_and(|s| s.elapsed() < Duration::from_secs(1));
                         h.streak = flowing.then(Instant::now);
                     }
                     h.reported = true;
@@ -1594,9 +1593,6 @@ impl ChildVideo {
         let refs: Vec<&gst::Element> = chain.iter().collect();
         self.pipeline.add_many(&refs).map_err(|e| e.to_string())?;
         gst::Element::link_many(&refs).map_err(|e| e.to_string())?;
-        if std::env::var_os("STREAMER_DEBUG_VP_TIMING").is_some() {
-            debug_timing(&src, &parse, &dec);
-        }
         // The decoder asks for a keyframe (it lost its reference): the app asks the streamer.
         let o = self.out.clone();
         src.static_pad("src").unwrap().add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
@@ -1777,10 +1773,6 @@ impl ChildVideo {
         let (sent, offset) = (self.sent.clone(), self.offset.clone());
         let (file, file_error) = (self.file.clone(), self.file_error.clone());
         let mut tick = 0u64;
-        // STREAMER_DEBUG_LATENCY_AT_DECODER: the delay up to the decoder, as before (shown frames
-        // added the time to the screen: the badge's "latency" is from the streamer's capture to
-        // this screen, 2026-12-05).
-        let at_decoder = std::env::var_os("STREAMER_DEBUG_LATENCY_AT_DECODER").is_some();
         std::thread::Builder::new()
             .name("video-report".into())
             .spawn(move || {
@@ -1792,24 +1784,22 @@ impl ChildVideo {
                     let shown = std::mem::take(&mut *stats.shown.lock().unwrap());
                     // Only frames shown, never mixed with the decoder's (a report with none shown has
                     // none), and not in the first 3 s after the first one (as the decoder's were not).
-                    if !at_decoder {
-                        if first_shown.is_none() && !shown.is_empty() {
-                            first_shown = Some(Instant::now());
-                        }
-                        let warm = first_shown.is_some_and(|t| t.elapsed() >= Duration::from_secs(3));
-                        let o = offset.load(Ordering::Relaxed);
-                        let s = sent.lock().unwrap();
-                        a.latencies = shown
-                            .iter()
-                            .filter(|_| warm)
-                            .filter_map(|&(pts, qpc)| {
-                                let host = qpc as i64 + o;
-                                // The newest on a tie (a stream begun anew may reuse a time).
-                                let c = s.iter().rev().filter(|(p, _)| p.abs_diff(pts) <= 2_000_000).min_by_key(|(p, _)| p.abs_diff(pts)).map(|(_, c)| *c)?;
-                                (c != 0 && host > c as i64).then(|| host as u64 - c)
-                            })
-                            .collect();
+                    if first_shown.is_none() && !shown.is_empty() {
+                        first_shown = Some(Instant::now());
                     }
+                    let warm = first_shown.is_some_and(|t| t.elapsed() >= Duration::from_secs(3));
+                    let o = offset.load(Ordering::Relaxed);
+                    let s = sent.lock().unwrap();
+                    a.latencies = shown
+                        .iter()
+                        .filter(|_| warm)
+                        .filter_map(|&(pts, qpc)| {
+                            let host = qpc as i64 + o;
+                            // The newest on a tie (a stream begun anew may reuse a time).
+                            let c = s.iter().rev().filter(|(p, _)| p.abs_diff(pts) <= 2_000_000).min_by_key(|(p, _)| p.abs_diff(pts)).map(|(_, c)| *c)?;
+                            (c != 0 && host > c as i64).then(|| host as u64 - c)
+                        })
+                        .collect();
                     let st = window.state();
                     let (p, s, d, u) = (stats.presented.load(Ordering::Relaxed), stats.skipped.load(Ordering::Relaxed), stats.still_drawing.load(Ordering::Relaxed), stats.pulled.load(Ordering::Relaxed));
                     let m = FromVideo::Report {
@@ -1861,40 +1851,3 @@ impl ChildVideo {
     }
 }
 
-/// Tests only (STREAMER_DEBUG_VP_TIMING): every 2 s, the median time from a frame's arrival
-/// in the video process to the parser's output and to the decoder's output.
-#[cfg(windows)]
-fn debug_timing(src: &gst_app::AppSrc, parse: &gst::Element, dec: &gst::Element) {
-    let arrived: Arc<Mutex<VecDeque<(u64, Instant)>>> = Arc::default();
-    let a = arrived.clone();
-    src.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-        if let Some(p) = info.buffer().and_then(|b| b.pts()) {
-            let mut q = a.lock().unwrap();
-            q.push_back((p.nseconds(), Instant::now()));
-            if q.len() > 300 {
-                q.pop_front();
-            }
-        }
-        gst::PadProbeReturn::Ok
-    });
-    let probe = |e: &gst::Element, label: &'static str| {
-        let a = arrived.clone();
-        let samples = Mutex::new((Vec::<f64>::new(), Instant::now()));
-        e.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-            let Some(p) = info.buffer().and_then(|b| b.pts()) else { return gst::PadProbeReturn::Ok };
-            let at = a.lock().unwrap().iter().rev().find(|(k, _)| *k == p.nseconds()).map(|(_, t)| *t);
-            let mut s = samples.lock().unwrap();
-            if let Some(at) = at {
-                s.0.push(at.elapsed().as_secs_f64() * 1000.0);
-            }
-            if s.1.elapsed() > Duration::from_secs(2) && !s.0.is_empty() {
-                s.0.sort_by(|x, y| x.partial_cmp(y).unwrap());
-                eprintln!("video timing: arrival to {label} median {:.2} ms over {}", s.0[s.0.len() / 2], s.0.len());
-                *s = (Vec::new(), Instant::now());
-            }
-            gst::PadProbeReturn::Ok
-        });
-    };
-    probe(parse, "parser out");
-    probe(dec, "decoder out");
-}

@@ -64,24 +64,17 @@ struct Places {
     atom: String,
     download: String,
     mirror: String,
-    /// STREAMER_DEBUG_UPDATE_NO_FEED: the API only (a spoiled variant).
-    no_feed: bool,
-    /// STREAMER_DEBUG_UPDATE_NO_MIRROR: GitHub only, as before (a spoiled variant).
-    no_mirror: bool,
 }
 
 impl Places {
     fn new() -> Self {
         let url = |name: &str, real: &str| std::env::var(name).unwrap_or_else(|_| real.to_string());
-        let on = |name: &str| std::env::var_os(name).is_some();
         Self {
             latest: url("STREAMER_UPDATE_URL", LATEST),
             recent: url("STREAMER_UPDATE_LIST_URL", RECENT),
             atom: url("STREAMER_UPDATE_ATOM_URL", ATOM),
             download: url("STREAMER_UPDATE_DOWNLOAD_URL", DOWNLOAD),
             mirror: url("STREAMER_UPDATE_MIRROR_URL", MIRROR),
-            no_feed: on("STREAMER_DEBUG_UPDATE_NO_FEED"),
-            no_mirror: on("STREAMER_DEBUG_UPDATE_NO_MIRROR"),
         }
     }
 }
@@ -183,21 +176,13 @@ fn check_at(p: &Places, betas: bool) -> Result<Release, String> {
         Ok(r) => return Ok(r),
         Err(e) => e,
     };
-    if !p.no_feed {
-        eprintln!("update: GitHub's API failed ({e}); the releases feed instead");
-        match check_feed(p, betas) {
-            Ok(r) => return Ok(r),
-            Err(f) => e = format!("{e}; the releases feed: {f}"),
-        }
+    eprintln!("update: GitHub's API failed ({e}); the releases feed instead");
+    match check_feed(p, betas) {
+        Ok(r) => return Ok(r),
+        Err(f) => e = format!("{e}; the releases feed: {f}"),
     }
-    if !p.no_mirror {
-        eprintln!("update: GitHub failed ({e}); the mirror instead");
-        match check_mirror(p) {
-            Ok(r) => return Ok(r),
-            Err(f) => e = format!("{e}; the mirror: {f}"),
-        }
-    }
-    Err(e)
+    eprintln!("update: GitHub failed ({e}); the mirror instead");
+    check_mirror(p).map_err(|f| format!("{e}; the mirror: {f}"))
 }
 
 /// The latest stable release as the mirror names it.
@@ -381,7 +366,7 @@ fn download_at(p: &Places, r: &Release) -> Result<std::path::PathBuf, String> {
     let sums = r.sums.clone().ok_or("the release has no SHA256SUMS.txt")?;
     let mut places = vec![(link, sums)];
     // The same files at the other place; betas are on GitHub only.
-    if !is_beta(&r.latest) && !p.no_mirror {
+    if !is_beta(&r.latest) {
         for base in [&p.download, &p.mirror] {
             let sums = format!("{base}/v{}/SHA256SUMS.txt", r.latest);
             if places[0].1 != sums {
@@ -708,7 +693,7 @@ mod tests {
 
     fn places(github: Gives, mirror: Gives) -> Places {
         let (g, m) = (place(github), place(mirror));
-        Places { latest: format!("{g}/api/latest"), recent: format!("{g}/api/list"), atom: format!("{g}/feed"), download: format!("{g}/dl"), mirror: m, no_feed: false, no_mirror: false }
+        Places { latest: format!("{g}/api/latest"), recent: format!("{g}/api/list"), atom: format!("{g}/feed"), download: format!("{g}/dl"), mirror: m }
     }
 
     /// Checked and downloaded: (the version, the installer or why not).
@@ -723,10 +708,10 @@ mod tests {
     }
 
     /// The API answers 403 (its limit), the feed and the files are there. Betas on: the beta
-    /// (unsigned), off: the release. Without the feed and the mirror (as before) it fails.
+    /// (unsigned), off: the release.
     #[test]
     fn feed_when_the_api_refuses() {
-        let mut p = places(Gives::All, Gives::Silent);
+        let p = places(Gives::All, Gives::Silent);
         let r = check_at(&p, true).expect("the feed when the API refuses");
         assert_eq!(r.latest, "9.9.9-beta.1");
         assert!(r.newer);
@@ -736,30 +721,21 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), installer(false));
         let _ = std::fs::remove_file(&path);
         assert_eq!(check_at(&p, false).unwrap().latest, "9.9.8");
-        (p.no_feed, p.no_mirror) = (true, true);
-        let e = check_at(&p, true).unwrap_err();
-        assert!(e.contains("403"), "{e}");
     }
 
     #[test]
     fn github_silent_or_a_page_the_mirror_instead() {
         for github in [Gives::Silent, Gives::Html] {
-            let mut p = places(github, Gives::All);
+            let p = places(github, Gives::All);
             let r = check_at(&p, false).expect("the mirror's version");
             assert_eq!((r.latest.as_str(), r.notes.as_str()), ("9.9.8", "From the mirror."));
             assert_eq!(update(&p).1.expect("the mirror's file"), installer(false));
-            p.no_mirror = true;
-            assert!(check_at(&p, false).is_err(), "GitHub only: nothing to answer");
         }
     }
 
     #[test]
     fn a_download_that_stops_goes_on_from_the_mirror() {
-        let mut p = places(Gives::Stops, Gives::All);
-        assert_eq!(update(&p).1.expect("the mirror's file"), installer(false));
-        p.no_mirror = true;
-        let e = update(&p).1.unwrap_err();
-        assert!(e.contains("stopped at 20480 bytes"), "{e}");
+        assert_eq!(update(&places(Gives::Stops, Gives::All)).1.expect("the mirror's file"), installer(false));
     }
 
     #[test]

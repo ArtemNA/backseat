@@ -1,9 +1,7 @@
 //! Silent check of the voice denoisers: a noisy recording goes through the same elements as
 //! the microphone after webrtcdsp (`DspConfig::after`), and the result is compared with the
 //! clean recording (SI-SDR, best lag within 100 ms), at each DeepFilterNet strength. Nothing
-//! is played. STREAMER_DEBUG_DFN_PASS: the denoiser passes the sound untouched (spoiled run).
-//!   denoisetest CLEAN.wav NOISY.wav [OUT_PREFIX]
-//! STREAMER_DEBUG_DENOISE_SPLIT=1: 10 ms buffers, as webrtcdsp gives; else the file's own sizes.
+//! is played.
 use gst::prelude::*;
 
 fn run(path: &str, dsp: &media::voice::DspConfig) -> Vec<f32> {
@@ -16,11 +14,6 @@ fn run(path: &str, dsp: &media::voice::DspConfig) -> Vec<f32> {
     let s16 = gst::Caps::builder("audio/x-raw").field("format", "S16LE").field("rate", 48000i32).field("channels", 1i32).field("layout", "interleaved").build();
     let cf = gst::ElementFactory::make("capsfilter").property("caps", &s16).build().unwrap();
     let mut chain = vec![src, parse, conv, res, cf];
-    if std::env::var_os("STREAMER_DEBUG_DENOISE_SPLIT").is_some() {
-        let split = mk("audiobuffersplit");
-        split.set_property("output-buffer-duration", gst::Fraction::new(1, 100));
-        chain.push(split);
-    }
     chain.extend(dsp.after(false).expect("after"));
     let sink = gst_app::AppSink::builder().caps(&s16).sync(false).build();
     chain.push(sink.clone().upcast());

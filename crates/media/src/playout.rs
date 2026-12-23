@@ -61,17 +61,13 @@ pub fn set_high_latency(on: bool) {
     }
 }
 
-/// Tests: STREAMER_DEBUG_HIGH_LATENCY turns it on without the app (the viewer program).
 pub fn high_latency() -> bool {
-    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    HIGH_LATENCY.load(std::sync::atomic::Ordering::SeqCst) || *ENV.get_or_init(|| std::env::var_os("STREAMER_DEBUG_HIGH_LATENCY").is_some())
+    HIGH_LATENCY.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// `RESERVE_CAP_MS` (`RESERVE_CAP_HIGH_MS` in the longer delay mode); tests:
-/// STREAMER_DEBUG_STREAM_RESERVE_CAP_MS, another (200: as before).
+/// `RESERVE_CAP_MS` (`RESERVE_CAP_HIGH_MS` in the longer delay mode).
 pub(crate) fn reserve_cap() -> u64 {
-    static C: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    C.get_or_init(|| std::env::var("STREAMER_DEBUG_STREAM_RESERVE_CAP_MS").ok().and_then(|v| v.parse().ok())).unwrap_or(if high_latency() { RESERVE_CAP_HIGH_MS } else { RESERVE_CAP_MS })
+    if high_latency() { RESERVE_CAP_HIGH_MS } else { RESERVE_CAP_MS }
 }
 
 /// Over this the surplus is cut, not played faster: `HARD_MS`, or more with a higher cap (a
@@ -102,28 +98,12 @@ fn reserve_window() -> Duration {
     W.get_or_init(|| std::env::var("STREAMER_DEBUG_STREAM_RESERVE_WINDOW_SECS").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs)).unwrap_or(if high_latency() { RESERVE_WINDOW_HIGH } else { RESERVE_WINDOW })
 }
 
-/// How far over the wait kept the wait may go before it is played out faster. 100 ms on top of
-/// a 200 ms reserve kept the sound 0.2-0.3 s late, 0.44 s at peaks (stream-drift-gate with
-/// holds, 2026-12-01; the user's limit: 0.1-0.2 s). STREAMER_DEBUG_STREAM_LOOSE: 100 ms, no cut
-/// after a gap, 5-10 % faster (the spoiled variant).
-fn loose() -> bool {
-    static L: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *L.get_or_init(|| std::env::var_os("STREAMER_DEBUG_STREAM_LOOSE").is_some())
-}
-
-fn start_empty() -> bool {
-    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *S.get_or_init(|| std::env::var_os("STREAMER_DEBUG_STREAM_START_EMPTY").is_some())
-}
-
-fn over_ms() -> u64 {
-    if loose() { 100 } else { 50 }
-}
-
 /// A backlog arriving this soon after the queue ran dry (a hold longer than the reserve) is cut
 /// down to the reserve at once: the gap was heard anyway, and played out faster it kept the
 /// sound up to 0.44 s late for seconds.
 const AFTER_GAP: Duration = Duration::from_secs(1);
+/// Over the wait kept by more than this, the sound plays faster (see `shorten`).
+const OVER_MS: u64 = 50;
 
 /// The wait to keep in hand, from the holds seen on the way (as the voice's cushion): once the
 /// last `RESERVE_WINDOW` has two holds or more (one odd hold does not raise it), the longest of
@@ -149,13 +129,10 @@ impl Reserve {
         }
         let mut v: Vec<u64> = self.holds.iter().map(|h| h.1).collect();
         v.sort_unstable_by(|a, b| b.cmp(a));
-        // One odd hold does not raise it; once there are two, the longest of them is covered,
-        // with 40 ms for the queue running under the wait kept (it sits 10-20 ms under it): the
-        // second longest plus 20 ms let a friend's holds of 230-252 ms run the queue dry with
-        // 256 ms kept (2026-12-11). STREAMER_DEBUG_RESERVE_SECOND: as before (the spoiled variant).
-        if std::env::var_os("STREAMER_DEBUG_RESERVE_SECOND").is_some() {
-            return v.get(1).map_or(base, |h| (h + 20).clamp(base, reserve_cap().max(base)));
-        }
+        // One odd hold does not raise it; once there are two, the longest of them is covered, with
+        // 40 ms for the queue running under the wait kept (it sits 10-20 ms under it): the second
+        // longest plus 20 ms let a friend's holds of 230-252 ms run the queue dry with 256 ms kept
+        // (2026-12-11).
         if v.len() < 2 {
             return base;
         }
@@ -272,7 +249,7 @@ impl Policy {
     /// A new wait to keep (`Reserve`); the most it may reach stays at least `OVER_MS` over it.
     pub fn set_target(&mut self, target: u64, base_high: u64) {
         self.target = target;
-        self.high = base_high.max(target + over_ms());
+        self.high = base_high.max(target + OVER_MS);
     }
 
     /// Whether to drop the piece now leaving, with `level_ms` waiting behind it, at `now`. A
@@ -296,8 +273,7 @@ impl Policy {
         // `START_WINDOW`. From the first piece, the empty queue and then the wait still building
         // up counted as no surplus, and the wait built at the start (130-160 ms, the picture not
         // waiting for it) stayed ~10 s, then went in steps (2026-12-05).
-        // STREAMER_DEBUG_STREAM_START_EMPTY: as before.
-        let window = if self.first && !start_empty() {
+        let window = if self.first {
             if self.since.is_none() {
                 if level_ms == 0 && self.started.is_none() {
                     return false;
@@ -401,13 +377,6 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
         .build()
         .unwrap();
     let (target, high) = levels();
-    // Tests: STREAMER_DEBUG_STREAM_LEAD_MS, another lead; "off": no pacing (the spoiled variant).
-    let lead = std::env::var("STREAMER_DEBUG_STREAM_LEAD_MS").ok();
-    let lead_ms = match lead.as_deref() {
-        Some("off") => u64::MAX / 4_000_000,
-        Some(v) => v.parse().unwrap_or(LEAD_MS),
-        None => LEAD_MS,
-    };
     let out = q.static_pad("src").unwrap();
     let (pw, qw) = (pipeline.downgrade(), q.downgrade());
     let policy = Mutex::new(Policy::new(target, high));
@@ -458,7 +427,6 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
         });
     }
     let no_cut = std::env::var_os("STREAMER_DEBUG_STREAM_NO_CUT").is_some();
-    let cut_only = std::env::var_os("STREAMER_DEBUG_STREAM_CUT_ONLY").is_some();
     // The last frame let through (per channel) and whether the next one fades in from it.
     let join: Mutex<(Vec<i16>, bool)> = Mutex::new((Vec::new(), false));
     // Where the last piece let through ended, in running time: the next one starts there, so
@@ -498,7 +466,7 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
             .unwrap_or(0);
         let keep = if fixed { target } else { reserve.lock().unwrap().target(target, std::time::Instant::now()) };
         keep_now.store(keep, std::sync::atomic::Ordering::Relaxed);
-        let after_gap = !loose() && last_gap.lock().unwrap().is_some_and(|t| t.elapsed() < AFTER_GAP);
+        let after_gap = last_gap.lock().unwrap().is_some_and(|t| t.elapsed() < AFTER_GAP);
         let smoothed = {
             let mut s = smooth.lock().unwrap();
             *s += (level as f64 - *s) * (piece as f64 / 200.0).min(1.0);
@@ -519,7 +487,7 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
         // in 10 s, each a join heard).
         let cut_now = {
             let mut h = hard_cut.lock().unwrap();
-            if cut && after_gap && level > keep + over_ms() {
+            if cut && after_gap && level > keep + OVER_MS {
                 *h = true;
             }
             if !cut || level <= keep {
@@ -530,7 +498,7 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
         {
             let mut m = m2.lock().unwrap();
             // Cuts only (playing faster is counted where it is done).
-            let hard = cut && (level > hard_ms() || cut_only || cut_now);
+            let hard = cut && (level > hard_ms() || cut_now);
             // The wait of what is played (a piece cut never waits before the speakers).
             if !hard {
                 m.0 = m.0.min(level);
@@ -555,8 +523,8 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
         let s16 = st.and_then(|s| s.get::<&str>("format").ok()) == Some("S16LE");
         let mut j = join.lock().unwrap();
         // Under HARD_MS the surplus is played out a little faster (5 %, 10 % for a bigger one)
-        // instead of cut: nothing goes missing. STREAMER_DEBUG_STREAM_CUT_ONLY: cuts as before.
-        let faster = cut && s16 && level <= hard_ms() && !cut_only && !cut_now;
+        // instead of cut: nothing goes missing.
+        let faster = cut && s16 && level <= hard_ms() && !cut_now;
         if cut && !faster {
             j.1 = true;
             return gst::PadProbeReturn::Drop;
@@ -564,9 +532,8 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
         // Under the wait kept by more than `SLOWER_UNDER_MS` (holds ate into it: the queue had
         // 79 ms left of 301 kept after a dozen of them, 2026-12-11), played 5 % slower, the pitch
         // kept, until it is back: filled as the surplus is played out, not only by running dry.
-        // STREAMER_DEBUG_STREAM_NO_SLOWER: as before (the spoiled variant).
         let in_hand = level as i64 + ahead_now.load(std::sync::atomic::Ordering::Relaxed).max(0);
-        let slower = !cut && s16 && !fixed && !loose() && keep > target && in_hand + (SLOWER_UNDER_MS as i64) < keep as i64 && std::env::var_os("STREAMER_DEBUG_STREAM_NO_SLOWER").is_none();
+        let slower = !cut && s16 && !fixed && keep > target && in_hand + (SLOWER_UNDER_MS as i64) < keep as i64;
         if slower {
             let frames = b.size() as u64 / 2 / channels as u64;
             let add = (frames * 5 / 100) as usize;
@@ -588,11 +555,9 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
             let frames = b.size() as u64 / 2 / channels as u64;
             // Over the most allowed: 10 % (15 % 50 ms further on); a standing surplus under it: 5 %.
             // (15 % is near the most `shorten` takes from a 10 ms piece.)
-            let pct = if loose() {
-                if level > TARGET_MS + 100 { 10 } else { 5 }
-            } else if level > keep + 2 * over_ms() {
+            let pct = if level > keep + 2 * OVER_MS {
                 15
-            } else if level > keep + over_ms() {
+            } else if level > keep + OVER_MS {
                 10
             } else {
                 5
@@ -674,8 +639,8 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
         // Not ahead of its time by more than LEAD_MS: the speakers' own buffer (a few hundred
         // ms on Windows) would otherwise take the surplus and hold it out of the queue's sight,
         // a delay that grew with a fast sender (425 ms in a minute at 1 %, 2026-11-30).
-        if pts > now + gst::ClockTime::from_mseconds(lead_ms) {
-            let at = base + pts - gst::ClockTime::from_mseconds(lead_ms);
+        if pts > now + gst::ClockTime::from_mseconds(LEAD_MS) {
+            let at = base + pts - gst::ClockTime::from_mseconds(LEAD_MS);
             let _ = clock.new_single_shot_id(at).wait();
         }
         gst::PadProbeReturn::Ok
@@ -758,9 +723,6 @@ mod tests {
         assert!(lengthen(&d[..40 * 4], 2, 24).is_none(), "too short to add to");
     }
 
-    /// One hold does not raise the wait kept; two do (the longest + 40 ms, at most the cap: the
-    /// second longest let 252 ms holds among 230 ms ones run the queue dry, 2026-12-11; spoiled
-    /// with STREAMER_DEBUG_RESERVE_SECOND); they are forgotten after the window.
     #[test]
     fn reserve_follows_holds() {
         let t = Instant::now();

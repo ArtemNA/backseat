@@ -14,9 +14,6 @@ const DAY_MS: i64 = 24 * 3600 * 1000;
 
 /// The calls under `/chats`; `p` is the path after it.
 pub fn handle(r: &Request, get: bool, post: bool, p: &[&str], rooms: &[(String, String)]) -> Reply {
-    if !chats::enabled() {
-        return Reply::err(404, "the chat is off in this app");
-    }
     match (get, post, p) {
         (true, _, []) => Reply::ok(list(rooms)),
         (true, _, ["messages"]) => messages(r),
@@ -115,10 +112,6 @@ fn send(r: &Request) -> Reply {
         Err(e) => return e,
     };
     let previews = crate::settings().get("chat.previews").and_then(|v| v.as_bool()).unwrap_or(true);
-    // STREAMER_DEBUG_API_CHAT_NO_SEND: answers without sending (the API gate's spoiled run).
-    if std::env::var_os("STREAMER_DEBUG_API_CHAT_NO_SEND").is_some() {
-        return Reply::ok(json!({ "sent": true }));
-    }
     match chats::chat_send(&room, &conv, &text, previews) {
         Ok(()) => Reply::ok(json!({ "sent": true })),
         Err(e) => Reply::err(409, e),

@@ -85,11 +85,6 @@ pub fn route_of(pt: i32) -> Option<Route> {
     }
 }
 
-/// Test only: a stream of a payload type nothing takes is left unlinked, as before the fix.
-fn no_drop_unknown() -> bool {
-    std::env::var_os("STREAMER_DEBUG_LINK_KEEP_UNKNOWN_UNLINKED").is_some()
-}
-
 /// No one connection: behave as 0.3.1 (tests).
 pub fn off() -> bool {
     std::env::var_os("STREAMER_DEBUG_NO_UNIFIED").is_some()
@@ -285,12 +280,6 @@ pub fn is_key_request(ev: &gst::EventRef) -> bool {
     ev.type_() == gst::EventType::CustomUpstream && ev.structure().is_some_and(|s| s.name() == "GstForceKeyUnit")
 }
 
-/// Key frame requests cross between the pipelines (STREAMER_DEBUG_LINK_NO_KEY_BRIDGE: they
-/// do not, the spoiled variant: the host never heard one).
-pub fn key_bridge() -> bool {
-    std::env::var_os("STREAMER_DEBUG_LINK_NO_KEY_BRIDGE").is_none()
-}
-
 /// Pushes a packet from another pipeline into `src`: its caps when they change, never its
 /// segment or times (`push_sample` takes the segment too, and the host's encoders start theirs
 /// at 1000 hours: the connection's video stood after its first packet, 2026-12-02).
@@ -395,11 +384,6 @@ fn group(r: Route) -> u8 {
     }
 }
 
-/// STREAMER_DEBUG_LINK_SSRC_PER_WATCH: each watch its own SSRC, as before (tests).
-fn ssrc_per_watch() -> bool {
-    std::env::var_os("STREAMER_DEBUG_LINK_SSRC_PER_WATCH").is_some()
-}
-
 /// `sample` as packet of `c`'s source (`Continuous`); a new one for the route when `c` is None.
 fn continue_source(c: &mut Option<Continuous>, sample: &gst::Sample) -> Option<gst::Sample> {
     let caps = sample.caps_owned()?;
@@ -452,14 +436,12 @@ impl Peer {
     pub fn send(&self, route: Route, sample: &gst::Sample) -> bool {
         // Not before the connection is up: before its descriptions its pads are not linked
         // inside, and the first packet in stopped our appsrc for good (not-linked): the voice,
-        // which starts with the join, never went (the stream starts on one already up).
-        // STREAMER_DEBUG_LINK_SEND_EARLY: sent at once, as before (tests).
-        static EARLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        // `live` read under the `now` lock: attach sets `live` before `now`, so a send that
-        // holds the old `now` sees the new connection's (not yet live) flag and drops one
-        // packet, never pushes into an unnegotiated connection (review 2026-12-03).
+        // which starts with the join, never went (the stream starts on one already up). `live` read
+        // under the `now` lock: attach sets `live` before `now`, so a send that holds the old `now`
+        // sees the new connection's (not yet live) flag and drops one packet, never pushes into an
+        // unnegotiated connection (review 2026-12-03).
         let now = self.now.lock().unwrap();
-        if !self.live() && !*EARLY.get_or_init(|| std::env::var_os("STREAMER_DEBUG_LINK_SEND_EARLY").is_some()) {
+        if !self.live() {
             return false;
         }
         // Not to someone not proven on this connection (STREAMER_DEBUG_MEDIA_UNPROVEN: as before).
@@ -468,13 +450,9 @@ impl Peer {
         }
         let Some(src) = now.as_ref().and_then(|(_, m)| m.srcs.iter().find(|(r, _)| *r == route).map(|(_, s)| s)) else { return false };
         let i = ROUTES.iter().position(|x| *x == route).unwrap_or(0);
-        let r = if ssrc_per_watch() {
-            push(src, sample)
-        } else {
-            match continue_source(&mut self.continuous.lock().unwrap()[i], sample) {
-                Some(s) => push(src, &s),
-                None => push(src, sample),
-            }
+        let r = match continue_source(&mut self.continuous.lock().unwrap()[i], sample) {
+            Some(s) => push(src, &s),
+            None => push(src, sample),
         };
         if r.is_ok() {
             self.pushed.store(ms(), Ordering::Relaxed);
@@ -556,7 +534,6 @@ impl Peer {
     /// The connection `webrtc` (just made, playing) is the one now.
     pub(crate) fn attach(self: &Arc<Self>, webrtc: &gst::Element, media: &Media, hole: bool, proven: Arc<std::sync::atomic::AtomicBool>) {
         *self.proven.lock().unwrap() = Some(proven);
-        let bridge = key_bridge();
         // Key frame requests (the other side's PLI, which webrtcbin sends up as
         // GstForceKeyUnit) end at our appsrc: on to the sender's pipeline. Without this the
         // host never heard one over the one connection (0 against 136 on its own, 5% loss).
@@ -564,7 +541,7 @@ impl Peer {
             let (me, route) = (Arc::downgrade(self), *route);
             src.static_pad("src").unwrap().add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
                 let Some(ev) = info.event() else { return gst::PadProbeReturn::Ok };
-                if bridge && is_key_request(ev) {
+                if is_key_request(ev) {
                     let to = me.upgrade().and_then(|p| p.senders.lock().unwrap().iter().find(|(r, _)| *r == route).and_then(|(_, w)| w.upgrade()));
                     if let Some(to) = to {
                         to.send_event(ev.clone());
@@ -636,7 +613,7 @@ impl Peer {
                 eprintln!("link: {who} sends payload type {pt}, which is nothing of ours; dropped ({caps})");
                 let sink = gst::ElementFactory::make("fakesink").property("sync", false).property("async", false).build();
                 if let Ok(sink) = sink {
-                    if !no_drop_unknown() && p.add(&sink).is_ok() {
+                    if p.add(&sink).is_ok() {
                         let _ = sink.sync_state_with_parent();
                         let _ = pad.link(&sink.static_pad("sink").unwrap());
                         added.lock().unwrap().insert(pad.name().to_string(), sink);

@@ -209,7 +209,7 @@ struct Filter {
 
 impl Filter {
     fn new() -> Self {
-        Self { strict: local_test().is_some() && std::env::var_os("STREAMER_DEBUG_PUNCH_NO_FILTER").is_none(), sent: Default::default() }
+        Self { strict: local_test().is_some(), sent: Default::default() }
     }
     fn sent(&mut self, to: SocketAddr) {
         if self.strict {

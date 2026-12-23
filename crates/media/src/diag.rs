@@ -36,18 +36,15 @@ pub enum Break {
 }
 
 impl TsStats {
-    /// One buffer: its timestamp and duration (ns), and whether it is flagged as a
-    /// discontinuity. STREAMER_DEBUG_DIAG_BLIND: breaks are not seen (a test's spoiled run).
+    /// One buffer: its timestamp and duration (ns), and whether it is flagged as a discontinuity.
     pub fn feed(&mut self, pts: Option<u64>, dur: Option<u64>, discont: bool) -> Option<Break> {
         self.buffers += 1;
         if discont {
             self.disconts += 1;
         }
         let pts = pts?;
-        static BLIND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let blind = *BLIND.get_or_init(|| std::env::var_os("STREAMER_DEBUG_DIAG_BLIND").is_some());
         let mut out = None;
-        if let (Some(exp), false) = (self.expected, blind) {
+        if let (Some(exp), false) = (self.expected, false) {
             let d = pts as i64 - exp as i64;
             if d > BREAK_NS {
                 let ms = d as f64 / 1e6;
@@ -175,17 +172,6 @@ pub fn watch_sink_margin(sink: &gst::Element, name: &'static str) {
             }
         }
     });
-    // Tests only: STREAMER_DEBUG_SINK_LATE_MS=<ms> holds every 50th buffer that long before the
-    // sink (the spoiled variant: the margin must show late buffers).
-    if let Some(ms) = std::env::var("STREAMER_DEBUG_SINK_LATE_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
-        let n = std::sync::atomic::AtomicU64::new(0);
-        pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-            if n.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 50 == 49 {
-                std::thread::sleep(Duration::from_millis(ms));
-            }
-            gst::PadProbeReturn::Ok
-        });
-    }
     pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
         let lat = latency.load(std::sync::atomic::Ordering::Relaxed);
         let Some(b) = info.buffer() else { return gst::PadProbeReturn::Ok };
@@ -923,8 +909,8 @@ mod tests {
         assert!(max < 1.0, "a new source counted as late: {max} ms");
     }
 
-    /// Continuous 10 ms buffers: no breaks; a 10 ms hole and a 15 ms step back are seen with
-    /// their size. Spoiled: STREAMER_DEBUG_DIAG_BLIND.
+    /// Continuous 10 ms buffers: no breaks; a 10 ms hole and a 15 ms step back are seen with their
+    /// size.
     #[test]
     fn breaks_are_seen() {
         let mut s = TsStats::default();

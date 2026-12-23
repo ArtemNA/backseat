@@ -140,12 +140,7 @@ impl EvenTs {
 
 /// Makes a voice payloader's timestamps even (`EvenTs`), on its way out (its buffers' times
 /// stay the capture's: the delay measured from them is as before).
-/// STREAMER_DEBUG_VOICE_CAPTURE_TS: the capture's as before (the spoiled variant: RED rebuilds
-/// little).
 pub fn voice_timestamps(pay: &gst::Element) {
-    if std::env::var_os("STREAMER_DEBUG_VOICE_CAPTURE_TS").is_some() {
-        return;
-    }
     let Some(pad) = pay.static_pad("src") else { return };
     let even = std::sync::Mutex::new(EvenTs::default());
     let fix = move |b: &mut gst::BufferRef| {

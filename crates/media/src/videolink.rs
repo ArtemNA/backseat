@@ -165,13 +165,6 @@ pub fn write_frame(w: &mut impl Write, f: &Frame) -> std::io::Result<()> {
     head.extend_from_slice(&(f.delta as u32 | (f.discont as u32) << 1).to_le_bytes());
     head.push(0);
     w.write_all(&head)?;
-    // STREAMER_DEBUG_LINK_SLOW: 2 ms between header and data (the spoiled variant of the
-    // link's delay test).
-    static SLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *SLOW.get_or_init(|| std::env::var_os("STREAMER_DEBUG_LINK_SLOW").is_some()) {
-        w.flush()?;
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
     w.write_all(&f.data)?;
     w.flush()
 }

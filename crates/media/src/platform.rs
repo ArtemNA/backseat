@@ -97,8 +97,6 @@ pub fn encodable_codecs() -> Vec<Codec> {
     [Codec::Av1, Codec::H265, Codec::H264]
         .into_iter()
         .filter(|c| working_encoder(*c).is_some())
-        // Tests only: act like a GPU without an AV1 encoder.
-        .filter(|c| !(*c == Codec::Av1 && std::env::var_os("STREAMER_DEBUG_NO_AV1").is_some()))
         .collect()
 }
 
@@ -131,12 +129,9 @@ pub fn encoder_properties(kind: EncoderKind, codec: Codec, kbit: u32, fps: u32, 
         // starves keyframes (26.9 dB for 30 frames after one vs 29.4, worst 24.3) and
         // low-latency fixes that, but live it went 49% over the rate (8.95 Mbit/s for 6), so
         // H.264 stays in ultra-low-latency. The GStreamer element has no buffer-size setting.
-        // STREAMER_DEBUG_AMF_USAGE / _PRESET / _EXTRA override them for A/B runs.
         EncoderKind::Amf => {
-            let usage = std::env::var("STREAMER_DEBUG_AMF_USAGE").unwrap_or_else(|_| if codec == Codec::H265 { "low-latency" } else { "ultra-low-latency" }.into());
-            let preset = std::env::var("STREAMER_DEBUG_AMF_PRESET").ok().or_else(|| (codec == Codec::H265).then(|| "quality".into())).map(|p| format!(" preset={p}")).unwrap_or_default();
-            let extra = std::env::var("STREAMER_DEBUG_AMF_EXTRA").map(|e| format!(" {e}")).unwrap_or_default();
-            format!("usage={usage} rate-control=cbr bitrate={kbit} gop-size={gop}{preset}{extra}")
+            let (usage, preset) = if codec == Codec::H265 { ("low-latency", " preset=quality") } else { ("ultra-low-latency", "") };
+            format!("usage={usage} rate-control=cbr bitrate={kbit} gop-size={gop}{preset}")
         }
         EncoderKind::Qsv => format!("low-latency=true rate-control=cbr bitrate={kbit} gop-size={gop}"),
     }
@@ -493,17 +488,12 @@ mod mmcss_state {
 
 /// Puts the calling thread in Windows' "Pro Audio" class (MMCSS), as voice apps do: the
 /// scheduler runs it ahead of ordinary threads (a game's), so sound is not starved when the
-/// machine is busy. Once per thread until `pro_audio_leave`; logged once per thread with
-/// `what`. Returns true when it was put in the class just now. STREAMER_DEBUG_NO_MMCSS: never
-/// (the comparison).
+/// machine is busy. Once per thread until `pro_audio_leave`; logged once per thread with `what`.
+/// Returns true when it was put in the class just now.
 #[cfg(windows)]
 pub fn pro_audio_thread(what: &str) -> bool {
     use mmcss_state::*;
     if HANDLE.with(|h| h.get()) != 0 || FAILED.with(|f| f.get()) {
-        return false;
-    }
-    if std::env::var_os("STREAMER_DEBUG_NO_MMCSS").is_some() {
-        FAILED.with(|f| f.set(true));
         return false;
     }
     let mut index = 0u32;
@@ -542,11 +532,7 @@ pub fn pro_audio_leave() {
     FAILED.with(|f| f.set(false));
     let h = HANDLE.with(|c| c.replace(0));
     if h != 0 {
-        let r = unsafe { windows::Win32::System::Threading::AvRevertMmThreadCharacteristics(windows::Win32::Foundation::HANDLE(h as *mut std::ffi::c_void)) };
-        // Tests only: STREAMER_DEBUG_MMCSS_LEAVE_LOG says each thread taken out of the class.
-        if std::env::var_os("STREAMER_DEBUG_MMCSS_LEAVE_LOG").is_some() {
-            eprintln!("mmcss: {:?} left Pro Audio ({r:?})", std::thread::current().id());
-        }
+        let _ = unsafe { windows::Win32::System::Threading::AvRevertMmThreadCharacteristics(windows::Win32::Foundation::HANDLE(h as *mut std::ffi::c_void)) };
     }
 }
 
@@ -619,7 +605,6 @@ pub fn cpu_times() -> Option<(u64, u64, u64)> {
 pub fn cpu_times() -> Option<(u64, u64, u64)> {
     None
 }
-
 
 /// A connected Wi-Fi link's state, for the log: band by channel, standard, signal quality and
 /// link rates; no network name or address. None without a connected Wi-Fi adapter. wlanapi.dll

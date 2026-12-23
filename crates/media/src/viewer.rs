@@ -238,20 +238,10 @@ impl Viewer {
         let lag = Arc::new(crate::catchup::LagWatch::default());
         let ask: Arc<dyn Fn(std::time::Duration) + Send + Sync> = {
             let link = link.clone();
-            // Spoiled control for the catch-up gate: measure, never ask.
-            let off = std::env::var_os("STREAMER_DEBUG_NO_CATCHUP").is_some();
-            let log = std::env::var_os("STREAMER_DEBUG_CATCHUP").is_some();
-            let t0 = Instant::now();
             Arc::new(move |d| {
-                if log {
-                    eprintln!("catchup {:>8.3} s: ask, lag {} ms", t0.elapsed().as_secs_f64(), d.as_millis());
-                } else {
-                    // Always: a picture pause the user sees is ours when this comes with it.
-                    eprintln!("viewer: catch-up: asked the streamer to pause my video, lag {} ms", d.as_millis());
-                }
-                if !off {
-                    link.send(crate::catchup::MSG, &d.as_millis().to_string());
-                }
+                // Always: a picture pause the user sees is ours when this comes with it.
+                eprintln!("viewer: catch-up: asked the streamer to pause my video, lag {} ms", d.as_millis());
+                link.send(crate::catchup::MSG, &d.as_millis().to_string());
             })
         };
         {
@@ -937,37 +927,6 @@ struct LinkIn {
     video_jbs: Arc<Mutex<Vec<gst::Element>>>,
 }
 
-/// Tests (STREAMER_DEBUG_SOUND_GAPS): logs each gap of 80 ms or more between buffers on `pad`,
-/// with the time since the process started and the RTP sequence numbers around it.
-fn gap_probe(pad: &gst::Pad, label: &'static str) {
-    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    let t0 = *T0.get_or_init(Instant::now);
-    let last = Mutex::new(None::<(Instant, Option<u16>)>);
-    pad.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
-        if let Some(ev) = info.event() {
-            if ev.structure().is_some_and(|s| s.name() == "GstRTPPacketLost") {
-                eprintln!("sound gaps: {label}: at {} ms a packet lost: {:?}", t0.elapsed().as_millis(), ev.structure().map(|s| s.to_string()));
-            }
-            return gst::PadProbeReturn::Ok;
-        }
-        let Some(b) = info.buffer() else { return gst::PadProbeReturn::Ok };
-        let seq = gst_rtp::RTPBuffer::from_buffer_readable(b).ok().map(|r| r.seq());
-        let now = Instant::now();
-        if let Some((t, s)) = last.lock().unwrap().replace((now, seq)) {
-            let gap = now.duration_since(t).as_millis();
-            if gap >= 80 {
-                eprintln!("sound gaps: {label}: at {} ms nothing for {gap} ms (seq {s:?} then {seq:?})", t0.elapsed().as_millis());
-            }
-        }
-        gst::PadProbeReturn::Ok
-    });
-}
-
-/// STREAMER_DEBUG_LINK_SOUND_BY_ARRIVAL: the stream sound timed by arrival, as before (tests).
-fn sound_by_arrival() -> bool {
-    std::env::var_os("STREAMER_DEBUG_LINK_SOUND_BY_ARRIVAL").is_some()
-}
-
 impl LinkIn {
     fn release(&self) {
         for (pad, id) in self.probes.lock().unwrap().drain(..) {
@@ -987,10 +946,6 @@ impl crate::link::Receiver for LinkIn {
         // sound: nothing resends it (no RTX for it in the description; RED rebuilds a lost
         // packet), so a request would only be waited for.
         jb.set_property("do-retransmission", route == crate::link::Route::Video);
-        if route == crate::link::Route::Sound && std::env::var_os("STREAMER_DEBUG_SOUND_GAPS").is_some() {
-            gap_probe(&jb.static_pad("sink").unwrap(), "jitter buffer in");
-            gap_probe(&jb.static_pad("src").unwrap(), "jitter buffer out");
-        }
         if let Some(p) = (self.adopt)(jb) {
             self.probes.lock().unwrap().push(p);
         }
@@ -1002,13 +957,9 @@ impl crate::link::Receiver for LinkIn {
         // with it: the queue before the speakers ran dry and ~400 ms were cut after (a friend's
         // stream, 2026-12-11; with "none" the sound stopped only as long as the holds).
         // STREAMER_DEBUG_LINK_SOUND_SLAVE: "slave" as before (the spoiled variant).
-        // STREAMER_DEBUG_SOUND_JB_PROPS: other settings for it (experiments).
         if route == crate::link::Route::Sound {
             if std::env::var_os("STREAMER_DEBUG_LINK_SOUND_SLAVE").is_none() {
                 jb.set_property_from_str("mode", "none");
-            }
-            if let Ok(props) = std::env::var("STREAMER_DEBUG_SOUND_JB_PROPS") {
-                apply_props(jb.upcast_ref(), &props);
             }
         }
         if route == crate::link::Route::Video {
@@ -1066,10 +1017,10 @@ impl crate::link::Receiver for LinkIn {
                 // which asks the sender (PLI); here they would end at the appsrc.
                 // The stream's sink now (`backs`): a link made anew has another.
                 self.backs.lock().unwrap().insert(route, back.downgrade());
-                let (backs, bridge) = (self.backs.clone(), crate::link::key_bridge());
+                let backs = self.backs.clone();
                 src.static_pad("src").unwrap().add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
                     let Some(ev) = info.event() else { return gst::PadProbeReturn::Ok };
-                    if bridge && crate::link::is_key_request(ev) {
+                    if crate::link::is_key_request(ev) {
                         let to = backs.lock().unwrap().get(&route).and_then(|w| w.upgrade());
                         if let Some(to) = to {
                             to.send_event(ev.clone());
@@ -1077,9 +1028,6 @@ impl crate::link::Receiver for LinkIn {
                     }
                     gst::PadProbeReturn::Ok
                 });
-                if route == crate::link::Route::Sound && std::env::var_os("STREAMER_DEBUG_SOUND_GAPS").is_some() {
-                    gap_probe(&src.static_pad("src").unwrap(), "into the viewer");
-                }
                 (self.pad_added)(&src.static_pad("src").unwrap(), Some(caps));
                 // Playing whatever the pipeline is in: the branch just added waits in PAUSED for
                 // its first buffer, which a live source in PAUSED never gives (synced to the
@@ -1091,7 +1039,7 @@ impl crate::link::Receiver for LinkIn {
         };
         let rtp_ts = sample.buffer().and_then(|b| gst_rtp::RTPBuffer::from_buffer_readable(b).ok().map(|r| r.timestamp()));
         let pts = match (rtp_ts, src.current_running_time()) {
-            (Some(ts), Some(now)) if route == crate::link::Route::Sound && !sound_by_arrival() => {
+            (Some(ts), Some(now)) if route == crate::link::Route::Sound => {
                 let rate = sample.caps().and_then(|c| c.structure(0).and_then(|s| s.get::<i32>("clock-rate").ok())).unwrap_or(48000);
                 Some(self.smooth.lock().unwrap().entry(stream).or_default().pts(ts, rate, now))
             }
@@ -1289,14 +1237,10 @@ fn add_remote_video(
     }
     depay.set_property("request-keyframe", true);
     // Frames go to the video process straight from the depayloader; its own parser runs
-    // there. A parser here held each frame until the next one began (one frame, 16.7 ms at
-    // 60 fps: 34.3 ms from capture to sent against 17.5 ms out of the depayloader,
-    // 2026-11-22). STREAMER_DEBUG_VP_PARSE_HERE: the parser here (the spoiled variant).
+    // there. A parser here held each frame until the next one began (one frame, 16.7 ms at 60 fps:
+    // 34.3 ms from capture to sent against 17.5 ms out of the depayloader, 2026-11-22).
     let sink = gst_app::AppSink::builder().sync(false).max_buffers(30).drop(false).build();
     let mut chain = vec![depay.clone()];
-    if std::env::var_os("STREAMER_DEBUG_VP_PARSE_HERE").is_some() {
-        chain.push(make(&format!("{}parse", codec.short()))?);
-    }
     chain.push(sink.clone().upcast());
     link_branch(pipeline, pad, &chain)?;
     let by_pts = measure_in(&depay, 90_000, clock, started, Some(stats.video_before_decoder.clone()));
@@ -1313,7 +1257,6 @@ fn add_remote_video(
     // Test switches, read once (not per frame).
     let pause = std::env::var("STREAMER_DEBUG_VP_PAUSE").ok().and_then(|v| { let p: Vec<f64> = v.split_whitespace().filter_map(|x| x.parse().ok()).collect(); (p.len() == 2).then(|| (p[0], p[1])) });
     let drop_keys = std::env::var("STREAMER_DEBUG_VP_DROP_KEYS_SECS").ok().and_then(|v| v.parse::<u64>().ok());
-    let (dbg_timing, dbg_delta, av1_by_flag) = (std::env::var_os("STREAMER_DEBUG_VP_TIMING").is_some(), std::env::var_os("STREAMER_DEBUG_VP_DELTA").is_some(), std::env::var_os("STREAMER_DEBUG_VP_AV1_FLAGS").is_some());
     let caps_sent = Mutex::new(String::new());
     let delay = VideoDelay::new(Arc::downgrade(remote), video_wait, stats);
     sink.set_callbacks(
@@ -1332,19 +1275,6 @@ fn add_remote_video(
                 let pts = b.pts().map(|p| p.nseconds());
                 let sent_host = pts.and_then(|p| by_pts.lock().unwrap().iter().rev().find(|(k, _)| *k == p).map(|(_, v)| *v));
                 let host_minus_qpc = clock.host_now().map(|h| h as i64 - crate::videolink::qpc_ns() as i64);
-                // STREAMER_DEBUG_VP_TIMING: capture to sent to the video process, each 2 s.
-                if dbg_timing {
-                    static ACC: Mutex<Vec<f64>> = Mutex::new(Vec::new());
-                    if let (Some(s), Some(h)) = (sent_host, clock.host_now()) {
-                        let mut a = ACC.lock().unwrap();
-                        a.push(h.saturating_sub(s) as f64 / 1e6);
-                        if a.len() >= 120 {
-                            a.sort_by(|x, y| x.partial_cmp(y).unwrap());
-                            eprintln!("video timing: capture to sent median {:.2} ms", a[a.len() / 2]);
-                            a.clear();
-                        }
-                    }
-                }
                 let data = b.map_readable().map(|m| m.to_vec()).unwrap_or_default();
                 // Tests only: STREAMER_DEBUG_VP_DROP_KEYS_SECS=N loses every keyframe for the first N s
                 // of the watch, as a bad network can.
@@ -1362,29 +1292,13 @@ fn add_remote_video(
                         return Ok(gst::FlowSuccess::Ok);
                     }
                 }
-                // STREAMER_DEBUG_VP_DELTA: each 120 frames, how many the depayloader marked
-                // as not keyframes, and the sizes of those it did not (keyframes are big).
-                if dbg_delta {
-                    static ACC: Mutex<(u32, Vec<usize>)> = Mutex::new((0, Vec::new()));
-                    let mut a = ACC.lock().unwrap();
-                    let d = if is_av1 { !crate::videolink::av1_has_sequence_header(&data) } else { b.flags().contains(gst::BufferFlags::DELTA_UNIT) };
-                    if d {
-                        a.0 += 1;
-                    } else {
-                        a.1.push(data.len());
-                    }
-                    if a.0 as usize + a.1.len() >= 120 {
-                        eprintln!("video delta: {} marked delta, {} not, their sizes {:?}", a.0, a.1.len(), a.1);
-                        *a = (0, Vec::new());
-                    }
-                }
                 delay.push(&remote, crate::videolink::Frame {
                     pts,
                     dts: b.dts().map(|p| p.nseconds()),
                     duration: b.duration().map(|p| p.nseconds()),
-                    // rtpav1depay marks nothing as delta: AV1 keyframes are told by their
-                    // sequence header. STREAMER_DEBUG_VP_AV1_FLAGS: by the flag (the spoiled variant).
-                    delta: if is_av1 && !av1_by_flag { !crate::videolink::av1_has_sequence_header(&data) } else { b.flags().contains(gst::BufferFlags::DELTA_UNIT) },
+                    // rtpav1depay marks nothing as delta: AV1 keyframes are told by their sequence
+                    // header.
+                    delta: if is_av1 { !crate::videolink::av1_has_sequence_header(&data) } else { b.flags().contains(gst::BufferFlags::DELTA_UNIT) },
                     discont: b.flags().contains(gst::BufferFlags::DISCONT),
                     sent_host,
                     host_minus_qpc,
@@ -1695,25 +1609,22 @@ pub const MAX_VOLUME: f32 = 2.0;
 
 /// The stream's volume element with float samples before it and a limiter after it: over
 /// 100 % (up to 200 %, 2026-12-08) the louder parts are bent down softly instead of clipped.
-/// STREAMER_DEBUG_NO_LIMITER: none (the spoiled variant: what is over full scale is cut off).
 fn float_volume(volume: gst::Element) -> Result<Vec<gst::Element>, String> {
     let f32caps = make("capsfilter")?;
     f32caps.set_property("caps", gst::Caps::builder("audio/x-raw").field("format", "F32LE").build());
-    if std::env::var_os("STREAMER_DEBUG_NO_LIMITER").is_none() {
-        volume.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, |_, info| {
-            if let Some(gst::PadProbeData::Buffer(b)) = &mut info.data {
-                let over = b.map_readable().is_ok_and(|m| m.as_slice().as_chunks::<4>().0.iter().any(|c| f32::from_le_bytes(*c).abs() > LIMIT_KNEE));
-                if over {
-                    if let Ok(mut m) = b.make_mut().map_writable() {
-                        for c in m.as_mut_slice().as_chunks_mut::<4>().0 {
-                            *c = soft_limit(f32::from_le_bytes(*c)).to_le_bytes();
-                        }
+    volume.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, |_, info| {
+        if let Some(gst::PadProbeData::Buffer(b)) = &mut info.data {
+            let over = b.map_readable().is_ok_and(|m| m.as_slice().as_chunks::<4>().0.iter().any(|c| f32::from_le_bytes(*c).abs() > LIMIT_KNEE));
+            if over {
+                if let Ok(mut m) = b.make_mut().map_writable() {
+                    for c in m.as_mut_slice().as_chunks_mut::<4>().0 {
+                        *c = soft_limit(f32::from_le_bytes(*c)).to_le_bytes();
                     }
                 }
             }
-            gst::PadProbeReturn::Ok
-        });
-    }
+        }
+        gst::PadProbeReturn::Ok
+    });
     Ok(vec![make("audioconvert")?, f32caps, volume])
 }
 
@@ -1755,20 +1666,18 @@ fn add_audio(
     // Muted, the volume element marks its zeroed buffers as gaps; the speakers then took them
     // faster than their time, the wait before them ran dry and cut ~85 % of the sound
     // (2026-12-05), and after unmuting the sound came ~60 ms late for seconds. Plain silence
-    // instead. STREAMER_DEBUG_STREAM_MUTE_GAP: gaps, as before.
-    if std::env::var_os("STREAMER_DEBUG_STREAM_MUTE_GAP").is_none() {
-        // Only the volume's own zeroed buffers (muted or at 0); a gap from upstream passes as one.
-        let vw = volume.downgrade();
-        volume.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-            if let Some(gst::PadProbeData::Buffer(b)) = &mut info.data {
-                let silenced = || vw.upgrade().is_some_and(|v| v.property::<bool>("mute") || v.property::<f64>("volume") == 0.0);
-                if b.flags().contains(gst::BufferFlags::GAP) && silenced() {
-                    b.make_mut().unset_flags(gst::BufferFlags::GAP);
-                }
+    // instead. Only the volume's own zeroed buffers (muted or at 0); a gap from upstream passes as
+    // one.
+    let vw = volume.downgrade();
+    volume.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        if let Some(gst::PadProbeData::Buffer(b)) = &mut info.data {
+            let silenced = || vw.upgrade().is_some_and(|v| v.property::<bool>("mute") || v.property::<f64>("volume") == 0.0);
+            if b.flags().contains(gst::BufferFlags::GAP) && silenced() {
+                b.make_mut().unset_flags(gst::BufferFlags::GAP);
             }
-            gst::PadProbeReturn::Ok
-        });
-    }
+        }
+        gst::PadProbeReturn::Ok
+    });
     // The stream's sound threads in Windows' Pro Audio class, as the voice's: the jitter
     // buffer's (it pushes into the depayloader) with the decoder, and what waits before the
     // speakers. Not the video's: its work is heavy and must not get ahead of a game.
@@ -1783,7 +1692,7 @@ fn add_audio(
     // The device's default period, not its shortest (`playback::low_latency`: a 2 ms period on a
     // listener's device cost ~2 ms of every 10 ms).
     if sink.has_property("low-latency") {
-        sink.set_property("low-latency", crate::playback::low_latency());
+        sink.set_property("low-latency", false);
     }
     // Tests only: STREAMER_DEBUG_SINK_SESSION_MUTE mutes the device session, not the samples:
     // the sink still times and aligns every buffer as when heard (a muted volume element sends
@@ -2266,8 +2175,7 @@ mod volume_tests {
     use gst::prelude::*;
 
     /// A sine at 0.6 of full scale through the stream's volume at 100 % and at 200 %: at 200 %
-    /// it is louder, and no sample goes past full scale (the limiter). Spoiled:
-    /// STREAMER_DEBUG_NO_LIMITER (then 200 % reaches 1.2).
+    /// it is louder, and no sample goes past full scale (the limiter).
     fn peak_and_rms(volume: f64) -> (f32, f32) {
         crate::init();
         let p = gst::Pipeline::new();

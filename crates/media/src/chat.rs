@@ -134,27 +134,13 @@ const STOP_WAIT: Duration = Duration::from_secs(3);
 /// stop for good in PAUSED->READY while data goes on the link (KNOWLEDGE/one-connection.md;
 /// 0.3.1 too): the link made anew, the room left, the test break must not stop with it. A
 /// pipeline that did not stop in time is left to its own thread.
-/// STREAMER_DEBUG_LINK_STOP_BLOCKING: waited for as long as it takes (the spoiled variant, tests).
 fn stop_pipeline(p: &gst::Pipeline) {
     stop_pipelines(std::slice::from_ref(p));
 }
 
 /// `stop_pipeline` for several at once: all stop side by side, waited for at most STOP_WAIT
 /// in all (one after another, leaving a room with N members waited up to N x 3 s).
-/// STREAMER_DEBUG_LINK_STOP_SERIAL: one after another, as before (the spoiled variant).
 fn stop_pipelines(ps: &[gst::Pipeline]) {
-    if std::env::var_os("STREAMER_DEBUG_LINK_STOP_BLOCKING").is_some() {
-        for p in ps {
-            let _ = p.set_state(gst::State::Null);
-        }
-        return;
-    }
-    if ps.len() > 1 && std::env::var_os("STREAMER_DEBUG_LINK_STOP_SERIAL").is_some() {
-        for p in ps {
-            stop_pipeline(p);
-        }
-        return;
-    }
     let (tx, rx) = std::sync::mpsc::channel();
     let mut waiting = std::collections::BTreeSet::new();
     for (i, p) in ps.iter().enumerate() {
@@ -187,9 +173,8 @@ fn stop_pipelines(ps: &[gst::Pipeline]) {
 /// Chat holes punched in this process (all rooms), with when: punching is costly for the
 /// routers on the way (256 sockets on one side, up to 3000 probes from the other), and every
 /// room shared with a person has a chat link of its own. A link that broke on a lossy network
-/// punched again each time, once per room (2026-12-01). At most one chat punch a minute here;
-/// the voice and the stream punch as before. STREAMER_DEBUG_CHAT_PUNCH_ANY: no such limit
-/// (the spoiled variant).
+/// punched again each time, once per room (2026-12-01). At most one chat punch a minute here; the
+/// voice and the stream punch as before.
 static CHAT_PUNCHED: Mutex<Option<Instant>> = Mutex::new(None);
 const CHAT_PUNCH_EVERY: Duration = Duration::from_secs(60);
 
@@ -407,11 +392,7 @@ impl ChatLinks {
     /// of both DTLS certificates the link really uses, in order. Someone passing a proof on from
     /// another link (a member in between, or a server holding the DTLS) has other ones there.
     /// None: DTLS not up yet, or their certificate not the one they named (`ice::dtls_ok`).
-    /// STREAMER_DEBUG_NO_LINK_BINDING: none, as before.
     pub fn binding(&self, id: PeerId) -> Option<String> {
-        if std::env::var_os("STREAMER_DEBUG_NO_LINK_BINDING").is_some() {
-            return None;
-        }
         // As checked once the link came up (`ice::check_dtls`, on its own thread), never read
         // from webrtcbin here; the chat's frames wait for it on their own thread (`attach`).
         self.links.lock().unwrap().get(&id).and_then(|l| l.bind.lock().unwrap().clone())
@@ -618,9 +599,6 @@ impl ChatLinks {
     /// messages that waited.
     fn decide_late(&self) {
         // Tests only (the O5 gate's spoil): an older version is never taken as one.
-        if std::env::var_os("STREAMER_DEBUG_NO_LEGACY").is_some() {
-            return;
-        }
         let late: Vec<(PeerId, Vec<(String, String)>, bool)> = {
             let mut kinds = self.kinds.lock().unwrap();
             let ids: Vec<PeerId> = kinds.iter().filter(|(_, k)| matches!(k, Kind::Unknown { since, .. } if since.elapsed() >= crate::link::DECIDE_AFTER)).map(|(id, _)| *id).collect();
@@ -981,20 +959,7 @@ impl ChatLinks {
 
     /// Makes the link with `id` out of the `links` lock (marked in `making` meanwhile: a second
     /// `add` for them waits for this one and makes none), then puts it in.
-    /// STREAMER_DEBUG_CHAT_ADD_UNDER_LOCK: made under the lock, as before (the spoiled variant).
     fn add(&self, id: PeerId) -> Result<(), String> {
-        if std::env::var_os("STREAMER_DEBUG_CHAT_ADD_UNDER_LOCK").is_some() {
-            let mut links = self.links.lock().unwrap();
-            if self.stopped.load(Ordering::SeqCst) || links.contains_key(&id) {
-                return Ok(());
-            }
-            let (link, early) = self.build(id)?;
-            let w = link.webrtc.clone();
-            links.insert(id, link);
-            drop(links);
-            self.made_now(id, w, early);
-            return Ok(());
-        }
         {
             let links = self.links.lock().unwrap();
             if self.stopped.load(Ordering::SeqCst) || links.contains_key(&id) {
@@ -1194,11 +1159,6 @@ impl ChatLinks {
                 w.emit_by_name::<()>("set-local-description", &[&offer, &None::<gst::Promise>]);
                 let text = offer.sdp().as_text().unwrap_or_default();
                 eprintln!("link: offer to {id}: {}", crate::link::mlines(&text));
-                if std::env::var_os("STREAMER_DEBUG_LINK_SDP").is_some() {
-                    for l in text.lines().filter(|l| l.starts_with("m=") || l.starts_with("a=rtpmap") || l.starts_with("a=fmtp")) {
-                        eprintln!("link sdp: {l}");
-                    }
-                }
                 out.send("offer", &crate::ice::sdp_out(text));
             });
             webrtc.emit_by_name::<()>("create-offer", &[&None::<gst::Structure>, &promise]);
@@ -1350,11 +1310,10 @@ impl ChatLinks {
                 // One chat punch a minute in the whole process (see CHAT_PUNCHED).
                 // The one-a-minute rule is for background links; one lately open punches now
                 // (and counts as the minute's punch).
+                drop(c);
                 if recent {
                     *CHAT_PUNCHED.lock().unwrap() = Some(Instant::now());
-                    drop(c);
-                } else if std::env::var_os("STREAMER_DEBUG_CHAT_PUNCH_ANY").is_none() {
-                    drop(c);
+                } else {
                     loop {
                         let w = chat_punch_wait(Instant::now(), &mut CHAT_PUNCHED.lock().unwrap(), CHAT_PUNCH_EVERY);
                         if w.is_zero() {
@@ -1367,8 +1326,6 @@ impl ChatLinks {
                             return;
                         }
                     }
-                } else {
-                    drop(c);
                 }
                 let Some(c) = me.upgrade() else { return };
                 let puncher = c.puncher.clone();
@@ -1549,10 +1506,9 @@ impl ChatLinks {
     /// never, the old waits; the spoiled variant). Only the one connection: the old link with
     /// an older version carries chat alone (its voice and stream have their own connections),
     /// so it keeps 0.3.1's waits, no try after try for 300 s (user's decision 2026-12-03).
-    /// STREAMER_DEBUG_LINK_RETRY_LEGACY_FAST: the old link too (the spoiled variant, tests).
     fn recently_up(&self, id: PeerId) -> bool {
         std::env::var_os("STREAMER_DEBUG_LINK_RETRY_BACKOFF").is_none()
-            && (self.unified(id) || std::env::var_os("STREAMER_DEBUG_LINK_RETRY_LEGACY_FAST").is_some())
+            && self.unified(id)
             && self.last_up.lock().unwrap().get(&id).is_some_and(|t| t.elapsed() < RECENT_UP)
     }
 

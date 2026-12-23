@@ -1,11 +1,9 @@
 //! The room chat in the app: one chat engine per room (over that session's chat links), all
 //! writing to one store, what is unread, and link previews (made here, by the sender: the
 //! others never fetch from the site). The UI reads it through the `chat_*` functions and
-//! redraws when `chat_gen` changes.
-//!
-//! Where: %LOCALAPPDATA%\Backseat\chat.db and chat.key (this install's key), or the folder in
-//! STREAMER_CHAT_DIR (tests: each app its own); a test run without it uses its state file's
-//! folder (`state_file`), never the real one. STREAMER_NO_CHAT: no chat at all.
+//! redraws when `chat_gen` changes. Where: %LOCALAPPDATA%\Backseat\chat.db and chat.key (this
+//! install's key), or the folder in STREAMER_CHAT_DIR (tests: each app its own); a test run without
+//! it uses its state file's folder (`state_file`), never the real one.
 
 use chat::{Embed, Engine, Event, Identity};
 use media::session::Session;
@@ -112,10 +110,6 @@ fn identity() -> Option<&'static Identity> {
     .as_ref()
 }
 
-pub fn enabled() -> bool {
-    std::env::var_os("STREAMER_NO_CHAT").is_none()
-}
-
 /// This install's chat key (hex), if there is one.
 pub fn my_key() -> Option<String> {
     identity().map(|i| i.public())
@@ -123,9 +117,6 @@ pub fn my_key() -> Option<String> {
 
 /// Starts the chat of a room session (its links and an engine on them), as `name`.
 pub fn attach(s: &Arc<Session>, name: &str) {
-    if !enabled() {
-        return;
-    }
     let (Some(id), Some(dir)) = (identity(), dir()) else { return };
     let store = match chat::SqliteStore::open(&dir.join("chat.db")) {
         Ok(s) => s,
@@ -168,12 +159,11 @@ pub fn attach(s: &Arc<Session>, name: &str) {
                         // made anew meanwhile proved nothing: round 11 of the review). None
                         // (not a link's frame): nothing goes.
                         let on = media::chat::current_link();
-                        // The name the room shows for it (the server's) reads as the one it
-                        // proved itself with: else a server could show anyone as "Bob" (round 7
-                        // of the review). STREAMER_DEBUG_NAME_KEY_ANY: not checked (spoiled).
-                        // (Not on a direct connection: its other side is named by its invite.)
-                        // A link from an id the room does not list yet waits for it (3 s at most;
-                        // not listed then: held, as another name: round 9 of the review).
+                        // The name the room shows for it (the server's) reads as the one it proved
+                        // itself with: else a server could show anyone as "Bob" (round 7 of the
+                        // review). (Not on a direct connection: its other side is named by its
+                        // invite.) A link from an id the room does not list yet waits for it (3 s
+                        // at most; not listed then: held, as another name: round 9 of the review).
                         let listed = || session.upgrade().and_then(|s| s.peers().into_iter().find(|x| x.id == *peer)).map(|x| chat::files::shown_name(&x.name).chars().take(protocol::MAX_NAME_LEN).collect::<String>());
                         let shown = if direct {
                             None
@@ -189,7 +179,7 @@ pub fn attach(s: &Arc<Session>, name: &str) {
                             }
                         };
                         let unlisted = !direct && shown.is_none();
-                        let other = if unlisted { Some("?".to_string()) } else { shown.filter(|n| chat::files::name_key(n) != chat::files::name_key(name) && std::env::var_os("STREAMER_DEBUG_NAME_KEY_ANY").is_none()) };
+                        let other = if unlisted { Some("?".to_string()) } else { shown.filter(|n| chat::files::name_key(n) != chat::files::name_key(name)) };
                         if *trusted && other.is_none() {
                             // A 0.4 one's media as before only now: proven here, its name holds.
                             // Still listed (it may have left during the wait: its id is someone
@@ -314,12 +304,8 @@ fn start_ticker() {
 }
 
 /// A file that comes by itself as a picture: by its name, not the type its sender wrote.
-fn auto_picture(f: &chat::FileRef, by_mime: bool) -> bool {
-    if by_mime {
-        f.mime.starts_with("image/")
-    } else {
-        chat::files::mime_of(&chat::files::safe_name(&f.name)).starts_with("image/")
-    }
+fn auto_picture(f: &chat::FileRef) -> bool {
+    chat::files::mime_of(&chat::files::safe_name(&f.name)).starts_with("image/")
 }
 
 /// Pictures to fetch by themselves, asked for on one thread (a thread per message, review
@@ -335,8 +321,8 @@ fn auto_download(engine: Weak<Engine>, file_id: String, author: String) {
             for (w, id, author) in rx {
                 let Some(e) = w.upgrade() else { continue };
                 // Only the author's own file: an id first said by someone else is theirs, never
-                // this message's (round 2 of the 0.5 review). STREAMER_DEBUG_FOREIGN_FILE_OK: any.
-                if e.file_owner(&id).as_deref() != Some(author.as_str()) && std::env::var_os("STREAMER_DEBUG_FOREIGN_FILE_OK").is_none() {
+                // this message's (round 2 of the 0.5 review).
+                if e.file_owner(&id).as_deref() != Some(author.as_str()) {
                     eprintln!("chat: a picture's id is another member's file; not downloaded");
                     continue;
                 }
@@ -428,8 +414,7 @@ pub fn in_between(key: &str) -> bool {
 }
 
 fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event) {
-    // STREAMER_DEBUG_FILE_GEN_ALL: a file's progress rereads everything (the spoiled variant).
-    let progress = matches!(e, Event::Upload { .. } | Event::File { .. }) && std::env::var_os("STREAMER_DEBUG_FILE_GEN_ALL").is_none();
+    let progress = matches!(e, Event::Upload { .. } | Event::File { .. });
     let mut direct_step = None;
     // Whether files from its author may come by themselves here (0.5: only once allowed, for
     // the person or the room; a "no" anywhere stops them). Looked up before the chat's lock:
@@ -453,13 +438,11 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
             // 0.5; before: always), shown in the chat. A picture
             // by its name's extension, never by the type the sender wrote: "setup.exe" said to
             // be image/png came to the Downloads folder with no click (review 2026-12-02).
-            // STREAMER_DEBUG_CHAT_AUTO_BY_MIME: by the sender's type (the spoiled variant).
-            let by_mime = std::env::var_os("STREAMER_DEBUG_CHAT_AUTO_BY_MIME").is_some();
             let auto: Vec<String> = msg
                 .files
                 .iter()
                 .filter(|f| auto_allowed && std::env::var_os("STREAMER_DEBUG_CHAT_NO_AUTO").is_none() && msg.author != my && f.size <= chat::files::AUTO_IMAGE)
-                .filter(|f| auto_picture(f, by_mime))
+                .filter(|f| auto_picture(f))
                 .map(|f| f.file_id.clone())
                 .collect();
             for id in auto {
@@ -597,9 +580,6 @@ pub fn animation_ok(path: &std::path::Path, w: u32, h: u32) -> Option<bool> {
 fn animation_decodes(path: &std::path::Path, w: u32, h: u32) -> bool {
     use image::AnimationDecoder as _;
     const BUDGET: u64 = 256 << 20;
-    if std::env::var_os("STREAMER_DEBUG_ANIMATION_ANY").is_some() {
-        return true;
-    }
     if !chat::files::animation_frames(path).is_some_and(|n| n.saturating_mul(w as u64 * h as u64 * 4) <= BUDGET) {
         return false;
     }
@@ -804,11 +784,7 @@ pub struct DmItem {
 /// Names for the other person of private chats not yet named in this run, from their last kept
 /// message there: names were learnt only from messages and members coming, so after a restart a
 /// chat with someone offline showed their key (2026-12-06). Once per person (then in `names`).
-/// STREAMER_DEBUG_CHAT_NO_KEPT_NAMES: as before (the spoiled variant).
 fn name_from_history(e: &Engine, convs: &[String], me: &str) {
-    if std::env::var_os("STREAMER_DEBUG_CHAT_NO_KEPT_NAMES").is_some() {
-        return;
-    }
     let missing: Vec<(String, String)> = {
         let st = state().lock().unwrap();
         convs
@@ -1002,14 +978,11 @@ pub fn file_caps(live_up_mbit: Option<f64>, watching: bool, voice: bool, upload_
     if full {
         return (0, 0);
     }
-    // STREAMER_DEBUG_OLD_FILE_CAPS: watching does not hold uploads, 1 MB/s with no limit set
-    // (0.3.0-beta.1, the spoiled variant).
-    let old = std::env::var_os("STREAMER_DEBUG_OLD_FILE_CAPS").is_some();
-    let up = if live_up_mbit.is_some() || voice || (watching && !old) {
+    let up = if live_up_mbit.is_some() || voice || (watching) {
         if upload_limit_mbit > 0.0 {
             let spare = (upload_limit_mbit - live_up_mbit.unwrap_or(0.0) - 0.1).max(0.0);
             ((spare * 125_000.0 * 0.25) as u64).max(256 * 1024)
-        } else if old || live_up_mbit.is_some() {
+        } else if live_up_mbit.is_some() {
             MB
         } else {
             2 * MB
@@ -1067,13 +1040,11 @@ mod auto_tests {
     #[test]
     fn pictures_come_by_their_name() {
         let f = |name: &str, mime: &str| chat::FileRef { file_id: "0".repeat(32), sha256: String::new(), name: name.into(), size: 10, mime: mime.into(), owner: String::new(), thumb: None };
-        assert!(auto_picture(&f("cat.PNG", "image/png"), false));
-        assert!(auto_picture(&f("cat.jpg", "application/octet-stream"), false));
+        assert!(auto_picture(&f("cat.PNG", "image/png")));
+        assert!(auto_picture(&f("cat.jpg", "application/octet-stream")));
         // Said to be a picture, named a program: never by itself.
-        assert!(!auto_picture(&f("setup.exe", "image/png"), false));
-        assert!(!auto_picture(&f("x.png.exe", "image/png"), false));
-        // The spoiled variant takes the sender's word.
-        assert!(auto_picture(&f("setup.exe", "image/png"), true));
+        assert!(!auto_picture(&f("setup.exe", "image/png")));
+        assert!(!auto_picture(&f("x.png.exe", "image/png")));
     }
 }
 

@@ -33,17 +33,14 @@ fn no_caps() -> bool {
 }
 
 /// Files up to this size go at full speed, limits or not (user's call 2026-12-05: "small ones
-/// without a limit"; held to 512 KB/s, a screenshot took seconds): the receiver asks for no
-/// limit, and the sender sends it past its own limit while the burst budget lasts
-/// (`BURST_BUDGET`). STREAMER_DEBUG_FILES_SMALL_CAPPED: small files are held too (the spoiled
-/// variant).
+/// without a limit"; held to 512 KB/s, a screenshot took seconds): the receiver asks for no limit,
+/// and the sender sends it past its own limit while the burst budget lasts (`BURST_BUDGET`).
 pub const FULL_SPEED_UP_TO: u64 = 8 * 1024 * 1024;
 
 /// What all our small-file uploads together may send past our limit in `BURST_WINDOW`; past it
 /// they are held as any other (user's call 2026-12-05, review: one screenshot fetched by three
-/// viewers at once sent 3 x 8 MB at full speed beside the stream). The receiver's side has no
-/// such budget: its limit is for its own downlink. STREAMER_DEBUG_FILES_NO_BURST_BUDGET: no
-/// budget (every small file at full speed, the spoiled variant).
+/// viewers at once sent 3 x 8 MB at full speed beside the stream). The receiver's side has no such
+/// budget: its limit is for its own downlink.
 pub const BURST_BUDGET: u64 = 8 * 1024 * 1024;
 const BURST_WINDOW: Duration = Duration::from_secs(10);
 
@@ -52,7 +49,7 @@ impl Files {
     fn small(&self, size: u64) -> bool {
         let v = self.full_up_to.load(Ordering::SeqCst);
         let up_to = if v == 0 { FULL_SPEED_UP_TO } else { v - 1 };
-        size <= up_to && std::env::var_os("STREAMER_DEBUG_FILES_SMALL_CAPPED").is_none()
+        size <= up_to
     }
 }
 
@@ -68,9 +65,6 @@ struct Burst {
 impl Burst {
     /// Whether the budget has bytes left in this window.
     fn left(&self) -> bool {
-        if std::env::var_os("STREAMER_DEBUG_FILES_NO_BURST_BUDGET").is_some() {
-            return true;
-        }
         let v = self.budget.load(Ordering::SeqCst);
         let budget = if v == 0 { BURST_BUDGET } else { v - 1 };
         let mut w = self.win.lock().unwrap();
@@ -140,16 +134,6 @@ pub(crate) struct DownIo {
     hasher: Sha256,
 }
 
-/// Tests only: STREAMER_DEBUG_DOWN_WRITE_UNDER_LOCK: a download's pieces are written under the
-/// `downs` lock, as before (the spoiled variant); STREAMER_DEBUG_DOWN_WRITE_SLOW_MS=<n>: each
-/// piece's write takes n ms longer. Read once (`Files::down_write`).
-fn down_write_env() -> (bool, Option<Duration>) {
-    (
-        std::env::var_os("STREAMER_DEBUG_DOWN_WRITE_UNDER_LOCK").is_some(),
-        std::env::var("STREAMER_DEBUG_DOWN_WRITE_SLOW_MS").ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_millis),
-    )
-}
-
 struct Up {
     peer: PeerId,
     file_id: String,
@@ -181,8 +165,9 @@ pub struct Files {
     full_up_to: AtomicU64,
     /// The burst budget of our small-file uploads.
     burst: Arc<Burst>,
-    /// Tests only: `down_write_env`, read at the first piece (a unit test sets it first).
-    down_write: std::sync::OnceLock<(bool, Option<Duration>)>,
+    /// Each piece of a download takes that much longer to write (a slow disk).
+    #[cfg(test)]
+    down_write_slow: std::sync::OnceLock<Duration>,
     /// Downloads being started (`download`: the part hashed, seconds per GB): a second ask
     /// meanwhile (a double click) does not start it again.
     starting: Mutex<HashSet<String>>,
@@ -201,9 +186,7 @@ const BUSY_WAIT: Duration = Duration::from_secs(3);
 pub fn safe_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("");
     // Text-direction marks go too: "photo\u{202E}gpj.exe" shows as "photoexe.jpg" (0.5).
-    // STREAMER_DEBUG_KEEP_BIDI: kept (the spoiled variant).
-    let keep_bidi = std::env::var_os("STREAMER_DEBUG_KEEP_BIDI").is_some();
-    let s: String = base.chars().filter(|c| !c.is_control() && !"<>:\"|?*".contains(*c) && (keep_bidi || !is_bidi(*c)) && !is_invisible(*c) && !is_ignorable(*c)).collect();
+    let s: String = base.chars().filter(|c| !c.is_control() && !"<>:\"|?*".contains(*c) && !is_bidi(*c) && !is_invisible(*c) && !is_ignorable(*c)).collect();
     // Runs of spaces (any kind) as one: "invoice.pdf" and 200 spaces before ".exe" hid the
     // real ending past the card's edge (round 1 of the 0.5 review).
     let mut one = String::with_capacity(s.len());
@@ -249,11 +232,8 @@ pub fn name_key(name: &str) -> String {
     // Unicode's confusable skeleton (UTS #39: what each character looks like) before and after
     // lower case (rounds 13-14), then our
     // own folds (case, I/l/1, O/0, marks) on top (round 9 of the review, the user's call).
-    // STREAMER_DEBUG_NO_SKELETON: our folds alone (the spoiled variant).
     let shown = shown_name(name);
-    let base: String = if std::env::var_os("STREAMER_DEBUG_NO_SKELETON").is_some() {
-        shown
-    } else {
+    let base: String = {
         // Both ways round, so neither a capital ("К" is "K" only before lower case) nor a small
         // letter ("m" is "rn" only after it) slips through (rounds 13-14 of the review).
         let first: String = unicode_security::skeleton(&shown).collect();
@@ -561,17 +541,17 @@ pub fn animation_frames(path: &Path) -> Option<u64> {
                 }
                 // A lossless picture is no picture of ours to show: its decoder allocates by its
                 // Huffman groups, up to about 1.3 GB for a 1x1 one (round 6 of the review).
-                b"VP8L" if std::env::var_os("STREAMER_DEBUG_PICTURE_ANY").is_none() => return None,
+                b"VP8L" => return None,
                 b"ALPH" => {
                     let mut b = [0u8; 1];
                     r.read_exact(&mut b).ok()?;
                     // Its alpha compressed losslessly: the same decoder.
-                    if b[0] & 3 == 1 && std::env::var_os("STREAMER_DEBUG_PICTURE_ANY").is_none() {
+                    if b[0] & 3 == 1 {
                         return None;
                     }
                     r.seek_relative(padded - 1).ok()?;
                 }
-                b"VP8 " | b"VP8L" => {
+                b"VP8 " => {
                     let mut p = [0u8; 10];
                     let n = (size as usize).min(10);
                     r.read_exact(&mut p[..n]).ok()?;
@@ -603,13 +583,13 @@ pub fn animation_frames(path: &Path) -> Option<u64> {
                         if left < 0 {
                             return None;
                         }
-                        if &k == b"VP8L" && std::env::var_os("STREAMER_DEBUG_PICTURE_ANY").is_none() {
+                        if &k == b"VP8L" {
                             return None;
                         }
                         if &k == b"ALPH" {
                             let mut b = [0u8; 1];
                             r.read_exact(&mut b).ok()?;
-                            if b[0] & 3 == 1 && std::env::var_os("STREAMER_DEBUG_PICTURE_ANY").is_none() {
+                            if b[0] & 3 == 1 {
                                 return None;
                             }
                             r.seek_relative(pad - 1).ok()?;
@@ -741,14 +721,6 @@ impl Engine {
     pub fn attach_files(&self, link: Arc<dyn DataLink>, dir: PathBuf) {
         *self.files.link.lock().unwrap() = Some(link);
         *self.files.dir.lock().unwrap() = Some(dir);
-        if let Some(r) = std::env::var("STREAMER_CHAT_FILE_RATE").ok().and_then(|v| v.parse().ok()) {
-            self.files.rate.store(r, Ordering::SeqCst);
-        }
-    }
-
-    /// Each upload's most bytes a second (0: no limit but the channel's).
-    pub fn set_file_rate(&self, bytes_per_sec: u64) {
-        self.files.rate.store(bytes_per_sec, Ordering::SeqCst);
     }
 
     /// Limits while streaming, watching or in voice (bytes a second, 0: none): `up` for all our
@@ -859,9 +831,8 @@ impl Engine {
     }
 
     /// Its owner sent two different files under `file_id` (`ChatStore::file_clash`).
-    /// STREAMER_DEBUG_FILE_CLASH_OK: not looked at, as before (the spoiled variant).
     fn id_clash(&self, file_id: &str) -> bool {
-        std::env::var_os("STREAMER_DEBUG_FILE_CLASH_OK").is_none() && self.read(|s| s.file_clash(file_id)).unwrap_or(true)
+        self.read(|s| s.file_clash(file_id)).unwrap_or(true)
     }
 
     /// Downloads a file (from where its part stopped, if there is one). Its owner offline:
@@ -882,8 +853,7 @@ impl Engine {
                 return Ok(());
             }
             // Taken under `downs`, so this and the check above are one step for two askers.
-            // STREAMER_DEBUG_DOWNLOAD_TWICE: not (the spoiled variant: both start it).
-            if !self.files.starting.lock().unwrap().insert(file_id.to_string()) && std::env::var_os("STREAMER_DEBUG_DOWNLOAD_TWICE").is_none() {
+            if !self.files.starting.lock().unwrap().insert(file_id.to_string()) {
                 return Ok(());
             }
             downs.get(file_id).map(|d| d.io.clone())
@@ -1172,7 +1142,6 @@ impl Engine {
         let mut done = None;
         let mut tell = None;
         let mut stop_peer = None;
-        let (under_lock, slow) = *self.files.down_write.get_or_init(down_write_env);
         let mut downs = self.files.downs.lock().unwrap();
         let Some((id, d)) = downs.iter_mut().find(|(_, d)| d.xfer == xfer && d.peer == Some(peer)) else { return };
         // Only the next bytes, in order (an old request's pieces are left).
@@ -1194,14 +1163,10 @@ impl Engine {
             d.told = Instant::now();
             tell = Some(id.clone());
         }
-        let mut downs = if under_lock {
-            Some(downs)
-        } else {
-            drop(downs);
-            None
-        };
-        if let Some(d) = slow {
-            std::thread::sleep(d);
+        drop(downs);
+        #[cfg(test)]
+        if let Some(d) = self.files.down_write_slow.get() {
+            std::thread::sleep(*d);
         }
         let DownIo { out, hasher } = &mut *w;
         let failed = match out.as_mut() {
@@ -1225,8 +1190,7 @@ impl Engine {
         };
         drop(w);
         if let Some(why) = failed {
-            let mut g = downs.take().unwrap_or_else(|| self.files.downs.lock().unwrap());
-            if let Some(d) = g.get_mut(&id).filter(|d| Arc::ptr_eq(&d.io, &io)) {
+            if let Some(d) = self.files.downs.lock().unwrap().get_mut(&id).filter(|d| Arc::ptr_eq(&d.io, &io)) {
                 d.state = FileState::Failed { why };
                 d.peer = None;
             }
@@ -1234,7 +1198,6 @@ impl Engine {
             done = None;
             tell = Some(id.clone());
         }
-        drop(downs);
         if let Some(x) = stop_peer {
             self.send_frame(peer, &crate::engine::frame_fstop(x));
         }
@@ -1732,7 +1695,7 @@ mod tests {
     /// file (`file_owner`; the app shows such a card as a clash and fetches nothing for it). The
     /// same owner saying one id for another file (the same bytes renamed "cat.png", to come by
     /// themselves as a picture) is a clash: that id is not downloaded at all (round 2 of the 0.5
-    /// review). Spoiled (STREAMER_DEBUG_FILE_CLASH_OK): it is.
+    /// review).
     #[test]
     fn file_id_is_its_first_owners() {
         let p = Pair::new();
@@ -1981,11 +1944,10 @@ mod tests {
     }
 
     /// While a piece is written (slowed to 500 ms, as a slow disk), the download's state is read
-    /// without waiting; the file still comes whole and right. `under_lock`: the old way
-    /// (STREAMER_DEBUG_DOWN_WRITE_UNDER_LOCK): the read waits for the write. The read's time.
-    fn state_during_a_slow_piece(under_lock: bool) -> Duration {
+    /// without waiting; the file still comes whole and right. The read's time.
+    fn state_during_a_slow_piece() -> Duration {
         let p = Pair::new();
-        p.e[1].files.down_write.set((under_lock, Some(Duration::from_millis(500)))).unwrap();
+        p.e[1].files.down_write_slow.set(Duration::from_millis(500)).unwrap();
         p.link();
         assert!(p.pump(|| p.e[0].peers().len() == 1 && p.e[1].peers().len() == 1, || {}));
         let src = p.file(3 * CHUNK + 100);
@@ -2019,10 +1981,8 @@ mod tests {
 
     #[test]
     fn download_state_does_not_wait_for_a_write() {
-        let fixed = state_during_a_slow_piece(false);
-        let old = state_during_a_slow_piece(true);
-        eprintln!("download state read during a 500 ms piece write: {} ms (the old way: {} ms)", fixed.as_millis(), old.as_millis());
+        let fixed = state_during_a_slow_piece();
+        eprintln!("download state read during a 500 ms piece write: {} ms", fixed.as_millis());
         assert!(fixed < Duration::from_millis(100), "{fixed:?}");
-        assert!(old >= Duration::from_millis(250), "{old:?}");
     }
 }

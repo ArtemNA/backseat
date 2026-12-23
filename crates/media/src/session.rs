@@ -70,23 +70,18 @@ pub enum Event {
     VoiceMembers(Vec<PeerId>),
 }
 
-/// STREAMER_DEBUG_VOICE_SIGNAL: logs each voice message's kind, sent and received.
 /// How long the offering side waits for the one connection before voice gets its own
-/// (`Session::voice_connect`). STREAMER_TEST_VOICE_LINK_WAIT_SECS: another wait (tests).
+/// (`Session::voice_connect`).
 fn voice_link_wait() -> Duration {
-    Duration::from_secs(std::env::var("STREAMER_TEST_VOICE_LINK_WAIT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(5))
+    Duration::from_secs(5)
 }
 
 /// The offering side's voice with `id` went its own way (the pair's one connection was not up
 /// in time: a punch it took longer for, or it was being made anew). Once the one connection
 /// has been up for 2 s in a row, the voice moves onto it and says "via" (the other side
 /// follows, as at the start): one connection and one punch for the pair again. Checked once a
-/// second while the voice with `id` is on its own connection. STREAMER_DEBUG_VOICE_NO_MOVE:
-/// it stays (as in step 3).
+/// second while the voice with `id` is on its own connection.
 fn voice_move_later(chat: Arc<crate::chat::ChatLinks>, voice: std::sync::Weak<Voice>, id: PeerId, out: Arc<dyn Outbox>, events: mpsc::Sender<Event>) {
-    if std::env::var_os("STREAMER_DEBUG_VOICE_NO_MOVE").is_some() {
-        return;
-    }
     let chat = Arc::downgrade(&chat);
     std::thread::spawn(move || {
         let mut up_since: Option<Instant> = None;
@@ -119,23 +114,6 @@ fn voice_move_later(chat: Arc<crate::chat::ChatLinks>, voice: std::sync::Weak<Vo
     });
 }
 
-fn debug_voice_signal() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("STREAMER_DEBUG_VOICE_SIGNAL").is_some())
-}
-
-struct Logged {
-    inner: Arc<dyn Outbox>,
-    to: PeerId,
-}
-
-impl Outbox for Logged {
-    fn send(&self, kind: &str, payload: &str) {
-        eprintln!("voice signal: to {} {kind}", self.to);
-        self.inner.send(kind, payload);
-    }
-}
-
 /// Prefixes every kind it sends with the sender's role.
 struct Tagged {
     inner: Arc<dyn Outbox>,
@@ -144,19 +122,8 @@ struct Tagged {
 
 impl Outbox for Tagged {
     fn send(&self, kind: &str, payload: &str) {
-        if no_tags() {
-            self.inner.send(kind, payload);
-        } else {
-            self.inner.send(&format!("{}{kind}", self.tag), payload);
-        }
+        self.inner.send(&format!("{}{kind}", self.tag), payload);
     }
-}
-
-/// STREAMER_DEBUG_NO_TAGS sends kinds without roles and routes by "is it our viewer": the
-/// spoiled variant for the mutual-watch gate.
-fn no_tags() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("STREAMER_DEBUG_NO_TAGS").is_some())
 }
 
 /// One stream we watch.
@@ -231,9 +198,6 @@ enum HostOp {
     DropGone { here: Vec<PeerId> },
     /// A viewer's message to us ("v/" taken off).
     Signal { from: PeerId, kind: String, payload: String },
-    /// A message with no role (STREAMER_DEBUG_NO_TAGS): ours as the streamer if from our
-    /// viewer, else for our watch of them; decided in order with subscribing.
-    Untagged { from: PeerId, kind: String, payload: String },
 }
 
 /// STREAMER_DEBUG_HOST_OPS_INLINE: work for our stream is done on the session thread, as
@@ -866,7 +830,7 @@ impl Session {
                 Some(p)
             }
             None if strict => return Err(format!("no pair's connection with {streamer}: a 0.5 member's stream goes over it only")),
-            Some(p) if !p.up() && std::env::var_os("STREAMER_DEBUG_LINK_ANY").is_none() => {
+            Some(p) if !p.up() => {
                 eprintln!("viewer: the one connection with {streamer} is not up; the stream gets its own");
                 None
             }
@@ -908,18 +872,12 @@ impl Session {
                 });
             }));
         }
-        // Tests only: STREAMER_DEBUG_VIEW_STALE_VIA: a "via" first, as one left from a watch
-        // whose subscribe the server turned down (the streamer was stopping).
-        if pair && std::env::var_os("STREAMER_DEBUG_VIEW_STALE_VIA").is_some() {
-            w.link.send(VIA, crate::link::VERSION);
-        }
         // Before subscribing: the streamer knows it when it adds us. A "via" it kept from a
         // watch that never reached it is undone with "own", or the stream went to the one
         // connection we do not listen on: no picture and no way back (review 2026-12-03).
-        // STREAMER_DEBUG_VIEW_NO_OWN: not undone (the spoiled variant).
         if w.peer.is_some() {
             w.link.send(VIA, crate::link::VERSION);
-        } else if pair && std::env::var_os("STREAMER_DEBUG_VIEW_NO_OWN").is_none() {
+        } else if pair {
             w.link.send(OWN, "");
         }
         self.client.send(ClientMsg::Subscribe { streamer, quality });
@@ -956,15 +914,13 @@ impl Session {
                 std::thread::sleep(Duration::from_millis(200));
                 // Ended meanwhile (Stop closes its window): not "window closed" now. A new watch
                 // of the same streamer, started within these 200 ms, was ended by this thread.
-                // STREAMER_DEBUG_OLD_WATCH_ENDS_NEW: the old way, the spoiled variant.
-                let spoiled = std::env::var_os("STREAMER_DEBUG_OLD_WATCH_ENDS_NEW").is_some();
-                if w2.stop.load(Ordering::SeqCst) && !spoiled {
+                if w2.stop.load(Ordering::SeqCst) {
                     return;
                 }
                 let end = |reason: &str| {
                     if let Some(s) = weak.upgrade() {
                         // Only this watch, never a newer one of the same streamer.
-                        s.end_watch_of(&w2, reason, spoiled);
+                        s.end_watch_of(&w2, reason);
                     }
                 };
                 // The video process crashed again and again: the watch ends, and says so.
@@ -1000,11 +956,11 @@ impl Session {
     /// Ends `w` if it is still the watch of its streamer (checked and taken under one lock, so
     /// a newer watch of the same streamer is never ended). `any`: whichever it is (the spoiled
     /// variant of the gate).
-    fn end_watch_of(&self, w: &Arc<Watch>, reason: &str, any: bool) {
+    fn end_watch_of(&self, w: &Arc<Watch>, reason: &str) {
         let taken = {
             let mut st = self.state.lock().unwrap();
             let mine = st.watches.get(&w.streamer).is_some_and(|x| Arc::ptr_eq(x, w));
-            if mine || any { st.watches.remove(&w.streamer) } else { None }
+            if mine { st.watches.remove(&w.streamer) } else { None }
         };
         if let Some(w) = taken {
             self.finish_watch(w, reason, true);
@@ -1256,8 +1212,7 @@ impl Session {
 
     /// Joins the room's voice chat: everyone else in it connects with us.
     pub fn join_voice(&self, cfg: VoiceConfig) -> Result<Arc<Voice>, String> {
-        // STREAMER_DEBUG_VOICE_JOIN_UNLOCKED: no lock (the spoiled variant for a double join).
-        let _one = if std::env::var_os("STREAMER_DEBUG_VOICE_JOIN_UNLOCKED").is_none() { Some(self.voice_join.lock().unwrap_or_else(|e| e.into_inner())) } else { None };
+        let _one = self.voice_join.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(v) = self.voice() {
             return Ok(v);
         }
@@ -1336,9 +1291,6 @@ impl Session {
 
     fn voice_link(&self, id: PeerId) -> Arc<dyn Outbox> {
         let inner: Arc<dyn Outbox> = Arc::new(Tagged { inner: self.client.to_peer(id), tag: VOICE });
-        if debug_voice_signal() {
-            return Arc::new(Logged { inner, to: id });
-        }
         inner
     }
 
@@ -1346,10 +1298,9 @@ impl Session {
     /// The offering side decides: the one connection when it is up (and says "via"), else
     /// its own (its offer goes). It waits for that up to `VOICE_LINK_WAIT` (their version not
     /// known yet, or the one connection not up: voice is often joined right after the room,
-    /// before either). The other side waits on the one connection where it has one, and
-    /// follows: an offer moves it to its own, a "via" to the one connection ("novia" when it
-    /// has none: the offering side then makes its own). STREAMER_DEBUG_NO_VOICE_LINK: always
-    /// its own (tests).
+    /// before either). The other side waits on the one connection where it has one, and follows: an
+    /// offer moves it to its own, a "via" to the one connection ("novia" when it has none: the
+    /// offering side then makes its own).
     fn voice_connect(&self, voice: &Voice, id: PeerId) {
         let offerer = self.id < id;
         let (out, events) = (self.voice_link(id), self.events.clone());
@@ -1417,8 +1368,7 @@ impl Session {
         // 2026-12-03).
         // Keyed by the voice too: a leave and join within the wait is a new voice, whose
         // decision must not wait for the old one's (it never came: review 2026-12-03, round 2).
-        // STREAMER_DEBUG_VOICE_DECIDE_BY_ID: by the member alone (the spoiled variant, tests).
-        let key = (id, if std::env::var_os("STREAMER_DEBUG_VOICE_DECIDE_BY_ID").is_some() { 0 } else { Arc::as_ptr(&voice) as usize });
+        let key = (id, Arc::as_ptr(&voice) as usize);
         if !self.state.lock().unwrap().voice_deciding.insert(key) {
             return;
         }
@@ -1436,7 +1386,7 @@ impl Session {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 let p = c.peer(id)?;
-                if p.up() || std::env::var_os("STREAMER_DEBUG_LINK_ANY").is_some() {
+                if p.up() {
                     Some(p)
                 } else {
                     eprintln!("voice: the one connection with {id} is not up; the voice gets its own");
@@ -1445,17 +1395,16 @@ impl Session {
             });
             // Connected meanwhile (a "hi" again), or they left voice or the room during the
             // wait (nobody would remove a connection made now: review 2026-12-03): nothing to do.
-            // STREAMER_DEBUG_VOICE_NO_GONE_CHECK: made anyway, as before (the spoiled variant).
             let gone = me.as_ref().and_then(|w| w.upgrade()).is_none_or(|s| !s.state.lock().unwrap().voice_members.contains(&id));
             // This voice was left meanwhile (a new one may be in): its decision is void, no
             // connection for a stopped voice and no "via" for the new one's peer.
             let stale = me.as_ref().and_then(|w| w.upgrade()).is_none_or(|s| !s.voice().is_some_and(|v| Arc::ptr_eq(&v, &voice)));
-            if stale && std::env::var_os("STREAMER_DEBUG_VOICE_DECIDE_BY_ID").is_none() {
+            if stale {
                 eprintln!("voice: left during the wait for {id}; nothing made");
                 done();
                 return;
             }
-            if voice.has(id) || (gone && std::env::var_os("STREAMER_DEBUG_VOICE_NO_GONE_CHECK").is_none()) {
+            if voice.has(id) || gone {
                 if gone && !voice.has(id) {
                     eprintln!("voice: {id} left during the wait; no connection made");
                 }
@@ -1534,7 +1483,7 @@ impl Session {
     /// The voice may go over one connections: not with a TURN server of its own (the one
     /// connection has none), nor in tests that say so.
     fn voice_may_link(&self) -> bool {
-        std::env::var_os("STREAMER_DEBUG_NO_VOICE_LINK").is_none() && !self.voice().is_some_and(|v| v.has_turn())
+        !self.voice().is_some_and(|v| v.has_turn())
     }
 
     fn voice_link_peer(&self, id: PeerId) -> Option<Arc<crate::link::Peer>> {
@@ -1545,9 +1494,6 @@ impl Session {
     }
 
     fn on_voice(&self, from: PeerId, kind: &str, payload: &str) {
-        if debug_voice_signal() {
-            eprintln!("voice signal: from {from} {kind} (in voice: {}, known peer: {})", self.voice().is_some(), self.voice().is_some_and(|v| v.has(from)));
-        }
         match kind {
             "hi" => {
                 let (new, voice) = {
@@ -1559,13 +1505,13 @@ impl Session {
                 }
                 // Not in voice: a "hi" from someone who thinks we are (a "bye" of ours that
                 // was lost) is answered with one.
-                if voice.is_none() && std::env::var_os("STREAMER_DEBUG_VOICE_NO_SYNC").is_none() {
+                if voice.is_none() {
                     self.voice_link(from).send("bye", "");
                 }
                 if let Some(v) = voice {
                     // A fresh join from someone we have a connection with: that one is a
                     // leftover (they crashed, or it broke); start over.
-                    if payload == crate::voice::JOIN && v.has(from) && std::env::var_os("STREAMER_DEBUG_VOICE_NO_SYNC").is_none() {
+                    if payload == crate::voice::JOIN && v.has(from) {
                         eprintln!("voice: {from} joined again, starting the connection over");
                         v.remove_peer(from);
                     }
@@ -1716,7 +1662,6 @@ impl Session {
             }
             ServerMsg::SubscribeRequest { viewer, quality } => self.host_op(HostOp::Subscribe { viewer, quality, wait: None }),
             ServerMsg::UnsubscribeRequest { viewer } => self.host_op(HostOp::Drop { viewer }),
-            ServerMsg::Signal { from, kind, payload } if no_tags() => self.host_op(HostOp::Untagged { from, kind, payload }),
             ServerMsg::Signal { from, kind, payload } => {
                 if let Some(k) = kind.strip_prefix(TO_STREAMER) {
                     // In order with subscribing and unsubscribing ("via" comes before its
@@ -1879,7 +1824,7 @@ impl Session {
                 // Voice: who left meanwhile is gone; the others hear "hi" again, so whoever
                 // joined meanwhile (their "hi" to us was lost) connects with us now, and whoever
                 // left voice meanwhile answers "bye".
-                if self.voice().is_some() && std::env::var_os("STREAMER_DEBUG_VOICE_NO_SYNC").is_none() {
+                if self.voice().is_some() {
                     let members: Vec<PeerId> = self.voice_members();
                     let here: Vec<PeerId> = peers.iter().map(|p| p.id).collect();
                     for id in members.into_iter().filter(|id| !here.contains(id)) {
@@ -1939,17 +1884,6 @@ impl Session {
                 }
             }
             HostOp::Signal { from, kind, payload } => self.on_host_signal(from, &kind, payload),
-            HostOp::Untagged { from, kind, payload } => {
-                let st = self.state.lock().unwrap();
-                let to_host = st.viewers.get(&from).cloned().zip(st.host.clone());
-                let watch = st.watches.get(&from).cloned();
-                drop(st);
-                match (to_host, watch) {
-                    (Some((out, host)), _) => host.on_message(from, out.as_ref(), &kind, &payload),
-                    (None, Some(w)) => w.viewer.on_message(&w.link, &w.clock, &kind, &payload),
-                    _ => {}
-                }
-            }
         }
     }
 
@@ -2037,13 +1971,12 @@ impl Session {
         let out: Arc<dyn Outbox> = Arc::new(Tagged { inner: self.client.to_peer(viewer), tag: TO_VIEWER });
         // Over the pair's one connection when the viewer asked for it ("via") and we have one
         // with them (not with a TURN server of the stream's own: the one connection has none).
-        // STREAMER_DEBUG_NO_STREAM_LINK: never (the spoiled variant).
         let asked = self.state.lock().unwrap().via.remove(&viewer);
         // A 0.5 viewer (or one not known yet): only over the pair's link it proves itself on,
         // asked or not (a server could take its "via" away), never a connection of its own
         // (round 5 of the review, the user's call).
         let strict = self.chat().is_some_and(|c| c.strict(viewer) != Some(false));
-        let via = if (asked && host.cfg().ice.turn.is_none() && std::env::var_os("STREAMER_DEBUG_NO_STREAM_LINK").is_none()) || strict { self.chat().and_then(|c| c.peer(viewer)) } else { None };
+        let via = if (asked && host.cfg().ice.turn.is_none()) || strict { self.chat().and_then(|c| c.peer(viewer)) } else { None };
         if strict && via.is_none() {
             eprintln!("host: {viewer} is a 0.5 member (or not known yet) with no pair's connection: no stream to it");
             return;

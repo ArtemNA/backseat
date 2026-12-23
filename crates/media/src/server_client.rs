@@ -44,11 +44,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The WebSocket to `url`, with every step bounded: a server that took the TCP connection
 /// and said nothing hung tungstenite::connect for good, and with it every later join.
-/// STREAMER_DEBUG_NO_CONNECT_TIMEOUT: tungstenite::connect as before (the spoiled variant).
 fn open(url: &str) -> Result<Ws, String> {
-    if std::env::var_os("STREAMER_DEBUG_NO_CONNECT_TIMEOUT").is_some() {
-        return tungstenite::connect(url).map(|(ws, _)| ws).map_err(|e| e.to_string());
-    }
     use std::net::ToSocketAddrs;
     let uri: tungstenite::http::Uri = url.parse().map_err(|e| format!("bad server address: {e}"))?;
     let host = uri.host().ok_or("no host in the server address")?.trim_start_matches('[').trim_end_matches(']');
@@ -143,38 +139,20 @@ enum End {
 /// the server freed our place after its 20 s and we learned of it only then.
 const SILENT_FOR: Duration = Duration::from_secs(6);
 
-fn pump(ws: &mut Ws, out_rx: &mpsc::Receiver<ClientMsg>, in_tx: &mpsc::Sender<ServerMsg>, break_at: &mut Option<Instant>, keep_place: &std::sync::atomic::AtomicBool, stall: &mut Option<(Instant, Instant)>, rtt_ms: &std::sync::atomic::AtomicU64) -> End {
+fn pump(ws: &mut Ws, out_rx: &mpsc::Receiver<ClientMsg>, in_tx: &mpsc::Sender<ServerMsg>, break_at: &mut Option<Instant>, keep_place: &std::sync::atomic::AtomicBool, rtt_ms: &std::sync::atomic::AtomicU64) -> End {
     // Our last ping's time: its pong gives the round trip to the server (or its proxy).
     let mut ping_at: Option<Instant> = None;
     // A new connection: the last one's round trip says nothing about it.
     rtt_ms.store(0, std::sync::atomic::Ordering::Relaxed);
     let mut alive = Instant::now() - Duration::from_secs(1);
     let mut heard = Instant::now();
-    let watchdog = std::env::var_os("STREAMER_DEBUG_NO_WATCHDOG").is_none();
-    // Tests: STREAMER_DEBUG_IGNORE_SERVER_PINGS acts as that proxy (the server's pings never
-    // count); STREAMER_DEBUG_NO_CLIENT_PING sends none of ours (0.2.9's way).
-    let ignore_server_pings = std::env::var_os("STREAMER_DEBUG_IGNORE_SERVER_PINGS").is_some();
-    let client_ping = std::env::var_os("STREAMER_DEBUG_NO_CLIENT_PING").is_none();
     loop {
-        if watchdog && heard.elapsed() >= SILENT_FOR {
+        if heard.elapsed() >= SILENT_FOR {
             eprintln!("signaling: nothing from the server for {} s, reconnecting", SILENT_FOR.as_secs());
-            *stall = None;
             if let Some(s) = tcp(ws.get_mut()) {
                 let _ = s.shutdown(std::net::Shutdown::Both);
             }
             return End::Broken;
-        }
-        // Test only: STREAMER_DEBUG_SIGNALING_STALL_AT=<s> (STALL_FOR, default 25 s): the link
-        // passes nothing either way while the socket stays open, as that proxy did.
-        if let Some((from, to)) = *stall {
-            let now = Instant::now();
-            if now >= to {
-                *stall = None;
-                eprintln!("signaling: test: the link passes again");
-            } else if now >= from {
-                std::thread::sleep(Duration::from_millis(10));
-                continue;
-            }
         }
         // Closed with no Leave: the server keeps our place for its grace (20 s), so coming
         // back soon takes it again (`close_keeping_place`).
@@ -200,15 +178,13 @@ fn pump(ws: &mut Ws, out_rx: &mpsc::Receiver<ClientMsg>, in_tx: &mpsc::Sender<Se
                 return End::Broken;
             }
             // Answered by the server or the proxy before it: either way the link carries.
-            if client_ping {
-                if let Err(e) = queued(ws.send(Message::Ping(Vec::new().into()))) {
-                    eprintln!("signaling: send failed: {e}");
-                    return End::Broken;
-                }
-                // The oldest unanswered one (pongs answer in order); one never answered is let go.
-                if ping_at.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
-                    ping_at = Some(Instant::now());
-                }
+            if let Err(e) = queued(ws.send(Message::Ping(Vec::new().into()))) {
+                eprintln!("signaling: send failed: {e}");
+                return End::Broken;
+            }
+            // The oldest unanswered one (pongs answer in order); one never answered is let go.
+            if ping_at.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+                ping_at = Some(Instant::now());
             }
         }
         loop {
@@ -256,7 +232,6 @@ fn pump(ws: &mut Ws, out_rx: &mpsc::Receiver<ClientMsg>, in_tx: &mpsc::Sender<Se
                 eprintln!("signaling: server closed the connection: {f:?}");
                 return End::Broken;
             }
-            Ok(Message::Ping(_)) if ignore_server_pings => {}
             Ok(Message::Pong(_)) => {
                 heard = Instant::now();
                 // STREAMER_DEBUG_NO_SERVER_RTT: never measured (the spoiled variant).
@@ -340,15 +315,10 @@ impl ServerClient {
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .map(|s| Instant::now() + Duration::from_secs(s));
-        let mut stall = std::env::var("STREAMER_DEBUG_SIGNALING_STALL_AT").ok().and_then(|v| v.parse::<u64>().ok()).map(|s| {
-            let from = Instant::now() + Duration::from_secs(s);
-            let secs = std::env::var("STREAMER_DEBUG_SIGNALING_STALL_FOR").ok().and_then(|v| v.parse().ok()).unwrap_or(25);
-            (from, from + Duration::from_secs(secs))
-        });
         let thread = std::thread::Builder::new()
             .name("signaling".into())
             .spawn(move || loop {
-                match pump(&mut ws, &out_rx, &in_tx, &mut break_at, &keep, &mut stall, &rtt) {
+                match pump(&mut ws, &out_rx, &in_tx, &mut break_at, &keep, &rtt) {
                     End::Left | End::Gone => {
                         // What is still queued (our Leave, the close) goes out before the
                         // socket does: it does not block, so the last sends may have waited.
@@ -446,7 +416,7 @@ impl Outbox for PeerOutbox {
 #[cfg(test)]
 mod tests {
     /// A server that takes the TCP connection and says nothing: the join gives up within the
-    /// handshake timeout (10 s) instead of hanging. Spoiled: STREAMER_DEBUG_NO_CONNECT_TIMEOUT.
+    /// handshake timeout (10 s) instead of hanging.
     #[test]
     fn a_silent_server_does_not_hang_the_join() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

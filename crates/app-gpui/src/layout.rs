@@ -795,10 +795,9 @@ impl Shell {
         let chat_only = self.chat_only();
         let folded = self.layout.stage_folded || chat_only;
         // The chat folded: the streams take the height (not in a narrow window).
-        // STREAMER_DEBUG_NO_CHAT_FOLD: never (the width gate's spoiled variant).
         let ye = self.stream_first();
         let history = ye && self.layout.history;
-        let chat_folded = !ye && self.layout.chat_folded && !watched.is_empty() && !narrow && !folded && std::env::var_os("STREAMER_DEBUG_NO_CHAT_FOLD").is_none();
+        let chat_folded = !ye && self.layout.chat_folded && !watched.is_empty() && !narrow && !folded;
         let names = watched.iter().map(|p| p.name.clone()).collect::<Vec<_>>().join(", ");
         let fps = watched.first().and_then(|p| self.snap.watches.iter().find(|w| w.streamer == p.id)).map(|w| w.shown_fps);
         let sound_on = watched.iter().any(|p| self.snap.watches.iter().any(|w| w.streamer == p.id && !w.muted));
@@ -1123,7 +1122,7 @@ impl Shell {
                     .when(unread > 0, |d| d.child(div().absolute().right(px(-4.)).top(px(-4.)).child(badge(unread)))),
             )
             .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(title))
-            .when(core::chats::enabled() && (self.snap.connected || self.chat.home), |d| {
+            .when(self.snap.connected || self.chat.home, |d| {
                 d.child(icon_button("narrow-search", "icons/search.svg", t("search.title"), color::bright()).when(searching, |b| b.text_color(rgb(color::accent()))).on_click(cx.listener(move |s, _, _, cx| {
                     s.search.open = !searching;
                     cx.notify();
@@ -1134,7 +1133,7 @@ impl Shell {
         } else if self.chat.home {
             self.center_home(window, cx)
         } else if self.snap.connected && !self.joining {
-            if core::chats::enabled() { self.center_room(window, cx) } else { self.render_room(cx) }
+ self.center_room(window, cx)
         } else {
             self.main().into_any_element()
         };
@@ -1233,7 +1232,6 @@ impl Shell {
             && !(self.layout.studio && self.snap.live.is_some())
             && !self.layout.stage_folded
             && !self.chat_only()
-            && core::chats::enabled()
             && self.snap.peers.iter().any(|p| p.streaming && p.id != me && p.watching)
             && std::env::var_os("STREAMER_DEBUG_OLD_LAYOUT").is_none()
     }

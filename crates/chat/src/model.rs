@@ -44,11 +44,7 @@ impl Embed {
 /// A web address (http or https): a preview's link is opened with the system's handler, and
 /// any other scheme (file:, \server\share, search-ms:, a program's own) could open or run
 /// something else with a click (round 1 of the 0.5 review).
-/// STREAMER_DEBUG_EMBED_ANY: any (the spoiled variant).
 pub fn web_url(u: &str) -> bool {
-    if std::env::var_os("STREAMER_DEBUG_EMBED_ANY").is_some() {
-        return true;
-    }
     let l = u.trim_start().to_ascii_lowercase();
     // No backslash (browsers read it as "/": the host shown would not be the one opened) and no
     // direction marks.
@@ -58,7 +54,7 @@ pub fn web_url(u: &str) -> bool {
 /// A preview's picture (base64) is a PNG or a JPEG, as `Embed::thumb` says: an animated GIF or
 /// WebP of thousands of frames fits in 40 KB and fills the memory when drawn (round 1).
 pub fn thumb_kind_ok(b64: &str) -> bool {
-    std::env::var_os("STREAMER_DEBUG_EMBED_ANY").is_some() || b64.starts_with("iVBORw0KGgo") || b64.starts_with("/9j/")
+    b64.starts_with("iVBORw0KGgo") || b64.starts_with("/9j/")
 }
 
 /// A file attached to a message: only where to get it. The bytes stay with its owner (and
@@ -399,7 +395,6 @@ mod tests {
     /// it is a PNG or JPEG (round 1 of the 0.5 review: a link to \server\share or search-ms:
     /// was opened with the system's handler on a click; an animated picture filled the memory).
     /// The message itself still holds (a 0.4 member's with a WebP preview, round 2).
-    /// Spoiled (STREAMER_DEBUG_EMBED_ANY): any.
     #[test]
     fn previews_web_only() {
         let me = Identity::generate();

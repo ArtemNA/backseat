@@ -526,7 +526,6 @@ fn sample(inner: &Mutex<Inner>) {
                 }
             })
             .collect();
-        let rate: HashMap<String, f64> = layers.iter().map(|l| (l.quality.clone(), l.mbit)).collect();
         let layer_of: HashMap<u64, String> = h.viewer_layers().into_iter().map(|(id, q)| (id, q.to_string())).collect();
         // Asked before the lock: get-stats waits on each viewer's webrtcbin, and the window
         // reads this lock every second (it froze while a connection was busy).
@@ -554,11 +553,7 @@ fn sample(inner: &Mutex<Inner>) {
                     .collect(),
             })
             .collect();
-        // STREAMER_DEBUG_UPLOAD_PER_LAYER counts each layer once however many watch it: the
-        // spoiled variant for the upload gate.
-        let upload_mbit = if std::env::var_os("STREAMER_DEBUG_UPLOAD_PER_LAYER").is_some() {
-            rate.values().sum()
-        } else {
+        let upload_mbit = {
             let mut total = 0.0;
             for q in &qs {
                 let (b0, t0) = i.sent.get(&q.id).copied().unwrap_or((q.bytes_sent, now));

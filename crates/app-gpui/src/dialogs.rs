@@ -267,10 +267,6 @@ fn pick_source(g: &mut GoLiveState, id: u64) {
 /// While changing a stream: a source other than the running one (clicked, or picked by the
 /// dialog after a tab switch) lets the resolution follow it, unless the settings fix one.
 fn follow_new_source(g: &mut GoLiveState) {
-    // STREAMER_DEBUG_CHANGE_NO_FOLLOW: never (the spoiled variant).
-    if std::env::var_os("STREAMER_DEBUG_CHANGE_NO_FOLLOW").is_some() {
-        return;
-    }
     let other = g.pick.is_some_and(|p| Some((g.screen, p)) != g.live_pick);
     if g.editing && other && !g.res_hand && pref("stream", "res").is_empty() {
         g.res_picked = false;
@@ -406,8 +402,7 @@ impl Shell {
         g.res_hand = false;
         // Changing: start from what runs now. It may have been started or changed through the
         // API, and the dialog's last state would undo that (or offer another codec).
-        // STREAMER_DEBUG_CHANGE_FROM_DIALOG: the dialog's last state, the spoiled variant.
-        if let Some(l) = core::live_now(&self.core).filter(|_| editing && std::env::var_os("STREAMER_DEBUG_CHANGE_FROM_DIALOG").is_none()) {
+        if let Some(l) = core::live_now(&self.core).filter(|_| editing) {
             g.screen = l.kind != "window";
             g.pick = Some(l.id);
             g.live_pick = Some((g.screen, l.id));
@@ -431,8 +426,8 @@ impl Shell {
             g.live_audio_none = l.audio == "none";
             // The running resolution stays as it is; picking another source lets it follow that
             // source (unless the settings fix it), as at the start. The codec and sound are fixed
-            // while live. STREAMER_DEBUG_CHANGE_RES_FOLLOWS: it follows at once (the spoiled variant).
-            g.res_picked = std::env::var_os("STREAMER_DEBUG_CHANGE_RES_FOLLOWS").is_none() || !pref("stream", "res").is_empty();
+            // while live.
+            g.res_picked = true;
             (g.codec_picked, g.audio_picked) = (true, true);
         }
         g.error = None;
@@ -465,8 +460,7 @@ impl Shell {
         g.limit.update(cx, |i, cx| i.set_value(if limit > 0.0 { format!("{limit}") } else { String::new() }, window, cx));
         g.sources = Some(core::sources_now());
         // A quick stream: the game being played is picked first, as in Discord.
-        // STREAMER_DEBUG_NO_MAIN_GAME: not (the spoiled variant).
-        if quick && !editing && std::env::var_os("STREAMER_DEBUG_NO_MAIN_GAME").is_none() {
+        if quick && !editing {
             if let Some(w) = g.sources.as_ref().and_then(|x| core::games::main_game(&x.windows)) {
                 g.screen = false;
                 g.pick = Some(w.hwnd);
@@ -1409,7 +1403,7 @@ impl Shell {
                         }
                         cx.notify();
                     })))
-                    .when(core::chats::enabled(), |d| {
+                    .when(true, |d| {
                         d.child(Button::new("set-send-logs").cursor_pointer().label(t("set.send_logs")).on_click(cx.listener(|s, _, _, cx| {
                             if let Some(st) = s.dialogs.settings.as_mut() {
                                 st.send_logs = !st.send_logs;

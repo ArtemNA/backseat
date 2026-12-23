@@ -244,16 +244,7 @@ pub type ViewerFailHook = Arc<dyn Fn(u64, gst::Element, bool) + Send + Sync>;
 /// a description that ends in caps parses inside the whole pipeline (`Host::new`) but not as
 /// a bin on its own (`swap_video_source`: "no element D3D11Memory", so a running stream could
 /// not change to another window or monitor, nor change its frame rate).
-/// STREAMER_DEBUG_SOURCE_BARE_CAPS: the old description, the spoiled variant.
 fn video_source(cfg: &HostConfig) -> String {
-    let desc = video_source_desc(cfg);
-    if std::env::var_os("STREAMER_DEBUG_SOURCE_BARE_CAPS").is_some() {
-        return desc.replace("capsfilter caps=\"", "").replace("/1\"", "/1");
-    }
-    desc
-}
-
-fn video_source_desc(cfg: &HostConfig) -> String {
     // Test only: STREAMER_DEBUG_SOURCE replaces the capture with any pipeline description
     // that ends in D3D11 memory (e.g. a raw clip from disk played in real time).
     if let Ok(desc) = std::env::var("STREAMER_DEBUG_SOURCE") {
@@ -307,49 +298,15 @@ fn system_sound(exclude: &[String]) -> Result<gst::Element, String> {
     // The captures are stamped on arrival (below), so they are not late anyway.
     // STREAMER_DEBUG_SYSMIX_LATENCY_MS: another (30: the spoiled variant).
     let mixer = gst::ElementFactory::make("audiomixer").name("sysmix").property("latency", std::env::var("STREAMER_DEBUG_SYSMIX_LATENCY_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) * 1_000_000).build().map_err(|e| e.to_string())?;
-    if std::env::var_os("STREAMER_DEBUG_SYSMIX_NO_SILENCE").is_some() {
-        bin.add(&mixer).unwrap();
-    } else {
-        bin.add_many([&silence, &scaps, &mixer]).unwrap();
-        gst::Element::link_many([&silence, &scaps, &mixer]).map_err(|e| e.to_string())?;
-    }
-    // The mix stays in the inputs' format (F32): left to choose, it took the encoder's S16 and
-    // sent silence (0.2.13, 0.2.14). STREAMER_DEBUG_SYSMIX_ANY_FORMAT: as then.
+    bin.add_many([&silence, &scaps, &mixer]).unwrap();
+    gst::Element::link_many([&silence, &scaps, &mixer]).map_err(|e| e.to_string())?;
+    // The mix stays in the inputs' format (F32): left to choose, it took the encoder's S16 and sent
+    // silence (0.2.13, 0.2.14).
     let outcaps = gst::ElementFactory::make("capsfilter").property("caps", &caps).build().unwrap();
-    let out = if std::env::var_os("STREAMER_DEBUG_SYSMIX_ANY_FORMAT").is_some() {
-        mixer.clone()
-    } else {
-        bin.add(&outcaps).unwrap();
-        mixer.link(&outcaps).map_err(|e| e.to_string())?;
-        outcaps.clone()
-    };
+    bin.add(&outcaps).unwrap();
+    mixer.link(&outcaps).map_err(|e| e.to_string())?;
     crate::diag::watch_ts(&mixer.static_pad("src").unwrap(), "system sound mix".into());
-    bin.add_pad(&gst::GhostPad::with_target(&out.static_pad("src").unwrap()).unwrap()).unwrap();
-    // Tests: STREAMER_DEBUG_SYSMIX_LEVEL logs the mix's level once a second (packets alone
-    // flow with silence too: 0.2.13 passed that check and sent silence).
-    if std::env::var_os("STREAMER_DEBUG_SYSMIX_LEVEL").is_some() {
-        let acc = std::sync::Mutex::new((0f64, 0usize));
-        let mixer_dbg = mixer.clone();
-        let pad_rt = |e: &gst::Element| e.current_running_time();
-        eprintln!("host: mixer caps check later");
-        mixer.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
-            if let Some(c) = pad.current_caps() { let _ = c; }
-            if let Some(map) = info.buffer().and_then(|b| b.map_readable().ok()) {
-                let mut a = acc.lock().unwrap();
-                for c in map.as_slice().chunks_exact(4) {
-                    let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64;
-                    a.0 += v * v;
-                    a.1 += 1;
-                }
-                if a.1 >= 96_000 {
-                    let db = if a.0 > 0.0 { 10.0 * (a.0 / a.1 as f64).log10() } else { -100.0 };
-                    eprintln!("host: system sound level {db:.0} dB, pts {:?}, running {:?}", info.buffer().and_then(|b| b.pts()), pad_rt(&mixer_dbg));
-                    *a = (0.0, 0);
-                }
-            }
-            gst::PadProbeReturn::Ok
-        });
-    }
+    bin.add_pad(&gst::GhostPad::with_target(&outcaps.static_pad("src").unwrap()).unwrap()).unwrap();
     // Tests: STREAMER_DEBUG_SYSMIX_DUMP=<file> writes the mix (F32 stereo 48 kHz, raw).
     if let Some(path) = std::env::var_os("STREAMER_DEBUG_SYSMIX_DUMP") {
         if let Ok(f) = std::fs::File::create(path) {
@@ -435,7 +392,7 @@ fn system_sound(exclude: &[String]) -> Result<gst::Element, String> {
         } else {
             let src = mk("wasapi2src")?;
             src.set_property("loopback", true);
-            src.set_property("low-latency", crate::playback::capture_low_latency());
+            src.set_property("low-latency", false);
             src.set_property("loopback-target-pid", if is_fake { std::process::id() } else { app.pid });
             src.set_property_from_str("loopback-mode", "include-process-tree");
             // Not the pipeline's clock: a program's capture leaves when the program ends (or
@@ -557,29 +514,6 @@ fn system_sound(exclude: &[String]) -> Result<gst::Element, String> {
             }
             gst::PadProbeReturn::Ok
         });
-        if std::env::var_os("STREAMER_DEBUG_SYSMIX_LEVEL").is_some() {
-            let (acc, exe, n) = (std::sync::Mutex::new((0f64, 0usize)), app.exe.clone(), std::sync::atomic::AtomicU64::new(0));
-            src.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
-                let k = n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if k == 0 {
-                    eprintln!("host: sound of {exe}: first buffer, caps {:?}", pad.current_caps().map(|c| c.to_string()));
-                }
-                if let Some(map) = info.buffer().and_then(|b| b.map_readable().ok()) {
-                    let mut a = acc.lock().unwrap();
-                    for c in map.as_slice().chunks_exact(2) {
-                        let v = i16::from_le_bytes([c[0], c[1]]) as f64 / 32768.0;
-                        a.0 += v * v;
-                        a.1 += 1;
-                    }
-                    if k % 100 == 99 {
-                        let db = if a.0 > 0.0 { 10.0 * (a.0 / a.1 as f64).log10() } else { -100.0 };
-                        eprintln!("host: sound of {exe}: buffers {} level {db:.0} dB", k + 1);
-                        *a = (0.0, 0);
-                    }
-                }
-                gst::PadProbeReturn::Ok
-            });
-        }
         bin.add(&branch).map_err(|e| e.to_string())?;
         levels_in.lock().unwrap().insert(pid, (0.0, 0));
         let linked = (|| -> Result<(), String> {
@@ -604,17 +538,6 @@ fn system_sound(exclude: &[String]) -> Result<gst::Element, String> {
                         gst::PadProbeReturn::Ok
                     });
                 }
-            }
-            if std::env::var_os("STREAMER_DEBUG_SYSMIX_LEVEL").is_some() {
-                let (exe, n) = (app.exe.clone(), std::sync::atomic::AtomicU64::new(0));
-                pad.add_probe(gst::PadProbeType::BUFFER, move |p, info| {
-                    let k = n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if k % 100 == 0 {
-                        let nz = info.buffer().and_then(|b| b.map_readable().ok()).map(|m| m.as_slice().iter().filter(|x| **x != 0).count()).unwrap_or(0);
-                        eprintln!("host: mixer input {exe}: buffer {k}, nonzero bytes {nz}, caps {:?}, pts {:?}", p.current_caps().map(|c| c.to_string()), info.buffer().and_then(|b| b.pts()));
-                    }
-                    gst::PadProbeReturn::Ok
-                });
             }
             branch.sync_state_with_parent().map_err(|e| e.to_string())?;
             Ok(())
@@ -1054,7 +977,7 @@ fn audio_source(cfg: &HostConfig) -> Result<gst::Element, String> {
             let src = gst::ElementFactory::make("wasapi2src")
                 .name("audiosrc")
                 .property("loopback", true)
-                .property("low-latency", crate::playback::capture_low_latency())
+                .property("low-latency", false)
                 .build()
                 .map_err(|e| format!("system audio capture unavailable: {e}"))?;
             if !src.has_property("loopback-mode") {
@@ -1075,11 +998,11 @@ fn audio_source(cfg: &HostConfig) -> Result<gst::Element, String> {
                         src.set_property("provide-clock", false);
                     }
                 }
-                // Everything but our own playback, one program at a time (sound routers would
-                // bring ours back). STREAMER_DEBUG_SYSTEM_EXCLUDE_SELF: one capture of all but
-                // our process, as before (a router's copy of our sound gets in).
+                // Everything but our own playback, one program at a time (sound routers would bring
+                // ours back).
                 #[cfg(windows)]
-                None if std::env::var_os("STREAMER_DEBUG_SYSTEM_EXCLUDE_SELF").is_none() => return system_sound(&cfg.audio_exclude),
+                None => return system_sound(&cfg.audio_exclude),
+                #[cfg(not(windows))]
                 None => {
                     src.set_property_from_str("loopback-mode", "exclude-process-tree");
                     src.set_property("loopback-target-pid", std::process::id());
@@ -1137,8 +1060,6 @@ impl Host {
             gst::Element::link_many(&chain).map_err(|e| format!("audio link: {e}"))?;
         }
 
-        debug_source_error(&pipeline);
-        debug_source_stuck(&pipeline);
         // An error from the capture itself (not an encoder or a viewer's branch) ends it:
         // WGC says "Capture item was closed" and sends EOS on, so nothing more comes.
         let lost = Arc::new(SourceLost::default());
@@ -1149,8 +1070,7 @@ impl Host {
             Some(Box::new(move |e: String, src: Option<gst::Object>| {
                 let (Some(p), Some(src)) = (weak.upgrade(), src) else { return };
                 let ours = capture_elements(&p).iter().any(|c| src == *c.upcast_ref::<gst::Object>() || src.has_as_ancestor(c));
-                // STREAMER_DEBUG_KEEP_LOST_SOURCE: the stream goes on without it (the spoiled variant).
-                if ours && std::env::var_os("STREAMER_DEBUG_KEEP_LOST_SOURCE").is_none() {
+                if ours {
                     l.fail(e);
                 }
             })),
@@ -1219,8 +1139,6 @@ impl Host {
         eprintln!("host: reconfigure from {} to {}", self.ceiling(), Quality::new(new.mode, new.kbit));
         // Not `viewers`: a change of source waits up to seconds for the capture, and the
         // viewers' signaling, the statistics and an ending stream must not wait with it.
-        // STREAMER_DEBUG_RECONFIGURE_VIEWERS_LOCK: `viewers` held throughout and the old sound
-        // capture stopped here, as before (the spoiled variant).
         let _changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
         // Ended meanwhile (an End before this change's turn): no new capture for it. Stuck:
         // a new capture would push into encoders that may be stopped apart.
@@ -1230,7 +1148,6 @@ impl Host {
         if self.wedged.load(Ordering::SeqCst) {
             return Err("this stream got stuck (a start or stop did not end in time); end it and go live again".into());
         }
-        let held = debug_reconfigure_viewers_lock().then(|| self.viewers.lock().unwrap_or_else(|e| e.into_inner()));
         if new.source != old.source || new.mode.fps != old.mode.fps {
             self.swap_video_source(&new)?;
             self.source_changed.store(new.source != old.source, Ordering::SeqCst);
@@ -1249,12 +1166,7 @@ impl Host {
                 f.set_property("caps", &caps);
             }
         }
-        let follow = |viewers: &HashMap<u64, Branch>| -> Vec<(u64, Quality)> { viewers.iter().map(|(id, b)| (*id, b.want.map_or(ceiling, |w| w.clamp_to(ceiling)))).collect() };
-        let moves = match &held {
-            Some(viewers) => follow(viewers),
-            None => follow(&self.viewers.lock().unwrap_or_else(|e| e.into_inner())),
-        };
-        drop(held);
+        let moves: Vec<(u64, Quality)> = self.viewers.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(id, b)| (*id, b.want.map_or(ceiling, |w| w.clamp_to(ceiling)))).collect();
         // STREAMER_DEBUG_NO_FOLLOW: viewers keep their layer (the spoiled variant).
         let moves = if std::env::var_os("STREAMER_DEBUG_NO_FOLLOW").is_some() { vec![] } else { moves };
         for (id, q) in moves {
@@ -1296,14 +1208,7 @@ impl Host {
                 return Err("new source: it did not start".into());
             }
         }
-        debug_source_stuck_now();
         // The old one: off the tee and out of the pipeline at once, stopped on its own thread.
-        // STREAMER_DEBUG_SWAP_INLINE_STOP: stopped here first, as before (the spoiled variant).
-        if std::env::var_os("STREAMER_DEBUG_SWAP_INLINE_STOP").is_some() {
-            for e in &old {
-                let _ = e.set_state(gst::State::Null);
-            }
-        }
         if let Some(peer) = sink.peer() {
             let _ = peer.unlink(&sink);
         }
@@ -1330,18 +1235,13 @@ impl Host {
         let src = self.pipeline.by_name("audiosrc").ok_or("no sound capture")?;
         let next = src.static_pad("src").and_then(|p| p.peer()).ok_or("sound capture not linked")?;
         let new = audio_source(cfg)?;
-        if debug_reconfigure_viewers_lock() {
+        // Out of the pipeline (which unlinks it) at once, stopped on its own thread.
+        let _ = self.pipeline.remove(&src);
+        std::thread::spawn(move || {
+            let t = std::time::Instant::now();
             let _ = src.set_state(gst::State::Null);
-            let _ = self.pipeline.remove(&src);
-        } else {
-            // Out of the pipeline (which unlinks it) at once, stopped on its own thread.
-            let _ = self.pipeline.remove(&src);
-            std::thread::spawn(move || {
-                let t = std::time::Instant::now();
-                let _ = src.set_state(gst::State::Null);
-                eprintln!("host: old sound capture stopped in {} ms", t.elapsed().as_millis());
-            });
-        }
+            eprintln!("host: old sound capture stopped in {} ms", t.elapsed().as_millis());
+        });
         self.pipeline.add(&new).map_err(|e| e.to_string())?;
         new.static_pad("src").ok_or("no sound output")?.link(&next).map_err(|e| format!("sound: {e}"))?;
         new.sync_state_with_parent().map_err(|e| format!("sound: {e}"))?;
@@ -1367,7 +1267,7 @@ impl Host {
             viewers.is_empty() && self.layers.lock().unwrap().is_empty()
         };
         let r = self.switch_preview(&mut self.preview.lock().unwrap(), on);
-        if idle && std::env::var_os("STREAMER_DEBUG_PREVIEW_NO_CAPTURE").is_none() {
+        if idle {
             let target = if on && r.is_ok() { gst::State::Playing } else { gst::State::Null };
             if self.pipeline.current_state() != target && self.pipeline.pending_state() != target {
                 eprintln!("host: capture {} for the preview", if target == gst::State::Playing { "started" } else { "stopped" });
@@ -1396,9 +1296,7 @@ impl Host {
             *p = Some(self.make_preview()?);
         }
         let p = p.as_ref().unwrap();
-        // STREAMER_DEBUG_PREVIEW_STUCK: it never turns on (the spoiled variant).
-        let on = on && std::env::var_os("STREAMER_DEBUG_PREVIEW_STUCK").is_none();
-        if p.on.swap(on, Ordering::SeqCst) != on {
+                if p.on.swap(on, Ordering::SeqCst) != on {
             eprintln!("host: preview {}", if on { "on" } else { "off" });
         }
         Ok(())
@@ -1491,9 +1389,6 @@ impl Host {
             }
             _ => q.width,
         };
-        if std::env::var_os("STREAMER_DEBUG_LAYER_SIZE").is_some() {
-            eprintln!("layer {q}: source {src:?} -> encoded {w}x{}", q.height);
-        }
         w
     }
 
@@ -1521,7 +1416,7 @@ impl Host {
         let bin = gst::parse::bin_from_description(&desc, true).map_err(|e| format!("layer {q}: {e}"))?;
         bin.set_property("name", format!("layer-{}x{}-{}-{}", q.width, q.height, q.fps, q.kbit));
         let tee = bin.by_name("ltee").unwrap();
-        if q.fps < self.cfg().mode.fps && std::env::var_os("STREAMER_DEBUG_VIDEORATE_ONLY").is_none() {
+        if q.fps < self.cfg().mode.fps {
             thin_frames(&bin.by_name("lqueue").unwrap(), q.fps);
         }
         let stats = if q == self.ceiling() { self.stats.clone() } else { Arc::new(HostStats::default()) };
@@ -1592,7 +1487,6 @@ impl Host {
         let _changes = match self.changes.try_lock() {
             Ok(c) => c,
             // The spoiled variant waits, as it did for `viewers`.
-            Err(std::sync::TryLockError::WouldBlock) if debug_reconfigure_viewers_lock() => self.changes.lock().unwrap_or_else(|e| e.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => return,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         };
@@ -1613,12 +1507,11 @@ impl Host {
                 used.insert(*q);
             }
         }
-        // While viewers remain the pipeline plays: park idle layers. Once it has stopped
-        // (no viewers) tearing them down is safe. STREAMER_DEBUG_DESTROY_LAYERS restores the
-        // tear-down while playing, the spoiled variant for the churn gate.
-        // Not when stuck: a layer's stop here has no time limit, and a stuck encoder would hold
-        // it (with `changes` and `viewers`) for good; parked only (stopped apart already).
-        let destroy = (viewers.is_empty() && !self.wedged.load(Ordering::SeqCst)) || std::env::var_os("STREAMER_DEBUG_DESTROY_LAYERS").is_some();
+        // While viewers remain the pipeline plays: park idle layers. Once it has stopped (no
+        // viewers) tearing them down is safe. Not when stuck: a layer's stop here has no time
+        // limit, and a stuck encoder would hold it (with `changes` and `viewers`) for good; parked
+        // only (stopped apart already).
+        let destroy = viewers.is_empty() && !self.wedged.load(Ordering::SeqCst);
         let idle: Vec<Quality> = self.layers.lock().unwrap().keys().filter(|q| !used.contains(q)).copied().collect();
         if !destroy {
             for q in idle {
@@ -1686,9 +1579,8 @@ impl Host {
     /// Moves viewer `id` to the layer at `want`, clamped to the host's quality. It keeps the
     /// current layer until the new one sends a keyframe, so the picture never stops.
     pub fn set_quality(&self, id: u64, want: Quality) -> Result<Quality, String> {
-        // STREAMER_DEBUG_NO_CLAMP is the spoiled variant for the layers gate.
         let _changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
-        let q = if std::env::var_os("STREAMER_DEBUG_NO_CLAMP").is_some() { want } else { want.clamp_to(self.ceiling()) };
+        let q = want.clamp_to(self.ceiling());
         if let Some(b) = self.viewers.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
             // Asking for the host's own quality means following it.
             b.want = (want != self.ceiling()).then_some(want);
@@ -1746,7 +1638,6 @@ impl Host {
         self.housekeeping_locked(&viewers);
         Ok(q)
     }
-
 
     pub fn running_time(&self) -> Option<u64> {
         clock::running_time(&self.pipeline)
@@ -1907,11 +1798,8 @@ impl Host {
         for e in branch.webrtc.iter().chain(&branch.elements) {
             e.sync_state_with_parent().map_err(|e| e.to_string())?;
         }
-        // STREAMER_DEBUG_LINK_FIRST links before the branch plays: the spoiled variant.
-        if std::env::var_os("STREAMER_DEBUG_LINK_FIRST").is_none() {
-            for (src, sink) in branch.unlinked.drain(..) {
-                src.link(&sink).map_err(|e| format!("viewer {id}: {e}"))?;
-            }
+        for (src, sink) in branch.unlinked.drain(..) {
+            src.link(&sink).map_err(|e| format!("viewer {id}: {e}"))?;
         }
         // A keyframe now, so the new viewer (who gets nothing before one) need not wait up
         // to a GOP. Marked, so the filter that keeps viewers' own requests away lets it pass.
@@ -2187,29 +2075,6 @@ impl Host {
         }
         let viewers = self.viewers.lock().unwrap_or_else(|e| e.into_inner());
         self.housekeeping_locked(&viewers);
-        if std::env::var_os("STREAMER_DEBUG_LEAKS").is_some() {
-            for e in branch.webrtc.iter().chain(&branch.elements) {
-                eprintln!(
-                    "leak check: {} refcount {} parent {:?} state {:?}",
-                    e.name(),
-                    e.ref_count(),
-                    e.parent().map(|p| p.name()),
-                    e.current_state()
-                );
-            }
-            let weak = branch.webrtc.as_ref().map(|w| w.downgrade());
-            let others: Vec<_> = branch.elements.iter().map(|e| e.downgrade()).collect();
-            drop(branch);
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(2));
-                let alive = others.iter().filter(|w| w.upgrade().is_some()).count();
-                match weak.and_then(|w| w.upgrade()) {
-                    Some(w) => eprintln!("leak check: webrtcbin of viewer {id} still alive, refcount {}", w.ref_count() - 1),
-                    None => eprintln!("leak check: webrtcbin of viewer {id} freed"),
-                }
-                eprintln!("leak check: {alive} of {} queue/payloader elements still alive", others.len());
-            });
-        }
     }
 
     /// Stops everything: all viewers and the pipeline.
@@ -2309,11 +2174,7 @@ impl Host {
         }
         let video_in = video_queue.static_pad("sink").unwrap();
         let pad = request_tee_pad(&tee);
-        let mut unlinked = vec![(pad.clone(), video_in.clone())];
-        if std::env::var_os("STREAMER_DEBUG_LINK_FIRST").is_some() {
-            pad.link(&video_in).map_err(|e| format!("viewer {id}: {e}"))?;
-            unlinked.clear();
-        }
+        let unlinked = vec![(pad.clone(), video_in.clone())];
         let video = VideoLink { quality: start, tee, pad, pending: None, retired: vec![] };
         let mut branch = Branch {
             want: None,
@@ -2387,11 +2248,7 @@ impl Host {
         gst::Element::link_many([&video_queue, &video_pay, &video_out]).unwrap();
         let video_in = video_queue.static_pad("sink").unwrap();
         let pad = request_tee_pad(&tee);
-        let mut unlinked = vec![(pad.clone(), video_in.clone())];
-        if std::env::var_os("STREAMER_DEBUG_LINK_FIRST").is_some() {
-            pad.link(&video_in).map_err(|e| format!("viewer {id}: {e}"))?;
-            unlinked.clear();
-        }
+        let unlinked = vec![(pad.clone(), video_in.clone())];
         let video = VideoLink { quality: start, tee, pad, pending: None, retired: vec![] };
         let mut branch = Branch {
             want: None,
@@ -2448,11 +2305,7 @@ impl Host {
         let tee = self.pipeline.by_name(tee).unwrap();
         let pad = tee.request_pad_simple("src_%u").unwrap();
         let sink = queue.static_pad("sink").unwrap();
-        if std::env::var_os("STREAMER_DEBUG_LINK_FIRST").is_some() {
-            pad.link(&sink).unwrap();
-        } else {
-            branch.unlinked.push((pad.clone(), sink));
-        }
+        branch.unlinked.push((pad.clone(), sink));
         branch.elements.extend([pay, queue]);
         branch.tee_pads.push((tee, pad));
     }
@@ -2498,29 +2351,6 @@ impl Host {
     }
 }
 
-/// Probe for viewer-chosen modes: STREAMER_DEBUG_SWITCH_SECS=N alternates the encoded size
-/// between the mode and 1280x720 every N seconds, so decoders meet a new resolution mid-stream
-/// exactly as when a viewer moves to another encoder.
-/// The captured size of a screen or window source, as far as it is known before capture
-/// starts; None for test sources (they are made at the mode's size).
-/// Test only: STREAMER_DEBUG_SOURCE_ERROR_SECS=N fails the first capture N seconds after its
-/// first frame, as a closed window does ("Capture item was closed": the source posts an
-/// error and sends EOS downstream).
-fn debug_source_error(pipeline: &gst::Pipeline) {
-    let Some(secs) = std::env::var("STREAMER_DEBUG_SOURCE_ERROR_SECS").ok().and_then(|v| v.parse::<f64>().ok()) else { return };
-    let Some(pad) = pipeline.by_name("srctee").and_then(|t| t.static_pad("sink")).and_then(|p| p.peer()) else { return };
-    let first = std::sync::OnceLock::new();
-    pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-        if first.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() < secs {
-            return gst::PadProbeReturn::Ok;
-        }
-        // Handled, not Drop: only then does the push return the probe's flow result.
-        info.data.take();
-        info.flow_res = Err(gst::FlowError::Error);
-        gst::PadProbeReturn::Handled
-    });
-}
-
 /// The capture: every element upstream of the capture tee.
 fn capture_elements(pipeline: &gst::Pipeline) -> Vec<gst::Element> {
     let mut out = Vec::new();
@@ -2531,32 +2361,6 @@ fn capture_elements(pipeline: &gst::Pipeline) -> Vec<gst::Element> {
         out.push(e);
     }
     out
-}
-
-/// Test only: STREAMER_DEBUG_SOURCE_STUCK makes the first capture's streaming thread hang for
-/// good once a change of source begins, so stopping it never returns (as a window capture
-/// that hung on stop).
-static DEBUG_STUCK: AtomicBool = AtomicBool::new(false);
-
-fn debug_source_stuck(pipeline: &gst::Pipeline) {
-    if std::env::var_os("STREAMER_DEBUG_SOURCE_STUCK").is_none() {
-        return;
-    }
-    let Some(pad) = pipeline.by_name("srctee").and_then(|t| t.static_pad("sink")).and_then(|p| p.peer()) else { return };
-    pad.add_probe(gst::PadProbeType::BUFFER, |_, _| {
-        while DEBUG_STUCK.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        gst::PadProbeReturn::Ok
-    });
-}
-
-/// Hangs the first capture's streaming thread (STREAMER_DEBUG_SOURCE_STUCK) and waits until
-/// it is caught there.
-fn debug_source_stuck_now() {
-    if std::env::var_os("STREAMER_DEBUG_SOURCE_STUCK").is_some() && !DEBUG_STUCK.swap(true, Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(100));
-    }
 }
 
 fn source_size(source: &Source) -> Option<(i32, i32)> {
@@ -2659,13 +2463,6 @@ fn state_within(e: gst::Element, state: gst::State, what: &str) -> Option<Result
     }
 }
 
-/// STREAMER_DEBUG_RECONFIGURE_VIEWERS_LOCK: `reconfigure` holds `viewers` throughout and stops
-/// the old sound capture itself, as before (the spoiled variant).
-fn debug_reconfigure_viewers_lock() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("STREAMER_DEBUG_RECONFIGURE_VIEWERS_LOCK").is_some())
-}
-
 /// STREAMER_DEBUG_HOST_OP_SLOW_MS=<n>: adding a viewer takes n ms more (tests).
 fn debug_host_op_slow_ms() -> Option<u64> {
     static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -2710,22 +2507,16 @@ fn request_tee_pad(tee: &gst::Element) -> gst::Pad {
 fn release_tee_pad(tee: &gst::Element, pad: &gst::Pad) {
     match pad.downcast_ref::<gst::GhostPad>() {
         Some(ghost) => {
-            // The tee first, so it stops pushing here; only then the ghost. Deactivating the
-            // ghost while the tee still pushed returned FLUSHING into the layer, which paused
-            // its queue and, through the capture tee, the capture itself: the whole host
-            // stopped (stress test, 2026-11-06). STREAMER_DEBUG_GHOST_FIRST is that order.
+            // The tee first, so it stops pushing here; only then the ghost. Deactivating the ghost
+            // while the tee still pushed returned FLUSHING into the layer, which paused its queue
+            // and, through the capture tee, the capture itself: the whole host stopped (stress
+            // test, 2026-11-06).
             let target = ghost.target();
-            let ghost_first = std::env::var_os("STREAMER_DEBUG_GHOST_FIRST").is_some();
-            if ghost_first {
-                let _ = ghost.set_active(false);
-            }
             if let Some(t) = &target {
                 tee.release_request_pad(t);
             }
             let _ = ghost.set_target(None::<&gst::Pad>);
-            if !ghost_first {
-                let _ = ghost.set_active(false);
-            }
+            let _ = ghost.set_active(false);
             if let Some(bin) = ghost.parent().and_downcast::<gst::Element>() {
                 let _ = bin.remove_pad(ghost);
             }
@@ -2737,7 +2528,6 @@ fn release_tee_pad(tee: &gst::Element, pad: &gst::Pad) {
 /// Keeps at most `fps` frames per second by timestamp, before the layer's videorate.
 /// videorate alone (drop-only, max-rate) let a 720p30 layer through at 60 fps after its
 /// first seconds, and the encoder, configured for 30, then sent 6.9 instead of 4 Mbit/s.
-/// STREAMER_DEBUG_VIDEORATE_ONLY leaves it to videorate: the spoiled variant.
 fn thin_frames(queue: &gst::Element, fps: u32) {
     let period = 1_000_000_000u64 / fps as u64;
     // Half a frame of slack, so capture jitter does not drop a frame that is due.

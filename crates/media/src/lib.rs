@@ -106,10 +106,8 @@ pub(crate) fn drain_bus_with(pipeline: &gst::Pipeline, label: &'static str, on_e
         .spawn(move || {
             // Ends once the pipeline is gone: waiting on its bus for good kept a thread (and
             // its handle and stack) per pipeline ever made, one per voice join (~0.1 MB each).
-            // STREAMER_DEBUG_BUS_WAIT_FOREVER: the old way (the spoiled variant).
-            let forever = std::env::var_os("STREAMER_DEBUG_BUS_WAIT_FOREVER").is_some();
             loop {
-                let wait: Option<gst::ClockTime> = if forever { None } else { Some(gst::ClockTime::from_mseconds(500)) };
+                let wait: Option<gst::ClockTime> = Some(gst::ClockTime::from_mseconds(500));
                 let Some(msg) = bus.timed_pop(wait) else {
                     if weak.upgrade().is_none() {
                         return;
@@ -120,7 +118,7 @@ pub(crate) fn drain_bus_with(pipeline: &gst::Pipeline, label: &'static str, on_e
                     // Branches added at runtime change the latency. Without recalculating
                     // it, rtpsession cannot map packets to running time, sends no sender
                     // reports, and the viewers' receiver reports carry no round-trip time.
-                    gst::MessageView::Latency(_) if std::env::var_os("STREAMER_DEBUG_NO_LATENCY").is_none() => {
+                    gst::MessageView::Latency(_) => {
                         if let Some(p) = weak.upgrade() {
                             let _ = p.recalculate_latency();
                         }
@@ -130,19 +128,6 @@ pub(crate) fn drain_bus_with(pipeline: &gst::Pipeline, label: &'static str, on_e
                         if let Some(f) = &on_error {
                             f(e.error().to_string(), e.src().cloned());
                         }
-                    }
-                    // STREAMER_DEBUG_STATES traces the pipeline's own state changes and the
-                    // async (preroll) messages that drive them.
-                    gst::MessageView::StateChanged(s)
-                        if std::env::var_os("STREAMER_DEBUG_STATES").is_some()
-                            && s.src().is_some_and(|o| o.type_().is_a(gst::Pipeline::static_type())) =>
-                    {
-                        eprintln!("{label}: pipeline {:?} -> {:?} (pending {:?})", s.old(), s.current(), s.pending())
-                    }
-                    gst::MessageView::AsyncStart(_) | gst::MessageView::AsyncDone(_)
-                        if std::env::var_os("STREAMER_DEBUG_STATES").is_some() =>
-                    {
-                        eprintln!("{label}: {:?} from {:?}", msg.type_(), msg.src().map(|s| s.path_string()))
                     }
                     gst::MessageView::Warning(w) => {
                         eprintln!("{label}: warning from {:?}: {}", w.src().map(|s| s.name()), w.error())
