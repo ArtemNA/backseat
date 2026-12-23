@@ -15,6 +15,7 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 - After a failed update the bar kept saying "Downloading"; pressing the button twice no longer installs twice.
 - A direct connection that failed to start no longer blocks the next one.
 - A chat key file that cannot be read is never replaced by a new one; a damaged one is kept beside it.
+- On a new installation with several rooms, one of them could be left without chat until a restart.
 
 ## 0.5.4
 
