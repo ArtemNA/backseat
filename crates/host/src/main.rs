@@ -239,7 +239,9 @@ fn main() {
             s.max_frame_bytes.swap(0, Ordering::Relaxed) / 1000,
             s.key_requests_dropped.load(Ordering::Relaxed),
         );
-        host.housekeeping();
+        for id in host.housekeeping().lost {
+            host.remove_viewer(id);
+        }
         // Layers below the host's own quality, started because some viewer asked for less.
         for l in host.layers().into_iter().filter(|l| l.quality != host.ceiling()) {
             let s = &l.stats;

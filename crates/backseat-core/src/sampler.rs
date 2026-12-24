@@ -565,7 +565,6 @@ fn sample(inner: &Mutex<Inner>) {
         }
         let since = *i.live_since.get_or_insert(now);
         drop(i);
-        h.housekeeping();
         if std::env::var_os("STREAMER_APP_DEBUG_STATS").is_some() {
             eprintln!(
                 "stats: live encoder {} viewers {} upload {:.2} Mbit/s layers {}",
