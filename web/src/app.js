@@ -3,7 +3,7 @@
 // list stays beside the room, and a watched stream beside the room's chat (app.css).
 
 import { face, h, icon, iconButton, initials, linked, part } from './dom.js';
-import { awaySince } from './idle.js';
+import { awaySince, Still } from './idle.js';
 import { isIos } from './install.js';
 import { inviteLink, newCode, readInvite } from './invite.js';
 import { BUILD, VERSION } from './build.js';
@@ -38,8 +38,10 @@ const LOW = 350;
 const NAME_MAX = 32, TITLE_MAX = 48;
 const OWN = 'own', AUTO = 'auto', BEST = '1080p60 8000', LIGHT = '720p30 2000';
 const QUALITIES = { [OWN]: null, [BEST]: '1080p60', '720p60 4000': '720p60', [LIGHT]: '720p30' };
+/** How often a stream that uses the server's traffic is looked after. */
+const STILL_MS = 5000;
 export const THEMES = ['dusk', 'slate', 'graphite', 'mocha', 'discord'];
-export const DEFAULTS = { showAway: true, suppress: true, quality: AUTO, mobile: LIGHT, lockText: true, theme: 'dusk', hold: false, voiceLoud: 100, streamLoud: 100 };
+export const DEFAULTS = { showAway: true, suppress: true, quality: AUTO, mobile: LIGHT, overServer: null, lockText: true, theme: 'dusk', hold: false, voiceLoud: 100, streamLoud: 100 };
 
 const FILES_MAX = 10;
 /**
@@ -60,8 +62,18 @@ export function fits({ name, size }, ios) {
 
 const mobileKnown = () => navigator.connection?.type !== undefined;
 
-/** What to ask of a streamer; null: their own quality. */
-export function wanted({ quality, mobile }, onMobile) {
+/** The qualities a stream over the server may have, the best first; at least one. `kbit`: its limit. */
+export function smallOnes(kbit) {
+  const fit = Object.keys(QUALITIES).filter(q => q !== OWN && Number(q.split(' ')[1]) <= kbit);
+  return fit.length ? fit : [`720p30 ${kbit}`];
+}
+
+/** What to ask of a streamer; null: their own quality. `small`: over the server, by its rules (`Relay.small`). */
+export function wanted({ quality, mobile, overServer }, onMobile, small = null) {
+  if (small) {
+    const may = smallOnes(small.kbit);
+    return may.includes(overServer) ? overServer : may[0];
+  }
   const one = quality === AUTO ? onMobile ? mobile : BEST : quality;
   return one === OWN ? null : one;
 }
@@ -168,11 +180,12 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     toasts.replaceChildren(one);
     setTimeout(() => one.remove(), TOAST_MS);
   };
-  const ask = (said, act, no = text.cancel) => {
+  const ask = (said, act, no = text.cancel, refuse = () => {}) => {
     const box = h('dialog', { class: 'ask', onclose: () => box.remove() }, h('p', {}, said),
-      h('div', { class: 'choices' }, h('button', { type: 'button', class: 'plain', onclick: () => box.close() }, no), h('button', { type: 'button', class: 'main', onclick: () => { box.close(); act(); } }, text.yes)));
+      h('div', { class: 'choices' }, h('button', { type: 'button', class: 'plain', onclick: () => { box.close(); refuse(); } }, no), h('button', { type: 'button', class: 'main', onclick: () => { box.close(); act(); } }, text.yes)));
     root.append(box);
     box.showModal();
+    return box;
   };
   /** Voice and watching are on one of our devices at a time: said before the other one loses them. */
   const takeOver = act => app.elsewhere ? ask(text.takeOver[app.elsewhere], act, text.no) : act();
@@ -322,7 +335,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     streamLog = new StreamLog();
     if (settings.streamLoud < 100) loudness.ready(alone);
     [rung, dark, before] = [0, 0, { decoded: 0, shown: shownFrames, at: 0 }];
-    app.watch(place, streamer, wanted(settings, navigator.connection?.type === 'cellular'));
+    app.watch(place, streamer, () => wanted(settings, navigator.connection?.type === 'cellular', place.links.small(streamer)));
     corner = null;
     if (at.screen !== 'room' || at.place !== place) goRoom(place);
     if (lying.matches) setFull(turned = true);
@@ -629,6 +642,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   /** The small window's corner once it was moved: [bottom, right]. */
   let corner = null;
   const watched = () => app.watching?.watch ?? null;
+  /** The rules of the stream watched, while it goes over the server's relay (`Relay.small`). */
+  const smallNow = () => app.watching?.place.links.small(watched().streamer) ?? null;
   const streamer = () => app.watching?.place.room.peers.get(watched().streamer) ?? null;
   const muteButton = on => iconButton(on ? 'vol' : 'voloff', on ? text.streamSoundOff : text.streamSoundOn, () => { streamSound = !streamSound; playStream(); update(); }, 'dark');
   const soundButton = on => iconButton(on ? 'vol' : 'voloff', text.volume, () => openSound(), 'dark');
@@ -691,9 +706,9 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   over.update = () => { lastSaid.update(); quick.update(); };
   const shown = [
     part('div', { class: 'waiting' }, () => !app.watching ? null : app.watching.place.state === 'lost' ? text.lost : !watched().now && text.waiting, said => said && [h('span', { class: 'spin' }), h('p', {}, said)]),
-    part('div', { class: 'controls up' }, () => ({ mode: mode(), writing, controls, now: watched()?.now, by: streamer()?.name, sound: streamSound, relayed: app.watching ? app.watching.place.links.limits(watched().streamer) !== null : false }), ({ mode, now, by, sound, relayed }) => writing ? [] : mode === 'mini' ? [muteButton(sound), h('span', { class: 'space' }), iconButton('close', text.stopWatching, () => app.unwatch(), 'dark')] : controls && [
+    part('div', { class: 'controls up' }, () => ({ mode: mode(), writing, controls, now: watched()?.now, by: streamer()?.name, sound: streamSound, relayed: app.watching ? app.watching.place.links.limits(watched().streamer) !== null : false, most: smallNow() && Number(wanted(settings, false, smallNow()).split(' ')[1]) }), ({ mode, now, by, sound, relayed, most }) => writing ? [] : mode === 'mini' ? [muteButton(sound), h('span', { class: 'space' }), iconButton('close', text.stopWatching, () => app.unwatch(), 'dark')] : controls && [
       mode === 'full' ? iconButton('small', text.notFull, () => setFull(false), 'dark') : iconButton('min', text.minimise, back, 'dark'),
-      h('strong', { class: 'live' }, by), h('span', { class: 'space' }), h('button', { type: 'button', class: 'pill', title: text.quality, onclick: () => openQuality() }, relayed && icon('server', 16), now ? `${now.height}p \u00b7 ${text.fps(now.fps)}` : text.quality),
+      h('strong', { class: 'live' }, by), h('span', { class: 'space' }), h('button', { type: 'button', class: 'pill', title: text.quality, onclick: () => openQuality() }, relayed && icon('server', 16), now ? `${now.height}p \u00b7 ${most ? text.upTo(most / 1000) : text.fps(now.fps)}` : text.quality),
       mode === 'room' && iconButton('close', text.stopWatching, () => app.unwatch(), 'dark')]),
     over,
     part('div', { class: 'controls down' }, () => ({ mode: mode(), lines, writing, controls, sound: streamSound && settings.streamLoud > 0, voice: app.speaking !== null, mic: app.mic, hold: settings.hold, by: streamer()?.name }), ({ mode, sound, voice, by }) => writing ? voice && talkOrMic(settings.hold ? 'round' : 'dark') : mode === 'mini' ? h('strong', { class: 'live' }, by) : !controls ? mode === 'full' && voice && talkOrMic(settings.hold ? 'round' : 'dark') : [
@@ -921,11 +936,14 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   };
 
   const openQuality = () => {
-    const box = openSheet(text.quality, null, h('div', { class: 'choice' }, Object.entries(qualities()).map(([quality, said]) => h('button', { type: 'button', class: 'set', 'aria-pressed': String(quality === settings.quality), onclick: () => {
-      setSettings({ quality });
-      watched()?.setQuality(wanted(settings, navigator.connection?.type === 'cellular'));
+    // Over the server a choice of its own: the one for a direct connection stays as it is.
+    const small = smallNow(), key = small ? 'overServer' : 'quality', now = small ? wanted(settings, false, small) : settings.quality;
+    const all = small ? smallOnes(small.kbit).map(q => [q, `${QUALITIES[q] ?? '720p30'} \u00b7 ${text.mbit(Number(q.split(' ')[1]) / 1000)}`]) : Object.entries(qualities());
+    const box = openSheet(text.quality, null, small && h('p', { class: 'quiet' }, text.smallStream(small.kbit / 1000), small.used !== null && ` ${text.used(small.used)}`), h('div', { class: 'choice' }, all.map(([quality, said]) => h('button', { type: 'button', class: 'set', 'aria-pressed': String(quality === now), onclick: () => {
+      setSettings({ [key]: quality });
+      watched()?.fit();
       box.close();
-    } }, h('span', { class: 'space' }, said), quality === settings.quality && h('span', { class: 'dot' })))),
+    } }, h('span', { class: 'space' }, said), quality === now && h('span', { class: 'dot' })))),
     h('button', { type: 'button', class: 'set', onclick: () => { if (streamLog) copy(streamLog.text(`${VERSION} ${BUILD}`)); box.close(); } }, h('span', { class: 'space' }, text.streamData), icon('copy', 20)));
   };
 
@@ -1133,7 +1151,26 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   let touchedAt = Date.now(), hiddenAt = document.hidden ? Date.now() : null;
   const tellAway = () => app.setAway(settings.showAway ? awaySince({ hiddenAt, touchedAt, speaking: app.speaking !== null, watching: app.watching !== null, now: Date.now() }) : null);
   for (const type of ['pointerdown', 'keydown', 'wheel']) document.addEventListener(type, () => { touchedAt = Date.now(); tellAway(); }, { passive: true, capture: true });
+  // A stream over the server's relay uses its traffic: not for nobody.
+  const still = new Still();
+  let question = null;
+  const lookStill = () => {
+    const said = still.look({ small: smallNow(), touchedAt, hiddenAt, now: Date.now() });
+    if (!said) return;
+    question?.close();
+    question = null;
+    if (said === 'here') return;
+    const { place, watch: { streamer } } = app.watching;
+    if (said === 'ask') question = ask(text.stillThere, () => {}, text.stopWatching, () => app.unwatch());
+    else {
+      app.unwatch();
+      question = ask(text.stoppedFor[said], () => watch(place, streamer), text.no);
+    }
+  };
+  setInterval(lookStill, STILL_MS);
   document.addEventListener('visibilitychange', () => {
+    // First with how it was: a phone may have stopped the page, and its clock, meanwhile.
+    lookStill();
     hiddenAt = document.hidden ? Date.now() : null;
     touchedAt = Date.now();
     tellAway();
