@@ -3,6 +3,13 @@
 
 /** A login is asked for at most this often, waited for this long, and not used with less left. */
 const ASK_EVERY_MS = 5000, LOGIN_WAIT_MS = 5000, LOGIN_LEFT_MS = 120_000;
+/**
+ * The waits before the first tries for a direct way beside the relay: the pair went over it before
+ * a direct link had its whole time. Then `retry_secs`, as the app.
+ */
+const SOON_MS = [1000, 60_000];
+/** For this long after a relay that did not work a direct link gets more time. */
+const FAILED_MS = 60_000;
 const LEVELS = ['normal', 'warn', 'limited', 'off'];
 
 const nothing = allow => !allow.chat && !allow.voice && !allow.stream && !allow.max_file && !allow.phone_kbit;
@@ -116,6 +123,9 @@ export class Relay {
     }
   }
 
+  /** Whether the relay did not work with `peer` a moment ago. */
+  failed(peer) { return Date.now() - (this.#noUse.get(peer) ?? -Infinity) < FAILED_MS; }
+
   /** The other side said so; false: nothing may go over a relay here. */
   heard(peer, on) {
     if (!this.allow) return false;
@@ -143,6 +153,7 @@ export class Relay {
     if (!this.#rules) return false;
     const b = this.#backOf(peer), [first, max] = this.#waits;
     b.due = null;
+    if (!relayed) b.soon = 0;
     if (b.returned === null) return relayed;
     const lately = Date.now() - b.returned < first;
     // The usual wait after the first such break, then longer each time; one that held starts over.
@@ -165,15 +176,19 @@ export class Relay {
   // The way back to a direct connection.
 
   #backOf(peer) {
-    if (!this.#back.has(peer)) this.#back.set(peer, { wait: null, due: null, trying: false, returned: null });
+    if (!this.#back.has(peer)) this.#back.set(peer, { wait: null, due: null, soon: 0, trying: false, returned: null });
     return this.#back.get(peer);
   }
 
-  /** Whether `peer`, on the relay now, is to be tried directly beside it: then it is, until `tried`. */
-  due(peer) {
+  /**
+   * Whether `peer`, on the relay now, is to be tried directly beside it: then it is, until `tried`.
+   * `offers`: our side offers; the other one does the later tries itself.
+   */
+  due(peer, offers = true) {
     if (!this.#rules || this.#turnFirst) return false;
-    const b = this.#backOf(peer);
-    b.due ??= Date.now() + (b.wait ?? this.#waits[0]);
+    const b = this.#backOf(peer), soon = b.wait === null ? SOON_MS[b.soon] : undefined;
+    if (!offers && soon === undefined) return false;
+    b.due ??= Date.now() + Math.min(soon ?? Infinity, b.wait ?? this.#waits[0]);
     if (b.trying || Date.now() < b.due) return false;
     return b.trying = true;
   }
@@ -182,6 +197,7 @@ export class Relay {
   tried(peer, returned) {
     const b = this.#backOf(peer);
     [b.trying, b.due] = [false, null];
+    b.soon = returned ? 0 : b.soon + 1;
     if (!returned) return;
     b.returned = Date.now();
     this.#via.delete(peer);
