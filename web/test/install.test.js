@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { pickLanguage, way } from '../src/install.js';
-import { install, isComputer, isPhone } from '../src/install.js';
+import { install, Installing, isComputer, isPhone } from '../src/install.js';
 import { STRINGS, textsFor } from '../src/strings.js';
 
 const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1';
@@ -55,7 +55,7 @@ test('a mouse makes no computer of a phone, and Windows has its own app', () => 
 test('how a computer\u2019s browser installs the page', () => {
   const chrome = LINUX.replace('X11; Linux x86_64', 'Macintosh; Intel Mac OS X 10_15_7');
   const firefox = 'Mozilla/5.0 (X11; Linux x86_64; rv:150.0) Gecko/20100101 Firefox/150.0';
-  assert.deepEqual([{ ua: MAC }, { ua: chrome }, { ua: chrome, offered: true }, { ua: LINUX }, { ua: firefox }].map(install), ['dock', 'menu', 'button', 'menu', null]);
+  assert.deepEqual([{ ua: MAC }, { ua: chrome }, { ua: chrome, asks: true }, { ua: LINUX }, { ua: firefox }].map(install), ['dock', 'menu', 'button', 'menu', null]);
 });
 
 test('a computer is not told of a phone', () => {
@@ -69,4 +69,61 @@ test('a computer is not told of a phone', () => {
     const said = JSON.stringify(computer, (key, v) => ['about', 'onPhone', 'onPhoneLink', 'signInHow', 'signInWhere', 'notOurs', 'noSave', 'tooBigHere', 'mobile'].includes(key) ? undefined : typeof v === 'function' ? String(v) : v);
     assert.doesNotMatch(said, /phone(?!\w)(?<!microphone)|телефон/i, lang);
   }
+});
+
+const CHROME = LINUX.replace('X11; Linux x86_64', 'Macintosh; Intel Mac OS X 10_15_7');
+/** A browser's window. `mode`: its display mode; `kept`: what the tab keeps over a reload. */
+function browser({ ua = CHROME, mode = 'browser', kept = new Map(), ...more } = {}) {
+  const queries = [];
+  const win = Object.assign(new EventTarget(), {
+    navigator: { userAgent: ua, ...more },
+    performance: { at: 0, now() { return this.at; } },
+    sessionStorage: { getItem: key => kept.get(key) ?? null, setItem: (key, value) => kept.set(key, value) },
+    matchMedia: query => {
+      const made = Object.defineProperty(new EventTarget(), 'matches', { get: () => query === `(display-mode: ${mode})` });
+      queries.push(made);
+      return made;
+    },
+    becomes: next => { mode = next; for (const query of queries) query.dispatchEvent(new Event('change')); },
+  });
+  return win;
+}
+
+test('the browser\u2019s offer opens its own question, once', async () => {
+  const win = browser(), installing = new Installing(win);
+  assert.equal(installing.way(), 'menu');
+  let asked = 0;
+  const offer = Object.assign(new Event('beforeinstallprompt', { cancelable: true }), { prompt: async () => { asked++; } });
+  win.dispatchEvent(offer);
+  assert.deepEqual([offer.defaultPrevented, installing.way()], [true, 'button']);
+  assert.equal(await installing.now(), true);
+  assert.deepEqual([asked, installing.way()], [1, 'menu']);
+});
+
+test('with no offer a newer browser is asked itself, and one that asks nothing is told from a person who refuses', async t => {
+  t.mock.method(console, 'warn', () => {});
+  const refuses = after => async () => { win.performance.at += after; throw Object.assign(new Error(), { name: 'AbortError' }); };
+  const win = browser({ install: async () => {} }), installing = new Installing(win);
+  assert.equal(installing.way(), 'button');
+  assert.equal(await installing.now(), true);
+  win.navigator.install = refuses(2000);
+  assert.equal(await installing.now(), true, 'the person refused');
+  win.navigator.install = refuses(5);
+  assert.equal(await installing.now(), false, 'the browser did');
+});
+
+test('what is installed is not offered: not in its window, nor in the tab it was installed from', () => {
+  const kept = new Map(), win = browser({ kept, install: async () => {} }), installing = new Installing(win);
+  let changes = 0;
+  installing.changed = () => { changes++; };
+  assert.deepEqual([installing.installed, installing.way()], [false, 'button']);
+  win.becomes('standalone');
+  assert.ok(changes > 0, 'the tab became the window of the app');
+  assert.deepEqual([installing.installed, installing.way()], [true, null]);
+  win.becomes('fullscreen');
+  assert.deepEqual([installing.installed, new Installing(browser({ kept, mode: 'fullscreen' })).way()], [true, null], 'also over a reload');
+  assert.equal(new Installing(browser({ mode: 'fullscreen' })).way(), 'menu', 'a tab on the whole screen');
+  const tab = browser(), left = new Installing(tab);
+  tab.dispatchEvent(new Event('appinstalled'));
+  assert.deepEqual([left.installed, left.way()], [false, null]);
 });

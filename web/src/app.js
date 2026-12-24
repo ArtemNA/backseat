@@ -97,10 +97,10 @@ export function wanted({ quality, mobile, overServer }, onMobile, small = null) 
 
 /**
  * Shows `app` (a `Backseat`) in `root`. `updates`: the `Update`, or null. `engine`: the loaded pkg/chat_web.js; `settings`: as
- * `DEFAULTS`; `lang`; `signIn()`: leaves the app for the camera; `installed`: opened from the Home Screen.
- * `computer`: a Mac or Linux; `installing`: how to install the page there (`main.js`), or null.
+ * `DEFAULTS`; `lang`; `signIn()`: leaves the app for the camera.
+ * `computer`: a Mac or Linux; `installing`: whether and how the page is installed (`install.js`).
  */
-export function showApp(root, app, { engine, settings, lang, updates, signIn, signal, installed = false, computer = false, installing = null }) {
+export function showApp(root, app, { engine, settings, lang, updates, signIn, signal, computer = false, installing }) {
   const text = textsFor(lang, computer).ui;
   const face = computer ? namedFace : keyFace;
   /** A computer's own screens (desktop.js); null on a phone or a tablet. */
@@ -494,7 +494,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   /** The profile was made in this browser and its file never saved: true, false, or when it was last put off. */
   let onlyHere = false;
   const guard = part('div', { class: 'news guard', role: 'status' }, () => (computer || at.screen in TABS) && !updates?.ready && app.places.length > 0 && (onlyHere === true || (onlyHere && Date.now() - onlyHere > GUARD_MS)), now => now && [
-    h('div', { class: 'space' }, h('strong', {}, text.guard.title), h('div', { class: 'sub' }, text.guard.why, installing?.way() === 'dock' && ` ${text.guard.safari}`)),
+    h('div', { class: 'space' }, h('strong', {}, text.guard.title), h('div', { class: 'sub' }, text.guard.why, computer && installing.way() === 'dock' && ` ${text.guard.safari}`)),
     h('button', { type: 'button', class: 'plain', onclick: () => { onlyHere = Date.now(); kept.set({ onlyHere }).catch(() => {}); update(); } }, text.guard.later),
     h('button', { type: 'button', class: 'main', onclick: askSaveFile }, text.guard.save),
   ]);
@@ -1071,7 +1071,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
 
   const enterRoom = async (room, name) => {
     goRoom(await app.add({ ...room, name: name || app.myName || 'phone' }), true);
-    if (installed) navigator.serviceWorker?.ready.then(offerPush).catch(() => {});
+    if (installing.installed) navigator.serviceWorker?.ready.then(offerPush).catch(() => {});
   };
   const labelled = (said, field) => h('label', {}, h('span', {}, said), field);
   const addScreen = () => {
@@ -1170,14 +1170,17 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     update();
   };
   const askSaveFile = () => ask(text.fileSecret, saveFile);
-  const openInstall = () => {
-    const by = installing.way();
-    if (by === 'button') return installing.now();
+  const openInstall = async () => {
+    let by = installing.way();
+    if (by === 'button') {
+      if (await installing.now()) return;
+      by = 'menu';
+    }
     openSheet(text.installApp, null, h('p', {}, text.installBy[by]),
       by === 'dock' && h('button', { type: 'button', class: 'main', onclick: () => { sheet.close(); askSaveFile(); } }, text.saveFile));
   };
   const setTheme = theme => { document.documentElement.dataset.theme = theme; setSettings({ theme }); };
-  const settingsState = () => ({ settings, push: push?.on ?? null, fetched: files.fetched });
+  const settingsState = () => ({ settings, push: push?.on ?? null, fetched: files.fetched, install: computer && installing.way() !== null });
   /** The settings' groups, by name; false: none now. */
   const settingGroups = () => ({
     voice: group(text.voiceAndWatching, flip(text.holdToTalk, settings.hold, () => setHold(!settings.hold)), flip(text.suppress, settings.suppress, async () => {
@@ -1190,7 +1193,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       flip(text.lockText, settings.lockText, () => setSettings({ lockText: !settings.lockText })), act(text.turnOff, null, turnOff),
     ] : [act(text.turnOn, null, turnOn)]),
     pictures: Object.keys(settings.pictures).length > 0 && group(text.pictures, ...Object.entries(settings.pictures).map(([whom, called]) => flip(called, true, () => setSettings({ pictures: Object.fromEntries(Object.entries(settings.pictures).filter(([w]) => w !== whom)) })))),
-    profile: group([text.profile, app.myName].filter(Boolean).join(', '), act(text.key, app.me.slice(0, 8), () => copy(app.me)), flip(text.showAway, settings.showAway, () => { setSettings({ showAway: !settings.showAway }); tellAway(); }), act(text.again, null, signIn), act(text.saveFile, null, askSaveFile), installing?.way() && act(text.installApp, null, openInstall)),
+    profile: group([text.profile, app.myName].filter(Boolean).join(', '), act(text.key, app.me.slice(0, 8), () => copy(app.me)), flip(text.showAway, settings.showAway, () => { setSettings({ showAway: !settings.showAway }); tellAway(); }), act(text.again, null, signIn), act(text.saveFile, null, askSaveFile), computer && installing.way() && act(text.installApp, null, openInstall)),
     look: group(text.look, pc ? pc.themes() : choose(text.theme, text.themes, settings.theme, setTheme),
       choose(STRINGS[lang].language, Object.fromEntries(Object.entries(STRINGS).map(([code, { name }]) => [code, name])), lang, async language => { await kept.set({ language }); location.reload(); }),
       files.fetched > 0 && act(text.kept, size(files.fetched), () => ask(text.forget(size(files.fetched)), () => files.forget().catch(() => toast(text.notKept))))),
@@ -1374,8 +1377,9 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     if (mine) app.setPush(mine);
     update();
     // Someone new is asked once in a room: before it there is nothing to be told of.
-    if (installed && app.places.length) await offerPush(on);
+    if (installing.installed && app.places.length) await offerPush(on);
   }).catch(() => {});
+  installing.changed = () => update();
   open();
   if (computer && !app.places.length) go({ screen: 'add' });
   // As the program opens: in the room one was in last.

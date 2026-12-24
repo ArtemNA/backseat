@@ -8,7 +8,8 @@ What is here:
 - `index.html`, `src/main.js`, `src/install.js`, `src/strings.js`: the page that installs it (a
   button on Android, the steps on an iPhone or iPad). On Windows it has the app to download and
   `icons/page.svg`, a code with the page's address; on a Mac or Linux it opens
-  in the browser, with a new profile or one brought along, and installing is a choice.
+  in the browser, with a new profile or one brought along, and installing is a choice: the browser's
+  own question where it has one, else how to do it, and nothing once it is installed.
 - `src/signin.js`: this phone gets the profile of a PC with Backseat by the code that "Add a phone"
   shows there (`crates/chat/src/handover.rs`).
 - `src/desktop.js`, `desktop.css`: a computer's screens, laid out as the Windows app's
