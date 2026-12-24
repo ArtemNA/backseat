@@ -47,6 +47,12 @@ export class Chat {
         return ret >>> 0;
     }
     /**
+     * This person is the first in voice in this room: told to the phones of who is not here.
+     */
+    firstInVoice() {
+        wasm.chat_firstInVoice(this.__wbg_ptr);
+    }
+    /**
      * Text came on the chat link with `peer`.
      * @param {number} peer
      * @param {string} text
@@ -180,6 +186,27 @@ export class Chat {
             return getStringFromWasm0(ret[0], ret[1]);
         } finally {
             wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * Kept messages with all the words of `text`, newest first (JSON).
+     * @param {string} text
+     * @param {number} limit
+     * @returns {string}
+     */
+    search(text, limit) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const val2 = +limit;
+            const ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.chat_search(this.__wbg_ptr, ptr0, len0, val2);
+            deferred3_0 = ret[0];
+            deferred3_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
         }
     }
     /**

@@ -1,3 +1,5 @@
+import { DEFAULTS, showApp as showRooms } from './app.js';
+import { Backseat } from './backseat.js';
 import { pickLanguage, way } from './install.js';
 import * as kept from './kept.js';
 import { scan } from './qr.js';
@@ -12,6 +14,8 @@ const chosen = await kept.get('language').catch(() => null);
 const lang = pickLanguage([chosen, ...navigator.languages], Object.keys(STRINGS));
 const text = STRINGS[lang];
 document.documentElement.lang = lang;
+const settings = { ...DEFAULTS, ...await kept.get('settings').catch(() => null) };
+document.documentElement.dataset.theme = settings.theme;
 
 const element = (tag, content, props = {}) => Object.assign(document.createElement(tag), { textContent: content }, props);
 const button = (content, act, props = {}) => {
@@ -75,21 +79,66 @@ function showWindows() {
   );
 }
 
-function showDesktop() {
+async function showDesktop() {
   onComputer();
+  if (await kept.get('profile').catch(() => null)) return openRooms();
   show(element('p', text.noApp), button(text.here, showApp, { className: 'link' }));
 }
 
-/** `said`: what the last try came to. */
+const loadEngine = async () => {
+  const engine = await import('../pkg/chat_web.js');
+  await engine.default();
+  return engine;
+};
+
+/** The rooms, or how to sign in. `said`: what the last try came to. */
 async function showApp(said) {
   const profile = await kept.get('profile').catch(() => null);
+  if (typeof said !== 'string' && profile) return openRooms();
   show(
     ...typeof said === 'string' ? [element('p', said, { role: 'alert' })] : [],
-    ...profile ? [element('p', text.signedIn(profile.public.slice(0, 8)))] : [],
-    button(profile ? text.again : text.signIn, showCamera),
-    quiet(profile ? text.app : text.signInHow),
+    button(text.signIn, showCamera),
+    quiet(text.signInHow),
+    button(text.fromFile, takeFile, { className: 'link' }),
+    ...profile ? [button(text.cancel, () => location.reload(), { className: 'link' })] : [],
     element('a', text.check, { href: 'check.html' }),
   );
+}
+
+async function openRooms() {
+  let engine, app;
+  try {
+    engine = await loadEngine();
+    app = await Backseat.start(engine);
+  } catch (error) {
+    console.warn('rooms:', error);
+    return showApp(text.failed.damaged);
+  }
+  const root = element('div', '', { id: 'app' });
+  document.body.classList.add('in');
+  document.body.append(root);
+  // Not asked again: the browser may drop what is kept of a page it takes for a passing one.
+  navigator.storage?.persist?.().catch(() => {});
+  showRooms(root, app, { engine, settings, lang, signIn: async () => {
+    await app.stop();
+    root.remove();
+    document.body.classList.remove('in');
+    await showCamera();
+  } });
+}
+
+function takeFile() {
+  const field = element('input', '', { type: 'file', accept: '.json,application/json' });
+  field.addEventListener('change', async () => {
+    try {
+      await keepProfile(await field.files[0].text(), await loadEngine());
+      location.reload();
+    } catch (error) {
+      console.warn('profile file:', error);
+      showApp(text.failed.file);
+    }
+  });
+  field.click();
 }
 
 async function showCamera() {
@@ -98,11 +147,10 @@ async function showCamera() {
   show(video, says, button(text.cancel, () => stop.abort()));
   let why = 'camera';
   try {
-    const engine = await import('../pkg/chat_web.js');
-    await engine.default();
+    const engine = await loadEngine();
     const take = read => readCode(read) !== null || void (says.textContent = text.notOurs);
     const read = await scan(video, engine, { signal: stop.signal, take });
-    if (read === null) return showApp();
+    if (read === null) return await kept.get('profile') ? location.reload() : showApp();
     why = 'broken';
     says.textContent = '\u2026';
     show(says);
@@ -110,11 +158,13 @@ async function showCamera() {
     // The PC may answer only while this page runs.
     const awake = await navigator.wakeLock?.request('screen').catch(() => null);
     try {
-      await keepProfile(await signIn(readCode(read), device(), { progress }), engine);
+      const code = readCode(read);
+      await keepProfile(await signIn(code, device(), { progress }), engine, code.server);
     } finally {
       awake?.release();
     }
-    showApp();
+    // The chat's engine takes a history before any chat: from the start.
+    location.reload();
   } catch (error) {
     console.warn('sign in:', error);
     showApp(text.failed[error.message] ?? text.failed[why]);
