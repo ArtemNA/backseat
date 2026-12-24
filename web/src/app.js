@@ -14,6 +14,7 @@ import { ALL, subscribe, subscription, unsubscribe } from './push.js';
 import { Loudness } from './loudness.js';
 import { StreamLog } from './streamlog.js';
 import { STRINGS } from './strings.js';
+import { Flow } from './watch.js';
 import { noZoom, seen as inSightOf } from './zoom.js';
 
 const PAGE = 50;
@@ -58,6 +59,17 @@ export const plainName = name => name.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, ''
 export function fits({ name, size }, ios) {
   const save = !ios || size <= SAVE_MAX, clip = clipType(name);
   return { get: save || clip !== null, save, clip };
+}
+
+/** What is said under our messages of `all`, by id: each one nobody else has yet says so (the last
+ *  one why, too), and only the last one that it came. `app`: `me`, `delivered`, `onOurDevice`. */
+export function sentStates(all, app) {
+  const mine = all.filter(m => m.author === app.me);
+  return Object.fromEntries(mine.map((m, i) => {
+    const last = i === mine.length - 1;
+    if (app.delivered(m.id) > 0) return [m.id, last && 'delivered'];
+    return [m.id, !last ? 'not' : app.onOurDevice(m.id) ? 'ours' : 'waiting'];
+  }).filter(([, state]) => state));
 }
 
 const mobileKnown = () => navigator.connection?.type !== undefined;
@@ -221,6 +233,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   let apart = false;
   /** The phone would not play `alone` outside a tap: tried again in the next one. */
   let refused = false;
+  /** What comes of the watched stream: counted by `flow`, now `flowing`, and shown in the open panel (`openQuality`). */
+  let flow = null, flowing = null, numbers = null;
   let streamLog = null, shownFrames = 0, rung = 0, dark = 0, before = { decoded: 0, shown: 0, at: 0 };
   const countFrames = () => video.requestVideoFrameCallback?.(() => { shownFrames++; countFrames(); });
   countFrames();
@@ -297,10 +311,13 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   };
   setInterval(async () => {
     const { place, watch } = app.watching ?? {};
-    if (!watch) { streamLog = null; return; }
+    if (!watch) { streamLog = flow = flowing = null; return; }
     const report = await place.links.stats(watch.streamer);
     if (!report || !streamLog || app.watching?.watch !== watch) return;
     const stats = [...report.values()];
+    if (flow?.watch !== watch) flow = Object.assign(new Flow(), { watch });
+    flowing = flow.look(stats);
+    numbers?.update();
     streamLog.look({ heard: [`stream ${loudness.said(alone)}`, ...[...voices.values()].map(v => `voice ${loudness.said(v.sound)}`)], stats, sdp: place.links.descriptions(watch.streamer), video, track: seen.find(t => t.kind === 'video'), sound: seen.find(t => t.kind === 'audio'), presented: shownFrames });
     heal(stats.find(s => s.type === 'inbound-rtp' && s.kind === 'video')?.framesDecoded ?? 0);
   }, 1000);
@@ -379,7 +396,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     const live = app.members(place).filter(m => m.streaming).map(m => m.name);
     const inVoice = place.voice.members.size + (app.speaking === place ? 1 : 0);
     const last = app.history(place.conv, { limit: 1 })[0];
-    return { label: place.label, live, inVoice, state: place.state, unread: app.unread[place.conv] ?? 0, here: at.place === place, last: last ? lastLine(last) : app.members(place).length ? text.here(app.members(place).length + 1) : text.nobody };
+    return { label: place.label, live, inVoice, state: place.state, unread: app.unread[place.conv] ?? 0, here: at.place === place, last: last ? lastLine(last) : app.headcount(place) > 1 ? text.here(app.headcount(place)) : text.nobody };
   };
   const row = (picture, name, said, { unread, here, act }) => h('button', { type: 'button', class: `row${here ? ' here' : ''}${unread ? ' new' : ''}`, onclick: act }, picture, h('span', { class: 'lines' }, h('span', { class: 'name' }, name), h('span', { class: 'said' }, said)), badge(unread));
   const roomSaid = r => r.live.length || r.inVoice ? [
@@ -552,15 +569,14 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     const answer = m => { reply = m; answering.update(); field.focus(); };
     const log = h('div', { class: 'log', role: 'log', tabindex: 0 }, part('div', { class: 'messages' }, () => {
       const all = app.history(conv, { limit });
-      const mine = all.findLast(m => m.author === app.me);
-      return { all, people: [...new Set(all.map(m => m.author))].map(k => app.name(k)), last: mine && { id: mine.id, sent: app.delivered(mine.id) > 0 ? 'delivered' : app.onOurDevice(mine.id) ? 'ours' : 'waiting' } };
-    }, ({ all, last }) => {
+      return { all, people: [...new Set(all.map(m => m.author))].map(k => app.name(k)), sent: sentStates(all, app) };
+    }, ({ all, sent }) => {
       let today = null;
       if (!all.length) return h('p', { class: 'quiet' }, text.empty);
       return all.flatMap(m => {
         const date = day.format(m.ts), next = date !== today;
         today = date;
-        return [next && h('h2', { class: 'day' }, date), message(m, conv, answer, { said: all.find(x => x.id === m.reply_to), sent: m.id === last?.id && last.sent })];
+        return [next && h('h2', { class: 'day' }, date), message(m, conv, answer, { said: all.find(x => x.id === m.reply_to), sent: sent[m.id] })];
       });
     }));
     log.update = () => {
@@ -822,7 +838,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       // Not in voice at all: the bar below asks to join.
       !here && elsewhere && h('div', { class: 'voices' }, voice.slice(0, 4).map(v => face(v.name, v.key, 28)), h('span', { class: 'space' }, voice.length ? text.inVoice(voice.length) : text.noVoice), h('button', { type: 'button', class: 'plain', disabled: state !== 'in', onclick: () => joinVoice(place) }, icon('head', 20), text.joinVoice)),
     ]);
-    const head = part('div', {}, () => ({ label: place.label, n: app.members(place).length + 1, state: place.state, more: elsewhere() }), ({ label, n, state }) => top(label, state === 'in' ? text.here(n) : '', iconButton('invite', text.invite, () => invite(place)), iconButton('people', text.members, () => go({ screen: 'people', place }))));
+    const head = part('div', {}, () => ({ label: place.label, n: app.headcount(place), state: place.state, more: elsewhere() }), ({ label, n, state }) => top(label, state === 'in' ? text.here(n) : '', iconButton('invite', text.invite, () => invite(place)), iconButton('people', text.members, () => go({ screen: 'people', place }))));
     const [log, composer] = chat(place.conv, text.roomChat);
     const node = h('section', { class: 'room' }, head, hole, strip, h('div', { class: 'chat' }, log, composer));
     node.update = () => {
@@ -939,11 +955,14 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     box.speak();
   };
 
+  const tenth = new Intl.NumberFormat(lang, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  const flowText = now => [`${now.width}\u00d7${now.height}`, text.fps(now.fps), text.mbit(tenth.format(now.kbit / 1000)), now.codec, text.losses(tenth.format(now.lost)), now.relayed ? text.byServer : text.straight].filter(Boolean).join(' \u00b7 ');
   const openQuality = () => {
     // Over the server a choice of its own: the one for a direct connection stays as it is.
     const small = smallNow(), key = small ? 'overServer' : 'quality', now = small ? wanted(settings, false, small) : settings.quality;
     const all = small ? smallOnes(small.kbit).map(q => [q, `${QUALITIES[q] ?? '720p30'} \u00b7 ${text.mbit(Number(q.split(' ')[1]) / 1000)}`]) : Object.entries(qualities());
-    const box = openSheet(text.quality, null, small && h('p', { class: 'quiet' }, text.smallStream(small.kbit / 1000), small.used !== null && ` ${text.used(small.used)}`), h('div', { class: 'choice' }, all.map(([quality, said]) => h('button', { type: 'button', class: 'set', 'aria-pressed': String(quality === now), onclick: () => {
+    numbers = part('p', { class: 'numbers' }, () => flowing, now => now ? flowText(now) : text.measuring);
+    const box = openSheet(text.quality, null, numbers, small && h('p', { class: 'quiet' }, text.smallStream(small.kbit / 1000), small.used !== null && ` ${text.used(small.used)}`), h('div', { class: 'choice' }, all.map(([quality, said]) => h('button', { type: 'button', class: 'set', 'aria-pressed': String(quality === now), onclick: () => {
       setSettings({ [key]: quality });
       watched()?.fit();
       box.close();

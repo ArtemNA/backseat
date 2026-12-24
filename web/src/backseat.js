@@ -70,6 +70,12 @@ class Place {
   }
 }
 
+/**
+ * How many people `members` and we are (`Backseat.members`). One under our name `me` who has shown
+ * no key yet is taken for our other device, on its way.
+ */
+export const heads = (members, me) => 1 + new Set(members.filter(m => !m.mine && (m.key || m.name !== me)).map(m => m.key ?? m.id)).size;
+
 /** Events: `change` (anything shown), `message` {message, live}, `moved` (voice or watching went on on another device), `no-stream` (none comes over the relay), `relay-level` (`Links`), `not-kept`. */
 export class Backseat extends EventTarget {
   #engine; #profile; #push; #without; #names; #others = new Map(); #meetings = new Map(); #devices; #busy = null; #away = null; #sound = true; #mic = true; #hold = false; #talks = false; #track = null;
@@ -254,14 +260,17 @@ export class Backseat extends EventTarget {
   /** How a person is called: as they were known last, else the start of their key. */
   name(key) { return key === this.me ? this.myName : this.#names[key] ?? key.slice(0, KEY_SHOWN); }
 
-  /** Everyone else in a room, one for each: {id, key, name, trusted, streaming, speaking, between, old, relayed, streams, missed, away}. `away`: for how many minutes; `relayed`: over the relay; `streams`: a stream of theirs can come; `missed`: no connection, for the relay's traffic is used up. Our own other devices only when they do something. */
+  /** Everyone else in a room, one for each: {id, key, name, trusted, streaming, speaking, between, old, relayed, streams, missed, away}. `away`: for how many minutes; `relayed`: over the relay; `streams`: a stream of theirs can come; `missed`: no connection, for the relay's traffic is used up. Our own other devices (`mine`) only when they do something. */
   members(place) {
     const { links } = place, missed = new Set(links.missed);
     return [...place.room.peers.values()].map(p => {
       const known = place.known.get(p.id);
-      return { id: p.id, key: known?.key ?? null, name: p.name, trusted: known?.trusted ?? null, streaming: p.streaming, speaking: place.voice.members.has(p.id), between: place.between.has(p.id), old: place.old.has(p.id), relayed: links.limits(p.id) !== null, streams: place.streams(p.id), missed: missed.has(p.id), away: place.away(p.id) };
-    }).filter(m => !(m.key === this.me || (m.key === null && place.ours.has(m.id))) || m.streaming || m.speaking);
+      return { id: p.id, key: known?.key ?? null, mine: known?.key === this.me || (!known?.key && place.ours.has(p.id)), name: p.name, trusted: known?.trusted ?? null, streaming: p.streaming, speaking: place.voice.members.has(p.id), between: place.between.has(p.id), old: place.old.has(p.id), relayed: links.limits(p.id) !== null, streams: place.streams(p.id), missed: missed.has(p.id), away: place.away(p.id) };
+    }).filter(m => !m.mine || m.streaming || m.speaking);
   }
+
+  /** How many people are in a room, us too: one person's devices are one. */
+  headcount(place) { return heads(this.members(place), this.myName); }
 
   /** Everyone who is in any room of ours, one for each: {key, name, place, trusted, streaming, speaking, away}. */
   people() {
