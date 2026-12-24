@@ -22,6 +22,7 @@ const PATHS = {
   search: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l5 5"/>',
   headoff: '<path d="M4 14v-2a8 8 0 0116 0v2"/><rect x="3" y="14" width="4" height="6" rx="1.5"/><rect x="17" y="14" width="4" height="6" rx="1.5"/><path d="M3 3l18 18"/>',
   voloff: '<path d="M4 10v4h4l5 4V6L8 10zM17 10l4 4M21 10l-4 4"/>',
+  server: '<rect x="3" y="3" width="18" height="7.500" rx="2"/><rect x="3" y="13.500" width="18" height="7.500" rx="2"/><path d="M7 6.750h.01M7 17.250h.01"/>',
   close: '<path d="M6 6l12 12M18 6L6 18"/>',
   reply: '<path d="M9 7l-5 5 5 5M4 12h9a6 6 0 016 6"/>',
 };

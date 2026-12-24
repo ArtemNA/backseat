@@ -5,8 +5,8 @@ const ALIVE_MS = 1000;
 const RETRY_MS = [500, 1000, 2000, 5000, 10000];
 
 /**
- * Events (`detail`): `welcome` {id, peers, title, resumed}, `peer` (joined or changed),
- * `left` (an id), `signal` {from, kind, payload}, `error` (text), `down` (ms until the next try).
+ * Events (`detail`): `welcome` {id, peers, title, resumed, relay}, `peer` (joined or changed),
+ * `relay` {rules, login} (crates/protocol, `relay`), `left` (an id), `signal` {from, kind, payload}, `error` (text), `down` (ms until the next try).
  */
 export class Room extends EventTarget {
   #url; #join; #pass; #ws; #alive; #retry; #resume = null; #tries = 0; #closed = false;
@@ -78,7 +78,7 @@ export class Room extends EventTarget {
       this.#resume = m.token ? { id: m.id, token: m.token } : null;
       this.peers = new Map(m.peers.filter(p => p.id !== m.id).map(p => [p.id, p]));
       for (const id of gone) this.#emit('left', id);
-      this.#emit('welcome', { id: m.id, peers: [...this.peers.values()], title: m.title ?? null, resumed });
+      this.#emit('welcome', { id: m.id, peers: [...this.peers.values()], title: m.title ?? null, resumed, relay: m.relay ?? null });
     } else if (m.type === 'peer_joined' || m.type === 'peer_updated') {
       this.peers.set(m.peer.id, m.peer);
       this.#emit('peer', m.peer);
@@ -87,6 +87,8 @@ export class Room extends EventTarget {
       this.#emit('left', m.id);
     } else if (m.type === 'signal') {
       this.#emit('signal', { from: m.from, kind: m.kind, payload: m.payload });
+    } else if (m.type === 'relay') {
+      this.#emit('relay', { rules: m.rules, login: m.login ?? null });
     } else if (m.type === 'error') {
       this.#emit('error', m.message);
     }

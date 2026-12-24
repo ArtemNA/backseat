@@ -1,7 +1,12 @@
 // The one connection with each member (crates/media/src/chat.rs and link.rs), a browser's side:
 // voice, a stream's picture and sound, and the chat's and files' data channels. This side never
 // sends a stream. What the chat's frames say is not looked at here.
+//
+// Over the server's relay (TURN) when nothing direct works, and back from it by a second, direct
+// link made beside the relay's (the trial): the app's own way (crates/media/src/chat/relay.rs),
+// but no hole is punched: a page cannot.
 
+import { Relay } from './relay.js';
 import { binding, drop, fromApp, toApp, videoFormats } from './sdp.js';
 
 const VERSION = '2';
@@ -9,8 +14,16 @@ const KEEPALIVE = 'ka';
 const KEEPALIVE_MS = 2000;
 const DEAD_MS = 6000;
 const OPEN_MS = 20000;
+/** A link just made is not made anew because the other side asks: both saw the last one break. */
+const AGAIN_MS = 3000;
 /** No more than this waits in a files channel (the app's `HIGH`): the chat's text keeps its place. */
 const HIGH = 256 * 1024;
+/** How long a trial has to open, stays up before it is taken, and is kept by who answers it. */
+const TRIAL_OPEN_MS = 20000, SETTLE_MS = 10000, TRIAL_MS = 60000;
+/** On the trial's chat channel, before any chat frame: both take the trial. */
+const GO = 'x-go';
+/** How long the new link has for its proof, and the old one is kept after our voice left it. */
+const PROOF_MS = 15000, OLD_LINK_MS = 2500;
 
 /** The m-lines, in the app's order. */
 const TRACKS = ['voice', 'video', 'sound'];
@@ -18,20 +31,28 @@ const TRACKS = ['voice', 'video', 'sound'];
 /**
  * Events (`detail` has the member's `peer` id): `track` {peer, what, track} (`what`: 'voice',
  * 'video' or 'sound'), `open` {peer} and `closed` {peer} of the chat channel, `text` {peer, text}
- * and `data` {peer, data} from the chat's and files' channels.
+ * and `data` {peer, data} from the chat's and files' channels. `closed` and `open` with `moved`: the
+ * pair moved from the relay to a direct link, and the voice goes on over the old one until `prove`.
+ * `path` {peer}: what `limits` says of the member changed; `relay-level` (the level): the relay's traffic
+ * is running out, and someone here is on it.
  * `without`: stream formats this browser names and does not show (see `refuse`).
  */
 export class Links extends EventTarget {
-  #room; #config; #without; #links = new Map(); #known = new Set(); #mic = null; #hears = null; #timer;
+  #room; #config; #without; #links = new Map(); #trials = new Map(); #old = new Map(); #known = new Set(); #relay; #mic = null; #hears = null; #timer;
 
   constructor(room, { iceServers = [], without = [] } = {}) {
     super();
     this.#room = room;
     this.#config = { iceServers, bundlePolicy: 'max-bundle' };
     this.#without = [...without];
-    room.addEventListener('welcome', e => e.detail.peers.forEach(p => this.#greet(p.id)));
+    this.#relay = new Relay(() => room.send({ type: 'relay' }));
+    room.addEventListener('welcome', e => {
+      this.#told(e.detail.relay ?? null);
+      e.detail.peers.forEach(p => this.#greet(p.id));
+    });
+    room.addEventListener('relay', e => this.#told(e.detail.rules, e.detail.login));
     room.addEventListener('peer', e => this.#greet(e.detail.id));
-    room.addEventListener('left', e => { this.#known.delete(e.detail); this.#close(e.detail); });
+    room.addEventListener('left', e => { this.#known.delete(e.detail); this.#close(e.detail); this.#relay.gone(e.detail); });
     room.addEventListener('signal', e => {
       const { from, kind, payload } = e.detail;
       if (kind.startsWith('m/')) this.#take(from, kind.slice(2), payload);
@@ -43,16 +64,56 @@ export class Links extends EventTarget {
   setMic(track, hears = null) {
     this.#mic = track;
     this.#hears = hears && new Set(hears);
-    for (const [peer, link] of this.#links) link.voice?.replaceTrack(this.#micFor(peer));
+    this.#feed();
   }
 
-  #micFor(peer) { return !this.#hears || this.#hears.has(peer) ? this.#mic : null; }
+  /** Each link has the microphone, or not. */
+  #feed() {
+    for (const [peer, link] of [...this.#links, ...[...this.#old].map(([peer, { link }]) => [peer, link])]) link.voice?.replaceTrack(this.#micFor(peer, link));
+  }
+
+  /** Of two links while the pair moves only one has it: the app plays what comes on both. */
+  #micFor(peer, link) {
+    const goes = (!this.#hears || this.#hears.has(peer)) && link.proven && (!link.relayed || this.#relay.limits.voice);
+    return goes ? this.#mic : null;
+  }
+
+  /** What may go to and from `peer`, {chat, voice, stream, max_file}; null: anything, it is not on the relay. */
+  limits(peer) { return this.#links.get(peer)?.relayed ? this.#relay.limits : null; }
+
+  /** Members with no connection only because the relay's traffic is used up. */
+  get missed() { return this.#relay.missed; }
+
+  /** Whether the pair is moving from the relay to a direct link that is not proven yet. */
+  moving(peer) { return this.#old.has(peer) && !this.#links.get(peer)?.proven; }
+
+  /** `peer` proved who they are on the link they are on now: our voice moves to it. */
+  prove(peer) {
+    if (!this.moving(peer)) return;
+    const old = this.#old.get(peer);
+    clearTimeout(old.timer);
+    old.link.proven = false;
+    this.#links.get(peer).proven = true;
+    this.#feed();
+    // Theirs may still come on the old one.
+    old.timer = setTimeout(() => this.#dropOld(peer), OLD_LINK_MS);
+  }
 
   /** Whether the chat channel with `peer` is open. */
   up(peer) { return this.#links.get(peer)?.chat?.readyState === 'open'; }
 
   /** What comes from `peer` as `what` (see `track`); null with no link. */
-  track(peer, what) { return this.#links.get(peer)?.tracks[what] ?? null; }
+  track(peer, what) {
+    const now = this.#links.get(peer), old = this.#old.get(peer)?.link.tracks[what];
+    return (old && !(now?.proven && now.tracks[what]?.muted === false) ? old : now?.tracks[what]) ?? null;
+  }
+
+  /** The voices that come from `peer`: two while the pair moves, and one of them is silent. */
+  voices(peer) {
+    const now = this.#links.get(peer);
+    // Nothing from who is not proven on it: someone in between could speak under their name.
+    return [this.moving(peer) ? null : now, this.#old.get(peer)?.link].map(link => link?.tracks.voice).filter(Boolean);
+  }
 
   /** A chat frame to `peer`; false when its channel is not open. */
   sendText(peer, text) {
@@ -145,51 +206,94 @@ export class Links extends EventTarget {
     if (kind === 'hi') {
       if (!link) this.#make(peer);
       else if (payload === 'join') { this.#close(peer); this.#make(peer); }
-      else if (payload === 'again' && link.offers) this.#remake(peer);
+      else if (payload === 'again' && link.offers) {
+        if (link.wasUp) this.#remake(peer);
+        else if (Date.now() - link.made >= AGAIN_MS) this.#failed(peer, link);
+      }
     } else if (kind === 'bye') {
       this.#close(peer);
+    } else if (kind === 'relay') {
+      // Said about the link being made too: theirs goes over the relay, so ours does.
+      if (this.#relay.heard(peer, payload === '1') && payload === '1' && link && !link.wasUp && !link.relayed) this.#onRelay(peer, link);
+    } else if (kind.startsWith('x-')) {
+      this.#takeTrial(peer, kind.slice(2), payload);
     } else if (kind === 'offer' || kind === 'answer') {
       const to = link ?? this.#make(peer);
       this.#step(peer, to, () => this.#describe(peer, to, kind, payload));
     } else if (kind === 'ice' && link) {
-      const space = payload.indexOf(' ');
-      const candidate = { sdpMLineIndex: Number(payload.slice(0, space)), candidate: payload.slice(space + 1) };
-      // One that does not parse or is of a kind not known here costs only itself.
-      this.#step(peer, link, () => link.pc.addIceCandidate(candidate).catch(() => {}));
+      this.#candidate(peer, link, payload);
     }
   }
 
+  #candidate(peer, link, payload) {
+    const space = payload.indexOf(' ');
+    const candidate = { sdpMLineIndex: Number(payload.slice(0, space)), candidate: payload.slice(space + 1) };
+    // One that does not parse or is of a kind not known here costs only itself.
+    this.#step(peer, link, () => link.pc.addIceCandidate(candidate).catch(() => {}));
+  }
+
+  /** Whether `link` is the one with `peer`, or the one tried beside it. */
+  #here(peer, link) { return this.#links.get(peer) === link || this.#trials.get(peer) === link; }
+
   /** Runs `step` after the link's earlier ones (candidates wait for the description). */
   #step(peer, link, step) {
-    link.steps = link.steps.then(() => this.#links.get(peer) === link ? step() : undefined).catch(error => {
+    link.steps = link.steps.then(() => this.#here(peer, link) ? step() : undefined).catch(error => {
       console.warn(`link with ${peer}:`, error);
-      if (this.#links.get(peer) === link) this.#close(peer);
+      if (this.#trials.get(peer) === link) this.#giveUp(peer);
+      else if (this.#links.get(peer) === link) this.#close(peer);
     });
   }
 
   /** A new link; the lower id offers. */
   #make(peer) {
+    const link = this.#build(peer, this.#links, '');
+    this.#step(peer, link, () => this.#way(peer, link));
+    if (link.offers) this.#step(peer, link, () => this.#offer(peer, link));
+    return link;
+  }
+
+  /** A link kept in `of`; `x`: before the kinds of its messages. */
+  #build(peer, of, x) {
     const pc = new RTCPeerConnection(this.#config);
-    const link = { pc, offers: this.#room.id < peer, made: Date.now(), heard: 0, steps: Promise.resolve(), chat: null, files: null, voice: null, tracks: {} };
-    this.#links.set(peer, link);
+    const link = { pc, x, offers: this.#room.id < peer, made: Date.now(), heard: 0, wasUp: false, relayed: false, proven: !x, failing: false, steps: Promise.resolve(), chat: null, files: null, voice: null, tracks: {} };
+    of.set(peer, link);
     pc.onicecandidate = e => {
-      if (e.candidate?.candidate) this.#say(peer, 'ice', `${e.candidate.sdpMLineIndex} ${e.candidate.candidate}`);
+      if (e.candidate?.candidate) this.#say(peer, `${x}ice`, `${e.candidate.sdpMLineIndex} ${e.candidate.candidate}`);
     };
     pc.ondatachannel = e => this.#channel(peer, link, e.channel);
     pc.ontrack = e => {
       const what = TRACKS[pc.getTransceivers().indexOf(e.transceiver)];
       if (!what) return;
       link.tracks[what] = e.track;
-      this.#emit('track', { peer, what, track: e.track });
+      const tell = () => { if (this.#links.get(peer) === link) this.#emit('track', { peer, what, track: e.track }); };
+      e.track.addEventListener('unmute', tell);
+      tell();
     };
-    if (link.offers) this.#step(peer, link, () => this.#offer(peer, link));
     return link;
+  }
+
+  /** Before anything of the link is made: over the relay, or directly. */
+  async #way(peer, link) {
+    const servers = await this.#relay.over(peer);
+    if (!servers || this.#links.get(peer) !== link) return;
+    link.made = Date.now();
+    // Theirs is marked so too, whatever made us take it.
+    this.#say(peer, 'relay', '1');
+    // Nothing direct beside it: what may go through depends on knowing which way it goes.
+    if (servers.length) link.pc.setConfiguration({ ...this.#config, iceServers: servers, iceTransportPolicy: 'relay' });
+    this.#onRelay(peer, link);
+  }
+
+  #onRelay(peer, link) {
+    link.relayed = true;
+    this.#feed();
+    this.#emit('path', { peer });
   }
 
   async #offer(peer, link) {
     const { pc } = link;
     link.voice = pc.addTransceiver('audio', { direction: 'sendrecv' }).sender;
-    await link.voice.replaceTrack(this.#micFor(peer));
+    await link.voice.replaceTrack(this.#micFor(peer, link));
     // The app answers only what it could send both ways.
     pc.addTransceiver('video', { direction: 'sendrecv' });
     pc.addTransceiver('audio', { direction: 'sendrecv' });
@@ -197,35 +301,43 @@ export class Links extends EventTarget {
     this.#channel(peer, link, pc.createDataChannel('files'));
     const { sdp } = await pc.createOffer();
     await pc.setLocalDescription({ type: 'offer', sdp: toApp(drop(sdp, this.#without)) });
-    this.#say(peer, 'offer', pc.localDescription.sdp);
+    this.#say(peer, `${link.x}offer`, pc.localDescription.sdp);
   }
 
   async #describe(peer, link, type, sdp) {
     const { pc } = link;
+    // To an offer of the link before this one.
+    if (type === 'answer' && pc.signalingState !== 'have-local-offer') return;
     await pc.setRemoteDescription({ type, sdp: drop(fromApp(sdp), this.#without) });
     if (type === 'answer') return;
     const [voice] = pc.getTransceivers();
     voice.direction = 'sendrecv';
     link.voice = voice.sender;
-    await link.voice.replaceTrack(this.#micFor(peer));
+    await link.voice.replaceTrack(this.#micFor(peer, link));
     await pc.setLocalDescription(await pc.createAnswer());
-    this.#say(peer, 'answer', pc.localDescription.sdp);
+    this.#say(peer, `${link.x}answer`, pc.localDescription.sdp);
   }
 
   #channel(peer, link, channel) {
     if (channel.label === 'files') {
       link.files = channel;
       channel.binaryType = 'arraybuffer';
-      channel.onmessage = e => this.#emit('data', { peer, data: e.data });
+      channel.onmessage = e => { if (this.#links.get(peer) === link) this.#emit('data', { peer, data: e.data }); };
     } else if (channel.label === 'chat') {
       link.chat = channel;
       const open = () => {
         link.heard = Date.now();
+        // A trial's is told when it is taken.
+        if (this.#links.get(peer) !== link) return;
+        link.wasUp = true;
+        this.#relay.opened(peer);
         this.#emit('open', { peer });
       };
       channel.onmessage = e => {
         link.heard = Date.now();
-        if (e.data !== KEEPALIVE) this.#emit('text', { peer, text: e.data });
+        if (e.data === GO && this.#trials.get(peer) === link) this.#adopt(peer);
+        // The link that was left says nothing more.
+        else if (e.data !== KEEPALIVE && this.#links.get(peer) === link) this.#emit('text', { peer, text: e.data });
       };
       if (channel.readyState === 'open') open();
       else channel.onopen = open;
@@ -234,15 +346,46 @@ export class Links extends EventTarget {
 
   #tick() {
     const now = Date.now();
-    for (const [peer, link] of this.#links) {
-      if (link.chat?.readyState === 'open' && now - (link.said ?? 0) >= KEEPALIVE_MS) {
-        link.said = now;
-        link.chat.send(KEEPALIVE);
-      }
-      const dead = link.heard ? now - link.heard >= DEAD_MS : now - link.made >= OPEN_MS;
-      if (!dead) continue;
-      this.#anew(peer, link);
+    for (const [, link] of [...this.#links, ...this.#trials]) {
+      if (link.chat?.readyState !== 'open' || now - (link.said ?? 0) < KEEPALIVE_MS) continue;
+      link.said = now;
+      link.chat.send(KEEPALIVE);
     }
+    for (const [peer, link] of [...this.#links]) {
+      if (link.heard ? now - link.heard >= DEAD_MS : now - link.made >= OPEN_MS) this.#failed(peer, link);
+      else if (link.offers && this.#onRelayNow(peer) && this.#relay.due(peer)) this.#tryDirect(peer);
+    }
+    for (const [peer, trial] of [...this.#trials]) this.#lookAt(peer, trial, now);
+  }
+
+  /** The link with `peer` did not come up, or broke: made anew, by another way if need be. */
+  async #failed(peer, link) {
+    if (link.failing) return;
+    link.failing = true;
+    // Asked for early, so it is here when it is needed.
+    this.#relay.ask();
+    const { wasUp } = link;
+    let over = false;
+    if (wasUp) over = this.#relay.broke(peer, link.relayed) && await this.#relay.ready();
+    // One that never opened over the relay: directly again.
+    else if (link.relayed) this.#goVia(peer, false);
+    else {
+      over = await this.#relay.ready();
+      if (!over) this.#relay.noWay(peer);
+    }
+    if (this.#links.get(peer) !== link) return;
+    link.failing = false;
+    // Opened after all.
+    if (!wasUp && link.wasUp) return;
+    if (over) this.#goVia(peer, true);
+    this.#anew(peer, link);
+    this.#emit('path', { peer });
+  }
+
+  /** The next link with `peer` goes over the relay, or not; the other side is told. */
+  #goVia(peer, on) {
+    this.#relay.go(peer, on);
+    this.#say(peer, 'relay', on ? '1' : '0');
   }
 
   #anew(peer, link) {
@@ -260,10 +403,112 @@ export class Links extends EventTarget {
   }
 
   #close(peer) {
+    this.#dropTrial(peer);
     const link = this.#links.get(peer);
     if (!link) return;
+    this.#dropOld(peer);
     this.#links.delete(peer);
     link.pc.close();
     if (link.chat) this.#emit('closed', { peer });
+  }
+
+  // The relay
+
+  /** The server's rules now, with a login if it gave one. */
+  #told(rules, login) {
+    const worse = this.#relay.told(rules, login);
+    const on = [...this.#links].filter(([, link]) => link.relayed);
+    if (worse && on.length) this.#emit('relay-level', rules.level);
+    for (const [peer, link] of on) {
+      // Nothing may go through any more: the links on it leave it.
+      if (!this.#relay.allow) this.#failed(peer, link);
+      else this.#emit('path', { peer });
+    }
+    this.#feed();
+  }
+
+  #onRelayNow(peer) {
+    const link = this.#links.get(peer);
+    return Boolean(link?.relayed && !link.failing && link.chat?.readyState === 'open');
+  }
+
+  /** The offering side's try for a direct link beside the relay's. */
+  #tryDirect(peer) {
+    this.#say(peer, 'x-try');
+    const trial = this.#build(peer, this.#trials, 'x-');
+    this.#step(peer, trial, () => this.#offer(peer, trial));
+  }
+
+  /** `payload` of a trial's message ("x-" taken off). */
+  #takeTrial(peer, kind, payload) {
+    const trial = this.#trials.get(peer);
+    if (kind === 'try' || kind === 'offer') {
+      if (!this.#onRelayNow(peer)) return this.#say(peer, 'x-end');
+      if (kind === 'try') return;
+      this.#dropTrial(peer);
+      const made = this.#build(peer, this.#trials, 'x-');
+      this.#step(peer, made, () => this.#describe(peer, made, kind, payload));
+    } else if (!trial) {
+      // Given up here already.
+    } else if (kind === 'answer') this.#step(peer, trial, () => this.#describe(peer, trial, kind, payload));
+    else if (kind === 'ice') this.#candidate(peer, trial, payload);
+    else if (kind === 'end') this.#dropTrial(peer);
+  }
+
+  #lookAt(peer, trial, now) {
+    // The one who answers lets go of one that was not taken by then.
+    if (!trial.offers) return now - trial.made >= TRIAL_MS && this.#dropTrial(peer);
+    if (!this.#onRelayNow(peer)) return this.#giveUp(peer);
+    const good = trial.chat?.readyState === 'open' && now - trial.heard < KEEPALIVE_MS * 2;
+    if (good) {
+      trial.since ??= now;
+      if (now - trial.since >= SETTLE_MS && this.#adopt(peer)) this.#links.get(peer).chat.send(GO);
+    } else if (trial.since || now - trial.made >= TRIAL_OPEN_MS) this.#giveUp(peer);
+  }
+
+  #giveUp(peer) {
+    this.#dropTrial(peer);
+    this.#say(peer, 'x-end');
+  }
+
+  #dropTrial(peer) {
+    const trial = this.#trials.get(peer);
+    if (!trial) return;
+    this.#trials.delete(peer);
+    trial.pc.close();
+    this.#relay.tried(peer, false);
+  }
+
+  /** The trial becomes the pair's link; the relay's goes once the voice has moved. */
+  #adopt(peer) {
+    const link = this.#trials.get(peer), old = this.#links.get(peer);
+    if (!this.#onRelayNow(peer) || link?.chat?.readyState !== 'open') return false;
+    this.#trials.delete(peer);
+    this.#links.set(peer, link);
+    this.#relay.tried(peer, true);
+    [link.wasUp, link.heard] = [true, Date.now()];
+    this.#old.set(peer, { link: old, timer: setTimeout(() => this.#unproven(peer, link), PROOF_MS) });
+    // Told once this is over: our word (`GO`) goes before the chat's.
+    queueMicrotask(() => {
+      if (this.#links.get(peer) !== link) return;
+      this.#emit('closed', { peer, moved: true });
+      this.#emit('open', { peer, moved: true });
+      this.#emit('path', { peer });
+    });
+    return true;
+  }
+
+  #unproven(peer, link) {
+    this.#dropOld(peer);
+    if (this.#links.get(peer) === link) this.#failed(peer, Object.assign(link, { heard: 0 }));
+  }
+
+  #dropOld(peer) {
+    const old = this.#old.get(peer);
+    if (!old) return;
+    clearTimeout(old.timer);
+    this.#old.delete(peer);
+    old.link.pc.close();
+    this.#emit('path', { peer });
   }
 }

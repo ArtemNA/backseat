@@ -162,7 +162,7 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
   };
   const hear = () => {
     const place = app.speaking;
-    const now = new Map((place?.voice.heard ?? []).map(peer => [`${place.saved.room} ${peer}`, place.links.track(peer, 'voice')]).filter(([, track]) => track));
+    const now = new Map((place?.voice.heard ?? []).flatMap(peer => place.links.voices(peer)).map(track => [track.id, track]));
     for (const [id, one] of voices) if (now.get(id) !== one.track) { one.sound.srcObject = null; voices.delete(id); }
     for (const [id, track] of now) {
       if (voices.has(id)) continue;
@@ -329,9 +329,9 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
   const fileCard = (f, conv) => {
     const id = f.file_id, can = fits(f, ios), percent = n => Math.floor(100 * n / Math.max(1, f.size));
     const name = plainName(f.name), get = () => files.get(f, conv);
-    const card = part('div', { class: 'card' }, () => files.state(id), ({ is, received, why, sent, thumb: pic }) => {
+    const card = part('div', { class: 'card' }, () => files.state(id), ({ is, received, direct, why, sent, thumb: pic }) => {
       if (is === 'done' && isPicture(name) && pic === undefined) lookAt(f);
-      const how = is === 'getting' ? `${percent(received)}%` : is === 'waiting' ? text.fileWaiting : is === 'failed' ? text.fileFailed[why] ?? why : is === 'remote' && !can.get ? text.tooBigHere : null;
+      const how = is === 'getting' ? `${percent(received)}%` : is === 'waiting' ? (direct ? text.fileDirect : text.fileWaiting) : is === 'failed' ? text.fileFailed[why] ?? why : is === 'remote' && !can.get ? text.tooBigHere : null;
       const said = h('div', { class: 'sub' }, [size(f.size), how, sent !== undefined && text.taken(percent(sent))].filter(Boolean).join(' \u00b7 '));
       if (is === 'done' && pic) return [h('button', { type: 'button', class: 'pic', 'aria-label': name, onclick: () => view(f) }, h('img', { src: urlOf(id, pic), alt: '' })), sent !== undefined && said];
       const act = is === 'done' ? can.save && iconButton('down', text.saveIt, () => save(f)) : is === 'remote' ? can.get && iconButton('down', text.get, get) : is === 'failed' ? iconButton('down', text.retry, get) : iconButton('close', text.cancel, () => files.cancel(id));
@@ -458,10 +458,11 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
         select(text.quality, qualities(), quality, to => { setSettings({ quality: to }); watched()?.setQuality(wanted(settings, navigator.connection?.type === 'cellular')); })]),
     ];
     const stage = h('div', { class: 'stage' }, h('div', { class: 'picture' }, video, shown.slice(0, -1)), shown.at(-1));
-    const strip = part('div', { class: 'strip' }, () => ({ live: app.members(place).filter(m => m.streaming && m.id !== watched()?.streamer), voice: [...place.voice.members.keys()].map(id => ({ name: place.room.peers.get(id)?.name ?? '', key: place.known.get(id)?.key })), here: app.speaking === place, state: place.state, why: place.why, warnings: warnings(place).length }), ({ live, voice, here, state, why, warnings: n }) => [
+    const strip = part('div', { class: 'strip' }, () => ({ live: app.members(place).filter(m => m.streaming && m.id !== watched()?.streamer), voice: [...place.voice.members.keys()].map(id => ({ name: place.room.peers.get(id)?.name ?? '', key: place.known.get(id)?.key })), here: app.speaking === place, state: place.state, why: place.why, warnings: warnings(place).length, missed: app.members(place).filter(m => m.missed).map(m => m.name) }), ({ live, voice, here, state, why, warnings: n, missed }) => [
       state !== 'in' && h('p', { class: 'quiet' }, { joining: text.joining, lost: text.lost, refused: text.refused }[state], state === 'refused' && why ? `: ${why}` : ''),
       n > 0 && h('button', { type: 'button', class: 'warn', onclick: () => go({ screen: 'people', place }) }, icon('people'), warnings(place)[0].trusted === false ? text.newKey : warnings(place)[0].between ? text.between : text.tooOld),
-      ...live.map(m => h('button', { type: 'button', class: 'stream', onclick: () => watch(place, m.id) }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name)), h('span', { class: 'main' }, text.watch))),
+      missed.length > 0 && h('p', { class: 'quiet' }, icon('server', 20), h('span', {}, h('strong', {}, text.noWay(missed.join(', '))), ` ${text.noWayHint}`)),
+      ...live.map(m => !m.streams ? h('div', { class: 'stream' }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name)), h('button', { type: 'button', class: 'plain', 'aria-label': text.noStream, onclick: () => toast(text.noStream) }, icon('server', 20))) : h('button', { type: 'button', class: 'stream', onclick: () => watch(place, m.id) }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name)), h('span', { class: 'main' }, text.watch))),
       !here && h('div', { class: 'voices' }, voice.slice(0, 4).map(v => face(v.name, v.key, 28)), h('span', { class: 'space' }, voice.length ? text.inVoice(voice.length) : text.noVoice), h('button', { type: 'button', class: 'plain', disabled: state !== 'in', onclick: () => joinVoice(place) }, icon('head', 20), text.joinVoice)),
     ]);
     const head = part('div', {}, () => ({ label: place.label, n: app.members(place).length + 1, state: place.state }), ({ label, n, state }) => top(label, state === 'in' ? text.here(n) : '', iconButton('invite', text.invite, () => invite(place)), iconButton('people', text.members, () => go({ screen: 'people', place }))));
@@ -484,10 +485,13 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
     return node;
   };
 
+  /** Beside someone reached over the relay. */
+  const overServer = () => h('span', { class: 'relayed', title: text.relayed }, icon('server', 14), text.overServer);
+
   const voiceScreen = () => {
     const { place } = at;
-    const people = part('div', { class: 'people' }, () => app.speaking === place && { others: [...place.voice.members].map(([id, s]) => ({ id, ...s, name: place.room.peers.get(id)?.name ?? '', key: place.known.get(id)?.key ?? null, talks: talking.has(id) })), mic: app.mic, sound: app.sound }, now => now && [
-      ...now.others.map(o => h('div', { class: `person${o.talks ? ' talks' : ''}` }, face(o.name, o.key, 88), h('strong', {}, o.name), h('span', { class: 'sub' }, !o.sound ? text.soundOff : !o.mic ? text.micOff : o.talks ? text.talks : text.silent))),
+    const people = part('div', { class: 'people' }, () => app.speaking === place && { others: [...place.voice.members].map(([id, s]) => ({ id, ...s, name: place.room.peers.get(id)?.name ?? '', key: place.known.get(id)?.key ?? null, talks: talking.has(id), relayed: place.links.limits(id) !== null })), mic: app.mic, sound: app.sound }, now => now && [
+      ...now.others.map(o => h('div', { class: `person${o.talks ? ' talks' : ''}` }, face(o.name, o.key, 88), h('strong', {}, o.name), h('span', { class: 'sub' }, !o.sound ? text.soundOff : !o.mic ? text.micOff : o.talks ? text.talks : text.silent, o.relayed && overServer()))),
       h('div', { class: `person${now.mic ? '' : ' muted'}` }, face(app.myName, app.me, 88), h('strong', {}, app.myName), h('span', { class: 'sub' }, !now.sound ? text.youSoundOff : now.mic ? text.youMicOn : text.youMicOff)),
     ]);
     const big = (name, label, said, act, bad) => h('button', { type: 'button', class: `big${bad ? ' bad' : ''}`, 'aria-label': label, onclick: act }, h('span', { class: 'disc' }, icon(name, 28)), said);
@@ -508,8 +512,9 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
   const peopleScreen = () => {
     const { place } = at;
     const people = part('div', { class: 'scroll' }, () => app.members(place), members => [
-      ...members.map(m => h('div', { class: 'member' }, h('div', { class: 'line' }, face(m.name, m.key, 44), h('div', { class: 'titles' }, h('strong', {}, m.name), h('div', { class: 'sub' }, m.streaming ? text.live(m.name) : m.speaking ? text.speaking : m.key || m.old ? text.online : text.connecting)),
+      ...members.map(m => h('div', { class: 'member' }, h('div', { class: 'line' }, face(m.name, m.key, 44), h('div', { class: 'titles' }, h('strong', {}, m.name), h('div', { class: 'sub' }, m.streaming ? text.live(m.name) : m.speaking ? text.speaking : m.key || m.old ? text.online : text.connecting, m.relayed && overServer())),
         m.key && m.trusted && m.key !== app.me && iconButton('chat', text.write(m.name), () => goPrivate(app.privateWith(m.key)))), warned(m, place))),
+      members.some(m => m.relayed) && h('p', { class: 'quiet' }, text.relayed),
       !members.length && h('p', { class: 'quiet' }, text.nobody),
       h('button', { type: 'button', class: 'main', onclick: () => invite(place) }, text.invite),
       h('button', { type: 'button', class: 'plain red', onclick: () => ask(text.removeSure(place.label), () => app.remove(place)) }, text.remove),
@@ -650,6 +655,8 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
   };
   app.addEventListener('change', update);
   app.addEventListener('moved', () => toast(text.moved));
+  app.addEventListener('no-stream', () => toast(text.noStream));
+  app.addEventListener('relay-level', e => toast(text.relay[e.detail]));
   app.addEventListener('not-kept', () => toast(text.notKept));
 
   // Who talks: asked of the links only while the voice screen is there.

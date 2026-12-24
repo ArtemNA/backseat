@@ -3,7 +3,8 @@
 //! every room, as on a PC.
 #![cfg(target_arch = "wasm32")]
 
-use chat::files_page::{FileCall, PageFile};
+use chat::files::DataLink;
+use chat::files_page::{Asked, FileCall, PageFile};
 use chat::push::Outcome;
 use chat::{Engine, Event, Identity, SendError, SqliteStore};
 use js_sys::Function;
@@ -104,6 +105,39 @@ struct Shared {
     name: String,
     size: u64,
     sha256: String,
+}
+
+/// What may go to and from a member over the relay (`links.js`, `limits`).
+#[derive(Deserialize)]
+struct Limits {
+    chat: bool,
+    max_file: u64,
+}
+
+/// `f(peer)`: a member's `Limits` (JSON); none: anything.
+struct PageLimits(Here<Function>);
+
+impl PageLimits {
+    fn of(&self, peer: u64) -> Option<Limits> {
+        let said = self.0 .0.call1(&JsValue::NULL, &(peer as f64).into()).ok()?.as_string()?;
+        serde_json::from_str(&said).ok()
+    }
+}
+
+impl DataLink for PageLimits {
+    // The page sends the pieces itself.
+    fn send_data(&self, _: u64, _: Vec<u8>) -> bool {
+        false
+    }
+    fn buffered(&self, _: u64) -> Option<u64> {
+        None
+    }
+    fn max_file(&self, peer: u64) -> Option<u64> {
+        self.of(peer).map(|l| l.max_file)
+    }
+    fn chat(&self, peer: u64) -> bool {
+        self.of(peer).is_none_or(|l| l.chat)
+    }
 }
 
 fn number(xfer: &str) -> u64 {
@@ -222,12 +256,23 @@ impl Chat {
     }
 
     /// Asks a file's owner for it from byte `offset`, at most `rate` bytes a second (0: any), but
-    /// for the devices in `without`: {peer, xfer} (JSON); none: no device of theirs is here.
+    /// for the devices in `without`: {peer, xfer} (JSON), or {direct} when it is too
+    /// big for the relay (`setLimits`); none: no device of theirs is here.
     #[wasm_bindgen(js_name = askFile)]
     pub fn ask_file(&self, file: &str, offset: f64, rate: f64, without: Vec<f64>) -> Result<Option<String>, JsValue> {
         let without: Vec<u64> = without.into_iter().map(|p| p as u64).collect();
         let asked = self.engine.ask_page_file(file, offset as u64, rate as u64, &without).map_err(error)?;
-        Ok(asked.map(|(peer, xfer)| json!({ "peer": peer, "xfer": xfer.to_string() }).to_string()))
+        Ok(match asked {
+            Asked::Of(peer, xfer) => Some(json!({ "peer": peer, "xfer": xfer.to_string() }).to_string()),
+            Asked::NeedsDirect => Some(json!({ "direct": true }).to_string()),
+            Asked::Nobody => None,
+        })
+    }
+
+    /// `f(peer)`: what may go to and from a member now, {chat, max_file} (JSON); none: anything.
+    #[wasm_bindgen(js_name = setLimits)]
+    pub fn set_limits(&self, f: Function) {
+        self.engine.set_page_limits(PageLimits(Here(f)));
     }
 
     /// Our limit for a transfer to us changed.
