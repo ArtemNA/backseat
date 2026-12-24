@@ -4,7 +4,11 @@ let opened;
 const open = () => opened ??= new Promise((resolve, reject) => {
   const ask = indexedDB.open('backseat', 1);
   ask.onupgradeneeded = () => ask.result.createObjectStore('kept');
-  ask.onsuccess = () => resolve(ask.result);
+  ask.onsuccess = () => {
+    // A later build that changes what is here can only do it once nobody holds it.
+    ask.result.onversionchange = () => { ask.result.close(); opened = undefined; };
+    resolve(ask.result);
+  };
   ask.onerror = () => { opened = undefined; reject(ask.error); };
 });
 

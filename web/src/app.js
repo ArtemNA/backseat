@@ -5,6 +5,7 @@
 import { face, h, icon, iconButton, initials, linked, part } from './dom.js';
 import { isIos } from './install.js';
 import { inviteLink, newCode, readInvite } from './invite.js';
+import { BUILD, VERSION } from './build.js';
 import * as kept from './kept.js';
 import { writeProfile } from './profile.js';
 import { clipType, isAuto, isPicture, pictureType, small } from './picture.js';
@@ -50,10 +51,10 @@ export function wanted({ quality, mobile }, onMobile) {
 }
 
 /**
- * Shows `app` (a `Backseat`) in `root`. `engine`: the loaded pkg/chat_web.js; `settings`: as
+ * Shows `app` (a `Backseat`) in `root`. `updates`: the `Update`, or null. `engine`: the loaded pkg/chat_web.js; `settings`: as
  * `DEFAULTS`; `lang`; `signIn()`: leaves the app for the camera.
  */
-export function showApp(root, app, { engine, settings, lang, signIn }) {
+export function showApp(root, app, { engine, settings, lang, updates, signIn }) {
   const text = STRINGS[lang].ui;
   const clock = new Intl.DateTimeFormat(lang, { hour: '2-digit', minute: '2-digit' });
   const day = new Intl.DateTimeFormat(lang, { weekday: 'short', day: 'numeric', month: 'long' });
@@ -263,6 +264,21 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
     micButton(''), iconButton('out', text.leaveVoice, () => app.leaveVoice(), 'red'),
   ]);
 
+  // ---- A new build of the app
+
+  let attaching = false;
+  const typed = () => [...drafts.values()].some(said => said.trim()) || [...picked.values()].some(some => some.length)
+    || [...root.querySelectorAll('textarea, input:not([type=file], [type=checkbox])')].some(field => field.value.trim());
+  /** What an update would break off (update.js). */
+  const doing = () => app.speaking || joining ? 'voice' : app.watching ? 'watching' : app.files.moving ? 'file'
+    : typed() || attaching ? 'text' : root.querySelector('dialog[open]') ? 'dialog' : null;
+  if (updates) updates.busy = doing;
+  const news = part('div', { class: 'news', role: 'status' }, () => updates?.ready && { why: doing() }, now => now && [
+    h('div', { class: 'space' }, h('strong', {}, text.update), text.updateBreaks[now.why] && h('div', { class: 'sub' }, text.updateBreaks[now.why])),
+    h('button', { type: 'button', class: 'main', onclick: () => updates.now() }, text.updateNow),
+  ]);
+  updates?.addEventListener('change', () => news.update());
+
   // ---- A chat: messages and the field
 
   const menu = (m, conv, answer) => {
@@ -420,7 +436,7 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
       attached.update();
     };
     const attached = part('div', { class: 'attached' }, () => ({ reading, some: (picked.get(conv) ?? []).map(f => ({ name: plainName(f.name), size: f.size })) }), ({ reading, some }) => reading !== null ? h('span', { class: 'sub' }, text.reading(reading)) : some.map(({ name, size: bytes }, i) => h('div', { class: 'file' }, icon('file'), h('div', { class: 'space' }, h('div', { class: 'filename' }, name), h('div', { class: 'sub' }, size(bytes))), iconButton('close', text.detach(name), () => { picked.set(conv, picked.get(conv).toSpliced(i, 1)); attached.update(); }))));
-    const picker = h('input', { type: 'file', multiple: true, hidden: true, onchange: () => { attach([...picker.files]); picker.value = ''; } });
+    const picker = h('input', { type: 'file', multiple: true, hidden: true, onclick: () => { attaching = true; }, oncancel: () => { attaching = false; }, onchange: () => { attaching = false; attach([...picker.files]); picker.value = ''; } });
     field.addEventListener('paste', e => { if (e.clipboardData.files.length) { e.preventDefault(); attach([...e.clipboardData.files]); } });
     // The finger on "send" does not take the keyboard away.
     const sending = iconButton('send', text.send, send, 'send');
@@ -619,6 +635,7 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
         choose(STRINGS[lang].language, Object.fromEntries(Object.entries(STRINGS).map(([code, { name }]) => [code, name])), lang, async language => { await kept.set({ language }); location.reload(); }),
         fetched > 0 && act(text.kept, size(fetched), () => ask(text.forget(size(fetched)), () => files.forget().catch(() => toast(text.notKept))))),
       h('a', { class: 'quiet', href: 'check.html' }, STRINGS[lang].check),
+      h('p', { class: 'quiet' }, text.build(VERSION, BUILD)),
     ]);
     const node = h('section', { class: 'room' }, top(text.settings, app.myName), all);
     node.update = () => all.update();
@@ -635,7 +652,7 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
   // ---- Drawing
 
   const main = h('main', { class: 'screen' });
-  root.append(list, main, bar, toasts);
+  root.append(news, list, main, bar, toasts);
   let asked = false;
   const update = () => {
     if (asked) return;
@@ -649,6 +666,7 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
       keepAwake();
       rows.update();
       bar.update();
+      news.update();
       root.classList.toggle('speaking', app.speaking !== null);
       screen?.update();
     });
