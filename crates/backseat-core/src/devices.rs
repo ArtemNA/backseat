@@ -106,18 +106,20 @@ fn sessions(app: &App) -> Vec<Arc<Session>> {
 
 fn tell_busy(app: &Arc<App>) {
     let now = busy(app);
-    let (since, back) = {
+    let (since, by_hand) = {
         let (mut b, mut lost) = (BUSY.lock().unwrap(), LOST.lock().unwrap());
-        let back = now && b.is_none() && lost.is_some();
+        let begins = now && b.is_none();
+        let back = lost.is_some();
         *b = begun(*b, now, &mut lost, chat::now_ms());
-        (*b, back)
+        (*b, begins.then_some(!back))
     };
     // Another device spoke up while this was coming back. (What it says from here on meets
     // `BUSY`, in `on_busy`.)
-    if back && elsewhere(app).is_some() {
+    if by_hand == Some(false) && elsewhere(app).is_some() {
         return leave_here(app.clone());
     }
-    chats::set_busy(since, !back);
+    // "Just now" once: a room joined later is told since when.
+    chats::set_busy(since, by_hand == Some(true));
 }
 
 /// Whether we are in voice or watching.
@@ -146,12 +148,19 @@ fn leave_here(app: Arc<App>) {
     // Off the caller's thread: voice and streams take a moment to stop.
     std::thread::spawn(move || {
         eprintln!("devices: voice or watching started on another device of ours; leaving them here");
+        // Something else may still be coming back (`come_back`): it gives way too, once it runs.
+        let ours = *BUSY.lock().unwrap();
+        coming_back(ours);
+        let more = crate::come_back::starting(&app);
         let watched = sessions(&app).into_iter().flat_map(|s| s.watching().iter().map(|w| w.streamer).collect::<Vec<_>>().into_iter().map(move |id| (s.clone(), id)));
         for (s, id) in watched {
             crate::come_back::unwatched(&app, id);
             s.unwatch(id);
         }
         crate::leave_voice(&app);
+        if !more {
+            coming_back(None);
+        }
         *BUSY.lock().unwrap() = None;
         chats::set_busy(None, true);
         app.notify("other_device".into());

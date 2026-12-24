@@ -542,7 +542,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     const id = f.file_id, can = fits(f, ios), percent = n => Math.floor(100 * n / Math.max(1, f.size));
     const name = plainName(f.name), get = () => files.get(f, conv);
     const auto = isAuto({ ...f, name }), allowed = () => mayCome(settings.pictures, author, conv, app.me);
-    const allow = (whom, called) => { setSettings({ pictures: { ...settings.pictures, [whom]: called } }); get(); };
+    const allow = (whom, called) => { setSettings({ pictures: { ...settings.pictures, [whom]: called } }); get(); for (const other of root.querySelectorAll('.card')) if (other.seen) other.sight(); };
     const room = app.places.find(p => p.conv === conv);
     const card = part('div', { class: 'card' }, () => ({ ...files.state(id), asks: auto && !allowed() }), ({ asks, is, received, direct, why, sent, thumb: pic }) => {
       if (is === 'done' && isPicture(name) && pic === undefined) lookAt(f);
@@ -555,7 +555,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       asks && is === 'remote' && h('div', { class: 'allow' }, h('button', { type: 'button', class: 'plain', onclick: () => allow(author, app.name(author)) }, text.alwaysFrom(app.name(author))),
         room && h('button', { type: 'button', class: 'plain', onclick: () => allow(conv, room.label) }, text.alwaysHere))];
     });
-    card.sight = () => { if (allowed() && files.state(id).is === 'remote') files.get(f, conv, false); };
+    card.sight = () => { card.seen = true; if (allowed() && files.state(id).is === 'remote') files.get(f, conv, false); };
     if (fresh && auto) inSight.observe(card);
     return card;
   };

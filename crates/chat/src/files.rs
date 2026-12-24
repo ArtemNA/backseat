@@ -940,12 +940,14 @@ impl Engine {
 
     /// Asks the owner of a waiting download for the rest, if they are online.
     fn request(&self, file_id: &str) {
-        let owner = match self.files.downs.lock().unwrap().get(file_id) {
-            Some(d) => d.file.owner.clone(),
+        let (owner, size, without) = match self.files.downs.lock().unwrap().get(file_id) {
+            Some(d) => (d.file.owner.clone(), d.file.size, d.without.clone()),
             None => return,
         };
-        let without = self.files.downs.lock().unwrap().get(file_id).map(|d| d.without.clone()).unwrap_or_default();
-        let Some(peer) = self.proven().into_iter().find(|(p, k, _)| *k == owner && !without.contains(p)).map(|(p, _, _)| p) else {
+        // Of its owner's devices first one the file may come from as it is (their PC reached
+        // directly before their phone on the relay).
+        let theirs = self.proven().into_iter().filter(|(p, k, _)| *k == owner && !without.contains(p)).map(|(p, _, _)| p);
+        let Some(peer) = theirs.min_by_key(|p| !self.fits(*p, size)) else {
             self.tell_file(file_id);
             return;
         };
@@ -980,6 +982,11 @@ impl Engine {
         eprintln!("chat: asking for file {} from byte {offset}{}", &file_id[..8.min(file_id.len())], if rate > 0 { format!(", at most {} KB/s", rate / 1024) } else { String::new() });
         self.send_frame(peer, &crate::engine::frame_fget(file_id, xfer, offset, rate));
         self.tell_file(file_id);
+    }
+
+    /// Whether a file of `size` may go to or from `peer` now.
+    fn fits(&self, peer: PeerId, size: u64) -> bool {
+        self.max_file(peer).is_none_or(|m| size <= m)
     }
 
     /// The largest file that may go to or from `peer` now (`DataLink::max_file`).
@@ -1404,8 +1411,8 @@ impl Engine {
         let peers = self.peers();
         let downs: Vec<(String, u64, String, Option<PeerId>, bool)> = self.files.downs.lock().unwrap().iter().map(|(id, d)| (id.clone(), d.file.size, d.file.owner.clone(), d.peer, d.needs_direct)).collect();
         for (id, size, owner, from, held) in downs {
-            let Some(peer) = from.or_else(|| peers.iter().find(|(_, k, _)| *k == owner).map(|(p, _, _)| *p)) else { continue };
-            let fits = self.max_file(peer).is_none_or(|m| size <= m);
+            let Some(peer) = from.or_else(|| peers.iter().filter(|(_, k, _)| *k == owner).map(|(p, _, _)| *p).min_by_key(|p| !self.fits(*p, size))) else { continue };
+            let fits = self.fits(peer, size);
             if from.is_some() && !fits {
                 let stopped = {
                     let mut downs = self.files.downs.lock().unwrap();
@@ -1719,7 +1726,11 @@ mod tests {
         fn buffered(&self, peer: PeerId) -> Option<u64> {
             self.2.load(Ordering::SeqCst).then(|| self.1.lock().unwrap().iter().filter(|(f, t, _)| *f == self.0 && *t == peer).map(|(_, _, d)| d.len() as u64).sum())
         }
-        fn max_file(&self, _: PeerId) -> Option<u64> {
+        fn max_file(&self, peer: PeerId) -> Option<u64> {
+            // Member 0 (their phone) is on the relay.
+            if peer == 0 {
+                return Some(1);
+            }
             self.3.load(Ordering::SeqCst).checked_sub(1)
         }
         fn chat(&self, _: PeerId) -> bool {
@@ -1848,6 +1859,23 @@ mod tests {
         // The month starts over: it goes on on the relay.
         p.relay.iter().for_each(|r| r.store(10_000_001, Ordering::SeqCst));
         p.e[1].files_retry();
+        assert!(p.pump(|| done(&p.e[1], &id).is_some(), || {}));
+    }
+
+    /// Its owner has a phone on the relay here and a PC reached directly: a big file comes of the PC.
+    #[test]
+    fn a_big_file_is_asked_of_the_device_it_can_come_from() {
+        let p = Pair::new();
+        p.link();
+        assert!(p.pump(|| p.e.iter().all(|e| !e.peers().is_empty()), || {}));
+        let id = p.e[0].share(p.e[0].room(), "", &[p.file(1000)]).unwrap().files[0].file_id.clone();
+        assert!(p.pump(|| p.e[1].read(|s| s.file_message(&id)).unwrap().is_some(), || {}));
+        p.e[1].prove_as(0, p.e[0].my_key());
+        p.text.lock().unwrap().clear();
+        p.e[1].download(&id).unwrap();
+        assert!(!p.e[1].needs_direct(&id));
+        assert_eq!(p.e[1].files.downs.lock().unwrap()[&id].peer, Some(1));
+        p.text.lock().unwrap().retain(|(_, to, _)| *to != 0);
         assert!(p.pump(|| done(&p.e[1], &id).is_some(), || {}));
     }
 

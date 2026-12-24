@@ -129,3 +129,11 @@ test('one microphone at a time, and none after voice', () => {
   a.setTrack(late);
   assert.deepEqual([second.stopped, late.stopped], [true, true]);
 });
+
+test('a stream closed while the server was away does not come on', () => {
+  const a = app(place({})), [room] = a.places, sent = [];
+  room.room = { peers: new Map([[1, { id: 1, streaming: true }], [2, { id: 2, streaming: true }], [3, { id: 3, streaming: false }]]), send: m => sent.push(m) };
+  a.watching = { place: room, watch: { streamer: 2 } };
+  a.unwatchLost(room);
+  assert.deepEqual(sent, [{ type: 'unsubscribe', streamer: 1 }]);
+});

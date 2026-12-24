@@ -159,8 +159,9 @@ export class Backseat extends EventTarget {
     const { room, links, chat, voice } = place;
     this.places.push(place);
     this.#hear(place);
-    room.addEventListener('welcome', ({ detail: { title } }) => {
+    room.addEventListener('welcome', ({ detail: { title, resumed } }) => {
       [place.state, place.why] = ['in', null];
+      if (resumed) this.unwatchLost(place);
       // The one who made the room named it.
       if (title && !saved.title) {
         saved.title = title;
@@ -490,6 +491,12 @@ export class Backseat extends EventTarget {
     });
     this.#tellBusy();
     this.#changed();
+  }
+
+  /** The server kept our place in `place`: a stream closed while it was away would come on and on. (It minds no word too many.) */
+  unwatchLost(place) {
+    const now = this.watching?.place === place ? this.watching.watch.streamer : null;
+    for (const p of place.room.peers.values()) if (p.streaming && p.id !== now) place.room.send({ type: 'unsubscribe', streamer: p.id });
   }
 
   unwatch() {

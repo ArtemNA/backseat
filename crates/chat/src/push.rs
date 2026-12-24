@@ -457,15 +457,16 @@ impl Engine {
     /// What came of a notification.
     pub fn pushed(&self, key: &str, device: &str, o: Outcome) {
         let kept = if o == Outcome::Gone { self.read(|s| s.push_addresses(self.room(), Some(key))).unwrap_or_default() } else { vec![] };
-        let o = {
+        let gone = {
             let queue = &mut self.push.state.lock().unwrap().queue;
+            let gone = queue.0.get(&(key.to_string(), device.to_string())).filter(|_| o == Outcome::Gone).map(|s| s.sent_to.clone());
             // Only the old address is gone.
             let o = if kept.iter().any(|k| k.device == device && queue.moved(k)) { Outcome::Later(Some(0)) } else { o };
             queue.done(key, device, o, self.now_ms());
-            o
+            gone
         };
-        if o == Outcome::Gone {
-            if let Err(e) = self.write(|s| s.drop_push(None, key, device)) {
+        if let Some(gone) = gone {
+            if let Err(e) = self.write(|s| s.drop_endpoint(key, &gone)) {
                 eprintln!("chat: cannot drop a phone's address: {e}");
             }
         }
@@ -671,10 +672,15 @@ mod tests {
         let mut moved = ann.read(|s| s.push_addresses("room:r", None)).unwrap().remove(0);
         let old = moved.to.endpoint.clone();
         moved.to.endpoint.push_str("/new");
+        // (In another room it is told later.)
         ann.write(|s| s.keep_push("room:r", &moved)).unwrap();
+        let rooms = || ["room:r", "room:new", "room:old"].map(|r| ann.read(|s| s.push_addresses(r, None)).unwrap().len());
+        ann.write(|s| s.keep_push("room:new", &moved)).unwrap();
+        ann.write(|s| s.keep_push("room:old", &Kept { to: Address { endpoint: old.clone(), ..moved.to.clone() }, ..moved.clone() })).unwrap();
         ann.pushed(&bob, DEVICE, Outcome::of(410, None));
         later(&net, GATHER_MS);
         assert_eq!(all(4), ["2", "3", "4"]);
+        assert_eq!(rooms(), [1, 1, 0]);
         {
             let j = jobs.lock().unwrap();
             assert_eq!([&j[2].to.endpoint, &j[3].to.endpoint], [&old, &moved.to.endpoint]);
@@ -682,6 +688,7 @@ mod tests {
         // The subscription is gone: so is the address, and nobody is reached.
         ann.pushed(&bob, DEVICE, Outcome::of(410, None));
         assert_eq!(ann.send(&room_conv("r"), "5", None), Err(SendError::NobodyOnline));
+        assert_eq!(rooms(), [0; 3]);
     }
 
     #[test]

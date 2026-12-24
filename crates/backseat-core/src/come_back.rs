@@ -425,11 +425,10 @@ fn run(app: &Arc<App>, busy: fn(&App) -> &AtomicBool, f: impl FnOnce(&Arc<App>) 
         drop(done);
         if let Err(e) = r {
             eprintln!("come back: {e}");
-            // Nothing came back: what the person starts next is no return.
-            let cb = &app.come_back;
-            if !cb.voice_busy.load(Ordering::SeqCst) && !cb.watch_busy.load(Ordering::SeqCst) && !super::devices::busy(&app) {
-                super::devices::coming_back(None);
-            }
+        }
+        // Nothing came back (or it was left meanwhile): what the person starts next is no return.
+        if !starting(&app) && !super::devices::busy(&app) {
+            super::devices::coming_back(None);
         }
     });
 }
@@ -468,6 +467,11 @@ fn write(st: &mut State, prefs: (bool, bool), force: bool) {
     }
     // Noted in any case: a disk that refuses is not asked every second.
     st.written = Some((saved.doing, Instant::now()));
+}
+
+/// Whether voice or a watch is being brought back right now.
+pub(crate) fn starting(app: &App) -> bool {
+    [&app.come_back.voice_busy, &app.come_back.watch_busy].iter().any(|b| b.load(Ordering::SeqCst))
 }
 
 /// The voice was left on purpose.

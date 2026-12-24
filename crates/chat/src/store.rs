@@ -109,9 +109,14 @@ pub trait ChatStore: Send {
         let _ = (room, k);
         Ok(())
     }
-    /// Lets go of a phone's address in `room` (None: in every one).
-    fn drop_push(&mut self, room: Option<&str>, key: &str, device: &str) -> Result<(), String> {
+    /// Lets go of a phone's address in `room`.
+    fn drop_push(&mut self, room: &str, key: &str, device: &str) -> Result<(), String> {
         let _ = (room, key, device);
+        Ok(())
+    }
+    /// The service has nobody at `endpoint` any more: it goes from every room.
+    fn drop_endpoint(&mut self, key: &str, endpoint: &str) -> Result<(), String> {
+        let _ = (key, endpoint);
         Ok(())
     }
     /// Whether the member with `key` has message `id`.
@@ -494,8 +499,12 @@ impl ChatStore for SqliteStore {
         tx.commit().map_err(e)
     }
 
-    fn drop_push(&mut self, room: Option<&str>, key: &str, device: &str) -> Result<(), String> {
-        self.db.execute("DELETE FROM push WHERE key = ?1 AND device = ?2 AND (?3 IS NULL OR room = ?3)", params![key, device, room]).map(|_| ()).map_err(e)
+    fn drop_push(&mut self, room: &str, key: &str, device: &str) -> Result<(), String> {
+        self.db.execute("DELETE FROM push WHERE key = ?1 AND device = ?2 AND room = ?3", params![key, device, room]).map(|_| ()).map_err(e)
+    }
+
+    fn drop_endpoint(&mut self, key: &str, endpoint: &str) -> Result<(), String> {
+        self.db.execute("DELETE FROM push WHERE key = ?1 AND json_extract(address, '$.endpoint') = ?2", params![key, endpoint]).map(|_| ()).map_err(e)
     }
 
     fn acked_by(&self, id: &str, key: &str) -> Result<bool, String> {

@@ -103,3 +103,19 @@ test('microphone and sound off are told and shown', () => {
   a.room.emit('left', 2);
   assert.deepEqual([[...a.voice.members], a.links.hears], [[], []]);
 });
+
+test('left voice while the server was away: said again when it is back', () => {
+  const { room, voice } = one(1, [2]);
+  room.emit('welcome', {});
+  assert.deepEqual(room.said, [], 'never in voice');
+  voice.join('mic');
+  voice.leave();
+  room.said.length = 0;
+  room.emit('welcome', {});
+  assert.deepEqual(room.said, [[2, 'c/bye', '']]);
+  voice.join('mic');
+  voice.setState(false, true);
+  room.said.length = 0;
+  room.emit('welcome', {});
+  assert.deepEqual(room.said, [[2, 'c/hi', ''], [2, 'c/state', '1 0']]);
+});

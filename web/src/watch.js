@@ -73,6 +73,8 @@ export class Watch extends EventTarget {
     const { signal } = this.#stop;
     const check = () => { if (!room.peers.get(streamer)?.streaming) this.#end(); };
     for (const type of ['left', 'peer', 'welcome']) room.addEventListener(type, check, { signal });
+    // Asked for while the server was away: that word was lost. Watched already, it takes no second one.
+    room.addEventListener('welcome', e => { if (e.detail.resumed) this.#subscribe(); }, { signal });
     // Moved from the relay: the stream moves by itself.
     links.addEventListener('open', e => { if (e.detail.peer === streamer && !e.detail.moved) this.#ask(); }, { signal });
     links.addEventListener('path', e => { if (e.detail.peer === streamer && links.up(streamer)) this.fit(); }, { signal });
@@ -105,8 +107,13 @@ export class Watch extends EventTarget {
   #ask() {
     this.#last = null;
     this.#dark = 0;
-    const quality = this.#asked = this.#quality();
+    this.#asked = this.#quality();
     this.#room.send({ type: 'unsubscribe', streamer: this.streamer });
+    this.#subscribe();
+  }
+
+  #subscribe() {
+    const quality = this.#asked;
     this.#room.send({ type: 'subscribe', streamer: this.streamer, ...quality ? { quality } : {} });
   }
 

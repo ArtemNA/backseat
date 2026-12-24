@@ -553,7 +553,7 @@ impl Engine {
                 Write::Push(key, device, to) => {
                     let kept = self.write(|s| match to {
                         Some(to) => s.keep_push(&self.room, &crate::push::Kept { key, device, to }),
-                        None => s.drop_push(Some(&self.room), &key, &device),
+                        None => s.drop_push(&self.room, &key, &device),
                     });
                     if let Err(e) = kept {
                         eprintln!("chat: cannot keep a phone's address: {e}");

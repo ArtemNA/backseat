@@ -115,3 +115,16 @@ test('a page out of sight, where nothing is decoded, gives up no format', async 
   await tick();
   assert.equal(refused.length, 1);
 });
+
+test('back at the server with the same place: asked for once more, as the word may be lost', t => {
+  const { room, sent, watch } = setup(t);
+  sent.length = 0;
+  room.dispatchEvent(new CustomEvent('welcome', { detail: { resumed: false } }));
+  assert.deepEqual(sent, [], 'someone new: the new link asks');
+  room.dispatchEvent(new CustomEvent('welcome', { detail: { resumed: true } }));
+  assert.deepEqual(sent.splice(0), ask.slice(1));
+  watch.stop();
+  sent.length = 0;
+  room.dispatchEvent(new CustomEvent('welcome', { detail: { resumed: true } }));
+  assert.deepEqual(sent, []);
+});
