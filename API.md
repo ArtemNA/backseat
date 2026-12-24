@@ -463,7 +463,8 @@ first. Page back with the first message's `ts`.
 ### POST /api/v1/chats/send
 
 `{"conv": "room:K7M2Q9XR4TBA", "text": "hi"}`. 409 when nobody it is for is online (a
-private chat: that person is in none of your rooms now). Files cannot be sent through the API.
+private chat: that person is in none of your rooms now) and no phone of theirs takes
+notifications from you. A phone that does gets the message as one. Files cannot be sent through the API.
 
 ### POST /api/v1/chats/read
 
