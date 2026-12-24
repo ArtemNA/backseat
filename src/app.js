@@ -114,7 +114,10 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     main.replaceChildren(screen);
     update();
   };
-  // The browser keeps the way here from the list, `trail`, with each step.
+  // The browser keeps the way here from the list, `trail`, with each step. On an iPhone all in one:
+  // it has no "back" button, and with steps to go between it turns the page itself at a swipe
+  // from the edge. There the buttons on the screen lead back.
+  const keep = (trail, on = true) => on && !ios ? history.pushState({ trail }, '') : history.replaceState({ trail }, '');
   const step = ({ screen, place, conv }) => ({ screen, room: place && { server: place.saved.server, room: place.saved.room }, conv });
   const trail = () => history.state?.trail ?? [{ screen: 'home' }];
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -125,6 +128,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   const goBack = n => {
     if (going) return;
     const to = going = trail().slice(0, -n);
+    if (ios) return arrive();
     history.go(-n);
     // The browser had nowhere to go, or went elsewhere: the screen goes all the same.
     setTimeout(() => { if (going === to) arrive(); }, 1000);
@@ -135,13 +139,13 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     const [way, next] = [trail(), step(to)];
     const there = way.findIndex(s => same(s, next));
     if (there >= 0) return there < way.length - 1 ? goBack(way.length - 1 - there) : show(to);
-    if (over && way.length > 1) history.replaceState({ trail: [way[0], next] }, '');
-    else history.pushState({ trail: [...way, next] }, '');
+    if (over && way.length > 1) keep([way[0], next], false);
+    else keep([...way, next]);
     show(to);
   };
   const back = () => trail().length > 1 ? goBack(1) : show({ screen: 'home' });
   const arrive = () => {
-    history.replaceState({ trail: going }, '');
+    keep(going, false);
     going = null;
     open();
   };
@@ -149,11 +153,11 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   const restore = () => {
     if (going) return arrive();
     // Forward, by a swipe: to what was closed. We stay, and that step is this screen from now on.
-    if (trail().length > here.length) return history.replaceState({ trail: here }, '');
+    if (trail().length > here.length) return keep(here, false);
     const over = [...root.querySelectorAll('dialog[open]')].at(-1);
     if (over || full) {
       // "Back" closes what lies over the screen first, and never the stream.
-      history.pushState({ trail: here }, '');
+      keep(here);
       return over ? over.close() : setFull(false);
     }
     open();
@@ -851,7 +855,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       grip.setPointerCapture(start.pointerId);
       grip.onpointermove = e => { if (down(e) - down(start) > DRAG) box.close(); };
     }, onlostpointercapture: () => { grip.onpointermove = null; } });
-    const inside = h('div', { class: 'inside' }, grip, h('h2', {}, title), sub, ...content);
+    const inside = h('div', { class: 'inside' }, grip, h('div', { class: 'head' }, h('h2', {}, title), iconButton('close', text.close, () => box.close())), sub, ...content);
     const box = h('dialog', { class: 'sheet', 'aria-label': title, onclose: () => { box.remove(); if (sheet === box) sheet = null; }, onclick: e => { if (e.target === box) box.close(); } }, inside);
     box.update = () => { for (const one of inside.children) one.update?.(); };
     sheet = box;
