@@ -820,9 +820,11 @@ impl Shell {
     fn forget_room(&mut self, r: &Room) {
         self.rooms.retain(|x| !x.same(r));
         // Its card goes with it (its next try would put the room back on the list).
-        self.failed.take_if(|f| f.room.same(r));
+        // STREAMER_DEBUG_REMOVED_COMES_BACK: it stays, as before (the spoiled variant).
+        let spoiled = std::env::var_os("STREAMER_DEBUG_REMOVED_COMES_BACK").is_some();
+        self.failed.take_if(|f| !spoiled && f.room.same(r));
         self.asked.take_if(|a| a.same(r));
-        if !self.snap.connected && !self.snap.reconnecting {
+        if !spoiled && !self.snap.connected && !self.snap.reconnecting {
             self.current.take_if(|c| c.same(r));
         }
         core::leave_background(&self.core, &r.room);
