@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Watch, notShown, picture } from '../src/watch.js';
+import { Flow, Watch, notShown, picture } from '../src/watch.js';
 
 test('a format that comes and does not show is done without, never the last one', () => {
   assert.deepEqual(notShown('H265', ['H264', 'H265', 'AV1']), ['H265']);
@@ -12,6 +12,22 @@ test('a format that comes and does not show is done without, never the last one'
 test('reads the picture out of the statistics', () => {
   assert.deepEqual(picture([{ type: 'inbound-rtp', kind: 'audio', packetsReceived: 9 }, { type: 'inbound-rtp', kind: 'video', packetsReceived: 5, framesDecoded: 4, frameHeight: 720, codecId: 'c' }, { id: 'c', mimeType: 'video/H264' }]), { packets: 5, frames: 4, height: 720, codec: 'H264' });
   assert.deepEqual(picture([]), { packets: 0, frames: 0, height: 0, codec: undefined });
+});
+
+test('what comes of a stream: the link\u2019s bytes a second, the losses, the way', () => {
+  const flow = new Flow();
+  const look = (second, { bytes, frames, came, lost = 0, id = 'p', way = 'relay' }) => flow.look([
+    { type: 'transport', selectedCandidatePairId: id }, { id: 'old', type: 'candidate-pair', nominated: true, state: 'succeeded', bytesReceived: 9e9 },
+    { id, type: 'candidate-pair', bytesReceived: bytes, localCandidateId: 'l', remoteCandidateId: 'r' }, { id: 'l', candidateType: way }, { id: 'r', candidateType: 'host' },
+    { type: 'inbound-rtp', kind: 'video', codecId: 'c', frameWidth: 1280, frameHeight: 720, framesDecoded: frames, packetsReceived: came, packetsLost: lost, bytesReceived: 1 }, { id: 'c', mimeType: 'video/H264' },
+  ], second * 1000);
+  assert.equal(look(0, { bytes: 1000, frames: 10, came: 100 }), null);
+  assert.deepEqual(look(2, { bytes: 1_001_000, frames: 130, came: 1090, lost: 10 }), { width: 1280, height: 720, fps: 60, kbit: 4000, codec: 'H264', lost: 1, relayed: true });
+  for (let s = 3; s < 9; s++) look(s, { bytes: 1_001_000, frames: 130, came: 1090, lost: 10 });
+  assert.equal(look(9, { bytes: 1_001_000, frames: 130, came: 1090, lost: 10 }).kbit, 0, 'only the last seconds count');
+  assert.equal(look(10, { bytes: 500, frames: 131, came: 1100, id: 'q', way: 'host' }), null, 'another way: from nothing');
+  assert.deepEqual([look(11, { bytes: 125_500, frames: 161, came: 1200, id: 'q', way: 'host' })].map(n => [n.kbit, n.relayed]), [[1000, false]]);
+  assert.equal(flow.look([], 12_000), null);
 });
 
 function setup(t, stats = []) {

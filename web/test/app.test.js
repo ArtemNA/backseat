@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { sentStates, smallOnes, wanted } from '../src/app.js';
-import { Backseat, privateKeys, yields } from '../src/backseat.js';
+import { Backseat, heads, privateKeys, yields } from '../src/backseat.js';
 import { initials } from '../src/dom.js';
 import { ALL, USUAL, usual } from '../src/push.js';
 import { shown } from '../src/pushed.js';
@@ -36,6 +36,14 @@ test('every message nobody has yet says so, and only the last one that it came',
   assert.deepEqual(said(['a', 'e']), { b: 'not', d: 'not', e: 'delivered' });
   assert.deepEqual(said([], ['a', 'b', 'd', 'e']), { a: 'not', b: 'not', d: 'not', e: 'ours' }, 'our other device is not the one it is for');
   for (const { ui } of Object.values(STRINGS)) for (const state of ['waiting', 'ours']) assert.ok(ui.sent[state].startsWith(ui.sent.not));
+});
+
+test('one person\u2019s devices are one in the count', () => {
+  const [pc, friend, theirPhone, unknown] = [{ id: 1, key: 'me', mine: true }, { id: 2, key: 'f', name: 'Ann' }, { id: 3, key: 'f' }, { id: 4, key: null, name: 'Bob' }];
+  assert.equal(heads([]), 1);
+  assert.equal(heads([pc, friend]), 2, 'our PC in voice is still us');
+  assert.equal(heads([pc, friend, theirPhone, unknown], 'Ann'), 3);
+  assert.equal(heads([friend, unknown], 'Bob'), 2, 'our PC, not connected yet');
 });
 
 test('initials as the app\u2019s', () => {
