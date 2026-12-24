@@ -192,6 +192,33 @@ pub fn copy_db(src: &std::path::Path, dst: &std::path::Path) -> Result<(), Strin
     Ok(())
 }
 
+/// Puts a chat store's file, as its bytes, at `dst` of the browser's memory (`copy_db`'s output,
+/// as a profile has it), in place of what is there.
+#[cfg(target_arch = "wasm32")]
+pub fn load_db(bytes: &[u8], dst: &std::path::Path) -> Result<(), String> {
+    let mut db = Connection::open_in_memory().map_err(e)?;
+    db.deserialize_read_exact("main", bytes, bytes.len(), true).map_err(e)?;
+    let ok: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0)).map_err(e)?;
+    if ok != "ok" {
+        return Err(format!("damaged: {ok}"));
+    }
+    db.query_row("SELECT count(*) FROM messages", [], |r| r.get::<_, i64>(0)).map_err(e)?;
+    let mut to = Connection::open(dst).map_err(e)?;
+    let copy = rusqlite::backup::Backup::new(&db, &mut to).map_err(e)?;
+    match copy.step(-1).map_err(e)? {
+        rusqlite::backup::StepResult::Done => Ok(()),
+        r => Err(format!("not copied: {r:?}")),
+    }
+}
+
+/// The chat store at `src` of the browser's memory as a file's bytes, to be kept by the page.
+#[cfg(target_arch = "wasm32")]
+pub fn save_db(src: &std::path::Path) -> Result<Vec<u8>, String> {
+    let mut db = Connection::open(src).map_err(e)?;
+    let bytes = db.serialize("main").map_err(e)?;
+    Ok(bytes.to_vec())
+}
+
 /// Whether `path` is a chat store: SQLite, whole, with the messages table.
 pub fn check_db(path: &std::path::Path) -> Result<(), String> {
     use rusqlite::OpenFlags;
@@ -253,7 +280,7 @@ impl SqliteStore {
              CREATE INDEX IF NOT EXISTS search_ts ON search (ts);";
         // The first change to WAL does not wait for others (SQLite gives up at once there): of
         // several rooms on a new profile one got "database is locked" and had no chat.
-        let since = std::time::Instant::now();
+        let since = crate::time::Instant::now();
         loop {
             match db.execute_batch(tables) {
                 Err(x) if x.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) && since.elapsed().as_secs() < 5 => std::thread::sleep(std::time::Duration::from_millis(20)),

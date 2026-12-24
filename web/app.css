@@ -25,6 +25,7 @@ body {
 main { width: 100%; max-width: 360px; text-align: center; }
 h1 { margin: 16px 0 4px; color: var(--bright); font-size: 28px; line-height: 1.2; }
 p { margin: 0 0 24px; }
+a { color: #a99dff; }
 .quiet { color: var(--muted); font-size: 15px; }
 
 button {

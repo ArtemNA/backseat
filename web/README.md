@@ -1,7 +1,7 @@
 # Backseat in a browser (in the making)
 
-The start of a phone version: voice, chat and watching, installed from a link. It is not
-hosted anywhere and is in no release.
+The start of a phone version: voice, chat and watching, installed from a link. It is in no
+release.
 
 What is here:
 
@@ -10,15 +10,21 @@ What is here:
 - `src/room.js`: a place in a room on the signaling server, taken back after a break.
 - `src/links.js`: the one connection with each member, as `crates/media` makes it.
 - `src/sdp.js`: what has to be rewritten between a browser's SDP and the app's.
+- `src/chat.js` and `pkg/` (made by `build.sh` from `crates/chat-web`): the chat, the app's own engine
+  in WebAssembly, its history kept by the browser (`src/kept.js`).
+- `src/profile.js`: the app's profile file, in and out.
+- `src/qr.js`: a QR code through the camera.
+- `check.html`: tries a phone's microphone behind a locked screen, its camera, and a room; gives
+  a report to copy. Not a part of the app.
 - `sw.js`, `manifest.webmanifest`, `icons`: what a browser needs to install it.
 
-What is not: the rooms' screens, the chat (its frames go through `links.js` untouched), signing
-in with the app's profile, voice and stream controls.
+What is not: the rooms' screens, files in the chat, signing in with the app's profile, voice and
+stream controls.
 
-No build step and no packages. Tests, with Node 22 or newer:
+No packages from npm; the chat's engine is built with `./build.sh` (what it needs is said there).
+Tests, with Node 22 or newer (the engine's are left out when it is not built):
 
     cd web
     node --test
 
-They cover `sdp.js`, `room.js` and `install.js`. `links.js` needs a real browser and the app on
-the other side.
+`links.js` and the camera need a real browser, and the app on the other side.

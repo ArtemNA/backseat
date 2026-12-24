@@ -38,7 +38,7 @@ function showSteps() {
 }
 
 ({
-  app: () => show(element('p', text.app)),
+  app: () => show(element('p', text.app), element('a', text.check, { href: 'check.html' })),
   ios: showSteps,
   'ios-inside': () => show(element('p', text.iosInside)),
   inside: () => show(element('p', text.inside)),

@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Backseat: перевірка телефона</title>
+  <meta name="robots" content="noindex">
+  <meta name="theme-color" content="#22232f">
+  <link rel="stylesheet" href="app.css">
+  <link rel="stylesheet" href="check.css">
+  <script type="module" src="src/check.js"></script>
+</head>
+<body>
+  <main>
+    <h1>Перевірка телефона</h1>
+    <section>
+      <h2>1. Мікрофон і екран</h2>
+      <p>Натисни «Почати», говори й слухай тихий тон. За 10 секунд заблокуй екран, говори ще 20 секунд, розблокуй і натисни «Готово».</p>
+      <button id="lock" type="button">Почати</button>
+      <label><input id="awake" type="checkbox"> Не гасити екран</label>
+    </section>
+    <section>
+      <h2>2. Камера і QR</h2>
+      <button id="qr" type="button">Прочитати QR</button>
+      <video id="camera" hidden></video>
+    </section>
+    <section>
+      <h2>3. Кімната</h2>
+      <label>Сервер <input id="server" value="wss://streamer-signaling.onrender.com/ws" autocapitalize="off" autocomplete="off"></label>
+      <label>Код кімнати <input id="room" autocapitalize="characters" autocomplete="off"></label>
+      <label>Ім’я <input id="name" value="phone" autocomplete="off"></label>
+      <button id="join" type="button">Увійти</button>
+      <div id="inside" hidden>
+        <button id="voice" type="button">У голос</button>
+        <button id="watch" type="button">Дивитися стрім</button>
+        <video id="stream" playsinline muted controls hidden></video>
+        <form id="say"><input id="text" placeholder="Повідомлення" autocomplete="off" aria-label="Повідомлення"><button>Надіслати</button></form>
+      </div>
+    </section>
+    <section>
+      <h2>Звіт</h2>
+      <button id="copy" type="button">Скопіювати звіт</button>
+      <pre id="report"></pre>
+    </section>
+  </main>
+</body>
+</html>

@@ -8,6 +8,7 @@ export const STRINGS = {
     inside: 'This page is open inside another app. Open it in Chrome to install Backseat.',
     installed: 'Installed. Open Backseat from the Home Screen.',
     app: 'Rooms are not here yet.',
+    check: 'Check this phone',
   },
   uk: {
     about: 'Голос, чат і стріми друзів на телефоні.',
@@ -18,6 +19,7 @@ export const STRINGS = {
     inside: 'Сторінку відкрито всередині іншої програми. Щоб встановити Backseat, відкрий її в Chrome.',
     installed: 'Встановлено. Відкрий Backseat із головного екрана.',
     app: 'Кімнат тут ще немає.',
+    check: 'Перевірити цей телефон',
   },
   ru: {
     about: 'Голос, чат и стримы друзей на телефоне.',
@@ -28,5 +30,6 @@ export const STRINGS = {
     inside: 'Страница открыта внутри другого приложения. Чтобы установить Backseat, открой её в Chrome.',
     installed: 'Установлено. Открой Backseat с главного экрана.',
     app: 'Комнат здесь пока нет.',
+    check: 'Проверить этот телефон',
   },
 };

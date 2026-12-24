@@ -294,7 +294,7 @@ impl Identity {
                 // One there that does not read is kept aside, never written over (round 1 of
                 // the 0.5 review): its owner may still want it back.
                 if p.exists() {
-                    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                    let stamp = crate::time::SystemTime::now().duration_since(crate::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
                     let aside = p.with_extension(format!("pq.unreadable-{stamp}"));
                     eprintln!("chat: the post-quantum key file does not read; kept aside, a new one made");
                     std::fs::copy(p, &aside)?;
@@ -324,6 +324,13 @@ impl Identity {
     pub fn from_secret_hex(s: &str) -> Option<Self> {
         let b = <[u8; 32]>::try_from(unhex(s.trim())?).ok()?;
         Some(Self::from_key(SigningKey::from_bytes(&b)))
+    }
+
+    /// This key with its ML-DSA key as kept in its file (hex); None: that is no key.
+    #[cfg(pq)]
+    pub fn with_pq_hex(mut self, s: &str) -> Option<Self> {
+        self.pq = Some(std::sync::Arc::new(crate::pq::SignKey::from_bytes(&unhex(s.trim())?).ok()?));
+        Some(self)
     }
 
     /// The ML-DSA public key, when there is one.
