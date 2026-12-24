@@ -1902,6 +1902,13 @@ mod tests {
 #[derive(Clone)]
 pub struct LinkToken(Arc<AtomicBool>);
 
+impl LinkToken {
+    /// Whether that link is still there. Set to false before its `on_link(id, false)` is told.
+    pub fn alive(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 thread_local! {
     static CURRENT: std::cell::RefCell<Option<LinkToken>> = const { std::cell::RefCell::new(None) };
 }

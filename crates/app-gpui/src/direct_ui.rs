@@ -29,7 +29,8 @@ impl FilterBusy for Result<(), String> {
 
 impl Shell {
     /// The bar at the top for each member whose key is not the one known for their name (round 6
-    /// of the 0.5 review, the user's call): their voice and stream wait for "Trust".
+    /// of the 0.5 review, the user's call): their chat, files, voice and
+    /// stream wait for "Trust".
     pub fn key_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let held = core::chats::held_keys();
         if held.is_empty() {
