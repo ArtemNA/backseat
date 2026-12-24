@@ -77,6 +77,9 @@ enum Frame {
     /// Whether the sender's person has this device in front of them. Said by 0.6 and later;
     /// one that never says is taken as in front.
     Here { active: bool },
+    /// Between two devices of one person: since when the sender's is the one in voice or watching
+    /// (none: it is not), and whether that is just now (`Engine::set_busy`).
+    Busy { since: Option<i64>, now: bool },
 }
 
 /// The longest invite or answer text of a direct connection taken from a member.
@@ -152,6 +155,9 @@ pub enum Event {
     InBetween { peer: PeerId, key: String, name: String },
     /// A member's hello is one of a version before 0.5: not taken.
     TooOld { peer: PeerId },
+    /// Another device of ours (`Engine::devices`) is in voice or watching since then (`now`: just
+    /// started), or no more.
+    Busy { peer: PeerId, since: Option<i64>, now: bool },
     /// A member (proven `key`) sent a direct connection's step (`Frame::Direct`).
     Direct { peer: PeerId, key: String, name: String, what: String, id: String, text: String },
 }
@@ -170,8 +176,9 @@ pub enum SendError {
 struct Peer {
     /// Ours, for them to sign.
     nonce: String,
-    /// Theirs, as they said.
+    /// Theirs, as they said, and the one they gave us to sign.
     key: Option<String>,
+    their_nonce: String,
     name: String,
     proven: bool,
     /// Proven with the key known for the name (`Event::Peer`), or trusted by the user since.
@@ -234,6 +241,8 @@ pub struct Engine {
     now: Now,
     pub(crate) files: crate::files::Files,
     pub(crate) push: crate::push::Push,
+    /// Since when this device is in voice or watching (`set_busy`).
+    busy: Mutex<Option<i64>>,
     /// Tests only: STREAMER_DEBUG_CHAT_NO_SYNC: nothing is caught up on.
     no_sync: bool,
     /// Tests only: STREAMER_DEBUG_CHAT_LEAK_DM: private messages go to everyone and are taken
@@ -323,6 +332,7 @@ impl Engine {
             events: Arc::new(events),
             files: Default::default(),
             push: Default::default(),
+            busy: Mutex::default(),
             now: Box::new(now),
             no_sync: std::env::var_os("STREAMER_DEBUG_CHAT_NO_SYNC").is_some(),
             leak_dm: std::env::var_os("STREAMER_DEBUG_CHAT_LEAK_DM").is_some(),
@@ -352,7 +362,7 @@ impl Engine {
 
     /// The members here whose key is trusted for their name: (peer, key).
     pub(crate) fn trusted_peers(&self) -> Vec<(PeerId, String)> {
-        self.inner.lock().unwrap().peers.iter().filter(|(_, p)| p.proven && p.trusted).filter_map(|(id, p)| Some((*id, p.key.clone()?))).collect()
+        self.inner.lock().unwrap().peers.iter().filter(|(_, p)| p.proven && p.trusted && p.key.as_ref() != Some(&self.my_key)).filter_map(|(id, p)| Some((*id, p.key.clone()?))).collect()
     }
 
     /// The keys of who is here with a device in front of them.
@@ -464,8 +474,39 @@ impl Engine {
         &self.room
     }
 
-    /// The members who proved who they are: (peer, key, name).
+    /// The others who proved who they are: (peer, key, name).
     pub fn peers(&self) -> Vec<(PeerId, String, String)> {
+        self.proven().into_iter().filter(|(_, k, _)| *k != self.my_key).collect()
+    }
+
+    /// Our other devices here: members who proved our own key.
+    pub fn devices(&self) -> Vec<PeerId> {
+        self.proven().into_iter().filter(|(_, k, _)| *k == self.my_key).map(|(id, ..)| id).collect()
+    }
+
+    /// Since when this device is in voice or watching (ms; none: it is not), for our other ones:
+    /// the last to start stays, the others leave (`Event::Busy`).
+    pub fn set_busy(&self, since: Option<i64>) {
+        if std::mem::replace(&mut *self.busy.lock().unwrap(), since) != since {
+            for peer in self.devices() {
+                self.send_frame(peer, &frame(&Frame::Busy { since, now: true }));
+            }
+        }
+    }
+
+    /// Something came to chat `conv` here: our other devices look whether they lack it.
+    pub fn tell_devices(&self, conv: &str) {
+        let now = (self.now)();
+        let devices = self.devices();
+        if devices.is_empty() || !self.allowed(conv, &self.my_key) {
+            return;
+        }
+        let days = self.read(|s| s.days(conv, now.div_euclid(DAY_MS) - KEEP_DAYS)).unwrap_or_default();
+        let text = frame(&Frame::Have { conv: conv.into(), days, reply: true });
+        devices.into_iter().for_each(|p| self.send_frame(p, &text));
+    }
+
+    pub(crate) fn proven(&self) -> Vec<(PeerId, String, String)> {
         let i = self.inner.lock().unwrap();
         let mut v: Vec<_> = i.peers.iter().filter(|(_, p)| p.proven).map(|(id, p)| (*id, p.key.clone().unwrap_or_default(), p.name.clone())).collect();
         v.sort_by_key(|x| x.0);
@@ -600,6 +641,7 @@ impl Engine {
             Peer {
                 nonce,
                 key: None,
+                their_nonce: String::new(),
                 name: String::new(),
                 proven: false,
                 trusted: false,
@@ -683,7 +725,8 @@ impl Engine {
             eprintln!("chat: {peer}'s post-quantum secrets did not come out: not taken");
             return false;
         };
-        let me_lo = self.my_key.as_str() < key;
+        // Our own other device: by the nonces, as the keys are one.
+        let me_lo = if self.my_key == key { p.nonce < p.their_nonce } else { self.my_key.as_str() < key };
         let keys = if me_lo { derive(&x_ss, &my_ss, &their_ss, &mine, &theirs, true) } else { derive(&x_ss, &their_ss, &my_ss, &theirs, &mine, false) };
         match pinned {
             Some(old) if *old == id => {}
@@ -710,7 +753,8 @@ impl Engine {
         // compared (`name_key`): "Bob" with a zero-width space, in other case or with a
         // Cyrillic "о" is the same name (round 7 of the review); an empty one is never trusted.
         let name = crate::files::name_key(&p.name);
-        let trusted = !name.is_empty()
+        let own = key == self.my_key;
+        let trusted = own || !name.is_empty()
             && match self.read(|s| s.name_keys(&self.room, &name)) {
                 Ok(keys) if keys.is_empty() => {
                     writes.push(Write::NameKey(name.clone(), key.clone()));
@@ -727,11 +771,24 @@ impl Engine {
         if !self.push.here() {
             out.push((peer, frame(&Frame::Here { active: false })));
         }
-        if let Some((device, to)) = self.push.address_for(&key).filter(|_| trusted) {
+        if let Some((device, to)) = self.push.address_for(&key).filter(|_| trusted && !own) {
             out.push((peer, frame(&Frame::Push { device, to: Some(to) })));
+        }
+        if let Some(since) = self.busy.lock().unwrap().filter(|_| own) {
+            out.push((peer, frame(&Frame::Busy { since: Some(since), now: false })));
         }
         later.push(Later::PeerBack(key.clone()));
         self.haves(peer, &key, now, false, out);
+    }
+
+    /// Whether a hello with our key has our ML-DSA key too, as a device with our profile does.
+    fn own_pq(&self, pq: Option<&serde_json::Value>) -> bool {
+        #[cfg(pq)]
+        if let Some(mine) = self.me.pq_public() {
+            return pq.and_then(|v| v["id"].as_str()).is_some_and(|id| id == crate::seal::b64(&mine));
+        }
+        let _ = pq;
+        true
     }
 
     fn flush(&self, out: Vec<(PeerId, String)>, events: Vec<Event>) {
@@ -749,6 +806,10 @@ impl Engine {
 
     /// May the link with a member whose key is `key` carry chat `conv`?
     fn allowed(&self, conv: &str, key: &str) -> bool {
+        // Our own other device has all we have.
+        if key == self.my_key {
+            return conv.starts_with("room:") || dm_keys(conv).is_some_and(|(a, b)| a == key || b == key);
+        }
         conv == self.room || conv == dm_conv(&self.my_key, key) || (self.leak_dm && dm_keys(conv).is_some())
     }
 
@@ -757,7 +818,13 @@ impl Engine {
             return;
         }
         let since = now.div_euclid(DAY_MS) - KEEP_DAYS;
-        for conv in [self.room.clone(), dm_conv(&self.my_key, key)] {
+        let convs = if key == self.my_key {
+            let kept = self.read(|s| s.convs()).unwrap_or_default();
+            kept.into_iter().map(|(c, _)| c).filter(|c| self.allowed(c, key)).collect()
+        } else {
+            vec![self.room.clone(), dm_conv(&self.my_key, key)]
+        };
+        for conv in convs {
             let days = self.read(|s| s.days(&conv, since)).unwrap_or_default();
             out.push((peer, frame(&Frame::Have { conv, days, reply })));
         }
@@ -801,12 +868,14 @@ impl Engine {
         if f.len() > MAX_FRAME {
             return Err(SendError::TooBig);
         }
-        let to = |i: &Inner| -> Vec<PeerId> { i.peers.iter().filter(|(_, p)| p.proven && (other.is_none() || self.leak_dm || p.key == other)).map(|(id, _)| *id).collect() };
+        let own = |p: &Peer| p.key.as_ref() == Some(&self.my_key);
+        let to = |i: &Inner| -> Vec<PeerId> { i.peers.iter().filter(|(_, p)| p.proven && (other.is_none() || self.leak_dm || p.key == other || own(p))).map(|(id, _)| *id).collect() };
+        let nobody = |i: &Inner| !i.peers.values().any(|p| p.proven && !own(p) && (other.is_none() || self.leak_dm || p.key == other));
         // Kept before it goes out (an ack finds it), out of the lock; who gets it is taken
         // after that: one proven meanwhile either is among them or its catch-up (`haves`,
         // read after its proof) already has it.
         // Nobody here: for the phones of who is away, when they told where to notify them.
-        if to(&self.inner.lock().unwrap()).is_empty() && !self.push_reaches(conv) {
+        if nobody(&self.inner.lock().unwrap()) && !self.push_reaches(conv) {
             return Err(SendError::NobodyOnline);
         }
         self.write(|s| s.add(&msg)).map_err(SendError::Store)?;
@@ -880,7 +949,12 @@ impl Engine {
     fn handle(&self, i: &mut Inner, peer: PeerId, f: Frame, sealed: bool, bind: &str, now: i64, out: &mut Vec<(PeerId, String)>, events: &mut Vec<Event>, later: &mut Vec<Later>, writes: &mut Vec<Write>) {
         let p = i.peers.get_mut(&peer).expect("ensured");
         if let Frame::Hello { key, name, nonce, v, pq } = f {
-            if key.len() != 64 || nonce.len() > 64 || key == self.my_key {
+            if key.len() != 64 || nonce.len() > 64 {
+                return;
+            }
+            // Our own key: another device of ours, or our own hello sent back to us.
+            if key == self.my_key && (nonce == p.nonce || !self.own_pq(pq.as_ref())) {
+                eprintln!("chat: {peer} says it is us and is not another device of ours; not taken");
                 return;
             }
             if v < 2 {
@@ -912,6 +986,7 @@ impl Engine {
                 p.name = crate::files::shown_name(&name);
                 return;
             }
+            p.their_nonce = nonce.clone();
             let sig = self.me.sign(link_v2(&nonce, &self.my_key, &key, &p.my_digest, bind).as_bytes());
             p.key = Some(key);
             // Shown without invisible or direction characters (round 7 of the review).
@@ -997,6 +1072,11 @@ impl Engine {
                 }
             }
             Frame::Here { active } => p.active = active,
+            Frame::Busy { since, now } => {
+                if key == self.my_key {
+                    events.push(Event::Busy { peer, since, now });
+                }
+            }
             Frame::Msg { m, live } => {
                 if live {
                     let sec = now.div_euclid(1000);
@@ -1024,7 +1104,9 @@ impl Engine {
                 // message: the store keeps one (INSERT OR IGNORE), told once.
                 writes.push(Write::Add(m, live));
             }
-            Frame::Ack { id } => writes.push(Write::Ack(id, key)),
+            // Our own other device is not one more it came to.
+            Frame::Ack { id } if key != self.my_key => writes.push(Write::Ack(id, key)),
+            Frame::Ack { .. } => {}
             Frame::Have { conv, days, reply } => {
                 if self.no_sync || !self.allowed(&conv, &key) {
                     return;
@@ -1162,6 +1244,90 @@ pub(crate) mod tests {
 
         pub(crate) fn texts(&self, id: PeerId, conv: &str) -> Vec<String> {
             self.engines[&id].history(conv, None, 1000).into_iter().map(|m| m.text).collect()
+        }
+    }
+
+    /// Ann (1) with a PC and a phone (3) that have one profile, and Bob (2), in one room.
+    fn ann_twice(me: Identity) -> Net {
+        let mut n = Net::new();
+        n.add(1, "Ann", "r", SqliteStore::memory().unwrap(), me.clone());
+        n.add(2, "Bob", "r", SqliteStore::memory().unwrap(), Identity::generate());
+        n.add(3, "Ann", "r", SqliteStore::memory().unwrap(), me);
+        n
+    }
+
+    fn two_devices(me: Identity) {
+        let mut n = ann_twice(me);
+        let (pc, bob, phone) = (n.engines[&1].clone(), n.engines[&2].clone(), n.engines[&3].clone());
+        let dm = dm_conv(pc.my_key(), bob.my_key());
+        n.link(1, 2);
+        pc.send(&room_conv("r"), "room", None).unwrap();
+        bob.send(&dm, "private", None).unwrap();
+        n.pump();
+        n.engines[&1].write(|s| s.add(&Identity::generate().write(&room_conv("other"), "Eve", n.clock.load(Ordering::SeqCst), "elsewhere", None, vec![]))).unwrap();
+        pc.set_busy(Some(5));
+        n.link(1, 3);
+        assert_eq!((pc.devices(), phone.devices()), (vec![3], vec![1]));
+        assert!(phone.peers().is_empty(), "no one to write to");
+        assert_eq!(phone.send(&room_conv("r"), "alone", None), Err(SendError::NobodyOnline));
+        for (conv, text) in [(room_conv("r"), "room"), (dm.clone(), "private"), (room_conv("other"), "elsewhere")] {
+            assert_eq!(n.texts(3, &conv), [text]);
+        }
+        let busy = |n: &Net, id: PeerId| n.events[&id].lock().unwrap().iter().filter(|e| matches!(e, Event::Busy { .. })).cloned().collect::<Vec<_>>();
+        assert_eq!(busy(&n, 3), [Event::Busy { peer: 1, since: Some(5), now: false }]);
+        phone.set_busy(Some(9));
+        n.pump();
+        assert_eq!(busy(&n, 1), [Event::Busy { peer: 3, since: Some(9), now: true }]);
+        // Written on the phone: Bob has it, the PC too, and it counts as with one other.
+        n.link(2, 3);
+        let m = phone.send(&dm, "from the phone", None).unwrap();
+        n.pump();
+        assert!(n.texts(1, &dm).contains(&"from the phone".into()));
+        assert_eq!(phone.delivered(&m.id), 1);
+        // Come to one device only: the other one has it once told.
+        n.unlink(2, 3);
+        bob.send(&dm, "to the pc", None).unwrap();
+        n.pump();
+        assert!(!n.texts(3, &dm).contains(&"to the pc".into()));
+        pc.tell_devices(&dm);
+        n.pump();
+        assert!(n.texts(3, &dm).contains(&"to the pc".into()));
+        // Bob is told nothing of what the devices tell each other.
+        assert!(busy(&n, 2).is_empty());
+        assert!(n.texts(2, &room_conv("other")).is_empty());
+    }
+
+    #[test]
+    fn two_devices_of_one_person_have_the_same_chats() {
+        two_devices(Identity::generate());
+        #[cfg(pq)]
+        two_devices(pq_id());
+    }
+
+    /// Someone with no key of ours sends our own frames back to us, or has only one of our keys.
+    #[test]
+    fn our_own_hello_sent_back_is_no_device() {
+        let sent: Arc<Mutex<Vec<String>>> = Arc::default();
+        let out = sent.clone();
+        let e = Engine::new(Identity::generate(), "A", room_conv("r"), Box::new(SqliteStore::memory().unwrap()), move |_, t| out.lock().unwrap().push(t.to_string()), |_| {});
+        e.set_binding(|_| Some("same".into()));
+        e.link_open(2);
+        for _ in 0..4 {
+            let back = std::mem::take(&mut *sent.lock().unwrap());
+            for f in back {
+                e.on_frame(2, &f);
+            }
+        }
+        assert!(e.devices().is_empty() && e.peers().is_empty());
+        #[cfg(pq)]
+        {
+            let me = pq_id();
+            let mut n = ann_twice(me.clone());
+            let mut half = me;
+            half = half.without_pq();
+            n.add(4, "Ann", "r", SqliteStore::memory().unwrap(), half);
+            n.link(1, 4);
+            assert!(n.engines[&1].devices().is_empty(), "without the second key");
         }
     }
 

@@ -333,6 +333,13 @@ impl Identity {
         Some(self)
     }
 
+    /// Without its ML-DSA key.
+    #[cfg(all(test, pq))]
+    pub(crate) fn without_pq(mut self) -> Self {
+        self.pq = None;
+        self
+    }
+
     /// The ML-DSA public key, when there is one.
     pub fn pq_public(&self) -> Option<Vec<u8>> {
         #[cfg(pq)]

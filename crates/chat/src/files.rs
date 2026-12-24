@@ -916,7 +916,7 @@ impl Engine {
             Some(d) => d.file.owner.clone(),
             None => return,
         };
-        let Some(peer) = self.peers().into_iter().find(|(_, k, _)| *k == owner).map(|(p, _, _)| p) else {
+        let Some(peer) = self.proven().into_iter().find(|(_, k, _)| *k == owner).map(|(p, _, _)| p) else {
             self.tell_file(file_id);
             return;
         };
