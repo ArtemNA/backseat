@@ -7,6 +7,7 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 **One person with two devices is one in the list at once.** After an update or a restart, a friend with a PC and a phone was shown twice until both had connected directly, which a phone may never do. Each device now signs, through the server, which member it is, and an app that already knows the friend's key shows one row right away. The server sees no key, and the signature lets nobody in: chat, voice and streams wait for the connection's own proof as before. Someone whose key your app does not know yet is still two rows until the first connection. Both sides need this version; older ones ignore the signature and need no update of the server.
 
 - On a phone, the list of members shows one row for each person, and closing and opening the page quickly no longer lists you several times.
+- On a phone, your PC is in your own row of that list (*You · in voice on your other device*), also while it is still being connected, and a friend who is in the room is no longer listed again under *Others who wrote here*. Works with friends and PCs on older versions.
 
 ## 0.6.0-beta.2
 

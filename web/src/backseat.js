@@ -85,6 +85,24 @@ class Place {
  */
 export const heads = (members, me) => 1 + new Set(members.filter(m => !m.mine && (m.key || m.name !== me)).map(m => m.key ?? m.id)).size;
 
+/** Whether nothing is known of member `m` yet but the name: no key shown, and nothing wrong either. */
+const unproven = m => !m.key && m.trusted === null && !m.between && !m.old;
+
+/**
+ * `members` in two: ours, which the list shows in our own row, and the others. One under our name
+ * `me` with no key yet counts as ours, as in `heads`; with another key they are someone else.
+ */
+export const byOwner = (members, me) => {
+  const own = m => (m.mine && !m.between && !m.old) || (unproven(m) && m.name === me);
+  return { ours: members.filter(own), others: members.filter(m => !own(m)) };
+};
+
+/**
+ * Whether `key`, known as `name`, may be in the room already: as a member with that key, or as one
+ * under that name with no key yet. For what is shown only: a name proves nothing. `same`: of two names.
+ */
+export const maybeHere = (members, key, name, same) => members.some(m => m.key === key || (unproven(m) && same(m.name, name)));
+
 /**
  * `members` with each person once: of one's devices those with nothing going on are left out, but
  * one. (The app's `doubles`.) They are away only when every device is.
