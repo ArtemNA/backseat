@@ -1384,7 +1384,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     if (was && !typing && (writing || aside)) document.activeElement.blur();
     placeStage();
   };
-  for (const type of ['resize', 'scroll']) globalThis.visualViewport?.addEventListener(type, fitScreen);
+  // Not once these screens are gone: the page of the camera scrolls by itself.
+  for (const type of ['resize', 'scroll']) globalThis.visualViewport?.addEventListener(type, fitScreen, { signal });
   if (globalThis.visualViewport) fitScreen();
   // An iPhone that is turned says sizes on the way, and not always the last ones: looked at again.
   upright.addEventListener('change', () => { for (const ms of [100, 400, 1000]) setTimeout(fitScreen, ms); }, { signal });

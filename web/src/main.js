@@ -208,6 +208,9 @@ async function showCamera() {
   const stop = new AbortController();
   const [video, says] = [document.createElement('video'), quiet(text.signInHow)];
   show(video, says, button(text.cancel, () => stop.abort()));
+  // Nothing else on the page: "cancel" is in sight.
+  const page = document.getElementById('page');
+  page.classList.add('camera');
   // The phone's own "back" is "cancel" here.
   addEventListener('popstate', () => stop.abort(), { once: true });
   let why = 'camera';
@@ -215,6 +218,7 @@ async function showCamera() {
     const engine = await loadEngine();
     const take = read => readCode(read) !== null || void (says.textContent = text.notOurs);
     const read = await scan(video, engine, { signal: stop.signal, take });
+    page.classList.remove('camera');
     if (read === null) return await kept.get('profile') ? location.reload() : showApp();
     why = 'broken';
     says.textContent = '\u2026';
@@ -232,6 +236,7 @@ async function showCamera() {
     location.reload();
   } catch (error) {
     console.warn('sign in:', error);
+    page.classList.remove('camera');
     showApp(text.failed[error.message] ?? text.failed[why]);
   }
 }
