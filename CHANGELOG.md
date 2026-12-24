@@ -11,7 +11,7 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 - Menus and tooltips now open in windows of their own, so none of them hides under a video.
 - One bar over a stream: quality and bitrate in one list, sound, stats on the picture, fullscreen, and the rest under "...".
 - The sound and fullscreen buttons over the picture show only in fullscreen or a separate window, and only with the mouse near the bottom.
-- A click on a person opens their card; the room's name opens the room's menu.
+- A click on someone in voice, or a right click on anyone in the people list, opens their card; the room's name opens the room's menu.
 - The first page asks one thing: do you have an invite, or do you want a room of your own.
 - Settings have a list of sections on the left; "Start streaming" shows its quality in one line.
 - The chat has dates between days and a small toolbar on a message. When the server does not answer, one plain card says so.

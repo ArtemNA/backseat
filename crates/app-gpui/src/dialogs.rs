@@ -1743,7 +1743,7 @@ impl Shell {
             SetTab::Dev => "set.dev",
         });
         // A setting's name on the left, its list on the right.
-        let line = |label: SharedString, el: AnyElement| div().min_h(px(44.)).flex().items_center().gap_4().child(div().flex_1().min_w_0().text_color(rgb(color::bright())).child(label)).child(div().w(px(250.)).flex_none().child(el));
+        let line = |label: SharedString, el: AnyElement| div().min_h(px(44.)).flex().items_center().gap_4().child(div().flex_1().min_w(px(130.)).text_color(rgb(color::bright())).child(label)).child(div().w(px(250.)).min_w(px(150.)).child(el));
         let page: AnyElement = match tab {
             SetTab::General => div()
                 .flex()
@@ -2035,27 +2035,31 @@ impl Shell {
             .overflow_hidden()
             .child(
                 div()
-                    .w(px(210.))
+                    .id("set-nav")
+                    .w(relative(0.33))
+                    .max_w(px(210.))
                     .flex_none()
                     .h_full()
+                    .overflow_y_scroll()
                     .bg(rgb(color::side()))
                     .px_3()
                     .py_5()
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .child(div().px(px(10.)).pb_3().text_size(px(18.)).font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(t("set.title")))
+                    .child(div().flex_none().whitespace_nowrap().px(px(10.)).pb_3().text_size(px(18.)).font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(t("set.title")))
                     .child(tab_button(SetTab::General, "tab-general", "icons/settings.svg", t("set.general"), cx))
                     .child(tab_button(SetTab::Profile, "tab-profile", "icons/user.svg", t("set.profile"), cx))
                     .child(tab_button(SetTab::Files, "tab-files", "icons/file.svg", t("set.files"), cx))
-                    .child(crate::ui::cap(tu("set.g_stream")).px(px(10.)).pt_4().pb_1())
+                    .child(crate::ui::cap(tu("set.g_stream")).flex_none().px(px(10.)).pt_4().pb_1())
                     .child(tab_button(SetTab::Stream, "tab-stream", "icons/screen-share.svg", t("set.stream"), cx))
                     .child(tab_button(SetTab::Watch, "tab-watch", "icons/eye.svg", t("set.watch"), cx))
                     .child(tab_button(SetTab::Voice, "tab-voice", "icons/mic.svg", t("set.voice"), cx))
-                    .child(crate::ui::cap("BACKSEAT").px(px(10.)).pt_4().pb_1())
+                    .child(crate::ui::cap("BACKSEAT").flex_none().px(px(10.)).pt_4().pb_1())
                     .child(tab_button(SetTab::Updates, "tab-updates", "icons/refresh-cw.svg", t("set.updates"), cx))
                     .child(tab_button(SetTab::Dev, "tab-dev", "icons/code.svg", t("set.dev"), cx))
-                    .when(dev_mode(), |d| d.child(tab_button(SetTab::Remote, "tab-remote", "icons/sliders-horizontal.svg", t("set.remote"), cx))),
+                    // On already: its switch and token stay in reach.
+                    .when(dev_mode() || crate::api::load().enabled, |d| d.child(tab_button(SetTab::Remote, "tab-remote", "icons/sliders-horizontal.svg", t("set.remote"), cx))),
             )
             .child(
                 div()

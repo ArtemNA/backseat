@@ -322,6 +322,26 @@ impl Shell {
         cx.notify();
     }
 
+    /// The form shows its first page: the ways in.
+    pub(crate) fn first_page(&self) -> bool {
+        let j = &self.join;
+        j.start && j.mode == Mode::Create && !j.busy && j.error.is_none()
+    }
+
+    /// "Back": to the first page, then to the rooms there are.
+    pub(crate) fn join_back(&mut self, cx: &mut Context<Self>) {
+        // With no rooms the form stays whatever is pressed: its first page then.
+        if self.join.start && (self.snap.connected || !self.rooms.is_empty()) {
+            self.join.open = false;
+        } else {
+            self.join.start = true;
+            self.join.invited = false;
+            self.join.mode = Mode::Create;
+        }
+        self.join.error = None;
+        cx.notify();
+    }
+
     /// One of the first page's ways in.
     fn way_in(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
         self.join.start = false;
@@ -556,7 +576,7 @@ impl Shell {
         let back = self.snap.connected || !self.rooms.is_empty();
         let label = |text: SharedString| div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::muted())).child(text);
         // A test (or a direct connection ending) sets the way itself: its page then.
-        let start = j.start && mode == Mode::Create && !j.busy && j.error.is_none();
+        let start = self.first_page();
         let server_row = core::built_in().is_none() && mode != Mode::Direct && !start;
         let name = div().flex().flex_col().gap_2().child(label(tu("connect.name"))).child(sunk(Input::new(&j.name)));
         let way = |id: &'static str, icon: &'static str, title: &str, about: &str, main: bool| {
@@ -646,17 +666,7 @@ impl Shell {
         };
         // One step back: to the first page, then to the rooms there are.
         let back = (!start || back).then(|| {
-            Button::new("join-back").cursor_pointer().ghost().small().icon(Icon::default().path("icons/arrow-left.svg")).label(t("join.back")).on_click(cx.listener(move |s, _, _, cx| {
-                if start || s.join.start {
-                    s.join.open = false;
-                } else {
-                    s.join.start = true;
-                    s.join.invited = false;
-                    s.join.mode = Mode::Create;
-                }
-                s.join.error = None;
-                cx.notify();
-            }))
+            Button::new("join-back").cursor_pointer().ghost().small().icon(Icon::default().path("icons/arrow-left.svg")).label(t("join.back")).on_click(cx.listener(|s, _, _, cx| s.join_back(cx)))
         });
         // Like the webview: the darkest page, the form a card on it, fields darker than the card.
         crate::scroll_y(div().id("join-page").size_full().bg(rgb(color::rail())).overflow_y_scroll().track_scroll(&self.join.scroll).child(div().min_h_full().flex().flex_col().items_center().child(

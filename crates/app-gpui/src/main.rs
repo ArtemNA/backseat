@@ -138,6 +138,8 @@ struct Shell {
     current: Option<Room>,
     /// A join running in the background.
     joining: bool,
+    /// The room asked for during it: opened once it ends.
+    asked: Option<Room>,
     error: Option<String>,
     /// The last line written for tests, so only changes are written.
     reported: String,
@@ -263,7 +265,7 @@ impl Shell {
         let join = join::Join::new(window, cx);
         let chat = chat_ui::ChatPanel::new(window, cx);
         let search = search_ui::SearchPanel::new(window, cx);
-        let mut shell = Shell { core, watch_menu: None, notice_hold: Default::default(), snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, error_again: None, failed: None, copied: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, old_hidden: Default::default(), delay_offer: false, voice_menu: None, link_menu: None, dialog_win: None, dialog_win_busy: false, main_win: Some(window.window_handle()), link_at: None, my_link: Default::default(), game_menu: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), over_seen: Default::default(), search };
+        let mut shell = Shell { core, watch_menu: None, notice_hold: Default::default(), snap, rooms, current: None, joining: false, asked: None, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, error_again: None, failed: None, copied: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, old_hidden: Default::default(), delay_offer: false, voice_menu: None, link_menu: None, dialog_win: None, dialog_win_busy: false, main_win: Some(window.window_handle()), link_at: None, my_link: Default::default(), game_menu: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), over_seen: Default::default(), search };
         voice_ui::apply_settings(&shell.core);
         delay_ui::apply();
         // Before any room opens: what the app did when it went down moments ago comes back.
@@ -390,6 +392,7 @@ impl Shell {
         testing::test_theater_dm(window, cx);
         testing::test_dm_direct(window, cx);
         testing::test_settings_again(window, cx);
+        testing::test_entry(window, cx);
         testing::on_main(window, cx);
         // The file rights read once off the UI's thread (a locked file is retried there, never
         // on the first menu drawn: round 4 of the 0.5 review).
@@ -540,8 +543,11 @@ impl Shell {
     /// `open_room`, telling `done` how the join went (the local API waits for it).
     pub(crate) fn open_room_then(&mut self, r: Room, cx: &mut Context<Self>, done: Option<api::Done>) {
         if self.joining {
-            if let Some(d) = done {
-                d(Err("busy: another room is being joined".into()));
+            match done {
+                Some(d) => d(Err("busy: another room is being joined".into())),
+                // The last room asked for opens once this join ends (it may be the card's own
+                // next try: the click was lost).
+                None => self.asked = Some(r).filter(|r| self.current.as_ref().is_none_or(|c| !c.same(r))),
             }
             return;
         }
@@ -554,6 +560,7 @@ impl Shell {
         // A join that fails leaves the open room as it was (the core keeps it until the new
         // one has joined), so the view goes back to it.
         let prev = self.current.replace(r.clone());
+        let was_open = self.snap.connected || self.snap.reconnecting;
         self.joining = true;
         self.clear_problem();
         // Another room's card goes; this one's stays while it is tried again.
@@ -565,17 +572,31 @@ impl Shell {
         let (r_room, wanted) = (r.room.clone(), r.clone());
         let task = cx.background_executor().spawn(async move { core::connect(&core, &r.server, &r.room, &r.name, r.title.as_deref()) });
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
-            let result = task.await;
+            let mut result = task.await;
             let _ = this.update(cx, |s, cx| {
                 s.joining = false;
+                let mut next = s.asked.take();
+                // Taken off the list meanwhile: not opened, the room before it is.
+                let removed = !s.rooms.iter().any(|x| x.same(&wanted));
+                // Before `join_error`, which takes a room that is over off the list.
+                let here = s.current.as_ref().is_some_and(|c| c.room == r_room);
                 match &result {
+                    Ok(()) if removed => {
+                        core::leave_for_good(&s.core, Duration::from_millis(300));
+                        s.snap = core::snapshot(&s.core);
+                        s.current = None;
+                        next = next.or(prev.filter(|_| was_open));
+                        result = Err("the room was removed meanwhile".into());
+                    }
+                    Err(_) if removed => s.current = prev.filter(|_| was_open),
                     Ok(()) => s.failed = None,
                     Err(e) => {
                         let text = s.join_error(&r_room, e);
                         let known = text != *e;
-                        let here = s.current.as_ref().is_some_and(|c| c.room == r_room);
+                        // Still open, or coming back by itself.
+                        let open = s.snap.connected || s.snap.reconnecting;
                         // The room open before goes on: said over it, with "Again".
-                        if s.snap.connected && prev.is_some() {
+                        if open && prev.is_some() {
                             let silent = notice::silent(e);
                             let text = if silent { tf("lobby.room_silent", &[("room", &wanted.label())]).to_string() } else { text };
                             s.problem(text, (silent || !known).then(|| notice::Again::Room(wanted.clone())));
@@ -586,12 +607,16 @@ impl Shell {
                                 s.entry_failed(wanted.clone(), e);
                             }
                         }
-                        if prev.is_some() && here {
+                        // With none open the view stays on the room that failed: its card.
+                        if open && prev.is_some() && here {
                             s.current = prev;
                         }
                     }
                 }
                 s.tick(cx);
+                if let Some(r) = next {
+                    s.open_room(r, cx);
+                }
             });
             if let Some(d) = done {
                 d(result);
@@ -606,6 +631,7 @@ impl Shell {
         let Some(code) = join::parse_code(link) else { return };
         let title = join::parse_title(link);
         if self.current.as_ref().is_some_and(|c| c.room == code) {
+            self.asked = None;
             return;
         }
         if let Some(known) = self.rooms.iter().find(|r| r.room == code).cloned() {
@@ -633,11 +659,11 @@ impl Shell {
             self.join.pending_server = Some(server.clone());
         }
         // First time: ask for a name; the code goes into the form.
+        self.open_join(cx);
         self.join.mode = join::Mode::Code;
         self.join.start = false;
         self.join.invited = true;
         self.join.pending_code = Some(join::fmt_code(&code));
-        self.open_join(cx);
         if !known {
             self.join.error = Some(i18n::tf("join.other_server", &[("server", &server)]).to_string());
         }
@@ -781,7 +807,8 @@ impl Shell {
     /// Temporary rooms past their end (by this computer's clock) leave the rail, unless
     /// connected: the server says when those end.
     fn drop_ended_rooms(&mut self) {
-        let connected = |r: &Room| (self.snap.connected && self.snap.room == r.room) || self.snap.background.contains(&r.room);
+        // (Nor one being joined now: the server decides.)
+        let connected = |r: &Room| (self.joining && self.current.as_ref().is_some_and(|c| c.same(r))) || (self.snap.connected && self.snap.room == r.room) || self.snap.background.contains(&r.room);
         let over: Vec<Room> = self.rooms.iter().filter(|r| join::temp_over(&r.room) && !connected(r)).cloned().collect();
         for r in over {
             eprintln!("rooms: a temporary room is over, off the rail");
@@ -792,6 +819,12 @@ impl Shell {
     /// Takes a room off the saved list (the open one stays open).
     fn forget_room(&mut self, r: &Room) {
         self.rooms.retain(|x| !x.same(r));
+        // Its card goes with it (its next try would put the room back on the list).
+        self.failed.take_if(|f| f.room.same(r));
+        self.asked.take_if(|a| a.same(r));
+        if !self.snap.connected && !self.snap.reconnecting {
+            self.current.take_if(|c| c.same(r));
+        }
         core::leave_background(&self.core, &r.room);
         let _ = core::state_update(|state| {
             state.insert("rooms".into(), serde_json::Value::Array(self.rooms.iter().map(Room::to_json).collect()));
@@ -907,8 +940,7 @@ impl Shell {
         // Not while a room is being joined: that join (of this room) would end after it and
         // bring the room back.
         if self.joining || self.join.busy {
-            self.error = Some(t("rooms.offline_wait").to_string());
-            self.error_since = Some(std::time::Instant::now());
+            self.problem(t("rooms.offline_wait"), None);
             cx.notify();
             return;
         }

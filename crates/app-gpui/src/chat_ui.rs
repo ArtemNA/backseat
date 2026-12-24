@@ -1130,6 +1130,9 @@ impl Shell {
             .bg(rgb(color::popup()))
             .invisible()
             .group_hover(group.clone(), |s| s.visible())
+            // Its upper part lies over the message before: shown there too, and not that one's.
+            .hover(|s| s.visible())
+            .block_mouse_except_scroll()
             .child(tool(format!("reply-{}", m.id), "icons/reply.svg", t("chat.menu_reply")).on_click(cx.listener(move |s, _, window, cx| {
                 s.chat.menu = Some(reply.clone());
                 s.msg_menu_pick("reply", window, cx);

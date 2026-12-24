@@ -396,6 +396,63 @@ pub fn test_settings_again(window: &mut Window, cx: &mut Context<Shell>) {
     .detach();
 }
 
+/// STREAMER_APP_TEST_ENTRY="sec|action|arg;;...": at that second after the start "open" (a saved
+/// room's code, as its click in the rail), "remove" (from its menu), "link" (an invite link
+/// clicked), "direct" (the card's way without a server), "back" (the form's). Logs each change
+/// of "test: entry: current .. connected .. card .. rail [..] page ..".
+pub fn test_entry(window: &mut Window, cx: &mut Context<Shell>) {
+    let Ok(script) = std::env::var("STREAMER_APP_TEST_ENTRY") else { return };
+    let mut steps: std::collections::VecDeque<(f32, String, String)> = script
+        .split(";;")
+        .filter_map(|s| {
+            let mut p = s.splitn(3, '|');
+            Some((p.next()?.parse().ok()?, p.next()?.to_string(), p.next().unwrap_or_default().to_string()))
+        })
+        .collect();
+    cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
+        let (ex, t0, mut said) = (cx.background_executor().clone(), std::time::Instant::now(), String::new());
+        loop {
+            ex.timer(Duration::from_millis(50)).await;
+            while steps.front().is_some_and(|s| s.0 <= t0.elapsed().as_secs_f32()) {
+                let (_, action, arg) = steps.pop_front().unwrap();
+                eprintln!("test: entry step {action} {arg}");
+                let _ = this.update(cx, |s, cx| {
+                    let room = s.rooms.iter().find(|r| r.room == arg).cloned();
+                    match (action.as_str(), room) {
+                        ("open", Some(r)) => s.open_room(r, cx),
+                        ("remove", Some(r)) => s.forget_room(&r),
+                        ("link", _) => s.handle_link(&arg, cx),
+                        ("direct", _) => {
+                            s.open_join(cx);
+                            s.set_mode(Mode::Direct, cx);
+                        }
+                        ("back", _) => s.join_back(cx),
+                        _ => eprintln!("test: entry cannot {action} {arg}"),
+                    }
+                });
+            }
+            let Ok(line) = this.update(cx, |s, _| {
+                let page = match s.join.mode {
+                    _ if !s.join_shown() => "-",
+                    _ if s.first_page() => "first",
+                    Mode::Create => "create",
+                    Mode::Code if s.join.invited => "invited",
+                    Mode::Code => "code",
+                    Mode::Direct => "direct",
+                };
+                let rail: Vec<&str> = s.rooms.iter().map(|r| r.room.as_str()).collect();
+                let at = |r: Option<&crate::Room>| r.map_or("-".to_string(), |r| r.room.clone());
+                format!("current {} connected {} card {} rail [{}] page {page}", at(s.current.as_ref()), s.snap.connected && !s.joining, at(s.failed.as_ref().map(|f| &f.room)), rail.join(" "))
+            }) else { return };
+            if line != said {
+                eprintln!("test: entry: {line}");
+                said = line;
+            }
+        }
+    })
+    .detach();
+}
+
 /// STREAMER_APP_TEST_CHAT_ONLY: once a watched stream shows (stream-first), 6 s later the "Chat
 /// only" tab (as its click), 5 s later back to the stream (as the bar's click). Each logged
 /// ("test: chat only on" / "off"), and 4 s after each the state: "test: chat only state <on|off>:
