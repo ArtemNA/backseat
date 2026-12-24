@@ -49,6 +49,9 @@ class Place {
   get label() { return this.saved.title || this.saved.room; }
   get conv() { return this.chat.room; }
 
+  /** Whether a stream may come from `peer`: not over a relay that takes none. */
+  streams(peer) { return this.links.limits(peer)?.stream ?? true; }
+
   async stop() {
     this.links.stop();
     this.room.leave();
@@ -56,7 +59,7 @@ class Place {
   }
 }
 
-/** Events: `change` (anything shown), `message` {message, live}, `moved` (voice or watching went on on another device), `not-kept`. */
+/** Events: `change` (anything shown), `message` {message, live}, `moved` (voice or watching went on on another device), `no-stream` (none comes over the relay), `relay-level` (`Links`), `not-kept`. */
 export class Backseat extends EventTarget {
   #engine; #profile; #push; #without; #names; #meetings = new Map(); #devices; #busy = null; #sound = true; #mic = true; #track = null;
 
@@ -145,20 +148,33 @@ export class Backseat extends EventTarget {
     });
     for (const type of ['peer', 'left']) room.addEventListener(type, () => this.#changed());
     links.addEventListener('track', () => this.#changed());
+    links.addEventListener('path', ({ detail: { peer } }) => {
+      if (this.watching?.place === place && this.watching.watch.streamer === peer && !place.streams(peer)) {
+        this.unwatch();
+        this.dispatchEvent(new Event('no-stream'));
+      }
+      this.#changed();
+    });
+    links.addEventListener('relay-level', e => this.dispatchEvent(new CustomEvent('relay-level', { detail: e.detail })));
     voice.addEventListener('change', () => this.#changed());
     chat.addEventListener('peer', e => {
       const { peer, key, name, trusted } = e.detail;
       place.known.set(peer, { key, name, trusted });
+      if (trusted) links.prove(peer);
       voice.relet();
       if (trusted && key !== this.me) this.#names[key] = chat.personName(name, key);
       this.#changed();
     });
     for (const [type, ids] of [['in-between', place.between], ['too-old', place.old]]) chat.addEventListener(type, e => { ids.add(e.detail.peer); this.#changed(); });
-    chat.addEventListener('gone', e => {
-      for (const ids of [place.known, place.between, place.old]) ids.delete(e.detail.peer);
+    const gone = ({ detail: { peer } }) => {
+      // Moving to a direct link, they stay who they are on the old one until proven on the new.
+      if (links.moving(peer)) return;
+      for (const ids of [place.known, place.between, place.old]) ids.delete(peer);
       voice.relet();
       this.#changed();
-    });
+    };
+    chat.addEventListener('gone', gone);
+    links.addEventListener('closed', gone);
     return place;
   }
 
@@ -210,11 +226,12 @@ export class Backseat extends EventTarget {
   /** How a person is called: as they were known last, else the start of their key. */
   name(key) { return key === this.me ? this.myName : this.#names[key] ?? key.slice(0, KEY_SHOWN); }
 
-  /** Everyone else in a room, one for each: {id, key, name, trusted, streaming, speaking, between, old}. Our own other devices only when they do something. */
+  /** Everyone else in a room, one for each: {id, key, name, trusted, streaming, speaking, between, old, relayed, streams, missed}. `relayed`: over the relay; `streams`: a stream of theirs can come; `missed`: no connection, for the relay's traffic is used up. Our own other devices only when they do something. */
   members(place) {
+    const { links } = place, missed = new Set(links.missed);
     return [...place.room.peers.values()].map(p => {
       const known = place.known.get(p.id);
-      return { id: p.id, key: known?.key ?? null, name: p.name, trusted: known?.trusted ?? null, streaming: p.streaming, speaking: place.voice.members.has(p.id), between: place.between.has(p.id), old: place.old.has(p.id) };
+      return { id: p.id, key: known?.key ?? null, name: p.name, trusted: known?.trusted ?? null, streaming: p.streaming, speaking: place.voice.members.has(p.id), between: place.between.has(p.id), old: place.old.has(p.id), relayed: links.limits(p.id) !== null, streams: place.streams(p.id), missed: missed.has(p.id) };
     }).filter(m => m.key !== this.me || m.streaming || m.speaking);
   }
 
@@ -357,6 +374,7 @@ export class Backseat extends EventTarget {
 
   watch(place, streamer, quality) {
     this.unwatch();
+    if (!place.streams(streamer)) return this.dispatchEvent(new Event('no-stream'));
     const watch = new Watch(place.room, place.links, streamer, quality);
     this.watching = { place, watch };
     watch.addEventListener('end', () => { if (this.watching?.watch === watch) this.unwatch(); });

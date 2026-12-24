@@ -20,6 +20,7 @@ What is here:
 - `src/invite.js`: invites, as the app reads and makes them.
 - `src/room.js`: a place in a room on the signaling server, taken back after a break.
 - `src/links.js`: the one connection with each member, as `crates/media` makes it.
+- `src/relay.js`: the server's relay (TURN) and who goes over it, by the rules of `crates/media/src/chat/relay.rs`.
 - `src/sdp.js`: what has to be rewritten between a browser's SDP and the app's.
 - `src/chat.js` and `pkg/` (made by `build.sh` from `crates/chat-web`): the chat, the app's own engine
   in WebAssembly, its history kept by the browser (`src/kept.js`).

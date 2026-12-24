@@ -78,6 +78,8 @@ body.in #page { display: none; }
 .strip { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; background: var(--side); border-bottom: 1px solid var(--line); }
 .strip:empty { display: none; }
 #app .strip p { padding: 0; }
+.strip .quiet { display: flex; gap: 10px; }
+.relayed { display: inline-flex; align-items: center; gap: 4px; margin-left: 8px; vertical-align: bottom; }
 #app .stream { min-height: 56px; padding: 6px 8px 6px 10px; display: flex; align-items: center; gap: 12px; border-radius: 12px; background: var(--select); }
 .stream .live { flex: 1; font-weight: 600; color: var(--bright); }
 .voices { display: flex; align-items: center; gap: 4px; font-size: 15px; }

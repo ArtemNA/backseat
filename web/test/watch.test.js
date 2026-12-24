@@ -38,6 +38,9 @@ test('asks again on a new link, in the quality chosen last', t => {
   assert.deepEqual(sent, [], 'another member');
   links.dispatchEvent(new CustomEvent('open', { detail: { peer: 7 } }));
   assert.equal(sent.at(-1).quality, '1080p60 8000');
+  sent.length = 0;
+  links.dispatchEvent(new CustomEvent('open', { detail: { peer: 7, moved: true } }));
+  assert.deepEqual(sent, [], 'the stream moves by itself');
   watch.setQuality(null);
   assert.equal('quality' in sent.at(-1), false, 'the streamer\u2019s own');
 });

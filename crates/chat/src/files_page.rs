@@ -4,7 +4,7 @@
 //! have a file, the frames, the pieces and their sealing.
 
 use crate::engine::{frame_ferr, frame_fget, frame_frate, frame_fstop, Engine, PeerId, SendError};
-use crate::files::{mime_of, new_xfer, piece, CLASH, HEADER, NOT_THERE};
+use crate::files::{mime_of, new_xfer, piece, DataLink, CLASH, HEADER, NOT_THERE};
 use crate::model::{random_hex, FileRef, Message, MAX_FILES};
 
 /// What a member's link says of files, for the page.
@@ -25,6 +25,17 @@ pub struct PageFile {
     pub sha256: String,
 }
 
+/// What came of asking for a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Asked {
+    /// This member, as this transfer.
+    Of(PeerId, u64),
+    /// Nobody: it is too big for the relay the pair is on, and waits for a direct connection.
+    NeedsDirect,
+    /// No device of its owner's is here, but for those that do not have it.
+    Nobody,
+}
+
 /// A piece that came.
 pub struct Piece {
     pub xfer: u64,
@@ -36,6 +47,11 @@ impl Engine {
     /// From now on files are the page's: `f` is told what the members ask for and answer.
     pub fn set_file_page(&self, f: impl Fn(FileCall) + Send + Sync + 'static) {
         let _ = self.files.page.set(Box::new(f));
+    }
+
+    /// What the page's links let through (`DataLink::max_file`, `chat`); the pieces go by the page.
+    pub fn set_page_limits(&self, limits: impl DataLink + 'static) {
+        self.files.set_link(std::sync::Arc::new(limits));
     }
 
     /// Tells the page, if files are a page's; false: they are ours.
@@ -68,17 +84,21 @@ impl Engine {
         self.send_full(conv, text, reply_to, vec![], refs)
     }
 
-    /// Asks a file's owner for it from byte `offset`: whom, and the transfer's number. None: no
-    /// device of theirs is here, but for those in `without` (they do not have it).
-    pub fn ask_page_file(&self, file_id: &str, offset: u64, rate: u64, without: &[PeerId]) -> Result<Option<(PeerId, u64)>, String> {
+    /// Asks a file's owner for it from byte `offset`: of one of their
+    /// devices here, but for those in `without` (they do not have it).
+    pub fn ask_page_file(&self, file_id: &str, offset: u64, rate: u64, without: &[PeerId]) -> Result<Asked, String> {
         if self.read(|s| s.file_clash(file_id))? {
             return Err(CLASH.into());
         }
         let owner = self.file_owner(file_id).ok_or("no such file")?;
-        let Some((peer, ..)) = self.proven().into_iter().find(|(p, k, _)| *k == owner && !without.contains(p)) else { return Ok(None) };
+        let size = self.read(|s| s.file_message(file_id))?.and_then(|m| m.files.iter().find(|f| f.file_id == file_id).map(|f| f.size)).unwrap_or(0);
+        let there: Vec<PeerId> = self.proven().into_iter().filter(|(p, k, _)| *k == owner && !without.contains(p)).map(|(p, ..)| p).collect();
+        let Some(&peer) = there.iter().find(|p| self.max_file(**p).is_none_or(|m| size <= m)) else {
+            return Ok(if there.is_empty() { Asked::Nobody } else { Asked::NeedsDirect });
+        };
         let xfer = new_xfer();
         self.send_frame(peer, &frame_fget(file_id, xfer, offset, rate));
-        Ok(Some((peer, xfer)))
+        Ok(Asked::Of(peer, xfer))
     }
 
     /// Our limit for a transfer to us changed (bytes a second, 0: none).

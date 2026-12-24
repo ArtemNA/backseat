@@ -39,7 +39,8 @@ export class Watch extends EventTarget {
     const { signal } = this.#stop;
     const check = () => { if (!room.peers.get(streamer)?.streaming) this.#end(); };
     for (const type of ['left', 'peer', 'welcome']) room.addEventListener(type, check, { signal });
-    links.addEventListener('open', e => { if (e.detail.peer === streamer) this.#ask(); }, { signal });
+    // Moved from the relay: the stream moves by itself.
+    links.addEventListener('open', e => { if (e.detail.peer === streamer && !e.detail.moved) this.#ask(); }, { signal });
     this.#ask();
     this.#timer = setInterval(() => this.#look(), LOOK_MS);
   }

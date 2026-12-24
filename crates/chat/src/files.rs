@@ -57,6 +57,10 @@ pub const BURST_BUDGET: u64 = 8 * 1024 * 1024;
 const BURST_WINDOW: Duration = Duration::from_secs(10);
 
 impl Files {
+    pub(crate) fn set_link(&self, link: Arc<dyn DataLink>) {
+        *self.link.lock().unwrap() = Some(link);
+    }
+
     /// Whether a file of `size` bytes is small (`FULL_SPEED_UP_TO`, or the test's own).
     fn small(&self, size: u64) -> bool {
         let v = self.full_up_to.load(Ordering::SeqCst);
@@ -201,7 +205,7 @@ const BUSY_WAIT: Duration = Duration::from_secs(3);
 /// What the asker is told when the file is too big for the relay the pair is on: it waits for a
 /// direct connection, and asks again then, or this much later (the two may see it at different
 /// moments).
-const RELAY: &str = "too big for the relay";
+pub(crate) const RELAY: &str = "too big for the relay";
 const RELAY_WAIT: Duration = Duration::from_secs(60);
 
 /// A file name from someone else, made safe to create in a folder: no folders in it, no
@@ -742,7 +746,7 @@ pub(crate) fn new_xfer() -> u64 {
 impl Engine {
     /// Where downloads go and what carries the pieces.
     pub fn attach_files(&self, link: Arc<dyn DataLink>, dir: PathBuf) {
-        *self.files.link.lock().unwrap() = Some(link);
+        self.files.set_link(link);
         *self.files.dir.lock().unwrap() = Some(dir);
     }
 
@@ -979,7 +983,7 @@ impl Engine {
     }
 
     /// The largest file that may go to or from `peer` now (`DataLink::max_file`).
-    fn max_file(&self, peer: PeerId) -> Option<u64> {
+    pub(crate) fn max_file(&self, peer: PeerId) -> Option<u64> {
         let link = self.files.link.lock().unwrap().clone();
         link.and_then(|l| l.max_file(peer))
     }
@@ -1612,6 +1616,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    use crate::files_page::Asked;
     use super::*;
 
     #[test]
@@ -2198,8 +2203,8 @@ mod tests {
         let m = p.e[1].share(&room_conv("r"), "", std::slice::from_ref(&src)).unwrap();
         let id = m.files[0].file_id.clone();
         assert!(p.pump(|| p.e[0].history(&room_conv("r"), None, 10).len() == 2, || {}));
-        assert_eq!(p.e[0].ask_page_file(&id, 0, 0, &[2]), Ok(None), "the only one with it does not have it");
-        let (peer, xfer) = p.e[0].ask_page_file(&id, 1000, 0, &[]).unwrap().unwrap();
+        assert_eq!(p.e[0].ask_page_file(&id, 0, 0, &[2]), Ok(Asked::Nobody), "the only one with it does not have it");
+        let Ok(Asked::Of(peer, xfer)) = p.e[0].ask_page_file(&id, 1000, 0, &[]) else { panic!("not asked") };
         assert_eq!(peer, 2);
         let mut got = bytes[..1000].to_vec();
         let t = Instant::now();
@@ -2217,6 +2222,31 @@ mod tests {
         }
         assert!(got == bytes, "{} of {} bytes", got.len(), bytes.len());
         assert!(p.e[0].open_page_piece(2, b"short").is_none());
+    }
+
+    /// A page's pair on the relay: a file too big for it is not asked for, and where only voice may
+    /// go no message does.
+    #[test]
+    fn a_page_keeps_to_the_relay_s_limits() {
+        let p = Pair::new();
+        page(&p.e[0]);
+        p.e[0].set_page_limits(Link(1, p.data.clone(), p.up.clone(), p.relay[0].clone()));
+        p.link();
+        assert!(p.pump(|| p.e[0].peers().len() == 1 && p.e[1].peers().len() == 1, || {}));
+        let m = p.e[1].share(&room_conv("r"), "", &[p.file(100_000)]).unwrap();
+        let id = m.files[0].file_id.clone();
+        assert!(p.pump(|| p.e[0].history(&room_conv("r"), None, 10).len() == 1, || {}));
+        let ask = |limit: u64| {
+            p.relay[0].store(limit, Ordering::SeqCst);
+            p.e[0].ask_page_file(&id, 0, 0, &[])
+        };
+        assert_eq!(ask(100_000), Ok(Asked::NeedsDirect), "a byte more than may go");
+        assert!(matches!(ask(100_001), Ok(Asked::Of(2, _))));
+        assert!(matches!(ask(0), Ok(Asked::Of(2, _))), "a direct link");
+        p.relay[0].store(1, Ordering::SeqCst);
+        assert!(matches!(p.e[0].send(&room_conv("r"), "over voice only", None), Err(crate::SendError::NobodyOnline)));
+        p.relay[0].store(0, Ordering::SeqCst);
+        assert!(p.e[0].send(&room_conv("r"), "directly", None).is_ok());
     }
 
     /// On a link with the post-quantum layer a page's pieces go sealed, as the app's.

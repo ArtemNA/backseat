@@ -33,6 +33,7 @@ class Carrier extends EventTarget {
   say(type, detail) { setImmediate(() => this.other.dispatchEvent(new CustomEvent(type, { detail: { peer: this.other.peer, ...detail } }))); }
   askFile(file, offset, rate, without) {
     if (!this.up || !this.owner || without.includes(this.peer)) return null;
+    if (this.direct) return { direct: true };
     const xfer = String(++Carrier.last);
     this.asked.push({ offset, rate });
     this.say('file-asked', { file, xfer, offset, rate });
@@ -41,6 +42,8 @@ class Carrier extends EventTarget {
   fileRate(peer, xfer, rate) { this.rates.push(rate); this.say('file-rate', { xfer, rate }); }
   stopFile(peer, xfer) { this.stopped++; this.say('file-stop', { xfer }); }
   refuseFile(peer, xfer, why) { this.say('file-refused', { xfer, why }); }
+  max = Infinity;
+  maxFile() { return this.max; }
   async fileRoom() { await this.gate; await new Promise(setImmediate); return this.up; }
   sendPiece(peer, xfer, offset, bytes) {
     if (!this.up) return false;
@@ -263,4 +266,33 @@ test('what is done with a file by its name and size', () => {
   assert.equal(plainName('photo\u202Egpj.exe'), 'photogpj.exe');
   assert.equal(plainName('../../a:b.txt'), '.._.._a_b.txt');
   assert.equal(plainName('\u0000'), 'file');
+});
+
+test('one too big for the relay waits for a direct connection', async () => {
+  const { ann, bob, anns, bobs } = two();
+  const [big, small] = [await share(anns, randomBytes(3 * MB)), await share(anns, randomBytes(1000))];
+  bob.direct = true;
+  await bobs.get(big, 'room:r');
+  assert.deepEqual([bobs.state(big.file_id), bob.asked.length], [{ is: 'waiting', received: 0, direct: true }, 0]);
+  // Only its owner knows of the limit yet.
+  bob.direct = false;
+  ann.max = 2 * MB;
+  bob.dispatchEvent(new CustomEvent('limits', { detail: { peer: 1 } }));
+  await until(() => bobs.state(big.file_id).is === 'waiting');
+  assert.deepEqual([bobs.state(big.file_id).direct, ann.sent], [true, 0]);
+  await bobs.get(small, 'room:r');
+  await until(() => bobs.state(small.file_id).is === 'done');
+  // A direct link; then the relay again, on the way.
+  ann.max = Infinity;
+  let open;
+  ann.gate = new Promise(done => { open = done; });
+  bob.dispatchEvent(new CustomEvent('limits', { detail: { peer: 1 } }));
+  assert.equal(bobs.state(big.file_id).is, 'getting');
+  [bob.max, bob.direct] = [2 * MB, true];
+  bob.dispatchEvent(new CustomEvent('limits', { detail: { peer: 1 } }));
+  assert.deepEqual([bobs.state(big.file_id).direct, bob.stopped], [true, 1]);
+  open();
+  [bob.max, bob.direct] = [Infinity, false];
+  bob.dispatchEvent(new CustomEvent('limits', { detail: { peer: 1 } }));
+  await until(() => bobs.state(big.file_id).is === 'done');
 });
