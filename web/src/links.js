@@ -35,17 +35,19 @@ const TRACKS = ['voice', 'video', 'sound'];
  * pair moved from the relay to a direct link, and the voice goes on over the old one until `prove`.
  * `path` {peer}: what `limits` says of the member changed; `relay-level` (the level): the relay's traffic
  * is running out, and someone here is on it.
- * `without`: stream formats this browser names and does not show (see `refuse`).
+ * `without`: stream formats this browser names and does not show (see `refuse`). `phone`: this is a
+ * phone or a tablet, which the relay may take a small stream for: the others are told so.
  */
 export class Links extends EventTarget {
-  #room; #config; #without; #links = new Map(); #trials = new Map(); #old = new Map(); #known = new Set(); #relay; #mic = null; #hears = null; #timer;
+  #room; #config; #without; #links = new Map(); #trials = new Map(); #old = new Map(); #known = new Set(); #relay; #mic = null; #hears = null; #timer; #version;
 
-  constructor(room, { iceServers = [], without = [] } = {}) {
+  constructor(room, { iceServers = [], without = [], phone = false } = {}) {
     super();
     this.#room = room;
     this.#config = { iceServers, bundlePolicy: 'max-bundle' };
     this.#without = [...without];
-    this.#relay = new Relay(() => room.send({ type: 'relay' }));
+    this.#version = phone ? `${VERSION} phone` : VERSION;
+    this.#relay = new Relay(() => room.send({ type: 'relay' }), phone);
     room.addEventListener('welcome', e => {
       this.#told(e.detail.relay ?? null);
       e.detail.peers.forEach(p => this.#greet(p.id));
@@ -80,6 +82,9 @@ export class Links extends EventTarget {
 
   /** What may go to and from `peer`, {chat, voice, stream, max_file}; null: anything, it is not on the relay. */
   limits(peer) { return this.#links.get(peer)?.relayed ? this.#relay.limits : null; }
+
+  /** The rules of a small stream from `peer` (`Relay.small`); null: it is not on the relay, or there are none. */
+  small(peer) { return this.#links.get(peer)?.relayed ? this.#relay.small : null; }
 
   /** Members with no connection only because the relay's traffic is used up. */
   get missed() { return this.#relay.missed; }
@@ -198,14 +203,14 @@ export class Links extends EventTarget {
   }
 
   #greet(peer) {
-    if (!this.#known.has(peer)) this.#say(peer, 'v', VERSION);
+    if (!this.#known.has(peer)) this.#say(peer, 'v', this.#version);
   }
 
   #take(peer, kind, payload) {
     if (kind === 'v' && !(parseInt(payload, 10) >= 2)) return;
     if (!this.#known.has(peer)) {
       this.#known.add(peer);
-      this.#say(peer, 'v', VERSION);
+      this.#say(peer, 'v', this.#version);
       // A direct way can be looked for beside the relay; a browser punches no holes for it.
       this.#say(peer, 'x-can', '1');
       this.#say(peer, 'hi');

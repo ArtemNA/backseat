@@ -2,25 +2,39 @@
 // volume, so there the sound goes through Web Audio, and only when it is not at its loudest: a
 // phone that is locked may stop Web Audio, and voice behind a locked screen must go on.
 
-/** Whether `element.volume` does something here. */
-const settable = element => {
-  element.volume = 0.5;
-  const can = element.volume === 0.5;
-  element.volume = 1;
-  return can;
+import { isIos } from './install.js';
+
+/**
+ * Whether `element.volume` does something here. Not tried but known: an iPhone gives back the
+ * volume just set, and only a moment later is it 1 again, with nothing of it heard.
+ */
+const settable = () => !isIos({ ua: navigator.userAgent, touchPoints: navigator.maxTouchPoints });
+
+/** The loudest of what an analyser heard just now, 0 to 1. */
+const peak = analyser => {
+  const heard = new Float32Array(analyser.fftSize);
+  analyser.getFloatTimeDomainData(heard);
+  return heard.reduce((most, x) => Math.max(most, Math.abs(x)), 0).toFixed(3);
 };
 
 export class Loudness {
   #make; #context = null; #can; #ways = new Map();
 
-  constructor({ context = () => new AudioContext(), can = settable(new Audio()) } = {}) {
+  constructor({ context = () => new AudioContext(), can = settable() } = {}) {
     [this.#make, this.#can] = [context, can];
   }
 
   /** Whether an element plays its own sound at any volume; else a video's needs an element beside it. */
   get own() { return this.#can; }
 
-  /** `element` gets `tracks` (sound only) at `volume`, 0 to 1. In a tap, or an iPhone gives nothing below 1. */
+  /** In a tap, before a volume is set: an iPhone starts Web Audio, and an element later by itself, only so. */
+  ready(...elements) {
+    if (this.#can) return;
+    this.#wake();
+    for (const element of elements) if (!element.srcObject) element.play().catch(() => {});
+  }
+
+  /** `element` gets `tracks` (sound only) at `volume`, 0 to 1. At 0 the caller mutes it as well. */
   set(element, tracks, volume) {
     if (this.#can) {
       element.volume = volume;
@@ -37,10 +51,12 @@ export class Loudness {
     this.drop(element);
     if (volume === 1 || !tracks.length) return this.#direct(element, tracks);
     const context = this.#wake();
-    const source = context.createMediaStreamSource(new MediaStream(tracks)), gain = context.createGain(), out = context.createMediaStreamDestination();
+    const source = context.createMediaStreamSource(new MediaStream(tracks)), gain = context.createGain(), out = context.createMediaStreamDestination(), [before, after] = [context.createAnalyser(), context.createAnalyser()];
     gain.gain.value = volume;
     source.connect(gain).connect(out);
-    this.#ways.set(element, { tracks, volume, source, gain, out });
+    source.connect(before);
+    gain.connect(after);
+    this.#ways.set(element, { tracks, volume, source, gain, out, before, after });
     this.#route(element);
   }
 
@@ -64,6 +80,16 @@ export class Loudness {
 
   /** Back in front, or in a tap: what the phone stopped goes on. */
   wake() { if (this.#ways.size) this.#wake(); }
+
+  /** How `element` sounds now, for who looks for what is wrong (`StreamLog`). */
+  said(element) {
+    const way = this.#ways.get(element), context = this.#context;
+    const plays = `${element.paused ? 'paused' : 'plays'}${element.muted ? ' muted' : ''}`;
+    const audio = `volume ${this.#can ? element.volume : 'not settable'}, web audio ${context ? `${context.state} ${context.sampleRate}` : 'none'}`;
+    if (!way) return `${element.srcObject ? 'direct' : 'nothing'} ${plays}, ${audio}`;
+    const through = same(element.srcObject?.getTracks() ?? [], way.out.stream.getAudioTracks());
+    return `${through ? 'through gain' : 'direct'} ${plays}, ${audio}, gain ${way.gain.gain.value} of ${way.volume}, peak ${peak(way.before)} to ${peak(way.after)}, track ${way.tracks.map(t => `${t.readyState}${t.muted ? ' muted' : ''}`).join()}`;
+  }
 
   /** Through Web Audio while it runs, else as it comes: louder than asked, but heard. */
   #route(element) {

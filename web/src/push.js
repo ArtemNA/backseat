@@ -7,6 +7,11 @@ import * as kept from './kept.js';
 
 /** What a phone is told of. */
 export const ALL = ['room', 'private', 'stream', 'voice'];
+/** And of these, until the person says otherwise. */
+export const USUAL = ['room', 'private'];
+
+/** A subscription of when all were on from the start, and nobody has chosen that: with the usual ones. */
+export const usual = mine => !mine.chosen && ALL.every(what => mine.on.includes(what)) ? { ...mine, on: USUAL } : mine;
 
 const utf8 = new TextEncoder();
 const CONTACT = 'https://github.com/ArtemNA/backseat';
@@ -24,7 +29,7 @@ const join = (...parts) => new Uint8Array(parts.flatMap(p => [...new Uint8Array(
  * whether to allow notifications. Throws 'none' (the browser has none: on an iPhone only the
  * installed app does) or 'refused'.
  */
-export async function subscribe(worker, on = ALL) {
+export async function subscribe(worker, { on = USUAL, chosen = false } = {}) {
   if (!globalThis.Notification || !worker.pushManager) throw new Error('none');
   if (await Notification.requestPermission() !== 'granted') throw new Error('refused');
   await (await worker.pushManager.getSubscription())?.unsubscribe();
@@ -38,7 +43,7 @@ export async function subscribe(worker, on = ALL) {
     master: old?.master ?? toText(crypto.getRandomValues(new Uint8Array(32))),
     endpoint, p256dh: keys.p256dh.replace(/=+$/, ''), auth: keys.auth.replace(/=+$/, ''),
     vapid: toText(join(toBytes(own.d), shown)),
-    on,
+    on, chosen,
   };
   await kept.set({ push: mine });
   return mine;
@@ -46,10 +51,12 @@ export async function subscribe(worker, on = ALL) {
 
 /** The subscription there is, or null; a new one when the browser dropped it and still allows one. */
 export async function subscription(worker) {
-  const mine = await kept.get('push');
-  if (!mine || !worker.pushManager) return null;
+  const was = await kept.get('push');
+  if (!was || !worker.pushManager) return null;
+  const mine = usual(was);
+  if (mine !== was) await kept.set({ push: mine });
   if ((await worker.pushManager.getSubscription())?.endpoint === mine.endpoint) return mine;
-  return globalThis.Notification?.permission === 'granted' ? subscribe(worker, mine.on).catch(() => null) : null;
+  return globalThis.Notification?.permission === 'granted' ? subscribe(worker, mine).catch(() => null) : null;
 }
 
 export async function unsubscribe(worker) {

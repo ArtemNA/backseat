@@ -6,6 +6,7 @@ import { Files } from './files.js';
 import * as filestore from './filestore.js';
 import { Idle } from './idle.js';
 import * as kept from './kept.js';
+import { isPhone } from './install.js';
 import { Links } from './links.js';
 import { sender } from './push.js';
 import { Room } from './room.js';
@@ -43,7 +44,7 @@ class Place {
   constructor(saved, { engine, profile, push, without }) {
     this.saved = saved;
     this.room = new Room(saved.server, { room: saved.room, name: saved.name, title: saved.title, pass: saved.pass });
-    this.links = new Links(this.room, { iceServers: ICE, without });
+    this.links = new Links(this.room, { iceServers: ICE, without, phone: isPhone({ ua: navigator.userAgent, touchPoints: navigator.maxTouchPoints }) });
     this.idle = new Idle(this.room);
     this.voice = new Voice(this.room, this.links, id => this.known.get(id)?.trusted === true);
     this.chat = new RoomChat(engine, { profile, name: saved.name, room: saved.room, links: this.links, title: saved.title ?? saved.room, push, sender: sender(saved.server, this.room), shows: id => this.room.peers.get(id)?.name ?? null });
@@ -71,7 +72,7 @@ class Place {
 
 /** Events: `change` (anything shown), `message` {message, live}, `moved` (voice or watching went on on another device), `no-stream` (none comes over the relay), `relay-level` (`Links`), `not-kept`. */
 export class Backseat extends EventTarget {
-  #engine; #profile; #push; #without; #names; #meetings = new Map(); #devices; #busy = null; #away = null; #sound = true; #mic = true; #hold = false; #talks = false; #track = null;
+  #engine; #profile; #push; #without; #names; #others = new Map(); #meetings = new Map(); #devices; #busy = null; #away = null; #sound = true; #mic = true; #hold = false; #talks = false; #track = null;
 
   places = [];
   /** The room we are in voice in, and the stream we watch: {place, watch}; null: none. */
@@ -199,6 +200,12 @@ export class Backseat extends EventTarget {
 
   /** What any chat says, a room's or our devices'. */
   #hear({ chat }) {
+    // Since when each other device of ours is in voice, watching or streaming, as it says itself.
+    const others = new Map();
+    this.#others.set(chat, others);
+    chat.signal.addEventListener('abort', () => this.#others.delete(chat));
+    chat.addEventListener('gone', e => others.delete(e.detail.peer));
+    chat.addEventListener('busy', ({ detail: { peer, since } }) => { if (since == null) others.delete(peer); else others.set(peer, since); });
     this.files.attach(chat, chat.signal);
     chat.addEventListener('message', e => {
       const { message, live } = e.detail;
@@ -254,6 +261,30 @@ export class Backseat extends EventTarget {
       const known = place.known.get(p.id);
       return { id: p.id, key: known?.key ?? null, name: p.name, trusted: known?.trusted ?? null, streaming: p.streaming, speaking: place.voice.members.has(p.id), between: place.between.has(p.id), old: place.old.has(p.id), relayed: links.limits(p.id) !== null, streams: place.streams(p.id), missed: missed.has(p.id), away: place.away(p.id) };
     }).filter(m => !(m.key === this.me || (m.key === null && place.ours.has(m.id))) || m.streaming || m.speaking);
+  }
+
+  /** Everyone who is in any room of ours, one for each: {key, name, place, trusted, streaming, speaking, away}. */
+  people() {
+    const all = new Map();
+    for (const place of this.places) for (const m of this.members(place)) {
+      if (!m.key || m.key === this.me) continue;
+      const one = all.get(m.key) ?? { key: m.key, name: m.name, place, trusted: false, streaming: false, speaking: false, away: this.awayFor(m.key) };
+      if (m.trusted && !one.trusted) [one.trusted, one.place] = [true, place];
+      one.streaming ||= m.streaming;
+      one.speaking ||= m.speaking;
+      all.set(m.key, one);
+    }
+    return [...all.values()];
+  }
+
+  /**
+   * What voice or watching here would end on another device of ours (`yields`): 'voice', 'some'
+   * (watching, or voice in a room that is not open here); null: nothing. A stream it leads goes on.
+   */
+  get elsewhere() {
+    const there = does => this.places.some(p => [...p.ours].some(id => does(p, id)));
+    if (there((p, id) => p.voice.members.has(id))) return 'voice';
+    return [...this.#others.values()].some(o => o.size) ? 'some' : null;
   }
 
   /** The place where the person with `key` is now; null: nowhere. */
@@ -418,6 +449,7 @@ export class Backseat extends EventTarget {
 
   // ---- Watching
 
+  /** `quality()`: as `Watch` has it. */
   watch(place, streamer, quality) {
     this.unwatch();
     if (!place.streams(streamer)) return this.dispatchEvent(new Event('no-stream'));
@@ -462,7 +494,12 @@ export class Backseat extends EventTarget {
   quit() {
     this.leaveVoice();
     this.unwatch();
-    for (const { room } of [...this.places, ...this.#meetings.values()]) room.leave();
+    for (const { room } of [...this.places, ...this.#meetings.values()]) room.pause();
+  }
+
+  /** The page is come back to after `quit`: the rooms again, voice and the stream not by themselves. */
+  again() {
+    for (const { room } of [...this.places, ...this.#meetings.values()]) room.again();
   }
 
   async stop() {

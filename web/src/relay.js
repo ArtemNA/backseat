@@ -5,8 +5,8 @@
 const ASK_EVERY_MS = 5000, LOGIN_WAIT_MS = 5000, LOGIN_LEFT_MS = 120_000;
 const LEVELS = ['normal', 'warn', 'limited', 'off'];
 
-const nothing = allow => !allow.chat && !allow.voice && !allow.stream && !allow.max_file;
-const NONE = { chat: false, voice: false, stream: false, max_file: 0 };
+const nothing = allow => !allow.chat && !allow.voice && !allow.stream && !allow.max_file && !allow.phone_kbit;
+const NONE = { chat: false, voice: false, stream: false, max_file: 0, phone_kbit: 0 };
 const sleep = ms => new Promise(done => setTimeout(done, ms));
 
 /**
@@ -24,16 +24,29 @@ export function iceServers({ urls, username, credential }) {
 }
 
 export class Relay {
-  #ask; #rules = null; #login = null; #asked = -Infinity; #via = new Set(); #noUse = new Map(); #back = new Map(); #missed = new Set();
+  #ask; #phone; #rules = null; #login = null; #asked = -Infinity; #via = new Set(); #noUse = new Map(); #back = new Map(); #missed = new Set();
 
-  /** `ask()`: asks the server for a login (`told` brings it). */
-  constructor(ask) { this.#ask = ask; }
+  /** `ask()`: asks the server for a login (`told` brings it). `phone`: this is a phone or a tablet. */
+  constructor(ask, phone = false) { [this.#ask, this.#phone] = [ask, phone]; }
 
   /** What may go through now; null: nothing, or there is no relay. */
   get allow() { return this.#rules && !nothing(this.#rules.allow) ? this.#rules.allow : null; }
 
   /** What may go through a link that is on the relay. */
-  get limits() { return this.allow ?? NONE; }
+  get limits() {
+    const allow = this.allow ?? NONE;
+    return this.small ? { ...allow, stream: true } : allow;
+  }
+
+  /**
+   * A phone's own rules for a stream over the relay: at most `kbit`; `idle` and `hidden` (ms; 0:
+   * never): for how long with nothing touched, or out of sight, it goes on; `used`: percent of
+   * the month's traffic, null when not known. Null: none, `limits.stream` says it all.
+   */
+  get small() {
+    const rules = this.#rules, kbit = this.#phone && this.allow?.phone_kbit;
+    return kbit ? { kbit, idle: (rules.phone_idle_secs ?? 3600) * 1000, hidden: (rules.phone_hidden_secs ?? 60) * 1000, used: rules.used_pct ?? null } : null;
+  }
 
   get #turnFirst() { return this.#rules?.order === 'turn_first'; }
 

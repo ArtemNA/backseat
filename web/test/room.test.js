@@ -107,3 +107,40 @@ test('waits longer each time, and not at all after leaving', t => {
   t.mock.timers.tick(60000);
   assert.equal(FakeSocket.made.length, made);
 });
+
+test('left with the page and come back to: in as someone new, once', t => {
+  const { room, events, socket } = setup(t);
+  socket().open();
+  socket().say({ type: 'welcome', id: 5, room: 'R', peers: [peer(2)], token: 'secret' });
+  const old = socket(), closed = old.onclose;
+  old.onclose = null;
+  room.pause();
+  room.pause();
+  assert.deepEqual(old.sent.filter(m => m.type === 'leave').length, 1);
+  t.mock.timers.tick(60_000);
+  assert.equal(FakeSocket.made.length, 1, 'nothing while away');
+  room.again();
+  closed();
+  room.again();
+  t.mock.timers.tick(500);
+  assert.equal(FakeSocket.made.length, 2);
+  socket().open();
+  assert.deepEqual(socket().sent, [{ type: 'join', room: 'R', name: 'phone' }], 'not to the place it gave up');
+  socket().say({ type: 'welcome', id: 9, room: 'R', peers: [peer(2)], token: 'new' });
+  assert.deepEqual(events.slice(-2).map(e => e[0]), ['left', 'welcome']);
+  t.mock.timers.tick(60_000);
+  assert.equal(FakeSocket.made.length, 2);
+  room.leave();
+});
+
+test('one that is let in and lost again and again asks less and less often', t => {
+  const { room, events, socket } = setup(t);
+  for (let i = 0; i < 6; i++) {
+    socket().open();
+    socket().say({ type: 'welcome', id: 5, room: 'R', peers: [], token: 'x' });
+    socket().close();
+    t.mock.timers.tick(10_000);
+  }
+  assert.deepEqual(events.filter(e => e[0] === 'down').map(e => e[1]), [500, 1000, 2000, 5000, 10000, 10000]);
+  room.leave();
+});
