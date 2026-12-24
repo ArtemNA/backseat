@@ -226,8 +226,17 @@ impl Server {
 
     /// The relay, if `room` may use it; never one the apps make for themselves.
     fn relay_for(&self, room: &str) -> Option<&Arc<turn::Relay>> {
-        let signed = || self.temp.as_ref().is_some_and(|k| k.check(room).is_some());
-        self.relay.as_ref().filter(|r| service::kind(room).is_none() && r.room_may(room, signed()))
+        self.relay.as_ref().filter(|r| service::kind(room).is_none() && r.room_may(room, self.signed(room)))
+    }
+
+    /// Made with the owner's secret.
+    fn signed(&self, room: &str) -> bool {
+        self.temp.as_ref().is_some_and(|k| k.check(room).is_some())
+    }
+
+    /// The relay's rules now, as they are in `room`.
+    fn relay_rules(&self, relay: &turn::Relay, room: &str) -> protocol::relay::Rules {
+        relay.rules_in(&relay.rules(), room, self.signed(room))
     }
 
     /// Answers `ClientMsg::Relay`: the rules and a login. The login is made out of the locks (a
@@ -238,7 +247,7 @@ impl Server {
         let p = rooms.peers.get_mut(&id)?;
         let Some(relay) = self.relay_for(&p.room).cloned() else { return Some(NOT_HERE.into()) };
         p.relay_told = true;
-        let rules = relay.rules();
+        let rules = self.relay_rules(&relay, &p.room);
         if rules.allow.nothing() {
             p.tx.send(ServerMsg::Relay { rules, login: None });
             return None;
@@ -258,8 +267,8 @@ impl Server {
             let mut rooms = me.rooms.lock().unwrap();
             // The traffic may have run out meanwhile: the login is then not given (and
             // `take_back` has it).
-            let rules = relay.rules();
             let Some(p) = rooms.peers.get_mut(&id) else { return };
+            let rules = me.relay_rules(&relay, &p.room);
             p.relay_asked = false;
             match made {
                 Ok(login) => {
@@ -281,7 +290,8 @@ impl Server {
     async fn watch_relay(server: std::sync::Weak<Self>, relay: Arc<turn::Relay>) {
         let r = relay.clone();
         match tokio::task::spawn_blocking(move || r.check_key()).await {
-            Ok(Ok(())) => println!("server: relay: the TURN key works"),
+            Ok(Ok(true)) => println!("server: relay: the TURN key works"),
+            Ok(Ok(false)) => println!("server: relay: on, with one fixed login (not checked)"),
             Ok(Err(e)) => eprintln!("server: relay: {e}"),
             Err(_) => eprintln!("server: relay: checking the TURN key broke"),
         }
@@ -301,11 +311,15 @@ impl Server {
             }
             let rules = relay.rules();
             let Some(me) = server.upgrade() else { return };
-            if (rules.level, rules.allow) != (told.level, told.allow) {
+            let changed = (rules.level, rules.allow) != (told.level, told.allow);
+            if changed {
                 println!("server: relay: {:?}, {}% of the month used", rules.level, rules.used_pct.map_or("?".into(), |p| p.to_string()));
+            }
+            // Who watches over the relay sees how much is used.
+            if changed || (rules.allow.phone_kbit > 0 && rules.used_pct != told.used_pct) {
                 let mut rooms = me.rooms.lock().unwrap();
                 for p in rooms.peers.values_mut().filter(|p| p.relay_told) {
-                    p.tx.send(ServerMsg::Relay { rules: rules.clone(), login: None });
+                    p.tx.send(ServerMsg::Relay { rules: relay.rules_in(&rules, &p.room, me.signed(&p.room)), login: None });
                     if rules.allow.nothing() {
                         p.relay = None;
                     }
@@ -472,7 +486,7 @@ impl Server {
 
     fn join_checked(&self, room: String, name: String, title: Option<String>, resume: Option<Resume>, tx: Outbox) -> Result<(PeerId, u64), String> {
         let conn = self.next_conn.fetch_add(1, Ordering::Relaxed);
-        let relay = self.relay_for(&room).map(|r| r.rules());
+        let relay = self.relay_for(&room).map(|r| self.relay_rules(r, &room));
         let mut rooms = self.rooms.lock().unwrap();
         if let Some(r) = resume {
             let others: Vec<PeerInfo> = rooms.peers.iter().filter(|(k, p)| **k != r.id && p.room == room).map(|(_, p)| p.info.clone()).collect();
