@@ -103,3 +103,15 @@ test('packets with no picture three times in a row: made anew without the format
   await tick();
   assert.deepEqual(refused, [[7, ['H265']]]);
 });
+
+test('a page out of sight, where nothing is decoded, gives up no format', async t => {
+  const { refused, tick } = setup(t, [{ type: 'inbound-rtp', kind: 'video', packetsReceived: 400, framesDecoded: 0 }]);
+  t.after(() => { delete globalThis.document; });
+  globalThis.document = { hidden: true };
+  for (let i = 0; i < 6; i++) await tick();
+  globalThis.document.hidden = false;
+  for (let i = 0; i < 2; i++) await tick();
+  assert.deepEqual(refused, []);
+  await tick();
+  assert.equal(refused.length, 1);
+});

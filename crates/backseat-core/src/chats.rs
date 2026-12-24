@@ -381,7 +381,9 @@ fn start_ticker() {
             crate::dm_direct::prune();
             recheck_unlisted();
             let here = crate::idle::at_hand();
-            for (conv, ours) in std::mem::take(&mut *NEW_IN.lock().unwrap()) {
+            // Taken out first: in the `for` itself the lock would be held through the loop.
+            let new = std::mem::take(&mut *NEW_IN.lock().unwrap());
+            for (conv, ours) in new {
                 tell_devices(&conv);
                 if ours {
                     engines().iter().for_each(|e| e.pass_on(&conv));
@@ -581,6 +583,8 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
     if let Event::Message { msg, .. } = &e {
         *NEW_IN.lock().unwrap().entry(msg.conv.clone()).or_default() |= msg.author == my;
     }
+    // Its author, whom its files are asked of, is in that room too, not among our devices.
+    let carrier = other_room.as_deref().and_then(self::engine).map_or_else(|| engine.clone(), |(e, _)| Arc::downgrade(&e));
     let mut direct_step = None;
     // Whether files from its author may come by themselves here (0.5: only once allowed, for
     // the person or the room; a "no" anywhere stops them). Looked up before the chat's lock:
@@ -619,7 +623,7 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
                 .map(|f| f.file_id.clone())
                 .collect();
             for id in auto {
-                auto_download(engine.clone(), id, msg.author.clone());
+                auto_download(carrier.clone(), id, msg.author.clone());
             }
             if let Some(n) = named {
                 st.names.insert(msg.author.clone(), n);

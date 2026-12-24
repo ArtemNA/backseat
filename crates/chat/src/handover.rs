@@ -200,6 +200,8 @@ impl Giver {
         let (peer, run) = {
             let mut s = self.state.lock().unwrap();
             s.run += 1;
+            // `waits` counts from here, not from when the code was made or the last link broke.
+            s.since = Instant::now();
             let Some(peer) = s.peer else { return };
             (peer, s.run)
         };
@@ -366,6 +368,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(got(&i, &phone), first);
+    }
+
+    #[test]
+    fn a_late_yes_has_its_whole_time() {
+        let (i, phone, g) = giver(vec![9; 1000]);
+        g.on_text(7, &word(&i, 0, "{\"device\":\"a\"}"));
+        // The phone was locked for a moment just then.
+        phone.1.store(true, std::sync::atomic::Ordering::SeqCst);
+        g.state.lock().unwrap().since = Instant::now().checked_sub(ANSWER_WITHIN * 2).unwrap();
+        g.answer(true);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(g.step(), Step::Sending(0));
+        phone.1.store(false, std::sync::atomic::Ordering::SeqCst);
+        wait(&g, Step::Sending(100));
     }
 
     #[test]

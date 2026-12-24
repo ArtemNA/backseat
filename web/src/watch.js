@@ -115,7 +115,9 @@ export class Watch extends EventTarget {
     if (!stats || this.#stop.signal.aborted) return;
     const [last, seen] = [this.#last, { ...picture([...stats.values()]), at: Date.now() }];
     this.#last = seen;
-    if (seen.frames) {
+    // Out of sight a phone may decode nothing: that says nothing of the format.
+    if (globalThis.document?.hidden) this.#dark = 0;
+    else if (seen.frames) {
       this.#dark = 0;
       if (last) this.now = { height: seen.height, fps: Math.max(0, Math.round((seen.frames - last.frames) * 1000 / (seen.at - last.at))) };
     } else if (seen.packets > DARK_PACKETS && ++this.#dark >= DARK_LOOKS) {

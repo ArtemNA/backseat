@@ -2880,7 +2880,9 @@ pub fn go_live(app: &Arc<App>, req: GoLive) -> Result<(), String> {
     settle()?;
     let s = app.session.lock().unwrap().clone().ok_or("not in a room")?;
     let ways = s.chat().map(|c| c.stream_ways()).unwrap_or_default();
-    if media::chat::nobody_to_stream(ways.into_values().map(Some)) {
+    // Without our own other devices: the dialog leaves them out too, and would not say why.
+    let ours = chats::our_devices(&s.room);
+    if media::chat::nobody_to_stream(ways.into_iter().filter(|(id, _)| !ours.contains(id)).map(|(_, way)| Some(way))) {
         return Err(NOBODY_TO_STREAM.into());
     }
     quiet_background(app);

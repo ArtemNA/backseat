@@ -276,8 +276,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     }
   };
   const see = () => {
-    const { place, watch } = app.watching ?? {};
-    const tracks = watch ? ['video', 'sound'].map(what => place.links.track(watch.streamer, what)).filter(Boolean) : [];
+    const tracks = app.stream;
     if (tracks.length === seen.length && tracks.every((t, i) => t === seen[i])) return;
     seen = tracks;
     streamLog?.say(`tracks: ${tracks.map(t => `${t.kind}${t.muted ? ' muted' : ''}`).join(', ') || 'none'}`);
@@ -616,10 +615,13 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
         reading = null;
         attached.update();
       }
-      picked.delete(conv);
+      // What was written or attached while the files were read stays.
+      picked.set(conv, (picked.get(conv) ?? []).filter(f => !some.includes(f)));
       attached.update();
-      field.value = '';
-      drafts.delete(conv);
+      if (field.value.trim() === said) {
+        field.value = '';
+        drafts.delete(conv);
+      }
       reply = null;
       fit();
       log.scrollTop = 0;
@@ -834,7 +836,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       state !== 'in' && h('p', { class: 'quiet' }, { joining: text.joining, lost: text.lost, refused: text.refused }[state], state === 'refused' && why ? `: ${why}` : ''),
       n > 0 && h('button', { type: 'button', class: 'warn', onclick: () => go({ screen: 'people', place }) }, icon('people'), warnings(place)[0].trusted === false ? text.newKey : warnings(place)[0].between ? text.between : text.tooOld),
       missed.length > 0 && h('p', { class: 'quiet' }, icon('server', 20), h('span', {}, h('strong', {}, text.noWay(missed.join(', '))), ` ${text.noWayHint}`)),
-      ...live.map(m => !m.streams ? h('div', { class: 'stream' }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name)), h('button', { type: 'button', class: 'plain', 'aria-label': text.noStream, onclick: () => toast(text.noStream) }, icon('server', 20))) : h('button', { type: 'button', class: 'stream', onclick: () => watch(place, m.id) }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name)), h('span', { class: 'main' }, text.watch))),
+      ...live.map(m => !m.trusted ? h('div', { class: 'stream' }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name)))
+        : !m.streams ? h('div', { class: 'stream' }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name)), h('button', { type: 'button', class: 'plain', 'aria-label': text.noStream, onclick: () => toast(text.noStream) }, icon('server', 20))) : h('button', { type: 'button', class: 'stream', onclick: () => watch(place, m.id) }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name)), h('span', { class: 'main' }, text.watch))),
       // Not in voice at all: the bar below asks to join.
       !here && elsewhere && h('div', { class: 'voices' }, voice.slice(0, 4).map(v => face(v.name, v.key, 28)), h('span', { class: 'space' }, voice.length ? text.inVoice(voice.length) : text.noVoice), h('button', { type: 'button', class: 'plain', disabled: state !== 'in', onclick: () => joinVoice(place) }, icon('head', 20), text.joinVoice)),
     ]);

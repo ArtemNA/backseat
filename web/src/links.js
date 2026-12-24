@@ -16,6 +16,9 @@ const DEAD_MS = 6000;
 const OPEN_MS = 20000;
 /** A link just made is not made anew because the other side asks: both saw the last one break. */
 const AGAIN_MS = 3000;
+/** How long before the next try after `tries` in a row that did not open, as the app waits: each one costs the other side a whole new connection. */
+export const retryWait = tries => tries <= 1 ? 0 : Math.min(15_000 * 2 ** (tries - 2), 300_000);
+const sleep = ms => new Promise(done => setTimeout(done, ms));
 /** No more than this waits in a files channel (the app's `HIGH`): the chat's text keeps its place. */
 const HIGH = 256 * 1024;
 /** How long a trial has to open, stays up before it is taken, and is kept by who answers it. */
@@ -39,7 +42,7 @@ const TRACKS = ['voice', 'video', 'sound'];
  * phone or a tablet, which the relay may take a small stream for: the others are told so.
  */
 export class Links extends EventTarget {
-  #room; #config; #without; #links = new Map(); #trials = new Map(); #old = new Map(); #known = new Set(); #relay; #mic = null; #hears = null; #timer; #version;
+  #room; #config; #without; #links = new Map(); #trials = new Map(); #old = new Map(); #known = new Set(); #tries = new Map(); #relay; #mic = null; #hears = null; #timer; #version;
 
   constructor(room, { iceServers = [], without = [], phone = false } = {}) {
     super();
@@ -50,11 +53,13 @@ export class Links extends EventTarget {
     this.#relay = new Relay(() => room.send({ type: 'relay' }), phone);
     room.addEventListener('welcome', e => {
       this.#told(e.detail.relay ?? null);
+      // Back at the server, maybe from another network: tried at once.
+      this.#tries.clear();
       e.detail.peers.forEach(p => this.#greet(p.id));
     });
     room.addEventListener('relay', e => this.#told(e.detail.rules, e.detail.login));
     room.addEventListener('peer', e => this.#greet(e.detail.id));
-    room.addEventListener('left', e => { this.#known.delete(e.detail); this.#close(e.detail); this.#relay.gone(e.detail); });
+    room.addEventListener('left', e => { this.#known.delete(e.detail); this.#tries.delete(e.detail); this.#close(e.detail); this.#relay.gone(e.detail); });
     room.addEventListener('signal', e => {
       const { from, kind, payload } = e.detail;
       if (kind.startsWith('m/')) this.#take(from, kind.slice(2), payload);
@@ -221,7 +226,11 @@ export class Links extends EventTarget {
       else if (payload === 'join') { this.#close(peer); this.#make(peer); }
       else if (payload === 'again' && link.offers) {
         if (link.wasUp) this.#remake(peer);
-        else if (Date.now() - link.made >= AGAIN_MS) this.#failed(peer, link);
+        else if (Date.now() - link.made >= AGAIN_MS) {
+          // They waited out their own time: ours is over too.
+          link.asked = true;
+          this.#failed(peer, link);
+        }
       }
     } else if (kind === 'bye') {
       this.#close(peer);
@@ -335,7 +344,11 @@ export class Links extends EventTarget {
     if (channel.label === 'files') {
       link.files = channel;
       channel.binaryType = 'arraybuffer';
-      channel.onmessage = e => { if (this.#links.get(peer) === link) this.#emit('data', { peer, data: e.data }); };
+      channel.onmessage = e => {
+        // A sign of life as the keepalive is, which may wait behind a file.
+        if (link.heard) link.heard = Date.now();
+        if (this.#links.get(peer) === link) this.#emit('data', { peer, data: e.data });
+      };
     } else if (channel.label === 'chat') {
       link.chat = channel;
       const open = () => {
@@ -343,6 +356,7 @@ export class Links extends EventTarget {
         // A trial's is told when it is taken.
         if (this.#links.get(peer) !== link) return;
         link.wasUp = true;
+        this.#tries.delete(peer);
         this.#relay.opened(peer);
         this.#emit('open', { peer });
       };
@@ -386,6 +400,7 @@ export class Links extends EventTarget {
       over = await this.#relay.ready();
       if (!over) this.#relay.noWay(peer);
     }
+    if (!wasUp && !over) over = await this.#pause(peer, link);
     if (this.#links.get(peer) !== link) return;
     link.failing = false;
     // Opened after all.
@@ -393,6 +408,18 @@ export class Links extends EventTarget {
     if (over) this.#goVia(peer, true);
     this.#anew(peer, link);
     this.#emit('path', { peer });
+  }
+
+  /** Waits before the next try of a pair whose links do not open. True: the relay is here meanwhile, and the next one goes over it. */
+  async #pause(peer, link) {
+    const tries = (this.#tries.get(peer) ?? 0) + 1;
+    this.#tries.set(peer, tries);
+    const until = Date.now() + retryWait(tries);
+    while (Date.now() < until && this.#links.get(peer) === link && !link.wasUp && !link.asked && this.#tries.get(peer) === tries) {
+      await sleep(500);
+      if (!link.relayed && this.#relay.here) return true;
+    }
+    return false;
   }
 
   /** The next link with `peer` goes over the relay, or not; the other side is told. */

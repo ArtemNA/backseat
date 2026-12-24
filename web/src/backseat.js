@@ -14,7 +14,8 @@ import { devicesRoom } from './signin.js';
 import { Voice } from './voice.js';
 import { Watch } from './watch.js';
 
-const ICE = [{ urls: 'stun:stun.l.google.com:19302' }];
+/** What finds this page's own public address: also for signing in (main.js). */
+export const ICE = [{ urls: 'stun:stun.l.google.com:19302' }];
 /** The name in the devices' own room, as the app's: who it is, only the key says. */
 const DEVICE = 'device';
 const KEY_SHOWN = 8;
@@ -107,7 +108,13 @@ export class Backseat extends EventTarget {
 
   static async start(engine, push) {
     const [profile, saved = [], history, without = [], names = {}, unread = {}] = await Promise.all(['profile', 'saved', 'history', 'without', 'people', 'unread'].map(kept.get));
-    if (history) engine.load(history);
+    if (history) {
+      try { engine.load(history); } catch (error) {
+        // Signing in again takes the PC's in its place (`keepProfile`).
+        await kept.set({ damaged: true });
+        throw error;
+      }
+    }
     const app = new Backseat({ engine, profile, saved: saved.filter(r => /^wss?:\/\//.test(r.server) && URL.canParse(r.server)), push, without, names: { ...names }, unread: { ...unread } });
     // Who wrote what is kept, for those no link was made with here.
     app.#names = { ...app.places[0]?.chat.authors(), ...app.#names };
@@ -135,6 +142,7 @@ export class Backseat extends EventTarget {
   async remove(place) {
     if (this.speaking === place) this.leaveVoice();
     if (this.watching?.place === place) this.unwatch();
+    if (this.unread[place.conv]) this.#count(place.conv, 0);
     this.places = this.places.filter(p => p !== place);
     await this.#keepRooms();
     await place.stop();
@@ -397,7 +405,7 @@ export class Backseat extends EventTarget {
 
   joinVoice(place, track) {
     if (this.speaking !== place) this.leaveVoice();
-    this.#track = track;
+    this.#take(track);
     if (!place.voice.members.size) place.chat.firstInVoice();
     this.speaking = place;
     place.voice.setState(this.mic, this.sound);
@@ -407,9 +415,17 @@ export class Backseat extends EventTarget {
 
   /** Another microphone's track. */
   setTrack(track) {
-    this.#track = track;
-    this.speaking?.voice.setMic(track);
+    // Asked for in voice, and voice was left meanwhile.
+    if (!this.speaking) return track.stop();
+    this.#take(track);
+    this.speaking.voice.setMic(track);
     this.#state();
+  }
+
+  /** One microphone at a time: the browser holds one that is not stopped for as long as the page is open. */
+  #take(track) {
+    if (this.#track !== track) this.#track?.stop();
+    this.#track = track;
   }
 
   leaveVoice() {
@@ -481,6 +497,13 @@ export class Backseat extends EventTarget {
     watched.watch.stop();
     this.#tellBusy();
     this.#changed();
+  }
+
+  /** What comes of the watched stream, its picture and sound; nothing of who is not let in, as with voice. */
+  get stream() {
+    const { place, watch } = this.watching ?? {};
+    if (!watch || !place.known.get(watch.streamer)?.trusted) return [];
+    return ['video', 'sound'].map(what => place.links.track(watch.streamer, what)).filter(Boolean);
   }
 
   #tellBusy() {

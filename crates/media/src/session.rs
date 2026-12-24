@@ -320,7 +320,12 @@ impl Session {
                             }
                         }
                         // The pairs go on without it.
-                        ServerMsg::Error { message } if message == protocol::relay::UNAVAILABLE || message == protocol::relay::NOT_HERE => eprintln!("session: {message}"),
+                        ServerMsg::Error { message } if message == protocol::relay::UNAVAILABLE || message == protocol::relay::NOT_HERE => {
+                            eprintln!("session: {message}");
+                            if let Some(c) = weak.upgrade().and_then(|s| s.chat()) {
+                                c.relay_refused();
+                            }
+                        }
                         m => {
                             if queue.send(m).is_err() {
                                 return;

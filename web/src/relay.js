@@ -91,6 +91,12 @@ export class Relay {
     this.#ask();
   }
 
+  /** Whether a link may be made over the relay now; a login is asked for, and not waited for. */
+  get here() {
+    this.ask();
+    return this.#ready;
+  }
+
   /** Whether a link may be made over the relay now; a login asked for just now is waited for. */
   async ready() {
     this.ask();

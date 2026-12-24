@@ -710,6 +710,12 @@ impl Puncher {
         Instant::now().checked_sub(INFO_WAIT).is_some_and(|t| self.failure_info_since(peer, slot, t))
     }
 
+    /// `asked_lately`, and after `met`: our last hole with them. The word that hole came of stays
+    /// fresh for a while, and a punch of ours for it would meet nobody.
+    pub fn asked_after(&self, peer: PeerId, slot: &str, met: Option<Instant>) -> bool {
+        self.asked_lately(peer, slot) && met.is_none_or(|t| self.failure_info_since(peer, slot, t))
+    }
+
     /// A punch at the start of a connection, beside the direct try: the two sides tell each
     /// other their NAT kinds (a STUN query, about a second) and punch at once only when one
     /// keeps ports and the other changes them (a direct connection between those almost never
@@ -946,6 +952,19 @@ mod tests {
         assert_eq!(p.pause_left(7, "chat").as_secs_f64().ceil() as u64, 16);
         // One from before it changes nothing.
         assert_eq!(left(5, 0), 60);
+    }
+
+    #[test]
+    fn a_punch_that_gave_a_hole_is_not_met_again() {
+        let p = Puncher::new(Arc::new(|_, _, _| {}));
+        p.on_message(7, "info:chat", "hard 5.6.7.8");
+        assert!(p.asked_after(7, "chat", None));
+        std::thread::sleep(Duration::from_millis(5));
+        let met = Some(Instant::now());
+        assert!(p.asked_lately(7, "chat") && !p.asked_after(7, "chat", met));
+        std::thread::sleep(Duration::from_millis(5));
+        p.on_message(7, "info:chat", "hard 5.6.7.8");
+        assert!(p.asked_after(7, "chat", met), "a new punch of theirs");
     }
 
     #[test]

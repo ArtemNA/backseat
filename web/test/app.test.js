@@ -103,3 +103,29 @@ test('what the other device would lose', () => {
   assert.equal(app(place({}), place({ 1: { key: ME, ours: true, speaks: true } })).elsewhere, 'voice', 'in another room');
   assert.equal(app(place({ 1: { key: ME, ours: true, streaming: true } })).elsewhere, null, 'its own stream goes on');
 });
+
+test('nothing of a stream is shown from who is not let in', () => {
+  const a = app(place({ 1: { key: 'a', trusted: false, streaming: true } })), [room] = a.places;
+  room.links.track = (id, what) => `${what} of ${id}`;
+  assert.deepEqual(a.stream, []);
+  a.watching = { place: room, watch: { streamer: 1 } };
+  assert.deepEqual(a.stream, [], 'a key not trusted');
+  room.known.delete(1);
+  assert.deepEqual(a.stream, [], 'not proven yet');
+  room.known.set(1, { key: 'a', trusted: true });
+  assert.deepEqual(a.stream, ['video of 1', 'sound of 1']);
+});
+
+test('one microphone at a time, and none after voice', () => {
+  const mic = () => ({ stopped: false, stop() { this.stopped = true; } });
+  const a = app(place({})), [room] = a.places, [first, second, late] = [mic(), mic(), mic()];
+  a.files = {};
+  Object.assign(room.voice, { join() {}, setMic() {}, setState() {}, leave() {} });
+  room.chat = { firstInVoice() {}, setBusy() {} };
+  a.joinVoice(room, first);
+  a.setTrack(second);
+  assert.deepEqual([first.stopped, second.stopped], [true, false]);
+  a.leaveVoice();
+  a.setTrack(late);
+  assert.deepEqual([second.stopped, late.stopped], [true, true]);
+});
