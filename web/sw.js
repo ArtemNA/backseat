@@ -31,7 +31,8 @@ self.addEventListener('fetch', event => {
 
 /** What a push says, as {tag, title, lines}; its messages are kept for the page's chat. */
 async function told(data) {
-  const text = STRINGS[pickLanguage(navigator.languages, Object.keys(STRINGS))].push;
+  const chosen = await store.get('language').catch(() => null);
+  const text = STRINGS[pickLanguage([chosen, ...navigator.languages], Object.keys(STRINGS))].push;
   try {
     const [mine, people = {}, rooms = {}] = await Promise.all(['push', 'people', 'rooms'].map(store.get));
     const got = await read(data.arrayBuffer(), mine.master, Object.keys(people));

@@ -6,6 +6,8 @@ import { STRINGS } from '../src/strings.js';
 const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1';
 const MAC = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Safari/605.1.15';
 const ANDROID = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Mobile Safari/537.36';
+const LINUX = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36';
+const WINDOWS = LINUX.replace('X11; Linux x86_64', 'Windows NT 10.0; Win64; x64');
 
 test('each browser gets its own way', () => {
   assert.equal(way({ ua: IPHONE }), 'ios');
@@ -13,7 +15,11 @@ test('each browser gets its own way', () => {
   assert.equal(way({ ua: IPHONE.replace(/ Safari.*/, ' Instagram 400.0') }), 'ios-inside');
   assert.equal(way({ ua: IPHONE.replace(/ Version.*/, ' Mobile/15E148') }), 'ios-inside', 'a bare web view');
   assert.equal(way({ ua: MAC, touchPoints: 5 }), 'ios', 'an iPad says it is a Mac');
-  assert.equal(way({ ua: MAC }), 'button');
+  assert.equal(way({ ua: MAC }), 'desktop');
+  assert.equal(way({ ua: LINUX }), 'desktop');
+  assert.equal(way({ ua: LINUX, touchPoints: 5 }), 'button', 'an Android tablet that asks for desktop sites');
+  assert.equal(way({ ua: WINDOWS }), 'windows');
+  assert.equal(way({ ua: WINDOWS, touchPoints: 10, standalone: true }), 'windows', 'also when it was installed before');
   assert.equal(way({ ua: ANDROID }), 'button');
   assert.equal(way({ ua: ANDROID.replace('; K)', '; K; wv)') }), 'inside');
   assert.equal(way({ ua: IPHONE, standalone: true }), 'app');
@@ -23,6 +29,8 @@ test('the language is the first known one of the user\u2019s', () => {
   const known = Object.keys(STRINGS);
   assert.equal(pickLanguage(['de-DE', 'uk-UA', 'en'], known), 'uk');
   assert.equal(pickLanguage(['de'], known), 'en');
+  assert.equal(pickLanguage([null, 'uk'], known), 'uk');
+  assert.equal(pickLanguage(['ru', 'uk'], known), 'ru', 'the one chosen on the page goes first');
 });
 
 test('every language has every text', () => {

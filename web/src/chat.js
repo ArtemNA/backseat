@@ -9,7 +9,8 @@ const SAVE_MS = 1000;
 /**
  * Events (`detail`): `message` {message, live}, `delivered` {id, count}, `peer` {peer, key, name,
  * trusted}, `gone` {peer}, `key-changed` {key, name}, `in-between` {peer, key, name},
- * `too-old` {peer}, `not-kept` (an error: the history is not saved).
+ * `too-old` {peer}, `busy` {peer, since, now} (another device of this person is in voice or
+ * watching since then, or no more), `not-kept` (an error: the history is not saved).
  */
 export class RoomChat extends EventTarget {
   #engine; #chat; #links; #tick; #save; #opened; #stop = new AbortController();
@@ -56,6 +57,12 @@ export class RoomChat extends EventTarget {
     this.#chat.trust(name, key);
     this.#know(key, name);
   }
+
+  /** Since when this device is in voice or watching (ms), or null: for the person's others. */
+  setBusy(since) { this.#chat.setBusy(since ?? undefined); }
+
+  /** The person's other devices look whether they lack something of chat `conv`. */
+  tellDevices(conv) { this.#chat.tellDevices(conv); }
 
   /** This phone's subscription changed (`push.js`); null: no notifications any more. */
   setPush(mine) { this.#chat.setPush(mine ? JSON.stringify(mine) : undefined); }

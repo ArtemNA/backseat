@@ -6,7 +6,10 @@ release.
 What is here:
 
 - `index.html`, `src/main.js`, `src/install.js`, `src/strings.js`: the page that installs it (a
-  button on Android and PCs, the steps on an iPhone).
+  button on Android, the steps on an iPhone or iPad). On Windows it has the app to download and
+  `icons/page.svg`, a code with the page's address; on a Mac or Linux a link that opens it as is.
+- `src/signin.js`: this phone gets the profile of a PC with Backseat by the code that "Add a phone"
+  shows there (`crates/chat/src/handover.rs`).
 - `src/room.js`: a place in a room on the signaling server, taken back after a break.
 - `src/links.js`: the one connection with each member, as `crates/media` makes it.
 - `src/sdp.js`: what has to be rewritten between a browser's SDP and the app's.
@@ -21,8 +24,7 @@ What is here:
   notifications (`check-sw.js`); gives a report to copy. Not a part of the app.
 - `sw.js`, `manifest.webmanifest`, `icons`: what a browser needs to install it.
 
-What is not: the rooms' screens, files in the chat, signing in with the app's profile, voice and
-stream controls.
+What is not: the rooms' screens, files in the chat, voice and stream controls.
 
 No packages from npm; the chat's engine is built with `./build.sh` (what it needs is said there).
 Tests, with Node 22 or newer (the engine's are left out when it is not built):
