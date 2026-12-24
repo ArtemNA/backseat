@@ -2,6 +2,8 @@
 // saved room is connected while the page is open, as in the app; voice is in one of them.
 
 import { RoomChat } from './chat.js';
+import { Files } from './files.js';
+import * as filestore from './filestore.js';
 import * as kept from './kept.js';
 import { Links } from './links.js';
 import { sender } from './push.js';
@@ -63,6 +65,8 @@ export class Backseat extends EventTarget {
   watching = null;
   /** Chat to the number of messages not seen. */
   unread;
+  /** The chats' files (`Files`). */
+  files;
   /** The chat in front of the person; null: none. */
   viewing = null;
 
@@ -71,6 +75,9 @@ export class Backseat extends EventTarget {
     super();
     [this.#engine, this.#profile, this.#push, this.#without, this.#names] = [engine, profile, push, without, names];
     this.unread = unread;
+    this.files = new Files({ store: filestore, sha: () => new engine.Sha(), carriers: (conv, owner) => this.#carriers(conv, owner) });
+    this.files.addEventListener('change', () => this.#changed());
+    this.files.addEventListener('not-kept', e => this.dispatchEvent(new CustomEvent('not-kept', { detail: e.detail })));
     saved.forEach(room => this.#open(room));
   }
 
@@ -80,6 +87,7 @@ export class Backseat extends EventTarget {
     const app = new Backseat({ engine, profile, saved: saved.filter(r => /^wss?:\/\//.test(r.server) && URL.canParse(r.server)), push, without, names: { ...names }, unread: { ...unread } });
     app.#devices = await devicesRoom(profile);
     app.#meet();
+    app.#keep(app.files.start());
     return app;
   }
 
@@ -152,6 +160,7 @@ export class Backseat extends EventTarget {
 
   /** What any chat says, a room's or our devices'. */
   #hear({ chat }) {
+    this.files.attach(chat, chat.signal);
     chat.addEventListener('message', e => {
       const { message } = e.detail;
       if (message.author !== this.me) {
@@ -230,17 +239,32 @@ export class Backseat extends EventTarget {
   search(text) { return this.places[0]?.chat.search(text) ?? []; }
   delivered(id) { return this.places[0]?.chat.delivered(id) ?? 0; }
 
+  /** The chats by which the owner of a file in chat `conv` may be reached: ours, by any. */
+  #carriers(conv, owner) {
+    const mine = owner === this.me;
+    return [...this.places.filter(p => mine || p.conv === conv || privateKeys(conv)), ...mine ? this.#meetings.values() : []].map(p => p.chat);
+  }
+
   /** Sends a message; throws as `RoomChat.send`. */
-  send(conv, text, replyTo) {
+  send(conv, text, replyTo) { this.#send(conv, chat => chat.send(conv, text, replyTo)); }
+
+  /** Sends a message with files; `told(part)`: how much of them is read. Throws as `send`. */
+  share(conv, text, replyTo, files, told) {
+    return this.files.share(files, conv, refs => this.#send(conv, chat => chat.share(conv, text, replyTo, refs)), told);
+  }
+
+  #send(conv, send) {
     const place = this.places.find(p => p.conv === conv);
-    if (place) place.chat.send(conv, text, replyTo);
+    let sent;
+    if (place) sent = send(place.chat);
     else {
       const [here, rest] = [this.where(this.other(conv)), []];
       for (const p of this.places) if (p !== here) rest.push(p);
-      this.#through(here ? [here, ...rest] : rest, p => p.chat.send(conv, text, replyTo));
+      sent = this.#through(here ? [here, ...rest] : rest, p => send(p.chat));
     }
     for (const p of this.#meetings.values()) p.chat.tellDevices(conv);
     this.#changed();
+    return sent;
   }
 
   /** The first place where someone can take it. */
@@ -350,6 +374,7 @@ export class Backseat extends EventTarget {
     const since = now ? this.#busy ?? Date.now() : null;
     if (since === this.#busy) return;
     this.#busy = since;
+    this.files.busy = now;
     for (const { chat } of [...this.places, ...this.#meetings.values()]) chat.setBusy(since);
   }
 

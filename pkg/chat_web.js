@@ -13,6 +13,40 @@ export class Chat {
         wasm.__wbg_chat_free(ptr, 0);
     }
     /**
+     * Asks a file's owner for it from byte `offset`, at most `rate` bytes a second (0: any), but
+     * for the devices in `without`: {peer, xfer} (JSON); none: no device of theirs is here.
+     * @param {string} file
+     * @param {number} offset
+     * @param {number} rate
+     * @param {Float64Array | number[]} without
+     * @returns {string | undefined}
+     */
+    askFile(file, offset, rate, without) {
+        const val3 = +offset;
+        const val4 = +rate;
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(file, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArrayF64ToWasm0(without, wasm.__wbindgen_malloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 8, 8); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.chat_askFile(this.__wbg_ptr, ptr0, len0, val3, val4, ptr1, len1);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        let v5;
+        if (ret[0] !== 0) {
+            v5 = getStringFromWasm0(ret[0], ret[1]);
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v5;
+    }
+    /**
      * The chats with messages, newest first (JSON).
      * @returns {string}
      */
@@ -45,6 +79,19 @@ export class Chat {
         const len0 = WASM_VECTOR_LEN;
         const ret = wasm.chat_delivered(this.__wbg_ptr, ptr0, len0);
         return ret >>> 0;
+    }
+    /**
+     * Our limit for a transfer to us changed.
+     * @param {number} peer
+     * @param {string} xfer
+     * @param {number} rate
+     */
+    fileRate(peer, xfer, rate) {
+        const val2 = +peer;
+        const val3 = +rate;
+        const ptr0 = passStringToWasm0(xfer, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.chat_fileRate(this.__wbg_ptr, val2, ptr0, len0, val3);
     }
     /**
      * This person is the first in voice in this room: told to the phones of who is not here.
@@ -124,11 +171,51 @@ export class Chat {
         return this;
     }
     /**
+     * What came on `peer`'s files channel; none: not a piece of theirs.
+     * @param {number} peer
+     * @param {Uint8Array | number[]} data
+     * @returns {Piece | undefined}
+     */
+    openPiece(peer, data) {
+        const val2 = +peer;
+        const ptr0 = passArray8ToWasm0(data, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.chat_openPiece(this.__wbg_ptr, val2, ptr0, len0);
+        return ret === 0 ? undefined : Piece.__wrap(ret);
+    }
+    /**
      * The chat link with `peer` opened.
      * @param {number} peer
      */
     open(peer) {
         wasm.chat_open(this.__wbg_ptr, peer);
+    }
+    /**
+     * A piece of a file as it goes on `peer`'s files channel; empty: it must not go.
+     * @param {number} peer
+     * @param {string} xfer
+     * @param {number} offset
+     * @param {Uint8Array | number[]} body
+     * @returns {Uint8Array}
+     */
+    piece(peer, xfer, offset, body) {
+        const val3 = +peer;
+        const val4 = +offset;
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(xfer, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArray8ToWasm0(body, wasm.__wbindgen_malloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.chat_piece(this.__wbg_ptr, val3, ptr0, len0, val4, ptr1, len1);
+        var v5 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v5;
     }
     /**
      * The private chat with the member who has `key`.
@@ -173,6 +260,27 @@ export class Chat {
         wasm.chat_pushed(this.__wbg_ptr, ptr0, len0, ptr1, len1, val3, val4);
     }
     /**
+     * We do not send what they asked for.
+     * @param {number} peer
+     * @param {string} xfer
+     * @param {string} why
+     */
+    refuseFile(peer, xfer, why) {
+        const val3 = +peer;
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(xfer, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(why, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        wasm.chat_refuseFile(this.__wbg_ptr, val3, ptr0, len0, ptr1, len1);
+    }
+    /**
      * The room's own chat, as the other calls take it.
      * @returns {string}
      */
@@ -210,7 +318,7 @@ export class Chat {
         }
     }
     /**
-     * Sends a message; its id. Throws 'nobody', 'big', 'empty', 'not-allowed' or the store's words.
+     * Sends a message; its id. Throws as `not_sent`.
      * @param {string} conv
      * @param {string} text
      * @param {string | null} [reply_to]
@@ -284,6 +392,60 @@ export class Chat {
         wasm.chat_setPusher(this.__wbg_ptr, f);
     }
     /**
+     * Sends a message with files, [{name, size, sha256}] (JSON); it (JSON), with their ids. Throws as `send`.
+     * @param {string} conv
+     * @param {string} text
+     * @param {string | null | undefined} reply_to
+     * @param {string} files
+     * @returns {string}
+     */
+    shareFiles(conv, text, reply_to, files) {
+        let deferred6_0;
+        let deferred6_1;
+        try {
+            let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
+            try {
+                ptr0 = passStringToWasm0(conv, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len0 = WASM_VECTOR_LEN;
+                ptr1 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len1 = WASM_VECTOR_LEN;
+                ptr2 = isLikeNone(reply_to) ? 0 : passStringToWasm0(reply_to, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len2 = WASM_VECTOR_LEN;
+                ptr3 = passStringToWasm0(files, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len3 = WASM_VECTOR_LEN;
+            } catch (e) {
+                if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
+                if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+                if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+                if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+                throw e;
+            }
+            const ret = wasm.chat_shareFiles(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3);
+            var ptr5 = ret[0];
+            var len5 = ret[1];
+            if (ret[3]) {
+                ptr5 = 0; len5 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred6_0 = ptr5;
+            deferred6_1 = len5;
+            return getStringFromWasm0(ptr5, len5);
+        } finally {
+            wasm.__wbindgen_free(deferred6_0, deferred6_1, 1);
+        }
+    }
+    /**
+     * We want no more of a transfer.
+     * @param {number} peer
+     * @param {string} xfer
+     */
+    stopFile(peer, xfer) {
+        const val2 = +peer;
+        const ptr0 = passStringToWasm0(xfer, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.chat_stopFile(this.__wbg_ptr, val2, ptr0, len0);
+    }
+    /**
      * Keeps a message (JSON) that came in a notification from the member with key `from`; false
      * when it is not one of this room's.
      * @param {string} from
@@ -341,6 +503,129 @@ export class Chat {
     }
 }
 if (Symbol.dispose) Chat.prototype[Symbol.dispose] = Chat.prototype.free;
+
+/**
+ * A piece of a file that came. `xfer` is text here and below: a page's numbers are too short.
+ */
+export class Piece {
+    static __wrap(ptr) {
+        const obj = Object.create(Piece.prototype);
+        obj.__wbg_ptr = ptr;
+        PieceFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        PieceFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_piece_free(ptr, 0);
+    }
+    /**
+     * @returns {Uint8Array}
+     */
+    get body() {
+        const ret = wasm.__wbg_get_piece_body(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
+     * @returns {number}
+     */
+    get offset() {
+        const ret = wasm.__wbg_get_piece_offset(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @returns {string}
+     */
+    get xfer() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.__wbg_get_piece_xfer(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * @param {Uint8Array | number[]} arg0
+     */
+    set body(arg0) {
+        const ptr0 = passArray8ToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_piece_body(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * @param {number} arg0
+     */
+    set offset(arg0) {
+        wasm.__wbg_set_piece_offset(this.__wbg_ptr, arg0);
+    }
+    /**
+     * @param {string} arg0
+     */
+    set xfer(arg0) {
+        const ptr0 = passStringToWasm0(arg0, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_piece_xfer(this.__wbg_ptr, ptr0, len0);
+    }
+}
+if (Symbol.dispose) Piece.prototype[Symbol.dispose] = Piece.prototype.free;
+
+/**
+ * A SHA-256 taken piece by piece (a browser's own takes only the whole of it, in memory).
+ */
+export class Sha {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        ShaFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_sha_free(ptr, 0);
+    }
+    /**
+     * The hash of all of it (hex). A new one starts.
+     * @returns {string}
+     */
+    hex() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.sha_hex(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    constructor() {
+        const ret = wasm.sha_new();
+        this.__wbg_ptr = ret;
+        ShaFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * @param {Uint8Array | number[]} bytes
+     */
+    update(bytes) {
+        const ptr0 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.sha_update(this.__wbg_ptr, ptr0, len0);
+    }
+}
+if (Symbol.dispose) Sha.prototype[Symbol.dispose] = Sha.prototype.free;
 
 /**
  * Takes a store's bytes (a profile's history, or what `save` gave) in place of the one here.
@@ -670,6 +955,12 @@ function __wbg_get_imports() {
 const ChatFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_chat_free(ptr, 1));
+const PieceFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_piece_free(ptr, 1));
+const ShaFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_sha_free(ptr, 1));
 
 function addToExternrefTable0(obj) {
     const idx = wasm.__externref_table_alloc();
@@ -688,6 +979,14 @@ function getDataViewMemory0() {
         cachedDataViewMemory0 = new DataView(wasm.memory.buffer);
     }
     return cachedDataViewMemory0;
+}
+
+let cachedFloat64ArrayMemory0 = null;
+function getFloat64ArrayMemory0() {
+    if (cachedFloat64ArrayMemory0 === null || cachedFloat64ArrayMemory0.byteLength === 0) {
+        cachedFloat64ArrayMemory0 = new Float64Array(wasm.memory.buffer);
+    }
+    return cachedFloat64ArrayMemory0;
 }
 
 function getStringFromWasm0(ptr, len) {
@@ -719,6 +1018,13 @@ function isLikeNone(x) {
 function passArray8ToWasm0(arg, malloc) {
     const ptr = malloc(arg.length * 1, 1) >>> 0;
     getUint8ArrayMemory0().set(arg, ptr / 1);
+    WASM_VECTOR_LEN = arg.length;
+    return ptr;
+}
+
+function passArrayF64ToWasm0(arg, malloc) {
+    const ptr = malloc(arg.length * 8, 8) >>> 0;
+    getFloat64ArrayMemory0().set(arg, ptr / 8);
     WASM_VECTOR_LEN = arg.length;
     return ptr;
 }
@@ -801,6 +1107,7 @@ function __wbg_finalize_init(instance, module) {
     wasm = instance.exports;
     wasmModule = module;
     cachedDataViewMemory0 = null;
+    cachedFloat64ArrayMemory0 = null;
     cachedUint8ArrayMemory0 = null;
     wasm.__wbindgen_start();
     return wasm;

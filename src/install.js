@@ -1,7 +1,7 @@
 // How this browser puts the app on the phone or the PC, and the page that says so.
 
 /** iPadOS says it is a Mac; a Mac has no touch screen. */
-const isIos = ({ ua, touchPoints }) => /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && touchPoints > 1);
+export const isIos = ({ ua, touchPoints }) => /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && touchPoints > 1);
 
 /**
  * What the page shows: 'windows' (there is an app for it), 'app' (it runs installed), 'ios'
