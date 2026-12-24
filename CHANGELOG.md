@@ -4,7 +4,7 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 ## Unreleased
 
-**Chat and files wait for your *Trust* too.** Someone who comes under a name you know, but with another security key, now gets nothing from you until you press *Trust*: no room history, no new messages, no files. Before, only their voice and stream waited. Once you trust them, both of you catch up on what was missed. This works for what your own app sends, so everyone in the room should update.
+**Chat and files wait for your *Trust* too.** Someone who comes under a name you know, but with another security key, or whose name is not the one the room shows, now gets nothing from you until you press *Trust*: no room history, no new messages, no files. Before, only their voice and stream waited. Once you trust them (and they you, if they are asked too), both of you catch up on what was missed. Each person decides for their own app: the room's chat still passes through those in the room who trust them, or who have not updated.
 
 ## 0.6.0-beta.1
 

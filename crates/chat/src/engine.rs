@@ -170,6 +170,8 @@ struct Peer {
     /// Proven, and chat and files may go both ways (`Engine::admit`). Until then nothing of the
     /// chats is sent to them or taken from them.
     admitted: bool,
+    /// Something of theirs came before they were let in and was not taken: asked back then.
+    missed: bool,
     /// Their proof held and the link's keys are set; waiting for their `Frame::Ready` (since).
     pending: bool,
     pending_since: i64,
@@ -351,8 +353,10 @@ impl Engine {
             let mut i = self.inner.lock().unwrap();
             let Some(p) = i.peers.get_mut(&peer).filter(|p| p.proven && !p.admitted && p.key.as_deref() == Some(key) && p.name == name) else { return };
             p.admitted = true;
-            // Asked back too: what they sent of theirs before this was not taken.
-            self.haves(peer, key, (self.now)(), true, &mut out);
+            // Asked back only if their own "have" was not taken: asked for twice, each message
+            // of a catch-up would come twice.
+            let missed = std::mem::take(&mut p.missed);
+            self.haves(peer, key, (self.now)(), missed, &mut out);
         }
         self.flush(out, vec![]);
         self.files_peer_back(key);
@@ -577,6 +581,7 @@ impl Engine {
                 name: String::new(),
                 proven: false,
                 admitted: false,
+                missed: false,
                 pending: false,
                 pending_since: 0,
                 my_digest,
@@ -700,7 +705,7 @@ impl Engine {
         if trusted && !self.by_app.load(std::sync::atomic::Ordering::SeqCst) {
             p.admitted = true;
             later.push(Later::PeerBack(key.clone()));
-            self.haves(peer, &key, now, true, out);
+            self.haves(peer, &key, now, std::mem::take(&mut p.missed), out);
         }
     }
 
@@ -886,6 +891,7 @@ impl Engine {
             p.name = crate::files::shown_name(&name);
             p.proven = false;
             p.admitted = false;
+            p.missed = false;
             p.pending = false;
             out.push((peer, frame(&Frame::Proof { sig, v: 2, pq: proof_pq })));
             return;
@@ -949,6 +955,7 @@ impl Engine {
             return;
         }
         if !p.admitted {
+            p.missed = true;
             // A file asked for by one who waits to be let in: asked again by itself later.
             if let (true, Frame::Fget { xfer, .. }) = (p.proven, &f) {
                 out.push((peer, frame_ferr(*xfer, crate::files::BUSY)));
@@ -1085,11 +1092,13 @@ mod tests {
         events: HashMap<PeerId, Arc<Mutex<Vec<Event>>>>,
         links: HashSet<(PeerId, PeerId)>,
         clock: Arc<AtomicI64>,
+        /// Every frame delivered.
+        log: Mutex<Vec<String>>,
     }
 
     impl Net {
         fn new() -> Self {
-            Self { queue: Arc::default(), engines: HashMap::new(), events: HashMap::new(), links: HashSet::new(), clock: Arc::new(AtomicI64::new(20_000 * DAY_MS + 3_600_000)) }
+            Self { queue: Arc::default(), engines: HashMap::new(), events: HashMap::new(), links: HashSet::new(), clock: Arc::new(AtomicI64::new(20_000 * DAY_MS + 3_600_000)), log: Mutex::default() }
         }
 
         fn add(&mut self, id: PeerId, name: &str, room: &str, store: SqliteStore, me: Identity) {
@@ -1120,6 +1129,7 @@ mod tests {
                 let next = self.queue.lock().unwrap().pop_front();
                 let Some((from, to, f)) = next else { break };
                 if self.links.contains(&(from.min(to), from.max(to))) {
+                    self.log.lock().unwrap().push(f.clone());
                     self.engines[&to].on_frame(from, &f);
                 }
             }
@@ -1396,6 +1406,34 @@ mod tests {
         n.unlink(1, 2);
         n.link(1, 2);
         assert!(n.engines[&1].peers().is_empty(), "each link anew");
+    }
+
+    /// A catch-up asks for and sends each message once (nothing is asked back that was not
+    /// missed), also after the user lets someone in.
+    #[test]
+    fn a_catch_up_sends_each_message_once() {
+        let room = room_conv("r");
+        for held in [false, true] {
+            let mut n = Net::new();
+            n.add(1, "A", "r", SqliteStore::memory().unwrap(), Identity::generate());
+            n.add(2, "B", "r", SqliteStore::memory().unwrap(), Identity::generate());
+            n.link(1, 2);
+            for i in 0..5 {
+                n.engines[&1].send(&room, &format!("m{i}"), None).unwrap();
+            }
+            n.pump();
+            n.add(3, if held { "B" } else { "C" }, "r", SqliteStore::memory().unwrap(), Identity::generate());
+            n.log.lock().unwrap().clear();
+            n.link(1, 3);
+            if held {
+                let key = n.engines[&3].my_key().to_string();
+                n.engines[&1].admit(3, &key, "B");
+                n.pump();
+            }
+            assert_eq!(n.texts(3, &room).len(), 5);
+            let msgs = n.log.lock().unwrap().iter().filter(|t| t.contains("\"k\":\"msg\"")).count();
+            assert_eq!(msgs, 5, "held first: {held}");
+        }
     }
 
     /// A hello from before 0.5 gets nothing: no proof of ours, no member, whatever it signs.
