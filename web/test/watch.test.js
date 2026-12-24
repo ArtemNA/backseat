@@ -128,3 +128,18 @@ test('back at the server with the same place: asked for once more, as the word m
   room.dispatchEvent(new CustomEvent('welcome', { detail: { resumed: true } }));
   assert.deepEqual(sent, []);
 });
+
+test('no picture on an open link: asked for anew, less and less often', async t => {
+  const stats = [], { links, sent, tick } = setup(t, stats);
+  const asks = async looks => { sent.length = 0; for (let i = 0; i < looks; i++) await tick(); return sent.filter(m => m.type === 'subscribe').length; };
+  assert.deepEqual([await asks(2), await asks(1), await asks(5), await asks(1)], [0, 1, 0, 1]);
+  links.up = () => false;
+  assert.equal(await asks(20), 0, 'its link is being made: `open` asks');
+});
+
+test('a picture that came is not asked for anew', async t => {
+  const { sent, tick } = setup(t, [{ type: 'inbound-rtp', kind: 'video', packetsReceived: 900, framesDecoded: 3, frameHeight: 720 }]);
+  sent.length = 0;
+  for (let i = 0; i < 20; i++) await tick();
+  assert.deepEqual(sent, []);
+});
