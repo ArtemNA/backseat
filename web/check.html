@@ -17,25 +17,31 @@
       <h2>1. Мікрофон і екран</h2>
       <p>Натисни «Почати», говори й слухай тихий тон. За 10 секунд заблокуй екран, говори ще 20 секунд, розблокуй і натисни «Готово».</p>
       <button id="lock" type="button">Почати</button>
+      <div id="heard" hidden>
+        <p>Чи було чути тон, поки екран був заблокований?</p>
+        <button id="heard-yes" type="button">Так</button>
+        <button id="heard-no" type="button">Ні</button>
+      </div>
       <label><input id="awake" type="checkbox"> Не гасити екран</label>
     </section>
     <section>
       <h2>2. Камера і QR</h2>
+      <p>Підійде будь-який QR: з пакування, з екрана ПК.</p>
       <button id="qr" type="button">Прочитати QR</button>
       <video id="camera" hidden></video>
     </section>
     <section>
       <h2>3. Кімната</h2>
-      <label>Сервер <input id="server" value="wss://streamer-signaling.onrender.com/ws" autocapitalize="off" autocomplete="off"></label>
-      <label>Код кімнати <input id="room" autocapitalize="characters" autocomplete="off"></label>
-      <label>Ім’я <input id="name" value="phone" autocomplete="off"></label>
-      <button id="join" type="button">Увійти</button>
-      <div id="inside" hidden>
-        <button id="voice" type="button">У голос</button>
-        <button id="watch" type="button">Дивитися стрім</button>
-        <video id="stream" playsinline muted controls hidden></video>
-        <form id="say"><input id="text" placeholder="Повідомлення" autocomplete="off" aria-label="Повідомлення"><button>Надіслати</button></form>
-      </div>
+      <p>Зайди в пробну кімнату в Backseat на ПК, у голос, і ввімкни стрім, якщо хочеш перевірити й його. Тут натисни одну кнопку: далі сторінка все зробить сама, це близько хвилини.</p>
+      <button id="join" type="button">Перевірити кімнату</button>
+      <p id="step" role="status"></p>
+      <video id="stream" playsinline muted hidden></video>
+      <details>
+        <summary>Інша кімната</summary>
+        <label>Сервер <input id="server" value="wss://streamer-signaling.onrender.com/ws" autocapitalize="off" autocomplete="off"></label>
+        <label>Код кімнати <input id="room" value="TWTGM4VCTHR7" autocapitalize="characters" autocomplete="off"></label>
+        <label>Ім’я <input id="name" value="phone" autocomplete="off"></label>
+      </details>
     </section>
     <section>
       <h2>4. Сповіщення</h2>
@@ -46,9 +52,14 @@
       <button id="forget" type="button">Прибрати адресу</button>
     </section>
     <section>
-      <h2>Звіт</h2>
+      <h2>Підсумок</h2>
+      <ul id="results"></ul>
       <button id="copy" type="button">Скопіювати звіт</button>
-      <pre id="report"></pre>
+      <button id="again" type="button">Почати звіт заново</button>
+      <details>
+        <summary>Подробиці</summary>
+        <pre id="report"></pre>
+      </details>
     </section>
   </main>
 </body>
