@@ -21,10 +21,15 @@ test('the quality to ask for', () => {
   assert.equal(wanted({ quality: 'auto', mobile: '720p30 2000' }, true), '720p30 2000');
   assert.equal(wanted({ quality: 'auto', mobile: 'own' }, true), null);
   assert.equal(wanted({ quality: 'own', mobile: '720p30 2000' }, true), null, 'chosen for every network');
+  // A bitrate of its own, for any size.
+  const at = (quality, kbit, onMobile = false) => wanted({ quality, kbit, mobile: '720p30 2000' }, onMobile);
+  assert.deepEqual([at('auto', 12000), at('720p60 4000', 2000), at('own', 4000), at('own', null)], ['1080p60 12000', '720p60 2000', '1440p60 4000', null]);
+  assert.deepEqual([at('auto', 20000, true), at('720p60 4000', 8000, true)], ['720p30 2000', '720p60 8000'], 'mobile data is spared unless the size was chosen for it');
   // Over the server: its own choice, never above the limit.
   const over = (overServer, kbit) => wanted({ quality: 'own', mobile: 'own', overServer }, true, { kbit });
   assert.deepEqual([over(null, 4000), over('720p30 2000', 4000), over('1080p60 8000', 4000), over('720p60 4000', 2000)], ['720p60 4000', '720p30 2000', '720p60 4000', '720p30 2000']);
-  assert.deepEqual([smallOnes(4000), smallOnes(1000)], [['720p60 4000', '720p30 2000'], ['720p30 1000']]);
+  assert.deepEqual([over('720p30 4000', 4000), over('720p60 2000', 4000), over('720p30 4000', 2000)], ['720p30 4000', '720p60 2000', '720p30 2000']);
+  assert.deepEqual([smallOnes(4000), smallOnes(1000)], [{ sizes: ['720p60 4000', '720p30 2000'], kbits: [2000, 4000] }, { sizes: ['720p30 1000'], kbits: [1000] }]);
 });
 
 test('every message nobody has yet says so, and only the last one that it came', () => {
