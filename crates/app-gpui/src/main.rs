@@ -393,6 +393,7 @@ impl Shell {
         testing::test_dm_direct(window, cx);
         testing::test_settings_again(window, cx);
         testing::test_entry(window, cx);
+        testing::test_tray_close(window, cx);
         testing::on_main(window, cx);
         // The file rights read once off the UI's thread (a locked file is retried there, never
         // on the first menu drawn: round 4 of the 0.5 review).
@@ -1732,6 +1733,8 @@ pub fn show_main_window() {
 
 pub(crate) fn hide_main_window() {
     use windows::Win32::UI::WindowsAndMessaging::*;
+    // A tooltip shown just then stayed on the desktop.
+    tip::clear();
     unsafe {
         let _ = ShowWindow(hwnd(), SW_HIDE);
     }

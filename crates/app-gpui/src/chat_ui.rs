@@ -1858,7 +1858,7 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                     });
                     executor.timer(Duration::from_millis(60)).await;
                 }
-                let _ = this.update_in(cx, |s, window, cx| {
+                let _ = in_main(&this, cx, |s, window, cx| {
                     let sel = gpui_kit::base::TextSelection::selected_text(window, cx);
                     match s.chat.menu.clone() {
                         Some(m) => {
@@ -1877,10 +1877,10 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                         window.dispatch_event(e, cx);
                     });
                 } else {
-                    let _ = this.update_in(cx, |s, window, cx| s.msg_menu_pick(&arg, window, cx));
+                    let _ = in_main(&this, cx, |s, window, cx| s.msg_menu_pick(&arg, window, cx));
                 }
                 executor.timer(Duration::from_millis(150)).await;
-                let _ = this.update_in(cx, |s, window, cx| {
+                let _ = in_main(&this, cx, |s, window, cx| {
                     let i = s.chat.input.read(cx);
                     let boxed = i.focus_handle(cx).is_focused(window);
                     eprintln!("test: chat {action} {arg} box {:?} focused {boxed} menu {}", i.value().to_string(), s.chat.menu.is_some());
@@ -1903,7 +1903,7 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                     a.x -= px(40.);
                 }
                 let (from, to) = if action == "select" { (a, b) } else { let m = point((a.x + b.x) / 2.0, a.y); (m, if shaky { point(m.x + px(6.), m.y) } else { m }) };
-                let _ = this.update_in(cx, |s, window, cx| s.chat.input.update(cx, |i, cx| i.focus(window, cx)));
+                let _ = in_main(&this, cx, |s, window, cx| s.chat.input.update(cx, |i, cx| i.focus(window, cx)));
                 executor.timer(Duration::from_millis(150)).await;
                 let ev = [
                     PlatformInput::MouseMove(MouseMoveEvent { position: from, pressed_button: None, modifiers: Modifiers::default() }),
@@ -1938,7 +1938,7 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                 executor.timer(Duration::from_millis(100)).await;
                 eprintln!("test: chat painted {:?}", crate::seltext::test_painted());
                 executor.timer(Duration::from_millis(100)).await;
-                let _ = this.update_in(cx, |s, window, cx| {
+                let _ = in_main(&this, cx, |s, window, cx| {
                     let sel = gpui_kit::base::TextSelection::selected_text(window, cx);
                     let boxed = s.chat.input.read(cx).focus_handle(cx).is_focused(window);
                     // Whether Ctrl+C reaches the window's Copy (Root's, which copies the
@@ -1949,7 +1949,7 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                 });
                 continue;
             }
-            let _ = this.update_in(cx, |s, window, cx| match action.as_str() {
+            let _ = in_main(&this, cx, |s, window, cx| match action.as_str() {
                 "send" => {
                     s.chat.input.update(cx, |i, cx| i.set_value(arg.clone(), window, cx));
                     s.send_chat(window, cx);
@@ -2135,6 +2135,12 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
         }
     })
     .detach();
+}
+
+/// The test script's steps, with the main window. Not `update_in`: that takes the window which
+/// drew the app last, now and then the open menu's own (another focus, nothing selected in it).
+fn in_main<R>(this: &WeakEntity<Shell>, cx: &mut AsyncWindowContext, f: impl FnOnce(&mut Shell, &mut Window, &mut Context<Shell>) -> R) -> Option<R> {
+    cx.update(|window, cx| this.update(cx, |s, cx| f(s, window, cx)).ok()).ok().flatten()
 }
 
 /// "1.2 MB", "340 KB", "12 B".
