@@ -3,6 +3,7 @@
 // the people at the right; settings in a window over them. What the buttons do, the stream's
 // element and the chat's log are app.js's own, given here as `ui`.
 
+import { persons } from './backseat.js';
 import { face as drawFace, h, icon, iconButton, initials, linked, nameColour, part } from './dom.js';
 import { readInvite } from './invite.js';
 import * as kept from './kept.js';
@@ -76,7 +77,7 @@ export function desktop(root, app, ui) {
     ['close', own.removeRoom, () => ui.remove(place), 'danger'],
   ]);
 
-  const stateOf = m => m.streaming ? text.isLive : m.speaking ? text.speaking : m.away !== null ? text.away(m.away) : m.key || m.old ? text.online : text.connecting;
+  const stateOf = m => m.streaming ? text.isLive : m.speaking ? text.speaking : m.away !== null ? text.away(m.away) : m.trusted !== null || m.old ? text.online : text.connecting;
   const personCard = (point, m, place) => {
     const box = pop(point, m.name, h('div', { class: 'who-card' }, face(m.name, m.key, 40), h('div', {}, h('strong', {}, m.name), h('div', { class: 'sub' }, stateOf(m), m.relayed && ui.overServer()))),
       ...ui.warned(m, place),
@@ -109,7 +110,7 @@ export function desktop(root, app, ui) {
   const roomSide = part('div', { class: 'part' }, () => {
     const here = place();
     return here && { conv: here.conv, state: here.state, chat: !only || !watching(here),
-      live: app.members(here).filter(m => m.streaming).map(m => ({ ...m, on: watching(here) && app.watching.watch.streamer === m.id })),
+      live: app.members(here).filter(m => m.streaming).map(m => ({ ...m, on: watching(here) && app.watching.watch.streamer === m.id, linking: ui.linking(m) })),
       mine: app.speaking === here && { name: app.myName, mic: app.mic, sound: app.sound },
       voice: [...here.voice.members].map(([id, s]) => ({ id, ...s, name: here.room.peers.get(id)?.name ?? '' })) };
   }, now => now && [
@@ -117,7 +118,7 @@ export function desktop(root, app, ui) {
     h('button', { type: 'button', class: 'channel', 'aria-current': 'page', onclick: () => root.querySelector('.composer textarea')?.focus() }, h('span', {}, '#'), own.chat),
     caption(own.live(now.live.length)),
     ...now.live.map(m => h('div', { class: 'live-row' }, face(m.name, m.key, 28), h('strong', {}, m.name), h('span', { class: 'red-dot' }), h('span', { class: 'space' }),
-      m.on ? h('span', { class: 'sub' }, own.watching) : !m.trusted ? null : !m.streams ? small('server', text.noStream, () => ui.toast(text.noStream)) : h('button', { type: 'button', class: 'main tiny', onclick: () => ui.watch(place(), m.id) }, text.watch))),
+      m.on ? h('span', { class: 'sub' }, own.watching) : !m.trusted ? m.linking && h('span', { class: 'sub' }, text.linking) : !m.streams ? small('server', text.noStream, () => ui.toast(text.noStream)) : h('button', { type: 'button', class: 'main tiny', onclick: () => ui.watch(place(), m.id) }, text.watch))),
     !now.live.length && h('p', { class: 'none' }, own.nobodyLive),
     caption(own.voice(now.voice.length + (now.mine ? 1 : 0))),
     now.mine && h('div', { class: 'voice-row', 'data-who': 'me' }, face(now.mine.name, null, 24), h('span', { class: 'space' }, now.mine.name), micOff(now.mine.mic, now.mine.sound)),
@@ -162,13 +163,13 @@ export function desktop(root, app, ui) {
   ]);
 
   const folkShown = here => watching(here) && !only ? folkBeside && !open.history : open.folk;
-  const folkColumn = here => part('div', { class: 'column folk' }, () => !looking && folkShown(here) && { all: app.members(here), me: app.myName }, now => now && [
+  const folkColumn = here => part('div', { class: 'column folk' }, () => !looking && folkShown(here) && { all: persons(app.members(here).filter(m => !m.mine)), me: app.myName }, now => now && [
     caption(own.online(app.headcount(here))),
     h('div', { class: 'side-scroll' },
       h('div', { class: 'person' }, face(now.me, app.me, 32), h('span', { class: 'two' }, h('span', { class: 'name' }, own.you(now.me)))),
       now.all.map(m => h('button', { type: 'button', class: 'person', onclick: e => m.key && m.trusted && m.key !== app.me ? ui.goPrivate(app.privateWith(m.key), true) : personCard(pointer(e), m, here), oncontextmenu: e => { e.preventDefault(); personCard(pointer(e), m, here); } },
-        h('span', { class: `who${m.away !== null ? ' away' : m.key ? ' online' : ''}` }, face(m.name, m.key, 32)),
-        h('span', { class: 'two' }, h('span', { class: 'name' }, m.name), (m.away !== null || !m.key && !m.old) && h('span', { class: 'sub' }, stateOf(m))),
+        h('span', { class: `who${m.away !== null ? ' away' : m.trusted !== null ? ' online' : ''}` }, face(m.name, m.key, 32)),
+        h('span', { class: 'two' }, h('span', { class: 'name' }, m.name), (m.away !== null || m.trusted === null && !m.old) && h('span', { class: 'sub' }, stateOf(m))),
         m.relayed && h('span', { class: 'relay', title: text.relayed }, icon('server', 14)), (m.trusted === false || m.between || m.old) && h('span', { class: 'alarm' }, '!'), m.streaming && h('span', { class: 'live-badge' }, 'LIVE')))),
   ]);
 

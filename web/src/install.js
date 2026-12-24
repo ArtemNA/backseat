@@ -13,7 +13,7 @@ export const isPhone = ({ ua, touchPoints, mouse = false }) => !/Windows/.test(u
 export const isComputer = browser => !/Windows/.test(browser.ua) && !isPhone(browser);
 
 /** This browser, as the functions here ask for it. */
-export const here = () => ({ ua: navigator.userAgent, touchPoints: navigator.maxTouchPoints, mouse: matchMedia('(pointer: fine)').matches });
+export const here = () => ({ ua: navigator.userAgent, touchPoints: navigator.maxTouchPoints, mouse: globalThis.matchMedia?.('(pointer: fine)').matches ?? false });
 
 /**
  * What the page shows: 'windows' (there is an app for it), 'app' (it runs installed), 'ios'

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { sentStates, smallOnes, wanted } from '../src/app.js';
-import { Backseat, heads, privateKeys, yields } from '../src/backseat.js';
+import { Backseat, heads, persons, privateKeys, yields } from '../src/backseat.js';
 import { initials } from '../src/dom.js';
 import { ALL, USUAL, toAsk, usual } from '../src/push.js';
 import { shown } from '../src/pushed.js';
@@ -98,7 +98,7 @@ const app = (...places) => Object.assign(new Backseat({ engine: {}, profile: { p
 /** A room as `Backseat` sees it, with `people`: id to {key, trusted, streaming, speaks, ours}. */
 const place = people => {
   const all = Object.entries(people).map(([id, p]) => [Number(id), p]), of = has => new Set(all.filter(([, p]) => p[has]).map(([id]) => id));
-  return { room: { peers: new Map(all.map(([id, p]) => [id, { id, name: `n${id}`, streaming: !!p.streaming }])) }, known: new Map(all.filter(([, p]) => p.key).map(([id, p]) => [id, { key: p.key, trusted: p.trusted ?? true }])),
+  return { keyOf(id) { return this.known.get(id)?.key ?? people[id]?.signed ?? null; }, room: { peers: new Map(all.map(([id, p]) => [id, { id, name: `n${id}`, streaming: !!p.streaming }])) }, known: new Map(all.filter(([, p]) => p.key).map(([id, p]) => [id, { key: p.key, trusted: p.trusted ?? true }])),
     voice: { members: of('speaks') }, ours: of('ours'), between: new Set(), old: new Set(), links: { missed: [], limits: () => null }, streams: () => true, away: () => null };
 };
 
@@ -107,6 +107,21 @@ test('a person in two rooms is one, with what they do in either', () => {
   const said = app(a, b).people();
   assert.deepEqual(said.map(p => [p.key, p.trusted, p.streaming, p.speaking]), [['a', true, true, true], ['b', true, false, false]]);
   assert.equal(said[0].place, b, 'where their key is trusted');
+});
+
+test('a person with two devices is one, by what they signed too', () => {
+  const room = place({ 1: { key: 'a' }, 2: { signed: 'a' }, 3: {}, 4: { signed: ME }, 5: { signed: 'b' } }), a = app(room);
+  room.saved = { name: 'Me' };
+  const rows = () => persons(a.members(room)).map(m => m.id);
+  assert.deepEqual(rows(), [1, 3, 5], 'the one we have a link with; nobody unknown is taken for another; ours is us');
+  assert.equal(a.headcount(room), 4);
+  assert.deepEqual(a.people().map(p => p.key), ['a'], 'who only signed is not let in');
+  room.away = id => id === 1 ? 5 : null;
+  assert.deepEqual(persons(a.members(room)).map(m => [m.id, m.away]), [[1, null], [3, null], [5, null]], 'they are at the other one');
+  room.voice.members.add(2);
+  assert.deepEqual(rows(), [2, 3, 5], 'the one that speaks');
+  room.known.set(1, { key: 'a', trusted: false });
+  assert.deepEqual(rows(), [1, 2, 3, 5], 'what is wrong is not hidden');
 });
 
 test('what the other device would lose', () => {
@@ -148,4 +163,22 @@ test('a stream closed while the server was away does not come on', () => {
   a.watching = { place: room, watch: { streamer: 2 } };
   a.unwatchLost(room);
   assert.deepEqual(sent, [{ type: 'unsubscribe', streamer: 1 }]);
+});
+
+test('the places this phone had before it was closed are its own', t => {
+  const [real, sockets] = [globalThis.WebSocket, []];
+  globalThis.WebSocket = class { static OPEN = 1; readyState = 1; sent = []; constructor() { sockets.push(this); } send(text) { this.sent.push(JSON.parse(text)); } close() {} };
+  const chat = { room: () => 'room:R', setLimits() {}, setPusher() {}, setHere() {}, setBusy() {}, tick() {}, free() {}, signMember: () => 'mine', signedMember: () => undefined };
+  const engine = { Chat: function () { return chat; }, sameName: (a, b) => a === b };
+  const a = new Backseat({ engine, profile: { public: ME }, saved: [{ server: 'wss://s/ws', room: 'R', name: 'Me' }], push: null, without: [], names: {}, unread: {}, ids: { 'wss://s/ws|R': [3, 4, 5, 9] } });
+  t.after(async () => { await a.stop().catch(() => {}); globalThis.WebSocket = real; });
+  const [place] = a.places, member = (id, name) => ({ id, name, streaming: false });
+  const say = m => sockets[0].onmessage({ data: JSON.stringify(m) });
+  say({ type: 'welcome', id: 10, token: 't', peers: [member(4, 'Me'), member(5, 'Ann'), member(6, 'Me'), member(9, 'Me')] });
+  assert.deepEqual(a.members(place).map(m => m.id), [5, 6], 'a number given to someone else is theirs, and a name alone proves nothing');
+  assert.equal(a.headcount(place), 2);
+  say({ type: 'peer_left', id: 4 });
+  say({ type: 'peer_joined', peer: member(4, 'Me') });
+  assert.deepEqual(a.members(place).map(m => m.id), [5, 6, 4], 'gone is gone');
+  assert.deepEqual(sockets[0].sent.filter(m => m.kind === 'k/member').map(m => m.to), [4, 5, 6, 9, 4]);
 });

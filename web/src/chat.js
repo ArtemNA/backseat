@@ -95,6 +95,10 @@ export class RoomChat extends EventTarget {
   /** How the person with `key`, who calls themselves `name`, is shown. */
   personName(name, key) { return this.#chat.personName(name, key); }
 
+  /** Our signature that we are member `id`, for member `to`; and whose one of theirs is, undefined: nobody's we know (signed.js). */
+  signMember(id, to) { return this.#chat.signMember(id, to); }
+  signedMember(id, to, name, sig) { return this.#chat.signedMember(id, to, name, sig); }
+
   /** The user trusts the member on link `peer`, who waits to be let in. */
   trust(peer) {
     const who = this.#waiting.get(peer);

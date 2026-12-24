@@ -5,6 +5,7 @@
 
 import { desktop, face as namedFace, startsGroup } from './desktop.js';
 import { face as keyFace, h, icon, iconButton, initials, linked, part } from './dom.js';
+import { persons } from './backseat.js';
 import { awaySince, Still } from './idle.js';
 import { isIos } from './install.js';
 import { inviteLink, newCode, readInvite } from './invite.js';
@@ -374,12 +375,14 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     stage.update();
     see();
   };
-  /** A phone on its side, and whether the stream took the whole screen for that. */
+  /** A phone on its side, and whether that is why the stream has the whole screen: upright again, it gives it back. */
   const lying = matchMedia(computer ? 'not all' : '(orientation: landscape) and (max-height: 499px)');
   let turned = false;
   lying.addEventListener('change', () => {
-    if (lying.matches && mode() === 'room') setFull(turned = true);
-    else if (!lying.matches && turned) setFull(false);
+    if (lying.matches) {
+      if (mode() === 'full') turned = true;
+      else if (mode() === 'room') setFull(turned = true);
+    } else if (turned) setFull(false);
   });
   /** `whole`: the computer's screen, or only the window. */
   const setFull = (on, whole = true) => {
@@ -878,7 +881,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       state !== 'in' && h('p', { class: 'quiet' }, { joining: text.joining, lost: text.lost, refused: text.refused }[state], state === 'refused' && why ? `: ${why}` : ''),
       n > 0 && h('button', { type: 'button', class: 'warn', onclick: () => go({ screen: 'people', place }) }, icon('people'), warnings(place)[0].trusted === false ? text.newKey : warnings(place)[0].between ? text.between : text.tooOld),
       missed.length > 0 && h('p', { class: 'quiet' }, icon('server', 20), h('span', {}, h('strong', {}, text.noWay(missed.join(', '))), ` ${text.noWayHint}`)),
-      ...live.map(m => !m.trusted ? h('div', { class: 'stream' }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name)))
+      ...live.map(m => !m.trusted ? h('div', { class: 'stream' }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name), linking(m) && h('span', { class: 'sub' }, text.linking)), linking(m) && h('span', { class: 'spin' }))
         : !m.streams ? h('div', { class: 'stream' }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name)), h('button', { type: 'button', class: 'plain', 'aria-label': text.noStream, onclick: () => toast(text.noStream) }, icon('server', 20))) : h('button', { type: 'button', class: 'stream', onclick: () => watch(place, m.id) }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name)), h('span', { class: 'main' }, text.watch))),
       // Not in voice at all: the bar below asks to join.
       !here && elsewhere && h('div', { class: 'voices' }, voice.slice(0, 4).map(v => face(v.name, v.key, 28)), h('span', { class: 'space' }, voice.length ? text.inVoice(voice.length) : text.noVoice), h('button', { type: 'button', class: 'plain', disabled: state !== 'in', onclick: () => joinVoice(place) }, icon('head', 20), text.joinVoice)),
@@ -901,6 +904,9 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     node.update = () => { head.update(); log.update(); };
     return node;
   };
+
+  /** Whether the connection with this one is still being made (and nothing else keeps their stream away). */
+  const linking = m => m.trusted === null && !m.between && !m.old && !m.missed;
 
   /** Beside someone reached over the relay. */
   const overServer = () => h('span', { class: 'relayed', title: text.relayed }, icon('server', 14), text.overServer);
@@ -1042,9 +1048,9 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     // Who wrote here, by the keys in the history: a room's member with no link yet has shown no key, and
     // the same name is no proof of being the same person.
     const wrote = [...new Set(app.history(place.conv, { limit: 500 }).map(m => m.author))].filter(key => key !== app.me);
-    const people = part('div', { class: 'scroll' }, () => app.members(place), members => [
+    const people = part('div', { class: 'scroll' }, () => persons(app.members(place)), members => [
       h('div', { class: 'member' }, h('div', { class: 'line' }, face(app.myName, app.me, 44), h('div', { class: 'titles' }, h('strong', {}, app.myName), h('div', { class: 'sub' }, text.thisIsYou)))),
-      ...members.map(m => h('div', { class: 'member' }, h('div', { class: 'line' }, h('span', { class: `who${m.away !== null ? ' away' : ''}` }, face(m.name, m.key, 44)), h('div', { class: 'titles' }, h('strong', {}, m.name), h('div', { class: 'sub' }, m.streaming ? text.live(m.name) : m.speaking ? text.speaking : m.away !== null ? text.away(m.away) : m.key || m.old ? text.online : text.connecting, m.relayed && overServer())),
+      ...members.map(m => h('div', { class: 'member' }, h('div', { class: 'line' }, h('span', { class: `who${m.away !== null ? ' away' : ''}` }, face(m.name, m.key, 44)), h('div', { class: 'titles' }, h('strong', {}, m.name), h('div', { class: 'sub' }, m.streaming ? text.live(m.name) : m.speaking ? text.speaking : m.away !== null ? text.away(m.away) : m.trusted !== null || m.old ? text.online : text.connecting, m.relayed && overServer())),
         m.key && m.trusted && m.key !== app.me && iconButton('chat', text.write(m.name), () => goPrivate(app.privateWith(m.key)))), warned(m, place))),
       members.some(m => m.relayed) && h('p', { class: 'quiet' }, text.relayed),
       !members.length && h('p', { class: 'quiet' }, text.nobody),
@@ -1207,7 +1213,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     pc = desktop(root, app, {
       text, settings, clock, day, placed, nameMax: NAME_MAX, titleMax: TITLE_MAX, build: text.build(VERSION, BUILD), at: () => at, holding: () => holding, flowing: () => flowing, update: () => update(),
       goRoom, goPrivate, goHome: () => go({ screen: 'home' }), goAdd: () => go({ screen: 'add' }), back, enter: enterRoom, make: (server, title, name) => enterRoom({ server, room: newCode(), title }, name),
-      invite, copy, toast, warnings, warned, overServer, remove: place => ask(text.removeSure(place.label), () => app.remove(place)),
+      invite, copy, toast, warnings, warned, linking, overServer, remove: place => ask(text.removeSure(place.label), () => app.remove(place)),
       chat, attachments, lastLine, saidIn, watch, joinVoice, leave, openVoice, talkButton,
       openQuality, setFull, streamHeard: () => streamSound && settings.streamLoud > 0,
       muteStream: () => { if (!settings.streamLoud) { settings.streamLoud = 100; streamSound = true; setSettings({}); } else streamSound = !streamSound; playStream(); update(); },
@@ -1359,6 +1365,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   };
   for (const type of ['resize', 'scroll']) globalThis.visualViewport?.addEventListener(type, fitScreen);
   if (globalThis.visualViewport) fitScreen();
+  // An iPhone that is turned says sizes on the way, and not always the last ones: looked at again.
+  upright.addEventListener('change', () => { for (const ms of [100, 400, 1000]) setTimeout(fitScreen, ms); }, { signal });
 
   navigator.serviceWorker?.ready.then(async on => {
     const mine = await subscription(on);

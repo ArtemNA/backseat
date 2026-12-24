@@ -10,6 +10,7 @@ import { here, isPhone } from './install.js';
 import { Links } from './links.js';
 import { sender } from './push.js';
 import { Room } from './room.js';
+import { Signed } from './signed.js';
 import { devicesRoom } from './signin.js';
 import { Voice } from './voice.js';
 import { Watch } from './watch.js';
@@ -36,7 +37,10 @@ class Place {
   why = null;
   /** Members whose key is proven: id to {key, name, trusted}. */
   known = new Map();
-  /** The members who had proven to be another device of ours, until they leave: the server keeps the place of one that is lost for a while. */
+  /**
+   * The members who are us, until they leave: other devices that had proven it, and this one before
+   * it was closed. The server keeps the place of one that is lost for a while.
+   */
   ours = new Set();
   /** Ids of members someone is in between with, and of those with a Backseat too old for us. */
   between = new Set();
@@ -50,6 +54,7 @@ class Place {
     this.voice = new Voice(this.room, this.links, id => this.known.get(id)?.trusted === true);
     this.chat = new RoomChat(engine, { profile, name: saved.name, room: saved.room, links: this.links, title: saved.title ?? saved.room, push, sender: sender(saved.server, this.room), shows: id => this.room.peers.get(id)?.name ?? null });
     this.room.addEventListener('peer', () => this.chat.relist());
+    this.signed = new Signed(this.room, this.chat);
   }
 
   get label() { return this.saved.title || this.saved.room; }
@@ -57,6 +62,9 @@ class Place {
 
   /** Whether a stream may come from `peer`: not over a relay that takes none. */
   streams(peer) { return this.links.limits(peer)?.stream ?? true; }
+
+  /** Whose member `id` is, as far as known: proven on the link, else signed; null: not known. For what is shown: only `known` lets in. */
+  keyOf(id) { return this.known.get(id)?.key ?? (this.between.has(id) ? null : this.signed.keys.get(id) ?? null); }
 
   /** For how many minutes the member `id` is away; null: here. */
   away(id) {
@@ -77,9 +85,24 @@ class Place {
  */
 export const heads = (members, me) => 1 + new Set(members.filter(m => !m.mine && (m.key || m.name !== me)).map(m => m.key ?? m.id)).size;
 
+/**
+ * `members` with each person once: of one's devices those with nothing going on are left out, but
+ * one. (The app's `doubles`.) They are away only when every device is.
+ */
+export const persons = members => {
+  const busy = m => m.streaming || m.speaking, wrong = m => m.trusted === false || m.between || m.old;
+  const rank = m => (busy(m) ? 4 : 0) + (m.trusted ? 2 : 0) + (m.away === null ? 1 : 0);
+  const best = new Map(), here = new Set();
+  for (const m of members) if (m.key) {
+    if (m.away === null) here.add(m.key);
+    if (!best.has(m.key) || rank(m) > rank(best.get(m.key))) best.set(m.key, m);
+  }
+  return members.filter(m => !m.key || best.get(m.key) === m || busy(m) || wrong(m)).map(m => here.has(m.key) ? { ...m, away: null } : m);
+};
+
 /** Events: `change` (anything shown), `message` {message, live}, `moved` (voice or watching went on on another device), `no-stream` (none comes over the relay), `relay-level` (`Links`), `not-kept`. */
 export class Backseat extends EventTarget {
-  #engine; #profile; #push; #without; #names; #others = new Map(); #meetings = new Map(); #devices; #busy = null; #away = null; #sound = true; #mic = true; #hold = false; #talks = false; #track = null;
+  #engine; #profile; #push; #without; #names; #others = new Map(); #meetings = new Map(); #devices; #ids; #busy = null; #away = null; #sound = true; #mic = true; #hold = false; #talks = false; #track = null;
 
   places = [];
   /** The room we are in voice in, and the stream we watch: {place, watch}; null: none. */
@@ -96,8 +119,9 @@ export class Backseat extends EventTarget {
   #fresh = new Set();
 
   /** What `start` read from the browser. */
-  constructor({ engine, profile, saved, push, without, names, unread }) {
+  constructor({ engine, profile, saved, push, without, names, unread, ids = {} }) {
     super();
+    this.#ids = ids;
     [this.#engine, this.#profile, this.#push, this.#without, this.#names] = [engine, profile, push, without, names];
     this.unread = unread;
     this.files = new Files({ store: filestore, sha: () => new engine.Sha(), carriers: () => this.#carriers() });
@@ -107,7 +131,7 @@ export class Backseat extends EventTarget {
   }
 
   static async start(engine, push) {
-    const [profile, saved = [], history, without = [], names = {}, unread = {}, damaged] = await Promise.all(['profile', 'saved', 'history', 'without', 'people', 'unread', 'damaged'].map(kept.get));
+    const [profile, saved = [], history, without = [], names = {}, unread = {}, damaged, ids] = await Promise.all(['profile', 'saved', 'history', 'without', 'people', 'unread', 'damaged', 'ids'].map(kept.get));
     if (history) {
       try { engine.load(history); } catch (error) {
         // Signing in again takes the PC's in its place (`keepProfile`).
@@ -117,7 +141,7 @@ export class Backseat extends EventTarget {
       // It did not open once only: it is good, and stays.
       if (damaged) await kept.set({ damaged: false });
     }
-    const app = new Backseat({ engine, profile, saved: saved.filter(r => /^wss?:\/\//.test(r.server) && URL.canParse(r.server)), push, without, names: { ...names }, unread: { ...unread } });
+    const app = new Backseat({ engine, profile, saved: saved.filter(r => /^wss?:\/\//.test(r.server) && URL.canParse(r.server)), push, without, names: { ...names }, unread: { ...unread }, ids });
     // Who wrote what is kept, for those no link was made with here.
     app.#names = { ...app.places[0]?.chat.authors(), ...app.#names };
     app.#devices = await devicesRoom(profile);
@@ -146,6 +170,7 @@ export class Backseat extends EventTarget {
     if (this.watching?.place === place) this.unwatch();
     if (this.unread[place.conv]) this.#count(place.conv, 0);
     this.places = this.places.filter(p => p !== place);
+    delete this.#ids[`${place.saved.server}|${place.saved.room}`];
     await this.#keepRooms();
     await place.stop();
     this.#meet();
@@ -162,6 +187,7 @@ export class Backseat extends EventTarget {
     room.addEventListener('welcome', ({ detail: { title, resumed } }) => {
       [place.state, place.why] = ['in', null];
       if (resumed) this.unwatchLost(place);
+      else this.#before(place);
       // The one who made the room named it.
       if (title && !saved.title) {
         saved.title = title;
@@ -192,6 +218,7 @@ export class Backseat extends EventTarget {
     voice.addEventListener('change', () => this.#changed());
     place.idle.set(this.#away);
     place.idle.addEventListener('change', () => this.#changed());
+    place.signed.addEventListener('change', () => this.#changed());
     chat.addEventListener('peer', e => {
       const { peer, key, name, trusted } = e.detail;
       place.known.set(peer, { key, name, trusted });
@@ -213,6 +240,18 @@ export class Backseat extends EventTarget {
     room.addEventListener('left', e => place.ours.delete(e.detail));
     links.addEventListener('closed', gone);
     return place;
+  }
+
+  /**
+   * The places this device had in the room before (closed by the phone, the page says no word) are
+   * ours while the server still lists them: nobody is there to sign.
+   */
+  #before(place) {
+    const { room, saved } = place, at = `${saved.server}|${saved.room}`;
+    const left = (this.#ids[at] ?? []).filter(id => room.peers.has(id) && this.#engine.sameName(room.peers.get(id).name, saved.name));
+    for (const id of left) place.ours.add(id);
+    this.#ids = { ...this.#ids, [at]: [...left, room.id] };
+    this.#keep(kept.set({ ids: this.#ids }));
   }
 
   /** What any chat says, a room's or our devices'. */
@@ -271,12 +310,12 @@ export class Backseat extends EventTarget {
   /** How a person is called: as they were known last, else the start of their key. */
   name(key) { return key === this.me ? this.myName : this.#names[key] ?? key.slice(0, KEY_SHOWN); }
 
-  /** Everyone else in a room, one for each: {id, key, name, trusted, streaming, speaking, between, old, relayed, streams, missed, away}. `away`: for how many minutes; `relayed`: over the relay; `streams`: a stream of theirs can come; `missed`: no connection, for the relay's traffic is used up. Our own other devices (`mine`) only when they do something. */
+  /** Everyone else in a room, one for each device (`persons`: for each person): {id, key, name, trusted, streaming, speaking, between, old, relayed, streams, missed, away}. `away`: for how many minutes; `relayed`: over the relay; `streams`: a stream of theirs can come; `missed`: no connection, for the relay's traffic is used up. Our own other devices (`mine`) only when they do something. */
   members(place) {
     const { links } = place, missed = new Set(links.missed);
     return [...place.room.peers.values()].map(p => {
-      const known = place.known.get(p.id);
-      return { id: p.id, key: known?.key ?? null, mine: known?.key === this.me || (!known?.key && place.ours.has(p.id)), name: p.name, trusted: known?.trusted ?? null, streaming: p.streaming, speaking: place.voice.members.has(p.id), between: place.between.has(p.id), old: place.old.has(p.id), relayed: links.limits(p.id) !== null, streams: place.streams(p.id), missed: missed.has(p.id), away: place.away(p.id) };
+      const known = place.known.get(p.id), key = place.keyOf(p.id);
+      return { id: p.id, key, mine: key === this.me || (!key && place.ours.has(p.id)), name: p.name, trusted: known?.trusted ?? null, streaming: p.streaming, speaking: place.voice.members.has(p.id), between: place.between.has(p.id), old: place.old.has(p.id), relayed: links.limits(p.id) !== null, streams: place.streams(p.id), missed: missed.has(p.id), away: place.away(p.id) };
     }).filter(m => !m.mine || m.streaming || m.speaking);
   }
 
@@ -287,7 +326,8 @@ export class Backseat extends EventTarget {
   people() {
     const all = new Map();
     for (const place of this.places) for (const m of this.members(place)) {
-      if (!m.key || m.key === this.me) continue;
+      // Who only signed is not let in: nothing to write to them by yet.
+      if (m.trusted === null || m.key === this.me) continue;
       const one = all.get(m.key) ?? { key: m.key, name: m.name, place, trusted: false, streaming: false, speaking: false, away: this.awayFor(m.key) };
       if (m.trusted && !one.trusted) [one.trusted, one.place] = [true, place];
       one.streaming ||= m.streaming;

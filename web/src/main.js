@@ -123,7 +123,7 @@ function askNew() {
 async function createProfile() {
   try {
     const engine = await loadEngine(), made = newProfile(engine);
-    await kept.set({ profile: { ...made, public: engine.publicKey(made.key, made.pq) }, onlyHere: true, saved: [], history: null, unread: {}, damaged: false });
+    await kept.set({ profile: { ...made, public: engine.publicKey(made.key, made.pq) }, onlyHere: true, saved: [], history: null, unread: {}, ids: {}, damaged: false });
   } catch (error) {
     console.warn('new profile:', error);
     return showApp(text.failed.kept);
