@@ -12,7 +12,8 @@ What is here:
   shows there (`crates/chat/src/handover.rs`).
 - `src/app.js`, `src/dom.js`, `rooms.css`: the screens: rooms and private chats, a room's chat with
   the stream over it, voice, members, search, settings. One at a time on a phone, side by side on a
-  tablet.
+  tablet. The stream is one element over all of them: in its room, in a small window over another
+  screen, or on the whole screen.
 - `src/backseat.js`: what they show and do, with no screen in it: every saved room, the chats, what is
   not read, voice in one room, one watched stream, and giving way to the person's other device.
 - `src/voice.js`, `src/watch.js`: who is in voice, and watching a stream (another format when the one
@@ -20,6 +21,7 @@ What is here:
 - `src/invite.js`: invites, as the app reads and makes them.
 - `src/room.js`: a place in a room on the signaling server, taken back after a break.
 - `src/links.js`: the one connection with each member, as `crates/media` makes it.
+- `src/loudness.js`: voice and the stream each as loud as set, on an iPhone too.
 - `src/idle.js`: who stepped away, and whether this person did.
 - `src/relay.js`: the server's relay (TURN) and who goes over it, by the rules of `crates/media/src/chat/relay.rs`.
 - `src/sdp.js`: what has to be rewritten between a browser's SDP and the app's.
