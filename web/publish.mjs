@@ -8,7 +8,7 @@ import { join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
-const SHIPPED = ['app.css', 'check-sw.js', 'check.css', 'check.html', 'icons', 'index.html', 'manifest.webmanifest', 'pkg', 'rooms.css', 'src', 'sw.js'];
+const SHIPPED = ['app.css', 'check-sw.js', 'check.css', 'check.html', 'desktop.css', 'icons', 'index.html', 'manifest.webmanifest', 'pkg', 'rooms.css', 'src', 'sw.js'];
 
 const [to] = process.argv.slice(2);
 if (!to || !existsSync(join(to, '.nojekyll'))) throw new Error('to which folder? (it has a .nojekyll)');
