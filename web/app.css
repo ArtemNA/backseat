@@ -1,0 +1,46 @@
+/* The app's "dusk" palette (crates/app-gpui/src/theme.rs). */
+:root {
+  color-scheme: dark;
+  --main: #22232f;
+  --text: #d9dbe6;
+  --muted: #9c9eb3;
+  --bright: #f3f4fa;
+  --accent: #7b6cf0;
+  --accent-hover: #8b7cf6;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: max(24px, env(safe-area-inset-top)) 24px max(24px, env(safe-area-inset-bottom));
+  background: var(--main);
+  color: var(--text);
+  font: 17px/1.5 system-ui, sans-serif;
+}
+
+main { width: 100%; max-width: 360px; text-align: center; }
+h1 { margin: 16px 0 4px; color: var(--bright); font-size: 28px; line-height: 1.2; }
+p { margin: 0 0 24px; }
+.quiet { color: var(--muted); font-size: 15px; }
+
+button {
+  width: 100%;
+  min-height: 52px;
+  margin-bottom: 16px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--accent);
+  color: #fff;
+  font: 600 17px system-ui, sans-serif;
+  cursor: pointer;
+}
+button:hover { background: var(--accent-hover); }
+button:focus-visible { outline: 3px solid var(--bright); outline-offset: 2px; }
+button[hidden] { display: none; }
+
+ol { margin: 0; padding-left: 24px; text-align: left; }
+li { margin-bottom: 12px; padding-left: 4px; }

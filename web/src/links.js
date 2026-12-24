@@ -1,0 +1,211 @@
+// The one connection with each member (crates/media/src/chat.rs and link.rs), a browser's side:
+// voice, a stream's picture and sound, and the chat's and files' data channels. This side never
+// sends a stream. What the chat's frames say is not looked at here.
+
+import { binding, fromApp, toApp } from './sdp.js';
+
+const VERSION = '2';
+const KEEPALIVE = 'ka';
+const KEEPALIVE_MS = 2000;
+const DEAD_MS = 6000;
+const OPEN_MS = 20000;
+
+/** The m-lines, in the app's order. */
+const TRACKS = ['voice', 'video', 'sound'];
+
+/**
+ * Events (`detail` has the member's `peer` id): `track` {peer, what, track} (`what`: 'voice',
+ * 'video' or 'sound'), `open` {peer} and `closed` {peer} of the chat channel, `text` {peer, text}
+ * and `data` {peer, data} from the chat's and files' channels.
+ */
+export class Links extends EventTarget {
+  #room; #config; #codecs; #links = new Map(); #known = new Set(); #mic = null; #timer;
+
+  constructor(room, { iceServers = [], codecs } = {}) {
+    super();
+    this.#room = room;
+    this.#config = { iceServers, bundlePolicy: 'max-bundle' };
+    this.#codecs = codecs;
+    room.addEventListener('welcome', e => e.detail.peers.forEach(p => this.#greet(p.id)));
+    room.addEventListener('peer', e => this.#greet(e.detail.id));
+    room.addEventListener('left', e => { this.#known.delete(e.detail); this.#close(e.detail); });
+    room.addEventListener('signal', e => {
+      const { from, kind, payload } = e.detail;
+      if (kind.startsWith('m/')) this.#take(from, kind.slice(2), payload);
+    });
+    this.#timer = setInterval(() => this.#tick(), 1000);
+  }
+
+  /** The microphone's track, sent to everyone from now on; null: none. */
+  setMic(track) {
+    this.#mic = track;
+    for (const link of this.#links.values()) link.voice?.replaceTrack(track);
+  }
+
+  /** A chat frame to `peer`; false when its channel is not open. */
+  sendText(peer, text) {
+    const chat = this.#links.get(peer)?.chat;
+    if (chat?.readyState !== 'open') return false;
+    chat.send(text);
+    return true;
+  }
+
+  /** What a chat proof on the link with `peer` is tied to; null with no link up. */
+  binding(peer) {
+    const pc = this.#links.get(peer)?.pc;
+    return pc?.localDescription && pc.remoteDescription ? binding(pc.localDescription.sdp, pc.remoteDescription.sdp) : null;
+  }
+
+  stats(peer) {
+    return this.#links.get(peer)?.pc.getStats() ?? null;
+  }
+
+  stop() {
+    clearInterval(this.#timer);
+    for (const peer of [...this.#links.keys()]) {
+      this.#say(peer, 'bye');
+      this.#close(peer);
+    }
+  }
+
+  #emit(type, detail) {
+    this.dispatchEvent(new CustomEvent(type, { detail }));
+  }
+
+  #say(peer, kind, payload) {
+    this.#room.signal(peer, `m/${kind}`, payload);
+  }
+
+  #greet(peer) {
+    if (!this.#known.has(peer)) this.#say(peer, 'v', VERSION);
+  }
+
+  #take(peer, kind, payload) {
+    if (kind === 'v' && !(parseInt(payload, 10) >= 2)) return;
+    if (!this.#known.has(peer)) {
+      this.#known.add(peer);
+      this.#say(peer, 'v', VERSION);
+      this.#say(peer, 'hi');
+    }
+    const link = this.#links.get(peer);
+    if (kind === 'hi') {
+      if (!link) this.#make(peer);
+      else if (payload === 'join') { this.#close(peer); this.#make(peer); }
+      else if (payload === 'again' && link.offers) this.#remake(peer);
+    } else if (kind === 'bye') {
+      this.#close(peer);
+    } else if (kind === 'offer' || kind === 'answer') {
+      const to = link ?? this.#make(peer);
+      this.#step(peer, to, () => this.#describe(peer, to, kind, payload));
+    } else if (kind === 'ice' && link) {
+      const space = payload.indexOf(' ');
+      const candidate = { sdpMLineIndex: Number(payload.slice(0, space)), candidate: payload.slice(space + 1) };
+      // One that does not parse or is of a kind not known here costs only itself.
+      this.#step(peer, link, () => link.pc.addIceCandidate(candidate).catch(() => {}));
+    }
+  }
+
+  /** Runs `step` after the link's earlier ones (candidates wait for the description). */
+  #step(peer, link, step) {
+    link.steps = link.steps.then(() => this.#links.get(peer) === link ? step() : undefined).catch(error => {
+      console.warn(`link with ${peer}:`, error);
+      if (this.#links.get(peer) === link) this.#close(peer);
+    });
+  }
+
+  /** A new link; the lower id offers. */
+  #make(peer) {
+    const pc = new RTCPeerConnection(this.#config);
+    const link = { pc, offers: this.#room.id < peer, made: Date.now(), heard: 0, steps: Promise.resolve(), chat: null, files: null, voice: null };
+    this.#links.set(peer, link);
+    pc.onicecandidate = e => {
+      if (e.candidate?.candidate) this.#say(peer, 'ice', `${e.candidate.sdpMLineIndex} ${e.candidate.candidate}`);
+    };
+    pc.ondatachannel = e => this.#channel(peer, link, e.channel);
+    pc.ontrack = e => {
+      const what = TRACKS[pc.getTransceivers().indexOf(e.transceiver)];
+      if (what) this.#emit('track', { peer, what, track: e.track });
+    };
+    if (link.offers) this.#step(peer, link, () => this.#offer(peer, link));
+    return link;
+  }
+
+  async #offer(peer, link) {
+    const { pc } = link;
+    link.voice = pc.addTransceiver('audio', { direction: 'sendrecv' }).sender;
+    await link.voice.replaceTrack(this.#mic);
+    // The app answers only what it could send both ways.
+    pc.addTransceiver('video', { direction: 'sendrecv' });
+    pc.addTransceiver('audio', { direction: 'sendrecv' });
+    this.#channel(peer, link, pc.createDataChannel('chat'));
+    this.#channel(peer, link, pc.createDataChannel('files'));
+    const { sdp } = await pc.createOffer();
+    await pc.setLocalDescription({ type: 'offer', sdp: toApp(sdp, this.#codecs) });
+    this.#say(peer, 'offer', pc.localDescription.sdp);
+  }
+
+  async #describe(peer, link, type, sdp) {
+    const { pc } = link;
+    await pc.setRemoteDescription({ type, sdp: fromApp(sdp) });
+    if (type === 'answer') return;
+    const [voice] = pc.getTransceivers();
+    voice.direction = 'sendrecv';
+    link.voice = voice.sender;
+    await link.voice.replaceTrack(this.#mic);
+    await pc.setLocalDescription(await pc.createAnswer());
+    this.#say(peer, 'answer', pc.localDescription.sdp);
+  }
+
+  #channel(peer, link, channel) {
+    if (channel.label === 'files') {
+      link.files = channel;
+      channel.binaryType = 'arraybuffer';
+      channel.onmessage = e => this.#emit('data', { peer, data: e.data });
+    } else if (channel.label === 'chat') {
+      link.chat = channel;
+      const open = () => {
+        link.heard = Date.now();
+        this.#emit('open', { peer });
+      };
+      channel.onmessage = e => {
+        link.heard = Date.now();
+        if (e.data !== KEEPALIVE) this.#emit('text', { peer, text: e.data });
+      };
+      if (channel.readyState === 'open') open();
+      else channel.onopen = open;
+    }
+  }
+
+  #tick() {
+    const now = Date.now();
+    for (const [peer, link] of this.#links) {
+      if (link.chat?.readyState === 'open' && now - (link.said ?? 0) >= KEEPALIVE_MS) {
+        link.said = now;
+        link.chat.send(KEEPALIVE);
+      }
+      const dead = link.heard ? now - link.heard >= DEAD_MS : now - link.made >= OPEN_MS;
+      if (!dead) continue;
+      if (link.offers) this.#remake(peer);
+      else {
+        // The offering side makes it anew. Asked again in as long, if nothing comes.
+        link.made = now;
+        link.heard = 0;
+        this.#say(peer, 'hi', 'again');
+      }
+    }
+  }
+
+  #remake(peer) {
+    this.#close(peer);
+    this.#say(peer, 'hi', 'join');
+    this.#make(peer);
+  }
+
+  #close(peer) {
+    const link = this.#links.get(peer);
+    if (!link) return;
+    this.#links.delete(peer);
+    link.pc.close();
+    if (link.chat) this.#emit('closed', { peer });
+  }
+}

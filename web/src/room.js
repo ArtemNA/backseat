@@ -1,0 +1,89 @@
+// A place in a room on the signaling server (crates/protocol): joins, says it is alive, and
+// takes the same place back when the connection breaks.
+
+const ALIVE_MS = 1000;
+const RETRY_MS = [500, 1000, 2000, 5000, 10000];
+
+/**
+ * Events (`detail`): `welcome` {id, peers, title, resumed}, `peer` (joined or changed),
+ * `left` (an id), `signal` {from, kind, payload}, `error` (text), `down` (ms until the next try).
+ */
+export class Room extends EventTarget {
+  #url; #join; #ws; #alive; #retry; #resume = null; #tries = 0; #closed = false;
+
+  /** This member's id; null before the first `welcome`. */
+  id = null;
+  /** Everyone else here: id to {id, name, streaming}. */
+  peers = new Map();
+
+  constructor(url, { room, name, title }) {
+    super();
+    this.#url = url;
+    this.#join = { type: 'join', room, name, ...(title ? { title } : {}) };
+    this.#connect();
+  }
+
+  /** Sends to the server; false when there is no connection now. */
+  send(message) {
+    if (this.#ws?.readyState !== WebSocket.OPEN) return false;
+    this.#ws.send(JSON.stringify(message));
+    return true;
+  }
+
+  signal(to, kind, payload = '') {
+    return this.send({ type: 'signal', to, kind, payload });
+  }
+
+  /** Leaves for good: the others are told at once. */
+  leave() {
+    this.#closed = true;
+    clearTimeout(this.#retry);
+    this.send({ type: 'leave' });
+    this.#ws?.close();
+  }
+
+  #emit(type, detail) {
+    this.dispatchEvent(new CustomEvent(type, { detail }));
+  }
+
+  #connect() {
+    const ws = this.#ws = new WebSocket(this.#url);
+    ws.onopen = () => {
+      this.send(this.#resume ? { ...this.#join, resume: this.#resume } : this.#join);
+      this.#alive = setInterval(() => this.send({ type: 'alive' }), ALIVE_MS);
+    };
+    ws.onmessage = event => this.#take(event.data);
+    ws.onclose = () => {
+      clearInterval(this.#alive);
+      if (this.#closed) return;
+      const wait = RETRY_MS[Math.min(this.#tries++, RETRY_MS.length - 1)];
+      this.#emit('down', wait);
+      this.#retry = setTimeout(() => this.#connect(), wait);
+    };
+  }
+
+  #take(text) {
+    let m;
+    try { m = JSON.parse(text); } catch { return; }
+    if (m.type === 'welcome') {
+      const resumed = m.id === this.id;
+      const gone = [...this.peers.keys()].filter(id => !resumed || !m.peers.some(p => p.id === id));
+      this.id = m.id;
+      this.#tries = 0;
+      this.#resume = m.token ? { id: m.id, token: m.token } : null;
+      this.peers = new Map(m.peers.filter(p => p.id !== m.id).map(p => [p.id, p]));
+      for (const id of gone) this.#emit('left', id);
+      this.#emit('welcome', { id: m.id, peers: [...this.peers.values()], title: m.title ?? null, resumed });
+    } else if (m.type === 'peer_joined' || m.type === 'peer_updated') {
+      this.peers.set(m.peer.id, m.peer);
+      this.#emit('peer', m.peer);
+    } else if (m.type === 'peer_left') {
+      this.peers.delete(m.id);
+      this.#emit('left', m.id);
+    } else if (m.type === 'signal') {
+      this.#emit('signal', { from: m.from, kind: m.kind, payload: m.payload });
+    } else if (m.type === 'error') {
+      this.#emit('error', m.message);
+    }
+  }
+}
