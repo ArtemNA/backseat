@@ -41,7 +41,7 @@ class Place {
     this.saved = saved;
     this.room = new Room(saved.server, { room: saved.room, name: saved.name, title: saved.title });
     this.links = new Links(this.room, { iceServers: ICE, without });
-    this.voice = new Voice(this.room, this.links);
+    this.voice = new Voice(this.room, this.links, id => this.known.get(id)?.trusted === true);
     this.chat = new RoomChat(engine, { profile, name: saved.name, room: saved.room, links: this.links, title: saved.title ?? saved.room, push, sender: sender(saved.server, this.room), shows: id => this.room.peers.get(id)?.name ?? null });
     this.room.addEventListener('peer', () => this.chat.relist());
   }
@@ -148,12 +148,14 @@ export class Backseat extends EventTarget {
     chat.addEventListener('peer', e => {
       const { peer, key, name, trusted } = e.detail;
       place.known.set(peer, { key, name, trusted });
+      voice.relet();
       if (trusted && key !== this.me) this.#names[key] = chat.personName(name, key);
       this.#changed();
     });
     for (const [type, ids] of [['in-between', place.between], ['too-old', place.old]]) chat.addEventListener(type, e => { ids.add(e.detail.peer); this.#changed(); });
     chat.addEventListener('gone', e => {
       for (const ids of [place.known, place.between, place.old]) ids.delete(e.detail.peer);
+      voice.relet();
       this.#changed();
     });
     return place;

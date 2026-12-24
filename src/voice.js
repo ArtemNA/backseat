@@ -5,13 +5,15 @@ const JOIN = 'join';
 
 /** `change`: someone came, left, or turned a microphone or the sound off or on. */
 export class Voice extends EventTarget {
-  #room; #links; #mic = null; #with = new Set(); #told = new Set(); #state = '0 0';
+  #room; #links; #mic = null; #with = new Set(); #told = new Set(); #lets; #state = '0 0';
 
   /** The others in voice: id to {mic, sound}, false when it is off. */
   members = new Map();
 
-  constructor(room, links) {
+  /** `lets(peer)`: whether a member is let in (`RoomChat`): the others hear nothing of us, nor we of them. */
+  constructor(room, links, lets = () => true) {
     super();
+    this.#lets = lets;
     this.#room = room;
     this.#links = links;
     room.addEventListener('signal', e => {
@@ -29,7 +31,10 @@ export class Voice extends EventTarget {
   get on() { return this.#mic !== null; }
 
   /** Those whose sound is to be played. */
-  get heard() { return [...this.#with]; }
+  get heard() { return [...this.#with].filter(this.#lets); }
+
+  /** Someone is let in, or no more. */
+  relet() { this.#links.setMic(this.#mic, this.heard); }
 
   /** Joins with the microphone's track. */
   join(mic) {
@@ -42,7 +47,7 @@ export class Voice extends EventTarget {
   /** Another track in the microphone's place. */
   setMic(mic) {
     this.#mic = mic;
-    this.#links.setMic(mic, this.#with);
+    this.#links.setMic(mic, this.heard);
   }
 
   leave() {
@@ -95,7 +100,7 @@ export class Voice extends EventTarget {
     // Kept first: their next "hi" is not answered again. The answer goes before our "via".
     this.#with.add(peer);
     if (answer) this.#hi(peer);
-    this.#links.setMic(this.#mic, this.#with);
+    this.#links.setMic(this.#mic, this.heard);
     this.#via(peer);
   }
 
@@ -105,7 +110,7 @@ export class Voice extends EventTarget {
   }
 
   #gone(peer) {
-    if (this.#with.delete(peer)) this.#links.setMic(this.#mic, this.#with);
+    if (this.#with.delete(peer)) this.#links.setMic(this.#mic, this.heard);
     if (this.members.delete(peer)) this.#changed();
   }
 
