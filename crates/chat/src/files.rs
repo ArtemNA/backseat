@@ -175,7 +175,7 @@ pub struct Files {
 /// `BUSY` and asks again a little later (`files_retry`).
 const MAX_UPS_PER_PEER: usize = 16;
 const MAX_UPS: usize = 64;
-const BUSY: &str = "too many at once";
+pub(crate) const BUSY: &str = "too many at once";
 /// How long a download told `BUSY` waits before asking again.
 const BUSY_WAIT: Duration = Duration::from_secs(3);
 

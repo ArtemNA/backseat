@@ -174,7 +174,7 @@ fn start(s: &Arc<Session>, name: &str) -> bool {
     let direct = s.direct;
     let session = Arc::downgrade(s);
     let engine = Arc::new_cyclic(|weak: &Weak<Engine>| {
-        let weak = weak.clone();
+        let (weak, admits) = (weak.clone(), weak.clone());
         Engine::new(
         id.clone(),
         name,
@@ -218,15 +218,20 @@ fn start(s: &Arc<Session>, name: &str) -> bool {
                         let other = if unlisted { Some("?".to_string()) } else { shown.filter(|n| chat::files::name_key(n) != chat::files::name_key(name)) };
                         if *trusted && other.is_none() {
                             match &on {
-                                Some(on) => l.proven_on(*peer, on),
+                                Some(on) => {
+                                    l.proven_on(*peer, on);
+                                    if let Some(e) = admits.upgrade() {
+                                        e.admit(*peer, key, name);
+                                    }
+                                }
                                 None => eprintln!("chat: {peer} proved itself off its link; nothing goes"),
                             }
                         } else {
                             // Another key than the ones known for that name here, or another
-                            // name: its media waits for the user's
+                            // name: its chat, files and media wait for the user's
                             // "Trust" (`trust_held`).
                             if let Some(n) = &other {
-                                eprintln!("chat: {peer} proved itself as another name than the room shows ({}); its media waits for the user", crate::api::loggable(n));
+                                eprintln!("chat: {peer} proved itself as another name than the room shows ({}); its chat, files and media wait for the user", crate::api::loggable(n));
                             }
                             let mut st = state().lock().unwrap();
                             st.held.retain(|h| !(h.room == ev_room && h.peer == *peer));
@@ -252,6 +257,8 @@ fn start(s: &Arc<Session>, name: &str) -> bool {
     let wl = Arc::downgrade(&links);
     engine.set_binding(move |peer| wl.upgrade().and_then(|l| l.binding(peer)));
     links.require_proof();
+    // Chat and files too go only to those let in above, or by the user (`trust_held`).
+    engine.admit_by_app();
     let w = Arc::downgrade(&engine);
     links.on_link(move |peer, open| {
         if let Some(e) = w.upgrade() {
@@ -385,8 +392,8 @@ struct Held {
     session: Weak<Session>,
 }
 
-/// Members whose key is not the one known for their name: (room, key, name). Their voice and
-/// stream wait for `trust_held`.
+/// Members whose key is not the one known for their name: (room, key, name). Their chat, files,
+/// voice and stream wait for `trust_held`.
 pub fn held_keys() -> Vec<HeldKey> {
     state().lock().unwrap().held.iter().map(|h| HeldKey { room: h.room.clone(), peer: h.peer, key: h.key.clone(), name: h.name.clone(), shown: h.shown.clone() }).collect()
 }
@@ -402,7 +409,7 @@ pub struct HeldKey {
 }
 
 /// The user trusts the new key of the member held in `room` with `key`: kept for its name, its
-/// media goes. Off the UI's thread (it writes the store).
+/// chat, files and media go. Off the UI's thread (it writes the store).
 pub fn trust_held(room: &str, peer: u64, key: &str) {
     let h = {
         let mut st = state().lock().unwrap();
@@ -416,6 +423,7 @@ pub fn trust_held(room: &str, peer: u64, key: &str) {
         if h.shown.is_none() {
             e.trust(&h.name, &h.key);
         }
+        e.admit(h.peer, &h.key, &h.name);
     }
     if let Some(l) = h.links.upgrade() {
         if let Some(on) = &h.on {
