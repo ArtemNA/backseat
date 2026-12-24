@@ -1,7 +1,7 @@
 # Backseat in a browser (in the making)
 
-The start of a phone version: voice, chat and watching, installed from a link. It is in no
-release.
+The start of a phone version: voice, chat and watching, installed from a link. In beta, with the
+app 0.6.0-beta.2 and later.
 
 What is here:
 
