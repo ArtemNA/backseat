@@ -317,6 +317,8 @@ impl Shell {
     pub fn open_join(&mut self, cx: &mut Context<Self>) {
         self.join.open = true;
         self.join.start = true;
+        // Left by the join before (by code, by a link, direct): the form showed that page again.
+        self.join.mode = Mode::Create;
         self.join.invited = false;
         self.join.error = None;
         cx.notify();

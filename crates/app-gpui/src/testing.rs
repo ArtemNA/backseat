@@ -396,9 +396,41 @@ pub fn test_settings_again(window: &mut Window, cx: &mut Context<Shell>) {
     .detach();
 }
 
+/// STREAMER_APP_TEST_TRAY_CLOSE: 4 s after the start the main window goes to the tray and the
+/// settings, open since before, close there. Then logs how many times the 1 s loop ran in 3.5 s.
+pub fn test_tray_close(window: &mut Window, cx: &mut Context<Shell>) {
+    if std::env::var_os("STREAMER_APP_TEST_TRAY_CLOSE").is_none() {
+        return;
+    }
+    cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
+        let ex = cx.background_executor().clone();
+        ex.timer(Duration::from_secs(4)).await;
+        // With the main window itself, not `update_in` (it may go to another).
+        let _ = cx.update(|w, cx| {
+            this.update(cx, |s, cx| {
+                s.open_settings(crate::dialogs::SetTab::General, w, cx);
+                cx.notify();
+            })
+        });
+        ex.timer(Duration::from_millis(400)).await;
+        crate::hide_main_window();
+        ex.timer(Duration::from_millis(1500)).await;
+        let _ = this.update(cx, |s, cx| {
+            s.close_dialog(cx);
+            cx.notify();
+        });
+        ex.timer(Duration::from_millis(1500)).await;
+        let before = this.update(cx, |s, _| s.ticks).unwrap_or(0);
+        ex.timer(Duration::from_millis(3500)).await;
+        let after = this.update(cx, |s, _| s.ticks).unwrap_or(0);
+        eprintln!("test: tray close: the 1 s loop ran {} times in 3.5 s", after - before);
+    })
+    .detach();
+}
+
 /// STREAMER_APP_TEST_ENTRY="sec|action|arg;;...": at that second after the start "open" (a saved
 /// room's code, as its click in the rail), "remove" (from its menu), "link" (an invite link
-/// clicked), "direct" (the card's way without a server), "back" (the form's). Logs each change
+/// clicked), "direct" (the card's way without a server), "back" (the form's), "plus" (the rail's). Logs each change
 /// of "test: entry: current .. connected .. card .. rail [..] page ..".
 pub fn test_entry(window: &mut Window, cx: &mut Context<Shell>) {
     let Ok(script) = std::env::var("STREAMER_APP_TEST_ENTRY") else { return };
@@ -427,6 +459,7 @@ pub fn test_entry(window: &mut Window, cx: &mut Context<Shell>) {
                             s.set_mode(Mode::Direct, cx);
                         }
                         ("back", _) => s.join_back(cx),
+                        ("plus", _) => s.open_join(cx),
                         _ => eprintln!("test: entry cannot {action} {arg}"),
                     }
                 });

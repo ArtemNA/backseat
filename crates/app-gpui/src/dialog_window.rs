@@ -164,6 +164,15 @@ impl Shell {
         cx.defer(move |cx| {
             if let Some(old) = old {
                 let _ = old.handle.update(cx, |_, window, _| window.remove_window());
+                // GPUI counts us to the window that drew us last. When that was this one (the
+                // main window is in the tray, not drawn), we are now in none: every `update_in`
+                // failed and the app's loops (rooms, voice, the local API) ended for good.
+                // `defer_in` counts us to the main window again.
+                // STREAMER_DEBUG_CLOSED_WINDOW_KEPT: not done, as before (the spoiled variant).
+                let main = me.upgrade().and_then(|s| s.read(cx).main_win).filter(|_| std::env::var_os("STREAMER_DEBUG_CLOSED_WINDOW_KEPT").is_none());
+                if let Some(main) = main {
+                    let _ = main.update(cx, |_, window, cx| me.update(cx, |_, cx| cx.defer_in(window, |_, _, _| {})));
+                }
             }
             // As it is now (closed or changed meanwhile: that one, or none).
             let want = me.upgrade().and_then(|s| s.read(cx).window_wants());
