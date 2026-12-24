@@ -1,0 +1,111 @@
+# Builds everything on Windows and runs the unit tests, on every push to a working branch.
+# Only a check: it makes no tag, release, installer or artifact, asks for no secret and calls
+# no other workflow, so neither the app's updates nor the SourceForge mirror can see it. Its
+# token can only read the code. A branch is checked when it has this file.
+name: check
+
+on:
+  push:
+    # With a branch filter alone, a pushed tag starts nothing.
+    branches-ignore: [main]
+    paths-ignore: ['**.md', '.github/readme/**', 'LICENSE']
+
+permissions:
+  contents: read
+
+# A newer push to the same branch stops the older run; other branches run on their own.
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The same as in release.yml and gstreamer-cache.yml.
+  GST_VERSION: 1.28.9
+  GST_SHA256: ce4008705e8c6fe92803535b82fb3d6551e183f438e6ef26682ac4d0aca61076
+  GST_DIR: C:\gstreamer\1.0\msvc_x86_64
+  CARGO_TERM_COLOR: always
+  # No symbols: nobody debugs these files, and the cache stays small.
+  CARGO_PROFILE_RELEASE_DEBUG: 'false'
+
+jobs:
+  # Not "windows": the cargo cache's key has the job's name, and release.yml must never
+  # restore a cache made here.
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Restored only: gstreamer-cache.yml keeps it on main, for the releases too, and each
+      # branch saving its own 540 MB would push that one out.
+      - name: Restore the GStreamer installer
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\gst-download
+          key: gstreamer-msvc-x86_64-${{ env.GST_VERSION }}
+
+      - name: Install GStreamer
+        run: |
+          $exe = "C:\gst-download\gstreamer-1.0-msvc-x86_64-$env:GST_VERSION.exe"
+          if (-not (Test-Path $exe)) {
+            New-Item -ItemType Directory C:\gst-download -Force | Out-Null
+            $url = "https://gstreamer.freedesktop.org/data/pkg/windows/$env:GST_VERSION/msvc/gstreamer-1.0-msvc-x86_64-$env:GST_VERSION.exe"
+            # As in release.yml: the server sometimes drops this download midway.
+            for ($try = 1; $try -le 8; $try++) {
+              curl.exe -fsSL --retry 3 --retry-all-errors -C - -o $exe $url
+              if (-not $LASTEXITCODE) { break }
+              Start-Sleep -Seconds 5
+            }
+            if ($LASTEXITCODE) { throw "download failed: $url" }
+          }
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:GST_SHA256) { throw "GStreamer installer hash $hash, expected $env:GST_SHA256" }
+          $p = Start-Process $exe -Wait -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', '/TASKS=""', "/DIR=`"$env:GST_DIR`"", '/LOG="C:\gst-install.log"'
+          if ($p.ExitCode) { Get-Content C:\gst-install.log -Tail 50; throw "GStreamer setup exit code $($p.ExitCode)" }
+          "GSTREAMER_1_0_ROOT_MSVC_X86_64=$env:GST_DIR\" >> $env:GITHUB_ENV
+          "PKG_CONFIG_PATH=$env:GST_DIR\lib\pkgconfig" >> $env:GITHUB_ENV
+          "$env:GST_DIR\bin" >> $env:GITHUB_PATH
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      # The programs themselves: a test build leaves out what is under cfg(not(test)).
+      - name: Build
+        run: cargo build --release --locked --workspace --bins
+
+      - name: Build the tests
+        run: cargo test --release --locked --workspace --no-run
+
+      # One at a time: two noise models in one process crash. Silent, and no Wi-Fi mode asked.
+      # Not run: the tests marked #[ignore] (the log names them), and opens_a_wss_server,
+      # which needs a server's address and passes without doing anything.
+      - name: Unit tests
+        id: tests
+        env:
+          STREAMER_DEBUG_SILENT_PLAYBACK: '1'
+          STREAMER_NO_WIFI_STREAMING_MODE: '1'
+        run: cargo test --release --locked --workspace --no-fail-fast -- --test-threads=1
+
+      # These pass without doing anything unless they are given a server: ours, on this machine.
+      - name: Room and voice tests against a local server
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        timeout-minutes: 10
+        env:
+          STREAMER_DEBUG_SILENT_PLAYBACK: '1'
+          STREAMER_NO_WIFI_STREAMING_MODE: '1'
+          STREAMER_TEST_SERVER: ws://127.0.0.1:9123/ws
+          STREAMER_APP_TEST_VOICE: '440'
+        run: |
+          $server = Start-Process target\release\server.exe '127.0.0.1:9123' -PassThru -NoNewWindow
+          for ($i = 0; $i -lt 50 -and -not (Test-NetConnection 127.0.0.1 -Port 9123 -InformationLevel Quiet -WarningAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 200 }
+          # The whole workspace, filtered: -p alone picks other features and builds all again.
+          cargo test --release --locked --workspace --lib -- --test-threads=1 switch_tests:: voice_room_tests::
+          $code = $LASTEXITCODE
+          Stop-Process -Id $server.Id
+          exit $code
