@@ -775,11 +775,11 @@ impl Puncher {
 
     /// `punch`, but when one with `peer` for `slot` is running already (for a connection
     /// before this one) it waits for that to end (40 s at most) and punches then, while
-    /// `still()` (this connection is still the one). None: no hole, or not wanted any more.
-    pub fn punch_waiting(&self, peer: PeerId, slot: &str, still: impl Fn() -> bool) -> Option<Pinned> {
+    /// `still()` (this connection is still the one). None: not wanted any more.
+    pub fn punch_waiting(&self, peer: PeerId, slot: &str, still: impl Fn() -> bool) -> Option<Punched> {
         loop {
-            match self.punch(peer, slot) {
-                Ok(hole) => return hole,
+            match self.punch_told(peer, slot) {
+                Ok(got) => return Some(got),
                 Err(Busy) => {
                     let t = Instant::now();
                     while self.busy(peer, slot) && t.elapsed() < Duration::from_secs(40) {

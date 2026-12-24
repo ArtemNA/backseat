@@ -6,8 +6,12 @@
 //! Each side tells the other with "m/relay" ("1": our next link goes over the relay, "0": not);
 //! versions before it drop that message.
 //!
-//! The way back (`DirectFirst`): after `Rules::retry_secs` on the relay a second, direct link is
-//! made beside it (the trial). The relay's link carries everything meanwhile. Once the trial is up
+//! Each side also says that it can look for a direct way beside the relay ("m/x-can", with "punch"
+//! when it can punch holes). With a member that cannot (0.6.0-beta.1), a pair on the relay stays
+//! there until its link is made anew, so the punching before that goes on longer (`relay_due`).
+//!
+//! The way back (`DirectFirst`), for as long as the pair is on the relay: a second, direct link is
+//! made beside it (the trial), a few times soon (QUICK) and then every `Rules::retry_secs`. The relay's link carries everything meanwhile. Once the trial is up
 //! and has stayed up for SETTLE both sides take it, and the relay's link goes when the media has
 //! moved. Its messages: "m/x-try" (the offering side starts: punch now), "m/x-offer",
 //! "m/x-answer", "m/x-ice", "m/x-end" (given up); GO on the trial's own chat channel (take it).
@@ -18,6 +22,13 @@ use protocol::relay::{Allow, Level, Login, Order, Rules};
 
 /// How long a trial stays up before it is taken.
 const SETTLE: Duration = Duration::from_secs(10);
+/// The waits before the first trials of a pair that can punch: on the relay since the one punch that
+/// failed, its way is often free again in seconds. Each is past the puncher's own pause.
+const QUICK: [Duration; 4] = [Duration::from_secs(3), Duration::from_secs(15), Duration::from_secs(30), Duration::from_secs(60)];
+/// How long without a link before the relay is due with a member that cannot look for a direct way
+/// beside it; of a pair that had a punched hole: two punches at least.
+const DUE: Duration = Duration::from_secs(20);
+const DUE_HOLE: Duration = Duration::from_secs(40);
 /// How long a trial has to open.
 const TRIAL_OPEN_WITHIN: Duration = Duration::from_secs(20);
 /// The answering side lets go of a trial that was not taken by then.
@@ -49,6 +60,8 @@ pub(super) struct Relay {
     /// Members the relay did not work with lately (`TurnFirst` tries them directly then).
     no_use: HashMap<PeerId, Instant>,
     back: HashMap<PeerId, Back>,
+    /// Members that can look for a direct way beside the relay; true: and punch holes ("m/x-can").
+    can: HashMap<PeerId, bool>,
     /// Members neither a direct try nor a hole got through to while the relay was off for want of
     /// traffic (`ChatLinks::relay_missed`).
     missed: std::collections::HashSet<PeerId>,
@@ -63,17 +76,31 @@ struct Back {
     /// When that is; None: not on the relay now.
     due: Option<Instant>,
     trying: bool,
+    /// The quick tries (QUICK) done since the pair left a direct connection.
+    quick: usize,
     /// When the pair last came back to a direct connection.
     returned: Option<Instant>,
 }
 
 impl Back {
     /// A direct connection found beside the relay broke: the next wait. One that held for
-    /// `retry_max_secs` starts over.
+    /// `retry_secs` starts over.
     fn broke(&mut self, rules: &Rules) {
         let Some(at) = self.returned.take() else { return };
         let (first, max) = waits(rules);
-        self.wait = (at.elapsed() < max).then(|| (self.wait.unwrap_or(first) * 3).min(max));
+        self.wait = (at.elapsed() < first).then(|| (self.wait.unwrap_or(first) * 3).min(max));
+        self.quick = 0;
+    }
+
+    /// How long on the relay before the next try. `punches`: both sides punch holes.
+    fn next(&self, rules: &Rules, punches: bool) -> Duration {
+        let first = waits(rules).0;
+        match self.wait {
+            // It keeps breaking: no quick ones.
+            Some(w) => w,
+            None if punches => QUICK.get(self.quick).map_or(first, |q| (*q).min(first)),
+            None => first,
+        }
     }
 }
 
@@ -312,9 +339,12 @@ impl ChatLinks {
             let mut r = self.relay.lock().unwrap();
             let Some(rules) = r.rules.clone() else { return false };
             let b = r.back.entry(id).or_default();
-            let lately = b.returned.is_some_and(|t| t.elapsed() < waits(&rules).1);
+            let lately = b.returned.is_some_and(|t| t.elapsed() < waits(&rules).0);
             b.broke(&rules);
             b.due = None;
+            if !relayed {
+                b.quick = 0;
+            }
             relayed || lately
         };
         again && self.relay_ready()
@@ -343,6 +373,52 @@ impl ChatLinks {
         r.via.remove(&id);
         r.no_use.remove(&id);
         r.back.remove(&id);
+        r.can.remove(&id);
+    }
+
+    /// Tells `id` that we can look for a direct way beside the relay; older versions drop it.
+    /// Tests only: STREAMER_DEBUG_RELAY_NO_CAN: not told (as a version before it).
+    pub(super) fn tell_back(&self, id: PeerId) {
+        if std::env::var_os("STREAMER_DEBUG_RELAY_NO_CAN").is_none() {
+            self.out(id).send("x-can", "punch");
+        }
+    }
+
+    /// What `kind` from `id` says about it: "x-can", and any message of the relay's or of a trial.
+    /// True: there is nothing more in it.
+    pub(super) fn note_back(&self, id: PeerId, kind: &str, payload: &str) -> bool {
+        let said = kind == "x-can";
+        if said || kind == "relay" || kind.starts_with("x-") {
+            let mut r = self.relay.lock().unwrap();
+            let can = r.can.entry(id).or_default();
+            *can |= said && payload == "punch";
+        }
+        said
+    }
+
+    /// Whether a direct way to `id`, on the relay now, is looked for beside it.
+    pub fn relay_looks(&self, id: PeerId) -> bool {
+        let r = self.relay.lock().unwrap();
+        r.can.contains_key(&id) && r.rules.as_ref().is_some_and(|x| x.order == Order::DirectFirst)
+    }
+
+    /// Whether the link with `id`, for which a punch came to nothing, goes over the relay now: at
+    /// once where a direct way is looked for beside it, else (there is no way back while it holds)
+    /// after DUE without a link.
+    pub(super) fn relay_due(&self, id: PeerId) -> bool {
+        if !self.relay_ready() {
+            return false;
+        }
+        let turn_first = self.relay.lock().unwrap().rules.as_ref().is_some_and(|x| x.order == Order::TurnFirst);
+        let most = if self.needs_hole.lock().unwrap().contains(&id) { DUE_HOLE } else { DUE };
+        turn_first || self.relay_looks(id) || self.down.lock().unwrap().get(&id).is_none_or(|t| t.elapsed() >= most)
+    }
+
+    /// A hole for the next link with `id` after all: it does not go over the relay.
+    pub(super) fn not_via(&self, id: PeerId) {
+        if self.relay.lock().unwrap().via.remove(&id) {
+            self.out(id).send("relay", "0");
+        }
     }
 
     // The way back.
@@ -356,8 +432,10 @@ impl ChatLinks {
             let mut r = self.relay.lock().unwrap();
             if let Some(rules) = r.rules.clone().filter(|x| x.order == Order::DirectFirst) {
                 for id in on {
+                    // One that cannot join it: the punch would only disturb their link.
+                    let Some(punches) = r.can.get(&id).copied() else { continue };
                     let b = r.back.entry(id).or_default();
-                    let wait = b.wait.unwrap_or(waits(&rules).0);
+                    let wait = b.next(&rules, punches);
                     let due = *b.due.get_or_insert_with(|| Instant::now() + wait);
                     if !b.trying && Instant::now() >= due {
                         b.trying = true;
@@ -379,6 +457,7 @@ impl ChatLinks {
                 let b = r.back.entry(id).or_default();
                 b.trying = false;
                 b.due = None;
+                b.quick = if taken { 0 } else { b.quick + 1 };
             });
         }
         let mut old = vec![];
@@ -650,7 +729,7 @@ mod tests {
     }
 
     /// 10, 30, 60, 60 minutes while the direct connection keeps breaking; one that held for the
-    /// longest wait starts over.
+    /// first wait starts over.
     #[test]
     fn a_direct_connection_that_keeps_breaking_is_tried_less_often() {
         let r = rules(Order::DirectFirst);
