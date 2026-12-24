@@ -363,12 +363,14 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     stage.update();
     see();
   };
-  /** A phone on its side, and whether the stream took the whole screen for that. */
+  /** A phone on its side, and whether that is why the stream has the whole screen: upright again, it gives it back. */
   const lying = matchMedia('(orientation: landscape) and (max-height: 499px)');
   let turned = false;
   lying.addEventListener('change', () => {
-    if (lying.matches && mode() === 'room') setFull(turned = true);
-    else if (!lying.matches && turned) setFull(false);
+    if (lying.matches) {
+      if (mode() === 'full') turned = true;
+      else if (mode() === 'room') setFull(turned = true);
+    } else if (turned) setFull(false);
   });
   const setFull = on => {
     full = on;
@@ -841,7 +843,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       state !== 'in' && h('p', { class: 'quiet' }, { joining: text.joining, lost: text.lost, refused: text.refused }[state], state === 'refused' && why ? `: ${why}` : ''),
       n > 0 && h('button', { type: 'button', class: 'warn', onclick: () => go({ screen: 'people', place }) }, icon('people'), warnings(place)[0].trusted === false ? text.newKey : warnings(place)[0].between ? text.between : text.tooOld),
       missed.length > 0 && h('p', { class: 'quiet' }, icon('server', 20), h('span', {}, h('strong', {}, text.noWay(missed.join(', '))), ` ${text.noWayHint}`)),
-      ...live.map(m => !m.trusted ? h('div', { class: 'stream' }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name)))
+      ...live.map(m => !m.trusted ? h('div', { class: 'stream' }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name), linking(m) && h('span', { class: 'sub' }, text.linking)), linking(m) && h('span', { class: 'spin' }))
         : !m.streams ? h('div', { class: 'stream' }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name)), h('button', { type: 'button', class: 'plain', 'aria-label': text.noStream, onclick: () => toast(text.noStream) }, icon('server', 20))) : h('button', { type: 'button', class: 'stream', onclick: () => watch(place, m.id) }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name)), h('span', { class: 'main' }, text.watch))),
       // Not in voice at all: the bar below asks to join.
       !here && elsewhere && h('div', { class: 'voices' }, voice.slice(0, 4).map(v => face(v.name, v.key, 28)), h('span', { class: 'space' }, voice.length ? text.inVoice(voice.length) : text.noVoice), h('button', { type: 'button', class: 'plain', disabled: state !== 'in', onclick: () => joinVoice(place) }, icon('head', 20), text.joinVoice)),
@@ -864,6 +866,9 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     node.update = () => { head.update(); log.update(); };
     return node;
   };
+
+  /** Whether the connection with this one is still being made (and nothing else keeps their stream away). */
+  const linking = m => m.trusted === null && !m.between && !m.old && !m.missed;
 
   /** Beside someone reached over the relay. */
   const overServer = () => h('span', { class: 'relayed', title: text.relayed }, icon('server', 14), text.overServer);
@@ -1277,6 +1282,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   };
   for (const type of ['resize', 'scroll']) globalThis.visualViewport?.addEventListener(type, fitScreen);
   if (globalThis.visualViewport) fitScreen();
+  // An iPhone that is turned says sizes on the way, and not always the last ones: looked at again.
+  upright.addEventListener('change', () => { for (const ms of [100, 400, 1000]) setTimeout(fitScreen, ms); }, { signal });
 
   navigator.serviceWorker?.ready.then(async on => {
     const mine = await subscription(on);
