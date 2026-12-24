@@ -83,6 +83,7 @@ body.in #page { display: none; }
 .bar { grid-area: 3 / 1; display: flex; align-items: center; gap: 4px; padding: 6px 8px calc(6px + env(safe-area-inset-bottom)) 14px; background: var(--bar); border-top: 1px solid var(--line); }
 .news { grid-area: 1 / 1 / 2 / -1; display: flex; align-items: center; gap: 12px; padding: 8px 8px 8px 16px; background: var(--bar); border-bottom: 1px solid var(--line); }
 .news:empty { display: none; }
+@media (max-width: 599px) { .guard { flex-wrap: wrap; } .guard .space { flex-basis: 100%; } }
 .bar:empty { display: none; }
 .tabbed .bar { padding-bottom: 6px; }
 .tabs { grid-area: 4 / 1; display: flex; padding-bottom: env(safe-area-inset-bottom); background: var(--bar); border-top: 1px solid var(--line); }
@@ -146,6 +147,8 @@ body.in #page { display: none; }
 .relayed { display: inline-flex; align-items: center; gap: 4px; margin-left: 8px; vertical-align: bottom; }
 #app .stream { min-height: 56px; padding: 6px 8px 6px 10px; display: flex; align-items: center; gap: 12px; border-radius: 12px; background: var(--select); }
 .stream .live { flex: 1; font-weight: 600; color: var(--bright); }
+.stream .sub { display: block; font-size: 14px; font-weight: 400; }
+.stream .spin { margin-right: 8px; flex: none; }
 .voices { display: flex; align-items: center; gap: 4px; font-size: 15px; }
 .voices .space { padding-left: 4px; }
 #app .warn { padding: 10px 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; border-radius: 12px; background: var(--select); font-size: 15px; }
@@ -281,7 +284,7 @@ form label { display: flex; flex-direction: column; gap: 6px; font-size: 15px; }
 .full.typing :is(.over, .down) { bottom: 8px; }
 .over .lines > span { max-width: 100%; padding: 6px 12px; border-radius: 10px; background: rgb(10 11 16 / .72); color: #fff; font-size: 15px; overflow-wrap: anywhere; }
 @media (orientation: portrait) {
-  .full :is(.picture, .layer) { position: absolute; inset: auto; top: 50%; left: 50%; width: 100dvh; height: 100dvw; transform: translate(-50%, -50%) rotate(90deg); }
+  .full :is(.picture, .layer) { position: absolute; inset: auto; top: 50%; left: 50%; width: var(--height, 100dvh); height: 100dvw; transform: translate(-50%, -50%) rotate(90deg); }
   .full .controls, .full .over { --edge: max(16px, env(safe-area-inset-top)); left: var(--edge); }
   .full .controls { right: max(16px, env(safe-area-inset-bottom)); }
   .full .up { top: 14px; }

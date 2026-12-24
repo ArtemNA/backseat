@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { sentStates, smallOnes, wanted } from '../src/app.js';
-import { Backseat, heads, persons, privateKeys, yields } from '../src/backseat.js';
+import { Backseat, byOwner, heads, maybeHere, persons, privateKeys, yields } from '../src/backseat.js';
 import { initials } from '../src/dom.js';
 import { ALL, USUAL, toAsk, usual } from '../src/push.js';
 import { shown } from '../src/pushed.js';
@@ -181,6 +181,21 @@ test('what is read or taken back here is told in every room', t => {
   assert.deepEqual([one.chat.told, two.chat.told], [[['1', '2']], [['1', '2']]]);
   assert.deepEqual(a.unread, { 'room:B': 1 }, 'a room that cannot be opened here has no count');
   assert.deepEqual([a.cancel('9'), a.cancel('8')], [true, false]);
+});
+
+test('no one is listed twice while the links are still being made', () => {
+  const [BOB, CAT] = ['b', 'c'].map(c => c.repeat(64));
+  const m = (id, name, more) => ({ id, name, key: null, mine: false, trusted: null, between: false, old: false, streaming: false, speaking: false, away: null, ...more });
+  const pc = m(1, 'Ann', { speaking: true }), proven = { ...pc, key: ME, mine: true, trusted: true }, bob = m(2, 'Bob', { streaming: true });
+  const split = (...all) => (({ ours, others }) => [ours, others].map(l => l.map(x => x.id)))(byOwner(all, 'Ann'));
+  assert.deepEqual(split(pc, bob), [[1], [2]], 'our PC, not connected yet');
+  assert.deepEqual(split(proven, bob), [[1], [2]], 'our PC in voice is in our own row');
+  for (const wrong of [{ key: BOB }, { key: BOB, trusted: false }, { between: true }, { old: true }]) assert.deepEqual(split({ ...pc, ...wrong }), [[], [1]], 'someone else under our name, or something to warn of');
+  assert.deepEqual(split({ ...proven, between: true }), [[], [1]]);
+  const same = (a, b) => a.toLowerCase() === b.toLowerCase(), here = one => maybeHere([one], BOB, 'bob', same);
+  assert.equal(here(bob), true, 'no key yet, the name of who wrote here');
+  assert.equal(here({ ...bob, name: 'Robert', key: BOB }), true);
+  for (const other of [{ name: 'Cat' }, { key: CAT }, { between: true }, { old: true }]) assert.equal(here({ ...bob, ...other }), false);
 });
 
 test('the places this phone had before it was closed are its own', t => {

@@ -29,6 +29,13 @@ const PATHS = {
   copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 00-2-2H6a2 2 0 00-2 2v8a2 2 0 002 2h2"/>',
   gear: '<path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/>',
   close: '<path d="M6 6l12 12M18 6L6 18"/>',
+  screen: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>',
+  qr: '<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><path d="M14 14h2v2M20 14v2M14 20h2M19 20h1"/>',
+  wide: '<rect x="3" y="6" width="18" height="12" rx="2"/>',
+  more: '<path d="M6 12h.01M12 12h.01M18 12h.01" stroke-width="3"/>',
+  check: '<path d="M5 12.500l4.500 4.500L19 7.500"/>',
+  link: '<path d="M10 14a4 4 0 006 .4l3-3a4 4 0 00-5.700-5.700L12 7M14 10a4 4 0 00-6-.4l-3 3a4 4 0 005.700 5.700L12 17"/>',
+  cog: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 00.3 1.800l.1.1a2 2 0 11-2.800 2.800l-.1-.1a1.700 1.700 0 00-2.900 1.200V21a2 2 0 01-4 0v-.1a1.700 1.700 0 00-2.900-1.200l-.1.1a2 2 0 11-2.800-2.800l.1-.1A1.700 1.700 0 003.100 14H3a2 2 0 010-4h.1a1.700 1.700 0 001.200-2.900l-.1-.1A2 2 0 117 4.200l.1.1A1.700 1.700 0 0010 3.100V3a2 2 0 014 0v.1a1.700 1.700 0 002.900 1.200l.1-.1A2 2 0 1119.800 7l-.1.1a1.700 1.700 0 001.200 2.900h.1a2 2 0 010 4h-.1a1.700 1.700 0 00-1.500 1z"/>',
   reply: '<path d="M9 7l-5 5 5 5M4 12h9a6 6 0 016 6"/>',
 };
 
@@ -82,9 +89,13 @@ export function initials(label) {
 
 const COLOURS = ['#a04f6d', '#7a5fb0', '#2f8296', '#8a6a35', '#4b7a4f', '#5b6bb5'];
 
+const NAMED = ['#c2622d', '#3a8a5c', '#5d5fa8', '#7a4e9a', '#2f7f95', '#9a4e6b', '#7a6a2e'];
+
+/** The colour of a name, a person's or a room's, as in the app on a PC (its `name_colour`). */
+export const nameColour = name => NAMED[[...name].reduce((sum, c) => (Math.imul(sum, 31) + c.codePointAt(0)) >>> 0, 0) % NAMED.length];
+
 /** A person's round picture; the colour is their key's. */
-export function face(name, key, size = 40) {
-  const colour = COLOURS[parseInt((key ?? '0').slice(0, 6), 16) % COLOURS.length];
+export function face(name, key, size = 40, colour = COLOURS[parseInt((key ?? '0').slice(0, 6), 16) % COLOURS.length]) {
   return h('span', { class: 'face', 'aria-hidden': 'true', style: `--size: ${size}px; background: ${colour}` }, ([...name][0] ?? '').toUpperCase());
 }
 
