@@ -198,7 +198,7 @@ can open (*Use a profile file*). That file holds your secret key: delete it afte
 
 **One profile, two devices.** The others see one person. Chat works on both, and they give
 each other what one of them missed when both are online. Voice and watching are on one at a
-time: the one that started last has it, and the other leaves by itself. The phone asks first.
+time: the one that started last has it, and the other leaves by itself. You are asked first.
 
 **Notifications** (turn them on in the phone's *Settings*) come while the app is closed: private
 messages and messages in rooms, and if you turn them on there, a stream that started and someone
