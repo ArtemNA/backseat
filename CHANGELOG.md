@@ -10,7 +10,7 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **Backseat on a phone.** *Settings → Profile → Add a phone* shows a QR code: open the page it is for on a phone or a tablet, scan it, and the same profile is there, with your rooms and chats. The phone has voice, streams, chat with files, and notifications while it is closed. Voice and watching are on one of your devices at a time: the last one to start has it, the other leaves. A file your friend's one device does not have is asked of the other.
 
-**A viewer whose device shows no H.265 or AV1 gets H.264**, without a change for the others.
+**A viewer whose device shows no H.265 or AV1 gets another format it does show**, without a change for the others.
 
 ## 0.6.0-beta.1
 

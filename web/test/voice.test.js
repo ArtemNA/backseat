@@ -46,6 +46,24 @@ test('the microphone goes to those in voice only', () => {
   assert.equal(b.links.mic, null);
 });
 
+test('who is not let in hears nothing and is not heard', () => {
+  const [a, b] = pair();
+  let known = false;
+  const voice = new Voice(a.room, a.links, () => known);
+  voice.join('mic');
+  b.voice.join('mic b');
+  assert.deepEqual([voice.members.has(2), a.links.hears, voice.heard], [true, [], []]);
+  known = true;
+  voice.relet();
+  assert.deepEqual([a.links.hears, voice.heard], [[2], [2]]);
+  known = false;
+  voice.relet();
+  assert.deepEqual([a.links.mic, a.links.hears], ['mic', []]);
+  voice.leave();
+  voice.relet();
+  assert.equal(a.links.mic, null);
+});
+
 test('the lower id says "via", once the link is up', () => {
   const [a, b] = pair();
   a.links.open = false;
