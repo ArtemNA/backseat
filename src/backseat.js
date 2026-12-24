@@ -71,7 +71,7 @@ class Place {
 
 /** Events: `change` (anything shown), `message` {message, live}, `moved` (voice or watching went on on another device), `no-stream` (none comes over the relay), `relay-level` (`Links`), `not-kept`. */
 export class Backseat extends EventTarget {
-  #engine; #profile; #push; #without; #names; #meetings = new Map(); #devices; #busy = null; #away = null; #sound = true; #mic = true; #hold = false; #talks = false; #track = null;
+  #engine; #profile; #push; #without; #names; #others = new Map(); #meetings = new Map(); #devices; #busy = null; #away = null; #sound = true; #mic = true; #hold = false; #talks = false; #track = null;
 
   places = [];
   /** The room we are in voice in, and the stream we watch: {place, watch}; null: none. */
@@ -199,6 +199,12 @@ export class Backseat extends EventTarget {
 
   /** What any chat says, a room's or our devices'. */
   #hear({ chat }) {
+    // Since when each other device of ours is in voice, watching or streaming, as it says itself.
+    const others = new Map();
+    this.#others.set(chat, others);
+    chat.signal.addEventListener('abort', () => this.#others.delete(chat));
+    chat.addEventListener('gone', e => others.delete(e.detail.peer));
+    chat.addEventListener('busy', ({ detail: { peer, since } }) => { if (since == null) others.delete(peer); else others.set(peer, since); });
     this.files.attach(chat, chat.signal);
     chat.addEventListener('message', e => {
       const { message, live } = e.detail;
@@ -254,6 +260,31 @@ export class Backseat extends EventTarget {
       const known = place.known.get(p.id);
       return { id: p.id, key: known?.key ?? null, name: p.name, trusted: known?.trusted ?? null, streaming: p.streaming, speaking: place.voice.members.has(p.id), between: place.between.has(p.id), old: place.old.has(p.id), relayed: links.limits(p.id) !== null, streams: place.streams(p.id), missed: missed.has(p.id), away: place.away(p.id) };
     }).filter(m => !(m.key === this.me || (m.key === null && place.ours.has(m.id))) || m.streaming || m.speaking);
+  }
+
+  /** Everyone who is in any room of ours, one for each: {key, name, place, trusted, streaming, speaking, away}. */
+  people() {
+    const all = new Map();
+    for (const place of this.places) for (const m of this.members(place)) {
+      if (!m.key || m.key === this.me) continue;
+      const one = all.get(m.key) ?? { key: m.key, name: m.name, place, trusted: false, streaming: false, speaking: false, away: this.awayFor(m.key) };
+      if (m.trusted && !one.trusted) [one.trusted, one.place] = [true, place];
+      one.streaming ||= m.streaming;
+      one.speaking ||= m.speaking;
+      all.set(m.key, one);
+    }
+    return [...all.values()];
+  }
+
+  /**
+   * What voice or watching here would end on another device of ours (`yields`): 'voice', 'stream'
+   * (its own), 'some' (one of them or watching: it is in no room of ours that shows it); null: nothing.
+   */
+  get elsewhere() {
+    const there = does => this.places.some(p => [...p.ours].some(id => does(p, id)));
+    if (there((p, id) => p.room.peers.get(id)?.streaming)) return 'stream';
+    if (there((p, id) => p.voice.members.has(id))) return 'voice';
+    return [...this.#others.values()].some(o => o.size) ? 'some' : null;
   }
 
   /** The place where the person with `key` is now; null: nowhere. */
