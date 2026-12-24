@@ -29,6 +29,22 @@ fn tcp(s: &mut MaybeTlsStream<TcpStream>) -> Option<&mut TcpStream> {
     }
 }
 
+/// Reads (and drops) what still comes until the other side closes, 1 s at most. A socket
+/// closed with something unread is reset, and the reset takes away what the server had not
+/// read yet, our Leave too: it then kept our place, a ghost of us in the room, for 20 s
+/// (4 of 16 quick restarts, 2026-12-24).
+fn read_out(s: &mut TcpStream) {
+    use std::io::Read;
+    let until = Instant::now() + Duration::from_secs(1);
+    let mut buf = [0u8; 4096];
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || s.set_read_timeout(Some(left)).is_err() || !matches!(s.read(&mut buf), Ok(n) if n > 0) {
+            return;
+        }
+    }
+}
+
 struct Welcomed {
     id: PeerId,
     peers: Vec<PeerInfo>,
@@ -341,6 +357,9 @@ impl ServerClient {
                             let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
                         }
                         let _ = ws.flush();
+                        if let Some(s) = tcp(ws.get_mut()) {
+                            read_out(s);
+                        }
                         return;
                     }
                     End::Broken => {}
@@ -447,6 +466,35 @@ mod tests {
         });
         let r = rx.recv_timeout(std::time::Duration::from_secs(15)).expect("the join still hangs after 15 s");
         assert!(r.is_err());
+    }
+
+    /// A server slow to read, with something on its way to us as we leave: our Leave still
+    /// gets there.
+    #[test]
+    fn a_leave_reaches_a_busy_server() {
+        use protocol::{ClientMsg, ServerMsg};
+        use tungstenite::Message;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut ws = tungstenite::accept(l.accept().unwrap().0).unwrap();
+            ws.read().unwrap();
+            let welcome = ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: None, token: None, relay: None };
+            for _ in 0..100 {
+                let _ = ws.send(Message::Text(welcome.to_json().into()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            loop {
+                match ws.read() {
+                    Ok(Message::Text(t)) if matches!(protocol::parse_client(&t), Ok(ClientMsg::Leave)) => return Ok(()),
+                    Ok(_) => {}
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+        });
+        let (client, _rx) = super::ServerClient::join(&format!("ws://{addr}/ws"), "r", "n").unwrap();
+        client.leave_and_wait(std::time::Duration::from_secs(2));
+        assert_eq!(server.join().unwrap(), Ok(()));
     }
 }
 
