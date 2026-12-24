@@ -48,7 +48,8 @@ good connection) and the picture as sharp as your upload allows.
   When two computers cannot reach each other directly, Backseat punches a hole through the
   NAT by itself, in a few seconds, with no relay server: the video and voice still go
   straight between you. This works when only one of you is behind such a NAT; when **both**
-  are (often both on mobile internet), it may not connect (not tested).
+  are (often both on mobile internet), it may not connect (not tested), unless the server
+  has [a relay](#a-relay-for-people-who-cannot-connect-directly-optional).
 - **Rooms keep going in the background.** Switch to another room while you watch, stream
   or talk: your stream, the video you watch and the voice go on, and are there as they
   were when you come back. Such a room has a green dot on the left. Every room in your
@@ -238,6 +239,7 @@ What a phone cannot do:
   one more viewer would not fit.
 - **Still no connection with someone?** Try another network on one side (a phone's hotspot,
   say) or restart your router; strict NATs on both sides are the usual reason.
+  Whoever runs the server can also add [a relay](#a-relay-for-people-who-cannot-connect-directly-optional).
 - **Logs** for bug reports: *Settings → General → Open the log folder*
   (`%LOCALAPPDATA%\Backseat\logs`). Send the newest files with a description. If
   Backseat closed by itself, `%LOCALAPPDATA%\Backseat\crashes` has a dump of it; it holds
@@ -279,12 +281,68 @@ like any invite. The server keeps no list: the end time and a signature are in t
 
 ### A relay for people who cannot connect directly (optional)
 
-*No released app uses it yet.*
+*Works with versions of the app after 0.6.0-beta.1.*
 
-Some networks let no direct connection through. The server can then hand out short-lived
-logins to a TURN server, which passes on the (encrypted) data of such a pair. While on it, the
-pair tries a direct connection beside it now and then, and moves there once that one holds,
-with no break in the voice. It is off until you set `STREAMER_TURN`:
+Some networks let no direct connection through. The server can then hand out logins to a TURN
+server, which passes on the (encrypted) data of such a pair. While on it, the pair tries a direct
+connection beside it now and then, and moves there once that one holds, with no break in the voice.
+In the app such a friend has a server icon in voice. By default voice, chat and files up to 50 MB
+go through it, streams do not.
+
+It is off until you set `STREAMER_TURN` in the server's environment variables. Keep the keys and
+the room codes there, never in a repository.
+
+#### With Cloudflare
+
+Cloudflare Realtime gives 1000 GB a month for free, then takes $0.05 per GB
+([prices](https://developers.cloudflare.com/realtime/turn/faq/)). An hour of voice between two people is about 0.1 GB (our estimate).
+
+1. In the [Cloudflare dashboard](https://dash.cloudflare.com) open *Realtime* and activate it. It
+   asks for a card and for your consent to be charged for what is over the free traffic.
+2. In *Realtime → TURN Server* create a key. Copy its ID and its token
+   ([more](https://developers.cloudflare.com/realtime/turn/generate-credentials/)): the token is shown only once.
+3. So that the server can stop before the free traffic ends, create an API token that only reads
+   the statistics: *Account API tokens → Create Token → Custom token*, permission *Account →
+   Account Analytics → Read* ([more](https://developers.cloudflare.com/analytics/graphql-api/getting-started/authentication/api-token-auth/)). Copy your
+   [account ID](https://developers.cloudflare.com/fundamentals/account/find-account-and-zone-ids/) too.
+4. Set the variables and start the server again. For one room (its code is the end of its invite
+   link):
+
+   ```
+   STREAMER_TURN=cloudflare
+   STREAMER_TURN_KEY_ID=KEY-ID
+   STREAMER_TURN_KEY_TOKEN=KEY-TOKEN
+   STREAMER_TURN_ROOMS=XXXX-XXXX-XXXX
+   STREAMER_TURN_BUDGET_GB=1000
+   STREAMER_TURN_ACCOUNT_ID=ACCOUNT-ID
+   STREAMER_TURN_ANALYTICS_TOKEN=STATISTICS-TOKEN
+   ```
+
+5. Look at the server's log: `the TURN key works` and `the traffic count works`. Otherwise it names
+   the variables to check, never their values.
+
+We found no way to make Cloudflare itself stop at 1000 GB. Without `STREAMER_TURN_BUDGET_GB` nothing
+stops the relay, and Cloudflare charges for the rest.
+
+#### With any other TURN server
+
+Your own ([coturn](https://github.com/coturn/coturn), say) or a provider's, with one login:
+
+```
+STREAMER_TURN=fixed
+STREAMER_TURN_URLS=turn:turn.example.com:3478?transport=udp,turn:turn.example.com:3478?transport=tcp
+STREAMER_TURN_USERNAME=NAME
+STREAMER_TURN_CREDENTIAL=PASSWORD
+STREAMER_TURN_ROOMS=XXXX-XXXX-XXXX
+```
+
+Everyone in the rooms you allow gets this login as it is. Nothing counts its traffic, so the limits
+below do not work with it: with `STREAMER_TURN_BUDGET_GB` set, the server takes the settings for a
+mistake.
+
+#### All the settings
+
+A mistake in them turns the relay off and is named in the log; the rooms go on working.
 
 | Variable | Meaning | Default |
 |---|---|---|
@@ -299,8 +357,10 @@ with no break in the voice. It is off until you set `STREAMER_TURN`:
 | `STREAMER_TURN_FILE_MB` | the largest file, in MB; 0: no files | `50` |
 | `STREAMER_TURN_LOGIN_HOURS` | how long a login lasts, 1-48 | `12` |
 
-For example, `STREAMER_TURN_ROOMS=XXXX-XXXX-XXXX` gives the relay to that one room (its code is the
-end of its invite link). In every other room people connect directly, as without a relay.
+In a room that is not listed people connect directly, as without a relay. To put the relay first,
+set `STREAMER_TURN_ORDER=turn-first`: then all that is allowed goes through it, and uses its traffic,
+even where a direct connection would work. Such a pair does not look for a direct connection, so
+nobody there can watch a stream unless `STREAMER_TURN_ALLOW` has `stream` too.
 
 With Cloudflare the server can also watch the month's traffic:
 
@@ -329,9 +389,6 @@ has no limit and is always on.
 
 The apps keep to these rules; the server cannot see what goes through the relay. The count comes
 from Cloudflare and may lag, which is why the relay goes off a little before 100.
-
-At its start the server tries the TURN key and reads the count once. The log says `the TURN key
-works` and `the traffic count works`, or names the variables to check, never their values.
 
 ### Phones and your server
 
