@@ -1876,7 +1876,7 @@ mod tests {
         assert!(take().is_empty() && c.states().is_empty() && c.peer(4).is_none() && c.is_old(4));
         c.on_message(4, "v", "2");
         assert!(c.outdated().is_empty() && c.peer(4).is_some());
-        assert_eq!(take(), [("m/hi".to_string(), String::new())]);
+        assert_eq!(take(), [("m/x-can".to_string(), "punch".to_string()), ("m/hi".to_string(), String::new())]);
         // 0.3: its version never comes, its "t/" messages do.
         c.on_old_message(3);
         assert_eq!(take(), [("m/v".to_string(), crate::link::VERSION.to_string())]);

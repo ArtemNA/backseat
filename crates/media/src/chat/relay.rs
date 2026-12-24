@@ -778,6 +778,57 @@ mod tests {
         assert_eq!(b.wait, None);
     }
 
+    /// On the relay: soon and then every ten minutes, without end; without the quick ones for a
+    /// pair that cannot punch, or that keeps breaking.
+    #[test]
+    fn a_direct_way_is_tried_soon_and_then_always() {
+        let r = rules(Order::DirectFirst);
+        let mut b = Back::default();
+        let mut got = vec![];
+        for n in 0..7 {
+            b.quick = n;
+            got.push(b.next(&r, true).as_secs());
+        }
+        assert_eq!(got, [3, 15, 30, 60, 600, 600, 600]);
+        b.quick = 0;
+        assert_eq!(b.next(&r, false).as_secs(), 600);
+        b.returned = Some(Instant::now());
+        b.broke(&r);
+        assert_eq!(b.next(&r, true).as_secs(), 1800);
+        // Held for the first wait: quick again.
+        let mut short = r.clone();
+        (short.retry_secs, b.returned) = (5, Instant::now().checked_sub(Duration::from_secs(5)));
+        b.broke(&short);
+        assert_eq!(b.next(&short, true).as_secs(), 3);
+    }
+
+    /// The relay at once with a member that looks for a direct way beside it; with one that does
+    /// not (0.6.0-beta.1) only after DUE, or DUE_HOLE for a pair that had a hole.
+    #[test]
+    fn punching_goes_on_longer_with_who_cannot_come_back() {
+        let c = links();
+        assert!(!c.relay_due(4), "no relay here");
+        c.relay_told(Some(rules(Order::DirectFirst)), Some(login(None)));
+        let since = |secs| c.down.lock().unwrap().insert(4, Instant::now().checked_sub(Duration::from_secs(secs)).unwrap());
+        since(15);
+        assert!(!c.relay_due(4) && !c.relay_looks(4));
+        since(21);
+        assert!(c.relay_due(4));
+        c.needs_hole.lock().unwrap().insert(4);
+        assert!(!c.relay_due(4));
+        since(41);
+        assert!(c.relay_due(4));
+        since(1);
+        assert!(c.note_back(4, "x-can", "punch"));
+        assert!(c.relay_due(4) && c.relay_looks(4));
+        c.relay_gone(4);
+        assert!(!c.relay_looks(4));
+        assert!(!c.note_back(4, "relay", "1") && c.relay_looks(4), "who speaks of the relay knows it");
+        c.relay_told(Some(rules(Order::TurnFirst)), None);
+        assert!(!c.relay_looks(4) && c.relay_due(4), "turn first: no way back, and no waiting");
+        c.stop();
+    }
+
     /// Direct first: a link goes over the relay only once told so; turn first: at once, but not
     /// where the relay did not work lately. Nothing allowed: never.
     #[test]

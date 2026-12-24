@@ -20,6 +20,7 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 - A friend connected over the relay has an icon of their own (a server), apart from the one for a hole punched in the NAT.
 - When the relay takes no streams and nobody in the room is connected directly, "Start streaming" says so at once and works again by itself with the first direct connection. With someone connected directly the stream starts, and you see who will not get it; they see why instead of "Watch".
 - The server's owner can let phones, and only them, watch over the relay at a low bitrate (4000 kbit/s, for example), until a set part of the month's traffic is used. Between two computers no stream goes that way.
+- When a connection through a hole punched in the NAT broke and the first new punch failed, Backseat went over the relay and did not answer the friend's next punch. It answers now, and with a friend on 0.6.0-beta.1 punches for up to 40 seconds before the relay. On the relay a direct way is tried after 3, 15, 30 and 60 seconds and then every ten minutes for as long as it lasts. The icon's tip promises that only where it happens.
 
 ## 0.6.0-beta.1
 
