@@ -13,6 +13,37 @@ export function picture(all) {
   return { packets: video?.packetsReceived ?? 0, frames: video?.framesDecoded ?? 0, height: video?.frameHeight ?? 0, codec };
 }
 
+/** Rates are over so many looks: one second's swings with every key frame. */
+const RATE_LOOKS = 4;
+
+/**
+ * What comes of a stream now, from the statistics of its link, looked at each second: {width,
+ * height, fps, kbit, codec, lost (per cent), relayed}; null before the second look. `kbit` is all
+ * that the link brings (the picture, its sound, voice, what is sent again), as a relay counts it
+ * but for the packets' outermost headers.
+ */
+export class Flow {
+  #looks = [];
+
+  look(all, at = Date.now()) {
+    const of = id => all.find(s => s.id === id);
+    const video = all.find(s => s.type === 'inbound-rtp' && s.kind === 'video');
+    const pair = of(all.find(s => s.type === 'transport')?.selectedCandidatePairId) ?? all.find(s => s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded');
+    if (!video || !pair) { this.#looks = []; return null; }
+    const now = { at, link: pair.id, bytes: pair.bytesReceived, frames: video.framesDecoded ?? 0, came: video.packetsReceived, lost: video.packetsLost };
+    // Another way, or the stream asked for anew: counted from nothing.
+    if (this.#looks.some(l => l.link !== now.link || l.bytes > now.bytes || l.came > now.came)) this.#looks = [];
+    this.#looks = [...this.#looks, now].slice(-RATE_LOOKS - 1);
+    const [was] = this.#looks, ms = at - was.at;
+    if (ms <= 0) return null;
+    const lost = Math.max(0, now.lost - was.lost), sent = now.came - was.came + lost;
+    return {
+      width: video.frameWidth ?? 0, height: video.frameHeight ?? 0, fps: Math.round((now.frames - was.frames) * 1000 / ms), kbit: Math.round((now.bytes - was.bytes) * 8 / ms),
+      codec: of(video.codecId)?.mimeType?.split('/')[1] ?? null, lost: sent ? lost * 100 / sent : 0, relayed: [pair.localCandidateId, pair.remoteCandidateId].some(id => of(id)?.candidateType === 'relay'),
+    };
+  }
+}
+
 /** The formats to do without when what comes is not shown; none when only one is left. */
 export function notShown(codec, formats) {
   if (formats.length < 2) return [];

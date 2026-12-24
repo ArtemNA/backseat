@@ -7,14 +7,14 @@ import { Update } from '../src/update.js';
 const settle = () => new Promise(done => setTimeout(done, 5));
 
 /** An app that has run for a while, with a new build waiting. `held`: the locks of its tabs. */
-async function setup({ held = [], ran = 60_000 } = {}) {
+async function setup({ held = [], ran = 60_000, newest = 2 } = {}) {
   let now = 0;
   const said = [], waiting = { postMessage: m => said.push(m) };
   const registration = Object.assign(new EventTarget(), { active: {}, installing: null, waiting: null, update: async () => { said.push('check'); } });
   const workers = Object.assign(new EventTarget(), { controller: {}, register: async () => registration });
   const page = Object.assign(new EventTarget(), { hidden: false });
   const locks = { query: async () => ({ held }), request: async () => {} };
-  const update = new Update({ workers, locks, page, reload: () => said.push('reload'), now: () => now });
+  const update = new Update({ workers, locks, page, reload: () => said.push('reload'), now: () => now, build: 1, newest: async () => newest });
   const real = globalThis.setInterval;
   globalThis.setInterval = () => {};
   try { await update.start(); } finally { globalThis.setInterval = real; }
@@ -30,6 +30,28 @@ async function setup({ held = [], ran = 60_000 } = {}) {
   const takesOver = async () => { workers.dispatchEvent(new Event('controllerchange')); await settle(); };
   return { update, said, comes, see, takesOver, pass: ms => { now += ms; }, tick: async () => { update.tick(); await settle(); } };
 }
+
+test('only a later build is an update', async () => {
+  for (const newest of [0, 1]) {
+    const { update, said, comes, takesOver } = await setup({ ran: 1000, newest });
+    await comes();
+    assert.equal(update.ready, false, 'the same build again, or an old copy of the one before');
+    await takesOver();
+    assert.deepEqual(said, []);
+  }
+});
+
+test('asked for, it is not offered any more, and comes though the worker says nothing', async t => {
+  const { update, said, comes } = await setup();
+  await comes();
+  assert.equal(update.ready, true);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  update.now();
+  assert.equal(update.ready, false);
+  assert.deepEqual(said, ['use']);
+  t.mock.timers.tick(3000);
+  assert.deepEqual(said, ['use', 'reload']);
+});
 
 test('at the start a new build is taken by itself', async () => {
   const { said, comes, takesOver } = await setup({ ran: 1000 });
