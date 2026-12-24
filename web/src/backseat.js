@@ -277,12 +277,11 @@ export class Backseat extends EventTarget {
   }
 
   /**
-   * What voice or watching here would end on another device of ours (`yields`): 'voice', 'stream'
-   * (its own), 'some' (one of them or watching: it is in no room of ours that shows it); null: nothing.
+   * What voice or watching here would end on another device of ours (`yields`): 'voice', 'some'
+   * (watching, or voice in a room that is not open here); null: nothing. A stream it leads goes on.
    */
   get elsewhere() {
     const there = does => this.places.some(p => [...p.ours].some(id => does(p, id)));
-    if (there((p, id) => p.room.peers.get(id)?.streaming)) return 'stream';
     if (there((p, id) => p.voice.members.has(id))) return 'voice';
     return [...this.#others.values()].some(o => o.size) ? 'some' : null;
   }

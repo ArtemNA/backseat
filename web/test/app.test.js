@@ -78,5 +78,5 @@ test('what the other device would lose', () => {
   assert.equal(app(place({ 1: { key: 'a', speaks: true, streaming: true } })).elsewhere, null, 'others are not us');
   assert.equal(app(place({ 1: { key: ME, ours: true } })).elsewhere, null, 'it is only there');
   assert.equal(app(place({}), place({ 1: { key: ME, ours: true, speaks: true } })).elsewhere, 'voice', 'in another room');
-  assert.equal(app(place({ 1: { key: ME, ours: true, speaks: true, streaming: true } })).elsewhere, 'stream');
+  assert.equal(app(place({ 1: { key: ME, ours: true, streaming: true } })).elsewhere, null, 'its own stream goes on');
 });
