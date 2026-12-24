@@ -1,0 +1,266 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash, randomBytes } from 'node:crypto';
+import { fits, plainName } from '../src/app.js';
+import { Files } from '../src/files.js';
+import { clipType, isAuto, look, pictureType } from '../src/picture.js';
+
+const MB = 1024 * 1024;
+const sha = () => { const h = createHash('sha256'); return { update: b => h.update(b), hex: () => h.digest('hex') }; };
+const until = async (what, ms = 5000) => {
+  for (const end = Date.now() + ms; !what();) {
+    if (Date.now() > end) assert.fail(`never: ${what}`);
+    await new Promise(done => setTimeout(done, 2));
+  }
+};
+
+/** filestore.js in memory. */
+class Store {
+  files = new Map(); blobs = new Map(); slow = null; space = Infinity; broken = false;
+  async all() { return [...this.files.values()]; }
+  async put(info) { this.files.set(info.file_id, info); }
+  async parts(id) { return [...this.blobs].filter(([k]) => k.startsWith(`${id} `)).sort((a, b) => a[0].split(' ')[1] - b[0].split(' ')[1]).map(([, b]) => b); }
+  async addPart(id, n, blob) { if (this.broken) throw new Error('disk'); await this.slow; this.blobs.set(`${id} ${n}`, blob); }
+  async remove(id) { this.files.delete(id); for (const k of [...this.blobs.keys()]) if (k.startsWith(`${id} `)) this.blobs.delete(k); }
+  async free() { return this.space; }
+}
+
+/** One device's end of a link to `other`; what an engine and a link would do. */
+class Carrier extends EventTarget {
+  static last = 0;
+  other = null; up = true; asked = []; stopped = 0; rates = []; sent = 0; spoil = false; gate = null;
+  constructor(peer, owner = true) { super(); this.peer = peer; this.owner = owner; }
+  say(type, detail) { setImmediate(() => this.other.dispatchEvent(new CustomEvent(type, { detail: { peer: this.other.peer, ...detail } }))); }
+  askFile(file, offset, rate, without) {
+    if (!this.up || !this.owner || without.includes(this.peer)) return null;
+    const xfer = String(++Carrier.last);
+    this.asked.push({ offset, rate });
+    this.say('file-asked', { file, xfer, offset, rate });
+    return { peer: this.peer, xfer };
+  }
+  fileRate(peer, xfer, rate) { this.rates.push(rate); this.say('file-rate', { xfer, rate }); }
+  stopFile(peer, xfer) { this.stopped++; this.say('file-stop', { xfer }); }
+  refuseFile(peer, xfer, why) { this.say('file-refused', { xfer, why }); }
+  async fileRoom() { await this.gate; await new Promise(setImmediate); return this.up; }
+  sendPiece(peer, xfer, offset, bytes) {
+    if (!this.up) return false;
+    const body = bytes.slice();
+    if (this.spoil && offset === 0) body[0] ^= 1;
+    this.sent += body.length;
+    this.say('piece', { xfer, offset, body });
+    return true;
+  }
+}
+const link = (a, b) => { [a.other, b.other] = [b, a]; };
+
+/** Ann, who shares, and Bob, who fetches. */
+function two() {
+  const [ann, bob] = [new Carrier(2), new Carrier(1)];
+  link(ann, bob);
+  const [annStore, bobStore] = [new Store(), new Store()];
+  const make = (store, ...carriers) => {
+    const files = new Files({ store, sha, carriers: () => carriers });
+    carriers.forEach(c => files.attach(c));
+    return files;
+  };
+  return { ann, bob, annStore, bobStore, make, anns: make(annStore, ann), bobs: make(bobStore, bob) };
+}
+let ids = 0;
+const share = async (files, bytes, name = 'a.bin') => (await files.share([new File([bytes], name)], 'room:r', refs => ({ files: refs.map(r => ({ ...r, file_id: `f${++ids}`, mime: '', owner: 'ann' })) }))).files[0];
+const bytesOf = async (files, id) => Buffer.from(await (await files.whole(id)).arrayBuffer());
+
+test('a file comes whole, in parts on the disk', async () => {
+  const { anns, bobs, bobStore } = two();
+  const bytes = randomBytes(9 * MB + 123);
+  const file = await share(anns, bytes);
+  assert.equal(bobs.state(file.file_id).is, 'remote');
+  await bobs.get(file, 'room:r');
+  assert.equal(bobs.moving, true);
+  await until(() => bobs.state(file.file_id).is === 'done');
+  assert.ok(bytes.equals(await bytesOf(bobs, file.file_id)));
+  assert.deepEqual((await bobStore.parts(file.file_id)).map(p => p.size > 4 * MB + 32768), [false, false, false], 'never all of it in memory');
+  assert.equal(bobs.fetched, bytes.length);
+  await until(() => !anns.moving);
+  await bobs.forget();
+  assert.equal(bobs.state(file.file_id).is, 'remote');
+  assert.equal(bobStore.blobs.size, 0);
+  const empty = await share(anns, Buffer.alloc(0));
+  await bobs.get(empty, 'room:r');
+  await until(() => bobs.state(empty.file_id).is === 'done');
+});
+
+test('goes on from where it stopped: a lost link, then the page started again', async () => {
+  const { ann, bob, anns, bobs, bobStore, make } = two();
+  const bytes = randomBytes(12 * MB);
+  const file = await share(anns, bytes), id = file.file_id;
+  await bobs.get(file, 'room:r');
+  await until(() => bobs.state(id).received > 2 * MB);
+  [ann.up, bob.up] = [false, false];
+  bob.dispatchEvent(new CustomEvent('gone', { detail: { peer: 1 } }));
+  ann.dispatchEvent(new CustomEvent('gone', { detail: { peer: 2 } }));
+  assert.equal(bobs.state(id).is, 'waiting');
+  [ann.up, bob.up] = [true, true];
+  bob.dispatchEvent(new CustomEvent('peer', { detail: { peer: 1 } }));
+  assert.equal(bobs.state(id).is, 'getting');
+  assert.ok(bob.asked[1].offset > 2 * MB);
+  await until(() => bobStore.blobs.size >= 2);
+  // The phone ended the page; what is on the disk stays.
+  [ann.up, bob.up] = [false, false];
+  const kept = bobStore.blobs.size;
+  const [ann2, bob2] = [new Carrier(2), new Carrier(1)];
+  link(ann2, bob2);
+  anns.attach(ann2);
+  const again = make(bobStore, bob2);
+  await again.start();
+  await until(() => again.state(id).is === 'done');
+  assert.ok(bob2.asked[0].offset >= kept * 4 * MB, `${bob2.asked[0].offset}`);
+  assert.ok(bytes.equals(await bytesOf(again, id)));
+});
+
+test('a slow disk: the owner is stopped and asked again, nothing piles up', async () => {
+  const { ann, bob, anns, bobs, bobStore } = two();
+  const bytes = randomBytes(60 * MB);
+  const file = await share(anns, bytes);
+  let go;
+  bobStore.slow = new Promise(done => { go = done; });
+  await bobs.get(file, 'room:r');
+  await until(() => bob.stopped === 1);
+  assert.equal(bobs.state(file.file_id).is, 'waiting');
+  await until(() => !anns.moving);
+  assert.ok(ann.sent < 45 * MB, `${ann.sent / MB} MB sent`);
+  go();
+  await until(() => bobs.state(file.file_id).is === 'done');
+  assert.ok(bytes.equals(await bytesOf(bobs, file.file_id)));
+});
+
+test('only the next bytes are taken', async () => {
+  const { ann, bob, anns, bobs } = two();
+  let go;
+  ann.gate = new Promise(done => { go = done; });
+  const bytes = randomBytes(1000);
+  const file = await share(anns, bytes), id = file.file_id;
+  await bobs.get(file, 'room:r');
+  const come = (offset, length) => bob.dispatchEvent(new CustomEvent('piece', { detail: { peer: 1, xfer: String(Carrier.last), offset, body: bytes.subarray(offset, offset + length) } }));
+  come(500, 100);
+  come(0, 400);
+  come(0, 400);
+  assert.equal(bobs.state(id).received, 400);
+  come(400, 600);
+  await until(() => bobs.state(id).is === 'done');
+  assert.ok(bytes.equals(await bytesOf(bobs, id)));
+  go();
+});
+
+test('what goes wrong is said, and can be tried again', async () => {
+  const { ann, bob, anns, bobs, bobStore } = two();
+  const file = await share(anns, randomBytes(100_000)), id = file.file_id;
+  ann.spoil = true;
+  await bobs.get(file, 'room:r');
+  await until(() => bobs.state(id).is === 'failed');
+  assert.equal(bobs.state(id).why, 'damaged');
+  assert.equal(bobStore.blobs.size, 0, 'nothing of it stays');
+  ann.spoil = false;
+  bobStore.space = 1000;
+  await bobs.get(file, 'room:r');
+  assert.equal(bobs.state(id).why, 'space');
+  bobStore.space = Infinity;
+  bobStore.broken = true;
+  await bobs.get(file, 'room:r');
+  await until(() => bobs.state(id).is === 'failed');
+  assert.equal(bobs.state(id).why, 'space');
+  bobStore.broken = false;
+  await bobs.get(file, 'room:r');
+  await until(() => bobs.state(id).is === 'done');
+  await bobs.get({ ...file, file_id: 'unknown' }, 'room:r');
+  await until(() => bobs.state('unknown').is === 'failed');
+  assert.equal(bobs.state('unknown').why, 'not-there');
+  assert.equal(bob.asked.length, 4);
+});
+
+test('asked of another device of the owner when the first does not have it', async () => {
+  const { bob, anns, bobStore, make } = two();
+  const file = await share(anns, randomBytes(1000));
+  const [phone, toPhone] = [new Carrier(9), new Carrier(7)];
+  link(phone, toPhone);
+  make(new Store(), phone);
+  const bobs = make(bobStore, toPhone, bob);
+  await bobs.get(file, 'room:r');
+  await until(() => bobs.state(file.file_id).is === 'done');
+  assert.equal(toPhone.asked.length, 1);
+});
+
+test('a busy owner is asked again; a cancelled file is forgotten', async () => {
+  const { ann, bob, anns, bobs, bobStore } = two();
+  let go;
+  ann.gate = new Promise(done => { go = done; });
+  const all = [];
+  for (let i = 0; i < 17; i++) all.push(await share(anns, randomBytes(50)));
+  for (const f of all) await bobs.get(f, 'room:r');
+  await until(() => bobs.state(all[16].file_id).is === 'waiting');
+  await bobs.cancel(all[0].file_id);
+  assert.equal(bobs.state(all[0].file_id).is, 'remote');
+  assert.equal(bob.stopped, 1);
+  go();
+  await until(() => all.slice(1).every(f => bobs.state(f.file_id).is === 'done'));
+  const big = await share(anns, randomBytes(20 * MB));
+  await bobs.get(big, 'room:r');
+  await until(() => bobStore.blobs.has(`${big.file_id} 0`));
+  await bobs.cancel(big.file_id);
+  assert.deepEqual([...bobStore.blobs.keys()].filter(k => k.startsWith(big.file_id)), []);
+  assert.equal(bobStore.files.has(big.file_id), false);
+});
+
+test('in voice big files go slower, small ones do not', async () => {
+  const { ann, bob, anns, bobs } = two();
+  const [big, small] = [await share(anns, randomBytes(9 * MB)), await share(anns, randomBytes(1000))];
+  bobs.busy = true;
+  await bobs.get(small, 'room:r');
+  await bobs.get(big, 'room:r');
+  assert.deepEqual(bob.asked.map(a => a.rate), [0, 2 * MB]);
+  await until(() => bobs.state(small.file_id).is === 'done');
+  const before = ann.sent;
+  await new Promise(done => setTimeout(done, 500));
+  assert.ok(ann.sent - before < 1.6 * MB, `${ann.sent - before} bytes in half a second`);
+  bobs.busy = false;
+  assert.deepEqual(bob.rates, [0]);
+  await until(() => bobs.state(big.file_id).is === 'done', 3000);
+  // Ours held for our own voice, too.
+  anns.busy = true;
+  await bobs.forget();
+  await bobs.get(big, 'room:r');
+  await new Promise(done => setTimeout(done, 300));
+  assert.equal(bobs.state(big.file_id).is, 'getting');
+  await bobs.cancel(big.file_id);
+});
+
+test('a picture is known from inside', async () => {
+  const png = Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n\0\0\0\rIHDR', 'latin1'), Buffer.from([0, 0, 2, 0, 0, 0, 1, 0])]);
+  assert.deepEqual(look(png), { type: 'image/png', width: 512, height: 256 });
+  // A photo: its small copy in APP1 (with a frame header of its own) is not its size.
+  const jpg = Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0, 12, 0xff, 0xd8, 0xff, 0xc0, 0, 5, 8, 0, 9, 9, 0xff, 0xc4, 0, 3, 0, 0xff, 0xc2, 0, 17, 8, 0x0b, 0xd0, 0x0f, 0xc0, 3]);
+  assert.deepEqual(look(jpg), { type: 'image/jpeg', width: 4032, height: 3024 });
+  assert.deepEqual(look(Buffer.from('GIF89a\x0a\0\x05\0', 'latin1')), { type: 'image/gif', width: 10, height: 5 });
+  const webp = Buffer.from('RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0\x7f\x07\0\x37\x04\0', 'latin1');
+  assert.deepEqual(look(webp), { type: 'image/webp', width: 1920, height: 1080 });
+  for (const no of ['MZ\x90\0', '', '<svg xmlns="http://www.w3.org/2000/svg">', '\xff\xd8\xff']) assert.equal(look(Buffer.from(no, 'latin1')), null, no);
+  const bomb = Buffer.from(png);
+  bomb.writeUInt32BE(60000, 16);
+  bomb.writeUInt32BE(60000, 20);
+  assert.equal(await pictureType(new Blob([bomb])), null, 'more dots than a phone has memory for');
+  assert.equal(await pictureType(new Blob([png])), 'image/png');
+});
+
+test('what is done with a file by its name and size', () => {
+  assert.equal(isAuto({ name: 'a.PNG', size: 5 * MB }), true);
+  assert.equal(isAuto({ name: 'a.png', size: 5 * MB + 1 }), false);
+  assert.equal(isAuto({ name: 'a.svg', size: 10 }), false);
+  assert.equal(clipType('game.final.MP4'), 'video/mp4');
+  assert.equal(clipType('mp4'), 'video/mp4');
+  assert.deepEqual(fits({ name: 'a.zip', size: 151 * MB }, true), { get: false, save: false, clip: null });
+  assert.deepEqual(fits({ name: 'a.zip', size: 150 * MB }, true), { get: true, save: true, clip: null });
+  assert.deepEqual(fits({ name: 'a.mp4', size: 900 * MB }, true), { get: true, save: false, clip: 'video/mp4' });
+  assert.equal(fits({ name: 'a.zip', size: 9000 * MB }, false).save, true);
+  assert.equal(plainName('photo\u202Egpj.exe'), 'photogpj.exe');
+  assert.equal(plainName('../../a:b.txt'), '.._.._a_b.txt');
+  assert.equal(plainName('\u0000'), 'file');
+});

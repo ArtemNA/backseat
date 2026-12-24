@@ -3,9 +3,11 @@
 // list stays beside the room, and a watched stream beside the room's chat (app.css).
 
 import { face, h, icon, iconButton, initials, linked, part } from './dom.js';
+import { isIos } from './install.js';
 import { inviteLink, newCode, readInvite } from './invite.js';
 import * as kept from './kept.js';
 import { writeProfile } from './profile.js';
+import { clipType, isAuto, isPicture, pictureType, small } from './picture.js';
 import { ALL, subscribe, subscription, unsubscribe } from './push.js';
 import { STRINGS } from './strings.js';
 
@@ -21,6 +23,23 @@ const OWN = 'own', AUTO = 'auto', BEST = '1080p60 8000', LIGHT = '720p30 2000';
 const QUALITIES = { [OWN]: null, [BEST]: '1080p60', '720p60 4000': '720p60', [LIGHT]: '720p30' };
 export const THEMES = ['dusk', 'slate', 'graphite', 'mocha', 'discord'];
 export const DEFAULTS = { suppress: true, quality: AUTO, mobile: LIGHT, lockText: true, theme: 'dusk' };
+
+const FILES_MAX = 10;
+/**
+ * The biggest file an iPhone saves: its share sheet, the only way out of an installed page,
+ * first takes the whole file into the page's memory, twice (WebKit's ShareDataReader), and a
+ * page that takes too much is ended.
+ */
+const SAVE_MAX = 150 * 1024 * 1024;
+
+/** A file's name with nothing in it that hides what it is (a turned-round ending) or leaves its folder. */
+export const plainName = name => name.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, '').replace(/[\\/:*?"<>|]/g, '_').trim() || 'file';
+
+/** What may be done with a file here: `get` it at all, `save` it, `clip` (its type) to play. */
+export function fits({ name, size }, ios) {
+  const save = !ios || size <= SAVE_MAX, clip = clipType(name);
+  return { get: save || clip !== null, save, clip };
+}
 
 const mobileKnown = () => navigator.connection?.type !== undefined;
 
@@ -39,6 +58,9 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
   const clock = new Intl.DateTimeFormat(lang, { hour: '2-digit', minute: '2-digit' });
   const day = new Intl.DateTimeFormat(lang, { weekday: 'short', day: 'numeric', month: 'long' });
   const drafts = new Map();
+  /** Chat to the files picked for its next message. */
+  const picked = new Map();
+  const ios = isIos({ ua: navigator.userAgent, touchPoints: navigator.maxTouchPoints });
   /** Where we are: {screen, place, conv}. */
   let at = { screen: 'home' };
   let screen = null, full = false, over = true, streamSound = true, push = null;
@@ -79,6 +101,7 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
   const back = () => trail().length > 1 ? goBack(1) : show({ screen: 'home' });
   const restore = () => {
     going = false;
+    root.querySelector('.viewer')?.close();
     const { screen, room, conv } = trail().at(-1);
     const place = room && app.places.find(p => p.saved.server === room.server && p.saved.room === room.room);
     show(room && !place ? { screen: 'home' } : { screen, place, conv });
@@ -162,7 +185,7 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
 
   let awake = null, wanting = false;
   const keepAwake = async () => {
-    const want = app.speaking !== null || app.watching !== null;
+    const want = app.speaking !== null || app.watching !== null || app.files.moving;
     if (!want) { awake?.release(); awake = null; }
     if (!want || document.hidden || wanting || (awake && !awake.released)) return;
     wanting = true;
@@ -254,11 +277,76 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
     return new Intl.NumberFormat(lang, { style: 'unit', unit: ['byte', 'kilobyte', 'megabyte', 'gigabyte'][at], maximumFractionDigits: at > 1 ? 1 : 0 }).format(bytes / 1024 ** at);
   };
   const thumb = said => /^(iVBORw0KGgo|\/9j\/)/.test(said ?? '') && h('img', { class: 'thumb', alt: '', src: `data:image/${said.startsWith('/') ? 'jpeg' : 'png'};base64,${said}` });
+
+  // ---- Files
+
+  const { files } = app;
+  /** The small pictures' addresses. */
+  const urls = new Map();
+  const urlOf = (id, blob) => {
+    if (!urls.has(id)) urls.set(id, URL.createObjectURL(blob));
+    return urls.get(id);
+  };
+  const save = async f => {
+    const name = plainName(f.name);
+    try {
+      const file = new File([await files.whole(f.file_id)], name, { type: isPicture(name) ? f.mime : clipType(name) ?? f.mime });
+      // An installed page on an iPhone cannot download: it would open the file with no way back.
+      if (ios) return await navigator.share({ files: [file] });
+      const url = URL.createObjectURL(file);
+      h('a', { href: url, download: name }).click();
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    } catch (error) {
+      if (error.name !== 'AbortError') { console.warn('saving:', error); toast(text.notSaved); }
+    }
+  };
+  const view = async f => {
+    const { save: savable, clip } = fits(f, ios);
+    const blob = await files.whole(f.file_id);
+    const type = clip ?? await pictureType(blob);
+    if (!type) return;
+    const url = URL.createObjectURL(new Blob([blob], { type }));
+    const shown = clip ? h(clip.startsWith('audio/') ? 'audio' : 'video', { src: url, controls: true, playsinline: true, autoplay: true, onerror: () => toast(text.noPlay) }) : h('img', { src: url, alt: f.name });
+    const box = h('dialog', { class: 'viewer', onclose: () => {
+      box.remove();
+      shown.removeAttribute('src');
+      URL.revokeObjectURL(url);
+    } }, h('header', { class: 'top' }, iconButton('back', text.close, () => box.close()), h('div', { class: 'titles' }, h('strong', {}, plainName(f.name)), h('div', { class: 'sub' }, savable ? size(f.size) : text.noSave)), savable && iconButton('down', text.saveIt, () => save(f))), shown);
+    root.append(box);
+    box.showModal();
+  };
+  /** Pictures come by themselves once in sight. */
+  const inSight = new IntersectionObserver(seen => {
+    for (const { target, isIntersecting } of seen) if (isIntersecting) { inSight.unobserve(target); target.sight(); }
+  });
+  const looking = new Set();
+  const lookAt = async f => {
+    if (looking.has(f.file_id)) return;
+    looking.add(f.file_id);
+    files.setThumb(f.file_id, await small(await files.whole(f.file_id)));
+    looking.delete(f.file_id);
+  };
+  const fileCard = (f, conv) => {
+    const id = f.file_id, can = fits(f, ios), percent = n => Math.floor(100 * n / Math.max(1, f.size));
+    const name = plainName(f.name), get = () => files.get(f, conv);
+    const card = part('div', { class: 'card' }, () => files.state(id), ({ is, received, why, sent, thumb: pic }) => {
+      if (is === 'done' && isPicture(name) && pic === undefined) lookAt(f);
+      const how = is === 'getting' ? `${percent(received)}%` : is === 'waiting' ? text.fileWaiting : is === 'failed' ? text.fileFailed[why] ?? why : is === 'remote' && !can.get ? text.tooBigHere : null;
+      const said = h('div', { class: 'sub' }, [size(f.size), how, sent !== undefined && text.taken(percent(sent))].filter(Boolean).join(' \u00b7 '));
+      if (is === 'done' && pic) return [h('button', { type: 'button', class: 'pic', 'aria-label': name, onclick: () => view(f) }, h('img', { src: urlOf(id, pic), alt: '' })), sent !== undefined && said];
+      const act = is === 'done' ? can.save && iconButton('down', text.saveIt, () => save(f)) : is === 'remote' ? can.get && iconButton('down', text.get, get) : is === 'failed' ? iconButton('down', text.retry, get) : iconButton('close', text.cancel, () => files.cancel(id));
+      return h('div', { class: 'file' }, is === 'done' && can.clip ? iconButton('play', text.openIt, () => view(f)) : icon('file'),
+        h('div', { class: 'space' }, h('div', { class: 'filename' }, name), said, is === 'getting' && h('progress', { max: f.size, value: received, 'aria-label': name })), act);
+    });
+    card.sight = () => { if (files.state(id).is === 'remote') get(); };
+    if (isAuto({ ...f, name })) inSight.observe(card);
+    return card;
+  };
   const message = (m, conv, answer, { said, delivered }) => h('article', { class: 'message' }, face(app.name(m.author), m.author, 36), h('div', { class: 'body' },
     h('div', { class: 'by' }, h('strong', {}, m.author === app.me ? app.myName : app.name(m.author)), h('time', { datetime: new Date(m.ts).toISOString() }, clock.format(m.ts))),
     m.reply_to && h('div', { class: 'answered' }, said ? lastLine(said) : '\u2026'),
     m.text && h('div', { class: 'text', onclick: e => { if (!e.target.closest('a') && !getSelection().toString()) menu(m, conv, answer); } }, linked(m.text)),
-    ...(m.files ?? []).map(f => h('div', { class: 'file' }, thumb(f.thumb) || icon('file'), h('div', {}, h('div', { class: 'filename' }, f.name), h('div', { class: 'sub' }, `${size(f.size)} \u00b7 ${text.filesLater}`)))),
+    ...(m.files ?? []).map(f => fileCard(f, conv)),
     ...(m.embeds ?? []).filter(e => /^https?:\/\//i.test(e.url) && URL.canParse(e.url)).map(e => h('a', { class: 'file', href: e.url, target: '_blank', rel: 'noopener noreferrer' }, thumb(e.thumb), h('div', {}, h('div', { class: 'sub' }, e.site), h('div', { class: 'filename' }, e.title)))),
     delivered && h('div', { class: 'sub' }, text.delivered)));
 
@@ -279,6 +367,10 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
         return [next && h('h2', { class: 'day' }, date), message(m, conv, answer, { said: all.find(x => x.id === m.reply_to), delivered: m.id === delivered })];
       });
     }));
+    log.update = () => {
+      log.firstChild.update();
+      for (const card of log.querySelectorAll('.card')) card.update();
+    };
     // The newest is at the bottom (app.css): the way up is negative.
     log.addEventListener('scroll', () => {
       if (-log.scrollTop + log.clientHeight < log.scrollHeight - 200 || app.history(conv, { limit: limit + 1 }).length <= limit) return;
@@ -294,12 +386,25 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
       field.style.height = 'auto';
       field.style.height = `${field.scrollHeight}px`;
     };
-    const send = () => {
-      if (!field.value.trim()) return;
-      try { app.send(conv, field.value.trim(), reply?.id); } catch (error) {
+    let reading = null;
+    const send = async () => {
+      const [said, some] = [field.value.trim(), picked.get(conv) ?? []];
+      if (reading !== null || !said && !some.length) return;
+      try {
+        if (some.length) {
+          reading = 0;
+          attached.update();
+          await app.share(conv, said, reply?.id, some, part => { reading = Math.floor(part * 100); attached.update(); });
+        } else app.send(conv, said, reply?.id);
+      } catch (error) {
         toast({ nobody: text.alone, big: text.tooBig }[error.message] ?? text.notSent);
         return;
+      } finally {
+        reading = null;
+        attached.update();
       }
+      picked.delete(conv);
+      attached.update();
       field.value = '';
       drafts.delete(conv);
       reply = null;
@@ -308,11 +413,20 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
       update();
     };
     const answering = part('div', { class: 'answering' }, () => reply && { by: app.name(reply.author), text: reply.text }, now => now && [h('span', {}, text.replyTo(now.by), h('br'), h('span', { class: 'sub' }, now.text)), iconButton('close', text.cancel, () => { reply = null; answering.update(); })]);
+    const attach = some => {
+      const all = [...picked.get(conv) ?? [], ...some];
+      if (all.length > FILES_MAX) toast(text.tooMany(FILES_MAX));
+      picked.set(conv, all.slice(0, FILES_MAX));
+      attached.update();
+    };
+    const attached = part('div', { class: 'attached' }, () => ({ reading, some: (picked.get(conv) ?? []).map(f => ({ name: plainName(f.name), size: f.size })) }), ({ reading, some }) => reading !== null ? h('span', { class: 'sub' }, text.reading(reading)) : some.map(({ name, size: bytes }, i) => h('div', { class: 'file' }, icon('file'), h('div', { class: 'space' }, h('div', { class: 'filename' }, name), h('div', { class: 'sub' }, size(bytes))), iconButton('close', text.detach(name), () => { picked.set(conv, picked.get(conv).toSpliced(i, 1)); attached.update(); }))));
+    const picker = h('input', { type: 'file', multiple: true, hidden: true, onchange: () => { attach([...picker.files]); picker.value = ''; } });
+    field.addEventListener('paste', e => { if (e.clipboardData.files.length) { e.preventDefault(); attach([...e.clipboardData.files]); } });
     // The finger on "send" does not take the keyboard away.
     const sending = iconButton('send', text.send, send, 'send');
     sending.addEventListener('pointerdown', e => e.preventDefault());
     requestAnimationFrame(fit);
-    return [log, h('div', { class: 'composer' }, answering, h('div', { class: 'field' }, field, sending))];
+    return [log, h('div', { class: 'composer' }, answering, attached, h('div', { class: 'field' }, iconButton('clip', text.attach, () => picker.click()), picker, field, sending))];
   };
 
   // ---- The screens
@@ -354,7 +468,7 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
     const [log, composer] = chat(place.conv, text.roomChat);
     const node = h('section', { class: 'room' }, head, stage, strip, h('div', { class: 'chat' }, log, composer));
     node.update = () => {
-      [head, ...shown, strip, log.firstChild].forEach(p => p.update());
+      [head, ...shown, strip, log].forEach(p => p.update());
       node.classList.toggle('watching', watched() !== null);
       root.classList.toggle('full', full && watched() !== null);
     };
@@ -366,7 +480,7 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
     const head = part('div', {}, () => ({ name: app.name(key), here: app.where(key) !== null, live: app.where(key) && app.members(app.where(key)).some(m => m.key === key && m.streaming) }), ({ name, here, live }) => top(name, live ? text.live(name) : here ? text.online : text.offline));
     const [log, composer] = chat(conv, app.name(key));
     const node = h('section', { class: 'room' }, head, h('div', { class: 'chat' }, log, composer));
-    node.update = () => { head.update(); log.firstChild.update(); };
+    node.update = () => { head.update(); log.update(); };
     return node;
   };
 
@@ -485,7 +599,7 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
     setTimeout(() => URL.revokeObjectURL(url), 60_000);
   };
   const settingsScreen = () => {
-    const all = part('div', { class: 'scroll' }, () => ({ settings, push: push?.on ?? null }), () => [
+    const all = part('div', { class: 'scroll' }, () => ({ settings, push: push?.on ?? null, fetched: files.fetched }), ({ fetched }) => [
       group(text.notifications, ...push ? [
         ...['private', 'room', 'stream', 'voice'].map(what => flip(text.tell[what], push.on.includes(what), () => tell(what, !push.on.includes(what)))),
         flip(text.lockText, settings.lockText, () => setSettings({ lockText: !settings.lockText })), act(text.turnOff, null, turnOff),
@@ -497,7 +611,8 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
       mobileKnown() && choose(text.mobile, Object.fromEntries(Object.entries(qualities()).filter(([q]) => q !== AUTO)), settings.mobile, mobile => setSettings({ mobile }))),
       group(text.profile, act(text.key, app.me.slice(0, 8), () => copy(app.me)), act(text.again, null, signIn), act(text.saveFile, null, () => ask(text.fileSecret, saveFile))),
       group(text.look, choose(text.theme, text.themes, settings.theme, theme => { document.documentElement.dataset.theme = theme; setSettings({ theme }); }),
-        choose(STRINGS[lang].language, Object.fromEntries(Object.entries(STRINGS).map(([code, { name }]) => [code, name])), lang, async language => { await kept.set({ language }); location.reload(); })),
+        choose(STRINGS[lang].language, Object.fromEntries(Object.entries(STRINGS).map(([code, { name }]) => [code, name])), lang, async language => { await kept.set({ language }); location.reload(); }),
+        fetched > 0 && act(text.kept, size(fetched), () => ask(text.forget(size(fetched)), () => files.forget().catch(() => toast(text.notKept))))),
       h('a', { class: 'quiet', href: 'check.html' }, STRINGS[lang].check),
     ]);
     const node = h('section', { class: 'room' }, top(text.settings, app.myName), all);

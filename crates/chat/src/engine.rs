@@ -514,6 +514,15 @@ impl Engine {
         v
     }
 
+    /// Tests only: a link `peer` opens, already proven as `key`'s.
+    #[cfg(test)]
+    pub(crate) fn prove_as(&self, peer: PeerId, key: &str) {
+        self.link_open(peer);
+        let mut i = self.inner.lock().unwrap();
+        let p = i.peers.get_mut(&peer).unwrap();
+        (p.proven, p.key) = (true, Some(key.into()));
+    }
+
     /// A chat's messages (see `ChatStore::list`).
     pub fn history(&self, conv: &str, before: Option<i64>, limit: usize) -> Vec<Message> {
         self.read(|s| s.list(conv, before, limit)).unwrap_or_default()

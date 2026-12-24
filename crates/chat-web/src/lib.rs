@@ -3,10 +3,13 @@
 //! every room, as on a PC.
 #![cfg(target_arch = "wasm32")]
 
+use chat::files_page::{FileCall, PageFile};
 use chat::push::Outcome;
 use chat::{Engine, Event, Identity, SendError, SqliteStore};
 use js_sys::Function;
+use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::path::Path;
 use std::sync::Arc;
@@ -60,13 +63,65 @@ pub fn read_qr(luma: &[u8], width: usize) -> Option<String> {
     image.detect_grids().into_iter().find_map(|g| g.decode().ok()).map(|(_, text)| text)
 }
 
+/// A SHA-256 taken piece by piece (a browser's own takes only the whole of it, in memory).
+#[wasm_bindgen]
+#[derive(Default)]
+pub struct Sha(Sha256);
+
+#[wasm_bindgen]
+impl Sha {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Sha {
+        Sha::default()
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    /// The hash of all of it (hex). A new one starts.
+    pub fn hex(&mut self) -> String {
+        chat::hex(&self.0.finalize_reset())
+    }
+}
+
+/// A piece of a file that came. `xfer` is text here and below: a page's numbers are too short.
+#[wasm_bindgen(getter_with_clone)]
+pub struct Piece {
+    pub xfer: String,
+    pub offset: f64,
+    pub body: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct Shared {
+    name: String,
+    size: u64,
+    sha256: String,
+}
+
+fn number(xfer: &str) -> u64 {
+    xfer.parse().unwrap_or(0)
+}
+
+/// Why nothing was sent: 'nobody', 'big', 'empty', 'not-allowed' or the store's words.
+fn not_sent(e: SendError) -> JsValue {
+    error(match e {
+        SendError::NobodyOnline => "nobody".to_string(),
+        SendError::TooBig => "big".to_string(),
+        SendError::Empty => "empty".to_string(),
+        SendError::NotAllowed => "not-allowed".to_string(),
+        SendError::Store(e) => e,
+    })
+}
+
 /// One room's chat.
 #[wasm_bindgen]
 pub struct Chat {
     engine: Engine,
     /// What the engine said during a call: told to the page after it, when the page may call
     /// the engine again.
-    events: Arc<Here<RefCell<Vec<Event>>>>,
+    events: Arc<Here<RefCell<Vec<Value>>>>,
     on_event: Function,
 }
 
@@ -90,9 +145,14 @@ impl Chat {
             },
             move |e| {
                 let said = &said;
-                said.0.borrow_mut().push(e);
+                said.0.borrow_mut().extend(shown(e));
             },
         );
+        let said = events.clone();
+        engine.set_file_page(move |c| {
+            let said = &said;
+            said.0.borrow_mut().push(asked(c));
+        });
         engine.set_binding(move |peer| {
             let binding = &binding;
             binding.0.call1(&JsValue::NULL, &(peer as f64).into()).ok()?.as_string()
@@ -134,19 +194,62 @@ impl Chat {
         chat::dm_conv(self.engine.my_key(), key)
     }
 
-    /// Sends a message; its id. Throws 'nobody', 'big', 'empty', 'not-allowed' or the store's words.
+    /// Sends a message; its id. Throws as `not_sent`.
     pub fn send(&self, conv: &str, text: &str, reply_to: Option<String>) -> Result<String, JsValue> {
         let sent = self.engine.send(conv, text, reply_to);
         self.tell();
-        sent.map(|m| m.id).map_err(|e| {
-            error(match e {
-                SendError::NobodyOnline => "nobody".to_string(),
-                SendError::TooBig => "big".to_string(),
-                SendError::Empty => "empty".to_string(),
-                SendError::NotAllowed => "not-allowed".to_string(),
-                SendError::Store(e) => e,
-            })
-        })
+        sent.map(|m| m.id).map_err(not_sent)
+    }
+
+    // ---- Files: the page has the bytes (web/src/files.js, `chat::files_page`)
+
+    /// Sends a message with files, [{name, size, sha256}] (JSON); it (JSON), with their ids. Throws as `send`.
+    #[wasm_bindgen(js_name = shareFiles)]
+    pub fn share_files(&self, conv: &str, text: &str, reply_to: Option<String>, files: &str) -> Result<String, JsValue> {
+        let files: Vec<Shared> = serde_json::from_str(files).map_err(error)?;
+        let files = files.into_iter().map(|f| PageFile { name: f.name, size: f.size, sha256: f.sha256 }).collect();
+        let sent = self.engine.share_page_files(conv, text, reply_to, files);
+        self.tell();
+        sent.map(|m| json!(m).to_string()).map_err(not_sent)
+    }
+
+    /// Asks a file's owner for it from byte `offset`, at most `rate` bytes a second (0: any), but
+    /// for the devices in `without`: {peer, xfer} (JSON); none: no device of theirs is here.
+    #[wasm_bindgen(js_name = askFile)]
+    pub fn ask_file(&self, file: &str, offset: f64, rate: f64, without: Vec<f64>) -> Result<Option<String>, JsValue> {
+        let without: Vec<u64> = without.into_iter().map(|p| p as u64).collect();
+        let asked = self.engine.ask_page_file(file, offset as u64, rate as u64, &without).map_err(error)?;
+        Ok(asked.map(|(peer, xfer)| json!({ "peer": peer, "xfer": xfer.to_string() }).to_string()))
+    }
+
+    /// Our limit for a transfer to us changed.
+    #[wasm_bindgen(js_name = fileRate)]
+    pub fn file_rate(&self, peer: f64, xfer: &str, rate: f64) {
+        self.engine.page_file_rate(peer as u64, number(xfer), rate as u64);
+    }
+
+    /// We want no more of a transfer.
+    #[wasm_bindgen(js_name = stopFile)]
+    pub fn stop_file(&self, peer: f64, xfer: &str) {
+        self.engine.stop_page_file(peer as u64, number(xfer));
+    }
+
+    /// We do not send what they asked for.
+    #[wasm_bindgen(js_name = refuseFile)]
+    pub fn refuse_file(&self, peer: f64, xfer: &str, why: &str) {
+        self.engine.refuse_page_file(peer as u64, number(xfer), why);
+    }
+
+    /// A piece of a file as it goes on `peer`'s files channel; empty: it must not go.
+    #[wasm_bindgen(js_name = piece)]
+    pub fn piece(&self, peer: f64, xfer: &str, offset: f64, body: &[u8]) -> Vec<u8> {
+        self.engine.page_piece(peer as u64, number(xfer), offset as u64, body)
+    }
+
+    /// What came on `peer`'s files channel; none: not a piece of theirs.
+    #[wasm_bindgen(js_name = openPiece)]
+    pub fn open_piece(&self, peer: f64, data: &[u8]) -> Option<Piece> {
+        self.engine.open_page_piece(peer as u64, data).map(|p| Piece { xfer: p.xfer.to_string(), offset: p.offset as f64, body: p.body })
     }
 
     /// A chat's last `limit` messages before `before` (ms; none: up to now), oldest first (JSON).
@@ -240,14 +343,14 @@ impl Chat {
             if said.is_empty() {
                 return;
             }
-            for e in said.into_iter().filter_map(shown) {
+            for e in said {
                 let _ = self.on_event.call1(&JsValue::NULL, &e.to_string().into());
             }
         }
     }
 }
 
-/// An event for the page; None for what it does not show (files and direct connections).
+/// An event for the page; None for what it does not show (direct connections).
 fn shown(e: Event) -> Option<Value> {
     Some(match e {
         Event::Message { msg, live } => json!({ "type": "message", "message": msg, "live": live }),
@@ -260,4 +363,14 @@ fn shown(e: Event) -> Option<Value> {
         Event::TooOld { peer } => json!({ "type": "too-old", "peer": peer }),
         Event::File { .. } | Event::Upload { .. } | Event::Direct { .. } => return None,
     })
+}
+
+/// What a member's link says of files.
+fn asked(c: FileCall) -> Value {
+    match c {
+        FileCall::Get { peer, file_id, xfer, offset, rate } => json!({ "type": "file-asked", "peer": peer, "file": file_id, "xfer": xfer.to_string(), "offset": offset, "rate": rate }),
+        FileCall::Rate { peer, xfer, rate } => json!({ "type": "file-rate", "peer": peer, "xfer": xfer.to_string(), "rate": rate }),
+        FileCall::Stop { peer, xfer } => json!({ "type": "file-stop", "peer": peer, "xfer": xfer.to_string() }),
+        FileCall::Refused { peer, xfer, why } => json!({ "type": "file-refused", "peer": peer, "xfer": xfer.to_string(), "why": why }),
+    }
 }

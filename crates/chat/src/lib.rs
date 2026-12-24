@@ -6,6 +6,7 @@
 
 pub mod engine;
 pub mod files;
+pub mod files_page;
 pub mod markup;
 pub mod model;
 /// The post-quantum layer's primitives (0.5; Windows, where libcrypto comes with GStreamer).
@@ -49,7 +50,7 @@ pub fn now_ms() -> i64 {
     time::SystemTime::now().duration_since(time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
-pub(crate) fn hex(b: &[u8]) -> String {
+pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 

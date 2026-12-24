@@ -9,6 +9,8 @@ const SAVE_MS = 1000;
 /**
  * Events (`detail`): `message` {message, live}, `delivered` {id, count}, `peer` {peer, key, name,
  * trusted}, `gone` {peer}, `key-changed` {key, name}, `in-between` {peer, key, name},
+ * `file-asked` {peer, file, xfer, offset, rate}, `file-rate` {peer, xfer, rate}, `file-stop`
+ * {peer, xfer}, `file-refused` {peer, xfer, why} and `piece` {peer, xfer, offset, body} (files.js),
  * `too-old` {peer}, `busy` {peer, since, now} (another device of this person is in voice or
  * watching since then, or no more), `not-kept` (an error: the history is not saved).
  */
@@ -33,6 +35,7 @@ export class RoomChat extends EventTarget {
     links.addEventListener('open', e => this.#chat.open(e.detail.peer), { signal });
     links.addEventListener('closed', e => this.#chat.closed(e.detail.peer), { signal });
     links.addEventListener('text', e => this.#chat.frame(e.detail.peer, e.detail.text), { signal });
+    links.addEventListener('data', e => this.#data(e.detail), { signal });
     // A phone may end a page in the background without another word.
     globalThis.document?.addEventListener('visibilitychange', () => this.#shown(!document.hidden), { signal });
     this.#opened = this.#shown(!globalThis.document?.hidden);
@@ -45,6 +48,23 @@ export class RoomChat extends EventTarget {
 
   /** Sends a message; its id. Throws 'nobody' (no one it is for is here), 'big' or 'empty'. */
   send(conv, text, replyTo) { return this.#chat.send(conv, text, replyTo); }
+
+  /** Sends a message with files, [{name, size, sha256}]; it, with their ids. Throws as `send`. */
+  share(conv, text, replyTo, files) { return JSON.parse(this.#chat.shareFiles(conv, text, replyTo, JSON.stringify(files))); }
+
+  /** Done when this chat is over. */
+  get signal() { return this.#stop.signal; }
+
+  // Files (files.js); `chat_web.js` says what each does.
+  askFile(id, offset, rate, without) { return JSON.parse(this.#chat.askFile(id, offset, rate, new Float64Array(without)) ?? 'null'); }
+  fileRate(peer, xfer, rate) { this.#chat.fileRate(peer, xfer, rate); }
+  stopFile(peer, xfer) { this.#chat.stopFile(peer, xfer); }
+  refuseFile(peer, xfer, why) { this.#chat.refuseFile(peer, xfer, why); }
+  fileRoom(peer) { return this.#links.fileRoom(peer); }
+  sendPiece(peer, xfer, offset, body) {
+    const piece = this.#stop.signal.aborted ? [] : this.#chat.piece(peer, xfer, offset, body);
+    return piece.length > 0 && this.#links.sendData(peer, piece);
+  }
 
   /** The last messages of a chat before `before` (ms), oldest first. */
   history(conv, { before, limit = 50 } = {}) { return JSON.parse(this.#chat.history(conv, before, limit)); }
@@ -125,6 +145,14 @@ export class RoomChat extends EventTarget {
   /** What the browser could not keep is said, and nothing stops for it. */
   async #keep(act) {
     try { await act; } catch (error) { this.dispatchEvent(new CustomEvent('not-kept', { detail: error })); }
+  }
+
+  #data({ peer, data }) {
+    const piece = this.#chat.openPiece(peer, new Uint8Array(data));
+    if (!piece) return;
+    const { xfer, offset, body } = piece;
+    piece.free();
+    this.dispatchEvent(new CustomEvent('piece', { detail: { peer, xfer, offset, body } }));
   }
 
   #tell({ type, ...detail }) {

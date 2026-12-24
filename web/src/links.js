@@ -9,6 +9,8 @@ const KEEPALIVE = 'ka';
 const KEEPALIVE_MS = 2000;
 const DEAD_MS = 6000;
 const OPEN_MS = 20000;
+/** No more than this waits in a files channel (the app's `HIGH`): the chat's text keeps its place. */
+const HIGH = 256 * 1024;
 
 /** The m-lines, in the app's order. */
 const TRACKS = ['voice', 'video', 'sound'];
@@ -58,6 +60,28 @@ export class Links extends EventTarget {
     if (chat?.readyState !== 'open') return false;
     chat.send(text);
     return true;
+  }
+
+  /** A piece of a file to `peer`; false when its channel is not open. */
+  sendData(peer, data) {
+    const files = this.#links.get(peer)?.files;
+    if (files?.readyState !== 'open') return false;
+    files.send(data);
+    return true;
+  }
+
+  /** Done when `peer`'s files channel has room for more: true; false: there is no channel. */
+  async fileRoom(peer) {
+    const files = this.#links.get(peer)?.files;
+    while (files?.readyState === 'connecting' || (files?.readyState === 'open' && files.bufferedAmount > HIGH)) {
+      files.bufferedAmountLowThreshold = HIGH / 2;
+      await new Promise(done => {
+        files.addEventListener('bufferedamountlow', done, { once: true });
+        // A channel that closes says nothing here.
+        setTimeout(done, 200);
+      });
+    }
+    return files?.readyState === 'open';
   }
 
   /** What a chat proof on the link with `peer` is tied to; null with no link up. */
