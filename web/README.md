@@ -45,8 +45,7 @@ What is here:
   notifications (`check-sw.js`); gives a report to copy. Not a part of the app.
 - `sw.js`, `manifest.webmanifest`, `icons`: what a browser needs to install it.
 
-What is not: the volume of a person or a stream (only on and off:
-an iPhone lets no page set it), streaming.
+What is not: the volume of one person, streaming.
 
 No packages from npm; the chat's engine is built with `./build.sh` (what it needs is said there).
 Tests, with Node 22 or newer (the engine's are left out when it is not built):
