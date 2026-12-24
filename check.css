@@ -1,0 +1,8 @@
+/* The phone check (check.html): not a part of the app. */
+main { max-width: 480px; text-align: left; }
+section { margin: 24px 0; }
+h2 { margin: 0 0 8px; color: var(--bright); font-size: 20px; }
+label { display: block; margin-bottom: 12px; }
+input:not([type=checkbox]) { width: 100%; min-height: 44px; padding: 0 12px; border: 1px solid #434456; border-radius: 8px; background: #2b2c3a; color: var(--text); font: inherit; }
+video { width: 100%; margin-bottom: 12px; border-radius: 8px; background: #000; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
