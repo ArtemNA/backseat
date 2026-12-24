@@ -63,8 +63,9 @@ struct State {
     assessed: HashMap<String, chat::files::Assessment>,
     /// Members whose post-quantum key changed during this run (`Event::KeyChanged`).
     key_changed: std::collections::HashSet<String>,
-    /// Members proven with another key than the one known for their name in that room: their
-    /// media waits for the user's "Trust" (round 6 of the review).
+    /// Members proven with another key than the one known for their name in that room, or with
+    /// another name than the room shows: their chat, files and media wait for the user's
+    /// "Trust" (round 6 of the review).
     held: Vec<Held>,
     /// Members whose link was held by someone in between during this run (`Event::InBetween`).
     in_between: std::collections::HashSet<String>,
@@ -174,7 +175,7 @@ fn start(s: &Arc<Session>, name: &str) -> bool {
     let direct = s.direct;
     let session = Arc::downgrade(s);
     let engine = Arc::new_cyclic(|weak: &Weak<Engine>| {
-        let weak = weak.clone();
+        let (weak, admits) = (weak.clone(), weak.clone());
         Engine::new(
         id.clone(),
         name,
@@ -200,7 +201,8 @@ fn start(s: &Arc<Session>, name: &str) -> bool {
                         // review). (Not on a direct connection: its other side is named by its
                         // invite.) A link from an id the room does not list yet waits for it (3 s
                         // at most; not listed then: held, as another name: round 9 of the review).
-                        let listed = || session.upgrade().and_then(|s| s.peers().into_iter().find(|x| x.id == *peer)).map(|x| chat::files::shown_name(&x.name).chars().take(protocol::MAX_NAME_LEN).collect::<String>());
+                        // One listed later is let in then (`relist`).
+                        let listed = || listed_name(&session, *peer);
                         let shown = if direct {
                             None
                         } else {
@@ -215,22 +217,32 @@ fn start(s: &Arc<Session>, name: &str) -> bool {
                             }
                         };
                         let unlisted = !direct && shown.is_none();
-                        let other = if unlisted { Some("?".to_string()) } else { shown.filter(|n| chat::files::name_key(n) != chat::files::name_key(name)) };
+                        let other = if unlisted { Some("?".to_string()) } else { shown.and_then(|n| other_name(n, name)) };
                         if *trusted && other.is_none() {
                             match &on {
-                                Some(on) => l.proven_on(*peer, on),
+                                Some(on) => {
+                                    l.proven_on(*peer, on);
+                                    if let Some(e) = admits.upgrade() {
+                                        e.admit(*peer, key, name);
+                                    }
+                                }
                                 None => eprintln!("chat: {peer} proved itself off its link; nothing goes"),
                             }
                         } else {
                             // Another key than the ones known for that name here, or another
-                            // name: its media waits for the user's
+                            // name: its chat, files and media wait for the user's
                             // "Trust" (`trust_held`).
                             if let Some(n) = &other {
-                                eprintln!("chat: {peer} proved itself as another name than the room shows ({}); its media waits for the user", crate::api::loggable(n));
+                                eprintln!("chat: {peer} proved itself as another name than the room shows ({}); its chat, files and media wait for the user", crate::api::loggable(n));
                             }
                             let mut st = state().lock().unwrap();
-                            st.held.retain(|h| !(h.room == ev_room && h.peer == *peer));
-                            st.held.push(Held { room: ev_room.clone(), peer: *peer, key: key.clone(), name: name.clone(), shown: other, on, links: Arc::downgrade(&l), session: session.clone() });
+                            // Not when its link went while its name was waited for: `PeerGone`
+                            // came already and nothing would take it off the bar again. (One that
+                            // goes from here on is taken off by it: the link is marked dead first.)
+                            if on.as_ref().is_none_or(|on| on.alive()) {
+                                st.held.retain(|h| !(h.room == ev_room && h.peer == *peer));
+                                st.held.push(Held { room: ev_room.clone(), peer: *peer, key: key.clone(), name: name.clone(), shown: other, unlisted, trusted: *trusted, on, links: Arc::downgrade(&l), session: session.clone() });
+                            }
                             drop(st);
                             bump();
                         }
@@ -252,6 +264,8 @@ fn start(s: &Arc<Session>, name: &str) -> bool {
     let wl = Arc::downgrade(&links);
     engine.set_binding(move |peer| wl.upgrade().and_then(|l| l.binding(peer)));
     links.require_proof();
+    // Chat and files too go only to those let in above, or by the user (`trust_held`).
+    engine.admit_by_app();
     let w = Arc::downgrade(&engine);
     links.on_link(move |peer, open| {
         if let Some(e) = w.upgrade() {
@@ -323,6 +337,7 @@ fn start_ticker() {
         .spawn(|| loop {
             std::thread::sleep(std::time::Duration::from_secs(5));
             crate::dm_direct::prune();
+            recheck_unlisted();
             let engines: Vec<Arc<Engine>> = state().lock().unwrap().rooms.values().map(|r| r.engine.clone()).collect();
             for e in engines {
                 e.tick();
@@ -379,14 +394,86 @@ struct Held {
     name: String,
     /// The name the room shows for it when not the one it proved itself with.
     shown: Option<String>,
+    /// The room did not list it yet (`shown` is "?").
+    unlisted: bool,
+    /// Its key is the one known for its name (or the first seen).
+    trusted: bool,
     /// The link it proved itself on: trusted, only that one's media goes.
     on: Option<media::chat::LinkToken>,
     links: Weak<media::chat::ChatLinks>,
     session: Weak<Session>,
 }
 
-/// Members whose key is not the one known for their name: (room, key, name). Their voice and
-/// stream wait for `trust_held`.
+/// The name the room shows for the member with id `peer` (None: not listed).
+fn listed_name(session: &Weak<Session>, peer: u64) -> Option<String> {
+    let p = session.upgrade()?.peers().into_iter().find(|x| x.id == peer)?;
+    Some(chat::files::shown_name(&p.name).chars().take(protocol::MAX_NAME_LEN).collect())
+}
+
+/// `shown`, when it does not read as `proved`, the name a member proved itself with.
+fn other_name(shown: String, proved: &str) -> Option<String> {
+    Some(shown).filter(|n| chat::files::name_key(n) != chat::files::name_key(proved))
+}
+
+/// Those held as not listed whom the room lists by now (`listed`: the name it shows): one with
+/// the known key and the name it proved is taken off `held` and returned, to be let in; the
+/// others wait on for the user, with the name the room shows.
+fn relist(held: &mut Vec<Held>, listed: impl Fn(&Held) -> Option<String>) -> Vec<Held> {
+    let mut good = vec![];
+    for mut h in std::mem::take(held) {
+        if h.unlisted {
+            if let Some(n) = listed(&h) {
+                h.unlisted = false;
+                h.shown = other_name(n, &h.name);
+                if h.trusted && h.shown.is_none() {
+                    good.push(h);
+                    continue;
+                }
+            }
+        }
+        held.push(h);
+    }
+    good
+}
+
+/// A slow server listed a member only after its proof was waited for: checked again (`relist`),
+/// or a known friend's chat, files and media waited for a "Trust" nobody should have to press.
+fn recheck_unlisted() {
+    let waiting: Vec<(String, u64, Weak<Session>)> = state().lock().unwrap().held.iter().filter(|h| h.unlisted).map(|h| (h.room.clone(), h.peer, h.session.clone())).collect();
+    if waiting.is_empty() {
+        return;
+    }
+    // Looked up out of the chat's lock.
+    let names: HashMap<(String, u64), String> = waiting.into_iter().filter_map(|(room, peer, s)| Some(((room, peer), listed_name(&s, peer)?))).collect();
+    if names.is_empty() {
+        return;
+    }
+    let good = relist(&mut state().lock().unwrap().held, |h| names.get(&(h.room.clone(), h.peer)).cloned());
+    for h in good {
+        eprintln!("chat: {} is listed now, with the name it proved", h.peer);
+        let_in(&h);
+    }
+    bump();
+}
+
+/// The chat, files and media of a member held until now go.
+fn let_in(h: &Held) {
+    if let Some((e, _)) = engine(&h.room) {
+        e.admit(h.peer, &h.key, &h.name);
+    }
+    if let Some(l) = h.links.upgrade() {
+        if let Some(on) = &h.on {
+            l.proven_on(h.peer, on);
+        }
+    }
+    // Its voice offer while held was not taken: started over.
+    if let Some(s) = h.session.upgrade() {
+        s.restart_voice_with(h.peer);
+    }
+}
+
+/// Members whose key is not the one known for their name: (room, key, name). Their chat, files,
+/// voice and stream wait for `trust_held`.
 pub fn held_keys() -> Vec<HeldKey> {
     state().lock().unwrap().held.iter().map(|h| HeldKey { room: h.room.clone(), peer: h.peer, key: h.key.clone(), name: h.name.clone(), shown: h.shown.clone() }).collect()
 }
@@ -402,7 +489,7 @@ pub struct HeldKey {
 }
 
 /// The user trusts the new key of the member held in `room` with `key`: kept for its name, its
-/// media goes. Off the UI's thread (it writes the store).
+/// chat, files and media go. Off the UI's thread (it writes the store).
 pub fn trust_held(room: &str, peer: u64, key: &str) {
     let h = {
         let mut st = state().lock().unwrap();
@@ -415,17 +502,11 @@ pub fn trust_held(room: &str, peer: u64, key: &str) {
         // kept for it: trusted for now only (else a click made anyone that name: round 8).
         if h.shown.is_none() {
             e.trust(&h.name, &h.key);
+            let name = e.person_name(&h.name, &h.key);
+            state().lock().unwrap().names.insert(h.key.clone(), name);
         }
     }
-    if let Some(l) = h.links.upgrade() {
-        if let Some(on) = &h.on {
-            l.proven_on(h.peer, on);
-        }
-    }
-    // Its voice offer while held was not taken: started over.
-    if let Some(s) = h.session.upgrade() {
-        s.restart_voice_with(h.peer);
-    }
+    let_in(&h);
     eprintln!("chat: the user trusted a member's new key ({})", crate::api::loggable(&h.name));
     bump();
 }
@@ -450,6 +531,13 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
         Event::File { file_id, state: chat::FileState::Done { path } } => Some((file_id.clone(), chat::files::assess(&path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), path))),
         _ => None,
     };
+    // The name to show for someone (looked up before the chat's lock: it reads the store). The
+    // one a member online proved stays: one on an old message of theirs does not replace it.
+    let named = engine.upgrade().and_then(|en| match &e {
+        Event::Message { msg, live } => (*live || !en.peers().iter().any(|(_, k, _)| *k == msg.author)).then(|| en.person_name(&msg.name, &msg.author)),
+        Event::Peer { key, name, .. } | Event::Direct { key, name, .. } => Some(en.person_name(name, key)),
+        _ => None,
+    });
     let mut st = state().lock().unwrap();
     if let Some((id, a)) = assessed {
         st.assessed.insert(id, a);
@@ -470,7 +558,9 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
             for id in auto {
                 auto_download(engine.clone(), id, msg.author.clone());
             }
-            st.names.insert(msg.author.clone(), msg.name.clone());
+            if let Some(n) = named {
+                st.names.insert(msg.author.clone(), n);
+            }
             // A private chat is one, whichever room it came through (it lives on "Home").
             let dm = msg.conv.starts_with("dm:");
             let here = st.viewing.as_ref().is_some_and(|(r, c)| *c == msg.conv && (dm || r == room));
@@ -507,12 +597,12 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
                     st.direct_pair = Some(pair);
                 }
             }
-            st.names.insert(key, name);
+            st.names.insert(key, named.unwrap_or(name));
         }
         Event::Upload { file_id, peer, sent, size } => {
             st.uploads.entry(file_id).or_default().insert(peer, (sent, size));
         }
-        Event::Direct { key, name, what, id, text, .. } => direct_step = Some((key, name, what, id, text)),
+        Event::Direct { key, name, what, id, text, .. } => direct_step = Some((key, named.unwrap_or(name), what, id, text)),
         // The links know (`attach`), the UI reads it there.
         Event::TooOld { .. } => {}
         Event::InBetween { key, name, .. } => {
@@ -717,7 +807,7 @@ pub fn chat_convs(room: &str) -> Vec<ChatConv> {
     out
 }
 
-/// The members online in a room's chat (proven): (session id, key, name).
+/// The members online in a room's chat (proven and let in): (session id, key, name).
 pub fn chat_peers(room: &str) -> Vec<(u64, String, String)> {
     engine(room).filter(|(_, alive)| *alive).map(|(e, _)| e.peers()).unwrap_or_default()
 }
@@ -740,7 +830,8 @@ pub fn chat_messages_before(room: &str, conv: &str, before: Option<i64>, limit: 
         .into_iter()
         .map(|m| {
             let mine = m.author == me;
-            MsgView { delivered: if mine { e.delivered(&m.id) } else { 0 }, id: m.id, mine, author: m.author, name: m.name, ts: m.ts, text: m.text, embeds: m.embeds, files: m.files }
+            let name = e.name_shown(&m);
+            MsgView { delivered: if mine { e.delivered(&m.id) } else { 0 }, id: m.id, mine, author: m.author, name, ts: m.ts, text: m.text, embeds: m.embeds, files: m.files }
         })
         .collect()
 }
@@ -822,7 +913,7 @@ fn name_from_history(e: &Engine, convs: &[String], me: &str) {
     for (c, other) in missing {
         // The newest of theirs among the last 200 (a long one-sided run can leave none: then
         // the key, as before, until they write or come).
-        let name = e.history(&c, None, 200).into_iter().rev().find(|m| m.author == other && !m.name.is_empty()).map(|m| m.name);
+        let name = e.history(&c, None, 200).into_iter().rev().find(|m| m.author == other && !m.name.is_empty()).map(|m| e.person_name(&m.name, &m.author));
         if let Some(n) = name {
             state().lock().unwrap().names.entry(other).or_insert(n);
         }
@@ -839,6 +930,7 @@ pub fn chat_dms() -> Vec<DmItem> {
     for (r, e, alive) in &engines {
         if *alive {
             for (_, k, n) in e.peers() {
+                let n = e.person_name(&n, &k);
                 online.entry(k).or_insert((r.clone(), n));
             }
         }
@@ -892,7 +984,8 @@ pub fn chat_search(mut q: chat::Search, limit: usize) -> Vec<Found> {
         .into_iter()
         .map(|m| {
             let mine = m.author == me;
-            Found { conv: m.conv.clone(), msg: MsgView { delivered: if mine { e.delivered(&m.id) } else { 0 }, id: m.id, mine, author: m.author, name: m.name, ts: m.ts, text: m.text, embeds: m.embeds, files: m.files } }
+            let name = e.name_shown(&m);
+            Found { conv: m.conv.clone(), msg: MsgView { delivered: if mine { e.delivered(&m.id) } else { 0 }, id: m.id, mine, author: m.author, name, ts: m.ts, text: m.text, embeds: m.embeds, files: m.files } }
         })
         .collect()
 }
@@ -1039,6 +1132,30 @@ mod identity_tests {
         assert_eq!(super::once_made(&KEY, &turn, || None), None);
         assert_eq!(super::once_made(&KEY, &turn, || Some(1)), Some(&1));
         assert_eq!(super::once_made(&KEY, &turn, || Some(2)), Some(&1));
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::{relist, Held};
+    use std::sync::Weak;
+
+    /// One the server listed late is let in by itself only with its known key and the name it
+    /// proved; the others go on waiting for the user.
+    #[test]
+    fn one_listed_late_is_let_in_only_as_itself() {
+        let h = |peer, unlisted, trusted| Held { room: "R".into(), peer, key: format!("k{peer}"), name: "Bob".into(), shown: Some("?".into()), unlisted, trusted, on: None, links: Weak::new(), session: Weak::new() };
+        // 1: itself; 2: another name; 3: another key; 4: still not listed; 5: held as shown
+        // under another name, not as unlisted.
+        let mut held = vec![h(1, true, true), h(2, true, true), h(3, true, false), h(4, true, true), h(5, false, true)];
+        let good = relist(&mut held, |h| match h.peer {
+            2 => Some("Eve".into()),
+            4 => None,
+            _ => Some("bob".into()),
+        });
+        assert_eq!(good.iter().map(|h| h.peer).collect::<Vec<_>>(), [1]);
+        let left: Vec<_> = held.iter().map(|h| (h.peer, h.shown.as_deref(), h.unlisted)).collect();
+        assert_eq!(left, [(2, Some("Eve"), false), (3, None, false), (4, Some("?"), true), (5, Some("?"), false)]);
     }
 }
 
