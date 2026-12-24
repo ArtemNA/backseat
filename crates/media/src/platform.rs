@@ -882,6 +882,15 @@ pub fn since_input() -> std::time::Duration {
     }
 }
 
+/// The window in front is one of this program's.
+#[cfg(windows)]
+pub fn in_front() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    pid == std::process::id()
+}
+
 /// The screen is locked (Win+L).
 #[cfg(windows)]
 pub fn screen_locked() -> bool {
@@ -921,6 +930,10 @@ pub fn gamepad_in_use() -> bool {
 #[cfg(not(windows))]
 pub fn since_input() -> std::time::Duration {
     std::time::Duration::ZERO
+}
+#[cfg(not(windows))]
+pub fn in_front() -> bool {
+    true
 }
 #[cfg(not(windows))]
 pub fn screen_locked() -> bool {
