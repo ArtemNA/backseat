@@ -23,6 +23,9 @@ What is here:
 - `src/sdp.js`: what has to be rewritten between a browser's SDP and the app's.
 - `src/chat.js` and `pkg/` (made by `build.sh` from `crates/chat-web`): the chat, the app's own engine
   in WebAssembly, its history kept by the browser (`src/kept.js`).
+- `src/files.js`: the chat's files, both ways, on the disk (`src/filestore.js`) and never whole in
+  memory; `src/picture.js`: what of them shows here. An iPhone saves one of at most 150 MB: its share
+  sheet takes the whole file into memory.
 - `src/push.js`, `src/pushed.js`, `sw.js`: notifications while the app is closed. A member's app or
   page encrypts each for the phone (`crates/chat/src/push.rs`); a page's go through the signaling
   server (`POST /push`), as push services take none from a page.
@@ -32,7 +35,7 @@ What is here:
   notifications (`check-sw.js`); gives a report to copy. Not a part of the app.
 - `sw.js`, `manifest.webmanifest`, `icons`: what a browser needs to install it.
 
-What is not: files in the chat (their names show), the volume of a person or a stream (only on and off:
+What is not: the volume of a person or a stream (only on and off:
 an iPhone lets no page set it), streaming.
 
 No packages from npm; the chat's engine is built with `./build.sh` (what it needs is said there).

@@ -23,12 +23,12 @@ class PairedLinks extends EventTarget {
   emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })); }
 }
 
-function pair(t, { profiles = [newProfile(engine), newProfile(engine)], prints = ['AA|BB', 'AA|BB'] } = {}) {
+function pair(t, { profiles = [newProfile(engine), newProfile(engine)], prints = ['AA|BB', 'AA|BB'], shows, names = ['ann', 'bob'] } = {}) {
   const links = [new PairedLinks(), new PairedLinks()];
   links.forEach((l, i) => { l.other = links[1 - i]; l.peer = 2 - i; l.print = prints[i]; });
   const members = links.map((l, i) => {
     const events = [];
-    const chat = new RoomChat(engines[i], { profile: profiles[i], name: ['ann', 'bob'][i], room: 'R', links: l });
+    const chat = new RoomChat(engines[i], { profile: profiles[i], name: names[i], room: 'R', links: l, shows: i ? undefined : shows });
     for (const type of ['message', 'delivered', 'peer', 'gone', 'in-between']) chat.addEventListener(type, e => events.push([type, e.detail]));
     t.after(() => chat.stop());
     return { chat, events, links: l };
@@ -63,6 +63,35 @@ test('two members prove who they are, seal the link and talk', { skip }, async t
   assert.equal(bob.events.at(-1)[1].message.conv, secret);
   ann.links.emit('closed', { peer: ann.links.peer });
   assert.equal(ann.events.at(-1)[0], 'gone');
+});
+
+test('a member under another name than the room shows waits to be trusted', { skip }, async t => {
+  let shown = null;
+  const [ann, bob] = pair(t, { shows: () => shown, names: ['ann2', 'tim'] });
+  await settle();
+  const met = () => ann.events.filter(e => e[0] === 'peer').map(e => e[1].trusted);
+  assert.deepEqual(met(), [], 'not listed yet: nothing to ask');
+  shown = 'Tom';
+  ann.chat.relist();
+  assert.deepEqual(met(), [false]);
+  bob.chat.send(bob.chat.room, 'hi');
+  await settle();
+  assert.ok(!ann.events.some(e => e[0] === 'message'), 'nothing is taken');
+  assert.throws(() => ann.chat.send(ann.chat.room, 'hi'), /nobody/);
+  ann.chat.trust(ann.links.peer);
+  await settle();
+  assert.deepEqual(met(), [false, true]);
+  assert.equal(ann.events.find(e => e[0] === 'message')[1].message.text, 'hi', 'caught up');
+});
+
+test('one the room lists late is let in by itself', { skip }, async t => {
+  let shown = null;
+  const [ann] = pair(t, { shows: () => shown, names: ['ann3', 'Rob'] });
+  await settle();
+  shown = 'R\u043Eb';
+  ann.chat.relist();
+  assert.equal(ann.events.find(e => e[0] === 'peer')[1].trusted, true, 'as the names read, not as they are written');
+  ann.chat.send(ann.chat.room, 'hi');
 });
 
 test('a proof made for another link is not taken', { skip }, async t => {

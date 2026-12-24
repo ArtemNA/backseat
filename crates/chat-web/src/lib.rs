@@ -55,6 +55,12 @@ pub fn save() -> Result<Vec<u8>, JsValue> {
     chat::store::save_db(Path::new(DB)).map_err(error)
 }
 
+/// Whether two names read the same (look-alike letters are one).
+#[wasm_bindgen(js_name = sameName)]
+pub fn same_name(a: &str, b: &str) -> bool {
+    chat::files::name_key(a) == chat::files::name_key(b)
+}
+
 /// What a QR code in a grey picture says (`luma`: a byte a pixel, rows of `width`).
 #[wasm_bindgen(js_name = readQr)]
 pub fn read_qr(luma: &[u8], width: usize) -> Option<String> {
@@ -148,6 +154,8 @@ impl Chat {
                 said.0.borrow_mut().extend(shown(e));
             },
         );
+        // The page looks at the name the room shows, too.
+        engine.admit_by_app();
         let said = events.clone();
         engine.set_file_page(move |c| {
             let said = &said;
@@ -270,6 +278,19 @@ impl Chat {
     /// How many others have our message `id`.
     pub fn delivered(&self, id: &str) -> usize {
         self.engine.delivered(id)
+    }
+
+    /// Lets the member on link `peer` in, who proved `key` as `name`: chat and files go both ways.
+    pub fn admit(&self, peer: f64, key: &str, name: &str) {
+        self.engine.admit(peer as u64, key, name);
+        self.tell();
+    }
+
+    /// The name of the person with `key`, who calls themselves `name`: with the start of the key
+    /// when it is another's or ours.
+    #[wasm_bindgen(js_name = personName)]
+    pub fn person_name(&self, name: &str, key: &str) -> String {
+        self.engine.person_name(name, key)
     }
 
     /// The user trusts `key` for `name` in this room.

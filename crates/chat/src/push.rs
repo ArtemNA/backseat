@@ -369,7 +369,7 @@ impl Engine {
     pub fn set_push(&self, mine: Option<Mine>) {
         let old = std::mem::replace(&mut self.push.state.lock().unwrap().mine, mine.clone());
         let Some(device) = mine.or(old).map(|m| m.device) else { return };
-        for (peer, key) in self.trusted_peers() {
+        for (peer, key) in self.peers().into_iter().map(|(p, k, _)| (p, k)) {
             let to = self.push.address_for(&key).map(|(_, a)| a);
             self.send_push_address(peer, &device, to);
         }

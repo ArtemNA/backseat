@@ -181,7 +181,7 @@ pub struct Files {
 /// `BUSY` and asks again a little later (`files_retry`).
 const MAX_UPS_PER_PEER: usize = 16;
 const MAX_UPS: usize = 64;
-const BUSY: &str = "too many at once";
+pub(crate) const BUSY: &str = "too many at once";
 /// What a device says that does not have the file asked for (any more).
 pub(crate) const NOT_THERE: [&str; 2] = ["not here", "gone or changed"];
 /// How long a download told `BUSY` waits before asking again.
@@ -1328,7 +1328,6 @@ impl Engine {
         }
     }
 
-    /// A member proved who they are: downloads of their files that wait go on.
     /// Downloads whose owner was busy (`BUSY`) and whose wait is over ask again (the engine's
     /// tick, every few seconds).
     pub(crate) fn files_retry(&self) {
@@ -1349,6 +1348,7 @@ impl Engine {
         }
     }
 
+    /// A member was let in (`Engine::admit`): downloads of their files that wait go on.
     pub(crate) fn files_peer_back(&self, key: &str) {
         let ids: Vec<String> = self.files.downs.lock().unwrap().iter().filter(|(_, d)| d.file.owner == key && matches!(d.state, FileState::Waiting { .. })).map(|(id, _)| id.clone()).collect();
         for id in ids {

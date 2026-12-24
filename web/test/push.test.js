@@ -61,7 +61,11 @@ test('the server gets it as from a member, and its refusals are for later', asyn
 test('from the engine of one to the closed phone of another', { skip }, async () => {
   const [ann, bob] = [newProfile(engine), newProfile(engine)].map(p => ({ ...p, public: engine.publicKey(p.key, p.pq) }));
   const wires = [], jobs = [], events = [];
-  const make = (who, name, i) => new engines[i].Chat(who.key, who.pq, name, 'R', (_, text) => wires.push([1 - i, text]), e => events.push([i, JSON.parse(e)]), () => 'AA|BB');
+  const said = (i, e) => {
+    events.push([i, e]);
+    if (e.type === 'peer') chats[i].admit(e.peer, e.key, e.name);
+  };
+  const make = (who, name, i) => new engines[i].Chat(who.key, who.pq, name, 'R', (_, text) => wires.push([1 - i, text]), e => said(i, JSON.parse(e)), () => 'AA|BB');
   const chats = [make(ann, 'ann', 0), make(bob, 'bob', 1)];
   chats[0].setPusher(j => jobs.push(JSON.parse(j)));
   const master = toText(crypto.getRandomValues(new Uint8Array(32)));
