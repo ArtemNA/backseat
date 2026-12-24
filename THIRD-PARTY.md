@@ -11,11 +11,11 @@ License, version 2.1 or later (the texts in `licenses/gstreamer-1.0`,
 gst-plugins-good — `rtp`, `rtpmanager`, `autodetect` — are under the same license). GLib, GObject, GIO, GModule and proxy-libintl are under the LGPL as
 well, libnice under LGPL 2.1 or MPL 1.1.
 
-- Version: GStreamer 1.28.8, the official MSVC x86_64 build from
+- Version: GStreamer 1.28.9, the official MSVC x86_64 build from
   <https://gstreamer.freedesktop.org/download/>.
 - Source code: <https://gstreamer.freedesktop.org/src/> (gstreamer, gst-plugins-base,
-  gst-plugins-good, gst-plugins-bad, version 1.28.8) and the build recipes in cerbero,
-  <https://gitlab.freedesktop.org/gstreamer/cerbero>, tag `1.28.8`.
+  gst-plugins-good, gst-plugins-bad, version 1.28.9) and the build recipes in cerbero,
+  <https://gitlab.freedesktop.org/gstreamer/cerbero>, tag `1.28.9`.
 - These libraries are used unmodified and linked dynamically: each is a separate DLL in
   the installation folder (plugins in `gstreamer-1.0`) and can be replaced with a
   compatible build of your own.
@@ -25,7 +25,7 @@ well, libnice under LGPL 2.1 or MPL 1.1.
 The plugins `gstrsrtp.dll` (RTP for AV1) and `gstdav1d.dll` (AV1 decoding with dav1d) come
 from gst-plugins-rs, whose plugins are under the MIT, Apache 2.0 or LGPL 2.1-or-later
 license (texts in `licenses/gst-plugins-rs`). They are used unmodified, from the same
-GStreamer 1.28.8 build; source: <https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs>.
+GStreamer 1.28.9 build; source: <https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs>.
 
 ## Voice noise suppression
 
