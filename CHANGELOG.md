@@ -9,6 +9,10 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 - On a phone, the list of members shows one row for each person, and closing and opening the page quickly no longer lists you several times.
 - On a phone, your PC is in your own row of that list (*You · in voice on your other device*), also while it is still being connected, and a friend who is in the room is no longer listed again under *Others who wrote here*. Works with friends and PCs on older versions.
 
+**Backseat on a Mac or Linux, in the browser.** The [web page](https://artemna.github.io/backseat/) now opens there at once and looks like the Windows app: voice, chat with files, watching streams and notifications, with a new profile made on the spot or the one from your PC. It can be installed as an app, but does not have to be. A profile made in a browser is only there, so the page offers to save its file.
+
+**A new profile on a phone.** Without Backseat on a PC, a phone can now start with a profile of its own. The QR code stays the first choice, and the app asks before it makes a second person of you.
+
 ## 0.6.0-beta.2
 
 **Chat and files wait for your *Trust* too.** Someone who comes under a name you know, but with another security key, or whose name is not the one the room shows, now gets nothing from you until you press *Trust*: no room history, no new messages, no files. Before, only their voice and stream waited. Once you trust them (and they you, if they are asked too), both of you catch up on what was missed. Each person decides for their own app: the room's chat still passes through those in the room who trust them, or who have not updated.
