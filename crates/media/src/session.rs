@@ -233,27 +233,21 @@ impl Session {
         Self::join_resuming(url, room, name, title, None)
     }
 
-    /// Like `join_titled`, taking back the place an earlier start of the app kept (see
-    /// `ServerClient::join_resuming`). That start's stream and watches are gone: the server
-    /// and the streamers it watched are told so.
+    /// Like `join_titled`; `resume` is the place an earlier start of the app kept (it closed with
+    /// no Leave: a crash, an update). That place is taken back only to leave it, then the room is
+    /// joined anew. All that start had with the others ended with it, but under the same id they
+    /// were not told: they held on to its links (the voice hung at "connecting"), and never said
+    /// again that they are away, idle, in a direct connection or what they play, which they tell
+    /// a newcomer only (2026-12-24). Every version does all that by itself for one who left and
+    /// joined.
     pub fn join_resuming(url: &str, room: &str, name: &str, title: Option<&str>, resume: Option<Resume>) -> Result<(Arc<Self>, mpsc::Receiver<Event>), String> {
-        let (client, rx) = ServerClient::join_resuming(url, room, name, title, resume)?;
-        let resumed = client.resumed;
+        let (mut client, mut rx) = ServerClient::join_resuming(url, room, name, title, resume)?;
         if client.resumed {
-            eprintln!("session: took back our place {} from an earlier start", client.id);
-            client.send(ClientMsg::SetStreaming { streaming: false });
-            for p in client.peers.iter().filter(|p| p.streaming) {
-                client.send(ClientMsg::Unsubscribe { streamer: p.id });
-            }
+            eprintln!("session: left the place {} of an earlier start, joining anew", client.id);
+            client.leave_and_wait(Duration::from_secs(1));
+            (client, rx) = ServerClient::join_titled(url, room, name, title)?;
         }
-        let (s, events) = Self::run(client, rx, room, name, false)?;
-        // That start may have been in voice: the others drop its connections and its place.
-        if resumed {
-            for id in s.peers().iter().map(|p| p.id).filter(|id| *id != s.id) {
-                s.voice_link(id).send("bye", "");
-            }
-        }
-        Ok((s, events))
+        Self::run(client, rx, room, name, false)
     }
 
     /// Joins a room the apps make for themselves (`protocol::service`); `pass`: the codes of our
@@ -1009,19 +1003,15 @@ impl Session {
     }
 
     /// Voice with `id` over the pair's one connection. The lower id starts it once that is up,
-    /// and says "via"; the other side joins at once where it knows the connection, else at
-    /// "via".
+    /// and says "via"; the other side joins as soon as it knows the connection. It waits for
+    /// that too: a "via" that came before the connection is known here is not said again (the
+    /// voice hung at "connecting", 2026-12-24).
     fn voice_connect(&self, voice: &Voice, id: PeerId) {
         let Some(chat) = self.chat() else {
             eprintln!("voice: no connections with the members here; none with {id}");
             return;
         };
-        if self.id >= id {
-            if let Some(p) = chat.peer(id) {
-                self.voice_add(voice, id, p);
-            }
-            return;
-        }
+        let starts = self.id < id;
         let Some(voice) = self.voice().filter(|v| std::ptr::eq(Arc::as_ptr(v), voice)) else { return };
         // One wait per member at a time (a second "hi" meanwhile). Keyed by the voice too: a
         // leave and join within the wait is a new voice, whose wait must not be refused for the
@@ -1040,8 +1030,8 @@ impl Session {
             if v.has(id) || !s.state.lock().unwrap().voice_members.contains(&id) {
                 return true;
             }
-            let Some(p) = chat.peer(id).filter(|p| p.up()) else { return false };
-            if s.voice_add(&v, id, p) {
+            let Some(p) = chat.peer(id).filter(|p| !starts || p.up()) else { return false };
+            if s.voice_add(&v, id, p) && starts {
                 s.voice_link(id).send("via", "");
             }
             true
