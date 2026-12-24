@@ -27,7 +27,7 @@ async fn start(key: Option<server::TempKey>) -> String {
 /// What the server says to a join: Ok(welcome id, resume token) or Err(error text).
 async fn join(url: &str, room: &str, name: &str, resume: Option<protocol::Resume>) -> (Ws, Result<(u64, String), String>) {
     let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-    let m = ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume };
+    let m = ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume, pass: vec![] };
     ws.send(Message::Text(m.to_json().into())).await.unwrap();
     let r = match next(&mut ws, Duration::from_secs(2)).await {
         Some(ServerMsg::Welcome { id, token, .. }) => Ok((id, token.unwrap())),

@@ -1,7 +1,7 @@
 //! `POST /push`: takes a notification from a member's web page to a push service, which a page
 //! may not ask itself (the services allow no other site's requests). The app asks them directly.
 //! The body is encrypted for the phone it goes to; nothing of it is kept or logged. Only for who
-//! is in a room now, and only to the push services there are.
+//! is in a room now (not one the apps make for themselves), and only to the push services there are.
 
 use crate::Server;
 use axum::extract::{DefaultBodyLimit, State};
@@ -73,7 +73,7 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 async fn forward(server: &Server, limits: &Limits, text: &str) -> Response {
     let refuse = |status, why: &str| answer(status, format!("{{\"error\":\"{why}\"}}"));
     let Ok(ask) = serde_json::from_str::<Ask>(text) else { return refuse(StatusCode::BAD_REQUEST, "not a notification") };
-    let here = server.rooms.lock().unwrap().peers.get(&ask.id).is_some_and(|p| p.token == ask.token);
+    let here = server.rooms.lock().unwrap().peers.get(&ask.id).is_some_and(|p| p.token == ask.token && protocol::service::kind(&p.room).is_none());
     if !here {
         return refuse(StatusCode::FORBIDDEN, "not in a room");
     }

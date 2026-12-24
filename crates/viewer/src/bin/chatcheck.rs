@@ -51,7 +51,7 @@ fn parse_script(s: &str) -> Vec<Step> {
 /// `--give FILE`: gives that profile to who reads the code printed (`chat::handover`), as the
 /// app's "Add a phone" does, saying yes by itself. (Elsewhere the chat has no libcrypto.)
 #[cfg(windows)]
-fn give_profile(server: &str, file: &str) {
+fn give_profile(server: &str, file: &str, pass: Vec<String>) {
     use chat::handover::{Giver, Invite, Link, Step};
     struct Files(Weak<media::chat::ChatLinks>);
     impl Link for Files {
@@ -64,7 +64,7 @@ fn give_profile(server: &str, file: &str) {
     }
     let invite = Invite::new(server).expect("a key");
     println!("give: {}", invite.text());
-    let (s, _events) = Session::join(server, &invite.room(), "pc").expect("joined");
+    let (s, _events) = Session::join_service(server, &invite.room(), "pc", pass).expect("joined");
     let links = s.start_chat(IceConfig { stun: None, pinned: None }).expect("chat links");
     let file = file.to_string();
     let giver = Giver::new(invite, Files(Arc::downgrade(&links)), move || std::fs::read(&file).map_err(|e| e.to_string()));
@@ -134,7 +134,7 @@ fn main() {
     };
     #[cfg(windows)]
     if let Some(file) = give {
-        return give_profile(&server, &file);
+        return give_profile(&server, &file, vec![room]);
     }
     let started = Instant::now();
     // Tests only: STREAMER_DEBUG_NET_BLACKOUT and the like put this member's one connections

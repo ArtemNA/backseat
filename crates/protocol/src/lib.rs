@@ -36,6 +36,10 @@ pub enum ClientMsg {
         /// Takes back our place after the connection broke: same id, nobody else told.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume: Option<Resume>,
+        /// Into a room of `service` only: codes of rooms we are in on this server. One that
+        /// opens only its owner's rooms opens these for who has one of them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pass: Vec<String>,
     },
     /// Leaving on purpose: the server drops us at once instead of keeping our place for a
     /// reconnect.
@@ -191,9 +195,62 @@ pub mod temp {
     }
 }
 
+/// Rooms the apps make for themselves, named by what they are for: no person sees them or is
+/// invited there. The server keeps them small, so that they are of no use as ordinary rooms.
+/// An older server takes them for ordinary ones.
+pub mod service {
+    use super::temp::ABC;
+
+    /// "Add a phone": the profile's way to another device (`chat::handover`).
+    pub const HANDOVER: &str = "handover-";
+    /// Where one person's devices meet (`chat::handover::devices_room`).
+    pub const DEVICES: &str = "devices-";
+    /// Symbols after the prefix.
+    const LEN: usize = 12;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Kind {
+        Handover,
+        Devices,
+    }
+
+    impl Kind {
+        /// Two in a handover, and one more: a second device that read the code is noticed, and
+        /// ends it.
+        pub fn max_members(self) -> usize {
+            match self {
+                Kind::Handover => 3,
+                Kind::Devices => 8,
+            }
+        }
+    }
+
+    /// Offers and answers of one connection.
+    pub const MAX_PAYLOAD_LEN: usize = 32 * 1024;
+    pub const MAX_MSGS_PER_SEC: u32 = 100;
+    /// Codes looked at in `Join::pass`.
+    pub const MAX_PASS: usize = 64;
+
+    /// What `room` is for; None: an ordinary room.
+    pub fn kind(room: &str) -> Option<Kind> {
+        let is = |prefix| room.strip_prefix(prefix).is_some_and(|c: &str| c.len() == LEN && c.bytes().all(|b| ABC.contains(&b)));
+        [(HANDOVER, Kind::Handover), (DEVICES, Kind::Devices)].into_iter().find(|(p, _)| is(*p)).map(|(_, k)| k)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_rooms_are_known_by_their_names() {
+        use service::{kind, Kind};
+        assert_eq!(kind("handover-GT7GSGEHZY96"), Some(Kind::Handover));
+        assert_eq!(kind("devices-GT7GSGEHZY96"), Some(Kind::Devices));
+        for other in ["GT7GSGEHZY96", "devices-", "devices-gt7gsgehzy96", "devices-GT7GSGEHZY9", "devices-GT7GSGEHZY966", "handover-devices-GT7G", "Devices-GT7GSGEHZY96"] {
+            assert_eq!(kind(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn round_trip() {
@@ -213,7 +270,7 @@ mod tests {
         assert_eq!(parse_client(r#"{"type":"subscribe","streamer":7}"#).unwrap(), m);
         assert_eq!(
             parse_client(r#"{"type":"join","room":"r","name":"n"}"#).unwrap(),
-            ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None }
+            ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None, pass: vec![] }
         );
         assert!(matches!(parse_server(r#"{"type":"welcome","id":1,"room":"r","peers":[]}"#).unwrap(), ServerMsg::Welcome { title: None, .. }));
     }

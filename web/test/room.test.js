@@ -64,6 +64,22 @@ test('takes its place back after a break; who left meanwhile is said to have lef
   room.leave();
 });
 
+test('a room only the apps use: our rooms of now are named each time', t => {
+  setup(t);
+  let ours = ['A'];
+  const room = new Room('ws://server/ws', { room: 'devices-X', name: 'device', pass: () => ours });
+  const socket = () => FakeSocket.made.at(-1);
+  socket().open();
+  assert.deepEqual(socket().sent[0], { type: 'join', room: 'devices-X', name: 'device', pass: ['A'] });
+  socket().say({ type: 'welcome', id: 5, room: 'devices-X', peers: [], token: 't' });
+  ours = ['B'];
+  socket().close();
+  t.mock.timers.tick(500);
+  socket().open();
+  assert.deepEqual(socket().sent[0], { type: 'join', room: 'devices-X', name: 'device', resume: { id: 5, token: 't' }, pass: ['B'] });
+  room.leave();
+});
+
 test('a place lost for good: everyone from before is gone, those here are new', t => {
   const { room, events, socket } = setup(t);
   socket().open();

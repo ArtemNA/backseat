@@ -247,6 +247,13 @@ impl Session {
         Ok((s, events))
     }
 
+    /// Joins a room the apps make for themselves (`protocol::service`); `pass`: the codes of our
+    /// rooms on this server.
+    pub fn join_service(url: &str, room: &str, name: &str, pass: Vec<String>) -> Result<(Arc<Self>, mpsc::Receiver<Event>), String> {
+        let (client, rx) = ServerClient::join_service(url, room, name, pass)?;
+        Self::run(client, rx, room, name, false)
+    }
+
     /// A session over `client`, with server messages arriving on `rx`.
     fn run(client: Arc<ServerClient>, rx: mpsc::Receiver<ServerMsg>, room: &str, name: &str, direct: bool) -> Result<(Arc<Self>, mpsc::Receiver<Event>), String> {
         let (tx, events) = mpsc::channel();

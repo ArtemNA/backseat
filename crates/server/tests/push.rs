@@ -23,21 +23,30 @@ fn ask(id: u64, token: &str, endpoint: &str, body: &str) -> String {
     format!("{{\"id\":{id},\"token\":\"{token}\",\"endpoint\":\"{endpoint}\",\"authorization\":\"vapid\",\"ttl\":60,\"body\":\"{body}\"}}")
 }
 
+/// Joins `room`: the place's id and token.
+async fn place(ws: &mut (impl SinkExt<Message> + StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin), room: &str) -> (u64, String) {
+    let join = ClientMsg::Join { room: room.into(), name: "a".into(), title: None, resume: None, pass: vec![] };
+    assert!(ws.send(Message::Text(join.to_json().into())).await.is_ok());
+    loop {
+        if let Some(Ok(Message::Text(t))) = ws.next().await {
+            if let Ok(ServerMsg::Welcome { id, token, .. }) = protocol::parse_server(&t) {
+                return (id, token.unwrap());
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn only_members_only_to_push_services() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = listener.local_addr().unwrap().to_string();
     tokio::spawn(server::serve(listener, server::Server::new(server::Config::default())));
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{base}/ws")).await.unwrap();
-    let join = ClientMsg::Join { room: "room-push".into(), name: "a".into(), title: None, resume: None };
-    ws.send(Message::Text(join.to_json().into())).await.unwrap();
-    let (id, token) = loop {
-        if let Some(Ok(Message::Text(t))) = ws.next().await {
-            if let Ok(ServerMsg::Welcome { id, token, .. }) = protocol::parse_server(&t) {
-                break (id, token.unwrap());
-            }
-        }
-    };
+    let (id, token) = place(&mut ws, "room-push").await;
+    // A place in a room the apps make for themselves is not one.
+    let (mut other, _) = tokio_tungstenite::connect_async(format!("ws://{base}/ws")).await.unwrap();
+    let (service, its) = place(&mut other, "devices-GT7GSGEHZY96").await;
+    assert_eq!(post(&base, ask(service, &its, GOOGLE, "zz")).await.0, 403);
 
     let (status, text, from) = post(&base, ask(id, "wrong", GOOGLE, "00")).await;
     assert_eq!((status, from.as_deref()), (403, Some("*")), "{text}");

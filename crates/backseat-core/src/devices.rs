@@ -134,6 +134,23 @@ fn servers(app: &App) -> Vec<String> {
     out
 }
 
+/// The codes of our rooms on `server`, open or saved: what opens the devices' room and a new
+/// phone's there (`protocol::service`).
+pub(crate) fn rooms_on(app: &App, server: &str) -> Vec<String> {
+    let mut keys: Vec<String> = app.background.lock().unwrap().iter().map(|(k, _)| k.clone()).collect();
+    keys.extend(app.joined.lock().unwrap().clone());
+    keys.extend(app.kept.lock().unwrap().iter().map(|k| k.key()));
+    rooms_in(&keys, server)
+}
+
+/// Of places' keys ("server|room|name").
+fn rooms_in(keys: &[String], server: &str) -> Vec<String> {
+    let mut out: Vec<String> = keys.iter().filter_map(|k| k.strip_prefix(server)?.strip_prefix('|')?.split('|').next()).map(String::from).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Keeps a place in the devices' room on each server we are on.
 fn meet(app: &App) {
     let Some(room) = chats::devices_room() else { return };
@@ -159,7 +176,7 @@ fn meet(app: &App) {
     }
     gone.iter().for_each(|s| s.leave());
     for server in join {
-        match Session::join(&server, &room, NAME) {
+        match Session::join_service(&server, &room, NAME, rooms_on(app, &server)) {
             Ok((s, events)) => {
                 chats::attach(&s, NAME);
                 // Its end is seen by `left`: the events are read so that they do not pile up.
@@ -170,7 +187,7 @@ fn meet(app: &App) {
                     m.wait = FIRST_RETRY;
                 }
             }
-            // A server that opens only its owner's rooms, or none now.
+            // One that opens only its owner's rooms and is older than this, or none now.
             Err(e) => eprintln!("devices: no room for our devices on this server: {e}"),
         }
     }
@@ -210,6 +227,12 @@ mod tests {
         assert!(yields(Some(5), Some(9), false));
         assert!(!yields(Some(9), Some(5), false));
         assert!(!yields(None, Some(5), true) && !yields(Some(5), None, true));
+    }
+
+    #[test]
+    fn the_rooms_of_one_server() {
+        let keys = ["ws://a/ws|TWO|me", "ws://a/ws|ONE|me", "ws://a/ws|ONE|other", "ws://a/ws2|NOT|me", "ws://b/ws|NOT|me", "|NOT|me"].map(String::from);
+        assert_eq!(rooms_in(&keys, "ws://a/ws"), ["ONE", "TWO"]);
     }
 
     #[test]

@@ -6,6 +6,7 @@ use chat::handover::{Giver, Invite, Link};
 pub use chat::handover::{Step, GOOD_FOR};
 use media::chat::ChatLinks;
 use media::session::Session;
+use protocol::temp::OWNER_ONLY;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -46,10 +47,13 @@ fn server(app: &App) -> Option<String> {
     open.or_else(|| app.kept.lock().unwrap().first().map(|k| k.server.clone())).filter(|s| !s.is_empty())
 }
 
-/// Joins the room of a new code. Off the UI's thread: the server may take a while to answer.
+/// Joins the room of a new code; "not-allowed": the server opens only its owner's rooms, and is
+/// older than this or knows none of ours. Off the UI's thread: the server may take a while to
+/// answer.
 pub fn start(app: &App, history: bool) -> Result<Adding, String> {
     let invite = Invite::new(&server(app).ok_or("no-server")?)?;
-    let (session, events) = Session::join(&invite.server, &invite.room(), "pc")?;
+    let pass = devices::rooms_on(app, &invite.server);
+    let (session, events) = Session::join_service(&invite.server, &invite.room(), "pc", pass).map_err(|e| if e.ends_with(OWNER_ONLY) { "not-allowed".into() } else { e })?;
     let Some(links) = session.start_chat(media::config::IceConfig::default()) else { return Err("no links".into()) };
     let giver = Giver::new(invite.clone(), Files(Arc::downgrade(&links)), move || profile::for_phone(history));
     let g = Arc::downgrade(&giver);

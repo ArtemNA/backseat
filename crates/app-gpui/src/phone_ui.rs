@@ -78,6 +78,7 @@ impl Dots {
 fn failed(why: &str) -> SharedString {
     match why {
         "no-server" => t("phone.no_server").into(),
+        "not-allowed" => t("phone.not_allowed").into(),
         "expired" => t("phone.expired").into(),
         "refused" => t("phone.refused").into(),
         "twice" => t("phone.twice").into(),

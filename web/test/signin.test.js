@@ -13,8 +13,8 @@ test('only Backseat\u2019s own code is one', () => {
 
 test('the rooms are the ones the app goes to', async () => {
   // As crates/chat/src/handover.rs makes them.
-  assert.equal(await devicesRoom({ key: '11'.repeat(32) }), 'GT7GSGEHZY96');
-  assert.equal(await Taking.room({ key: toBytes(KEY) }), '5EKP0X62F4ET');
+  assert.equal(await devicesRoom({ key: '11'.repeat(32) }), 'devices-GT7GSGEHZY96');
+  assert.equal(await Taking.room({ key: toBytes(KEY) }), 'handover-5EKP0X62F4ET');
 });
 
 /** The app's side: pieces of `parts`, sealed. */

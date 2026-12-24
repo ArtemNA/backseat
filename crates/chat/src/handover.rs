@@ -9,6 +9,7 @@
 use crate::pq::{hkdf, open, seal, NONCE};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::Engine as _;
+use protocol::service::{DEVICES, HANDOVER};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,7 +24,7 @@ const PIECE: usize = 48 * 1024;
 const QUEUED: u64 = 1 << 20;
 const MAX_NAME: usize = 40;
 
-/// Twelve symbols, as an ordinary room's code, from `bytes`.
+/// Twelve symbols from `bytes`.
 fn code(bytes: &[u8; 32]) -> String {
     bytes[..12].iter().map(|b| protocol::temp::ABC[(b & 31) as usize] as char).collect()
 }
@@ -31,7 +32,7 @@ fn code(bytes: &[u8; 32]) -> String {
 /// The room where the devices with this secret key (hex) meet, whichever rooms they are in:
 /// nobody without the key knows it, and it says nothing of whose it is.
 pub fn devices_room(secret_hex: &str) -> String {
-    code(&hkdf(b"backseat devices v1", secret_hex.trim().as_bytes(), b"room"))
+    format!("{DEVICES}{}", code(&hkdf(b"backseat devices v1", secret_hex.trim().as_bytes(), b"room")))
 }
 
 /// One code.
@@ -55,7 +56,7 @@ impl Invite {
 
     /// The room to meet in.
     pub fn room(&self) -> String {
-        code(&self.derive("room"))
+        format!("{HANDOVER}{}", code(&self.derive("room")))
     }
 
     fn derive(&self, what: &str) -> [u8; 32] {
@@ -327,7 +328,7 @@ mod tests {
     fn the_profile_goes_after_a_yes() {
         let profile: Vec<u8> = (0..200_000u32).map(|n| n as u8).collect();
         let (i, phone, g) = giver(profile.clone());
-        assert_eq!(i.room().len(), 12);
+        assert_eq!(protocol::service::kind(&i.room()), Some(protocol::service::Kind::Handover));
         g.on_text(7, "{\"n\":0,\"b\":\"AAAA\"}");
         g.on_text(7, &word(&Invite::new("x").unwrap(), 0, "{\"device\":\"no\"}"));
         assert_eq!(g.step(), Step::Waiting, "without the key");
@@ -390,10 +391,10 @@ mod tests {
     #[test]
     fn the_devices_room_is_the_keys_own() {
         let (a, b) = (devices_room(&"11".repeat(32)), devices_room(&"12".repeat(32)));
-        assert!(a != b && a.len() == 12 && a.bytes().all(|c| protocol::temp::ABC.contains(&c)));
+        assert!(a != b && protocol::service::kind(&a) == Some(protocol::service::Kind::Devices));
         assert_eq!(a, devices_room(&format!("{}\n", "11".repeat(32))));
         // As the page makes them (web/test/signin.test.js).
         let key = std::array::from_fn(|i| i as u8);
-        assert_eq!((a.as_str(), Invite { key, server: String::new() }.room().as_str()), ("GT7GSGEHZY96", "5EKP0X62F4ET"));
+        assert_eq!((a.as_str(), Invite { key, server: String::new() }.room().as_str()), ("devices-GT7GSGEHZY96", "handover-5EKP0X62F4ET"));
     }
 }

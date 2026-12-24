@@ -39,7 +39,7 @@ class Place {
 
   constructor(saved, { engine, profile, push, without }) {
     this.saved = saved;
-    this.room = new Room(saved.server, { room: saved.room, name: saved.name, title: saved.title });
+    this.room = new Room(saved.server, { room: saved.room, name: saved.name, title: saved.title, pass: saved.pass });
     this.links = new Links(this.room, { iceServers: ICE, without });
     this.voice = new Voice(this.room, this.links, id => this.known.get(id)?.trusted === true);
     this.chat = new RoomChat(engine, { profile, name: saved.name, room: saved.room, links: this.links, title: saved.title ?? saved.room, push, sender: sender(saved.server, this.room), shows: id => this.room.peers.get(id)?.name ?? null });
@@ -131,6 +131,7 @@ export class Backseat extends EventTarget {
         saved.title = title;
         this.#keepRooms();
       }
+      this.#meet();
       this.#changed();
     });
     room.addEventListener('down', () => {
@@ -191,11 +192,16 @@ export class Backseat extends EventTarget {
     for (const [server, place] of this.#meetings) if (!servers.has(server)) { this.#meetings.delete(server); place.stop(); }
     for (const server of servers) {
       if (this.#meetings.has(server) || !this.#devices) continue;
-      const place = new Place({ server, room: this.#devices, name: DEVICE }, { engine: this.#engine, profile: this.#profile, push: null, without: [] });
+      const place = new Place({ server, room: this.#devices, name: DEVICE, pass: () => this.places.filter(p => p.saved.server === server).map(p => p.saved.room) }, { engine: this.#engine, profile: this.#profile, push: null, without: [] });
       this.#meetings.set(server, place);
       this.#hear(place);
-      // A server that opens only its owner's rooms.
-      place.room.addEventListener('error', () => { if (!place.room.id) place.room.leave(); });
+      // Refused by one that opens only its owner's rooms (older than this, or none of ours is
+      // there): tried again once the rooms change or the server comes back.
+      place.room.addEventListener('error', () => {
+        if (place.room.id || this.#meetings.get(server) !== place) return;
+        this.#meetings.delete(server);
+        place.stop();
+      });
     }
   }
 
