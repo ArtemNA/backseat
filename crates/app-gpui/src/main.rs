@@ -891,26 +891,32 @@ impl Shell {
                     cx.notify();
                 });
                 if newer && install {
+                    // Not while one the user started runs (this check may have been slow): ours
+                    // would be refused, and its end took the "Downloading" off theirs.
                     let Ok(core) = this.update(cx, |s, cx| {
-                        s.installing = s.update.as_ref().map(|u| u.latest.clone());
-                        cx.notify();
-                        s.core.clone()
+                        s.installing.is_none().then(|| {
+                            s.installing = s.update.as_ref().map(|u| u.latest.clone());
+                            cx.notify();
+                            s.core.clone()
+                        })
                     }) else {
                         return;
                     };
-                    let quit = ex.spawn(async move { core::install_update(&core) }).await;
-                    match quit {
-                        Ok(true) => {
-                            let _ = cx.update(|cx| cx.quit());
-                            return;
+                    if let Some(core) = core {
+                        let quit = ex.spawn(async move { core::install_update(&core) }).await;
+                        match quit {
+                            Ok(true) => {
+                                let _ = cx.update(|cx| cx.quit());
+                                return;
+                            }
+                            Ok(false) => {}
+                            Err(e) => eprintln!("update: {e}"),
                         }
-                        Ok(false) => {}
-                        Err(e) => eprintln!("update: {e}"),
+                        let _ = this.update(cx, |s, cx| {
+                            s.installing = None;
+                            cx.notify();
+                        });
                     }
-                    let _ = this.update(cx, |s, cx| {
-                        s.installing = None;
-                        cx.notify();
-                    });
                 }
                 first = false;
                 ex.timer(Duration::from_secs(6 * 3600)).await;
