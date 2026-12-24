@@ -60,6 +60,9 @@ pub enum ClientMsg {
     /// WebSocket pings itself and keeps a dead client's connection open, which left ghosts
     /// in rooms; a client that sends this is dropped when it stops.
     Alive,
+    /// Asks for a login to the server's relay (TURN), for a pair that found no direct path.
+    /// Only to a server whose Welcome names a relay: an older one answers with an error.
+    Relay,
 }
 
 /// What a client keeps from its Welcome to take its place back after a broken connection.
@@ -82,6 +85,10 @@ pub enum ServerMsg {
         /// Secret for `Join::resume`; servers before 0.1.6 send none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
+        /// The relay (TURN) this room may use and its rules; None: no relay (or a server
+        /// that knows of none).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay: Option<relay::Rules>,
     },
     PeerJoined { peer: PeerInfo },
     PeerUpdated { peer: PeerInfo },
@@ -95,6 +102,13 @@ pub enum ServerMsg {
     /// To a streamer: this viewer no longer wants the stream, or left.
     UnsubscribeRequest { viewer: PeerId },
     Signal { from: PeerId, kind: String, payload: String },
+    /// Answers `ClientMsg::Relay`, and comes again to everyone who asked when the rules
+    /// change (then without `login`: the one they have stays, unless the level is `Off`).
+    Relay {
+        rules: relay::Rules,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login: Option<relay::Login>,
+    },
     Error { message: String },
 }
 
@@ -116,6 +130,124 @@ pub fn parse_client(s: &str) -> Result<ClientMsg, String> {
 
 pub fn parse_server(s: &str) -> Result<ServerMsg, String> {
     serde_json::from_str(s).map_err(|e| e.to_string())
+}
+
+/// The relay (a TURN server) for pairs with no direct path. The signaling server says what may
+/// go through it; the apps keep to that, since a pair's text, voice and stream share one
+/// connection and the relay cannot tell them apart.
+pub mod relay {
+    use serde::{Deserialize, Serialize};
+
+    /// Which way a pair tries first.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Order {
+        /// The relay only after a direct connection and a punched hole both failed; from the
+        /// relay the pair looks for a direct way again (`Rules::retry_secs`).
+        #[default]
+        DirectFirst,
+        /// The relay at once, and it stays; a direct connection only when the relay fails.
+        TurnFirst,
+    }
+
+    /// `Rules::retry_secs` and `retry_max_secs` when a server says none.
+    pub const RETRY_SECS: u32 = 600;
+    pub const RETRY_MAX_SECS: u32 = 3600;
+
+    fn retry_secs() -> u32 {
+        RETRY_SECS
+    }
+
+    fn retry_max_secs() -> u32 {
+        RETRY_MAX_SECS
+    }
+
+    /// What may go through the relay. Direct connections are never limited by this.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Allow {
+        #[serde(default)]
+        pub chat: bool,
+        #[serde(default)]
+        pub voice: bool,
+        #[serde(default)]
+        pub stream: bool,
+        /// The largest file, in bytes; 0: no files.
+        #[serde(default)]
+        pub max_file: u64,
+    }
+
+    impl Allow {
+        pub fn nothing(&self) -> bool {
+            !self.chat && !self.voice && !self.stream && self.max_file == 0
+        }
+    }
+
+    /// How much of the month's traffic is gone.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Level {
+        #[default]
+        Normal,
+        /// Nearly used up: said to people, nothing changes yet.
+        Warn,
+        /// Less may go through (`Rules::allow` says what).
+        Limited,
+        /// Used up: no relay until the next period.
+        Off,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Rules {
+        #[serde(default)]
+        pub order: Order,
+        /// How long a pair stays on the relay before it tries a direct connection beside it.
+        #[serde(default = "retry_secs")]
+        pub retry_secs: u32,
+        /// Each direct connection found that way and lost again makes the next wait longer, up
+        /// to this.
+        #[serde(default = "retry_max_secs")]
+        pub retry_max_secs: u32,
+        /// What may go through now, at the current level.
+        #[serde(default)]
+        pub allow: Allow,
+        #[serde(default)]
+        pub level: Level,
+        /// Percent of the period's traffic used; None: no limit set, or not known yet.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub used_pct: Option<u32>,
+        /// When the period starts over (unix seconds), with a limit set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub resets: Option<u64>,
+    }
+
+    impl Default for Rules {
+        fn default() -> Self {
+            Self { order: Order::default(), retry_secs: RETRY_SECS, retry_max_secs: RETRY_MAX_SECS, allow: Allow::default(), level: Level::default(), used_pct: None, resets: None }
+        }
+    }
+
+    /// A login to the relay. Never logged: `Debug` leaves the secret out.
+    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Login {
+        /// `turn:host:port?transport=udp` and the like (RFC 7065).
+        pub urls: Vec<String>,
+        pub username: String,
+        pub credential: String,
+        /// Unix seconds; None: it does not end.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ends: Option<u64>,
+    }
+
+    impl std::fmt::Debug for Login {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Login").field("urls", &self.urls).field("ends", &self.ends).finish_non_exhaustive()
+        }
+    }
+
+    /// Error text for `ClientMsg::Relay` when no login could be had (the app tries later).
+    pub const UNAVAILABLE: &str = "no relay login now";
+    /// The room may not use the relay, or the server has none.
+    pub const NOT_HERE: &str = "no relay for this room";
 }
 
 /// Temporary rooms. Their code is a token that carries the room's end time and a signature
@@ -256,7 +388,7 @@ mod tests {
     fn round_trip() {
         let m = ClientMsg::Signal { to: 3, kind: "offer".into(), payload: "v=0\r\n".into() };
         assert_eq!(parse_client(&m.to_json()).unwrap(), m);
-        let s = ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: Some("Friends".into()), token: Some("t".into()) };
+        let s = ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: Some("Friends".into()), token: Some("t".into()), relay: None };
         assert_eq!(parse_server(&s.to_json()).unwrap(), s);
     }
 
@@ -273,6 +405,25 @@ mod tests {
             ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None, pass: vec![] }
         );
         assert!(matches!(parse_server(r#"{"type":"welcome","id":1,"room":"r","peers":[]}"#).unwrap(), ServerMsg::Welcome { title: None, .. }));
+    }
+
+    #[test]
+    fn relay_messages() {
+        assert_eq!(parse_client(r#"{"type":"relay"}"#).unwrap(), ClientMsg::Relay);
+        let login = relay::Login { urls: vec!["turn:t.example:3478?transport=udp".into()], username: "user-name".into(), credential: "s3cret".into(), ends: Some(5) };
+        let rules = relay::Rules { allow: relay::Allow { chat: true, voice: true, stream: false, max_file: 50_000_000 }, level: relay::Level::Warn, used_pct: Some(81), ..Default::default() };
+        let m = ServerMsg::Relay { rules: rules.clone(), login: Some(login) };
+        assert_eq!(parse_server(&m.to_json()).unwrap(), m);
+        // A log line with the message never shows the login.
+        let shown = format!("{m:?}");
+        assert!(!shown.contains("s3cret") && !shown.contains("user-name"), "{shown}");
+        // A server without a relay writes the Welcome older clients know.
+        let w = |relay| ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: None, token: None, relay };
+        assert_eq!(w(None).to_json(), r#"{"type":"welcome","id":1,"room":"r","peers":[]}"#);
+        assert_eq!(parse_server(&w(Some(rules.clone())).to_json()).unwrap(), w(Some(rules)));
+        // Rules with parts missing allow nothing.
+        let r = serde_json::from_str::<relay::Rules>("{}").unwrap();
+        assert!(r.allow.nothing() && r == relay::Rules::default());
     }
 
     #[test]

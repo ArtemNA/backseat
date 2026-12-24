@@ -53,6 +53,7 @@ struct Place {
     room: String,
     token: String,
     watching: HashSet<PeerId>,
+    relay_told: bool,
 }
 
 pub(crate) fn route() -> MethodRouter<Arc<Server>> {
@@ -75,7 +76,7 @@ async fn take(State(server): State<Arc<Server>>, headers: HeaderMap, body: Bytes
 
 impl Rooms {
     fn places(&self, from: &str) -> Places {
-        let place = |p: &Peer| Place { info: p.info.clone(), room: p.room.clone(), token: p.token.clone(), watching: p.watching.clone() };
+        let place = |p: &Peer| Place { info: p.info.clone(), room: p.room.clone(), token: p.token.clone(), watching: p.watching.clone(), relay_told: p.relay_told };
         Places { from: from.into(), at: protocol::temp::now(), titles: self.titles.clone(), places: self.peers.values().map(place).collect() }
     }
 }
@@ -100,7 +101,7 @@ impl Server {
                 rooms.broadcast(&p.room, id, &protocol::ServerMsg::PeerJoined { peer: p.info.clone() });
                 rooms.peers.insert(
                     id,
-                    Peer { info: p.info, room: p.room, tx: Outbox::nowhere(), watching: p.watching, token: p.token, conn, away: true },
+                    Peer { info: p.info, room: p.room, tx: Outbox::nowhere(), watching: p.watching, token: p.token, conn, away: true, relay: None, relay_told: p.relay_told, relay_asked: false },
                 );
                 taken.push((id, conn));
             }

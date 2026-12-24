@@ -237,6 +237,59 @@ If your service starts the new server before it stops the old one, set `STREAMER
 people in the rooms to the new one, and an update does not interrupt voice or streams. Without
 this, everyone comes back by themselves after a few seconds.
 
+### A relay for people who cannot connect directly (optional)
+
+*No released app uses it yet.*
+
+Some networks let no direct connection through. The server can then hand out short-lived
+logins to a TURN server, which passes on the (encrypted) data of such a pair. While on it, the
+pair tries a direct connection beside it now and then, and moves there once that one holds,
+with no break in the voice. It is off until you set `STREAMER_TURN`:
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `STREAMER_TURN` | `cloudflare`, `fixed` (any TURN server with one login) or `off` | `off` |
+| `STREAMER_TURN_KEY_ID`, `STREAMER_TURN_KEY_TOKEN` | Cloudflare: the TURN key | |
+| `STREAMER_TURN_URLS`, `STREAMER_TURN_USERNAME`, `STREAMER_TURN_CREDENTIAL` | `fixed`: addresses like `turn:HOST:3478?transport=udp` (comma-separated) and the login | |
+| `STREAMER_TURN_ROOMS` | which rooms may use it: their codes, comma-separated (dashes allowed), `signed` (rooms made with your secret), or `all` (every room on this server) | no room |
+| `STREAMER_TURN_ORDER` | `direct-first` (the relay only when nothing direct works) or `turn-first` | `direct-first` |
+| `STREAMER_TURN_DIRECT_RETRY_MINUTES` | `direct-first`: how long a pair stays on the relay before it tries a direct connection beside it | `10` |
+| `STREAMER_TURN_DIRECT_RETRY_MAX_MINUTES` | that wait grows up to this when the direct connection keeps breaking | `60` |
+| `STREAMER_TURN_ALLOW` | what may go through: `chat`, `voice`, `stream`, or `none` | `chat,voice` |
+| `STREAMER_TURN_FILE_MB` | the largest file, in MB; 0: no files | `50` |
+| `STREAMER_TURN_LOGIN_HOURS` | how long a login lasts, 1-48 | `12` |
+
+For example, `STREAMER_TURN_ROOMS=XXXX-XXXX-XXXX` gives the relay to that one room (its code is the
+end of its invite link). In every other room people connect directly, as without a relay.
+
+With Cloudflare the server can also watch the month's traffic:
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `STREAMER_TURN_BUDGET_GB` | the month's limit in GB; 0: none | `0` |
+| `STREAMER_TURN_ACCOUNT_ID`, `STREAMER_TURN_ANALYTICS_TOKEN` | to read the used traffic: a token with the *Account Analytics* permission | |
+| `STREAMER_TURN_METER_MINUTES` | how often it is read | `10` |
+| `STREAMER_TURN_RESET_DAY` | the day of the month the count starts over (UTC), 1-28 | `1` |
+| `STREAMER_TURN_WARN_PCT` | from here people are warned; 0: never | `80` |
+| `STREAMER_TURN_LIMIT_PCT` | from here only the two below go through; 0: never | `90` |
+| `STREAMER_TURN_LIMITED_ALLOW`, `STREAMER_TURN_LIMITED_FILE_MB` | like the two above | `chat,voice`, `0` |
+| `STREAMER_TURN_OFF_PCT` | from here the relay is off until the count starts over; 0: never | `98` |
+
+At `STREAMER_TURN_OFF_PCT` the server stops giving out logins and the apps leave the relay by
+themselves; nothing has to be turned off at Cloudflare (the server also takes its logins back
+there, but does not depend on it). Direct connections go on. Two people who cannot connect
+directly then see that the relay's traffic is used up. To keep the relay on and pay for what is
+over the limit, set `STREAMER_TURN_OFF_PCT=0` and `STREAMER_TURN_LIMIT_PCT=0`, or leave
+`STREAMER_TURN_BUDGET_GB` out.
+
+If Cloudflare does not answer with a count, the last one stands. After 24 hours without any the
+rules of `STREAMER_TURN_LIMIT_PCT` apply (by default voice and chat, no files) until a count comes
+again; the relay is not turned off for that. With `fixed` nothing counts the traffic: the relay
+has no limit and is always on.
+
+The apps keep to these rules; the server cannot see what goes through the relay. The count comes
+from Cloudflare and may lag, which is why the relay goes off a little before 100.
+
 ### On your own computer or server
 
 With [Rust](https://rustup.rs) installed:

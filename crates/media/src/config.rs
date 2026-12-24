@@ -161,11 +161,14 @@ pub struct IceConfig {
     /// A punched hole for this connection (`crate::punch`): the ICE agent sits on its port
     /// and is told the other side's address there.
     pub pinned: Option<crate::punch::Pinned>,
+    /// Through the relay only: its addresses with the login, as turn(s)://user:pass@host:port
+    /// (`ice::turn_urls`). Never logged.
+    pub turn: Vec<String>,
 }
 
 impl Default for IceConfig {
     fn default() -> Self {
-        Self { stun: Some("stun://stun.l.google.com:19302".into()), pinned: None }
+        Self { stun: Some("stun://stun.l.google.com:19302".into()), pinned: None, turn: vec![] }
     }
 }
 

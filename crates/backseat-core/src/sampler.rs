@@ -57,7 +57,7 @@ pub struct WatchStats {
     /// "AV1 · GPU", "AV1 · CPU (dav1d)", "H265 · GPU"; empty before video arrives.
     pub codec: String,
     /// The connection with the streamer: "connecting", "punching" (through the NAT),
-    /// "punched" (up through a punched hole) or "direct".
+    /// "punched" (up through a punched hole), "relayed" (over the relay) or "direct".
     pub link: &'static str,
     /// Of latency_ms: the way (capture to arrival here, network and jitter buffer), and the
     /// reserve the picture waits now against holds on the network (ms).
@@ -78,6 +78,7 @@ pub fn link_name(l: media::viewer::Link) -> &'static str {
         Link::Connecting => "connecting",
         Link::Punching => "punching",
         Link::Punched => "punched",
+        Link::Relayed => "relayed",
         Link::Direct => "direct",
     }
 }
@@ -254,6 +255,7 @@ fn overlay_text(w: &WatchStats, name: &str, lang: &str) -> String {
     let how = match w.link {
         "direct" => tr("direct", "напряму", "напрямую"),
         "punched" => tr("through a punched hole", "через пробиту діру", "через пробитую дыру"),
+        "relayed" => tr("over the relay server", "через сервер-ретранслятор", "через сервер-ретранслятор"),
         _ => String::new(),
     };
     if w.ping_ms > 0.0 {

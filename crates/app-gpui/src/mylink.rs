@@ -61,6 +61,7 @@ impl Shell {
             .map(|p| {
                 let way = match p.path {
                     "punched" => t("link.punched"),
+                    "relayed" => t("link.relayed"),
                     "connecting" => t("link.connecting"),
                     "punching" => t("link.punching"),
                     _ => t("link.direct"),
