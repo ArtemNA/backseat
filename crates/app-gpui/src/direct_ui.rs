@@ -106,6 +106,23 @@ impl Shell {
         Some(col.into_any_element())
     }
 
+    /// The bar at the top about members with no connection because the relay's traffic is used up;
+    /// it goes by itself. Those the bar about versions names are left to it.
+    pub fn relay_missed_bar(&self) -> Option<AnyElement> {
+        let names: Vec<_> = self.snap.peers.iter().filter(|p| !p.me && p.relay_missed && p.outdated.is_none()).map(|p| p.name.as_str()).collect();
+        (!names.is_empty()).then(|| {
+            row()
+                .flex_none()
+                .px_4()
+                .py_2()
+                .bg(rgb(0x4a3d27))
+                .border_b_1()
+                .border_color(rgb(color::line()))
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD).child(tf("relay.no_way", &[("names", &names.join(", "))]))).child(div().text_xs().text_color(rgb(color::muted())).child(t("relay.no_way_hint"))))
+                .into_any_element()
+        })
+    }
+
     /// The bar at the top while an invite waits (ours or theirs), or one is being made.
     pub fn dm_direct_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let v = core::dm_direct::view();

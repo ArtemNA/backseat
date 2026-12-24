@@ -17,6 +17,8 @@ struct Fake {
     used: Option<u64>,
     made: u32,
     down: bool,
+    /// Logins cannot be taken back.
+    keeps: bool,
     revoked: Vec<String>,
     /// Bodies of the usage queries.
     asked: Vec<String>,
@@ -42,7 +44,11 @@ async fn provider() -> (String, Shared) {
         .route(
             "/v1/turn/keys/{key}/credentials/{user}/revoke",
             post(|State(f): State<Shared>, Path((_, user)): Path<(String, String)>| async move {
-                f.lock().unwrap().revoked.push(user);
+                let mut f = f.lock().unwrap();
+                f.revoked.push(user);
+                if f.keeps {
+                    return axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+                }
                 axum::http::StatusCode::NO_CONTENT
             }),
         )
@@ -215,6 +221,39 @@ async fn rules_tighten_as_the_month_runs_out() {
     let f = f.lock().unwrap();
     assert_eq!((f.revoked.as_slice(), f.made), (&["user1".to_string()][..], 2));
     assert!(f.asked[0].contains(r#""key":"key-1""#) && f.asked[0].contains(r#""account":"acc""#), "{}", f.asked[0]);
+}
+
+/// Turning the relay off needs nothing from the provider: with its logins impossible to take back,
+/// and no new ones to be had, everyone is told all the same, and gets no login. Someone who came
+/// while it was off and asked hears that it is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn off_without_the_provider_s_help() {
+    let (api, f) = provider().await;
+    let url = start(Some(config(&api))).await;
+    let (mut a, _) = Client::join(&url, "AAAA").await;
+    login(a.ask().await);
+    {
+        let mut f = f.lock().unwrap();
+        (f.keeps, f.down, f.used) = (true, true, Some(98));
+    }
+    assert!(matches!(a.next().await, ServerMsg::Relay { rules, login: None } if rules.level == Level::Off && rules.allow.nothing()));
+    let (mut b, rules) = Client::join(&url, "AAAA").await;
+    assert_eq!(rules.unwrap().level, Level::Off);
+    assert!(matches!(a.next().await, ServerMsg::PeerJoined { .. }));
+    while f.lock().unwrap().revoked.is_empty() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for c in [&mut a, &mut b] {
+        assert!(matches!(c.ask().await, ServerMsg::Relay { rules, login: None } if rules.level == Level::Off));
+    }
+    {
+        let mut f = f.lock().unwrap();
+        (f.down, f.used) = (false, Some(0));
+    }
+    for c in [&mut a, &mut b] {
+        while !matches!(c.next().await, ServerMsg::Relay { rules, login: None } if rules.level == Level::Normal) {}
+        login(c.ask().await);
+    }
 }
 
 /// A refused usage query is not "nothing used": the last level stays.

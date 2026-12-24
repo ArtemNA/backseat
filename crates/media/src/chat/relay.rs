@@ -49,6 +49,9 @@ pub(super) struct Relay {
     /// Members the relay did not work with lately (`TurnFirst` tries them directly then).
     no_use: HashMap<PeerId, Instant>,
     back: HashMap<PeerId, Back>,
+    /// Members neither a direct try nor a hole got through to while the relay was off for want of
+    /// traffic (`ChatLinks::relay_missed`).
+    missed: std::collections::HashSet<PeerId>,
     on_path: Option<OnPath>,
 }
 
@@ -87,6 +90,11 @@ fn usable(login: &Login) -> bool {
 impl Relay {
     fn allow(&self) -> Option<Allow> {
         self.rules.as_ref().map(|r| r.allow).filter(|a| !a.nothing())
+    }
+
+    /// Off because the month's traffic ran out, not by the server's ordinary rules.
+    fn used_up(&self) -> bool {
+        self.rules.as_ref().is_some_and(|r| r.allow.nothing() && r.level >= Level::Limited)
     }
 
     fn ready(&self) -> bool {
@@ -144,6 +152,8 @@ impl ChatLinks {
             if off {
                 r.login = None;
                 r.via.clear();
+            } else {
+                r.missed.clear();
             }
             (off, worse)
         };
@@ -160,11 +170,12 @@ impl ChatLinks {
         news
     }
 
-    /// Asks the server for a login unless a good one is here (`relay_told` brings it).
+    /// Asks the server for a login unless a good one is here (`relay_told` brings it). Also while
+    /// the traffic is used up: the server tells only those who asked when the relay is back.
     pub(super) fn ask_login(&self) {
         let ask = {
             let mut r = self.relay.lock().unwrap();
-            if r.allow().is_none() || r.ready() || r.asked.is_some_and(|t| t.elapsed() < ASK_EVERY) {
+            if (r.allow().is_none() && !r.used_up()) || r.ready() || r.asked.is_some_and(|t| t.elapsed() < ASK_EVERY) {
                 return;
             }
             r.asked = Some(Instant::now());
@@ -288,8 +299,26 @@ impl ChatLinks {
         again && self.relay_ready()
     }
 
+    /// Neither a direct try nor a hole got through to `id`, and there is no relay to go over.
+    pub(super) fn no_way(&self, id: PeerId) {
+        let mut r = self.relay.lock().unwrap();
+        if r.used_up() && r.missed.insert(id) {
+            eprintln!("chat: no direct way to {id}, and the relay's traffic is used up");
+        }
+    }
+
+    /// Members with no connection only because the relay's traffic is used up; until a link with
+    /// them opens or the relay is back.
+    pub fn relay_missed(&self) -> Vec<PeerId> {
+        let open: Vec<PeerId> = self.links.lock().unwrap().iter().filter(|(_, l)| l.chat_open()).map(|(id, _)| *id).collect();
+        let mut r = self.relay.lock().unwrap();
+        r.missed.retain(|id| !open.contains(id));
+        r.missed.iter().copied().collect()
+    }
+
     pub(super) fn relay_gone(&self, id: PeerId) {
         let mut r = self.relay.lock().unwrap();
+        r.missed.remove(&id);
         r.via.remove(&id);
         r.no_use.remove(&id);
         r.back.remove(&id);
@@ -674,6 +703,35 @@ mod tests {
         }
         assert!(direct(&c), "a direct link instead");
         assert!(peer.allows(crate::link::Route::Video), "a direct link takes everything");
+        c.stop();
+    }
+
+    /// The month's traffic is used up and nothing direct works: the member is named until the relay
+    /// is back. Asked for even so, or the server would not tell us that it is. A relay that takes
+    /// nothing by its ordinary rules, or none at all, is no reason to name anyone.
+    #[test]
+    fn who_waits_for_a_relay_that_is_used_up() {
+        let c = links();
+        c.no_way(4);
+        assert!(c.relay_missed().is_empty(), "no relay here");
+        c.relay_told(Some(rules(Order::DirectFirst)), None);
+        c.no_way(4);
+        c.relay_told(Some(Rules::default()), None);
+        c.no_way(4);
+        assert!(c.relay_missed().is_empty());
+        let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let n = asked.clone();
+        c.use_relay(Some(Rules { level: Level::Off, ..Rules::default() }), move || {
+            n.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(!c.relay_ready());
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        c.no_way(4);
+        c.no_way(5);
+        c.relay_gone(5);
+        assert_eq!(c.relay_missed(), [4]);
+        c.relay_told(Some(rules(Order::DirectFirst)), None);
+        assert!(c.relay_missed().is_empty(), "the relay is back");
         c.stop();
     }
 

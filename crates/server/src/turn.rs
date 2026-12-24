@@ -164,7 +164,7 @@ impl Config {
                     reset_day: day as u32,
                     warn: step("STREAMER_TURN_WARN_PCT", 80)?,
                     limit: step("STREAMER_TURN_LIMIT_PCT", 90)?,
-                    off: step("STREAMER_TURN_OFF_PCT", 100)?,
+                    off: step("STREAMER_TURN_OFF_PCT", 98)?,
                     limited: self::allow("STREAMER_TURN_LIMITED_ALLOW", get, "chat,voice", num("STREAMER_TURN_LIMITED_FILE_MB", 0)?)?,
                 })
             }
@@ -466,8 +466,10 @@ mod tests {
         assert_eq!((at(800 * GB - 1).level, at(800 * GB - 1).allow), (Level::Normal, full));
         assert_eq!((at(800 * GB).level, at(800 * GB).allow, at(800 * GB).used_pct), (Level::Warn, full, Some(80)));
         assert_eq!((at(900 * GB).level, at(900 * GB).allow), (Level::Limited, Allow { max_file: 0, ..full }));
-        assert_eq!(at(1000 * GB).level, Level::Off);
-        assert!(at(1000 * GB).allow.nothing());
+        // Off a little early: the count comes late.
+        assert_eq!(at(980 * GB - 1).level, Level::Limited);
+        assert_eq!(at(980 * GB).level, Level::Off);
+        assert!(at(980 * GB).allow.nothing());
         // The next period starts from nothing.
         assert_eq!(r.rules_at(unix_of(2027, 1, 1), now).level, Level::Normal);
         // A count a day old: limited, not trusted.
@@ -476,6 +478,24 @@ mod tests {
         // One that never came, too.
         *r.used.lock().unwrap() = Used { read: None, since: Some(now) };
         assert_eq!(r.rules_at(unix, now + STALE_AFTER).level, Level::Limited);
+    }
+
+    /// No limit, or a server whose traffic nothing counts: the relay is never turned off. The same
+    /// with a limit that only warns.
+    #[test]
+    fn no_limit_never_turns_it_off() {
+        let fixed = [("STREAMER_TURN", "fixed"), ("STREAMER_TURN_URLS", "turn:h:3478"), ("STREAMER_TURN_USERNAME", "u"), ("STREAMER_TURN_CREDENTIAL", "c")];
+        let (unix, now) = (unix_of(2026, 12, 24), Instant::now());
+        for v in [&CF[..], &fixed[..]] {
+            let r = Relay::new(vars(v).unwrap().unwrap());
+            r.measure().unwrap();
+            let rules = r.rules_at(unix, now + STALE_AFTER * 40);
+            assert_eq!((rules.level, rules.allow, rules.resets), (Level::Normal, r.cfg.allow, None));
+        }
+        let only_warns = [("STREAMER_TURN_LIMIT_PCT", "0"), ("STREAMER_TURN_OFF_PCT", "0")];
+        let r = Relay::new(vars(&[&CF[..], &METER[..], &only_warns[..]].concat()).unwrap().unwrap());
+        r.used.lock().unwrap().read = Some((5000 * GB, now, unix_of(2026, 12, 1)));
+        assert_eq!((r.rules_at(unix, now).level, r.rules_at(unix, now).allow), (Level::Warn, r.cfg.allow));
     }
 
     /// The limited rules never give back what the ordinary ones refuse.

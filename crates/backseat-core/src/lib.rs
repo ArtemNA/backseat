@@ -409,6 +409,8 @@ pub struct PeerView {
     /// No connection with them because of their version: surely before 0.5 (true), or they never
     /// said it (false: older still, or the server loses their messages).
     pub outdated: Option<bool>,
+    /// No connection with them: nothing direct works, and the relay's traffic is used up.
+    pub relay_missed: bool,
 }
 
 /// The game we play now (`games::main_game`), for the bar above our name.
@@ -1364,12 +1366,13 @@ fn snapshot_with(app: &App, take: bool) -> Snapshot {
     let in_direct = s.direct_peers();
     let games = s.game_peers();
     let idle = s.idle_peers();
+    let relay_missed = s.chat().map(|c| c.relay_missed()).unwrap_or_default();
     let outdated: std::collections::HashMap<u64, bool> = s.chat().map(|c| c.outdated().into_iter().map(|(id, age)| (id, age == media::chat::Age::Old)).collect()).unwrap_or_default();
     let mine = game.as_ref().filter(|g| g.shared).map(|g| g.name.clone());
     let peers = s
         .peers()
         .into_iter()
-        .map(|p| PeerView { me: p.id == s.id, watching: watching.contains(&p.id), away: away.contains(&p.id), direct: in_direct.contains(&p.id), game: if p.id == s.id { mine.clone() } else { games.get(&p.id).cloned() }, idle: if p.id == s.id { my_idle } else { idle.get(&p.id).map(|d| d.as_secs()) }, outdated: outdated.get(&p.id).copied(), id: p.id, name: p.name, streaming: p.streaming })
+        .map(|p| PeerView { me: p.id == s.id, watching: watching.contains(&p.id), away: away.contains(&p.id), direct: in_direct.contains(&p.id), game: if p.id == s.id { mine.clone() } else { games.get(&p.id).cloned() }, idle: if p.id == s.id { my_idle } else { idle.get(&p.id).map(|d| d.as_secs()) }, outdated: outdated.get(&p.id).copied(), relay_missed: relay_missed.contains(&p.id), id: p.id, name: p.name, streaming: p.streaming })
         .collect();
     Snapshot {
         connected: true,

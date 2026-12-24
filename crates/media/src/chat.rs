@@ -1378,8 +1378,11 @@ impl ChatLinks {
                 return;
             }
             // Neither directly nor through a hole.
-            if !over_relay && !relayed && !got_hole && (!was_up || anew) && c.relay_ready() {
-                over_relay = true;
+            if !over_relay && !relayed && !got_hole && (!was_up || anew) {
+                over_relay = c.relay_ready();
+                if !over_relay {
+                    c.no_way(id);
+                }
             }
             if over_relay && current(&c) {
                 c.go_via(id, true);
@@ -1528,6 +1531,7 @@ impl ChatLinks {
                     if c.relay_ready() {
                         return true;
                     }
+                    c.no_way(id);
                 }
                 Punched::NoWay => {
                     c.needs_hole.lock().unwrap().remove(&id);
@@ -1537,6 +1541,9 @@ impl ChatLinks {
                     unanswered += 1;
                     if (offerer && unanswered >= UNANSWERED_MAX) || c.relay_ready() {
                         return true;
+                    }
+                    if unanswered >= UNANSWERED_MAX {
+                        c.no_way(id);
                     }
                     if !offerer {
                         // Their link may still stand: ours broke.

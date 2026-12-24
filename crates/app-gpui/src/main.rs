@@ -1525,6 +1525,7 @@ impl Render for Shell {
             .children(self.key_bar(cx))
             // Members we have no connection with because of their version.
             .children(self.old_version_bar(cx))
+            .children(self.relay_missed_bar())
             // Theater mode: the highlighted stream on the whole window, nothing else.
             .when(theater, |d| d.child(self.theater_view(window, cx)))
             .when(!theater && self.narrow(), |d| d.child(self.narrow_body(window, cx)))
