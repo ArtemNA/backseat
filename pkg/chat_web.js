@@ -144,6 +144,29 @@ export class Chat {
         }
     }
     /**
+     * The push service's answer to a notification: its HTTP status (0: not reached) and Retry-After.
+     * @param {string} key
+     * @param {string} device
+     * @param {number} status
+     * @param {number | null} [retry_after]
+     */
+    pushed(key, device, status, retry_after) {
+        const val3 = +status;
+        const val4 = +(isLikeNone(retry_after) ? Number.MAX_SAFE_INTEGER : (retry_after) >>> 0);
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(device, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        wasm.chat_pushed(this.__wbg_ptr, ptr0, len0, ptr1, len1, val3, val4);
+    }
+    /**
      * The room's own chat, as the other calls take it.
      * @returns {string}
      */
@@ -197,6 +220,72 @@ export class Chat {
         } finally {
             wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
         }
+    }
+    /**
+     * Since when this device is in voice or watching (ms; none: it is not), for the person's
+     * other ones.
+     * @param {number | null} [since]
+     */
+    setBusy(since) {
+        wasm.chat_setBusy(this.__wbg_ptr, !isLikeNone(since), isLikeNone(since) ? 0 : since);
+    }
+    /**
+     * Whether the person has this page in front of them.
+     * @param {boolean} here
+     */
+    setHere(here) {
+        wasm.chat_setHere(this.__wbg_ptr, here);
+    }
+    /**
+     * This phone's subscription (`chat::push::Mine`, JSON) for the members to send to; none: no more.
+     * @param {string | null} [mine]
+     */
+    setPush(mine) {
+        var ptr0 = isLikeNone(mine) ? 0 : passStringToWasm0(mine, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        var len0 = WASM_VECTOR_LEN;
+        const ret = wasm.chat_setPush(this.__wbg_ptr, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * `f(json)` sends each notification, {key, device, to, body (base64url), ttl}, and says what
+     * came of it (`pushed`), later: not during the call.
+     * @param {Function} f
+     */
+    setPusher(f) {
+        wasm.chat_setPusher(this.__wbg_ptr, f);
+    }
+    /**
+     * Keeps a message (JSON) that came in a notification from the member with key `from`; false
+     * when it is not one of this room's.
+     * @param {string} from
+     * @param {string} message
+     * @returns {boolean}
+     */
+    takePushed(from, message) {
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(from, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(message, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.chat_takePushed(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        return ret !== 0;
+    }
+    /**
+     * Our other devices look whether they lack something of chat `conv`.
+     * @param {string} conv
+     */
+    tellDevices(conv) {
+        const ptr0 = passStringToWasm0(conv, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.chat_tellDevices(this.__wbg_ptr, ptr0, len0);
     }
     /**
      * Every few seconds.

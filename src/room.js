@@ -23,6 +23,9 @@ export class Room extends EventTarget {
     this.#connect();
   }
 
+  /** What tells the server that a request is this member's: {id, token}; null when not in. */
+  get place() { return this.#resume; }
+
   /** Sends to the server; false when there is no connection now. */
   send(message) {
     if (this.#ws?.readyState !== WebSocket.OPEN) return false;

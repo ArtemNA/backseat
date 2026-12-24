@@ -20,5 +20,11 @@ async function run(mode, act) {
 
 export const get = name => run('readonly', kept => kept.get(name));
 
+/** Puts `next(value)` in place of what `name` is, with nothing of another page or the worker between. */
+export const change = (name, next) => run('readwrite', kept => {
+  const asked = kept.get(name);
+  asked.onsuccess = () => kept.put(next(asked.result), name);
+});
+
 /** Keeps all of `values` (name to value) or, when that fails, none. */
 export const set = values => run('readwrite', kept => { for (const [name, value] of Object.entries(values)) kept.put(value, name); });

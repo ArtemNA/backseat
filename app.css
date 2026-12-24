@@ -43,5 +43,14 @@ button:hover { background: var(--accent-hover); }
 button:focus-visible { outline: 3px solid var(--bright); outline-offset: 2px; }
 button[hidden] { display: none; }
 
+button.link { min-height: 0; width: auto; padding: 4px; background: none; color: var(--muted); font: inherit; font-size: 15px; text-decoration: underline; }
+
+a.button { display: block; margin-bottom: 24px; padding: 13px; border-radius: 12px; background: var(--accent); color: #fff; font-weight: 600; text-decoration: none; }
+a.button:hover { background: var(--accent-hover); }
+.code { width: 180px; border-radius: 12px; }
+video { width: 100%; margin-bottom: 16px; border-radius: 12px; }
+
+#language { margin-top: 40px; padding: 4px; border: 0; background: var(--main); color: var(--muted); font: 15px system-ui, sans-serif; cursor: pointer; }
+
 ol { margin: 0; padding-left: 24px; text-align: left; }
 li { margin-bottom: 12px; padding-left: 4px; }

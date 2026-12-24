@@ -9,23 +9,33 @@ const SAVE_MS = 1000;
 /**
  * Events (`detail`): `message` {message, live}, `delivered` {id, count}, `peer` {peer, key, name,
  * trusted}, `gone` {peer}, `key-changed` {key, name}, `in-between` {peer, key, name},
- * `too-old` {peer}, `not-kept` (an error: the history is not saved).
+ * `too-old` {peer}, `busy` {peer, since, now} (another device of this person is in voice or
+ * watching since then, or no more), `not-kept` (an error: the history is not saved).
  */
 export class RoomChat extends EventTarget {
-  #engine; #chat; #links; #tick; #save; #stop = new AbortController();
+  #engine; #chat; #links; #tick; #save; #opened; #stop = new AbortController();
 
-  /** `engine`: the loaded pkg/chat_web.js; `profile`: {key, pq}; `links`: a `Links`. */
-  constructor(engine, { profile, name, room, links }) {
+  /**
+   * `engine`: the loaded pkg/chat_web.js; `profile`: {key, pq}; `links`: a `Links`. For
+   * notifications (`push.js`): `title`, the room's name in them; `push`, this phone's
+   * subscription, or null; `sender`, how the ones to others' phones go.
+   */
+  constructor(engine, { profile, name, room, links, title, push = null, sender }) {
     super();
     this.#engine = engine;
     this.#links = links;
     this.#chat = new engine.Chat(profile.key, profile.pq, name, room, (peer, text) => links.sendText(peer, text), text => this.#tell(JSON.parse(text)), peer => links.binding(peer) ?? '');
     const { signal } = this.#stop;
+    if (sender) this.#chat.setPusher(text => this.#push(sender, JSON.parse(text)));
+    if (push) this.#chat.setPush(JSON.stringify(push));
+    if (title) this.#keep(kept.change('rooms', (rooms = {}) => ({ ...rooms, [this.room]: title })));
+    this.addEventListener('peer', e => { if (e.detail.trusted) this.#know(e.detail.key, e.detail.name); }, { signal });
     links.addEventListener('open', e => this.#chat.open(e.detail.peer), { signal });
     links.addEventListener('closed', e => this.#chat.closed(e.detail.peer), { signal });
     links.addEventListener('text', e => this.#chat.frame(e.detail.peer, e.detail.text), { signal });
     // A phone may end a page in the background without another word.
-    globalThis.document?.addEventListener('visibilitychange', () => { if (document.hidden) this.save(); }, { signal });
+    globalThis.document?.addEventListener('visibilitychange', () => this.#shown(!document.hidden), { signal });
+    this.#opened = this.#shown(!globalThis.document?.hidden);
     this.#tick = setInterval(() => this.#chat.tick(), TICK_MS);
   }
 
@@ -43,7 +53,22 @@ export class RoomChat extends EventTarget {
   chats() { return JSON.parse(this.#chat.chats()); }
 
   delivered(id) { return this.#chat.delivered(id); }
-  trust(name, key) { this.#chat.trust(name, key); }
+  trust(name, key) {
+    this.#chat.trust(name, key);
+    this.#know(key, name);
+  }
+
+  /** Since when this device is in voice or watching (ms), or null: for the person's others. */
+  setBusy(since) { this.#chat.setBusy(since ?? undefined); }
+
+  /** The person's other devices look whether they lack something of chat `conv`. */
+  tellDevices(conv) { this.#chat.tellDevices(conv); }
+
+  /** This phone's subscription changed (`push.js`); null: no notifications any more. */
+  setPush(mine) { this.#chat.setPush(mine ? JSON.stringify(mine) : undefined); }
+
+  /** Done when what came in notifications before the start is in the history. */
+  get opened() { return this.#opened; }
 
   /** Keeps the history now. */
   async save() {
@@ -61,6 +86,39 @@ export class RoomChat extends EventTarget {
     clearInterval(this.#tick);
     await this.save();
     this.#chat.free();
+  }
+
+  /** The page came to the front, or left it. */
+  async #shown(here) {
+    this.#chat.setHere(here);
+    if (!here) return this.save();
+    globalThis.navigator?.clearAppBadge?.().catch(() => {});
+    await this.#keep(this.#takeWaiting());
+  }
+
+  /** What came in notifications (sw.js) goes into the history; another room's stays for it. */
+  async #takeWaiting() {
+    const taken = new Set();
+    for (const { from, message } of await kept.get('waiting') ?? []) {
+      if (this.#stop.signal.aborted) return;
+      if (this.#chat.takePushed(from, JSON.stringify(message))) taken.add(message.id);
+    }
+    if (!taken.size) return;
+    await this.save();
+    await kept.change('waiting', (all = []) => all.filter(w => !taken.has(w.message.id)));
+  }
+
+  /** The worker finds by this whose a notification is. */
+  #know(key, name) { this.#keep(kept.change('people', (people = {}) => ({ ...people, [key]: name }))); }
+
+  async #push(sender, job) {
+    const { status, retryAfter } = await sender(job).catch(() => ({ status: 0 }));
+    if (!this.#stop.signal.aborted) this.#chat.pushed(job.key, job.device, status, retryAfter);
+  }
+
+  /** What the browser could not keep is said, and nothing stops for it. */
+  async #keep(act) {
+    try { await act; } catch (error) { this.dispatchEvent(new CustomEvent('not-kept', { detail: error })); }
   }
 
   #tell({ type, ...detail }) {
