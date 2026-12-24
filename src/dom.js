@@ -5,6 +5,7 @@ const PATHS = {
   mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0014 0M12 18v3"/>',
   micoff: '<path d="M9 9v2a3 3 0 005 2.2M15 10V6a3 3 0 00-5.8-1M5 11a7 7 0 0011 5.7M19 11a7 7 0 01-.6 2.8M12 18v3M3 3l18 18"/>',
   head: '<path d="M4 14v-2a8 8 0 0116 0v2"/><rect x="3" y="14" width="4" height="6" rx="1.5"/><rect x="17" y="14" width="4" height="6" rx="1.5"/>',
+  min: '<path d="M5 9l7 7 7-7"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   send: '<path d="M21 3L10 14M21 3l-7 18-4-7-7-4z"/>',
   out: '<path d="M10 4H5v16h5M15 8l4 4-4 4M19 12H9"/>',
