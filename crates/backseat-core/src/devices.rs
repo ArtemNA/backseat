@@ -161,7 +161,8 @@ fn leave_here(app: Arc<App>) {
         {
             let (mut b, mut lost) = (BUSY.lock().unwrap(), LOST.lock().unwrap());
             // Something else may still be coming back (`come_back`), or just did: it gives way too.
-            *lost = b.take().filter(|_| crate::come_back::starting(&app) || busy(&app));
+            // (`tell_busy` may have seen us idle already, and taken `BUSY`.)
+            *lost = b.take().or(*lost).filter(|_| crate::come_back::starting(&app) || busy(&app));
         }
         chats::set_busy(None, true);
         app.notify("other_device".into());

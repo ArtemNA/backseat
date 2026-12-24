@@ -133,10 +133,12 @@ struct Layer {
 struct Life {
     /// Its encoder failed: it makes no picture any more.
     dead: AtomicBool,
+    /// A picture came out of it, so somebody may be watching it.
+    worked: AtomicBool,
     parked: Arc<AtomicBool>,
 }
 
-/// Those of all layers. Its own lock, held for a moment only: streaming threads take it.
+/// Those of all started layers. Its own lock, held for a moment only: streaming threads take it.
 type Lives = Arc<Mutex<Vec<std::sync::Weak<Life>>>>;
 
 /// Whether anyone gets a picture from a layer.
@@ -145,14 +147,13 @@ fn any_lives(lives: &Lives) -> bool {
     lives.iter().filter_map(|l| l.upgrade()).any(|l| !l.dead.load(Ordering::SeqCst) && !l.parked.load(Ordering::SeqCst))
 }
 
-/// The input of a layer's `bin`, into its element `first`. An error in there stays there: an
-/// encoder that failed (a graphics card with no room for one more) gave it back to the capture's
-/// tee, which stopped the capture, and with it every viewer's stream. That is right only when no other layer is
-/// watched: the streamer is told then.
+/// The input of a layer's `bin`, into its element `first`. The error of an encoder that never
+/// worked (a graphics card with no room for one more) stays there: given back to the capture's tee
+/// it stopped the capture, and with it every viewer's stream. With no other layer watched, or from
+/// an encoder whose picture people see (it would freeze), it does stop it: the streamer is told.
 fn layer_input(bin: &gst::Bin, first: &str, life: Arc<Life>, all: Lives) -> Result<gst::GhostPad, String> {
     let target = bin.by_name(first).and_then(|e| e.static_pad("sink")).ok_or("a layer with no input")?;
     let name = bin.name();
-    all.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&life));
     let pad = gst::GhostPad::builder(gst::PadDirection::Sink)
         .name("sink")
         .chain_function(move |pad, parent, buffer| match gst::ProxyPad::chain_default(pad, parent, buffer) {
@@ -160,7 +161,7 @@ fn layer_input(bin: &gst::Bin, first: &str, life: Arc<Life>, all: Lives) -> Resu
                 if !life.dead.swap(true, Ordering::SeqCst) {
                     eprintln!("host: {name} failed ({e:?})");
                 }
-                if any_lives(&all) { Ok(gst::FlowSuccess::Ok) } else { Err(e) }
+                if !life.worked.load(Ordering::SeqCst) && any_lives(&all) { Ok(gst::FlowSuccess::Ok) } else { Err(e) }
             }
             r => r,
         })
@@ -169,6 +170,20 @@ fn layer_input(bin: &gst::Bin, first: &str, life: Arc<Life>, all: Lives) -> Resu
         .build();
     bin.add_pad(&pad).map_err(|e| e.to_string())?;
     Ok(pad)
+}
+
+/// Moves every viewer it can: the change is made already, and one viewer's failed encoder must not
+/// keep the others from it. An error only if none could move.
+fn move_all(moves: Vec<(u64, Quality)>, mut go: impl FnMut(u64, Quality) -> Result<(), String>) -> Result<(), String> {
+    let all = moves.len();
+    let mut failed = vec![];
+    for (id, q) in moves {
+        if let Err(e) = go(id, q) {
+            eprintln!("host: viewer {id} stays at its quality: {e}");
+            failed.push(e);
+        }
+    }
+    if failed.len() < all { Ok(()) } else { failed.into_iter().next().map_or(Ok(()), Err) }
 }
 
 /// Which layer feeds a viewer's video, and the one it is moving to.
@@ -1181,9 +1196,7 @@ impl Host {
         let moves: Vec<(u64, Quality)> = self.viewers.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(id, b)| (*id, self.quality_for(b.want, &b.peer))).collect();
         // STREAMER_DEBUG_NO_FOLLOW: viewers keep their layer (the spoiled variant).
         let moves = if std::env::var_os("STREAMER_DEBUG_NO_FOLLOW").is_some() { vec![] } else { moves };
-        for (id, q) in moves {
-            self.move_viewer(id, q)?;
-        }
+        move_all(moves, |id, q| self.move_viewer(id, q).map(|_| ()))?;
         eprintln!("host: reconfigured to {ceiling}");
         Ok(())
     }
@@ -1437,6 +1450,11 @@ impl Host {
         }
         let stats = if own && q == self.ceiling() { self.stats.clone() } else { Arc::new(HostStats::default()) };
         watch_layer(&tee, stats.clone());
+        let l = life.clone();
+        tee.static_pad("sink").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            l.worked.store(true, Ordering::SeqCst);
+            gst::PadProbeReturn::Remove
+        });
         self.pipeline.add(&bin).map_err(|e| e.to_string())?;
         let feed = self.pipeline.by_name("srctee").unwrap().request_pad_simple("src_%u").unwrap();
         let parked = life.parked.clone();
@@ -1475,6 +1493,8 @@ impl Host {
         if debug_timeline() {
             eprintln!("timeline {:>9.1} ms: layer {q} {c} started", since_start_ms());
         }
+        // Not before: one that did not start would count as watched for good.
+        self.lives.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&life));
         Ok(Layer { bin, tee, feed, stats, parked, life })
     }
 
@@ -2501,17 +2521,31 @@ mod source_tests {
         assert_eq!(viewer_codec(Av1, None, all), Av1, "not known");
     }
 
-    /// One layer's encoder fails: the capture and the other layer go on. With no other one the
-    /// capture ends, and the streamer is told.
+    #[test]
+    fn one_viewer_that_cannot_move_does_not_keep_the_others() {
+        let q = Quality { width: 1280, height: 720, fps: 60, kbit: 8000 };
+        let run = |bad: &[u64]| {
+            let mut moved = vec![];
+            let r = move_all(vec![(1, q), (2, q), (3, q)], |id, _| if bad.contains(&id) { Err(format!("no {id}")) } else { moved.push(id); Ok(()) });
+            (r, moved)
+        };
+        assert_eq!(run(&[1]), (Ok(()), vec![2, 3]));
+        assert_eq!(run(&[1, 2, 3]), (Err("no 1".into()), vec![]));
+        assert_eq!(move_all(vec![], |_, _| Ok(())), Ok(()));
+    }
+
+    /// One layer's encoder fails before its first picture: the capture and the other layer go on.
+    /// With no other one, or with its picture seen, the capture ends, and the streamer is told.
     #[test]
     fn a_failed_encoder_ends_its_own_layer_only() {
         crate::init();
-        for other_watched in [true, false] {
+        for (other_watched, worked) in [(true, false), (false, false), (true, true)] {
             let desc = "videotestsrc is-live=true ! video/x-raw,width=64,height=36,framerate=60/1 ! tee name=srctee allow-not-linked=true ! queue ! appsink name=other sync=false";
             let p = gst::parse::launch(desc).unwrap().downcast::<gst::Pipeline>().unwrap();
             let all = Lives::default();
             let lives = [Arc::new(Life::default()), Arc::new(Life::default())];
             lives[1].parked.store(!other_watched, Ordering::SeqCst);
+            lives[0].worked.store(worked, Ordering::SeqCst);
             all.lock().unwrap().push(Arc::downgrade(&lives[1]));
             let bin = gst::parse::bin_from_description("queue name=lqueue max-size-buffers=1 leaky=downstream ! identity error-after=5 ! fakesink", false).unwrap();
             let sink = layer_input(&bin, "lqueue", lives[0].clone(), all).unwrap();
@@ -2522,7 +2556,7 @@ mod source_tests {
             let frames = (0..60).take_while(|_| other.try_pull_sample(gst::ClockTime::from_seconds(1)).is_some()).count();
             p.set_state(gst::State::Null).unwrap();
             assert!(lives[0].dead.load(Ordering::SeqCst));
-            assert_eq!(frames == 60, other_watched, "{frames} frames");
+            assert_eq!(frames == 60, other_watched && !worked, "{frames} frames");
         }
     }
 
