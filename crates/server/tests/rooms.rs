@@ -35,7 +35,7 @@ impl Client {
 
     async fn join_as(url: &str, room: &str, name: &str, resume: Option<protocol::Resume>) -> (Self, Vec<protocol::PeerInfo>) {
         let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-        let join = ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume };
+        let join = ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume, pass: vec![] };
         ws.send(Message::Text(join.to_json().into())).await.unwrap();
         let mut c = Client { ws, id: 0, token: None };
         match c.next().await {
@@ -239,7 +239,7 @@ async fn room_title_is_kept_while_the_room_lives() {
         let (url, title) = (url.clone(), title.map(String::from));
         async move {
             let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
-            let m = ClientMsg::Join { room: "K7Q29XMB4TQ1".into(), name: "n".into(), title, resume: None };
+            let m = ClientMsg::Join { room: "K7Q29XMB4TQ1".into(), name: "n".into(), title, resume: None, pass: vec![] };
             ws.send(Message::Text(m.to_json().into())).await.unwrap();
             let mut c = Client { ws, id: 0, token: None };
             match c.next().await {
@@ -314,7 +314,7 @@ async fn long_cyrillic_name_joins() {
 
     let too_long: String = "Олександр".chars().cycle().take(33).collect();
     let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
-    let join = ClientMsg::Join { room: "names".into(), name: too_long, title: None, resume: None };
+    let join = ClientMsg::Join { room: "names".into(), name: too_long, title: None, resume: None, pass: vec![] };
     ws.send(Message::Text(join.to_json().into())).await.unwrap();
     let mut c = Client { ws, id: 0, token: None };
     assert!(matches!(c.next().await, ServerMsg::Error { .. }), "a 33-letter name must be refused");

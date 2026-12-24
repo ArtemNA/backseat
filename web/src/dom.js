@@ -1,0 +1,96 @@
+// Building the page: elements, icons, and parts that are drawn again only when what they show changed.
+
+const PATHS = {
+  back: '<path d="M15 5l-7 7 7 7"/>',
+  mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0014 0M12 18v3"/>',
+  micoff: '<path d="M9 9v2a3 3 0 005 2.2M15 10V6a3 3 0 00-5.8-1M5 11a7 7 0 0011 5.7M19 11a7 7 0 01-.6 2.8M12 18v3M3 3l18 18"/>',
+  head: '<path d="M4 14v-2a8 8 0 0116 0v2"/><rect x="3" y="14" width="4" height="6" rx="1.5"/><rect x="17" y="14" width="4" height="6" rx="1.5"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  send: '<path d="M21 3L10 14M21 3l-7 18-4-7-7-4z"/>',
+  out: '<path d="M10 4H5v16h5M15 8l4 4-4 4M19 12H9"/>',
+  full: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
+  small: '<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/>',
+  vol: '<path d="M4 10v4h4l5 4V6L8 10zM16 9a4 4 0 010 6M18.5 6.500a8 8 0 010 11"/>',
+  people: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0113 0M16 5a3.5 3.5 0 010 6.500M18 14.500a6 6 0 013.5 5.5"/>',
+  invite: '<circle cx="10" cy="8" r="3.5"/><path d="M3 20a7 7 0 0113-3.500M19 8v6M16 11h6"/>',
+  chat: '<path d="M4 5h16v11H9l-5 4z"/>',
+  file: '<path d="M6 3h8l4 4v14H6zM14 3v4h4"/>',
+  clip: '<path d="M20 11l-8.5 8.5a5 5 0 01-7-7L13 4a3.3 3.3 0 014.7 4.7l-8.5 8.5a1.7 1.7 0 01-2.4-2.4L14.5 7"/>',
+  down: '<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>',
+  play: '<path d="M8 5l11 7-11 7z"/>',
+  next: '<path d="M9 6l6 6-6 6"/>',
+  search: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l5 5"/>',
+  headoff: '<path d="M4 14v-2a8 8 0 0116 0v2"/><rect x="3" y="14" width="4" height="6" rx="1.5"/><rect x="17" y="14" width="4" height="6" rx="1.5"/><path d="M3 3l18 18"/>',
+  voloff: '<path d="M4 10v4h4l5 4V6L8 10zM17 10l4 4M21 10l-4 4"/>',
+  close: '<path d="M6 6l12 12M18 6L6 18"/>',
+  reply: '<path d="M9 7l-5 5 5 5M4 12h9a6 6 0 016 6"/>',
+};
+
+/** An element: `on...` are handlers, `class` and the rest attributes (null or false: none). */
+export function h(tag, props = {}, ...children) {
+  const made = document.createElement(tag);
+  for (const [name, value] of Object.entries(props)) {
+    if (name.startsWith('on')) made.addEventListener(name.slice(2), value);
+    else if (name === 'value') made.value = value;
+    else if (value !== null && value !== undefined && value !== false) made.setAttribute(name, value === true ? '' : value);
+  }
+  made.append(...children.flat().filter(c => c !== null && c !== undefined && c !== false));
+  return made;
+}
+
+export function icon(name, size = 24) {
+  const span = h('span', { class: 'icon', 'aria-hidden': 'true' });
+  span.innerHTML = `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${PATHS[name]}</svg>`;
+  return span;
+}
+
+/** A button that is an icon; `label` is what it is called. */
+export const iconButton = (name, label, act, more = '') => h('button', { type: 'button', class: `ib ${more}`, 'aria-label': label, title: label, onclick: act }, icon(name));
+
+/**
+ * An element whose children are `build(what)`, made again when `what()` is not what it was:
+ * the rest of the page (what is typed, a video, the scroll) stays.
+ */
+export function part(tag, props, what, build) {
+  const node = h(tag, props);
+  let last;
+  node.update = () => {
+    const now = what();
+    const said = JSON.stringify(now) ?? '';
+    if (said === last) return;
+    last = said;
+    node.replaceChildren(...[build(now)].flat().filter(Boolean));
+  };
+  node.update();
+  return node;
+}
+
+/** The first letters a person or a room is shown by (the app's `initials`). */
+export function initials(label) {
+  const words = label.split(/[^\p{L}\p{N}]+/u).filter(Boolean).map(w => [...w]);
+  if (!words.length) return [...label.trim()][0] ?? '';
+  const [a, b] = words;
+  const second = b ? b[0] : a.slice(1).find(c => c !== c.toLowerCase()) ?? a[1] ?? '';
+  return (a[0] + second).toUpperCase();
+}
+
+const COLOURS = ['#a04f6d', '#7a5fb0', '#2f8296', '#8a6a35', '#4b7a4f', '#5b6bb5'];
+
+/** A person's round picture; the colour is their key's. */
+export function face(name, key, size = 40) {
+  const colour = COLOURS[parseInt((key ?? '0').slice(0, 6), 16) % COLOURS.length];
+  return h('span', { class: 'face', 'aria-hidden': 'true', style: `--size: ${size}px; background: ${colour}` }, ([...name][0] ?? '').toUpperCase());
+}
+
+/** A text's pieces: strings and links (http and https only). */
+export function linked(text) {
+  const out = [];
+  let at = 0;
+  for (const found of text.matchAll(/https?:\/\/[^\s<>"\\]+/gi)) {
+    const said = found[0].replace(/[.,;:!?)\]}\u00bb\u201d']+$/, '');
+    if (!URL.canParse(said)) continue;
+    out.push(text.slice(at, found.index), h('a', { href: said, target: '_blank', rel: 'noopener noreferrer' }, said));
+    at = found.index + said.length;
+  }
+  return [...out, text.slice(at)];
+}

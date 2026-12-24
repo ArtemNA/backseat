@@ -19,6 +19,8 @@ gpui-kit = "=0.9.1"
 raw-window-handle = "0.6"
 serde_json = "1"
 base64 = "0.22"
+# The code of "Add a phone"; only the dots, the UI draws them.
+qrcode = { version = "0.14", default-features = false }
 tray-icon = "0.25"
 # png for the tray; jpeg, gif, webp and bmp for the chat's pictures' sizes (GPUI builds them all already).
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }

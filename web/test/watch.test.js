@@ -1,0 +1,65 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { Watch, notShown, picture } from '../src/watch.js';
+
+test('a format that comes and does not show is done without, never the last one', () => {
+  assert.deepEqual(notShown('H265', ['H264', 'H265', 'AV1']), ['H265']);
+  assert.deepEqual(notShown(undefined, ['H264', 'H265', 'AV1']), ['H265', 'AV1'], 'not said which: H.264 stays');
+  assert.deepEqual(notShown('H264', ['H264']), []);
+  assert.deepEqual(notShown(undefined, ['H265', 'AV1']), [], 'nothing would be left');
+});
+
+test('reads the picture out of the statistics', () => {
+  assert.deepEqual(picture([{ type: 'inbound-rtp', kind: 'audio', packetsReceived: 9 }, { type: 'inbound-rtp', kind: 'video', packetsReceived: 5, framesDecoded: 4, frameHeight: 720, codecId: 'c' }, { id: 'c', mimeType: 'video/H264' }]), { packets: 5, frames: 4, height: 720, codec: 'H264' });
+  assert.deepEqual(picture([]), { packets: 0, frames: 0, height: 0, codec: undefined });
+});
+
+function setup(t, stats = []) {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'] });
+  const [room, links] = [new EventTarget(), new EventTarget()];
+  const sent = [], refused = [];
+  room.peers = new Map([[7, { id: 7, streaming: true }]]);
+  room.send = m => sent.push(m);
+  room.signal = (to, kind, payload) => sent.push([to, kind, payload]);
+  Object.assign(links, { stats: async () => new Map(stats.map((s, i) => [i, s])), formats: () => ['H264', 'H265'], refuse: (peer, names) => refused.push([peer, names]) });
+  const watch = new Watch(room, links, 7, '720p30 2000');
+  t.after(() => watch.stop());
+  const tick = async () => { t.mock.timers.tick(2000); await new Promise(setImmediate); };
+  return { room, links, sent, refused, watch, tick };
+}
+const ask = [{ type: 'unsubscribe', streamer: 7 }, { type: 'subscribe', streamer: 7, quality: '720p30 2000' }];
+
+test('asks again on a new link, in the quality chosen last', t => {
+  const { links, sent, watch } = setup(t);
+  assert.deepEqual(sent.splice(0), ask);
+  watch.setQuality('1080p60 8000');
+  assert.deepEqual(sent.splice(0), [[7, 'v/quality', '1080p60 8000']]);
+  links.dispatchEvent(new CustomEvent('open', { detail: { peer: 8 } }));
+  assert.deepEqual(sent, [], 'another member');
+  links.dispatchEvent(new CustomEvent('open', { detail: { peer: 7 } }));
+  assert.equal(sent.at(-1).quality, '1080p60 8000');
+  watch.setQuality(null);
+  assert.equal('quality' in sent.at(-1), false, 'the streamer\u2019s own');
+});
+
+test('ends when the streamer stops, and not when they only changed', t => {
+  const { room, sent, watch } = setup(t);
+  let ended = 0;
+  watch.addEventListener('end', () => ended++);
+  room.dispatchEvent(new Event('peer'));
+  assert.equal(ended, 0);
+  room.peers.set(7, { id: 7, streaming: false });
+  room.dispatchEvent(new Event('peer'));
+  room.dispatchEvent(new Event('peer'));
+  assert.equal(ended, 1);
+  assert.deepEqual(sent.at(-1), ask[0]);
+});
+
+test('packets with no picture three times in a row: made anew without the format', async t => {
+  const { refused, tick } = setup(t, [{ type: 'inbound-rtp', kind: 'video', packetsReceived: 400, framesDecoded: 0 }]);
+  await tick();
+  await tick();
+  assert.deepEqual(refused, []);
+  await tick();
+  assert.deepEqual(refused, [[7, ['H265']]]);
+});

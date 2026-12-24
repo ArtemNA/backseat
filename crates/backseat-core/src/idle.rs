@@ -31,6 +31,18 @@ pub fn decide(quiet: Duration, watching: bool, locked: bool) -> Option<Duration>
     (locked || quiet >= if watching { AFTER_WATCHING } else { AFTER }).then_some(quiet)
 }
 
+/// The person has Backseat in front of them: its window is the one in front and they did
+/// something in the last 2 minutes. Their phone stays quiet then (`chat::push`).
+pub fn at_hand() -> bool {
+    let seen = *SEEN.lock().unwrap();
+    // Not known yet: they just started it.
+    seen.is_none_or(|s| in_hand(s.input.elapsed(), s.locked, media::platform::in_front()))
+}
+
+fn in_hand(quiet: Duration, locked: bool, in_front: bool) -> bool {
+    in_front && !locked && quiet < Duration::from_secs(2 * 60)
+}
+
 /// The settings' `"idle_status"`: whether the others see that we are away (on unless set off).
 pub fn status_on(settings: &serde_json::Map<String, serde_json::Value>) -> bool {
     settings.get("idle_status").and_then(|v| v.as_bool()).unwrap_or(true)
@@ -104,6 +116,14 @@ mod tests {
     fn locked_at_once() {
         assert!(away(0, false, true));
         assert!(away(0, true, true));
+    }
+
+    #[test]
+    fn the_phone_is_quiet_only_while_the_window_is_used() {
+        assert!(in_hand(Duration::from_secs(119), false, true));
+        assert!(!in_hand(Duration::from_secs(120), false, true));
+        assert!(!in_hand(Duration::ZERO, true, true));
+        assert!(!in_hand(Duration::ZERO, false, false), "minimized, or a game over it");
     }
 
     #[test]

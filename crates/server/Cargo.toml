@@ -12,10 +12,11 @@ axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 ureq = "3"
+serde = { version = "1", features = ["derive"] }
 # Signatures of temporary rooms (already in the workspace lock through other crates).
 hmac = "0.12"
 sha2 = "0.10"
-# The relay provider's answers (in the lock through `protocol`).
+# Notifications and the relay provider's answers (in the lock through `protocol`).
 serde_json = "1"
 
 [dev-dependencies]

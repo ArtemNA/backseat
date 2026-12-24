@@ -1,0 +1,109 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { Room } from '../src/room.js';
+
+/** Stands in for the server: what was sent, and a way to answer. */
+class FakeSocket {
+  static OPEN = 1;
+  static made = [];
+  readyState = 0;
+  sent = [];
+  constructor(url) { this.url = url; FakeSocket.made.push(this); }
+  send(text) { this.sent.push(JSON.parse(text)); }
+  close() { this.readyState = 3; this.onclose?.(); }
+  open() { this.readyState = 1; this.onopen(); }
+  say(message) { this.onmessage({ data: typeof message === 'string' ? message : JSON.stringify(message) }); }
+}
+
+const peer = (id, streaming = false) => ({ id, name: `p${id}`, streaming });
+
+function setup(t) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const before = globalThis.WebSocket;
+  globalThis.WebSocket = FakeSocket;
+  t.after(() => { globalThis.WebSocket = before; });
+  FakeSocket.made = [];
+  const room = new Room('ws://server/ws', { room: 'R', name: 'phone' });
+  const events = [];
+  for (const type of ['welcome', 'peer', 'left', 'signal', 'error', 'down']) room.addEventListener(type, e => events.push([type, e.detail]));
+  return { room, events, socket: () => FakeSocket.made.at(-1) };
+}
+
+test('joins, says it is alive each second, and follows who is here', t => {
+  const { room, events, socket } = setup(t);
+  assert.equal(room.signal(2, 'm/v', '2'), false, 'nothing goes before the connection is up');
+  socket().open();
+  assert.deepEqual(socket().sent, [{ type: 'join', room: 'R', name: 'phone' }]);
+  t.mock.timers.tick(2000);
+  assert.deepEqual(socket().sent.slice(1), [{ type: 'alive' }, { type: 'alive' }]);
+  socket().say({ type: 'welcome', id: 5, room: 'R', peers: [peer(2), peer(5)], token: 'x' });
+  assert.deepEqual([...room.peers.keys()], [2], 'not itself');
+  socket().say({ type: 'peer_joined', peer: peer(7) });
+  socket().say({ type: 'peer_updated', peer: peer(7, true) });
+  assert.equal(room.peers.get(7).streaming, true);
+  socket().say({ type: 'peer_left', id: 2 });
+  socket().say('not json');
+  socket().say({ type: 'something_newer' });
+  assert.deepEqual([...room.peers.keys()], [7]);
+  assert.deepEqual(events.map(e => e[0]), ['welcome', 'peer', 'peer', 'left']);
+  room.leave();
+});
+
+test('takes its place back after a break; who left meanwhile is said to have left', t => {
+  const { room, events, socket } = setup(t);
+  socket().open();
+  socket().say({ type: 'welcome', id: 5, room: 'R', peers: [peer(2), peer(3)], token: 'secret' });
+  socket().close();
+  assert.deepEqual(events.at(-1), ['down', 500]);
+  t.mock.timers.tick(500);
+  assert.equal(FakeSocket.made.length, 2);
+  socket().open();
+  assert.deepEqual(socket().sent[0].resume, { id: 5, token: 'secret' });
+  socket().say({ type: 'welcome', id: 5, room: 'R', peers: [peer(3)], token: 'secret2' });
+  assert.deepEqual(events.slice(-2).map(([type, d]) => [type, d.resumed ?? d]), [['left', 2], ['welcome', true]]);
+  room.leave();
+});
+
+test('a room only the apps use: our rooms of now are named each time', t => {
+  setup(t);
+  let ours = ['A'];
+  const room = new Room('ws://server/ws', { room: 'devices-X', name: 'device', pass: () => ours });
+  const socket = () => FakeSocket.made.at(-1);
+  socket().open();
+  assert.deepEqual(socket().sent[0], { type: 'join', room: 'devices-X', name: 'device', pass: ['A'] });
+  socket().say({ type: 'welcome', id: 5, room: 'devices-X', peers: [], token: 't' });
+  ours = ['B'];
+  socket().close();
+  t.mock.timers.tick(500);
+  socket().open();
+  assert.deepEqual(socket().sent[0], { type: 'join', room: 'devices-X', name: 'device', resume: { id: 5, token: 't' }, pass: ['B'] });
+  room.leave();
+});
+
+test('a place lost for good: everyone from before is gone, those here are new', t => {
+  const { room, events, socket } = setup(t);
+  socket().open();
+  socket().say({ type: 'welcome', id: 5, room: 'R', peers: [peer(2)], token: 'a' });
+  socket().close();
+  t.mock.timers.tick(500);
+  socket().open();
+  socket().say({ type: 'welcome', id: 9, room: 'R', peers: [peer(2)], token: 'b' });
+  assert.deepEqual(events.slice(-2).map(([type, d]) => [type, d.resumed ?? d]), [['left', 2], ['welcome', false]]);
+  assert.deepEqual([room.id, ...room.peers.keys()], [9, 2]);
+  room.leave();
+});
+
+test('waits longer each time, and not at all after leaving', t => {
+  const { room, events, socket } = setup(t);
+  for (const wait of [500, 1000, 2000, 5000, 10000, 10000]) {
+    socket().close();
+    assert.deepEqual(events.at(-1), ['down', wait]);
+    t.mock.timers.tick(wait);
+  }
+  const made = FakeSocket.made.length;
+  socket().open();
+  room.leave();
+  assert.deepEqual(socket().sent.at(-1), { type: 'leave' });
+  t.mock.timers.tick(60000);
+  assert.equal(FakeSocket.made.length, made);
+});

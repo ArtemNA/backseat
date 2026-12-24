@@ -299,10 +299,21 @@ impl ServerClient {
     /// (it closed without leaving: an update, a crash), so the room does not see us twice.
     /// The server gives a new place when that one is gone.
     pub fn join_resuming(url: &str, room: &str, name: &str, title: Option<&str>, resume: Option<Resume>) -> Result<(Arc<Self>, mpsc::Receiver<ServerMsg>), String> {
-        let wanted = resume.as_ref().map(|r| r.id);
-        let first = ClientMsg::Join { room: room.into(), name: name.into(), title: title.map(String::from), resume };
-        let (mut ws, w) = connect(url, &first)?;
-        let join = ClientMsg::Join { room: room.into(), name: name.into(), title: title.map(String::from), resume: None };
+        Self::join_as(url, ClientMsg::Join { room: room.into(), name: name.into(), title: title.map(String::from), resume, pass: vec![] })
+    }
+
+    /// Joins a room of `protocol::service`; `pass`: the codes of our rooms on this server.
+    pub fn join_service(url: &str, room: &str, name: &str, pass: Vec<String>) -> Result<(Arc<Self>, mpsc::Receiver<ServerMsg>), String> {
+        Self::join_as(url, ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume: None, pass })
+    }
+
+    /// `join`: a `ClientMsg::Join`.
+    fn join_as(url: &str, mut join: ClientMsg) -> Result<(Arc<Self>, mpsc::Receiver<ServerMsg>), String> {
+        let (mut ws, w) = connect(url, &join)?;
+        let wanted = match &mut join {
+            ClientMsg::Join { resume, .. } => resume.take().map(|r| r.id),
+            _ => None,
+        };
         let (id, token) = (w.id, w.token.clone());
         let resumed = wanted == Some(id);
         let (out_tx, out_rx) = mpsc::channel::<ClientMsg>();
@@ -336,8 +347,8 @@ impl ServerClient {
                 }
                 // A server older than 0.1.6 gives no token: nothing to resume.
                 let Some(token) = token.clone() else { return };
-                let ClientMsg::Join { room, name, title, .. } = join.clone() else { return };
-                let again = ClientMsg::Join { room, name, title, resume: Some(Resume { id, token }) };
+                let ClientMsg::Join { room, name, title, pass, .. } = join.clone() else { return };
+                let again = ClientMsg::Join { room, name, title, resume: Some(Resume { id, token }), pass };
                 let until = Instant::now() + RESUME_FOR;
                 again_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 let resumed = loop {
@@ -431,7 +442,7 @@ mod tests {
         });
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let join = protocol::ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None };
+            let join = protocol::ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None, pass: vec![] };
             let _ = tx.send(super::connect(&format!("ws://{addr}/ws"), &join).map(|_| ()));
         });
         let r = rx.recv_timeout(std::time::Duration::from_secs(15)).expect("the join still hangs after 15 s");

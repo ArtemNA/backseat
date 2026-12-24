@@ -1,0 +1,252 @@
+//! One person with one profile on a PC and a phone (`chat::Engine::devices`). The two meet in a
+//! room of their own on the same server (`chat::handover::devices_room`), whichever rooms each
+//! is in: there they give each other the chats' history and say which of them is in voice or
+//! watching. The last to start stays; the other leaves and says why. Only for who has ever given
+//! or taken a profile: nobody else opens a second place on the server.
+
+use crate::{chats, state_load, state_update, App};
+use media::session::Session;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Once, Weak};
+use std::time::{Duration, Instant};
+
+/// Set once the profile went to another device or came from one.
+const STATE: &str = "devices";
+/// The name in that room: who it is, only the key says.
+const NAME: &str = "device";
+const FIRST_RETRY: Duration = Duration::from_secs(10);
+const LAST_RETRY: Duration = Duration::from_secs(600);
+
+/// This profile is on another device too, from now on.
+pub fn mark() {
+    if on() {
+        return;
+    }
+    if let Err(e) = state_update(|st| {
+        st.insert(STATE.into(), true.into());
+    }) {
+        eprintln!("devices: {e}");
+    }
+}
+
+fn on() -> bool {
+    state_load().get(STATE).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+/// Whether `room` is the one our devices meet in: no room to show.
+pub(crate) fn is_ours(room: &str) -> bool {
+    MEETING.lock().unwrap().values().any(|m| m.room == room)
+}
+
+/// The place in the devices' room on one server.
+struct Meeting {
+    room: String,
+    session: Option<Arc<Session>>,
+    /// Not tried again before; the wait after the next failure.
+    next: Instant,
+    wait: Duration,
+}
+
+static MEETING: Mutex<std::collections::BTreeMap<String, Meeting>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Since when we are in voice or watching (ms).
+static BUSY: Mutex<Option<i64>> = Mutex::new(None);
+
+/// Looks after it all on a thread of its own.
+pub(crate) fn start(app: &Arc<App>) {
+    static STARTED: Once = Once::new();
+    let app = Arc::downgrade(app);
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("devices".into()).spawn(move || run(app));
+        if let Err(e) = spawned {
+            eprintln!("devices: no thread: {e}");
+        }
+    });
+}
+
+fn run(app: Weak<App>) {
+    let (mut n, mut used) = (0u32, false);
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let Some(app) = app.upgrade() else { return };
+        tell_busy(&app);
+        // The state file is read now and then only.
+        if n % 10 == 0 {
+            used = used || on();
+            if used && !app.quitting.load(std::sync::atomic::Ordering::SeqCst) {
+                meet(&app);
+            }
+        }
+        n = n.wrapping_add(1);
+    }
+}
+
+fn sessions(app: &App) -> Vec<Arc<Session>> {
+    let mut all: Vec<Arc<Session>> = app.background.lock().unwrap().iter().map(|(_, s)| s.clone()).collect();
+    all.extend(app.session.lock().unwrap().clone());
+    all
+}
+
+fn tell_busy(app: &App) {
+    let now = sessions(app).iter().any(|s| s.voice().is_some() || !s.watching().is_empty());
+    let since = {
+        let mut b = BUSY.lock().unwrap();
+        *b = now.then(|| b.unwrap_or_else(chat::now_ms));
+        *b
+    };
+    chats::set_busy(since);
+}
+
+/// Whether we leave, when another device says since when it is in voice or watching: it started
+/// just now, or both did while they had no link and it was later.
+fn yields(ours: Option<i64>, theirs: Option<i64>, now: bool) -> bool {
+    matches!((ours, theirs), (Some(o), Some(t)) if now || t > o)
+}
+
+/// Another device of ours says since when it is in voice or watching.
+pub(crate) fn on_busy(since: Option<i64>, now: bool) {
+    if !yields(*BUSY.lock().unwrap(), since, now) {
+        return;
+    }
+    let Some(app) = crate::dm_direct::app() else { return };
+    // Off the link's thread: voice and streams take a moment to stop.
+    std::thread::spawn(move || {
+        eprintln!("devices: voice or watching started on another device of ours; leaving them here");
+        let watched = sessions(&app).into_iter().flat_map(|s| s.watching().iter().map(|w| w.streamer).collect::<Vec<_>>().into_iter().map(move |id| (s.clone(), id)));
+        for (s, id) in watched {
+            crate::come_back::unwatched(&app, id);
+            s.unwatch(id);
+        }
+        crate::leave_voice(&app);
+        *BUSY.lock().unwrap() = None;
+        chats::set_busy(None);
+        app.notify("other_device".into());
+    });
+}
+
+/// The servers we are in a room on now (a place's key is "server|room|name").
+fn servers(app: &App) -> Vec<String> {
+    let mut keys: Vec<String> = app.background.lock().unwrap().iter().map(|(k, _)| k.clone()).collect();
+    keys.extend(app.joined.lock().unwrap().clone());
+    let mut out: Vec<String> = keys.iter().filter_map(|k| k.split('|').next()).filter(|s| !s.is_empty()).map(String::from).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The codes of our rooms on `server`, open or saved: what opens the devices' room and a new
+/// phone's there (`protocol::service`).
+pub(crate) fn rooms_on(app: &App, server: &str) -> Vec<String> {
+    let mut keys: Vec<String> = app.background.lock().unwrap().iter().map(|(k, _)| k.clone()).collect();
+    keys.extend(app.joined.lock().unwrap().clone());
+    keys.extend(app.kept.lock().unwrap().iter().map(|k| k.key()));
+    rooms_in(&keys, server)
+}
+
+/// Of places' keys ("server|room|name").
+fn rooms_in(keys: &[String], server: &str) -> Vec<String> {
+    let mut out: Vec<String> = keys.iter().filter_map(|k| k.strip_prefix(server)?.strip_prefix('|')?.split('|').next()).map(String::from).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Keeps a place in the devices' room on each server we are on.
+fn meet(app: &App) {
+    let Some(room) = chats::devices_room() else { return };
+    let servers = servers(app);
+    let mut gone = vec![];
+    let mut join = vec![];
+    {
+        let mut all = MEETING.lock().unwrap();
+        let old: Vec<String> = all.keys().filter(|s| !servers.contains(s)).cloned().collect();
+        gone.extend(old.iter().filter_map(|s| all.remove(s)?.session));
+        for server in servers {
+            let m = all.entry(server.clone()).or_insert_with(|| Meeting { room: room.clone(), session: None, next: Instant::now(), wait: FIRST_RETRY });
+            if m.session.as_ref().is_some_and(|s| s.left()) {
+                gone.extend(m.session.take());
+            }
+            if m.session.is_none() && Instant::now() >= m.next {
+                // Before the join: `is_ours` holds from its first event on.
+                m.next = Instant::now() + m.wait;
+                m.wait = (m.wait * 2).min(LAST_RETRY);
+                join.push(server);
+            }
+        }
+    }
+    gone.iter().for_each(|s| s.leave());
+    for server in join {
+        match Session::join_service(&server, &room, NAME, rooms_on(app, &server)) {
+            Ok((s, events)) => {
+                chats::attach(&s, NAME);
+                // Its end is seen by `left`: the events are read so that they do not pile up.
+                std::thread::spawn(move || events.iter().for_each(drop));
+                let mut all = MEETING.lock().unwrap();
+                if let Some(m) = all.get_mut(&server) {
+                    m.session = Some(s);
+                    m.wait = FIRST_RETRY;
+                }
+            }
+            // One that opens only its owner's rooms and is older than this, or none now.
+            Err(e) => eprintln!("devices: no room for our devices on this server: {e}"),
+        }
+    }
+}
+
+/// Our places there are given up (quitting).
+pub(crate) fn leave() {
+    let all = std::mem::take(&mut *MEETING.lock().unwrap());
+    all.into_values().filter_map(|m| m.session).for_each(|s| s.leave());
+}
+
+/// Members to leave out of a list: of one person's devices (`keys`: each member's proven key)
+/// those with nothing going on, but one. `on`: we, or one that speaks, streams or is watched;
+/// `here`: at the device.
+pub(crate) fn doubles(members: &[(u64, bool, bool)], keys: &HashMap<u64, String>) -> Vec<u64> {
+    let mut by_key: HashMap<&str, Vec<&(u64, bool, bool)>> = HashMap::new();
+    for m in members {
+        if let Some(k) = keys.get(&m.0) {
+            by_key.entry(k).or_default().push(m);
+        }
+    }
+    let mut out = vec![];
+    for mut of in by_key.into_values().filter(|v| v.len() > 1) {
+        of.sort_by_key(|(id, on, here)| (!on, !here, *id));
+        out.extend(of.iter().skip(1).filter(|(_, on, _)| !on).map(|m| m.0));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_last_to_start_stays() {
+        assert!(yields(Some(9), Some(5), true), "started just now, whatever its clock says");
+        assert!(yields(Some(5), Some(9), false));
+        assert!(!yields(Some(9), Some(5), false));
+        assert!(!yields(None, Some(5), true) && !yields(Some(5), None, true));
+    }
+
+    #[test]
+    fn the_rooms_of_one_server() {
+        let keys = ["ws://a/ws|TWO|me", "ws://a/ws|ONE|me", "ws://a/ws|ONE|other", "ws://a/ws2|NOT|me", "ws://b/ws|NOT|me", "|NOT|me"].map(String::from);
+        assert_eq!(rooms_in(&keys, "ws://a/ws"), ["ONE", "TWO"]);
+    }
+
+    #[test]
+    fn one_person_is_one_row() {
+        let keys: HashMap<u64, String> = [(1, "me"), (2, "ann"), (3, "ann"), (4, "bob"), (5, "me"), (6, "ann")].map(|(i, k)| (i, k.to_string())).into();
+        let out = |m: &[(u64, bool, bool)]| {
+            let mut v = doubles(m, &keys);
+            v.sort();
+            v
+        };
+        assert_eq!(out(&[(1, true, true), (5, false, true), (4, false, true), (7, false, true), (8, false, true)]), [5], "ours, and nobody unknown");
+        assert_eq!(out(&[(2, false, false), (3, false, true)]), [2], "the one they are at");
+        assert_eq!(out(&[(2, false, true), (3, true, false)]), [2], "the one that speaks");
+        assert_eq!(out(&[(2, true, true), (3, true, true), (6, false, true)]), [6], "a stream from one, voice from the other");
+        assert!(out(&[(2, false, true), (4, false, true)]).is_empty());
+    }
+}

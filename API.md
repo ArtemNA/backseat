@@ -186,7 +186,7 @@ No token needed. Use it to check that the address is right.
 | `room.server` | The signaling server, `null` if unknown. |
 | `room.direct` | `"connected"` or `"waiting"` for a direct connection (beta, no server), else `null`. |
 | `room.me` | Your own member id. |
-| `room.members[]` | Everyone in the room, you included (`me: true`). |
+| `room.members[]` | Everyone in the room, you included (`me: true`). Someone here with a PC and a phone (not released yet) is one member: the device that speaks, streams or is watched, else the one they are at; its `id` changes when that moves to the other device. Two only while both do something. |
 | `members[].streaming` | They are live; you can watch them. |
 | `members[].watching` | You are watching them. |
 | `members[].game` | The game they play (0.4), `null` when none or when they do not share it in this room. For you: only while it is shared here. |

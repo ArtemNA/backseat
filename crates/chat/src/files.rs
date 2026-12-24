@@ -9,6 +9,7 @@
 //! reserved names); nothing is ever opened by itself.
 
 use crate::engine::{Engine, Event, PeerId, SendError};
+use crate::files_page::FileCall;
 use crate::model::{random_hex, FileRef, Message};
 use crate::store::LocalFile;
 use sha2::{Digest, Sha256};
@@ -17,7 +18,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use crate::time::Instant;
+use std::time::Duration;
 
 /// What carries the pieces: a link's files channel.
 pub trait DataLink: Send + Sync {
@@ -96,7 +98,7 @@ impl Burst {
 
 /// A piece's file bytes.
 pub const CHUNK: usize = 32 * 1024;
-const HEADER: usize = 16;
+pub(crate) const HEADER: usize = 16;
 /// No more than this waits in a channel (beyond it the sender waits): text keeps its place.
 const HIGH: u64 = 256 * 1024;
 /// Pictures up to this size come by themselves.
@@ -137,6 +139,8 @@ pub(crate) struct Down {
     asked: u64,
     /// Its owner was busy with others (`BUSY`): asked again from then on.
     retry_at: Option<Instant>,
+    /// The owner's devices that do not have it.
+    without: HashSet<PeerId>,
     /// Too big for the relay the pair is on: it waits for a direct connection.
     needs_direct: bool,
 }
@@ -175,6 +179,8 @@ pub struct Files {
     full_up_to: AtomicU64,
     /// The burst budget of our small-file uploads.
     burst: Arc<Burst>,
+    /// Files are a page's own (`files_page`).
+    pub(crate) page: std::sync::OnceLock<Box<dyn Fn(FileCall) + Send + Sync>>,
     /// Each piece of a download takes that much longer to write (a slow disk).
     #[cfg(test)]
     down_write_slow: std::sync::OnceLock<Duration>,
@@ -188,6 +194,8 @@ pub struct Files {
 const MAX_UPS_PER_PEER: usize = 16;
 const MAX_UPS: usize = 64;
 pub(crate) const BUSY: &str = "too many at once";
+/// What a device says that does not have the file asked for (any more).
+pub(crate) const NOT_THERE: [&str; 2] = ["not here", "gone or changed"];
 /// How long a download told `BUSY` waits before asking again.
 const BUSY_WAIT: Duration = Duration::from_secs(3);
 /// What the asker is told when the file is too big for the relay the pair is on: it waits for a
@@ -717,7 +725,7 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(crate::hex(&h.finalize()))
 }
 
-fn piece(xfer: u64, offset: u64, data: &[u8]) -> Vec<u8> {
+pub(crate) fn piece(xfer: u64, offset: u64, data: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(HEADER + data.len());
     v.extend_from_slice(&xfer.to_le_bytes());
     v.extend_from_slice(&offset.to_le_bytes());
@@ -725,7 +733,7 @@ fn piece(xfer: u64, offset: u64, data: &[u8]) -> Vec<u8> {
     v
 }
 
-fn new_xfer() -> u64 {
+pub(crate) fn new_xfer() -> u64 {
     let mut b = [0u8; 8];
     getrandom::getrandom(&mut b).expect("system random");
     u64::from_le_bytes(b) | 1
@@ -909,7 +917,7 @@ impl Engine {
         let mut out = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part).map_err(|e| e.to_string())?;
         out.set_len(received).map_err(|e| e.to_string())?;
         out.seek(SeekFrom::Start(received)).map_err(|e| e.to_string())?;
-        let d = Down { file, conv: msg.conv, peer: None, xfer: 0, part, io: Arc::new(Mutex::new(DownIo { out: Some(std::io::BufWriter::with_capacity(1 << 20, out)), hasher })), received, state: FileState::Waiting { received }, told: Instant::now(), since: (Instant::now(), received), asked: 0, retry_at: None, needs_direct: false };
+        let d = Down { file, conv: msg.conv, peer: None, xfer: 0, part, io: Arc::new(Mutex::new(DownIo { out: Some(std::io::BufWriter::with_capacity(1 << 20, out)), hasher })), received, state: FileState::Waiting { received }, told: Instant::now(), since: (Instant::now(), received), asked: 0, retry_at: None, without: HashSet::new(), needs_direct: false };
         let whole = received == d.file.size;
         let io = d.io.clone();
         self.files.downs.lock().unwrap().insert(file_id.to_string(), d);
@@ -932,7 +940,8 @@ impl Engine {
             Some(d) => d.file.owner.clone(),
             None => return,
         };
-        let Some(peer) = self.peers().into_iter().find(|(_, k, _)| *k == owner).map(|(p, _, _)| p) else {
+        let without = self.files.downs.lock().unwrap().get(file_id).map(|d| d.without.clone()).unwrap_or_default();
+        let Some(peer) = self.proven().into_iter().find(|(p, k, _)| *k == owner && !without.contains(p)).map(|(p, _, _)| p) else {
             self.tell_file(file_id);
             return;
         };
@@ -1029,17 +1038,28 @@ impl Engine {
 
     /// A member asked us for a file.
     pub(crate) fn on_frate(&self, peer: PeerId, xfer: u64, rate: u64) {
+        if self.to_file_page(|| FileCall::Rate { peer, xfer, rate }) {
+            return;
+        }
         if let Some(u) = self.files.ups.lock().unwrap().get(&xfer).filter(|u| u.peer == peer) {
             u.recv.store(rate, Ordering::SeqCst);
         }
     }
 
     pub(crate) fn on_fget(&self, peer: PeerId, key: &str, file_id: &str, xfer: u64, offset: u64, rate: u64) {
+        if self.files.page.get().is_some() {
+            if let Some(why) = self.page_file_refused(key, file_id) {
+                self.send_frame(peer, &crate::engine::frame_ferr(xfer, why));
+            } else {
+                self.to_file_page(|| FileCall::Get { peer, file_id: file_id.into(), xfer, offset, rate });
+            }
+            return;
+        }
         let local = self.read(|s| s.local(file_id)).ok().flatten();
         let why = match &local {
-            None => Some("not here"),
+            None => Some(NOT_THERE[0]),
             Some(l) if !self.allowed_conv(&l.conv, key) => Some("not yours to have"),
-            Some(l) if std::fs::metadata(&l.path).map(|m| m.len()).ok() != Some(l.size) => Some("gone or changed"),
+            Some(l) if std::fs::metadata(&l.path).map(|m| m.len()).ok() != Some(l.size) => Some(NOT_THERE[1]),
             Some(l) if offset > l.size => Some("bad offset"),
             Some(l) if self.max_file(peer).is_some_and(|m| l.size > m) => Some(RELAY),
             _ => None,
@@ -1128,6 +1148,9 @@ impl Engine {
     }
 
     pub(crate) fn on_fstop(&self, peer: PeerId, xfer: u64) {
+        if self.to_file_page(|| FileCall::Stop { peer, xfer }) {
+            return;
+        }
         let mut ups = self.files.ups.lock().unwrap();
         if ups.get(&xfer).is_some_and(|u| u.peer == peer) {
             if let Some(u) = ups.remove(&xfer) {
@@ -1137,11 +1160,25 @@ impl Engine {
     }
 
     pub(crate) fn on_ferr(&self, peer: PeerId, xfer: u64, why: &str) {
+        if self.to_file_page(|| FileCall::Refused { peer, xfer, why: why.into() }) {
+            return;
+        }
+        let here = self.proven();
         let (id, close) = {
             let mut downs = self.files.downs.lock().unwrap();
             let Some((id, d)) = downs.iter_mut().find(|(_, d)| d.xfer == xfer && d.peer == Some(peer)) else { return };
             d.peer = None;
+            d.without.insert(peer);
+            if NOT_THERE.contains(&why) && here.iter().any(|(p, k, _)| *k == d.file.owner && !d.without.contains(p)) {
+                // Another device of its owner's may have it (a file shared from their PC, asked
+                // of their phone).
+                let id = id.clone();
+                d.state = FileState::Waiting { received: d.received };
+                drop(downs);
+                return self.request(&id);
+            }
             if why == BUSY || why == RELAY {
+                d.without.remove(&peer);
                 // Its owner sends many others now: this one waits its turn (pictures from a
                 // message of ten to a room of four were failed for good, review 2026-12-02).
                 d.state = FileState::Waiting { received: d.received };
@@ -2122,5 +2159,125 @@ mod tests {
         let fixed = state_during_a_slow_piece();
         eprintln!("download state read during a 500 ms piece write: {} ms", fixed.as_millis());
         assert!(fixed < Duration::from_millis(100), "{fixed:?}");
+    }
+
+    /// What the page of engine `e` is asked and told.
+    fn page(e: &Engine) -> Arc<Mutex<Vec<FileCall>>> {
+        let said: Arc<Mutex<Vec<FileCall>>> = Arc::default();
+        let to = said.clone();
+        e.set_file_page(move |c| to.lock().unwrap().push(c));
+        said
+    }
+
+    /// A page's file comes whole to the app, and the app's to a page, over the same frames.
+    #[test]
+    fn page_and_app_give_each_other_files() {
+        let p = Pair::new();
+        let said = page(&p.e[0]);
+        p.link();
+        assert!(p.pump(|| p.e[0].peers().len() == 1 && p.e[1].peers().len() == 1, || {}));
+        let src = p.file(100_000);
+        let bytes = std::fs::read(&src).unwrap();
+        let file = crate::files_page::PageFile { name: "a photo.jpg".into(), size: bytes.len() as u64, sha256: sha256_file(&src).unwrap() };
+        let m = p.e[0].share_page_files(&room_conv("r"), "look", None, vec![file]).unwrap();
+        assert_eq!((m.files[0].mime.as_str(), m.files[0].owner.as_str()), ("image/jpeg", p.e[0].my_key()));
+        let id = m.files[0].file_id.clone();
+        assert!(p.pump(|| !p.e[1].history(&room_conv("r"), None, 10).is_empty(), || {}));
+        p.e[1].download(&id).unwrap();
+        assert!(p.pump(|| !said.lock().unwrap().is_empty(), || {}));
+        let FileCall::Get { peer: 2, file_id, xfer, offset: 0, rate: 0 } = said.lock().unwrap().remove(0) else { panic!("not asked") };
+        assert_eq!(file_id, id);
+        for (i, c) in bytes.chunks(CHUNK).enumerate() {
+            let out = p.e[0].page_piece(2, xfer, (i * CHUNK) as u64, c);
+            p.data.lock().unwrap().push_back((1, 2, out));
+        }
+        assert!(p.pump(|| done(&p.e[1], &id).is_some(), || {}), "{:?}", p.e[1].file_state(&id));
+        assert_eq!(std::fs::read(done(&p.e[1], &id).unwrap()).unwrap(), bytes);
+
+        // The other way, from a byte the page has it up to.
+        let m = p.e[1].share(&room_conv("r"), "", std::slice::from_ref(&src)).unwrap();
+        let id = m.files[0].file_id.clone();
+        assert!(p.pump(|| p.e[0].history(&room_conv("r"), None, 10).len() == 2, || {}));
+        assert_eq!(p.e[0].ask_page_file(&id, 0, 0, &[2]), Ok(None), "the only one with it does not have it");
+        let (peer, xfer) = p.e[0].ask_page_file(&id, 1000, 0, &[]).unwrap().unwrap();
+        assert_eq!(peer, 2);
+        let mut got = bytes[..1000].to_vec();
+        let t = Instant::now();
+        while got.len() < bytes.len() && t.elapsed() < Duration::from_secs(10) {
+            let x = p.text.lock().unwrap().pop_front();
+            if let Some((from, to, f)) = x {
+                p.e[to as usize - 1].on_frame(from, &f);
+            }
+            let d = p.data.lock().unwrap().pop_front();
+            if let Some((from, 1, d)) = d {
+                let piece = p.e[0].open_page_piece(from, &d).unwrap();
+                assert_eq!((piece.xfer, piece.offset), (xfer, got.len() as u64));
+                got.extend(piece.body);
+            }
+        }
+        assert!(got == bytes, "{} of {} bytes", got.len(), bytes.len());
+        assert!(p.e[0].open_page_piece(2, b"short").is_none());
+    }
+
+    /// On a link with the post-quantum layer a page's pieces go sealed, as the app's.
+    #[cfg(pq)]
+    #[test]
+    fn page_pieces_are_sealed() {
+        let p = Pair::new();
+        let hello = |x: &str| crate::seal::PqHello { x: x.into(), kem: String::new(), id: String::new(), bind: String::new() };
+        let (a, b) = (hello("a"), hello("b"));
+        p.e[0].seal.set(2, crate::seal::derive(b"x", b"1", b"2", &a, &b, true));
+        p.e[1].seal.set(1, crate::seal::derive(b"x", b"1", b"2", &a, &b, false));
+        let out = p.e[0].page_piece(2, 7, 9, b"the file's bytes");
+        assert!(!out.windows(4).any(|w| w == b"file"), "goes bare");
+        let got = p.e[1].open_page_piece(1, &out).unwrap();
+        assert_eq!((got.xfer, got.offset, &got.body[..]), (7, 9, &b"the file's bytes"[..]));
+        assert!(p.e[1].open_page_piece(1, &piece(7, 9, b"bare")).is_none());
+    }
+
+    /// A page is never asked for a file of a chat the asker is not in.
+    #[test]
+    fn page_gives_only_what_a_member_may_have() {
+        let p = Pair::new();
+        let said = page(&p.e[0]);
+        p.link();
+        assert!(p.pump(|| p.e[0].peers().len() == 1 && p.e[1].peers().len() == 1, || {}));
+        let of = |conv: &str| {
+            let me = Identity::generate();
+            let f = FileRef { file_id: random_hex(16), sha256: "0".repeat(64), name: "a".into(), size: 1, mime: "text/plain".into(), owner: me.public(), thumb: None };
+            p.e[0].write(|s| s.add(&me.write(conv, "Someone", crate::now_ms(), "", None, vec![f.clone()]))).unwrap();
+            f.file_id
+        };
+        let (ours, other) = (of(&room_conv("r")), of(&room_conv("other")));
+        for (id, why) in [(&other, Some("not yours to have")), (&random_hex(16), Some("not here")), (&ours, None)] {
+            p.e[0].on_fget(2, p.e[1].my_key(), id, 7, 0, 0);
+            assert_eq!(p.e[0].page_file_refused(p.e[1].my_key(), id), why);
+        }
+        assert_eq!(*said.lock().unwrap(), [FileCall::Get { peer: 2, file_id: ours, xfer: 7, offset: 0, rate: 0 }]);
+    }
+
+    /// A file asked of a person's phone, which does not have it, comes from their PC.
+    #[test]
+    fn asked_of_another_device_of_its_owner() {
+        let p = Pair::new();
+        let at = &p.e[1];
+        p.link();
+        assert!(p.pump(|| p.e[0].peers().len() == 1 && at.peers().len() == 1, || {}));
+        let m = p.e[0].share(&room_conv("r"), "", &[p.file(1000)]).unwrap();
+        let id = m.files[0].file_id.clone();
+        assert!(p.pump(|| !at.history(&room_conv("r"), None, 10).is_empty(), || {}));
+        at.download(&id).unwrap();
+        let asked = || {
+            let d = at.files.downs.lock().unwrap();
+            d.get(&id).map(|d| (d.peer, d.xfer)).unwrap()
+        };
+        let (_, xfer) = asked();
+        at.prove_as(3, p.e[0].my_key());
+        at.on_ferr(2, xfer, NOT_THERE[0]);
+        assert_eq!(asked().1, xfer, "said by another one than was asked");
+        at.on_ferr(1, xfer, NOT_THERE[0]);
+        assert_eq!(asked().0, Some(3), "asked of the other device");
+        at.on_ferr(3, asked().1, NOT_THERE[0]);
+        assert_eq!(at.file_state(&id), FileState::Failed { why: NOT_THERE[0].into() }, "none has it");
     }
 }

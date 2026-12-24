@@ -8,6 +8,10 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **Nobody passes for someone you know.** A new message is taken only under the name its sender proved. One in the room's history whose name you know in that room with another security key, or that is your own, shows the start of its author's key next to the name (*Bob · 1a2b3c4d*). That can also be your friend from before a reinstall, so nothing is hidden.
 
+**Backseat on a phone.** *Settings → Profile → Add a phone* shows a QR code: open the page it is for on a phone or a tablet, scan it, and the same profile is there, with your rooms and chats. The phone has voice, streams, chat with files, and notifications while it is closed. Voice and watching are on one of your devices at a time: the last one to start has it, the other leaves. A file your friend's one device does not have is asked of the other. On a server that opens only its owner's rooms, adding a phone needs the server of this version; an older one refuses, and the app says so.
+
+**A viewer whose device shows no H.265 or AV1 gets another format it does show**, without a change for the others.
+
 - When Backseat starts with Windows, it now opens its window instead of going straight to the tray. To keep it in the tray, turn off "Open the window at that start" in Settings, under "Start Backseat with Windows".
 
 **A way for friends who cannot connect directly.** A server can now offer a relay (TURN) for a pair with no direct connection: voice, chat and files up to a limit go through it, streams do not. The app says "over the server" beside such a friend, looks for a direct way again in the background, and moves back to it with no break in the voice. It works only on servers whose owner set it up (see the README), and both friends need this version for the way back.

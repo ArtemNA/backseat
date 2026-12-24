@@ -13,6 +13,9 @@ pub mod dm_direct;
 pub mod file_rights;
 pub mod player;
 mod preview;
+mod push;
+mod devices;
+pub mod add_phone;
 pub use media::session::{OLD_VERSION, RELAY_NO_STREAM};
 
 /// `go_live`'s refusal: everyone connected here is over a relay that takes no streams.
@@ -596,7 +599,12 @@ pub fn join_voice(app: &Arc<App>) -> Result<(), String> {
     // A Leave of the voice asked just before (`in_order`) is done first.
     settle()?;
     let s = app.session.lock().unwrap().clone().ok_or("not in a room")?;
-    join_voice_of(app, s)
+    let first = s.voice().is_none() && s.voice_members().is_empty();
+    join_voice_of(app, s.clone())?;
+    if first && s.voice().is_some() {
+        chats::push_event(&s.room, chat::push::VOICE);
+    }
+    Ok(())
 }
 
 /// `join_voice` in the room of `s`: the open one, or (`come_back`) one in the background.
@@ -1386,9 +1394,16 @@ fn snapshot_with(app: &App, take: bool) -> Snapshot {
     let ways = s.chat().map(|c| c.stream_ways()).unwrap_or_default();
     let outdated: std::collections::HashMap<u64, bool> = s.chat().map(|c| c.outdated().into_iter().map(|(id, age)| (id, age == media::chat::Age::Old)).collect()).unwrap_or_default();
     let mine = game.as_ref().filter(|g| g.shared).map(|g| g.name.clone());
+    // Someone with a PC and a phone here is one person (`devices`).
+    let speaking = s.voice_members();
+    let here: Vec<(u64, bool, bool)> = s.peers().iter().map(|p| (p.id, p.id == s.id || p.streaming || speaking.contains(&p.id), !away.contains(&p.id) && !idle.contains_key(&p.id))).collect();
+    let mut keys = chats::keys_in(&s.room);
+    keys.extend(chats::my_key().map(|k| (s.id, k)));
+    let doubles = devices::doubles(&here, &keys);
     let peers = s
         .peers()
         .into_iter()
+        .filter(|p| !doubles.contains(&p.id))
         .map(|p| PeerView { me: p.id == s.id, watching: watching.contains(&p.id), away: away.contains(&p.id), direct: in_direct.contains(&p.id), game: if p.id == s.id { mine.clone() } else { games.get(&p.id).cloned() }, idle: if p.id == s.id { my_idle } else { idle.get(&p.id).map(|d| d.as_secs()) }, outdated: outdated.get(&p.id).copied(), relay_missed: relay_missed.contains(&p.id), streams: ways.get(&p.id).copied(), id: p.id, name: p.name, streaming: p.streaming })
         .collect();
     Snapshot {
@@ -2455,6 +2470,7 @@ pub fn leave_background(app: &App, room: &str) {
 pub fn leave_everything(app: &App, wait: std::time::Duration) {
     app.quitting.store(true, std::sync::atomic::Ordering::SeqCst);
     come_back::quit(app);
+    devices::leave();
     let rooms: Vec<(String, Arc<Session>)> = std::mem::take(&mut *app.background.lock().unwrap());
     // All at once, each on its own thread; then waited for (the app ends after this).
     for (k, s) in rooms {
@@ -2863,6 +2879,7 @@ pub fn go_live(app: &Arc<App>, req: GoLive) -> Result<(), String> {
     let cfg = live_config(&req)?;
     eprintln!("live: {}x{}@{} {} kbit/s {} audio {}", cfg.mode.width, cfg.mode.height, cfg.mode.fps, cfg.kbit, cfg.codec.short(), if !cfg.audio { "none" } else if cfg.audio_pid.is_some() { "app" } else { "system" });
     s.start_streaming(cfg).inspect_err(|e| eprintln!("go_live failed: {e}"))?;
+    chats::push_event(&s.room, chat::push::STREAM);
     Ok(())
 }
 
@@ -3302,7 +3319,10 @@ pub fn start(on_message: impl Fn(&Arc<App>, String) + Send + Sync + 'static) -> 
     media::crash::install(log.as_deref(), "backseat");
     // A profile imported before the restart: in place before anything reads the chat key.
     match profile::apply_staged() {
-        Some(Ok(())) => eprintln!("profile: the imported profile is in place"),
+        Some(Ok(())) => {
+            eprintln!("profile: the imported profile is in place");
+            devices::mark();
+        }
         Some(Err(e)) => eprintln!("profile: the import was not taken: {e}"),
         None => {}
     }
@@ -3327,6 +3347,7 @@ pub fn start(on_message: impl Fn(&Arc<App>, String) + Send + Sync + 'static) -> 
         let _ = media::platform::encodable_codecs();
     });
     app.sampler.start();
+    devices::start(&app);
     automate(&app);
     Some(app)
 }

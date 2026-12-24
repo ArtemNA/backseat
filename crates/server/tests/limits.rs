@@ -20,7 +20,7 @@ type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<T
 
 async fn join(url: &str, room: &str, name: &str) -> (Ws, u64) {
     let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-    let j = ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume: None };
+    let j = ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume: None, pass: vec![] };
     ws.send(Message::Text(j.to_json().into())).await.unwrap();
     loop {
         if let Some(Ok(Message::Text(t))) = ws.next().await {

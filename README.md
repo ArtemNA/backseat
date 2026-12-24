@@ -101,6 +101,9 @@ good connection) and the picture as sharp as your upload allows.
   tray (or not at all, if you turn that off), and closing the window keeps it there. It updates itself.
 - **Remote control:** an optional local API lets a phone, a Stream Deck or a script join
   rooms and voice, mute, start a stream and watch ([API.md](API.md)). Off by default.
+- **On a phone too:** voice, chat with files, your friends' streams and notifications in a
+  web app for iPhone, iPad and Android, as the same person as on your PC (see
+  [below](#on-a-phone-or-tablet)).
 - **Direct connection (beta):** two people can connect with no server at all (see below).
 - In **English, Ukrainian and Russian**.
 
@@ -166,6 +169,50 @@ Good to know before you use it:
   such addresses (often both on mobile internet), it may not connect. The same goes for
   rooms, since the video always goes directly between the two computers.
 - **Nothing is saved:** a direct connection does not appear in the rooms list.
+
+## On a phone or tablet
+
+*In the making. The web app works today; "Add a phone" on the PC is in no released version yet.*
+
+A web app, with nothing to get from a store: **<https://artemna.github.io/backseat/>**. It
+joins the same rooms, connects directly to the others as the PC app does, and has voice, chat
+(rooms and private, with files) and watching streams.
+
+**Install it.** Open the address on the phone:
+
+- *iPhone, iPad* (in Safari): **Share** → **Add to Home Screen**, leave *Open as Web App* on,
+  then open Backseat from the Home Screen. Notifications work only there (iOS 16.4 or newer).
+- *Android* (in Chrome): press **Install**, or choose *Install app* in the browser's menu.
+
+**Sign in as yourself.** The phone becomes you: the same key, rooms and chats.
+
+1. On the PC, with a room open or saved: *Settings → Profile → Add a phone*. A QR code shows
+   for 2 minutes. Show it to nobody and do not stream it.
+2. On the phone: *Sign in with a QR code*, point the camera at it.
+3. On the PC, say yes. The profile goes straight from the PC to the phone, encrypted; the
+   server does not see it.
+
+If the server refuses, the app says so: see [Phones and your server](#phones-and-your-server).
+Without the QR code, *Settings → Profile* on the PC saves the profile to a file that the phone
+can open (*Use a profile file*). That file holds your secret key: delete it afterwards.
+
+**One profile, two devices.** The others see one person. Chat works on both, and they give
+each other what one of them missed when both are online. Voice and watching are on one at a
+time: the one that started last has it, and the other leaves by itself.
+
+**Notifications** (turn them on in the phone's *Settings*) come while the app is closed: private
+messages, messages in rooms, a stream that started, someone first in voice. Each is encrypted for
+your phone, and sent by the app of the member who wrote or started it.
+
+What a phone cannot do:
+
+- **Stream.** It only watches. Which formats it shows depends on the phone; one that shows no
+  H.265 or AV1 gets another from a streamer with a version that can send it.
+- **Speak from a locked iPhone.** Once it is locked you hear the others, but they do not hear
+  you until you unlock it. The app keeps the screen on while you are in voice.
+- **Save a big file on an iPhone.** Up to 150 MB; a larger video can only be played in the app.
+- **Set the volume** of a person or a stream: only on and off.
+- **Use a relay (TURN).** The web app connects directly only.
 
 ## Requirements
 
@@ -343,6 +390,23 @@ has no limit and is always on.
 The apps keep to these rules; the server cannot see what goes through the relay. The count comes
 from Cloudflare and may lag, which is why the relay goes off a little before 100.
 
+### Phones and your server
+
+A server built from this version supports [phones](#on-a-phone-or-tablet) with nothing to set.
+An older one still lets a phone into rooms with a profile file. What the newer one adds:
+
+- **Notifications from a phone's web app** (`POST /push`). A page may not ask the push services
+  itself, so the server passes a member's encrypted notification on, to those of Google, Apple,
+  Mozilla and Microsoft only. The PC app sends its own and needs no server for it.
+- **"Add a phone" and one profile on two devices when only your rooms open.** With
+  `STREAMER_OWNER_ROOMS=1` a server opens only the rooms in `STREAMER_ALLOWED_ROOMS` (codes,
+  comma-separated) and those signed with `STREAMER_TEMP_SECRET`. The devices meet in small rooms
+  of their own (`handover-...`, `devices-...`): the newer server lets in who already has the code
+  of a room that opens there, and the phone that comes to them; an older one refuses. A stranger
+  opens nothing by it. On a server that opens any room, these work on an older one too.
+
+The page needs a server with HTTPS (`wss://`).
+
 ### On your own computer or server
 
 With [Rust](https://rustup.rs) installed:
@@ -356,8 +420,8 @@ on your router, or put it behind a reverse proxy with HTTPS and use `wss://`. Ho
 platforms that set `PORT` are supported as well (the server then listens on
 `0.0.0.0:$PORT`).
 
-What the server offers: `/ws` for the app, `/live` as a health check, and `/j/CODE` for
-invite links that open the app.
+What the server offers: `/ws` for the apps, `/live` as a health check, `/j/CODE` for
+invite links that open the app, and `/push` for notifications from the web app.
 
 ## Build from source
 

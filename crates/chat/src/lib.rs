@@ -6,15 +6,35 @@
 
 pub mod engine;
 pub mod files;
+pub mod files_page;
 pub mod markup;
 pub mod model;
 /// The post-quantum layer's primitives (0.5; Windows, where libcrypto comes with GStreamer).
-#[cfg(pq)]
+#[cfg(all(pq, not(target_arch = "wasm32")))]
 pub mod pq;
+/// The same in a browser.
+#[cfg(target_arch = "wasm32")]
+#[path = "pq_web.rs"]
+pub mod pq;
+/// Notifications for members' phones.
+#[cfg(all(pq, not(target_arch = "wasm32")))]
+pub mod handover;
+pub mod push;
 /// The post-quantum layer on a chat link (handshake parts, sealed frames and pieces).
 #[cfg(pq)]
 pub mod seal;
 pub mod store;
+/// The request that takes a notification to a push service (a page makes its own).
+#[cfg(all(pq, not(target_arch = "wasm32")))]
+mod webpush;
+
+/// The clocks: a browser has its own (std's panic there).
+pub(crate) mod time {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    #[cfg(target_arch = "wasm32")]
+    pub use web_time::{Instant, SystemTime, UNIX_EPOCH};
+}
 
 pub use engine::{Engine, Event, SendError};
 pub use files::{DataLink, FileState};
@@ -27,10 +47,10 @@ pub const DAY_MS: i64 = 86_400_000;
 
 /// Milliseconds since 1970 (UTC).
 pub fn now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+    time::SystemTime::now().duration_since(time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
-pub(crate) fn hex(b: &[u8]) -> String {
+pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 

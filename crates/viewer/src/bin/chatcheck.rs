@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: chatcheck --server ws://HOST:PORT/ws [--room NAME] [--name NAME] [--stun stun://HOST:PORT|none] [--seconds 30] [--leave-after 0] [--stream 720p30] [--watch NAME --cycles 20 --on 6 --off 3] [--blast KB] [--db PATH --key PATH [--script \"T:room:TEXT;T:dm:NAME:TEXT\"]]";
+const USAGE: &str = "usage: chatcheck --server ws://HOST:PORT/ws [--room NAME] [--name NAME] [--stun stun://HOST:PORT|none] [--seconds 30] [--leave-after 0] [--stream 720p30] [--watch NAME --cycles 20 --on 6 --off 3] [--blast KB] [--give PROFILE] [--db PATH --key PATH [--script \"T:room:TEXT;T:dm:NAME:TEXT\"]]";
 
 /// One scripted step at `at` s: a text to the room (`to` None) or privately to the member
 /// named; `kind` "share" (text: a file's path) or "getall" (download every file seen).
@@ -48,6 +48,39 @@ fn parse_script(s: &str) -> Vec<Step> {
         .collect()
 }
 
+/// `--give FILE`: gives that profile to who reads the code printed (`chat::handover`), as the
+/// app's "Add a phone" does, saying yes by itself. (Elsewhere the chat has no libcrypto.)
+#[cfg(windows)]
+fn give_profile(server: &str, file: &str, pass: Vec<String>) {
+    use chat::handover::{Giver, Invite, Link, Step};
+    struct Files(Weak<media::chat::ChatLinks>);
+    impl Link for Files {
+        fn send_data(&self, peer: u64, data: Vec<u8>) -> bool {
+            self.0.upgrade().is_some_and(|l| l.send_data(peer, data))
+        }
+        fn buffered(&self, peer: u64) -> Option<u64> {
+            self.0.upgrade()?.buffered(peer)
+        }
+    }
+    let invite = Invite::new(server).expect("a key");
+    println!("give: {}", invite.text());
+    let (s, _events) = Session::join_service(server, &invite.room(), "pc", pass).expect("joined");
+    let links = s.start_chat(IceConfig { stun: None, pinned: None, ..Default::default() }).expect("chat links");
+    let file = file.to_string();
+    let giver = Giver::new(invite, Files(Arc::downgrade(&links)), move || std::fs::read(&file).map_err(|e| e.to_string()));
+    let g = giver.clone();
+    links.on_text(move |peer, t| g.on_text(peer, &t));
+    while !giver.over() {
+        if let Step::Asked(who) = giver.step() {
+            println!("give: asked by {who}");
+            giver.answer(true);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    println!("give: {:?}", giver.step());
+    s.leave_and_wait(Duration::from_secs(1));
+}
+
 fn main() {
     media::init();
     let (mut server, mut room, mut name) = (None::<String>, "default".to_string(), "chat".to_string());
@@ -59,6 +92,8 @@ fn main() {
     // Voice: in it all along with a tone (`--voice HZ`).
     let mut voice_tone = None::<f64>;
     let mut stream_kbit = 3000u32;
+    #[cfg(windows)]
+    let mut give = None::<String>;
     // Media waits for the chat's link proof, as in the app (`--prove 1`, with --db and --key).
     let mut prove = false;
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -75,6 +110,8 @@ fn main() {
             "--db" => db = Some(val),
             "--key" => key = Some(val),
             "--script" => script = val,
+            #[cfg(windows)]
+            "--give" => give = Some(val),
             "--downloads" => downloads = Some(val),
             // File limits as the app sets them while live or in voice: "UP DOWN" bytes a second.
             "--stream" => stream = Some(val),
@@ -98,6 +135,10 @@ fn main() {
         eprintln!("{USAGE}");
         std::process::exit(2);
     };
+    #[cfg(windows)]
+    if let Some(file) = give {
+        return give_profile(&server, &file, vec![room]);
+    }
     let started = Instant::now();
     // Tests only: STREAMER_DEBUG_NET_BLACKOUT and the like put this member's one connections
     // through the test relay (none when nothing is asked: `Impairment::active`).
@@ -242,6 +283,7 @@ fn main() {
                             println!("chatupload {} to {peer} done {size}", &file_id[..8]);
                         }
                     }
+                    chat::Event::Busy { peer, since, now } => println!("chatbusy {peer} {since:?} {now}"),
                     chat::Event::Direct { name, what, .. } => println!("chatdirect {what} from {name}"),
                     chat::Event::KeyChanged { name, .. } => println!("chatkeychanged {name}"),
                     chat::Event::TooOld { peer } => println!("chattooold {peer}"),

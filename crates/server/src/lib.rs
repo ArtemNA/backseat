@@ -6,13 +6,14 @@ use axum::extract::State;
 use axum::routing::get;
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
-use protocol::{ClientMsg, PeerId, PeerInfo, Resume, ServerMsg, MAX_NAME_LEN, MAX_PAYLOAD_LEN, MAX_ROOM_LEN, MAX_TITLE_LEN};
+use protocol::{service, ClientMsg, PeerId, PeerInfo, Resume, ServerMsg, MAX_NAME_LEN, MAX_PAYLOAD_LEN, MAX_ROOM_LEN, MAX_TITLE_LEN};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+mod push;
 pub mod temp;
 pub mod turn;
 pub use temp::TempKey;
@@ -27,12 +28,15 @@ pub struct Config {
     /// A peer whose connection broke keeps its place this long, so it can come back with
     /// `Join::resume` while its direct streams go on; nobody is told it went.
     pub resume_grace: Duration,
+    /// How long a handover's room (`protocol::service`) is open: its code's two minutes, and
+    /// the profile's way.
+    pub handover: Duration,
 }
 
 impl Default for Config {
     fn default() -> Self {
         // Detects a vanished client in 4-6 s, inside the 10 s stage 2 target.
-        Self { ping_interval: Duration::from_secs(2), idle_timeout: Duration::from_secs(4), max_room_size: 16, resume_grace: Duration::from_secs(20) }
+        Self { ping_interval: Duration::from_secs(2), idle_timeout: Duration::from_secs(4), max_room_size: 16, resume_grace: Duration::from_secs(20), handover: Duration::from_secs(600) }
     }
 }
 
@@ -192,6 +196,8 @@ impl Server {
             .route("/ws", get(upgrade))
             // Health check for the host, and the target of the keep-alive request.
             .route("/live", get(|| async { "ok" }))
+            // A notification from a member's web page to a phone's push service.
+            .route("/push", push::route())
             // Invite links: a page that opens the app on that room, or shows the code.
             .route("/j/{code}", get(invite_page))
             // A temporary room's invite: the same page, with its end time.
@@ -203,10 +209,10 @@ impl Server {
         self.rooms.lock().unwrap().peers.len()
     }
 
-    /// The relay, if `room` may use it.
+    /// The relay, if `room` may use it; never one the apps make for themselves.
     fn relay_for(&self, room: &str) -> Option<&Arc<turn::Relay>> {
         let signed = || self.temp.as_ref().is_some_and(|k| k.check(room).is_some());
-        self.relay.as_ref().filter(|r| r.room_may(room, signed()))
+        self.relay.as_ref().filter(|r| service::kind(room).is_none() && r.room_may(room, signed()))
     }
 
     /// Answers `ClientMsg::Relay`: the rules and a login. The login is made out of the locks (a
@@ -307,6 +313,10 @@ impl Server {
             return self.give_login(id);
         }
         let mut rooms = self.rooms.lock().unwrap();
+        let service = rooms.room_of(id).and_then(service::kind).is_some();
+        if service && matches!(msg, ClientMsg::SetStreaming { .. } | ClientMsg::Subscribe { .. }) {
+            return Some("no streams in this room".into());
+        }
         match msg {
             ClientMsg::Join { .. } => Some("already joined".into()),
             ClientMsg::Alive | ClientMsg::Leave | ClientMsg::Relay => None,
@@ -346,7 +356,7 @@ impl Server {
                 None
             }
             ClientMsg::Signal { to, kind, payload } => {
-                if payload.len() > MAX_PAYLOAD_LEN {
+                if payload.len() > if service { service::MAX_PAYLOAD_LEN } else { MAX_PAYLOAD_LEN } {
                     return Some("payload too large".into());
                 }
                 if !rooms.same_room(id, to) {
@@ -360,13 +370,16 @@ impl Server {
 
     /// Joins `room`, or takes back a kept place with `resume`. Returns the peer id and the
     /// connection number that now holds it.
-    fn join(self: &Arc<Self>, room: String, name: String, title: Option<String>, resume: Option<Resume>, tx: Outbox) -> Result<(PeerId, u64), String> {
+    fn join(self: &Arc<Self>, room: String, name: String, title: Option<String>, resume: Option<Resume>, pass: &[String], tx: Outbox) -> Result<(PeerId, u64), String> {
         // Counted in characters, not bytes: a Cyrillic letter is two bytes, so a 17-letter
         // Ukrainian name was refused as too long.
         if room.is_empty() || room.chars().count() > MAX_ROOM_LEN || name.is_empty() || name.chars().count() > MAX_NAME_LEN {
             return Err("room or name is empty or too long".into());
         }
-        let ends = self.temp_ends(&room)?;
+        let (ends, title) = match service::kind(&room) {
+            Some(kind) => (self.service_ends(kind, &room, pass)?, None),
+            None => (self.temp_ends(&room)?, title),
+        };
         let joined = self.join_checked(room.clone(), name, title, resume, tx)?;
         if let Some(ends) = ends {
             self.schedule_end(room, ends);
@@ -393,6 +406,19 @@ impl Server {
             return Err(protocol::temp::ENDED.into());
         }
         Ok(Some(ends))
+    }
+
+    /// For a room the apps make for themselves: its end, or why it cannot be joined. With
+    /// owner-only rooms on, only who has the code of a room that opens here may make one, so
+    /// it gives a stranger nothing; the phone that read a handover's code has none yet, and
+    /// comes to the one who has.
+    fn service_ends(&self, kind: service::Kind, room: &str, pass: &[String]) -> Result<Option<u64>, String> {
+        let known = self.owner_only.is_none() || pass.iter().take(service::MAX_PASS).any(|r| self.temp_ends(r).is_ok());
+        let awaited = || kind == service::Kind::Handover && self.rooms.lock().unwrap().peers.values().any(|p| p.room == room);
+        if !known && !awaited() {
+            return Err(protocol::temp::OWNER_ONLY.into());
+        }
+        Ok((kind == service::Kind::Handover).then(|| protocol::temp::now() + self.cfg.handover.as_secs()))
     }
 
     /// Once per temporary room while it has members: at its end everyone in it is told and dropped,
@@ -447,7 +473,7 @@ impl Server {
         }
         let members: Vec<PeerInfo> =
             rooms.peers.values().filter(|p| p.room == room).map(|p| p.info.clone()).collect();
-        if members.len() >= self.cfg.max_room_size {
+        if members.len() >= service::kind(&room).map_or(self.cfg.max_room_size, |k| k.max_members()) {
             return Err("room is full".into());
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -702,6 +728,7 @@ async fn session(server: Arc<Server>, socket: WebSocket) {
 
     let mut id: Option<PeerId> = None;
     let mut conn = 0u64;
+    let mut max_msgs = MAX_MSGS_PER_SEC;
     // Left on purpose (ClientMsg::Leave): no place kept.
     let mut left = false;
     // Set by the first Alive: from then on only the client's own messages prove it is
@@ -736,8 +763,8 @@ async fn session(server: Arc<Server>, socket: WebSocket) {
             (second, in_second) = (tokio::time::Instant::now(), 0);
         }
         in_second += 1;
-        if in_second > MAX_MSGS_PER_SEC {
-            eprintln!("connection {}: more than {MAX_MSGS_PER_SEC} messages a second, cut off", id.map_or("(not joined)".to_string(), |i| i.to_string()));
+        if in_second > max_msgs {
+            eprintln!("connection {}: more than {max_msgs} messages a second, cut off", id.map_or("(not joined)".to_string(), |i| i.to_string()));
             break;
         }
         let text = match frame {
@@ -764,8 +791,11 @@ async fn session(server: Arc<Server>, socket: WebSocket) {
                 left = true;
                 break;
             }
-            (None, ClientMsg::Join { room, name, title, resume }) => match server.join(room, name, title, resume, tx.clone()) {
+            (None, ClientMsg::Join { room, name, title, resume, pass }) => match server.join(room.clone(), name, title, resume, &pass, tx.clone()) {
                 Ok((new_id, c)) => {
+                    if service::kind(&room).is_some() {
+                        max_msgs = service::MAX_MSGS_PER_SEC;
+                    }
                     id = Some(new_id);
                     conn = c;
                 }

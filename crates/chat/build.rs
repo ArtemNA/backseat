@@ -1,11 +1,16 @@
 //! Links libcrypto (OpenSSL 3.5+, shipped with GStreamer) for the post-quantum layer
 //! (`pq`, Windows only): its lib folder from PKG_CONFIG_PATH (where libcrypto.pc is, as the
 //! GStreamer crates find theirs), else GSTREAMER_1_0_ROOT_MSVC_X86_64\lib (the CI's install).
+//! In a browser (wasm32) the layer is made of Rust crates (`pq_web`): nothing to link.
 fn main() {
     // Declared first: on macOS (no layer) `cfg(pq)` is still a known name.
     println!("cargo:rustc-check-cfg=cfg(pq)");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
     println!("cargo:rerun-if-env-changed=GSTREAMER_1_0_ROOT_MSVC_X86_64");
+    if std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|a| a == "wasm32") {
+        println!("cargo:rustc-cfg=pq");
+        return;
+    }
     if std::env::var("CARGO_CFG_WINDOWS").is_err() {
         return;
     }

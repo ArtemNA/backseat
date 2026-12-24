@@ -118,7 +118,7 @@ impl Client {
     async fn join(url: &str, room: &str) -> (Self, Option<protocol::relay::Rules>) {
         let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
         let mut c = Self(ws);
-        c.send(ClientMsg::Join { room: room.into(), name: "n".into(), title: None, resume: None }).await;
+        c.send(ClientMsg::Join { room: room.into(), name: "n".into(), title: None, resume: None, pass: vec![] }).await;
         match c.next().await {
             ServerMsg::Welcome { relay, .. } => (c, relay),
             m => panic!("{m:?}"),
@@ -283,6 +283,22 @@ async fn a_refused_count_keeps_the_level() {
     assert!(f.lock().unwrap().asked.len() > n);
     let (_a, rules) = Client::join(&url, "AAAA").await;
     assert_eq!(rules.unwrap().level, Level::Limited);
+}
+
+/// Not for the rooms the apps make for themselves, also with every room allowed.
+#[tokio::test]
+async fn none_for_service_rooms() {
+    let (api, f) = provider().await;
+    let mut c = config(&api);
+    c.rooms = turn::Rooms::All;
+    let url = start(Some(c)).await;
+    assert!(Client::join(&url, "BBBB").await.1.is_some());
+    for room in ["handover-GT7GSGEHZY96", "devices-GT7GSGEHZY96"] {
+        let (mut c, rules) = Client::join(&url, room).await;
+        assert_eq!(rules, None, "{room}");
+        assert_eq!(c.ask().await, ServerMsg::Error { message: NOT_HERE.into() }, "{room}");
+    }
+    assert_eq!(f.lock().unwrap().made, 0);
 }
 
 /// Keys the provider does not take are said with the names of their settings, never with the values.

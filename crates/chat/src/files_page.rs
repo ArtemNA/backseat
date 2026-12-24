@@ -1,0 +1,122 @@
+//! Files in the chat of a page (crates/chat-web). A page reads and writes its storage only
+//! later, never during a call, and has no threads: the bytes and the state of each transfer are
+//! its own (web/src/files.js). Here is what must not differ from the app's (`files`): who may
+//! have a file, the frames, the pieces and their sealing.
+
+use crate::engine::{frame_ferr, frame_fget, frame_frate, frame_fstop, Engine, PeerId, SendError};
+use crate::files::{mime_of, new_xfer, piece, CLASH, HEADER, NOT_THERE};
+use crate::model::{random_hex, FileRef, Message, MAX_FILES};
+
+/// What a member's link says of files, for the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileCall {
+    /// Wants a file they may have, from byte `offset`, at most `rate` bytes a second (0: any).
+    Get { peer: PeerId, file_id: String, xfer: u64, offset: u64, rate: u64 },
+    Rate { peer: PeerId, xfer: u64, rate: u64 },
+    Stop { peer: PeerId, xfer: u64 },
+    /// They do not send what we asked for as `xfer`.
+    Refused { peer: PeerId, xfer: u64, why: String },
+}
+
+/// A file the page has: what its reference says.
+pub struct PageFile {
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// A piece that came.
+pub struct Piece {
+    pub xfer: u64,
+    pub offset: u64,
+    pub body: Vec<u8>,
+}
+
+impl Engine {
+    /// From now on files are the page's: `f` is told what the members ask for and answer.
+    pub fn set_file_page(&self, f: impl Fn(FileCall) + Send + Sync + 'static) {
+        let _ = self.files.page.set(Box::new(f));
+    }
+
+    /// Tells the page, if files are a page's; false: they are ours.
+    pub(crate) fn to_file_page(&self, call: impl FnOnce() -> FileCall) -> bool {
+        let page = self.files.page.get();
+        if let Some(f) = page {
+            f(call());
+        }
+        page.is_some()
+    }
+
+    /// Why the member with `key` may not have the file; None: they may.
+    pub(crate) fn page_file_refused(&self, key: &str, file_id: &str) -> Option<&'static str> {
+        match self.read(|s| s.file_message(file_id)).ok().flatten() {
+            None => Some(NOT_THERE[0]),
+            Some(m) if !self.allowed_conv(&m.conv, key) => Some("not yours to have"),
+            Some(_) => None,
+        }
+    }
+
+    /// Sends a message with files the page keeps (their ids: in the message, in this order).
+    pub fn share_page_files(&self, conv: &str, text: &str, reply_to: Option<String>, files: Vec<PageFile>) -> Result<Message, SendError> {
+        if files.len() > MAX_FILES {
+            return Err(SendError::TooBig);
+        }
+        let refs = files
+            .into_iter()
+            .map(|f| FileRef { file_id: random_hex(16), sha256: f.sha256, mime: mime_of(&f.name).into(), name: f.name.chars().take(200).collect(), size: f.size, owner: self.my_key().into(), thumb: None })
+            .collect();
+        self.send_full(conv, text, reply_to, vec![], refs)
+    }
+
+    /// Asks a file's owner for it from byte `offset`: whom, and the transfer's number. None: no
+    /// device of theirs is here, but for those in `without` (they do not have it).
+    pub fn ask_page_file(&self, file_id: &str, offset: u64, rate: u64, without: &[PeerId]) -> Result<Option<(PeerId, u64)>, String> {
+        if self.read(|s| s.file_clash(file_id))? {
+            return Err(CLASH.into());
+        }
+        let owner = self.file_owner(file_id).ok_or("no such file")?;
+        let Some((peer, ..)) = self.proven().into_iter().find(|(p, k, _)| *k == owner && !without.contains(p)) else { return Ok(None) };
+        let xfer = new_xfer();
+        self.send_frame(peer, &frame_fget(file_id, xfer, offset, rate));
+        Ok(Some((peer, xfer)))
+    }
+
+    /// Our limit for a transfer to us changed (bytes a second, 0: none).
+    pub fn page_file_rate(&self, peer: PeerId, xfer: u64, rate: u64) {
+        self.send_frame(peer, &frame_frate(xfer, rate));
+    }
+
+    /// We want no more of a transfer.
+    pub fn stop_page_file(&self, peer: PeerId, xfer: u64) {
+        self.send_frame(peer, &frame_fstop(xfer));
+    }
+
+    /// We do not send what they asked for.
+    pub fn refuse_page_file(&self, peer: PeerId, xfer: u64, why: &str) {
+        self.send_frame(peer, &frame_ferr(xfer, why));
+    }
+
+    /// A piece as it goes on `peer`'s files channel; empty: it could not be sealed, and must
+    /// not go.
+    pub fn page_piece(&self, peer: PeerId, xfer: u64, offset: u64, body: &[u8]) -> Vec<u8> {
+        let whole = piece(xfer, offset, body);
+        #[cfg(pq)]
+        let whole = self.seal.seal_data(peer, whole);
+        #[cfg(not(pq))]
+        let _ = peer;
+        whole
+    }
+
+    /// What came on `peer`'s files channel; None: not a piece of theirs.
+    pub fn open_page_piece(&self, peer: PeerId, data: &[u8]) -> Option<Piece> {
+        #[cfg(pq)]
+        let opened = self.seal.open_data(peer, data)?;
+        #[cfg(pq)]
+        let data: &[u8] = &opened;
+        #[cfg(not(pq))]
+        let _ = peer;
+        let (head, body) = (data.get(..HEADER)?, data.get(HEADER..)?);
+        let number = |b: &[u8]| Some(u64::from_le_bytes(b.try_into().ok()?));
+        Some(Piece { xfer: number(&head[..8])?, offset: number(&head[8..])?, body: body.to_vec() })
+    }
+}

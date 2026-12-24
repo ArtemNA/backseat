@@ -1,0 +1,205 @@
+// A room's chat on this page: the engine (pkg/, crates/chat-web) between the links and what is
+// shown, and its store kept by the browser.
+
+import * as kept from './kept.js';
+
+const TICK_MS = 5000;
+const SAVE_MS = 1000;
+
+/**
+ * Events (`detail`): `message` {message, live}, `delivered` {id, count}, `peer` {peer, key, name,
+ * trusted}, `gone` {peer}, `key-changed` {key, name}, `in-between` {peer, key, name},
+ * `file-asked` {peer, file, xfer, offset, rate}, `file-rate` {peer, xfer, rate}, `file-stop`
+ * {peer, xfer}, `file-refused` {peer, xfer, why} and `piece` {peer, xfer, offset, body} (files.js),
+ * `too-old` {peer}, `busy` {peer, since, now} (another device of this person is in voice or
+ * watching since then, or no more), `not-kept` (an error: the history is not saved).
+ */
+export class RoomChat extends EventTarget {
+  #engine; #chat; #links; #shows; #waiting = new Map(); #tick; #save; #opened; #stop = new AbortController();
+
+  /**
+   * `engine`: the loaded pkg/chat_web.js; `profile`: {key, pq}; `links`: a `Links`. For
+   * notifications (`push.js`): `title`, the room's name in them; `push`, this phone's
+   * subscription, or null; `sender`, how the ones to others' phones go. `shows(peer)`: the name the
+   * room shows for a member, null when it lists none yet; without it nobody is compared with it.
+   */
+  constructor(engine, { profile, name, room, links, title, push = null, sender, shows = null }) {
+    super();
+    this.#engine = engine;
+    this.#links = links;
+    this.#shows = shows;
+    this.#chat = new engine.Chat(profile.key, profile.pq, name, room, (peer, text) => links.sendText(peer, text), text => this.#tell(JSON.parse(text)), peer => links.binding(peer) ?? '');
+    const { signal } = this.#stop;
+    if (sender) this.#chat.setPusher(text => this.#push(sender, JSON.parse(text)));
+    if (push) this.#chat.setPush(JSON.stringify(push));
+    if (title) this.#keep(kept.change('rooms', (rooms = {}) => ({ ...rooms, [this.room]: title })));
+    this.addEventListener('peer', e => { if (e.detail.trusted) this.#know(e.detail.key, e.detail.name); }, { signal });
+    links.addEventListener('open', e => this.#chat.open(e.detail.peer), { signal });
+    links.addEventListener('closed', e => this.#chat.closed(e.detail.peer), { signal });
+    links.addEventListener('text', e => this.#chat.frame(e.detail.peer, e.detail.text), { signal });
+    links.addEventListener('data', e => this.#data(e.detail), { signal });
+    // A phone may end a page in the background without another word.
+    globalThis.document?.addEventListener('visibilitychange', () => this.#shown(!document.hidden), { signal });
+    this.#opened = this.#shown(!globalThis.document?.hidden);
+    this.#tick = setInterval(() => {
+      this.#chat.tick();
+      this.relist();
+    }, TICK_MS);
+  }
+
+  /** The room's chat; `privateWith(key)`: the one with a member. Both for `send` and `history`. */
+  get room() { return this.#chat.room(); }
+  privateWith(key) { return this.#chat.private(key); }
+
+  /** Sends a message; its id. Throws 'nobody' (no one it is for is here), 'big' or 'empty'. */
+  send(conv, text, replyTo) { return this.#chat.send(conv, text, replyTo); }
+
+  /** Sends a message with files, [{name, size, sha256}]; it, with their ids. Throws as `send`. */
+  share(conv, text, replyTo, files) { return JSON.parse(this.#chat.shareFiles(conv, text, replyTo, JSON.stringify(files))); }
+
+  /** Done when this chat is over. */
+  get signal() { return this.#stop.signal; }
+
+  // Files (files.js); `chat_web.js` says what each does.
+  askFile(id, offset, rate, without) { return JSON.parse(this.#chat.askFile(id, offset, rate, new Float64Array(without)) ?? 'null'); }
+  fileRate(peer, xfer, rate) { this.#chat.fileRate(peer, xfer, rate); }
+  stopFile(peer, xfer) { this.#chat.stopFile(peer, xfer); }
+  refuseFile(peer, xfer, why) { this.#chat.refuseFile(peer, xfer, why); }
+  fileRoom(peer) { return this.#links.fileRoom(peer); }
+  sendPiece(peer, xfer, offset, body) {
+    const piece = this.#stop.signal.aborted ? [] : this.#chat.piece(peer, xfer, offset, body);
+    return piece.length > 0 && this.#links.sendData(peer, piece);
+  }
+
+  /** The last messages of a chat before `before` (ms), oldest first. */
+  history(conv, { before, limit = 50 } = {}) { return JSON.parse(this.#chat.history(conv, before, limit)); }
+
+  /** The chats with messages, newest first. */
+  chats() { return JSON.parse(this.#chat.chats()); }
+
+  /** Kept messages with all the words of `text`, newest first. */
+  search(text, limit = 50) { return JSON.parse(this.#chat.search(text, limit)); }
+
+  /** This person is the first in voice here: for the phones of who is away. */
+  firstInVoice() { this.#chat.firstInVoice(); }
+
+  delivered(id) { return this.#chat.delivered(id); }
+  /** How the person with `key`, who calls themselves `name`, is shown. */
+  personName(name, key) { return this.#chat.personName(name, key); }
+
+  /** The user trusts the member on link `peer`, who waits to be let in. */
+  trust(peer) {
+    const who = this.#waiting.get(peer);
+    if (!who) return;
+    const { key, name } = who, shown = this.#shows?.(peer);
+    // Under another name than the room shows: let in for now, the name is not kept for them.
+    if (!this.#shows || (shown != null && this.#engine.sameName(shown, name))) this.#chat.trust(name, key);
+    this.#letIn(peer, who);
+  }
+
+  /** The room lists someone new: who waited only for that is let in. */
+  relist() { for (const [peer, who] of [...this.#waiting]) if (who.trusted) this.#meet(peer, who); }
+
+  /** Since when this device is in voice or watching (ms), or null: for the person's others. */
+  setBusy(since) { this.#chat.setBusy(since ?? undefined); }
+
+  /** The person's other devices look whether they lack something of chat `conv`. */
+  tellDevices(conv) { this.#chat.tellDevices(conv); }
+
+  /** This phone's subscription changed (`push.js`); null: no notifications any more. */
+  setPush(mine) { this.#chat.setPush(mine ? JSON.stringify(mine) : undefined); }
+
+  /** Done when what came in notifications before the start is in the history. */
+  get opened() { return this.#opened; }
+
+  /** Keeps the history now. */
+  async save() {
+    clearTimeout(this.#save);
+    this.#save = undefined;
+    try {
+      await kept.set({ history: this.#engine.save() });
+    } catch (error) {
+      this.dispatchEvent(new CustomEvent('not-kept', { detail: error }));
+    }
+  }
+
+  async stop() {
+    this.#stop.abort();
+    clearInterval(this.#tick);
+    await this.save();
+    this.#chat.free();
+  }
+
+  /** The page came to the front, or left it. */
+  async #shown(here) {
+    this.#chat.setHere(here);
+    if (!here) return this.save();
+    globalThis.navigator?.clearAppBadge?.().catch(() => {});
+    await this.#keep(this.#takeWaiting());
+  }
+
+  /** What came in notifications (sw.js) goes into the history; another room's stays for it. */
+  async #takeWaiting() {
+    const taken = new Set();
+    for (const { from, message } of await kept.get('waiting') ?? []) {
+      if (this.#stop.signal.aborted) return;
+      if (this.#chat.takePushed(from, JSON.stringify(message))) taken.add(message.id);
+    }
+    if (!taken.size) return;
+    await this.save();
+    await kept.change('waiting', (all = []) => all.filter(w => !taken.has(w.message.id)));
+  }
+
+  /** The worker finds by this whose a notification is. */
+  #know(key, name) { this.#keep(kept.change('people', (people = {}) => ({ ...people, [key]: name }))); }
+
+  async #push(sender, job) {
+    const { status, retryAfter } = await sender(job).catch(() => ({ status: 0 }));
+    if (!this.#stop.signal.aborted) this.#chat.pushed(job.key, job.device, status, retryAfter);
+  }
+
+  /** What the browser could not keep is said, and nothing stops for it. */
+  async #keep(act) {
+    try { await act; } catch (error) { this.dispatchEvent(new CustomEvent('not-kept', { detail: error })); }
+  }
+
+  #data({ peer, data }) {
+    const piece = this.#chat.openPiece(peer, new Uint8Array(data));
+    if (!piece) return;
+    const { xfer, offset, body } = piece;
+    piece.free();
+    this.dispatchEvent(new CustomEvent('piece', { detail: { peer, xfer, offset, body } }));
+  }
+
+  /**
+   * Someone proved their key. Let in are those whose key is the one known for their name, and whose
+   * name is the one the room shows: else a server could show anyone as a friend. The others wait
+   * for `trust`; until then nothing of the chats goes to them or is taken from them.
+   */
+  #meet(peer, who) {
+    const shown = this.#shows?.(peer);
+    if (who.trusted && (!this.#shows || (shown != null && this.#engine.sameName(shown, who.name)))) return this.#letIn(peer, who);
+    this.#waiting.set(peer, who);
+    // Not listed yet: nothing to ask the user about.
+    if (!who.trusted || shown != null) this.#emit('peer', { peer, ...who, trusted: false });
+  }
+
+  #letIn(peer, { key, name }) {
+    this.#waiting.delete(peer);
+    this.#chat.admit(peer, key, name);
+    this.#emit('peer', { peer, key, name, trusted: true });
+  }
+
+  #emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })); }
+
+  #tell({ type, ...detail }) {
+    // Also who was seen with which key, not only the messages.
+    this.#save ??= setTimeout(() => this.save(), SAVE_MS);
+    if (type === 'peer') {
+      const { peer, ...who } = detail;
+      return this.#meet(peer, who);
+    }
+    if (type === 'gone') this.#waiting.delete(detail.peer);
+    this.#emit(type, detail);
+  }
+}

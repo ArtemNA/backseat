@@ -11,6 +11,7 @@ mod theme;
 mod layout;
 mod search_ui;
 mod api_chat;
+mod phone_ui;
 mod picker;
 mod i18n;
 mod join;
@@ -461,6 +462,7 @@ impl Shell {
                 "direct_punch_failed" => t("direct.punch_failed").to_string(),
                 "lost" => t("notice.lost").to_string(),
                 "live_ended" => t("notice.live_ended").to_string(),
+                "other_device" => t("notice.other_device").to_string(),
                 "temp_ended" => {
                     // It is gone for good: off the rail too.
                     self.ended.push(rest.to_string());

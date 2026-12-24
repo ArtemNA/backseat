@@ -4,6 +4,7 @@
 
 use crate::model::Message;
 use crate::hex;
+use crate::push::{Kept, MAX_DEVICES};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
@@ -86,6 +87,28 @@ pub trait ChatStore: Send {
     fn add_name_key(&mut self, scope: &str, name: &str, key: &str) -> Result<(), String> {
         let _ = (scope, name, key);
         Ok(())
+    }
+    /// The phones to notify in `room` (a member's told their address there in the kept days):
+    /// everyone's, or the ones of the member with `key`.
+    fn push_addresses(&self, room: &str, key: Option<&str>) -> Result<Vec<Kept>, String> {
+        let _ = (room, key);
+        Ok(vec![])
+    }
+    /// Keeps a phone's address in place of its last one; of a member's phones the
+    /// `push::MAX_DEVICES` heard from last.
+    fn keep_push(&mut self, room: &str, k: &Kept) -> Result<(), String> {
+        let _ = (room, k);
+        Ok(())
+    }
+    /// Lets go of a phone's address in `room` (None: in every one).
+    fn drop_push(&mut self, room: Option<&str>, key: &str, device: &str) -> Result<(), String> {
+        let _ = (room, key, device);
+        Ok(())
+    }
+    /// Whether the member with `key` has message `id`.
+    fn acked_by(&self, id: &str, key: &str) -> Result<bool, String> {
+        let _ = (id, key);
+        Ok(false)
     }
 }
 
@@ -197,6 +220,33 @@ pub fn copy_db(src: &std::path::Path, dst: &std::path::Path) -> Result<(), Strin
     Ok(())
 }
 
+/// Puts a chat store's file, as its bytes, at `dst` of the browser's memory (`copy_db`'s output,
+/// as a profile has it), in place of what is there.
+#[cfg(target_arch = "wasm32")]
+pub fn load_db(bytes: &[u8], dst: &std::path::Path) -> Result<(), String> {
+    let mut db = Connection::open_in_memory().map_err(e)?;
+    db.deserialize_read_exact("main", bytes, bytes.len(), true).map_err(e)?;
+    let ok: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0)).map_err(e)?;
+    if ok != "ok" {
+        return Err(format!("damaged: {ok}"));
+    }
+    db.query_row("SELECT count(*) FROM messages", [], |r| r.get::<_, i64>(0)).map_err(e)?;
+    let mut to = Connection::open(dst).map_err(e)?;
+    let copy = rusqlite::backup::Backup::new(&db, &mut to).map_err(e)?;
+    match copy.step(-1).map_err(e)? {
+        rusqlite::backup::StepResult::Done => Ok(()),
+        r => Err(format!("not copied: {r:?}")),
+    }
+}
+
+/// The chat store at `src` of the browser's memory as a file's bytes, to be kept by the page.
+#[cfg(target_arch = "wasm32")]
+pub fn save_db(src: &std::path::Path) -> Result<Vec<u8>, String> {
+    let mut db = Connection::open(src).map_err(e)?;
+    let bytes = db.serialize("main").map_err(e)?;
+    Ok(bytes.to_vec())
+}
+
 /// Whether `path` is a chat store: SQLite, whole, with the messages table.
 pub fn check_db(path: &std::path::Path) -> Result<(), String> {
     use rusqlite::OpenFlags;
@@ -255,10 +305,11 @@ impl SqliteStore {
              CREATE TABLE IF NOT EXISTS known_names (scope TEXT NOT NULL, name TEXT NOT NULL, key TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY (scope, name, key));
              CREATE TABLE IF NOT EXISTS local_files (file_id TEXT PRIMARY KEY, path TEXT NOT NULL, conv TEXT NOT NULL, size INTEGER NOT NULL, mine INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS search (id TEXT PRIMARY KEY, conv TEXT NOT NULL, ts INTEGER NOT NULL, who TEXT NOT NULL, body TEXT NOT NULL, has INTEGER NOT NULL);
-             CREATE INDEX IF NOT EXISTS search_ts ON search (ts);";
+             CREATE INDEX IF NOT EXISTS search_ts ON search (ts);
+             CREATE TABLE IF NOT EXISTS push (room TEXT NOT NULL, key TEXT NOT NULL, device TEXT NOT NULL, address TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY (room, key, device));";
         // The first change to WAL does not wait for others (SQLite gives up at once there): of
         // several rooms on a new profile one got "database is locked" and had no chat.
-        let since = std::time::Instant::now();
+        let since = crate::time::Instant::now();
         loop {
             match db.execute_batch(tables) {
                 Err(x) if x.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) && since.elapsed().as_secs() < 5 => std::thread::sleep(std::time::Duration::from_millis(20)),
@@ -406,6 +457,28 @@ impl ChatStore for SqliteStore {
 
     fn acks(&self, id: &str) -> Result<usize, String> {
         self.db.query_row("SELECT COUNT(*) FROM acks WHERE id = ?1", params![id], |r| r.get::<_, i64>(0)).map(|n| n as usize).map_err(e)
+    }
+
+    fn push_addresses(&self, room: &str, key: Option<&str>) -> Result<Vec<Kept>, String> {
+        let mut st = self.db.prepare_cached("SELECT key, device, address FROM push WHERE room = ?1 AND (?2 IS NULL OR key = ?2) AND since > ?3").map_err(e)?;
+        let rows = st.query_map(params![room, key, crate::now_ms() - crate::KEEP_DAYS * crate::DAY_MS], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?))).map_err(e)?;
+        Ok(rows.filter_map(|r| r.ok()).filter_map(|(key, device, json)| Some(Kept { key, device, to: serde_json::from_str(&json).ok()? })).collect())
+    }
+
+    fn keep_push(&mut self, room: &str, k: &Kept) -> Result<(), String> {
+        let json = serde_json::to_string(&k.to).map_err(|x| x.to_string())?;
+        let tx = self.db.transaction().map_err(e)?;
+        tx.execute("INSERT OR REPLACE INTO push (room, key, device, address, since) VALUES (?1, ?2, ?3, ?4, ?5)", params![room, k.key, k.device, json, crate::now_ms()]).map_err(e)?;
+        tx.execute("DELETE FROM push WHERE room = ?1 AND key = ?2 AND device NOT IN (SELECT device FROM push WHERE room = ?1 AND key = ?2 ORDER BY since DESC, rowid DESC LIMIT ?3)", params![room, k.key, MAX_DEVICES as i64]).map_err(e)?;
+        tx.commit().map_err(e)
+    }
+
+    fn drop_push(&mut self, room: Option<&str>, key: &str, device: &str) -> Result<(), String> {
+        self.db.execute("DELETE FROM push WHERE key = ?1 AND device = ?2 AND (?3 IS NULL OR room = ?3)", params![key, device, room]).map(|_| ()).map_err(e)
+    }
+
+    fn acked_by(&self, id: &str, key: &str) -> Result<bool, String> {
+        Ok(self.db.query_row("SELECT 1 FROM acks WHERE id = ?1 AND by_key = ?2", params![id, key], |_| Ok(())).optional().map_err(e)?.is_some())
     }
 
     fn file_message(&self, file_id: &str) -> Result<Option<Message>, String> {
