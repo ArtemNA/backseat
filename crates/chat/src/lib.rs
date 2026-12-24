@@ -16,6 +16,8 @@ pub mod pq;
 #[path = "pq_web.rs"]
 pub mod pq;
 /// Notifications for members' phones.
+#[cfg(all(pq, not(target_arch = "wasm32")))]
+pub mod handover;
 pub mod push;
 /// The post-quantum layer on a chat link (handshake parts, sealed frames and pieces).
 #[cfg(pq)]

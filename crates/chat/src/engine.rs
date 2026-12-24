@@ -506,7 +506,8 @@ impl Engine {
         devices.into_iter().for_each(|p| self.send_frame(p, &text));
     }
 
-    pub(crate) fn proven(&self) -> Vec<(PeerId, String, String)> {
+    /// Everyone who proved who they are, our other devices too: (peer, key, name).
+    pub fn proven(&self) -> Vec<(PeerId, String, String)> {
         let i = self.inner.lock().unwrap();
         let mut v: Vec<_> = i.peers.iter().filter(|(_, p)| p.proven).map(|(id, p)| (*id, p.key.clone().unwrap_or_default(), p.name.clone())).collect();
         v.sort_by_key(|x| x.0);

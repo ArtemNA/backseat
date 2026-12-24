@@ -209,6 +209,19 @@ impl Chat {
         kept
     }
 
+    /// Since when this device is in voice or watching (ms; none: it is not), for the person's
+    /// other ones.
+    #[wasm_bindgen(js_name = setBusy)]
+    pub fn set_busy(&self, since: Option<f64>) {
+        self.engine.set_busy(since.map(|t| t as i64));
+    }
+
+    /// Our other devices look whether they lack something of chat `conv`.
+    #[wasm_bindgen(js_name = tellDevices)]
+    pub fn tell_devices(&self, conv: &str) {
+        self.engine.tell_devices(conv);
+    }
+
     fn tell(&self) {
         loop {
             // Taken out first: the page may call the engine from its handler.
@@ -232,6 +245,7 @@ fn shown(e: Event) -> Option<Value> {
         Event::PeerGone { peer } => json!({ "type": "gone", "peer": peer }),
         Event::KeyChanged { key, name } => json!({ "type": "key-changed", "key": key, "name": name }),
         Event::InBetween { peer, key, name } => json!({ "type": "in-between", "peer": peer, "key": key, "name": name }),
+        Event::Busy { peer, since, now } => json!({ "type": "busy", "peer": peer, "since": since, "now": now }),
         Event::TooOld { peer } => json!({ "type": "too-old", "peer": peer }),
         Event::File { .. } | Event::Upload { .. } | Event::Direct { .. } => return None,
     })

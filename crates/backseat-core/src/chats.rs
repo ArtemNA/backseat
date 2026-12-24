@@ -314,6 +314,34 @@ pub fn downloads(room: &str) -> std::path::PathBuf {
     base.join(chat::files::safe_name(room))
 }
 
+/// Chats with something new, for our other devices (`tell_devices`, with the next tick).
+static NEW_IN: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+
+fn engines() -> Vec<Arc<Engine>> {
+    state().lock().unwrap().rooms.values().map(|r| r.engine.clone()).collect()
+}
+
+/// Our other devices are told that chat `conv` has something new here.
+fn tell_devices(conv: &str) {
+    engines().iter().for_each(|e| e.tell_devices(conv));
+}
+
+/// Since when this device is in voice or watching, for our other ones (`devices`).
+pub(crate) fn set_busy(since: Option<i64>) {
+    engines().iter().for_each(|e| e.set_busy(since));
+}
+
+/// The room where the devices with our key meet.
+pub(crate) fn devices_room() -> Option<String> {
+    let key = std::fs::read_to_string(dir()?.join("chat.key")).ok()?;
+    Some(chat::handover::devices_room(&key))
+}
+
+/// The members of `room` who proved who they are, each one's key.
+pub(crate) fn keys_in(room: &str) -> HashMap<u64, String> {
+    engine(room).map(|(e, _)| e.proven().into_iter().map(|(id, k, _)| (id, k)).collect()).unwrap_or_default()
+}
+
 /// Prunes and resyncs every engine now and then.
 fn start_ticker() {
     static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -325,9 +353,11 @@ fn start_ticker() {
         .spawn(|| loop {
             std::thread::sleep(std::time::Duration::from_secs(5));
             crate::dm_direct::prune();
-            let engines: Vec<Arc<Engine>> = state().lock().unwrap().rooms.values().map(|r| r.engine.clone()).collect();
             let here = crate::idle::at_hand();
-            for e in engines {
+            for conv in std::mem::take(&mut *NEW_IN.lock().unwrap()) {
+                tell_devices(&conv);
+            }
+            for e in engines() {
                 e.set_here(here);
                 e.tick();
             }
@@ -441,6 +471,19 @@ pub fn in_between(key: &str) -> bool {
 
 fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event) {
     let progress = matches!(e, Event::Upload { .. } | Event::File { .. });
+    // A room's message may come from another device of ours through any room (`devices`): it
+    // is that room's.
+    let other_room = match &e {
+        Event::Message { msg, .. } if msg.conv.starts_with("room:") && engine.upgrade().is_some_and(|x| x.room() != msg.conv) => msg.conv.strip_prefix("room:").map(String::from),
+        _ => None,
+    };
+    let room = other_room.as_deref().unwrap_or(room);
+    if let Event::Busy { since, now, .. } = e {
+        return crate::devices::on_busy(since, now);
+    }
+    if let Event::Message { msg, .. } = &e {
+        NEW_IN.lock().unwrap().insert(msg.conv.clone());
+    }
     let mut direct_step = None;
     // Whether files from its author may come by themselves here (0.5: only once allowed, for
     // the person or the room; a "no" anywhere stops them). Looked up before the chat's lock:
@@ -511,7 +554,9 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
                     st.direct_pair = Some(pair);
                 }
             }
-            st.names.insert(key, name);
+            if key != my {
+                st.names.insert(key, name);
+            }
         }
         Event::Upload { file_id, peer, sent, size } => {
             st.uploads.entry(file_id).or_default().insert(peer, (sent, size));
@@ -527,7 +572,7 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
             eprintln!("chat: the security key of a member changed ({})", crate::api::loggable(&name));
             st.key_changed.insert(key);
         }
-        Event::Delivered { .. } | Event::PeerGone { .. } | Event::File { .. } => {}
+        Event::Delivered { .. } | Event::PeerGone { .. } | Event::File { .. } | Event::Busy { .. } => {}
     }
     drop(st);
     // A direct connection's step from a private chat: handled out of the chat's lock.
@@ -896,7 +941,7 @@ pub fn chat_search(mut q: chat::Search, limit: usize) -> Vec<Found> {
     let Some(e) = engines.first().cloned() else { return vec![] };
     if q.convs.is_empty() {
         let mut all: Vec<String> = engines.iter().flat_map(|e| e.history_convs()).collect();
-        all.extend(state().lock().unwrap().rooms.keys().map(|r| chat::room_conv(r)));
+        all.extend(state().lock().unwrap().rooms.keys().filter(|r| !crate::devices::is_ours(r)).map(|r| chat::room_conv(r)));
         all.sort();
         all.dedup();
         q.convs = all;

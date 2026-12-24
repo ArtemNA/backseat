@@ -152,6 +152,8 @@ pub struct SettingsState {
     pub profile_status: String,
     /// Profile: a picker or an export runs (one at a time).
     pub profile_busy: bool,
+    /// Profile: "Add a phone", once asked for.
+    pub phone: Option<crate::phone_ui::Phone>,
 }
 
 #[derive(Default)]
@@ -1188,7 +1190,7 @@ impl Shell {
         let update = self.update.clone().or_else(|| self.dialogs.settings.as_ref().and_then(|s| s.update.clone())).or_else(|| self.dialogs.last_update.clone());
         let (threshold, sub) = self.threshold_slider(window, cx);
         subs.push(sub);
-        self.dialogs.settings = Some(SettingsState { tab, server, prefs, status: String::new(), update, scroll: ScrollHandle::new(), _subs: subs, threshold, sounding: Vec::new(), token_shown: false, send_logs: false, profile_history: true, profile_pending: None, profile_status: String::new(), profile_busy: false });
+        self.dialogs.settings = Some(SettingsState { tab, server, prefs, status: String::new(), update, scroll: ScrollHandle::new(), _subs: subs, threshold, sounding: Vec::new(), token_shown: false, send_logs: false, profile_history: true, profile_pending: None, profile_status: String::new(), profile_busy: false, phone: None });
         self.dialogs.open = Some(Open::Settings);
         // Programs playing sound: listed off the UI thread (every speaker's sessions), shown
         // when ready. STREAMER_DEBUG_SOUNDING_SYNC: listed here, as before (the spoiled variant).
@@ -1343,7 +1345,7 @@ impl Shell {
         if !st.profile_status.is_empty() {
             col = col.child(small(st.profile_status.clone()));
         }
-        col
+        col.child(self.phone_section(cx).pt_2())
     }
 
     /// Export (a place to save to, then the file written) or import (a file, then checked and

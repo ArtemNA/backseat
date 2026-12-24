@@ -33,6 +33,9 @@ struct File {
     /// one is made after the import; members who saw the old one then link without the layer).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pq: Option<String>,
+    /// The saved rooms, as the state file has them: for a phone (`add_phone`) only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rooms: Option<serde_json::Value>,
 }
 
 /// What an export or a check of a file found.
@@ -48,8 +51,15 @@ fn chat_dir() -> Result<PathBuf, String> {
     crate::chats::dir().ok_or_else(|| "no folder for the chat".to_string())
 }
 
-/// Writes this install's profile to `to`: the key, and the chat history when `history`.
-pub fn export(to: &Path, history: bool) -> Result<Info, String> {
+/// This install's profile for a phone, with the saved rooms: what `export` writes, in memory.
+pub(crate) fn for_phone(history: bool) -> Result<Vec<u8>, String> {
+    let (mut f, _) = pack(history)?;
+    f.rooms = crate::state_load().remove("rooms");
+    serde_json::to_vec(&f).map_err(|e| e.to_string())
+}
+
+/// The key, and the chat history when `history`.
+fn pack(history: bool) -> Result<(File, Info), String> {
     let dir = chat_dir()?;
     let key = std::fs::read_to_string(dir.join("chat.key")).map_err(|e| format!("no chat key: {e}"))?;
     let id = chat::Identity::from_secret_hex(&key).ok_or("the chat key is damaged")?;
@@ -70,7 +80,13 @@ pub fn export(to: &Path, history: bool) -> Result<Info, String> {
     // Its post-quantum key with it (members pinned it: a new one would leave the layer off).
     // STREAMER_DEBUG_PROFILE_NO_PQ: left out (the spoiled variant, as a profile from before 0.5).
     let pq = std::fs::read_to_string(chat::model::pq_path(&dir.join("chat.key"))).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && std::env::var_os("STREAMER_DEBUG_PROFILE_NO_PQ").is_none());
-    let f = File { format: FORMAT.into(), version: 1, key: key.trim().to_string(), public: id.public(), db, pq };
+    let f = File { format: FORMAT.into(), version: 1, key: key.trim().to_string(), public: id.public(), db, pq, rooms: None };
+    Ok((f, Info { public: id.public(), db_bytes }))
+}
+
+/// Writes this install's profile to `to`.
+pub fn export(to: &Path, history: bool) -> Result<Info, String> {
+    let (f, info) = pack(history)?;
     let text = serde_json::to_vec(&f).map_err(|e| e.to_string())?;
     // Whole or nothing: a half-written profile is never left under the name asked for.
     // Next to it under its own name plus ".part" (not its extension swapped: "x.part" may be
@@ -86,7 +102,11 @@ pub fn export(to: &Path, history: bool) -> Result<Info, String> {
         let _ = std::fs::remove_file(&part);
         e.to_string()
     })?;
-    Ok(Info { public: id.public(), db_bytes })
+    // It goes to another device: ours look for each other from now on.
+    // (Not in a test: the state file is the real one there.)
+    #[cfg(not(test))]
+    crate::devices::mark();
+    Ok(info)
 }
 
 /// Reads and checks a profile file: its key, and its history whole.
