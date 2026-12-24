@@ -96,8 +96,8 @@ good connection) and the picture as sharp as your upload allows.
 - **Light:** a native window drawn on the graphics card and no browser engine inside; the
   video plays in a process of its own, so a crash there does not take the app down.
   It needs nothing else installed.
-- **Stays out of the way:** it starts with Windows into the tray (you can turn that off),
-  and closing the window keeps it there. It updates itself.
+- **Stays out of the way:** it starts with Windows, with its window open or straight in the
+  tray (or not at all, if you turn that off), and closing the window keeps it there. It updates itself.
 - **Remote control:** an optional local API lets a phone, a Stream Deck or a script join
   rooms and voice, mute, start a stream and watch ([API.md](API.md)). Off by default.
 - **Direct connection (beta):** two people can connect with no server at all (see below).
