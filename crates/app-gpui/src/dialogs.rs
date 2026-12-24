@@ -1140,7 +1140,7 @@ impl Shell {
     }
 
     /// Voice or watching, by the person's hand: asked first if it ends the same on another device
-    /// of theirs. Coming back by itself (`come_back`) and the local API do not ask.
+    /// of theirs. Coming back by itself (`come_back`) gives way to it; the local API does not ask.
     pub(crate) fn start_here(&mut self, what: Start, cx: &mut Context<Self>) {
         match core::devices::elsewhere(&self.core) {
             Some(there) => {

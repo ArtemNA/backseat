@@ -107,13 +107,15 @@ export class Backseat extends EventTarget {
   }
 
   static async start(engine, push) {
-    const [profile, saved = [], history, without = [], names = {}, unread = {}] = await Promise.all(['profile', 'saved', 'history', 'without', 'people', 'unread'].map(kept.get));
+    const [profile, saved = [], history, without = [], names = {}, unread = {}, damaged] = await Promise.all(['profile', 'saved', 'history', 'without', 'people', 'unread', 'damaged'].map(kept.get));
     if (history) {
       try { engine.load(history); } catch (error) {
         // Signing in again takes the PC's in its place (`keepProfile`).
         await kept.set({ damaged: true });
         throw error;
       }
+      // It did not open once only: it is good, and stays.
+      if (damaged) await kept.set({ damaged: false });
     }
     const app = new Backseat({ engine, profile, saved: saved.filter(r => /^wss?:\/\//.test(r.server) && URL.canParse(r.server)), push, without, names: { ...names }, unread: { ...unread } });
     // Who wrote what is kept, for those no link was made with here.

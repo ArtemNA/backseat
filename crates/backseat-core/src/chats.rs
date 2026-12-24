@@ -583,8 +583,15 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
     if let Event::Message { msg, .. } = &e {
         *NEW_IN.lock().unwrap().entry(msg.conv.clone()).or_default() |= msg.author == my;
     }
-    // Its author, whom its files are asked of, is in that room too, not among our devices.
-    let carrier = other_room.as_deref().and_then(self::engine).map_or_else(|| engine.clone(), |(e, _)| Arc::downgrade(&e));
+    // Where its pictures are asked for. Its author is in its room or, of a private one that came
+    // through our devices' room, wherever they are now; nowhere: they come on a click.
+    let carrier = match &e {
+        Event::Message { msg, .. } if other_room.is_some() || crate::devices::is_ours(room) => {
+            let own = other_room.as_deref().and_then(self::engine).map(|(e, _)| e);
+            own.or_else(|| engines().into_iter().find(|x| x.peers().iter().any(|(_, k, _)| *k == msg.author))).map(|e| Arc::downgrade(&e))
+        }
+        _ => Some(engine.clone()),
+    };
     let mut direct_step = None;
     // Whether files from its author may come by themselves here (0.5: only once allowed, for
     // the person or the room; a "no" anywhere stops them). Looked up before the chat's lock:
@@ -622,8 +629,10 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
                 .filter(|f| auto_picture(f))
                 .map(|f| f.file_id.clone())
                 .collect();
-            for id in auto {
-                auto_download(carrier.clone(), id, msg.author.clone());
+            if let Some(carrier) = carrier {
+                for id in auto {
+                    auto_download(carrier.clone(), id, msg.author.clone());
+                }
             }
             if let Some(n) = named {
                 st.names.insert(msg.author.clone(), n);

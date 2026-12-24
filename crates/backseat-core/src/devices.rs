@@ -52,6 +52,22 @@ static MEETING: Mutex<std::collections::BTreeMap<String, Meeting>> = Mutex::new(
 /// Since when we are in voice or watching (ms).
 static BUSY: Mutex<Option<i64>> = Mutex::new(None);
 
+/// When what is brought back now was lost (ms, `coming_back`).
+static LOST: Mutex<Option<i64>> = Mutex::new(None);
+
+/// Voice or watching is brought back by itself, with nobody asked (`come_back`): it counts from
+/// when it was `lost`, so what the person started on another device meanwhile stays. None: it
+/// did not come back.
+pub(crate) fn coming_back(lost: Option<i64>) {
+    *LOST.lock().unwrap() = lost;
+}
+
+/// Since when we are busy, being so now or not: from `lost` when that came back by itself.
+fn begun(before: Option<i64>, busy: bool, lost: &mut Option<i64>, now: i64) -> Option<i64> {
+    // Taken by whatever begins next, and by nothing after it.
+    busy.then(|| lost.take().filter(|_| before.is_none()).or(before).unwrap_or(now))
+}
+
 /// Looks after it all on a thread of its own.
 pub(crate) fn start(app: &Arc<App>) {
     static STARTED: Once = Once::new();
@@ -92,7 +108,7 @@ fn tell_busy(app: &App) {
     let now = sessions(app).iter().any(|s| s.voice().is_some() || !s.watching().is_empty());
     let since = {
         let mut b = BUSY.lock().unwrap();
-        *b = now.then(|| b.unwrap_or_else(chat::now_ms));
+        *b = begun(*b, now, &mut LOST.lock().unwrap(), chat::now_ms());
         *b
     };
     chats::set_busy(since);
@@ -322,6 +338,17 @@ mod tests {
         assert!(yields(Some(5), Some(9), false));
         assert!(!yields(Some(9), Some(5), false));
         assert!(!yields(None, Some(5), true) && !yields(Some(5), None, true));
+    }
+
+    #[test]
+    fn what_comes_back_by_itself_leaves_the_other_device_alone() {
+        let mut lost = Some(5);
+        let ours = begun(None, true, &mut lost, 20);
+        assert_eq!((ours, lost), (Some(5), None));
+        assert!(yields(ours, Some(9), false) && !yields(Some(9), ours, false), "begun there meanwhile");
+        assert_eq!(begun(ours, true, &mut lost, 30), Some(5));
+        assert_eq!(begun(ours, false, &mut lost, 30), None);
+        assert_eq!(begun(None, true, &mut lost, 30), Some(30), "by hand");
     }
 
     #[test]

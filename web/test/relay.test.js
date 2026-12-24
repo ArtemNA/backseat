@@ -250,6 +250,20 @@ test('not proven on the direct link: it is not kept', async t => {
   assert.deepEqual([links[0].moving(2), links[0].limits(2), live().map(pc => pc.relayed)], [false, ALLOW, [true, true]]);
 });
 
+test('nothing is played of a direct link that never proves whose it is', async t => {
+  const after = clock(t), { world, rooms, links } = two(t, { direct: false });
+  await after(22_000);
+  world.direct = true;
+  for (let i = 0; i < 12_000 && !links[1].moving(1); i++) await after(100);
+  assert.equal(links[1].moving(1), true);
+  // Whoever is in between keeps the link and does not make it anew.
+  links[0].prove(2);
+  rooms[0].emit = () => {};
+  await after(17_000);
+  assert.deepEqual([links[1].moving(1), links[1].up(1)], [false, true]);
+  assert.deepEqual([links[1].voices(1), ...['voice', 'video', 'sound'].map(what => links[1].track(1, what))], [[], null, null, null]);
+});
+
 test('a relay that does not work: directly', async t => {
   const after = clock(t), { world, links } = two(t, { order: 'turn_first' });
   world.relay = false;

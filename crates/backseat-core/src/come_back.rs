@@ -113,6 +113,8 @@ struct State {
     watches: Vec<Want<Seen>>,
     live: Option<Want<Live>>,
     came_back: Option<u64>,
+    /// When the app went down (ms), until something runs again.
+    down: Option<i64>,
     /// Sessions from before the computer slept for long: not looked at.
     stale: Vec<Weak<Session>>,
     written: Option<(Doing, Instant)>,
@@ -127,6 +129,15 @@ impl State {
         self.voice = None;
         self.watches.clear();
         self.live = None;
+    }
+    /// Voice and watching go on at another device of ours now: what is missing here is over.
+    fn elsewhere(&mut self) {
+        self.voice.take_if(|v| v.missing.is_some());
+        self.watches.retain(|w| w.missing.is_none());
+    }
+    /// When what is missing `since` was lost (ms).
+    fn lost_at(&self, since: Option<Instant>) -> i64 {
+        self.down.unwrap_or_else(|| chat::now_ms() - since.map_or(0, |t| t.elapsed().as_millis() as i64))
     }
 }
 
@@ -188,6 +199,7 @@ pub fn start(app: &Arc<App>) {
                 st.voice = d.voice.then(|| Want::lost(()));
                 st.watches = d.watches.into_iter().map(|who| Want::lost(Seen { who, id: 0 })).collect();
                 st.came_back = Some(now());
+                st.down = Some(s.at as i64 * 1000);
             } else {
                 eprintln!("come back: too long ago, or it went down right after coming back; not this time");
             }
@@ -232,6 +244,8 @@ fn tick(app: &Arc<App>) {
     let all = sessions(app);
     let prefs = *app.voice_prefs.lock().unwrap();
     let cb = &app.come_back;
+    let elsewhere = super::devices::elsewhere(app).is_some();
+    let mut lost = None;
     let mut start_voice = None;
     let mut start_watch = None;
     let mut start_live = None;
@@ -250,6 +264,7 @@ fn tick(app: &Arc<App>) {
             if !s.busy() || st.stale.iter().any(|w| w.as_ptr() == Arc::as_ptr(s)) {
                 continue;
             }
+            st.down = None;
             // Busy in another room now: that is what we do.
             if st.place != *place {
                 st.clear();
@@ -301,6 +316,10 @@ fn tick(app: &Arc<App>) {
                 l.missing.get_or_insert_with(Instant::now);
             }
         }
+        // With nobody asked, it would end them there (`devices`).
+        if elsewhere {
+            st.elsewhere();
+        }
         // Not while a try of it still runs: how that ends counts.
         if st.voice.as_ref().is_some_and(Want::over) && !cb.voice_busy.load(Ordering::SeqCst) {
             eprintln!("come back: voice given up");
@@ -325,11 +344,14 @@ fn tick(app: &Arc<App>) {
             if let Some(v) = st.voice.as_mut().filter(|v| v.due() && !settings) {
                 if !cb.voice_busy.swap(true, Ordering::SeqCst) {
                     v.tried();
+                    let since = v.missing;
+                    lost = Some(st.lost_at(since));
                     start_voice = Some(s.clone());
                 }
             }
             let keys = all.iter().position(|(_, x)| Arc::ptr_eq(x, &s)).map(|i| &keys[i]);
             let live_now: Vec<_> = s.peers().into_iter().filter(|p| p.streaming && p.id != s.id).collect();
+            let mut watch_lost = None;
             for w in st.watches.iter_mut().filter(|w| w.due()) {
                 let them = live_now.iter().filter(|p| {
                     let key = keys.and_then(|k| k.iter().find(|(id, ..)| *id == p.id)).map(|(_, k, _)| k.as_str());
@@ -341,8 +363,12 @@ fn tick(app: &Arc<App>) {
                     break;
                 }
                 w.tried();
+                watch_lost = w.missing;
                 start_watch = Some((s.clone(), p.id, w.what.who.quality.clone()));
                 break;
+            }
+            if start_watch.is_some() {
+                lost = lost.or(Some(st.lost_at(watch_lost)));
             }
             if let Some(l) = st.live.as_mut().filter(|l| l.due()) {
                 if !cb.live_busy.swap(true, Ordering::SeqCst) {
@@ -353,16 +379,19 @@ fn tick(app: &Arc<App>) {
         }
         write(&mut st, prefs, false);
     }
+    if lost.is_some() {
+        super::devices::coming_back(lost);
+    }
     if let Some(s) = start_voice {
         run(app, |a| &a.come_back.voice_busy, move |a| {
             eprintln!("come back: joining voice in {} again", s.room);
-            super::join_voice_of(a, s)
+            super::join_voice_of(a, s).inspect_err(|_| super::devices::coming_back(None))
         });
     }
     if let Some((s, id, quality)) = start_watch {
         run(app, |a| &a.come_back.watch_busy, move |a| {
             eprintln!("come back: watching {id} in {} again", s.room);
-            s.watch(id, super::viewer_config(a), quality)?;
+            s.watch(id, super::viewer_config(a), quality).inspect_err(|_| super::devices::coming_back(None))?;
             // A room in the background shows no video.
             if !super::is_open_session(a, &Arc::downgrade(&s)) {
                 super::set_videos_hidden(&s, true);
@@ -537,6 +566,21 @@ mod tests {
     fn a_run_that_died_right_after_coming_back_is_not_repeated() {
         assert!(!fresh(&saved(1059, Some(1000)), 1060));
         assert!(fresh(&saved(1060, Some(1000)), 1061));
+    }
+
+    #[test]
+    fn what_goes_on_at_another_device_does_not_come_back() {
+        let seen = |id| Seen { who: Watched { key: None, name: "Taras".into(), quality: None }, id };
+        let mut st = State { voice: Some(Want::lost(())), watches: vec![Want::lost(seen(1)), Want::running(seen(2))], ..Default::default() };
+        st.elsewhere();
+        assert!(st.voice.is_none());
+        assert_eq!(st.watches.iter().map(|w| w.what.id).collect::<Vec<_>>(), [2], "what runs is not ended here");
+        st.voice = Some(Want::running(()));
+        st.elsewhere();
+        assert!(st.voice.is_some());
+        assert!((chat::now_ms() - st.lost_at(None)).abs() < 1000);
+        st.down = Some(7);
+        assert_eq!(st.lost_at(Some(Instant::now())), 7, "since the app went down, not since its start");
     }
 
     #[test]

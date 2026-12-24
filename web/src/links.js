@@ -115,14 +115,15 @@ export class Links extends EventTarget {
   /** What comes from `peer` as `what` (see `track`); null with no link. */
   track(peer, what) {
     const now = this.#links.get(peer), old = this.#old.get(peer)?.link.tracks[what];
-    return (old && !(now?.proven && now.tracks[what]?.muted === false) ? old : now?.tracks[what]) ?? null;
+    const theirs = now?.proven ? now.tracks[what] : null;
+    return (old && theirs?.muted !== false ? old : theirs) ?? null;
   }
 
   /** The voices that come from `peer`: two while the pair moves, and one of them is silent. */
   voices(peer) {
     const now = this.#links.get(peer);
     // Nothing from who is not proven on it: someone in between could speak under their name.
-    return [this.moving(peer) ? null : now, this.#old.get(peer)?.link].map(link => link?.tracks.voice).filter(Boolean);
+    return [now?.proven ? now : null, this.#old.get(peer)?.link].map(link => link?.tracks.voice).filter(Boolean);
   }
 
   /** A chat frame to `peer`; false when its channel is not open. */
