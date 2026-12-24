@@ -16,6 +16,7 @@ import { Loudness } from './loudness.js';
 import { StreamLog } from './streamlog.js';
 import { STRINGS } from './strings.js';
 import { Flow } from './watch.js';
+import { ownTaps } from './touch.js';
 import { noZoom, seen as inSightOf } from './zoom.js';
 
 const PAGE = 50;
@@ -758,6 +759,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       if (moves) setTimeout(() => stage.classList.remove('moves'), MOVE_MS);
     }
     root.classList.toggle('full', now === 'full');
+    // Nothing behind a full screen is there to be touched.
+    for (const under of [news, list, main, bar, tabs]) under.inert = now === 'full';
     root.classList.toggle('writing', writing !== null);
     placeStage();
   };
@@ -1155,6 +1158,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   const main = h('main', { class: 'screen' });
   noZoom();
   root.append(news, list, main, bar, tabs, stage, h('div', { class: 'layer' }, banner, toasts));
+  ownTaps(root, stage, { signal });
   app.setHold(settings.hold);
   let asked = false;
   const update = () => {
@@ -1267,7 +1271,10 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   // The keyboard takes its part of the page (an iPhone tells it only so).
   let tallest = 0, widest = 0;
   const fitScreen = () => {
-    const { height, top } = inSightOf(visualViewport);
+    const said = inSightOf(visualViewport), { height } = said;
+    // With no keyboard nothing is moved, whatever an iPhone still says after one or after a turn: what is drawn and what is touched would part.
+    const top = document.activeElement?.matches('textarea, input') ? said.top : 0;
+    if (!top && scrollY) scrollTo(0, 0);
     root.style.setProperty('--height', `${height}px`);
     root.style.setProperty('--top', `${top}px`);
     // While one writes on a phone, the title and the voice's bar leave their place to the chat.
