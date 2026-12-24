@@ -8,18 +8,51 @@ import { scan } from './qr.js';
 import { Room } from './room.js';
 
 const $ = id => document.getElementById(id);
-const started = performance.now();
-const seconds = () => ((performance.now() - started) / 1000).toFixed(1);
+
+// The report and the summary outlive the page (a phone ends it when it likes) until "again".
+// The push address is apart: it goes with "forget".
+const keep = (key, value) => { try { localStorage.setItem(key, value); } catch { /* shown, not kept */ } };
+const kept = key => { try { return localStorage.getItem(key) ?? ''; } catch { return ''; } };
+let log = kept('check-report');
+const results = JSON.parse(kept('check-results') || '{}');
 
 function report(...words) {
-  $('report').textContent += `${seconds()} ${words.join(' ')}\n`;
+  log += `${new Date().toLocaleTimeString('uk')} ${words.join(' ')}\n`;
+  keep('check-report', log);
+  $('report').textContent = log;
 }
 
-/** Runs what a button asks for; what goes wrong is in the report. */
+/** A line of the summary: `good` true, false, or null for what could not be tried. */
+function result(what, good, text) {
+  results[what] = `${good === null ? '–' : good ? '✓' : '✗'} ${what}: ${text}`;
+  keep('check-results', JSON.stringify(results));
+  showResults();
+}
+
+function showResults() {
+  $('results').replaceChildren(...Object.values(results).map(text => Object.assign(document.createElement('li'), { textContent: text })));
+}
+showResults();
+
+/** Runs what a button asks for, once at a time; what goes wrong is in the report. */
 function on(id, event, act) {
+  let busy = false;
   $(id).addEventListener(event, async e => {
-    try { await act(e); } catch (error) { report(`${id}: ${error.name}: ${error.message}`); }
+    if (busy) return;
+    busy = true;
+    try { await act(e); } catch (error) { report(`${id}: ${error.name}: ${error.message}`); } finally { busy = false; }
   });
+}
+
+const pause = ms => new Promise(done => setTimeout(done, ms));
+
+/** What `ready` gives once it is something, or null after `ms`. */
+async function until(ready, ms) {
+  for (const end = Date.now() + ms; Date.now() < end; await pause(200)) {
+    const got = ready();
+    if (got) return got;
+  }
+  return null;
 }
 
 const engine = import('../pkg/chat_web.js').then(async module => { await module.default(); return module; });
@@ -33,7 +66,8 @@ const listen = track => {
 
 const codecs = () => [...new Set((RTCRtpReceiver.getCapabilities('video')?.codecs ?? []).map(c => c.mimeType.slice(6)))];
 
-report(navigator.userAgent);
+report('нова сторінка', navigator.userAgent);
+navigator.userAgentData?.getHighEntropyValues(['model', 'platformVersion']).then(is => report('телефон:', is.model || '?', is.platformVersion), () => {});
 report('встановлено:', matchMedia('(display-mode: standalone)').matches || navigator.standalone === true);
 report('відео:', codecs().join(' '));
 report('вбудований QR:', 'BarcodeDetector' in window, '; не гасити екран:', 'wakeLock' in navigator);
@@ -79,7 +113,7 @@ async function startLock() {
   near.onicecandidate = e => e.candidate && far.addIceCandidate(e.candidate);
   far.onicecandidate = e => e.candidate && near.addIceCandidate(e.candidate);
   near.ontrack = e => { test.audio = listen(e.track); };
-  test = { mic, sound, near, far, audio: null, last: null };
+  test = { mic, sound, near, far, audio: null, last: null, hidden: 0, heard: 0, wasHidden: false };
   near.addTrack(mic, new MediaStream([mic]));
   far.addTrack(out.stream.getAudioTracks()[0], out.stream);
   await near.setLocalDescription();
@@ -102,6 +136,13 @@ async function measure() {
   test.last = now;
   if (!last) return;
   const span = (now.at - last.at) / 1000;
+  // Seconds behind the lock (a page put to sleep there is measured when it wakes), and those
+  // of them when the microphone gave any sound: a muted one gives none at all.
+  if (document.hidden || test.wasHidden) {
+    test.hidden += span;
+    if (now.energy > last.energy) test.heard += span;
+  }
+  test.wasHidden = document.hidden;
   const loud = 10 * Math.log10((now.energy - last.energy) / span + 1e-9);
   report(`${document.hidden ? 'сховано' : 'видно'} ${span.toFixed(1)} с: мікрофон ${loud.toFixed(0)} дБ, надіслано ${now.sent - last.sent}, отримано ${now.came - last.came}, звук ${test.audio?.paused ? 'стоїть' : 'грає'}`);
 }
@@ -114,87 +155,157 @@ on('lock', 'click', async () => {
   }
   clearInterval(test.timer);
   await measure();
+  const { hidden, heard } = test;
+  if (hidden < 5) result('Мікрофон при заблокованому екрані', null, 'екран не блокувався, спробуй ще раз');
+  else result('Мікрофон при заблокованому екрані', heard > hidden * 0.8, `працював ${heard.toFixed(0)} з ${hidden.toFixed(0)} с`);
   test.mic.stop();
   test.near.close();
   test.far.close();
   await test.sound.close();
   test = null;
   $('lock').textContent = 'Почати';
-  report('закінчено; чи було чути тон при заблокованому екрані, допиши сам');
+  $('heard').hidden = false;
 });
+
+for (const [id, yes] of [['heard-yes', true], ['heard-no', false]]) {
+  on(id, 'click', () => {
+    result('Звук при заблокованому екрані', yes, yes ? 'чути' : 'не чути');
+    $('heard').hidden = true;
+  });
+}
 
 // 2. The camera. What the code says may be a secret: only its length is in the report.
 on('qr', 'click', async () => {
   $('camera').hidden = false;
   try {
     const from = performance.now();
-    const text = await scan($('camera'), await engine, { signal: AbortSignal.timeout(60000) });
-    report(text ? `QR прочитано за ${((performance.now() - from) / 1000).toFixed(1)} с, знаків: ${text.length}` : 'QR не прочитано за 60 с');
+    const text = await scan($('camera'), await engine, { signal: AbortSignal.timeout(60000) }).catch(error => { result('Камера і QR', false, error.message); throw error; });
+    result('Камера і QR', Boolean(text), text ? `прочитано за ${((performance.now() - from) / 1000).toFixed(1)} с, знаків: ${text.length}` : 'не прочитано за 60 с');
   } finally {
     $('camera').hidden = true;
   }
 });
 
-// 3. A room, as a new person each time.
-let place = null;
+// 3. A room, as a new person each time: joins, writes, speaks, watches and leaves by itself.
+const step = text => { $('step').textContent = text; report(text); };
 
 on('join', 'click', async () => {
-  // As the server reads an invite's code: the letters that look like digits are digits.
-  const code = $('room').value.toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/O/g, '0').replace(/[IL]/g, '1').replace(/U/g, 'V');
-  if (!code) throw new Error('немає коду кімнати');
-  const loaded = await engine;
   $('join').disabled = true;
-  const room = new Room($('server').value.trim(), { room: code, name: $('name').value.trim() || 'phone' });
-  const links = new Links(room, { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
-  const chat = new RoomChat(loaded, { profile: newProfile(loaded), name: $('name').value.trim() || 'phone', room: code, links });
-  place = { room, links, chat, mic: null };
-  room.addEventListener('welcome', e => { $('inside').hidden = false; report('у кімнаті, інших:', e.detail.peers.length); });
-  room.addEventListener('down', () => report('немає сервера, пробую знову'));
-  room.addEventListener('error', e => report('сервер:', e.detail));
-  links.addEventListener('open', e => report('з’єднано з', e.detail.peer));
-  links.addEventListener('closed', e => report('з’єднання закрито:', e.detail.peer));
-  links.addEventListener('track', e => {
-    const { what, track } = e.detail;
-    if (what !== 'video') listen(track);
-    else { $('stream').srcObject = new MediaStream([track]); $('stream').play().catch(() => {}); }
-  });
-  chat.addEventListener('peer', e => report('чат є з', e.detail.name));
-  chat.addEventListener('message', e => report(`${e.detail.message.name}: ${e.detail.message.text}`));
-  room.addEventListener('signal', e => { if (place.mic && e.detail.kind === 'c/hi') room.signal(e.detail.from, 'c/hi', ''); });
-});
+  let mic = null, room = null, links = null, chat = null, awakeHere = null;
+  try {
+    // In the tap, as the phone asks for it only then.
+    mic = await microphone().catch(error => { report('мікрофон:', error.message); return null; });
+    awakeHere = await navigator.wakeLock?.request('screen').catch(() => null);
+    const loaded = await engine;
+    // As the server reads an invite's code: the letters that look like digits are digits.
+    const code = $('room').value.toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/O/g, '0').replace(/[IL]/g, '1').replace(/U/g, 'V');
+    for (const what of ['Кімната', 'Чат', 'Мій голос', 'Голос інших', 'Стрім']) delete results[what];
+    let refused = '', welcome = false, proven = 0;
+    const delivered = new Set(), sounds = [];
 
-on('voice', 'click', async () => {
-  const { room, links } = place;
-  place.mic = await microphone();
-  links.setMic(place.mic);
-  for (const peer of room.peers.keys()) {
-    room.signal(peer, 'c/hi', 'join');
-    if (room.id < peer) room.signal(peer, 'c/via');
+    step('Заходжу в кімнату. Сервер може прокидатися до хвилини');
+    room = new Room($('server').value.trim(), { room: code, name: $('name').value.trim() || 'phone' });
+    links = new Links(room, { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+    chat = new RoomChat(loaded, { profile: newProfile(loaded), name: $('name').value.trim() || 'phone', room: code, links });
+    room.addEventListener('welcome', e => { welcome = true; report('у кімнаті, інших:', e.detail.peers.length); });
+    room.addEventListener('down', () => report('немає сервера, пробую знову'));
+    room.addEventListener('error', e => { refused = e.detail; report('сервер:', e.detail); });
+    links.addEventListener('open', e => report('з’єднано з', e.detail.peer));
+    links.addEventListener('closed', e => report('з’єднання закрито:', e.detail.peer));
+    links.addEventListener('track', e => {
+      const { what, track } = e.detail;
+      if (what !== 'video') sounds.push(listen(track));
+      else { $('stream').srcObject = new MediaStream([track]); $('stream').play().catch(() => {}); }
+    });
+    chat.addEventListener('peer', () => { proven++; report('чат є'); });
+    chat.addEventListener('delivered', e => delivered.add(e.detail.id));
+    chat.addEventListener('message', e => report('повідомлення, знаків:', e.detail.message.text.length));
+    let speaking = false;
+    room.addEventListener('signal', e => { if (speaking && e.detail.kind === 'c/hi') room.signal(e.detail.from, 'c/hi', ''); });
+
+    await until(() => welcome || refused, 90000);
+    if (!welcome) return result('Кімната', false, refused ? `сервер не пустив: ${refused}` : 'сервер не відповів за 90 с');
+    if (!room.peers.size) step('У кімнаті порожньо. Зайди в неї в Backseat на ПК, я чекаю 2 хвилини');
+    if (!await until(() => room.peers.size, 120000)) return result('Кімната', null, 'зайшов, але там нікого не було, решту не перевірено');
+    if ($('step').textContent.startsWith('У кімнаті порожньо')) step('Хтось зайшов, з’єднуюся');
+    if (!await until(() => proven, 40000)) return result('Кімната', false, 'зайшов, але з’єднання з іншими немає');
+    result('Кімната', true, 'зайшов і з’єднався');
+
+    step('Пишу в чат');
+    const id = chat.send(chat.room, 'Перевірка з телефона');
+    const arrived = await until(() => delivered.has(id), 15000);
+    result('Чат', Boolean(arrived), arrived ? 'повідомлення дійшло' : 'повідомлення не дійшло за 15 с');
+
+    /** Packets of voice gone and come, over all the links. */
+    const voice = async () => {
+      const sum = { sent: 0, came: 0 };
+      for (const peer of room.peers.keys()) {
+        for (const s of (await links.stats(peer))?.values() ?? []) {
+          if (s.type === 'outbound-rtp' && s.kind === 'audio') sum.sent += s.packetsSent;
+          if (s.type === 'inbound-rtp' && s.kind === 'audio') sum.came += s.packetsReceived;
+        }
+      }
+      return sum;
+    };
+    if (mic) {
+      step('Я в голосі 15 секунд: скажи щось, а на ПК послухай');
+      const before = await voice();
+      speaking = true;
+      links.setMic(mic);
+      for (const peer of room.peers.keys()) {
+        room.signal(peer, 'c/hi', 'join');
+        if (room.id < peer) room.signal(peer, 'c/via');
+      }
+      await pause(15000);
+      const after = await voice();
+      const sent = after.sent - before.sent, came = after.came - before.came;
+      report(`голос: надіслано ${sent}, отримано ${came}, звуків стоїть ${sounds.filter(s => s.paused).length}`);
+      result('Мій голос', sent > 300, sent > 300 ? 'іде в кімнату' : 'майже нічого не пішло');
+      result('Голос інших', came > 100 ? true : null, came > 100 ? 'приходить' : 'ніхто не був у голосі');
+    } else result('Мій голос', false, 'мікрофон не дозволено');
+
+    const streamer = [...room.peers.values()].find(p => p.streaming);
+    if (!streamer) result('Стрім', null, 'ніхто не стрімив');
+    else {
+      step('Дивлюся стрім 20 секунд');
+      $('stream').hidden = false;
+      room.send({ type: 'subscribe', streamer: streamer.id, quality: '720p30 2000' });
+      const picture = async () => {
+        const all = [...(await links.stats(streamer.id))?.values() ?? []];
+        const video = all.find(s => s.type === 'inbound-rtp' && s.kind === 'video');
+        const road = all.find(s => s.type === 'candidate-pair' && s.nominated && s.bytesReceived) ?? all.find(s => s.type === 'transport');
+        return { bytes: road?.bytesReceived ?? 0, packets: video?.packetsReceived ?? 0, frames: video?.framesDecoded ?? 0, came: video?.framesReceived ?? 0, freezes: video?.freezeCount ?? 0, lost: video?.packetsLost ?? 0, size: `${video?.frameWidth ?? 0}x${video?.frameHeight ?? 0}`, codec: all.find(s => s.id === video?.codecId)?.mimeType?.slice(6) ?? '?', by: video?.decoderImplementation ?? '?' };
+      };
+      const formats = links.formats(streamer.id);
+      report('стрім: спільні формати:', formats.join(' ') || 'немає');
+      await pause(5000);
+      const from = await picture();
+      await pause(15000);
+      const to = await picture();
+      const rate = (to.frames - from.frames) / 15;
+      const [track] = $('stream').srcObject?.getVideoTracks() ?? [];
+      report(`стрім: ${to.codec} ${to.size}, декодер ${to.by}, пакетів ${to.packets}, кадрів прийшло ${to.came}, показано ${to.frames}, втрачено ${to.lost}, завмирань ${to.freezes}`);
+      report(`стрім: усього даних за 15 с ${((to.bytes - from.bytes) / 1000).toFixed(0)} КБ, доріжка ${track ? `${track.readyState}${track.muted ? ', мовчить' : ''}` : 'немає'}, відео ${$('stream').paused ? 'стоїть' : 'грає'} ${$('stream').videoWidth}x${$('stream').videoHeight}`);
+      // Much came over the connection and none of it as a picture: a format not in `formats`.
+      const foreign = !to.packets && to.bytes - from.bytes > 500_000;
+      result('Стрім', rate > 20, rate > 0 ? `${to.codec} ${to.size}, ${rate.toFixed(0)} кадрів/с, завмирань: ${to.freezes - from.freezes}`
+        : foreign ? `іде у форматі, якого цей телефон не показує. У вікні стріму на ПК вибери ${formats[0] === 'H264' ? 'H.264' : formats.join(', ')}`
+        : to.packets ? `${to.codec} приходить, але не показується` : 'нічого не приходить');
+      room.send({ type: 'unsubscribe', streamer: streamer.id });
+    }
+  } catch (error) {
+    result('Кімната', false, `перевірка зламалась: ${error.message}`);
+    throw error;
+  } finally {
+    links?.stop();
+    room?.leave();
+    await chat?.stop();
+    mic?.stop();
+    await awakeHere?.release();
+    $('stream').hidden = true;
+    $('join').disabled = false;
+    step('Готово, підсумок унизу');
   }
-  $('voice').disabled = true;
-  report('у голосі');
-});
-
-let watching;
-on('watch', 'click', () => {
-  const { room, links } = place;
-  const streamer = [...room.peers.values()].find(p => p.streaming);
-  if (!streamer) throw new Error('ніхто не стрімить');
-  room.send({ type: 'subscribe', streamer: streamer.id, quality: '720p30 2000' });
-  $('stream').hidden = false;
-  report('дивлюся', streamer.name);
-  clearInterval(watching);
-  watching = setInterval(async () => {
-    const all = [...(await links.stats(streamer.id))?.values() ?? []];
-    const video = all.find(s => s.type === 'inbound-rtp' && s.kind === 'video');
-    if (video) report(`стрім: ${all.find(s => s.id === video.codecId)?.mimeType ?? '?'} ${video.frameWidth ?? 0}x${video.frameHeight ?? 0}, кадрів ${video.framesDecoded}, втрачено ${video.packetsLost}, завмирань ${video.freezeCount ?? '?'}`);
-  }, 5000);
-});
-
-on('say', 'submit', e => {
-  e.preventDefault();
-  place.chat.send(place.chat.room, $('text').value);
-  $('text').value = '';
 });
 
 // 4. Notifications: one of the page's own, and the address for one sent from outside. That
@@ -204,16 +315,20 @@ report('сповіщення:', window.Notification?.permission ?? 'немає',
 const ownScope = './check/';
 
 /** What the worker noted, also while this page slept, once each. */
-async function notes() {
-  const log = await caches.open('check');
-  for (const key of await log.keys()) {
-    const kept = await log.match(key);
-    if (await log.delete(key)) report('сповіщення:', await kept.text());
+async function readNotes() {
+  const notes = await caches.open('check');
+  for (const key of await notes.keys()) {
+    const note = await notes.match(key);
+    if (!await notes.delete(key)) continue;
+    const text = await note.text();
+    report('сповіщення:', text);
+    const [, not, push] = text.match(/(не )?показано: (Backseat: push)?/) ?? [];
+    if (text.includes('показано')) result(push ? 'Сповіщення ззовні' : 'Сповіщення', !not, not ? text : 'телефон його показав');
   }
 }
-navigator.serviceWorker?.addEventListener('message', () => notes());
-document.addEventListener('visibilitychange', () => { if (!document.hidden) notes(); });
-if ('caches' in window) notes();
+navigator.serviceWorker?.addEventListener('message', () => readNotes());
+document.addEventListener('visibilitychange', () => { if (!document.hidden) readNotes(); });
+if ('caches' in window) readNotes();
 
 /** The check's own worker, running. The permission is asked first: iOS wants it in the tap. */
 async function worker() {
@@ -239,10 +354,12 @@ on('address', 'click', async () => {
   const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign']);
   const applicationServerKey = await crypto.subtle.exportKey('raw', pair.publicKey);
   const to = await own.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey });
-  report('адреса:', JSON.stringify({ to, key: await crypto.subtle.exportKey('jwk', pair.privateKey) }));
+  keep('check-address', JSON.stringify({ to, key: await crypto.subtle.exportKey('jwk', pair.privateKey) }));
+  report('адреса є, вона піде у звіт');
 });
 
 on('forget', 'click', async () => {
+  localStorage.removeItem('check-address');
   const own = await navigator.serviceWorker.getRegistration(ownScope);
   await (await own?.pushManager.getSubscription())?.unsubscribe();
   await own?.unregister();
@@ -251,6 +368,16 @@ on('forget', 'click', async () => {
 });
 
 on('copy', 'click', async () => {
-  await navigator.clipboard.writeText($('report').textContent);
+  const address = kept('check-address');
+  await navigator.clipboard.writeText([Object.values(results).join('\n'), log, address && `адреса: ${address}`].filter(Boolean).join('\n\n'));
   $('copy').textContent = 'Скопійовано';
+});
+
+on('again', 'click', () => {
+  log = '';
+  for (const what of Object.keys(results)) delete results[what];
+  keep('check-report', '');
+  keep('check-results', '{}');
+  showResults();
+  $('report').textContent = '';
 });

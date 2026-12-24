@@ -2,7 +2,7 @@
 // voice, a stream's picture and sound, and the chat's and files' data channels. This side never
 // sends a stream. What the chat's frames say is not looked at here.
 
-import { binding, fromApp, toApp } from './sdp.js';
+import { binding, fromApp, toApp, videoFormats } from './sdp.js';
 
 const VERSION = '2';
 const KEEPALIVE = 'ka';
@@ -54,6 +54,14 @@ export class Links extends EventTarget {
   binding(peer) {
     const pc = this.#links.get(peer)?.pc;
     return pc?.localDescription && pc.remoteDescription ? binding(pc.localDescription.sdp, pc.remoteDescription.sdp) : null;
+  }
+
+  /** The stream formats both sides of the link with `peer` take; none of another shows here. */
+  formats(peer) {
+    const pc = this.#links.get(peer)?.pc;
+    if (!pc?.localDescription || !pc.remoteDescription) return [];
+    const theirs = videoFormats(pc.remoteDescription.sdp);
+    return videoFormats(pc.localDescription.sdp).filter(name => theirs.includes(name));
   }
 
   stats(peer) {
