@@ -969,6 +969,14 @@ pub struct DmItem {
     pub history: bool,
 }
 
+impl DmItem {
+    /// The room whose chat takes a message to this person, if one does: where they are online,
+    /// else the one that tells their phone.
+    pub fn carrier(&self) -> Option<String> {
+        self.via.clone().or_else(|| self.phone.clone())
+    }
+}
+
 /// Names for the other person of private chats not yet named in this run, from their last kept
 /// message there: names were learnt only from messages and members coming, so after a restart a
 /// chat with someone offline showed their key (2026-12-06). Once per person (then in `names`).
