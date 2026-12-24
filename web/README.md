@@ -11,6 +11,8 @@ What is here:
   in the browser, with a new profile or one brought along, and installing is a choice.
 - `src/signin.js`: this phone gets the profile of a PC with Backseat by the code that "Add a phone"
   shows there (`crates/chat/src/handover.rs`).
+- `src/touch.js`, `src/swipe.js`: a tap on the stream stays with it; a swipe from the left edge does
+  what the "back" button of the screen does, and nothing where there is none.
 - `src/desktop.js`, `desktop.css`: a computer's screens, laid out as the Windows app's
   (`crates/app-gpui`), over what `src/app.js` does.
 - `src/app.js`, `src/dom.js`, `rooms.css`: the screens: rooms and private chats, everyone, settings
