@@ -1,7 +1,7 @@
 import { DEFAULTS, showApp as showRooms } from './app.js';
 import { Backseat, ICE } from './backseat.js';
 import { way as wayIn } from './desktop.js';
-import { here, install, isComputer, pickLanguage, way } from './install.js';
+import { here, Installing, isComputer, pickLanguage, way } from './install.js';
 import * as kept from './kept.js';
 import { newProfile } from './profile.js';
 import { scan } from './qr.js';
@@ -13,6 +13,9 @@ import { Update } from './update.js';
 const RELEASE = 'https://github.com/ArtemNA/backseat/releases/latest';
 /** Where the page is published: the code in icons/page.svg says this. */
 const PUBLISHED = 'https://artemna.github.io/backseat/';
+
+/** Before the first `await` here: the browser's offer does not wait. */
+const installing = new Installing();
 
 const chosen = await kept.get('language').catch(() => null);
 const lang = pickLanguage([chosen, ...navigator.languages], Object.keys(STRINGS));
@@ -46,21 +49,13 @@ languages.addEventListener('change', async () => {
   location.reload();
 });
 
-// iOS says it only its own way.
-const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
-
 function showButton() {
-  let prompt = null;
-  const install = button(text.install, () => {
-    // The event serves one click only; the browser sends another after a refusal.
+  const install = button(text.install, async () => {
     install.hidden = true;
-    prompt?.prompt();
-  }, { hidden: true });
-  addEventListener('beforeinstallprompt', event => {
-    event.preventDefault();
-    prompt = event;
-    install.hidden = false;
+    await installing.now();
   });
+  installing.changed = () => { install.hidden = !installing.offered; };
+  installing.changed();
   addEventListener('appinstalled', () => show(element('p', text.installed)));
   show(install, quiet(text.menu));
 }
@@ -83,35 +78,21 @@ function showWindows() {
   );
 }
 
-/** A computer's browser has offered to install the page: its event, good for one click. */
-let offer = null;
-if (computer) {
-  addEventListener('beforeinstallprompt', event => { event.preventDefault(); offer = event; });
-  addEventListener('appinstalled', () => { offer = null; });
-}
-/** What the screens need to install the page on a computer: null when it is, or cannot be. */
-const installing = !computer || standalone ? null : {
-  way: () => install({ ua: navigator.userAgent, offered: offer !== null }),
-  now: () => { offer.prompt(); offer = null; },
-};
-
 /** A Mac or Linux: all of it in the browser, and to install it only for who wants to. */
 async function showDesktop() {
   document.getElementById('about').textContent = text.aboutPc;
-  if (standalone || await kept.get('profile').catch(() => null)) return showApp();
+  if (installing.installed || await kept.get('profile').catch(() => null)) return showApp();
   const how = quiet('');
   how.role = 'status';
   const onWindows = quiet(`${text.onWindows} `);
   onWindows.append(element('a', text.download, { href: RELEASE }));
-  show(
-    button(text.here, showApp),
-    ...installing.way() ? [button(text.installHere, () => {
-      const by = installing.way();
-      if (by === 'button') installing.now();
-      else how.textContent = text.installBy[by];
-    }, { className: 'link' }), how] : [],
-    onWindows,
-  );
+  const install = button(text.installHere, async () => {
+    const by = installing.way();
+    if (by !== 'button' || !await installing.now()) how.textContent = text.installBy[by === 'button' ? 'menu' : by];
+  }, { className: 'link' });
+  installing.changed = () => { install.hidden = how.hidden = installing.way() === null; };
+  installing.changed();
+  show(button(text.here, showApp), install, how, onWindows);
 }
 
 /** On a phone most have Backseat on a PC already, and a second profile is another person to their friends. */
@@ -179,7 +160,7 @@ async function openRooms() {
   // Not asked again: the browser may drop what is kept of a page it takes for a passing one.
   navigator.storage?.persist?.().catch(() => {});
   const shown = new AbortController();
-  showRooms(root, app, { signal: shown.signal, installed: standalone, computer, installing, engine, settings, lang, updates: update, signIn: async () => {
+  showRooms(root, app, { signal: shown.signal, computer, installing, engine, settings, lang, updates: update, signIn: async () => {
     shown.abort();
     await app.stop();
     root.remove();
@@ -252,6 +233,6 @@ const device = () => navigator.userAgent.match(/iPhone|iPad|Android|Macintosh|Li
   'ios-inside': () => show(element('p', text.iosInside)),
   inside: () => show(element('p', text.inside)),
   button: showButton,
-})[way({ ...here(), standalone })]();
+})[way({ ...here(), standalone: installing.installed })]();
 
 update?.start().catch(error => console.warn('service worker:', error));

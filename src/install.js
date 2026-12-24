@@ -31,14 +31,86 @@ export function way({ ua, touchPoints = 0, mouse = false, standalone = false }) 
 }
 
 /**
- * How a computer's browser installs the page: 'button' (it offered to), 'dock' (Safari: File, Add to
- * Dock; what the page keeps does not go along), 'menu' (Chrome and the like, by their menu) or null
- * (Firefox has none).
+ * How a computer's browser installs the page: 'button' (it asks by itself), 'dock' (Safari: File,
+ * Add to Dock; what the page keeps does not go along), 'menu' (Chrome and the like, by their menu)
+ * or null (Firefox has none).
  */
-export function install({ ua, offered = false }) {
-  if (offered) return 'button';
+export function install({ ua, asks = false }) {
+  if (asks) return 'button';
   if (/Chrome\//.test(ua)) return 'menu';
   return /Macintosh/.test(ua) && /Version\/[\d.]+ Safari\//.test(ua) ? 'dock' : null;
+}
+
+/** A window of the app's own; "fullscreen" is not here, a tab can be that too. */
+const WINDOWS = ['standalone', 'minimal-ui', 'window-controls-overlay'];
+/** Sooner than this nobody has read the browser's question: it asked none. */
+const UNASKED_MS = 300;
+
+/**
+ * Installs the page, and knows whether it is installed. Made before the page waits for anything: the
+ * browser offers once, right after the page has loaded, and an offer nobody heard is lost.
+ * `changed` is called when what `way` or `installed` say may be another.
+ */
+export class Installing {
+  #win;
+  #offer = null;
+  #done = false;
+  changed = () => {};
+
+  constructor(win = globalThis) {
+    this.#win = win;
+    win.addEventListener('beforeinstallprompt', event => {
+      event.preventDefault();
+      this.#offer = event;
+      this.changed();
+    });
+    win.addEventListener('appinstalled', () => {
+      this.#offer = null;
+      this.#done = true;
+      this.changed();
+    });
+    // Chrome moves the tab it installed into the app's window, and the page runs on.
+    for (const mode of WINDOWS) win.matchMedia(`(display-mode: ${mode})`).addEventListener?.('change', () => this.changed());
+  }
+
+  get offered() { return this.#offer !== null; }
+
+  /** The page runs in the app's own window (iOS says it only its own way). */
+  get installed() {
+    const { navigator, sessionStorage } = this.#win;
+    const is = mode => this.#win.matchMedia(`(display-mode: ${mode})`).matches;
+    if (navigator.standalone === true) return true;
+    const own = WINDOWS.some(is);
+    try {
+      // On the whole screen the window does not say whose it is: as it was before, also over a reload.
+      if (!own && is('fullscreen')) return sessionStorage.getItem('installed') === 'yes';
+      sessionStorage.setItem('installed', own ? 'yes' : 'no');
+    } catch { /* a browser that keeps nothing */ }
+    return own;
+  }
+
+  /** As `install`; null also when there is nothing left to install. */
+  way() {
+    const { navigator } = this.#win;
+    return this.#done || this.installed ? null : install({ ua: navigator.userAgent, asks: this.offered || typeof navigator.install === 'function' });
+  }
+
+  /** The browser's own question, from a click. False: it asked none, so the way is its menu. */
+  async now() {
+    const offer = this.#offer, { navigator, performance } = this.#win;
+    // Good for one click; the browser may send another after a refusal.
+    this.#offer = null;
+    const from = performance.now();
+    try {
+      if (offer) await offer.prompt();
+      else await navigator.install();
+      return true;
+    } catch (error) {
+      console.warn('install:', error);
+      // A refusal by the person and one by the browser are the same error.
+      return error.name === 'AbortError' && performance.now() - from > UNASKED_MS;
+    }
+  }
 }
 
 /** The first of the user's languages there are texts in, else English. One not chosen is null. */
