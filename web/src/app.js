@@ -11,7 +11,7 @@ import { BUILD, VERSION } from './build.js';
 import * as kept from './kept.js';
 import { writeProfile } from './profile.js';
 import { clipType, isAuto, isPicture, mayCome, pictureType, small } from './picture.js';
-import { ALL, subscribe, subscription, unsubscribe } from './push.js';
+import { ALL, subscribe, subscription, toAsk, unsubscribe } from './push.js';
 import { Loudness } from './loudness.js';
 import { StreamLog } from './streamlog.js';
 import { STRINGS } from './strings.js';
@@ -93,9 +93,9 @@ export function wanted({ quality, mobile, overServer }, onMobile, small = null) 
 
 /**
  * Shows `app` (a `Backseat`) in `root`. `updates`: the `Update`, or null. `engine`: the loaded pkg/chat_web.js; `settings`: as
- * `DEFAULTS`; `lang`; `signIn()`: leaves the app for the camera.
+ * `DEFAULTS`; `lang`; `signIn()`: leaves the app for the camera; `installed`: opened from the Home Screen.
  */
-export function showApp(root, app, { engine, settings, lang, updates, signIn, signal }) {
+export function showApp(root, app, { engine, settings, lang, updates, signIn, signal, installed = false }) {
   const text = STRINGS[lang].ui;
   const clock = new Intl.DateTimeFormat(lang, { hour: '2-digit', minute: '2-digit' });
   const day = new Intl.DateTimeFormat(lang, { weekday: 'short', day: 'numeric', month: 'long' });
@@ -1079,6 +1079,22 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     app.setPush(push);
     update();
   };
+  /** The installed app's own question about notifications: the phone's comes only after a tap, and in the settings few find it. */
+  const offerPush = async on => {
+    if (push || signal?.aborted) return;
+    const [was, asked] = await Promise.all(['push', 'askedPush'].map(kept.get));
+    if (!toAsk({ able: Boolean(globalThis.Notification && on.pushManager), permission: globalThis.Notification?.permission, was, asked })) return;
+    let turning = null;
+    const box = h('dialog', { class: 'offer', 'aria-label': text.offer.title, onclose: async () => {
+      box.remove();
+      await turning;
+      // Answered, also by "back": from now on it is in the settings.
+      await kept.set({ askedPush: true, ...!push && was ? { push: null } : {} }).catch(() => {});
+    } }, icon('bell', 40), h('h2', {}, text.offer.title), h('p', {}, text.offer.what), h('p', { class: 'quiet' }, text.offer.more),
+    h('button', { type: 'button', class: 'main', onclick: () => { turning = turnOn(); box.close(); } }, text.offer.yes), h('button', { type: 'button', class: 'plain', onclick: () => box.close() }, text.offer.no));
+    root.append(box);
+    box.showModal();
+  };
   const turnOff = async () => {
     await unsubscribe(await worker()).catch(() => {});
     push = null;
@@ -1263,10 +1279,12 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   for (const type of ['resize', 'scroll']) globalThis.visualViewport?.addEventListener(type, fitScreen);
   if (globalThis.visualViewport) fitScreen();
 
-  navigator.serviceWorker?.ready.then(subscription).then(mine => {
+  navigator.serviceWorker?.ready.then(async on => {
+    const mine = await subscription(on);
     push = mine;
     if (mine) app.setPush(mine);
     update();
+    if (installed) await offerPush(on);
   }).catch(() => {});
   open();
   front();

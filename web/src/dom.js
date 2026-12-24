@@ -18,6 +18,7 @@ const PATHS = {
   chatoff: '<path d="M8 5h12v11h-1M15 16H9l-5 4V5M3 3l18 18"/>',
   file: '<path d="M6 3h8l4 4v14H6zM14 3v4h4"/>',
   clip: '<path d="M20 11l-8.5 8.5a5 5 0 01-7-7L13 4a3.3 3.3 0 014.7 4.7l-8.5 8.5a1.7 1.7 0 01-2.4-2.4L14.5 7"/>',
+  bell: '<path d="M18 9a6 6 0 00-12 0c0 6-2.5 7-2.5 8h17c0-1-2.5-2-2.5-8M10 20.5h4"/>',
   down: '<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>',
   play: '<path d="M8 5l11 7-11 7z"/>',
   next: '<path d="M9 6l6 6-6 6"/>',

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { sentStates, smallOnes, wanted } from '../src/app.js';
 import { Backseat, heads, persons, privateKeys, yields } from '../src/backseat.js';
 import { initials } from '../src/dom.js';
-import { ALL, USUAL, usual } from '../src/push.js';
+import { ALL, USUAL, toAsk, usual } from '../src/push.js';
 import { shown } from '../src/pushed.js';
 import { STRINGS } from '../src/strings.js';
 import { seen } from '../src/zoom.js';
@@ -73,6 +73,18 @@ test('a stream and voice are told of only when chosen', () => {
   const [some, all] = [{ on: ['private', 'voice'] }, { on: ALL, chosen: true }];
   assert.equal(usual(some), some);
   assert.equal(usual(all), all);
+});
+
+test('the installed app asks about notifications once, and again only when the phone forgot them', () => {
+  const asks = (was, asked, permission = 'default', able = true) => toAsk({ able, permission, was, asked });
+  assert.equal(asks(undefined, undefined), true, 'a new one');
+  assert.equal(asks(undefined, true), false, 'answered');
+  assert.equal(asks(null, undefined), false, 'turned off in the settings, before there was a question');
+  assert.equal(asks(undefined, undefined, 'granted'), true, 'allowed, yet never turned on');
+  assert.equal(asks(undefined, undefined, 'denied'), false, 'the phone would not ask');
+  assert.equal(asks(undefined, undefined, 'default', false), false, 'none here');
+  assert.equal(asks({ on: USUAL }, true), true, 'were on, and the phone forgot');
+  assert.equal(asks({ on: USUAL }, true, 'granted'), false, 'they come back by themselves');
 });
 
 test('a page made bigger is as high as before', () => {
