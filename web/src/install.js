@@ -3,23 +3,42 @@
 /** iPadOS says it is a Mac; a Mac has no touch screen. */
 export const isIos = ({ ua, touchPoints }) => /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && touchPoints > 1);
 
-/** A phone or a tablet; an Android tablet that asks for desktop sites says it is Linux. */
-export const isPhone = ({ ua, touchPoints }) => !/Windows/.test(ua) && (/Android/.test(ua) || isIos({ ua, touchPoints }) || touchPoints > 1);
+/**
+ * A phone or a tablet; an Android tablet that asks for desktop sites says it is Linux. `mouse`: the
+ * browser is driven by one (`here`): then it is a Linux laptop whose screen takes a finger too.
+ */
+export const isPhone = ({ ua, touchPoints, mouse = false }) => !/Windows/.test(ua) && (/Android/.test(ua) || isIos({ ua, touchPoints }) || (touchPoints > 1 && !mouse));
+
+/** A computer the app is not made for, a Mac or Linux: there the page is all of Backseat. */
+export const isComputer = browser => !/Windows/.test(browser.ua) && !isPhone(browser);
+
+/** This browser, as the functions here ask for it. */
+export const here = () => ({ ua: navigator.userAgent, touchPoints: navigator.maxTouchPoints, mouse: matchMedia('(pointer: fine)').matches });
 
 /**
  * What the page shows: 'windows' (there is an app for it), 'app' (it runs installed), 'ios'
  * (Share, Add to Home Screen), 'ios-inside' (a browser inside another iPhone app: open in Safari
  * first), 'inside' (the same on Android), 'button' (the browser installs it itself, or its menu
- * does) or 'desktop' (a Mac or Linux: no app, nothing to install).
+ * does) or 'desktop' (a Mac or Linux: it runs in the browser, installed or not).
  */
-export function way({ ua, touchPoints = 0, standalone = false }) {
+export function way({ ua, touchPoints = 0, mouse = false, standalone = false }) {
   if (/Windows/.test(ua)) return 'windows';
+  if (isComputer({ ua, touchPoints, mouse })) return 'desktop';
   if (standalone) return 'app';
   const inside = /FBAN|FBAV|Instagram|Line\/|Telegram|TikTok|musical_ly/.test(ua);
   if (isIos({ ua, touchPoints })) return inside || !/Safari\//.test(ua) ? 'ios-inside' : 'ios';
-  // An Android tablet asks for desktop sites as Linux; its touch screen tells.
-  if (!/Android/.test(ua) && touchPoints < 2) return 'desktop';
   return inside || /; wv\)/.test(ua) ? 'inside' : 'button';
+}
+
+/**
+ * How a computer's browser installs the page: 'button' (it offered to), 'dock' (Safari: File, Add to
+ * Dock; what the page keeps does not go along), 'menu' (Chrome and the like, by their menu) or null
+ * (Firefox has none).
+ */
+export function install({ ua, offered = false }) {
+  if (offered) return 'button';
+  if (/Chrome\//.test(ua)) return 'menu';
+  return /Macintosh/.test(ua) && /Version\/[\d.]+ Safari\//.test(ua) ? 'dock' : null;
 }
 
 /** The first of the user's languages there are texts in, else English. One not chosen is null. */

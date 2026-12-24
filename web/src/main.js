@@ -1,11 +1,13 @@
 import { DEFAULTS, showApp as showRooms } from './app.js';
 import { Backseat, ICE } from './backseat.js';
-import { pickLanguage, way } from './install.js';
+import { way as wayIn } from './desktop.js';
+import { here, install, isComputer, pickLanguage, way } from './install.js';
 import * as kept from './kept.js';
+import { newProfile } from './profile.js';
 import { scan } from './qr.js';
 import { keepProfile, readCode, signIn } from './signin.js';
 import { startWait } from './starts.js';
-import { STRINGS } from './strings.js';
+import { STRINGS, textsFor } from './strings.js';
 import { Update } from './update.js';
 
 const RELEASE = 'https://github.com/ArtemNA/backseat/releases/latest';
@@ -14,7 +16,9 @@ const PUBLISHED = 'https://artemna.github.io/backseat/';
 
 const chosen = await kept.get('language').catch(() => null);
 const lang = pickLanguage([chosen, ...navigator.languages], Object.keys(STRINGS));
-const text = STRINGS[lang];
+const computer = isComputer(here());
+const text = textsFor(lang, computer);
+document.body.classList.toggle('pc', computer);
 document.documentElement.lang = lang;
 /** None where the browser has no workers (a private window). */
 const update = navigator.serviceWorker ? new Update() : null;
@@ -67,26 +71,64 @@ function showSteps() {
   show(list);
 }
 
-/** On a computer the browser does not offer to install the page either. */
-function onComputer() {
+function showWindows() {
+  // The browser does not offer to install the page either.
   document.querySelector('link[rel=manifest]').remove();
   document.getElementById('about').textContent = text.aboutPc;
-}
-
-function showWindows() {
-  onComputer();
-  const here = location.href.startsWith(PUBLISHED);
+  const published = location.href.startsWith(PUBLISHED);
   show(
     element('a', text.download, { href: RELEASE, className: 'button' }),
-    quiet(here ? text.onPhone : text.onPhoneLink),
-    ...here ? [element('img', '', { src: 'icons/page.svg', alt: PUBLISHED, className: 'code' })] : [],
+    quiet(published ? text.onPhone : text.onPhoneLink),
+    ...published ? [element('img', '', { src: 'icons/page.svg', alt: PUBLISHED, className: 'code' })] : [],
   );
 }
 
+/** A computer's browser has offered to install the page: its event, good for one click. */
+let offer = null;
+if (computer) {
+  addEventListener('beforeinstallprompt', event => { event.preventDefault(); offer = event; });
+  addEventListener('appinstalled', () => { offer = null; });
+}
+/** What the screens need to install the page on a computer: null when it is, or cannot be. */
+const installing = !computer || standalone ? null : {
+  way: () => install({ ua: navigator.userAgent, offered: offer !== null }),
+  now: () => { offer.prompt(); offer = null; },
+};
+
+/** A Mac or Linux: all of it in the browser, and to install it only for who wants to. */
 async function showDesktop() {
-  onComputer();
-  if (await kept.get('profile').catch(() => null)) return openRooms();
-  show(element('p', text.noApp), button(text.here, showApp, { className: 'link' }));
+  document.getElementById('about').textContent = text.aboutPc;
+  if (standalone || await kept.get('profile').catch(() => null)) return showApp();
+  const how = quiet('');
+  how.role = 'status';
+  const onWindows = quiet(`${text.onWindows} `);
+  onWindows.append(element('a', text.download, { href: RELEASE }));
+  show(
+    button(text.here, showApp),
+    ...installing.way() ? [button(text.installHere, () => {
+      const by = installing.way();
+      if (by === 'button') installing.now();
+      else how.textContent = text.installBy[by];
+    }, { className: 'link' }), how] : [],
+    onWindows,
+  );
+}
+
+/** On a phone most have Backseat on a PC already, and a second profile is another person to their friends. */
+function askNew() {
+  show(element('p', text.sureNew), button(text.signIn, showCamera), button(text.createSure, createProfile, { className: 'plain' }), button(text.cancel, () => showApp(), { className: 'link' }));
+}
+
+/** A new person, with keys made here. */
+async function createProfile() {
+  try {
+    const engine = await loadEngine(), made = newProfile(engine);
+    await kept.set({ profile: { ...made, public: engine.publicKey(made.key, made.pq) }, onlyHere: true, saved: [], history: null, unread: {}, damaged: false });
+  } catch (error) {
+    console.warn('new profile:', error);
+    return showApp(text.failed.kept);
+  }
+  location.reload();
 }
 
 const loadEngine = async () => {
@@ -102,9 +144,16 @@ async function showApp(said) {
   if (typeof said !== 'string' && profile) return openRooms();
   show(
     ...typeof said === 'string' ? [element('p', said, { role: 'alert' })] : [],
-    button(text.signIn, showCamera),
-    quiet(text.signInHow),
-    button(text.fromFile, takeFile, { className: 'link' }),
+    ...computer ? [
+      ...profile ? [] : [wayIn('plus', text.create, text.createHow, createProfile), quiet(text.haveOne)],
+      wayIn('file', text.fromFile, text.fromFileHow, takeFile),
+      wayIn('qr', text.signIn, text.signInWhere, showCamera),
+    ] : [
+      button(text.signIn, showCamera),
+      quiet(text.signInHow),
+      button(text.fromFile, takeFile, { className: 'plain' }),
+      ...profile ? [] : [button(text.create, askNew, { className: 'link' })],
+    ],
     ...profile ? [button(text.cancel, () => location.reload(), { className: 'link' })] : [],
   );
 }
@@ -130,7 +179,7 @@ async function openRooms() {
   // Not asked again: the browser may drop what is kept of a page it takes for a passing one.
   navigator.storage?.persist?.().catch(() => {});
   const shown = new AbortController();
-  showRooms(root, app, { signal: shown.signal, installed: standalone, engine, settings, lang, updates: update, signIn: async () => {
+  showRooms(root, app, { signal: shown.signal, installed: standalone, computer, installing, engine, settings, lang, updates: update, signIn: async () => {
     shown.abort();
     await app.stop();
     root.remove();
@@ -198,6 +247,6 @@ const device = () => navigator.userAgent.match(/iPhone|iPad|Android|Macintosh|Li
   'ios-inside': () => show(element('p', text.iosInside)),
   inside: () => show(element('p', text.inside)),
   button: showButton,
-})[way({ ua: navigator.userAgent, touchPoints: navigator.maxTouchPoints, standalone })]();
+})[way({ ...here(), standalone })]();
 
 update?.start().catch(error => console.warn('service worker:', error));

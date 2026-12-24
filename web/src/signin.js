@@ -150,5 +150,5 @@ export async function keepProfile(file, engine, server = '') {
   const same = before?.public === profile.public && history && !damaged;
   const { rooms } = JSON.parse(file);
   const saved = rooms ? { saved: rooms.map(r => ({ ...r, server: r.server || server })) } : {};
-  await kept.set({ profile, ...saved, ...same ? {} : { history: db, unread: {}, damaged: false } });
+  await kept.set({ profile, onlyHere: false, ...saved, ...same ? {} : { history: db, unread: {}, damaged: false } });
 }

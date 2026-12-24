@@ -196,6 +196,10 @@ If the server refuses, the app says so: see [Phones and your server](#phones-and
 Without the QR code, *Settings → Profile* on the PC saves the profile to a file that the phone
 can open (*Use a profile file*). That file holds your secret key: delete it afterwards.
 
+**No Backseat on a PC?** *Create a new profile* on the phone, then your name and an invite link from
+a friend. That profile is only on the phone: save its file when the app offers to. If you do have
+Backseat on a PC, use the QR code: a new profile is another person to your friends.
+
 **One profile, two devices.** The others see one person. Chat works on both, and they give
 each other what one of them missed when both are online. Voice and watching are on one at a
 time: the one that started last has it, and the other leaves by itself. You are asked first.
@@ -220,6 +224,25 @@ What a phone cannot do:
 - **Save a big file on an iPhone.** Up to 150 MB; a larger video can only be played in the app.
 - **Set the volume of one person.** All the voices have one volume and the stream has another
   (tap *In voice* at the bottom, where *Hold to talk* is too).
+
+## On a Mac or Linux
+
+There is no app for them, but the same page works in their browser:
+**<https://artemna.github.io/backseat/>**, *Open in the browser*. It looks like the Windows app and has
+voice, chat with files, watching streams and notifications. It does not stream.
+
+- **New here?** *Create a new profile*, then your name and an invite link from a friend.
+- **Backseat on another device already?** *Use a profile file* (on the PC: *Settings → Profile*),
+  or show the QR code of *Add a phone* to the computer's camera. You stay the same person.
+- **Save the profile file.** A profile made in the browser is only there, and is lost when the
+  browser erases the site's data. Safari may do that after a week without a visit. *Settings →
+  Save the profile file*; whoever has that file can write as you.
+- **As an app of its own,** if you like: *Settings → Install as an app* (Chrome, Edge, Safari). The
+  one Safari puts in the Dock starts empty: open your profile file in it.
+
+A browser gets through fewer routers than the Windows app. When someone cannot be reached
+directly, a [relay](#a-relay-for-people-who-cannot-connect-directly-optional) on the server helps, for
+all but streams.
 
 ## Requirements
 

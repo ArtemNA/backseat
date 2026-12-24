@@ -7,9 +7,12 @@ What is here:
 
 - `index.html`, `src/main.js`, `src/install.js`, `src/strings.js`: the page that installs it (a
   button on Android, the steps on an iPhone or iPad). On Windows it has the app to download and
-  `icons/page.svg`, a code with the page's address; on a Mac or Linux a link that opens it as is.
+  `icons/page.svg`, a code with the page's address; on a Mac or Linux it opens
+  in the browser, with a new profile or one brought along, and installing is a choice.
 - `src/signin.js`: this phone gets the profile of a PC with Backseat by the code that "Add a phone"
   shows there (`crates/chat/src/handover.rs`).
+- `src/desktop.js`, `desktop.css`: a computer's screens, laid out as the Windows app's
+  (`crates/app-gpui`), over what `src/app.js` does.
 - `src/app.js`, `src/dom.js`, `rooms.css`: the screens: rooms and private chats, everyone, settings
   (the tabs at the bottom), a room's chat with the stream over it, members, search; and panels from
   the bottom: voice, volumes, the stream's quality. One at a time on a phone, side by side on a
