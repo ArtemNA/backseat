@@ -84,7 +84,7 @@ Status codes:
 | 401 | Wrong or missing token. |
 | 404 | Unknown path, room, member, streamer, monitor or window. |
 | 405 | Method other than GET, POST, OPTIONS. |
-| 409 | Not possible now (not in a room, your voice is in another room, no video window, already live, a join is running, the join failed, "still running; check /status" after a timeout). |
+| 409 | Not possible now (not in a room, your voice is in another room, no video window, already live, a join is running, the join failed, "still running; check /status" after a timeout, or the only connection is a relay that takes no streams). |
 | 408 | The request did not arrive whole within 5 s. |
 | 411 | A chunked body: send `Content-Length`. |
 | 413, 431 | Body over 64 KB, headers over 16 KB. |
@@ -186,13 +186,13 @@ No token needed. Use it to check that the address is right.
 | `room.server` | The signaling server, `null` if unknown. |
 | `room.direct` | `"connected"` or `"waiting"` for a direct connection (beta, no server), else `null`. |
 | `room.me` | Your own member id. |
-| `room.members[]` | Everyone in the room, you included (`me: true`). |
+| `room.members[]` | Everyone in the room, you included (`me: true`). Someone here with a PC and a phone (not released yet) is one member: the device that speaks, streams or is watched, else the one they are at; its `id` changes when that moves to the other device. Two only while both do something. |
 | `members[].streaming` | They are live; you can watch them. |
 | `members[].watching` | You are watching them. |
 | `members[].game` | The game they play (0.4), `null` when none or when they do not share it in this room. For you: only while it is shared here. |
 | `members[].away` | Connected here with another room open (the app shows *In another room*). |
 | `members[].in_voice`, `speaking`, `mic_muted`, `deafened` | Voice chat state. `speaking` is true while their sound is above the speaking threshold. |
-| `members[].voice_link` | Our voice connection with them, while we are both in voice (else null): `connecting`, `punching` (no direct connection, a hole is being punched in the NAT), `punched` (connected through that hole), `relayed` (over the relay server, nothing direct worked) or `direct`. |
+| `members[].voice_link` | Our voice connection with them, while we are both in voice (else null): `connecting`, `punching` (no direct connection, a hole is being punched in the NAT), `punched` (connected through that hole), `relayed` (over the server's TURN relay: nothing direct worked, or the server puts the relay first) or `direct`. While `relayed`, streams go between you only if the server's owner allowed them on the relay (by default not). |
 | `members[].volume` | How loud they are for you, percent (100: as they speak); `null` for you, for those not in voice, and for everyone while your voice is in another room. |
 | `game` | The game you play (0.4; the bar above your name in the app), `null` when none: `name`, and `shared`: shown to the open room's members (see `/game/share`). |
 | `background_rooms` | Codes of rooms in the background with something going on there (you switched away while watching, streaming or in voice there). Every saved room stays connected; only these are listed. |
@@ -348,6 +348,8 @@ The whole system's sound leaves out the programs listed in the settings (Discord
 default). Already live: `409`; use `/live/update` (or, for a stream in a background room,
 stop it first).
 
+Nobody in the room connected directly, and the relay server takes no streams: `409`.
+
 The simplest call streams the primary monitor with the usual settings:
 
 ```
@@ -390,6 +392,9 @@ click on Watch does.
 changes, if given. It can only lower what the streamer
 sends (never above their own), and snaps to the presets. Missing: the settings' Watch tab,
 else as streamed.
+
+You are connected over the server's relay, which takes no streams: `409` with the reason. If the
+connection moves to such a relay while you watch, the stream leaves `watching`.
 
 ### POST /api/v1/watch/{id}/stop
 

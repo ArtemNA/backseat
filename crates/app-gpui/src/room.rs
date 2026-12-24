@@ -505,6 +505,7 @@ impl Shell {
                 div().flex_grow(w).flex_shrink(w).flex_basis(px(0.)).min_w_0().child(c)
             }))
         };
+        let wont_see = core::wont_see(&self.snap.peers);
         let up = if limit > 0.0 { tf("up.of", &[("used", &num(l.upload_mbit)), ("limit", &num(limit))]).to_string() } else { format!("{} {}", num(l.upload_mbit), t("unit.mbit")) };
         div()
             .relative()
@@ -553,6 +554,7 @@ impl Shell {
                     }))
                     .into_any_element()
             })
+            .when(!wont_see.is_empty(), |d| d.child(div().p_3().rounded_md().bg(rgb(0x3a3220)).text_color(rgb(0xf0d48a)).child(tf("relay.wont_see", &[("names", &wont_see.join(", "))]))))
             .child(small_text(t("live.isolation")))
     }
 

@@ -279,13 +279,24 @@ impl Server {
     /// Reads the relay's traffic every few minutes, and tells everyone who asked for the relay when
     /// the rules change; at the limit's end the logins are taken back.
     async fn watch_relay(server: std::sync::Weak<Self>, relay: Arc<turn::Relay>) {
+        let r = relay.clone();
+        match tokio::task::spawn_blocking(move || r.check_key()).await {
+            Ok(Ok(())) => println!("server: relay: the TURN key works"),
+            Ok(Err(e)) => eprintln!("server: relay: {e}"),
+            Err(_) => eprintln!("server: relay: checking the TURN key broke"),
+        }
         let Some(every) = relay.cfg.meter.as_ref().map(|m| m.every) else { return };
         let mut told = relay.rules();
+        let mut counted = false;
         loop {
             let r = relay.clone();
             match tokio::task::spawn_blocking(move || r.measure()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => eprintln!("server: relay: the traffic is not known: {e}"),
+                Ok(Ok(())) => {
+                    if !std::mem::replace(&mut counted, true) {
+                        println!("server: relay: the traffic count works: {}% of the month used", relay.rules().used_pct.unwrap_or(0));
+                    }
+                }
+                Ok(Err(e)) => eprintln!("server: relay: {e}"),
                 Err(_) => eprintln!("server: relay: reading the traffic broke"),
             }
             let rules = relay.rules();
