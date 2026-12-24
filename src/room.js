@@ -75,7 +75,12 @@ export class Room extends EventTarget {
   }
 
   #connect() {
-    const ws = this.#ws = new WebSocket(this.#url);
+    let ws;
+    try { ws = this.#ws = new WebSocket(this.#url); } catch (error) {
+      // An address no page may ask: a plain ws:// from one that came over https. The other rooms go on.
+      queueMicrotask(() => this.#emit('error', error.message));
+      return;
+    }
     ws.onopen = () => {
       this.send({ ...this.#join, ...this.#resume && { resume: this.#resume }, ...this.#pass && { pass: this.#pass() } });
       this.#alive = setInterval(() => this.send({ type: 'alive' }), ALIVE_MS);

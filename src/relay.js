@@ -91,6 +91,12 @@ export class Relay {
     this.#ask();
   }
 
+  /** Whether a link may be made over the relay now; a login is asked for, and not waited for. */
+  get here() {
+    this.ask();
+    return this.#ready;
+  }
+
   /** Whether a link may be made over the relay now; a login asked for just now is waited for. */
   async ready() {
     this.ask();
@@ -139,8 +145,8 @@ export class Relay {
     b.due = null;
     if (b.returned === null) return relayed;
     const lately = Date.now() - b.returned < first;
-    // One that held for longer starts over.
-    b.wait = lately ? Math.min((b.wait ?? first) * 3, max) : null;
+    // The usual wait after the first such break, then longer each time; one that held starts over.
+    b.wait = !lately ? null : b.wait === null ? first : Math.min(b.wait * 3, max);
     b.returned = null;
     return relayed || lately;
   }
