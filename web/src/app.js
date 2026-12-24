@@ -18,6 +18,7 @@ import { Loudness } from './loudness.js';
 import { StreamLog } from './streamlog.js';
 import { STRINGS, textsFor } from './strings.js';
 import { Flow } from './watch.js';
+import { ownTaps } from './touch.js';
 import { noZoom, seen as inSightOf } from './zoom.js';
 
 const PAGE = 50;
@@ -246,8 +247,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   let refused = false;
   /** What comes of the watched stream: counted by `flow`, now `flowing`, and shown in the open panel (`openQuality`). */
   let flow = null, flowing = null, numbers = null;
-  let streamLog = null, shownFrames = 0, rung = 0, dark = 0, before = { decoded: 0, shown: 0, at: 0 };
-  const countFrames = () => video.requestVideoFrameCallback?.(() => { shownFrames++; countFrames(); });
+  let streamLog = null, shownFrames = 0, firstOf = 0, rung = 0, dark = 0, before = { decoded: 0, shown: 0, at: 0 };
+  const countFrames = () => video.requestVideoFrameCallback?.(() => { if (shownFrames++ === firstOf) { streamLog?.say('first picture'); update(); } countFrames(); });
   countFrames();
   for (const type of ['loadedmetadata', 'playing', 'pause', 'waiting', 'stalled', 'suspend', 'emptied', 'resize', 'error']) video.addEventListener(type, () => streamLog?.say(`video: ${type}`));
   let seen = [];
@@ -296,6 +297,15 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     video.srcObject = tracks.length ? new MediaStream(tracks) : null;
     if (tracks.length) playStream();
     else loudness.set(alone, [], 1);
+    // An iPhone shows nothing of tracks it was given empty: given anew as soon as something comes, not once `heal` sees it.
+    const from = shownFrames;
+    tracks.find(t => t.kind === 'video' && t.muted)?.addEventListener('unmute', () => {
+      if (seen !== tracks) return;
+      streamLog?.say('first packets');
+      if (apart || shownFrames > from) return;
+      video.srcObject = new MediaStream(tracks);
+      playStream();
+    }, { once: true });
   };
   /**
    * An iPhone may decode a stream and show nothing of it: the element was given tracks with nothing
@@ -308,7 +318,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     const shows = video.videoWidth > 0 && !video.paused && (video.requestVideoFrameCallback ? now.shown > before.shown : now.at > before.at);
     dark = decoded > before.decoded && !shows && !document.hidden ? dark + 1 : 0;
     before = now;
-    if (dark < 2 || rung >= LADDER.length) return;
+    // The first picture is waited for: helped at once.
+    if (dark < (shownFrames > firstOf ? 2 : 1) || rung >= LADDER.length) return;
     dark = 0;
     streamLog.say(`not shown: ${LADDER[rung]}`);
     if (rung === 1) video.srcObject = new MediaStream(seen);
@@ -364,6 +375,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   const startWatching = (place, streamer) => {
     streamSound = controls = true;
     streamLog = new StreamLog();
+    firstOf = shownFrames;
     if (settings.streamLoud < 100) loudness.ready(alone);
     [rung, dark, before] = [0, 0, { decoded: 0, shown: shownFrames, at: 0 }];
     app.watch(place, streamer, () => wanted(settings, navigator.connection?.type === 'cellular', place.links.small(streamer)));
@@ -729,6 +741,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     if (conv !== at.conv) goPrivate(conv);
     aside = conv;
     update();
+    // Now, not in `update`'s own time: the chat behind the full screen takes no letters until then.
+    stage.update();
     screen.querySelector('textarea')?.focus();
   };
   const written = () => {
@@ -767,7 +781,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   const over = h('div', { class: 'over' }, lastSaid, quick);
   over.update = () => { lastSaid.update(); quick.update(); };
   const shown = [
-    part('div', { class: 'waiting' }, () => !app.watching ? null : app.watching.place.state === 'lost' ? text.lost : !watched().now && text.waiting, said => said && [h('span', { class: 'spin' }), h('p', {}, said)]),
+    part('div', { class: 'waiting' }, () => !app.watching ? null : app.watching.place.state === 'lost' ? text.lost : !watched().now && shownFrames <= firstOf && text.waiting, said => said && [h('span', { class: 'spin' }), h('p', {}, said)]),
     part('div', { class: 'controls up' }, () => pc && mode() === 'room' ? null : ({ mode: mode(), writing, controls, now: watched()?.now, by: streamer()?.name, sound: streamSound, relayed: app.watching ? app.watching.place.links.limits(watched().streamer) !== null : false, most: smallNow() && Number(wanted(settings, false, smallNow()).split(' ')[1]) }), now => now && (({ mode, now, by, sound, relayed, most }) => writing ? [] : mode === 'mini' ? [muteButton(sound), h('span', { class: 'space' }), iconButton('close', text.stopWatching, () => app.unwatch(), 'dark')] : controls && [
       mode === 'full' ? iconButton('small', text.notFull, () => setFull(false), 'dark') : iconButton('min', text.minimise, back, 'dark'),
       h('strong', { class: 'live' }, by), h('span', { class: 'space' }), h('button', { type: 'button', class: 'pill', title: text.quality, onclick: () => openQuality() }, relayed && icon('server', 16), now ? `${now.height}p \u00b7 ${most ? text.upTo(most / 1000) : text.fps(now.fps)}` : text.quality),
@@ -790,6 +804,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       if (moves) setTimeout(() => stage.classList.remove('moves'), MOVE_MS);
     }
     root.classList.toggle('full', now === 'full');
+    // Nothing behind a full screen is there to be touched.
+    for (const under of [news, guard, list, main, bar, tabs, ...pc ? [pc.rail, pc.side] : []]) under.inert = now === 'full';
     root.classList.toggle('writing', writing !== null);
     placeStage();
   };
@@ -1228,6 +1244,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   const main = h('main', { class: 'screen' });
   noZoom();
   root.append(news, guard, ...pc ? [pc.rail, pc.side, main] : [list, main, bar, tabs], stage, h('div', { class: 'layer' }, banner, toasts));
+  ownTaps(root, stage, { signal });
   app.setHold(settings.hold);
   let asked = false;
   const update = () => {
@@ -1258,6 +1275,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   };
   app.addEventListener('change', () => { tellAway(); update(); });
   app.addEventListener('moved', () => toast(text.moved));
+  app.addEventListener('asked', e => streamLog?.say(`asked again${e.detail.anew ? ', anew' : ''}`));
   app.addEventListener('no-stream', () => toast(text.noStream));
   app.addEventListener('relay-level', e => toast(text.relay[e.detail]));
   app.addEventListener('not-kept', () => toast(text.notKept));
@@ -1349,7 +1367,10 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   // The keyboard takes its part of the page (an iPhone tells it only so).
   let tallest = 0, widest = 0;
   const fitScreen = () => {
-    const { height, top } = inSightOf(visualViewport);
+    const said = inSightOf(visualViewport), { height } = said;
+    // With no keyboard nothing is moved, whatever an iPhone still says after one or after a turn: what is drawn and what is touched would part.
+    const top = document.activeElement?.matches('textarea, input') ? said.top : 0;
+    if (!top && scrollY) scrollTo(0, 0);
     root.style.setProperty('--height', `${height}px`);
     root.style.setProperty('--top', `${top}px`);
     // While one writes on a phone, the title and the voice's bar leave their place to the chat.
