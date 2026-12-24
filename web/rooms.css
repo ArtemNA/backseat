@@ -179,7 +179,7 @@ body.in #page { display: none; }
 #app .pill { min-height: 36px; padding: 0 10px; display: inline-flex; align-items: center; gap: 6px; border-radius: 9px; background: rgb(10 11 16 / .78); font-size: 13px; white-space: nowrap; }
 .up .live { text-shadow: 0 1px 3px #000; }
 
-.chat { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.chat { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
 /* From the bottom: the newest stays in sight whatever changes above or below. */
 .log { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column-reverse; padding: 8px 16px; }
 .messages { display: flex; flex-direction: column; gap: 14px; }
