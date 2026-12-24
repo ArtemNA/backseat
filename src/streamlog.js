@@ -37,8 +37,8 @@ export class StreamLog {
   /** Something happened: a word on it. */
   say(what) { this.#events = [...this.#events, `${this.#at()} ${what}`].slice(-EVENTS); }
 
-  /** Each second. `stats`: an RTCStatsReport's values; `sdp`: {ours, theirs}; `track`: the picture's; `presented`: frames the element showed. */
-  look({ stats, sdp, video, track, sound, presented }) {
+  /** Each second. `stats`: an RTCStatsReport's values; `sdp`: {ours, theirs}; `track`: the picture's; `presented`: frames the element showed; `heard`: how each sound plays (`Loudness.said`). */
+  look({ stats, sdp, video, track, sound, presented, heard = [] }) {
     const of = id => stats.find(s => s.id === id);
     const now = stats.find(s => s.type === 'inbound-rtp' && s.kind === 'video') ?? {};
     const pair = of(stats.find(s => s.type === 'transport')?.selectedCandidatePairId) ?? stats.find(s => s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded');
@@ -55,6 +55,7 @@ export class StreamLog {
       `${this.#at()} rtp packets ${n('packetsReceived')} lost ${n('packetsLost')} received ${n('framesReceived')} decoded ${n('framesDecoded')} key ${n('keyFramesDecoded')} dropped ${n('framesDropped')} pli ${n('pliCount')} nack ${n('nackCount')} ${now.frameWidth ?? '-'}x${now.frameHeight ?? '-'}`,
       `  video ${video.paused ? 'paused' : 'plays'} ready ${video.readyState} net ${video.networkState} at ${video.currentTime.toFixed(2)} size ${video.videoWidth}x${video.videoHeight} muted ${video.muted} shown ${presented} light ${brightness(video)} error ${video.error?.code ?? 'none'}`,
       `  box ${[box.x, box.y, box.width, box.height].map(Math.round).join(',')} of ${innerWidth}x${innerHeight} on top ${top === video ? 'the video' : `${top?.tagName ?? '-'}.${top?.className ?? ''}`} ${style.display} ${style.visibility} ${style.opacity} track ${track ? `${track.readyState}${track.muted ? ' muted' : ''}${track.enabled ? '' : ' off'}` : 'none'} sound ${sound ? `${sound.readyState}${sound.muted ? ' muted' : ''}` : 'none'}`,
+      ...heard.map(line => `  ${line}`),
     ].join('\n')].slice(-SECONDS);
   }
 

@@ -492,7 +492,12 @@ export class Backseat extends EventTarget {
   quit() {
     this.leaveVoice();
     this.unwatch();
-    for (const { room } of [...this.places, ...this.#meetings.values()]) room.leave();
+    for (const { room } of [...this.places, ...this.#meetings.values()]) room.pause();
+  }
+
+  /** The page is come back to after `quit`: the rooms again, voice and the stream not by themselves. */
+  again() {
+    for (const { room } of [...this.places, ...this.#meetings.values()]) room.again();
   }
 
   async stop() {
