@@ -3,6 +3,9 @@
 /** iPadOS says it is a Mac; a Mac has no touch screen. */
 export const isIos = ({ ua, touchPoints }) => /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && touchPoints > 1);
 
+/** A phone or a tablet; an Android tablet that asks for desktop sites says it is Linux. */
+export const isPhone = ({ ua, touchPoints }) => !/Windows/.test(ua) && (/Android/.test(ua) || isIos({ ua, touchPoints }) || touchPoints > 1);
+
 /**
  * What the page shows: 'windows' (there is an app for it), 'app' (it runs installed), 'ios'
  * (Share, Add to Home Screen), 'ios-inside' (a browser inside another iPhone app: open in Safari

@@ -10,8 +10,9 @@ What is here:
   `icons/page.svg`, a code with the page's address; on a Mac or Linux a link that opens it as is.
 - `src/signin.js`: this phone gets the profile of a PC with Backseat by the code that "Add a phone"
   shows there (`crates/chat/src/handover.rs`).
-- `src/app.js`, `src/dom.js`, `rooms.css`: the screens: rooms and private chats, a room's chat with
-  the stream over it, voice, members, search, settings. One at a time on a phone, side by side on a
+- `src/app.js`, `src/dom.js`, `rooms.css`: the screens: rooms and private chats, everyone, settings
+  (the tabs at the bottom), a room's chat with the stream over it, members, search; and panels from
+  the bottom: voice, volumes, the stream's quality. One at a time on a phone, side by side on a
   tablet. The stream is one element over all of them: in its room, in a small window over another
   screen, or on the whole screen.
 - `src/backseat.js`: what they show and do, with no screen in it: every saved room, the chats, what is
@@ -22,6 +23,8 @@ What is here:
 - `src/room.js`: a place in a room on the signaling server, taken back after a break.
 - `src/links.js`: the one connection with each member, as `crates/media` makes it.
 - `src/loudness.js`: voice and the stream each as loud as set, on an iPhone too.
+- `src/starts.js`: how often the page may start and reload by itself.
+- `src/zoom.js`: no zoom, as in an app.
 - `src/idle.js`: who stepped away, and whether this person did.
 - `src/relay.js`: the server's relay (TURN) and who goes over it, by the rules of `crates/media/src/chat/relay.rs`.
 - `src/sdp.js`: what has to be rewritten between a browser's SDP and the app's.

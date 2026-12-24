@@ -26,12 +26,15 @@ export function notShown(codec, formats) {
  * be kept for the next links), `end` (the streamer stopped or left).
  */
 export class Watch extends EventTarget {
-  #room; #links; #quality; #timer; #stop = new AbortController(); #last = null; #dark = 0;
+  #room; #links; #quality; #asked; #timer; #stop = new AbortController(); #last = null; #dark = 0;
 
   /** The stream's height and frames a second, as shown now; null before the first picture. */
   now = null;
 
-  /** `quality`: "720p30 2000", or null for the streamer's own. */
+  /**
+   * `quality()`: what to ask for now: "720p30 2000", or null for the streamer's own. It may depend on
+   * the way the stream goes.
+   */
   constructor(room, links, streamer, quality) {
     super();
     [this.#room, this.#links, this.streamer, this.#quality] = [room, links, streamer, quality];
@@ -41,15 +44,19 @@ export class Watch extends EventTarget {
     for (const type of ['left', 'peer', 'welcome']) room.addEventListener(type, check, { signal });
     // Moved from the relay: the stream moves by itself.
     links.addEventListener('open', e => { if (e.detail.peer === streamer && !e.detail.moved) this.#ask(); }, { signal });
+    links.addEventListener('path', e => { if (e.detail.peer === streamer && links.up(streamer)) this.fit(); }, { signal });
     this.#ask();
     this.#timer = setInterval(() => this.#look(), LOOK_MS);
   }
 
-  setQuality(quality) {
-    this.#quality = quality;
+  /** Asks for the quality that is right now, if it is another. */
+  fit() {
+    const quality = this.#quality();
+    if (quality === this.#asked) return;
     // The streamer's own has no word for a change: asked for anew.
-    if (quality) this.#room.signal(this.streamer, 'v/quality', quality);
-    else this.#ask();
+    if (!quality) return this.#ask();
+    this.#asked = quality;
+    this.#room.signal(this.streamer, 'v/quality', quality);
   }
 
   stop() {
@@ -67,8 +74,9 @@ export class Watch extends EventTarget {
   #ask() {
     this.#last = null;
     this.#dark = 0;
+    const quality = this.#asked = this.#quality();
     this.#room.send({ type: 'unsubscribe', streamer: this.streamer });
-    this.#room.send({ type: 'subscribe', streamer: this.streamer, ...this.#quality ? { quality: this.#quality } : {} });
+    this.#room.send({ type: 'subscribe', streamer: this.streamer, ...quality ? { quality } : {} });
   }
 
   async #look() {
