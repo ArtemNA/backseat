@@ -34,8 +34,10 @@ export class Chat {
         wasm.chat_admit(this.__wbg_ptr, val3, ptr0, len0, ptr1, len1);
     }
     /**
-     * Asks a file's owner for it from byte `offset`, at most `rate` bytes a second (0: any), but
-     * for the devices in `without`: {peer, xfer} (JSON); none: no device of theirs is here.
+     * Asks another device of ours or a file's owner for it from byte `offset`, at most `rate` bytes
+     * a second (0: any), but for those in `without`: {peer, xfer, owner} (JSON; `owner`: it is
+     * theirs), or {direct} when it is too
+     * big for the relay (`setLimits`); none: no such device is here.
      * @param {string} file
      * @param {number} offset
      * @param {number} rate
@@ -66,6 +68,22 @@ export class Chat {
             wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
         }
         return v5;
+    }
+    /**
+     * Everyone who wrote what is kept here, as they are shown: {key: name} (JSON).
+     * @returns {string}
+     */
+    authors() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.chat_authors(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
     }
     /**
      * The chats with messages, newest first (JSON).
@@ -192,6 +210,17 @@ export class Chat {
         return this;
     }
     /**
+     * Whether another device of ours has our message `id`.
+     * @param {string} id
+     * @returns {boolean}
+     */
+    onOurDevice(id) {
+        const ptr0 = passStringToWasm0(id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.chat_onOurDevice(this.__wbg_ptr, ptr0, len0);
+        return ret !== 0;
+    }
+    /**
      * What came on `peer`'s files channel; none: not a piece of theirs.
      * @param {number} peer
      * @param {Uint8Array | number[]} data
@@ -210,6 +239,15 @@ export class Chat {
      */
     open(peer) {
         wasm.chat_open(this.__wbg_ptr, peer);
+    }
+    /**
+     * Something of ours came to chat `conv` from another device of ours: the others fetch it.
+     * @param {string} conv
+     */
+    passOn(conv) {
+        const ptr0 = passStringToWasm0(conv, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.chat_passOn(this.__wbg_ptr, ptr0, len0);
     }
     /**
      * The name of the person with `key`, who calls themselves `name`: with the start of the key
@@ -369,16 +407,19 @@ export class Chat {
         }
     }
     /**
-     * Sends a message; its id. Throws as `not_sent`.
+     * Sends a message; its id. `later`: also with nobody here, they fetch it once they are.
+     * Throws as `not_sent`.
      * @param {string} conv
      * @param {string} text
-     * @param {string | null} [reply_to]
+     * @param {string | null | undefined} reply_to
+     * @param {boolean} later
      * @returns {string}
      */
-    send(conv, text, reply_to) {
-        let deferred5_0;
-        let deferred5_1;
+    send(conv, text, reply_to, later) {
+        let deferred6_0;
+        let deferred6_1;
         try {
+            const val4 = +later;
             let ptr0, len0, ptr1, len1, ptr2, len2;
             try {
                 ptr0 = passStringToWasm0(conv, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
@@ -393,18 +434,18 @@ export class Chat {
                 if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
                 throw e;
             }
-            const ret = wasm.chat_send(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
-            var ptr4 = ret[0];
-            var len4 = ret[1];
+            const ret = wasm.chat_send(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, val4);
+            var ptr5 = ret[0];
+            var len5 = ret[1];
             if (ret[3]) {
-                ptr4 = 0; len4 = 0;
+                ptr5 = 0; len5 = 0;
                 throw takeFromExternrefTable0(ret[2]);
             }
-            deferred5_0 = ptr4;
-            deferred5_1 = len4;
-            return getStringFromWasm0(ptr4, len4);
+            deferred6_0 = ptr5;
+            deferred6_1 = len5;
+            return getStringFromWasm0(ptr5, len5);
         } finally {
-            wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+            wasm.__wbindgen_free(deferred6_0, deferred6_1, 1);
         }
     }
     /**
@@ -421,6 +462,13 @@ export class Chat {
      */
     setHere(here) {
         wasm.chat_setHere(this.__wbg_ptr, here);
+    }
+    /**
+     * `f(peer)`: what may go to and from a member now, {chat, max_file} (JSON); none: anything.
+     * @param {Function} f
+     */
+    setLimits(f) {
+        wasm.chat_setLimits(this.__wbg_ptr, f);
     }
     /**
      * This phone's subscription (`chat::push::Mine`, JSON) for the members to send to; none: no more.
@@ -448,12 +496,14 @@ export class Chat {
      * @param {string} text
      * @param {string | null | undefined} reply_to
      * @param {string} files
+     * @param {boolean} later
      * @returns {string}
      */
-    shareFiles(conv, text, reply_to, files) {
-        let deferred6_0;
-        let deferred6_1;
+    shareFiles(conv, text, reply_to, files, later) {
+        let deferred7_0;
+        let deferred7_1;
         try {
+            const val5 = +later;
             let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
             try {
                 ptr0 = passStringToWasm0(conv, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
@@ -471,18 +521,18 @@ export class Chat {
                 if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
                 throw e;
             }
-            const ret = wasm.chat_shareFiles(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3);
-            var ptr5 = ret[0];
-            var len5 = ret[1];
+            const ret = wasm.chat_shareFiles(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, val5);
+            var ptr6 = ret[0];
+            var len6 = ret[1];
             if (ret[3]) {
-                ptr5 = 0; len5 = 0;
+                ptr6 = 0; len6 = 0;
                 throw takeFromExternrefTable0(ret[2]);
             }
-            deferred6_0 = ptr5;
-            deferred6_1 = len5;
-            return getStringFromWasm0(ptr5, len5);
+            deferred7_0 = ptr6;
+            deferred7_1 = len6;
+            return getStringFromWasm0(ptr6, len6);
         } finally {
-            wasm.__wbindgen_free(deferred6_0, deferred6_1, 1);
+            wasm.__wbindgen_free(deferred7_0, deferred7_1, 1);
         }
     }
     /**

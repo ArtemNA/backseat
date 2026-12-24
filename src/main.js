@@ -5,6 +5,7 @@ import * as kept from './kept.js';
 import { scan } from './qr.js';
 import { keepProfile, readCode, signIn } from './signin.js';
 import { STRINGS } from './strings.js';
+import { Update } from './update.js';
 
 const RELEASE = 'https://github.com/ArtemNA/backseat/releases/latest';
 /** Where the page is published: the code in icons/page.svg says this. */
@@ -14,6 +15,8 @@ const chosen = await kept.get('language').catch(() => null);
 const lang = pickLanguage([chosen, ...navigator.languages], Object.keys(STRINGS));
 const text = STRINGS[lang];
 document.documentElement.lang = lang;
+/** None where the browser has no workers (a private window). */
+const update = navigator.serviceWorker ? new Update() : null;
 const settings = { ...DEFAULTS, ...await kept.get('settings').catch(() => null) };
 document.documentElement.dataset.theme = settings.theme;
 
@@ -93,6 +96,7 @@ const loadEngine = async () => {
 
 /** The rooms, or how to sign in. `said`: what the last try came to. */
 async function showApp(said) {
+  if (update) update.busy = () => null;
   const profile = await kept.get('profile').catch(() => null);
   if (typeof said !== 'string' && profile) return openRooms();
   show(
@@ -119,7 +123,7 @@ async function openRooms() {
   document.body.append(root);
   // Not asked again: the browser may drop what is kept of a page it takes for a passing one.
   navigator.storage?.persist?.().catch(() => {});
-  showRooms(root, app, { engine, settings, lang, signIn: async () => {
+  showRooms(root, app, { engine, settings, lang, updates: update, signIn: async () => {
     await app.stop();
     root.remove();
     document.body.classList.remove('in');
@@ -129,6 +133,7 @@ async function openRooms() {
 
 function takeFile() {
   const field = element('input', '', { type: 'file', accept: '.json,application/json' });
+  if (update) update.busy = () => 'signing in';
   field.addEventListener('change', async () => {
     try {
       await keepProfile(await field.files[0].text(), await loadEngine());
@@ -142,6 +147,7 @@ function takeFile() {
 }
 
 async function showCamera() {
+  if (update) update.busy = () => 'signing in';
   const stop = new AbortController();
   const [video, says] = [document.createElement('video'), quiet(text.signInHow)];
   show(video, says, button(text.cancel, () => stop.abort()));
@@ -184,4 +190,4 @@ const device = () => navigator.userAgent.match(/iPhone|iPad|Android|Macintosh|Li
   button: showButton,
 })[way({ ua: navigator.userAgent, touchPoints: navigator.maxTouchPoints, standalone })]();
 
-navigator.serviceWorker?.register('./sw.js', { type: 'module', updateViaCache: 'none' }).catch(error => console.warn('service worker:', error));
+update?.start().catch(error => console.warn('service worker:', error));

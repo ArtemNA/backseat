@@ -1,4 +1,4 @@
-// The files of the chats: fetched from their owner's device, given to who asks for ours. The
+// The files of the chats: fetched from another device of ours or their owner's, given to who asks for ours. The
 // frames, the pieces and who may have what are the engine's (crates/chat/src/files_page.rs);
 // the bytes are here, piece by piece, and on the disk (filestore.js), never whole in memory.
 
@@ -11,6 +11,8 @@ const WAITING_MAX = 32 * 1024 * 1024;
 /** The app's: our uploads at once to one member and to all, and what the next one is told. */
 const UPS_PER_PEER = 16, UPS = 64, BUSY = 'too many at once';
 const BUSY_WAIT_MS = 3000;
+/** Too big for the relay the pair is on (`links.js`): asked for again on a direct link, or this much later (the two may see it at different moments). The app's. */
+const RELAY = 'too big for the relay', RELAY_WAIT_MS = 60_000;
 /** What a device says that does not have the file. */
 const NOT_THERE = ['not here', 'gone or changed'];
 /** In voice or watching, files past `SMALL` go at most at this many bytes a second (the app's). */
@@ -41,19 +43,19 @@ export class Files extends EventTarget {
   #store; #sha; #carriers; #kept = new Map(); #held = new Map(); #downs = new Map(); #ups = new Map(); #failed = new Map(); #busy = false; #told = 0; #telling;
 
   /**
-   * `store`: filestore.js; `sha()`: a new hash {update, hex}; `carriers(conv, owner)`: the ones
-   * by which the owner of a file in chat `conv` may be reached.
+   * `store`: filestore.js; `sha()`: a new hash {update, hex}; `carriers()`: the ones
+   * by which one who has a file may be reached.
    */
   constructor({ store, sha, carriers }) {
     super();
     [this.#store, this.#sha, this.#carriers] = [store, sha, carriers];
   }
 
-  /** Reads what is kept; what was being fetched goes on. */
+  /** Reads what is kept; what the person asked for goes on. */
   async start() {
     for (const info of await this.#store.all()) this.#kept.set(info.file_id, info);
     this.#tell();
-    for (const info of this.#kept.values()) if (!info.done) this.get(info, info.conv);
+    for (const info of this.#kept.values()) if (!info.done && info.wanted) this.get(info, info.conv);
   }
 
   /** A carrier's files are heard from now on, until `signal`. */
@@ -64,6 +66,7 @@ export class Files extends EventTarget {
     on('file-rate', ({ peer, xfer, rate }) => { const up = this.#up(carrier, peer, xfer); if (up) up.rate = rate; });
     on('file-stop', ({ peer, xfer }) => { const up = this.#up(carrier, peer, xfer); if (up) up.over = true; });
     on('file-refused', refused => this.#refused(carrier, refused));
+    on('limits', ({ peer }) => this.#limits(carrier, peer));
     on('peer', () => { for (const down of this.#downs.values()) if (down.ready && !down.from && !down.full && !down.retry) this.#ask(down); });
     on('gone', ({ peer }) => {
       for (const up of this.#ups.values()) if (up.carrier === carrier && up.peer === peer) up.over = true;
@@ -73,12 +76,12 @@ export class Files extends EventTarget {
 
   /**
    * How a file stands here: {is: 'remote' | 'waiting' | 'getting' | 'done' | 'failed'}, with
-   * `received` while it comes, `why` ('space', 'damaged', 'not-there' or the owner's words) when
+   * `received` while it comes, `direct` when it waits for a direct connection with its owner (too big for the relay), `why` ('space', 'damaged', 'not-there' or the owner's words) when
    * failed, `thumb` (a small picture's blob; null: it is none, undefined: not looked at yet) when done, `sent` while someone takes ours.
    */
   state(id) {
     const kept = this.#kept.get(id), down = this.#downs.get(id);
-    if (down) return { is: down.from ? 'getting' : 'waiting', received: down.received };
+    if (down) return { is: down.from ? 'getting' : 'waiting', received: down.received, direct: !down.from && down.direct };
     if (kept?.done) {
       const sent = [...this.#ups.values()].filter(up => up.id === id).map(up => up.sent);
       return { is: 'done', thumb: kept.thumb, ...sent.length ? { sent: Math.min(...sent) } : {} };
@@ -100,11 +103,11 @@ export class Files extends EventTarget {
 
   // ---- To us
 
-  /** Fetches a file (a message's reference) of chat `conv`, from where it stopped. */
-  async get(file, conv) {
+  /** Fetches a file (a message's reference) of chat `conv`, from where it stopped. `wanted`: the person asked, it did not come by itself. */
+  async get(file, conv, wanted = true) {
     const id = file.file_id;
     if (this.#downs.has(id) || (this.#kept.get(id)?.done)) return;
-    const down = { file, conv, received: 0, chunks: [], chunked: 0, n: 0, waiting: 0, written: Promise.resolve(), sha: this.#sha(), from: null, without: new Map(), full: false, ready: false, retry: null };
+    const down = { file, conv, received: 0, chunks: [], chunked: 0, n: 0, waiting: 0, written: Promise.resolve(), sha: this.#sha(), from: null, without: new Map(), full: false, ready: false, retry: null, direct: false };
     this.#downs.set(id, down);
     this.#failed.delete(id);
     this.#tell();
@@ -118,7 +121,7 @@ export class Files extends EventTarget {
       if (this.#downs.get(id) !== down) return;
       if (await this.#store.free() < file.size - down.received + SPARE) return this.#fail(down, 'space');
       const { file_id, sha256, name, size, mime, owner } = file;
-      const info = { file_id, sha256, name, size, mime, owner, conv, done: false, mine: false };
+      const info = { file_id, sha256, name, size, mime, owner, conv, wanted, done: false, mine: false };
       await this.#store.put(info);
       this.#kept.set(id, info);
     } catch (error) {
@@ -150,12 +153,15 @@ export class Files extends EventTarget {
   }
 
   #ask(down) {
-    const { file, conv, received, without } = down;
-    down.from = null;
-    for (const carrier of this.#carriers(conv, file.owner)) {
+    const { file, received, without } = down;
+    clearTimeout(down.retry);
+    [down.from, down.retry, down.direct] = [null, null, false];
+    for (const carrier of this.#carriers()) {
       let asked;
       try { asked = carrier.askFile(file.file_id, received, this.#rate(file.size), without.get(carrier) ?? []); } catch (error) { return this.#fail(down, error.message, error); }
       if (!asked) continue;
+      down.direct = Boolean(asked.direct);
+      if (down.direct) continue;
       down.from = { carrier, ...asked };
       break;
     }
@@ -165,16 +171,29 @@ export class Files extends EventTarget {
   #refused(carrier, { peer, xfer, why }) {
     const down = this.#coming(carrier, peer, xfer);
     if (!down) return;
-    if (why === BUSY) {
+    if (why === BUSY || why === RELAY) {
       down.from = null;
-      down.retry = setTimeout(() => { down.retry = null; this.#ask(down); }, BUSY_WAIT_MS);
+      down.direct = why === RELAY;
+      down.retry = setTimeout(() => this.#ask(down), why === BUSY ? BUSY_WAIT_MS : RELAY_WAIT_MS);
       return this.#tell();
     }
     if (!NOT_THERE.includes(why)) return this.#fail(down, why);
-    // Another device of the owner's may have it.
+    // Another device may have it.
+    const { owner } = down.from;
     down.without.set(carrier, [...down.without.get(carrier) ?? [], peer]);
     this.#ask(down);
-    if (!down.from) this.#fail(down, 'not-there');
+    // One of ours without it says nothing of its owner, who may still come.
+    if (!down.from && !down.direct && owner) this.#fail(down, 'not-there');
+  }
+
+  /** What may go to and from `peer` changed: one now too big stops and waits, one that waited is asked for. */
+  #limits(carrier, peer) {
+    for (const down of [...this.#downs.values()]) {
+      const { from } = down;
+      const stopped = from?.carrier === carrier && from.peer === peer && down.file.size > carrier.maxFile(peer);
+      if (stopped) this.#leave(down);
+      if (stopped || (!from && down.direct)) this.#ask(down);
+    }
   }
 
   #coming(carrier, peer, xfer) {
@@ -289,6 +308,7 @@ export class Files extends EventTarget {
     const info = this.#kept.get(id);
     if (!info?.done) return no(NOT_THERE[0]);
     if (offset > info.size) return no('bad offset');
+    if (info.size > carrier.maxFile(peer)) return no(RELAY);
     if (this.#ups.has(xfer)) return no('already sending that');
     if (this.#ups.size >= UPS || [...this.#ups.values()].filter(up => up.carrier === carrier && up.peer === peer).length >= UPS_PER_PEER) return no(BUSY);
     const up = { id, carrier, peer, rate, sent: offset, over: false };
