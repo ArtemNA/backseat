@@ -7,6 +7,8 @@ const open = () => opened ??= new Promise((resolve, reject) => {
   ask.onsuccess = () => {
     // A later build that changes what is here can only do it once nobody holds it.
     ask.result.onversionchange = () => { ask.result.close(); opened = undefined; };
+    // The browser closed it by itself: opened anew when next asked.
+    ask.result.onclose = () => { opened = undefined; };
     resolve(ask.result);
   };
   ask.onerror = () => { opened = undefined; reject(ask.error); };

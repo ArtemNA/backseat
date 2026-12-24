@@ -9,7 +9,11 @@ const open = () => opened ??= new Promise((resolve, reject) => {
     ask.result.createObjectStore('files');
     ask.result.createObjectStore('parts');
   };
-  ask.onsuccess = () => resolve(ask.result);
+  ask.onsuccess = () => {
+    // The browser closed it by itself: opened anew when next asked.
+    ask.result.onclose = () => { opened = undefined; };
+    resolve(ask.result);
+  };
   ask.onerror = () => { opened = undefined; reject(ask.error); };
 });
 

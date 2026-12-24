@@ -1,5 +1,5 @@
 import { DEFAULTS, showApp as showRooms } from './app.js';
-import { Backseat } from './backseat.js';
+import { Backseat, ICE } from './backseat.js';
 import { pickLanguage, way } from './install.js';
 import * as kept from './kept.js';
 import { scan } from './qr.js';
@@ -175,7 +175,7 @@ async function showCamera() {
     const awake = await navigator.wakeLock?.request('screen').catch(() => null);
     try {
       const code = readCode(read);
-      await keepProfile(await signIn(code, device(), { progress }), engine, code.server);
+      await keepProfile(await signIn(code, device(), { progress, iceServers: ICE }), engine, code.server);
     } finally {
       awake?.release();
     }

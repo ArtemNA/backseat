@@ -147,6 +147,8 @@ enum HostOp {
     DropGone { here: Vec<PeerId> },
     /// The way to the viewer changed, and what may go over it (`Host::refit_viewer`).
     Refit { viewer: PeerId },
+    /// Once a second while live, in the background too (`Host::housekeeping`).
+    Tend,
     /// A viewer's message to us ("v/" taken off).
     Signal { from: PeerId, kind: String, payload: String },
 }
@@ -320,7 +322,12 @@ impl Session {
                             }
                         }
                         // The pairs go on without it.
-                        ServerMsg::Error { message } if message == protocol::relay::UNAVAILABLE || message == protocol::relay::NOT_HERE => eprintln!("session: {message}"),
+                        ServerMsg::Error { message } if message == protocol::relay::UNAVAILABLE || message == protocol::relay::NOT_HERE => {
+                            eprintln!("session: {message}");
+                            if let Some(c) = weak.upgrade().and_then(|s| s.chat()) {
+                                c.relay_refused();
+                            }
+                        }
                         m => {
                             if queue.send(m).is_err() {
                                 return;
@@ -450,6 +457,18 @@ impl Session {
         self.state.lock().unwrap().host.clone()
     }
 
+    /// `Host::housekeeping`, and what it found. On the "host-ops" thread.
+    fn tend_host(&self) {
+        let Some(h) = self.host() else { return };
+        let found = h.housekeeping();
+        for q in found.failed {
+            let _ = self.events.send(Event::Error(format!("the encoder for {q} failed; who watched it gets another quality, or no stream if there is none")));
+        }
+        for id in found.lost {
+            self.drop_viewer(id);
+        }
+    }
+
     /// Starts streaming with `cfg`. The encoder only runs while someone watches.
     /// A capture that fails for good (its window closed) ends the stream as Stop does, and
     /// `Event::LiveEnded` says why; the viewers would otherwise keep its last frame.
@@ -464,6 +483,19 @@ impl Session {
         }
         self.client.send(ClientMsg::SetStreaming { streaming: true });
         self.set_streaming_flag(true);
+        let (s, h) = (Arc::downgrade(self), Arc::downgrade(&host));
+        let spawned = std::thread::Builder::new().name("host-tend".into()).spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(1));
+            // As long as this stream is ours.
+            let (Some(s), Some(h)) = (s.upgrade(), h.upgrade()) else { return };
+            if !s.host().is_some_and(|cur| Arc::ptr_eq(&cur, &h)) {
+                return;
+            }
+            s.host_op(HostOp::Tend);
+        });
+        if let Err(e) = spawned {
+            eprintln!("host: nothing looks after its layers: {e}");
+        }
         let (s, h) = (Arc::downgrade(self), Arc::downgrade(&host));
         host.on_source_lost(Box::new(move |reason| {
             let (s, h) = (s.clone(), h.clone());
@@ -1401,6 +1433,7 @@ impl Session {
                     h.refit_viewer(viewer);
                 }
             }
+            HostOp::Tend => self.tend_host(),
             HostOp::DropGone { here } => {
                 let gone: Vec<PeerId> = self.state.lock().unwrap().viewers.keys().filter(|id| !here.contains(id)).copied().collect();
                 if !gone.is_empty() {

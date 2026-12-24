@@ -9,7 +9,7 @@ import { inviteLink, newCode, readInvite } from './invite.js';
 import { BUILD, VERSION } from './build.js';
 import * as kept from './kept.js';
 import { writeProfile } from './profile.js';
-import { clipType, isAuto, isPicture, pictureType, small } from './picture.js';
+import { clipType, isAuto, isPicture, mayCome, pictureType, small } from './picture.js';
 import { ALL, subscribe, subscription, unsubscribe } from './push.js';
 import { Loudness } from './loudness.js';
 import { StreamLog } from './streamlog.js';
@@ -42,7 +42,7 @@ const QUALITIES = { [OWN]: null, [BEST]: '1080p60', '720p60 4000': '720p60', [LI
 /** How often a stream that uses the server's traffic is looked after. */
 const STILL_MS = 5000;
 export const THEMES = ['dusk', 'slate', 'graphite', 'mocha', 'discord'];
-export const DEFAULTS = { showAway: true, suppress: true, quality: AUTO, mobile: LIGHT, overServer: null, lockText: true, theme: 'dusk', hold: false, voiceLoud: 100, streamLoud: 100 };
+export const DEFAULTS = { showAway: true, suppress: true, quality: AUTO, mobile: LIGHT, overServer: null, lockText: true, theme: 'dusk', hold: false, voiceLoud: 100, streamLoud: 100, pictures: {} };
 
 const FILES_MAX = 10;
 /**
@@ -276,8 +276,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     }
   };
   const see = () => {
-    const { place, watch } = app.watching ?? {};
-    const tracks = watch ? ['video', 'sound'].map(what => place.links.track(watch.streamer, what)).filter(Boolean) : [];
+    const tracks = app.stream;
     if (tracks.length === seen.length && tracks.every((t, i) => t === seen[i])) return;
     seen = tracks;
     streamLog?.say(`tracks: ${tracks.map(t => `${t.kind}${t.muted ? ' muted' : ''}`).join(', ') || 'none'}`);
@@ -528,7 +527,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     root.append(box);
     box.showModal();
   };
-  /** New pictures come by themselves once in sight; those of the history when asked for. */
+  /** New pictures come by themselves once in sight, where that is allowed; those of the history when asked for. */
   const inSight = new IntersectionObserver(seen => {
     for (const { target, isIntersecting } of seen) if (isIntersecting) { inSight.unobserve(target); target.sight(); }
   });
@@ -539,27 +538,32 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     files.setThumb(f.file_id, await small(await files.whole(f.file_id)));
     looking.delete(f.file_id);
   };
-  const fileCard = (f, conv, fresh) => {
+  const fileCard = (f, conv, author, fresh) => {
     const id = f.file_id, can = fits(f, ios), percent = n => Math.floor(100 * n / Math.max(1, f.size));
     const name = plainName(f.name), get = () => files.get(f, conv);
-    const card = part('div', { class: 'card' }, () => files.state(id), ({ is, received, direct, why, sent, thumb: pic }) => {
+    const auto = isAuto({ ...f, name }), allowed = () => mayCome(settings.pictures, author, conv, app.me);
+    const allow = (whom, called) => { setSettings({ pictures: { ...settings.pictures, [whom]: called } }); get(); for (const other of root.querySelectorAll('.card')) if (other.seen) other.sight(); };
+    const room = app.places.find(p => p.conv === conv);
+    const card = part('div', { class: 'card' }, () => ({ ...files.state(id), asks: auto && !allowed() }), ({ asks, is, received, direct, why, sent, thumb: pic }) => {
       if (is === 'done' && isPicture(name) && pic === undefined) lookAt(f);
       const how = is === 'getting' ? `${percent(received)}%` : is === 'waiting' ? (direct ? text.fileDirect : text.fileWaiting) : is === 'failed' ? text.fileFailed[why] ?? why : is === 'remote' && !can.get ? text.tooBigHere : null;
       const said = h('div', { class: 'sub' }, [size(f.size), how, sent !== undefined && text.taken(percent(sent))].filter(Boolean).join(' \u00b7 '));
       if (is === 'done' && pic) return [h('button', { type: 'button', class: 'pic', 'aria-label': name, onclick: () => view(f) }, h('img', { src: urlOf(id, pic), alt: '' })), sent !== undefined && said];
       const act = is === 'done' ? can.save && iconButton('down', text.saveIt, () => save(f)) : is === 'remote' ? can.get && iconButton('down', text.get, get) : is === 'failed' ? iconButton('down', text.retry, get) : iconButton('close', text.cancel, () => files.cancel(id));
-      return h('div', { class: 'file' }, is === 'done' && can.clip ? iconButton('play', text.openIt, () => view(f)) : icon('file'),
-        h('div', { class: 'space' }, h('div', { class: 'filename' }, name), said, is === 'getting' && h('progress', { max: f.size, value: received, 'aria-label': name })), act);
+      return [h('div', { class: 'file' }, is === 'done' && can.clip ? iconButton('play', text.openIt, () => view(f)) : icon('file'),
+        h('div', { class: 'space' }, h('div', { class: 'filename' }, name), said, is === 'getting' && h('progress', { max: f.size, value: received, 'aria-label': name })), act),
+      asks && is === 'remote' && h('div', { class: 'allow' }, h('button', { type: 'button', class: 'plain', onclick: () => allow(author, app.name(author)) }, text.alwaysFrom(app.name(author))),
+        room && h('button', { type: 'button', class: 'plain', onclick: () => allow(conv, room.label) }, text.alwaysHere))];
     });
-    card.sight = () => { if (files.state(id).is === 'remote') files.get(f, conv, false); };
-    if (fresh && isAuto({ ...f, name })) inSight.observe(card);
+    card.sight = () => { card.seen = true; if (allowed() && files.state(id).is === 'remote') files.get(f, conv, false); };
+    if (fresh && auto) inSight.observe(card);
     return card;
   };
   const message = (m, conv, answer, { said, sent }) => h('article', { class: 'message' }, face(app.name(m.author), m.author, 36), h('div', { class: 'body' },
     h('div', { class: 'by' }, h('strong', {}, m.author === app.me ? app.myName : app.name(m.author)), h('time', { datetime: new Date(m.ts).toISOString() }, clock.format(m.ts))),
     m.reply_to && h('div', { class: 'answered' }, said ? lastLine(said) : '\u2026'),
     m.text && h('div', { class: 'text', onclick: e => { if (!e.target.closest('a') && !getSelection().toString()) menu(m, conv, answer); } }, linked(m.text)),
-    ...(m.files ?? []).map(f => fileCard(f, conv, app.isNew(m))),
+    ...(m.files ?? []).map(f => fileCard(f, conv, m.author, app.isNew(m))),
     ...(m.embeds ?? []).filter(e => /^https?:\/\//i.test(e.url) && URL.canParse(e.url)).map(e => h('a', { class: 'file', href: e.url, target: '_blank', rel: 'noopener noreferrer' }, thumb(e.thumb), h('div', {}, h('div', { class: 'sub' }, e.site), h('div', { class: 'filename' }, e.title)))),
     sent && h('div', { class: 'sub' }, text.sent[sent])));
 
@@ -616,10 +620,13 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
         reading = null;
         attached.update();
       }
-      picked.delete(conv);
+      // What was written or attached while the files were read stays.
+      picked.set(conv, (picked.get(conv) ?? []).filter(f => !some.includes(f)));
       attached.update();
-      field.value = '';
-      drafts.delete(conv);
+      if (field.value.trim() === said) {
+        field.value = '';
+        drafts.delete(conv);
+      }
       reply = null;
       fit();
       log.scrollTop = 0;
@@ -834,7 +841,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       state !== 'in' && h('p', { class: 'quiet' }, { joining: text.joining, lost: text.lost, refused: text.refused }[state], state === 'refused' && why ? `: ${why}` : ''),
       n > 0 && h('button', { type: 'button', class: 'warn', onclick: () => go({ screen: 'people', place }) }, icon('people'), warnings(place)[0].trusted === false ? text.newKey : warnings(place)[0].between ? text.between : text.tooOld),
       missed.length > 0 && h('p', { class: 'quiet' }, icon('server', 20), h('span', {}, h('strong', {}, text.noWay(missed.join(', '))), ` ${text.noWayHint}`)),
-      ...live.map(m => !m.streams ? h('div', { class: 'stream' }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name)), h('button', { type: 'button', class: 'plain', 'aria-label': text.noStream, onclick: () => toast(text.noStream) }, icon('server', 20))) : h('button', { type: 'button', class: 'stream', onclick: () => watch(place, m.id) }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name)), h('span', { class: 'main' }, text.watch))),
+      ...live.map(m => !m.trusted ? h('div', { class: 'stream' }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name)))
+        : !m.streams ? h('div', { class: 'stream' }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name)), h('button', { type: 'button', class: 'plain', 'aria-label': text.noStream, onclick: () => toast(text.noStream) }, icon('server', 20))) : h('button', { type: 'button', class: 'stream', onclick: () => watch(place, m.id) }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name)), h('span', { class: 'main' }, text.watch))),
       // Not in voice at all: the bar below asks to join.
       !here && elsewhere && h('div', { class: 'voices' }, voice.slice(0, 4).map(v => face(v.name, v.key, 28)), h('span', { class: 'space' }, voice.length ? text.inVoice(voice.length) : text.noVoice), h('button', { type: 'button', class: 'plain', disabled: state !== 'in', onclick: () => joinVoice(place) }, icon('head', 20), text.joinVoice)),
     ]);
@@ -1101,6 +1109,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
         ...['private', 'room', 'stream', 'voice'].map(what => flip(text.tell[what], push.on.includes(what), () => tell(what, !push.on.includes(what)))),
         flip(text.lockText, settings.lockText, () => setSettings({ lockText: !settings.lockText })), act(text.turnOff, null, turnOff),
       ] : [act(text.turnOn, null, turnOn)]),
+      Object.keys(settings.pictures).length > 0 && group(text.pictures, ...Object.entries(settings.pictures).map(([whom, called]) => flip(called, true, () => setSettings({ pictures: Object.fromEntries(Object.entries(settings.pictures).filter(([w]) => w !== whom)) })))),
       group([text.profile, app.myName].filter(Boolean).join(', '), act(text.key, app.me.slice(0, 8), () => copy(app.me)), flip(text.showAway, settings.showAway, () => { setSettings({ showAway: !settings.showAway }); tellAway(); }), act(text.again, null, signIn), act(text.saveFile, null, () => ask(text.fileSecret, saveFile))),
       group(text.look, choose(text.theme, text.themes, settings.theme, theme => { document.documentElement.dataset.theme = theme; setSettings({ theme }); }),
         choose(STRINGS[lang].language, Object.fromEntries(Object.entries(STRINGS).map(([code, { name }]) => [code, name])), lang, async language => { await kept.set({ language }); location.reload(); }),

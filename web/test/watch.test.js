@@ -103,3 +103,28 @@ test('packets with no picture three times in a row: made anew without the format
   await tick();
   assert.deepEqual(refused, [[7, ['H265']]]);
 });
+
+test('a page out of sight, where nothing is decoded, gives up no format', async t => {
+  const { refused, tick } = setup(t, [{ type: 'inbound-rtp', kind: 'video', packetsReceived: 400, framesDecoded: 0 }]);
+  t.after(() => { delete globalThis.document; });
+  globalThis.document = { hidden: true };
+  for (let i = 0; i < 6; i++) await tick();
+  globalThis.document.hidden = false;
+  for (let i = 0; i < 2; i++) await tick();
+  assert.deepEqual(refused, []);
+  await tick();
+  assert.equal(refused.length, 1);
+});
+
+test('back at the server with the same place: asked for once more, as the word may be lost', t => {
+  const { room, sent, watch } = setup(t);
+  sent.length = 0;
+  room.dispatchEvent(new CustomEvent('welcome', { detail: { resumed: false } }));
+  assert.deepEqual(sent, [], 'someone new: the new link asks');
+  room.dispatchEvent(new CustomEvent('welcome', { detail: { resumed: true } }));
+  assert.deepEqual(sent.splice(0), ask.slice(1));
+  watch.stop();
+  sent.length = 0;
+  room.dispatchEvent(new CustomEvent('welcome', { detail: { resumed: true } }));
+  assert.deepEqual(sent, []);
+});

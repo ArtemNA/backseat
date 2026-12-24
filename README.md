@@ -208,7 +208,7 @@ your phone, and sent by the app of the member who wrote or started it.
 **Over a relay (TURN).** On mobile data a direct connection is often impossible. If the server has
 a [relay](#a-relay-for-people-who-cannot-connect-directly-optional), the phone uses it just as the Windows app does, by the server's
 settings: only when nothing direct works or at once, for what the server allows, and back to a direct
-connection as soon as there is one. The app then shows *over the server* beside the person.
+connection once there is one: they look for it at least every ten minutes, or every hour if it keeps breaking. The app then shows *over the server* beside the person.
 
 What a phone cannot do:
 

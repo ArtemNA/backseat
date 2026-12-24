@@ -55,6 +55,8 @@ pub(super) struct Relay {
     login: Option<Login>,
     ask: Option<Ask>,
     asked: Option<Instant>,
+    /// The server had no login for us the last time we asked.
+    refused: bool,
     /// Members whose next link goes over the relay.
     via: std::collections::HashSet<PeerId>,
     /// Members the relay did not work with lately (`TurnFirst` tries them directly then).
@@ -85,12 +87,13 @@ struct Back {
 }
 
 impl Back {
-    /// A direct connection found beside the relay broke: the next wait. One that held for
-    /// `retry_secs` starts over.
+    /// A direct connection found beside the relay broke: the next wait, the usual one after the
+    /// first such break and longer each time after it (the user's call, 2026-12-24). One that held
+    /// for `retry_secs` starts over.
     fn broke(&mut self, rules: &Rules) {
         let Some(at) = self.returned.take() else { return };
         let (first, max) = waits(rules);
-        self.wait = (at.elapsed() < first).then(|| (self.wait.unwrap_or(first) * 3).min(max));
+        self.wait = (at.elapsed() < first).then(|| self.wait.map_or(first, |w| (w * 3).min(max)));
         self.quick = 0;
     }
 
@@ -233,11 +236,17 @@ impl ChatLinks {
                 return;
             }
             r.asked = Some(Instant::now());
+            r.refused = false;
             r.ask.clone()
         };
         if let Some(ask) = ask {
             ask();
         }
+    }
+
+    /// The server has no login for us now: nobody waits for one.
+    pub fn relay_refused(&self) {
+        self.relay.lock().unwrap().refused = true;
     }
 
     /// Whether a link may be made over the relay now; a login asked for just now is waited for.
@@ -249,7 +258,7 @@ impl ChatLinks {
                 if r.ready() {
                     return true;
                 }
-                if r.allow().is_none() || r.asked.is_none_or(|t| t.elapsed() >= LOGIN_WAIT) || self.stopped.load(Ordering::SeqCst) {
+                if r.allow().is_none() || r.refused || r.asked.is_none_or(|t| t.elapsed() >= LOGIN_WAIT) || self.stopped.load(Ordering::SeqCst) {
                     return false;
                 }
             }
@@ -430,9 +439,11 @@ impl ChatLinks {
 
     /// Whether the link with `id`, for which a punch came to nothing, goes over the relay now: at
     /// once where a direct way is looked for beside it, else (there is no way back while it holds)
-    /// after DUE without a link.
+    /// after DUE without a link. Asked again and again while punching, so a login is not waited for
+    /// here: the other side's punch must be met in time.
     pub(super) fn relay_due(&self, id: PeerId) -> bool {
-        if !self.relay_ready() {
+        self.ask_login();
+        if !self.relay.lock().unwrap().ready() {
             return false;
         }
         let turn_first = self.relay.lock().unwrap().rules.as_ref().is_some_and(|x| x.order == Order::TurnFirst);
@@ -766,7 +777,7 @@ mod tests {
             b.broke(&r);
             got.push(b.wait.map(|w| w.as_secs() / 60));
         }
-        assert_eq!(got, [Some(30), Some(60), Some(60)]);
+        assert_eq!(got, [Some(10), Some(30), Some(60)]);
         // A break of the relay itself changes nothing.
         b.broke(&r);
         assert_eq!(b.wait, Some(Duration::from_secs(3600)));
@@ -794,7 +805,7 @@ mod tests {
         assert_eq!(b.next(&r, false).as_secs(), 600);
         b.returned = Some(Instant::now());
         b.broke(&r);
-        assert_eq!(b.next(&r, true).as_secs(), 1800);
+        assert_eq!(b.next(&r, true).as_secs(), 600);
         // Held for the first wait: quick again.
         let mut short = r.clone();
         (short.retry_secs, b.returned) = (5, Instant::now().checked_sub(Duration::from_secs(5)));
@@ -915,6 +926,43 @@ mod tests {
         assert_eq!(video(4), (true, None), "a direct link takes everything");
         c.relay_gone(4);
         assert!(c.relay.lock().unwrap().phones.is_empty());
+        c.stop();
+    }
+
+    /// Leaving the room while a direct link is tried beside the relay's: it hung for good.
+    #[test]
+    fn leaving_the_room_ends_a_try() {
+        gst::init().unwrap();
+        let c = links();
+        c.add_trial(4, None).unwrap();
+        assert!(c.trials.lock().unwrap().contains_key(&4));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let left = c.clone();
+        std::thread::spawn(move || {
+            left.stop();
+            let _ = tx.send(());
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(10)).is_ok(), "stop hangs");
+        assert!(c.trials.lock().unwrap().is_empty());
+    }
+
+    /// No login to be had: whoever waits for one goes on at once, and the punching never waits.
+    #[test]
+    fn a_refused_login_is_not_waited_for() {
+        let c = links();
+        let weak = Arc::downgrade(&c);
+        c.use_relay(Some(rules(Order::DirectFirst)), || {});
+        let t = Instant::now();
+        assert!(!c.relay_due(4));
+        assert!(t.elapsed() < Duration::from_secs(1), "the punching waited");
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            weak.upgrade().unwrap().relay_refused();
+        });
+        assert!(!c.relay_ready());
+        assert!(t.elapsed() < Duration::from_secs(2), "waited on after the refusal");
+        c.relay_told(Some(rules(Order::DirectFirst)), Some(login(None)));
+        assert!(c.relay_ready());
         c.stop();
     }
 

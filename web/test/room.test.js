@@ -144,3 +144,16 @@ test('one that is let in and lost again and again asks less and less often', t =
   assert.deepEqual(events.filter(e => e[0] === 'down').map(e => e[1]), [500, 1000, 2000, 5000, 10000, 10000]);
   room.leave();
 });
+
+test('an address the page may not ask is refused, and the page goes on', async t => {
+  const { events } = setup(t);
+  globalThis.WebSocket = class { static OPEN = 1; constructor() { throw new Error('insecure'); } };
+  const room = new Room('ws://192.168.1.2/ws', { room: 'R', name: 'phone' });
+  room.addEventListener('error', e => events.push(['error', e.detail]));
+  assert.equal(room.send({}), false);
+  await null;
+  assert.deepEqual(events, [['error', 'insecure']]);
+  t.mock.timers.tick(60_000);
+  room.leave();
+  assert.equal(events.length, 1, 'not tried again');
+});

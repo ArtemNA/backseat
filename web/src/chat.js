@@ -123,14 +123,16 @@ export class RoomChat extends EventTarget {
   /** Done when what came in notifications before the start is in the history. */
   get opened() { return this.#opened; }
 
-  /** Keeps the history now. */
+  /** Keeps the history now; false: the browser could not. */
   async save() {
     clearTimeout(this.#save);
     this.#save = undefined;
     try {
       await kept.set({ history: this.#engine.save() });
+      return true;
     } catch (error) {
       this.dispatchEvent(new CustomEvent('not-kept', { detail: error }));
+      return false;
     }
   }
 
@@ -157,7 +159,7 @@ export class RoomChat extends EventTarget {
       if (this.#chat.takePushed(from, JSON.stringify(message))) taken.add(message.id);
     }
     if (!taken.size) return;
-    await this.save();
+    if (!await this.save()) return;
     await kept.change('waiting', (all = []) => all.filter(w => !taken.has(w.message.id)));
   }
 

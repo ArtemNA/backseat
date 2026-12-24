@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { iceServers, Relay } from '../src/relay.js';
-import { Links } from '../src/links.js';
+import { Links, retryWait } from '../src/links.js';
 
 const ALLOW = { chat: true, voice: true, stream: false, max_file: 50, phone_kbit: 0 };
 const LOGIN = { urls: ['turn:t.example:3478?transport=udp'], username: 'u', credential: 'c' };
@@ -100,11 +100,11 @@ test('the used up traffic: who is out of reach, and asked for the day it is back
   assert.deepEqual([relay.missed, relay.allow.max_file], [[], 50]);
 });
 
-test('10, 30, 60, 60 minutes while the direct connection keeps breaking', async t => {
+test('10, 10, 30, 60, 60 minutes while the direct connection keeps breaking', async t => {
   const after = clock(t);
   const relay = new Relay(() => {});
   relay.told(rules(), LOGIN);
-  for (const wait of [10, 30, 60, 60]) {
+  for (const wait of [10, 10, 30, 60, 60]) {
     assert.equal(relay.due(4), false);
     await after((wait - 1) * MINUTE);
     assert.equal(relay.due(4), false, `${wait} minutes`);
@@ -250,6 +250,20 @@ test('not proven on the direct link: it is not kept', async t => {
   assert.deepEqual([links[0].moving(2), links[0].limits(2), live().map(pc => pc.relayed)], [false, ALLOW, [true, true]]);
 });
 
+test('nothing is played of a direct link that never proves whose it is', async t => {
+  const after = clock(t), { world, rooms, links } = two(t, { direct: false });
+  await after(22_000);
+  world.direct = true;
+  for (let i = 0; i < 12_000 && !links[1].moving(1); i++) await after(100);
+  assert.equal(links[1].moving(1), true);
+  // Whoever is in between keeps the link and does not make it anew.
+  links[0].prove(2);
+  rooms[0].emit = () => {};
+  await after(17_000);
+  assert.deepEqual([links[1].moving(1), links[1].up(1)], [false, true]);
+  assert.deepEqual([links[1].voices(1), ...['voice', 'video', 'sound'].map(what => links[1].track(1, what))], [[], null, null, null]);
+});
+
 test('a relay that does not work: directly', async t => {
   const after = clock(t), { world, links } = two(t, { order: 'turn_first' });
   world.relay = false;
@@ -275,6 +289,49 @@ test('the one who does not offer saw first that the link did not come up', async
   assert.deepEqual([links[0].up(2), links[0].limits(2), said.some(s => s[1] === 'm/relay')], [true, ALLOW, true]);
 });
 
+test('a pair with no way at all is tried less and less often, and at once when there is news', async t => {
+  const after = clock(t), { world, rooms, links, said, live } = two(t, { direct: false });
+  world.rules = null;
+  rooms.forEach(room => room.emit('relay', { rules: null, login: null }));
+  // Whoever is slower makes no link of its own meanwhile.
+  await after(10 * MINUTE);
+  const made = said.filter(s => s[1] === 'm/offer').length;
+  assert.ok(made >= 5 && made <= 9, `${made} connections in 10 minutes`);
+  world.direct = true;
+  rooms.forEach((room, i) => room.emit('welcome', { peers: [{ id: 2 - i }], relay: null }));
+  await after(22_000);
+  assert.deepEqual([links[0].up(2), links[1].up(1), live().length], [true, true, 2]);
+});
+
+test('the relay comes while a pair waits for its next try: over it at once', async t => {
+  const after = clock(t), { world, rooms, links } = two(t, { direct: false });
+  world.rules = null;
+  rooms.forEach(room => room.emit('relay', { rules: null, login: null }));
+  await after(5 * MINUTE);
+  assert.equal(links[0].up(2), false);
+  world.rules = rules();
+  rooms.forEach(room => room.emit('relay', { rules: world.rules, login: null }));
+  await after(22_000);
+  assert.deepEqual([links[0].up(2), links[0].limits(2)], [true, ALLOW]);
+});
+
+test('waits before a next try, as the app\u2019s', () => {
+  assert.deepEqual([1, 2, 3, 4, 5, 6, 7, 50].map(n => retryWait(n) / 1000), [0, 15, 30, 60, 120, 240, 300, 300]);
+});
+
+test('a file that comes is a sign of life', async t => {
+  const after = clock(t), { live, links, said } = two(t);
+  await after(500);
+  said.length = 0;
+  // The keepalives wait behind it.
+  for (const pc of live()) pc.channels[0].other = { readyState: 'closed' };
+  for (let i = 0; i < 12; i++) {
+    for (const pc of live()) pc.channels[1].send('piece');
+    await after(1000);
+  }
+  assert.deepEqual([links[0].up(2), said], [true, []]);
+});
+
 test('the traffic ran out: the links on the relay leave it, and it is said who is out of reach', async t => {
   const after = clock(t), { world, links, rooms, live, heard } = two(t, { direct: false });
   await after(22_000);
@@ -285,6 +342,7 @@ test('the traffic ran out: the links on the relay leave it, and it is said who i
   await after(21_000);
   assert.deepEqual(links.map(l => l.missed), [[2], [1]]);
   world.direct = true;
-  await after(21_000);
+  // The second in a row is 15 s after the first.
+  await after(36_000);
   assert.deepEqual([links[0].up(2), links[0].missed], [true, []]);
 });

@@ -5,7 +5,7 @@ const JOIN = 'join';
 
 /** `change`: someone came, left, or turned a microphone or the sound off or on. */
 export class Voice extends EventTarget {
-  #room; #links; #mic = null; #with = new Set(); #told = new Set(); #lets; #state = '0 0';
+  #room; #links; #mic = null; #with = new Set(); #told = new Set(); #lets; #state = '0 0'; #left = false;
 
   /** The others in voice: id to {mic, sound}, false when it is off. */
   members = new Map();
@@ -23,8 +23,13 @@ export class Voice extends EventTarget {
     room.addEventListener('left', e => { this.#told.delete(e.detail); this.#gone(e.detail); });
     // Who comes learns who is in voice from those in it.
     room.addEventListener('peer', e => { if (this.on && !this.#told.has(e.detail.id)) this.#hi(e.detail.id); });
-    // Back after a break: whoever joined or left voice meanwhile says so.
-    room.addEventListener('welcome', () => { if (this.on) for (const peer of room.peers.keys()) this.#hi(peer); });
+    // Back after a break: whoever joined or left voice meanwhile says so, and so do we, as what we
+    // said in the break was lost.
+    room.addEventListener('welcome', () => {
+      for (const peer of room.peers.keys()) {
+        if (this.on) { this.#hi(peer); this.#say(peer, 'state', this.#state); } else if (this.#left) this.#say(peer, 'bye');
+      }
+    });
     links.addEventListener('open', e => this.#via(e.detail.peer));
   }
 
@@ -54,6 +59,7 @@ export class Voice extends EventTarget {
     if (!this.on) return;
     for (const peer of this.#room.peers.keys()) this.#say(peer, 'bye');
     this.#mic = null;
+    this.#left = true;
     this.#with.clear();
     this.#told.clear();
     this.#links.setMic(null);

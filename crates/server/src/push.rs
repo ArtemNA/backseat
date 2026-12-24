@@ -39,7 +39,7 @@ struct Ask {
 struct Limits {
     /// Each member's minute: since when, how many.
     minutes: Mutex<HashMap<PeerId, (Instant, u32)>>,
-    at_once: Semaphore,
+    at_once: Arc<Semaphore>,
 }
 
 impl Limits {
@@ -53,7 +53,7 @@ impl Limits {
 }
 
 pub(crate) fn route() -> MethodRouter<Arc<Server>> {
-    let limits = Arc::new(Limits { minutes: Mutex::default(), at_once: Semaphore::new(AT_ONCE) });
+    let limits = Arc::new(Limits { minutes: Mutex::default(), at_once: Arc::new(Semaphore::new(AT_ONCE)) });
     axum::routing::post(move |State(server): State<Arc<Server>>, text: String| {
         let limits = limits.clone();
         async move { forward(&server, &limits, &text).await }
@@ -84,9 +84,14 @@ async fn forward(server: &Server, limits: &Limits, text: &str) -> Response {
     if !limits.take(ask.id, Instant::now()) {
         return refuse(StatusCode::TOO_MANY_REQUESTS, "too many");
     }
-    let Ok(_one) = limits.at_once.try_acquire() else { return refuse(StatusCode::SERVICE_UNAVAILABLE, "busy") };
+    let Ok(one) = limits.at_once.clone().try_acquire_owned() else { return refuse(StatusCode::SERVICE_UNAVAILABLE, "busy") };
     // The service's answer as it is, in ours: 0 when it was not reached.
-    let (status, after) = tokio::task::spawn_blocking(move || ask_service(&ask, &body)).await.unwrap_or((0, None));
+    // The place among those at once goes with the request itself: it runs on when who asked hangs up.
+    let asking = move || {
+        let _one = one;
+        ask_service(&ask, &body)
+    };
+    let (status, after) = tokio::task::spawn_blocking(asking).await.unwrap_or((0, None));
     answer(StatusCode::OK, format!("{{\"status\":{status},\"retry_after\":{}}}", after.map_or("null".into(), |s| s.to_string())))
 }
 
@@ -112,7 +117,7 @@ mod tests {
 
     #[test]
     fn a_member_has_so_many_a_minute() {
-        let l = Limits { minutes: Mutex::default(), at_once: Semaphore::new(1) };
+        let l = Limits { minutes: Mutex::default(), at_once: Arc::new(Semaphore::new(1)) };
         let t = Instant::now();
         assert!((0..PER_MINUTE).all(|_| l.take(1, t)));
         assert!(!l.take(1, t) && l.take(2, t), "each their own");

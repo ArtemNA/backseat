@@ -14,6 +14,8 @@ const THUMB = 640;
 
 export const isPicture = name => PICTURE.test(name);
 export const isAuto = ({ name, size }) => isPicture(name) && size <= AUTO_MAX;
+/** Whether pictures from `author` in chat `conv` come by themselves: only from who or where the person allowed (`allowed`, by key or room), as in the app, and from our own other devices. */
+export const mayCome = (allowed, author, conv, me) => author === me || Object.hasOwn(allowed, author) || conv.startsWith('room:') && Object.hasOwn(allowed, conv);
 /** A clip's type by its name; null: no clip. */
 export const clipType = name => CLIP[name.split('.').pop().toLowerCase()] ?? null;
 

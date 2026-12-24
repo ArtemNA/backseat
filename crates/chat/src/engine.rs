@@ -553,7 +553,7 @@ impl Engine {
                 Write::Push(key, device, to) => {
                     let kept = self.write(|s| match to {
                         Some(to) => s.keep_push(&self.room, &crate::push::Kept { key, device, to }),
-                        None => s.drop_push(Some(&self.room), &key, &device),
+                        None => s.drop_push(&self.room, &key, &device),
                     });
                     if let Err(e) = kept {
                         eprintln!("chat: cannot keep a phone's address: {e}");
@@ -587,11 +587,12 @@ impl Engine {
     }
 
     /// Since when this device is in voice or watching (ms; none: it is not), for our other ones:
-    /// the last to start stays, the others leave (`Event::Busy`).
-    pub fn set_busy(&self, since: Option<i64>) {
+    /// the last to start stays, the others leave (`Event::Busy`). `now`: by the person's hand just
+    /// now; else it came back by itself, and `since` alone says who was last.
+    pub fn set_busy(&self, since: Option<i64>, now: bool) {
         if std::mem::replace(&mut *self.busy.lock().unwrap(), since) != since {
             for peer in self.devices() {
-                self.send_frame(peer, &frame(&Frame::Busy { since, now: true }));
+                self.send_frame(peer, &frame(&Frame::Busy { since, now }));
             }
         }
     }
@@ -1421,7 +1422,7 @@ pub(crate) mod tests {
         bob.send(&dm, "private", None).unwrap();
         n.pump();
         n.engines[&1].write(|s| s.add(&Identity::generate().write(&room_conv("other"), "Eve", n.clock.load(Ordering::SeqCst), "elsewhere", None, vec![]))).unwrap();
-        pc.set_busy(Some(5));
+        pc.set_busy(Some(5), true);
         n.link(1, 3);
         assert_eq!((pc.devices(), phone.devices()), (vec![3], vec![1]));
         assert!(phone.peers().is_empty(), "no one to write to");
@@ -1431,9 +1432,12 @@ pub(crate) mod tests {
         }
         let busy = |n: &Net, id: PeerId| n.events[&id].lock().unwrap().iter().filter(|e| matches!(e, Event::Busy { .. })).cloned().collect::<Vec<_>>();
         assert_eq!(busy(&n, 3), [Event::Busy { peer: 1, since: Some(5), now: false }]);
-        phone.set_busy(Some(9));
+        phone.set_busy(Some(9), true);
         n.pump();
         assert_eq!(busy(&n, 1), [Event::Busy { peer: 3, since: Some(9), now: true }]);
+        pc.set_busy(Some(6), false);
+        n.pump();
+        assert_eq!(busy(&n, 3)[1..], [Event::Busy { peer: 1, since: Some(6), now: false }], "came back by itself");
         // Written on the phone: Bob has it, the PC too, and it counts as with one other.
         n.link(2, 3);
         let m = phone.send(&dm, "from the phone", None).unwrap();
@@ -2110,7 +2114,7 @@ pub(crate) mod tests {
         n.add(2, "phone", "r", SqliteStore::memory().unwrap(), me);
         n.engines[&1].admit_by_app();
         n.engines[&2].set_here(false);
-        n.engines[&2].set_busy(Some(7));
+        n.engines[&2].set_busy(Some(7), true);
         n.link(1, 2);
         n.pump();
         let (pc, key) = (n.engines[&1].clone(), n.engines[&1].my_key().to_string());

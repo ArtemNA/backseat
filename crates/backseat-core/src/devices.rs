@@ -52,6 +52,22 @@ static MEETING: Mutex<std::collections::BTreeMap<String, Meeting>> = Mutex::new(
 /// Since when we are in voice or watching (ms).
 static BUSY: Mutex<Option<i64>> = Mutex::new(None);
 
+/// When what is brought back now was lost (ms, `coming_back`).
+static LOST: Mutex<Option<i64>> = Mutex::new(None);
+
+/// Voice or watching is brought back by itself, with nobody asked (`come_back`): it counts from
+/// when it was `lost`, so what the person started on another device meanwhile stays. None: it
+/// did not come back.
+pub(crate) fn coming_back(lost: Option<i64>) {
+    *LOST.lock().unwrap() = lost;
+}
+
+/// Since when we are busy, being so now or not: from `lost` when that came back by itself.
+fn begun(before: Option<i64>, busy: bool, lost: &mut Option<i64>, now: i64) -> Option<i64> {
+    // Taken by whatever begins next, and by nothing after it.
+    busy.then(|| lost.take().filter(|_| before.is_none()).or(before).unwrap_or(now))
+}
+
 /// Looks after it all on a thread of its own.
 pub(crate) fn start(app: &Arc<App>) {
     static STARTED: Once = Once::new();
@@ -88,14 +104,31 @@ fn sessions(app: &App) -> Vec<Arc<Session>> {
     all
 }
 
-fn tell_busy(app: &App) {
-    let now = sessions(app).iter().any(|s| s.voice().is_some() || !s.watching().is_empty());
-    let since = {
-        let mut b = BUSY.lock().unwrap();
-        *b = now.then(|| b.unwrap_or_else(chat::now_ms));
-        *b
+fn tell_busy(app: &Arc<App>) {
+    let now = busy(app);
+    let (since, by_hand) = {
+        let (mut b, mut lost) = (BUSY.lock().unwrap(), LOST.lock().unwrap());
+        let begins = now && b.is_none();
+        let was = *lost;
+        *b = begun(*b, now, &mut lost, chat::now_ms());
+        // Something else is coming back still: it counts from then too.
+        if crate::come_back::starting(app) {
+            *lost = was;
+        }
+        (*b, begins.then_some(was.is_none()))
     };
-    chats::set_busy(since);
+    // Another device spoke up while this was coming back. (What it says from here on meets
+    // `BUSY`, in `on_busy`.)
+    if by_hand == Some(false) && elsewhere(app).is_some() {
+        return leave_here(app.clone());
+    }
+    // "Just now" once: a room joined later is told since when.
+    chats::set_busy(since, by_hand == Some(true));
+}
+
+/// Whether we are in voice or watching.
+pub(crate) fn busy(app: &App) -> bool {
+    sessions(app).iter().any(|s| s.voice().is_some() || !s.watching().is_empty())
 }
 
 /// Whether we leave, when another device says since when it is in voice or watching: it started
@@ -109,8 +142,14 @@ pub(crate) fn on_busy(since: Option<i64>, now: bool) {
     if !yields(*BUSY.lock().unwrap(), since, now) {
         return;
     }
-    let Some(app) = crate::dm_direct::app() else { return };
-    // Off the link's thread: voice and streams take a moment to stop.
+    if let Some(app) = crate::dm_direct::app() {
+        leave_here(app);
+    }
+}
+
+/// Voice and watching end here: they go on at another device of ours.
+fn leave_here(app: Arc<App>) {
+    // Off the caller's thread: voice and streams take a moment to stop.
     std::thread::spawn(move || {
         eprintln!("devices: voice or watching started on another device of ours; leaving them here");
         let watched = sessions(&app).into_iter().flat_map(|s| s.watching().iter().map(|w| w.streamer).collect::<Vec<_>>().into_iter().map(move |id| (s.clone(), id)));
@@ -119,8 +158,13 @@ pub(crate) fn on_busy(since: Option<i64>, now: bool) {
             s.unwatch(id);
         }
         crate::leave_voice(&app);
-        *BUSY.lock().unwrap() = None;
-        chats::set_busy(None);
+        {
+            let (mut b, mut lost) = (BUSY.lock().unwrap(), LOST.lock().unwrap());
+            // Something else may still be coming back (`come_back`), or just did: it gives way too.
+            // (`tell_busy` may have seen us idle already, and taken `BUSY`.)
+            *lost = b.take().or(*lost).filter(|_| crate::come_back::starting(&app) || busy(&app));
+        }
+        chats::set_busy(None, true);
         app.notify("other_device".into());
     });
 }
@@ -322,6 +366,17 @@ mod tests {
         assert!(yields(Some(5), Some(9), false));
         assert!(!yields(Some(9), Some(5), false));
         assert!(!yields(None, Some(5), true) && !yields(Some(5), None, true));
+    }
+
+    #[test]
+    fn what_comes_back_by_itself_leaves_the_other_device_alone() {
+        let mut lost = Some(5);
+        let ours = begun(None, true, &mut lost, 20);
+        assert_eq!((ours, lost), (Some(5), None));
+        assert!(yields(ours, Some(9), false) && !yields(Some(9), ours, false), "begun there meanwhile");
+        assert_eq!(begun(ours, true, &mut lost, 30), Some(5));
+        assert_eq!(begun(ours, false, &mut lost, 30), None);
+        assert_eq!(begun(None, true, &mut lost, 30), Some(30), "by hand");
     }
 
     #[test]

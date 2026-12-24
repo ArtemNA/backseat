@@ -63,6 +63,7 @@ pub struct Host {
     viewers: Mutex<HashMap<u64, Branch>>,
     /// In the stream's codec, and in others for viewers who do not take that (`viewer_codec`).
     layers: Mutex<HashMap<(Quality, Codec), Layer>>,
+    lives: Lives,
     /// The streamer's own small picture (`set_preview`), made on first use.
     preview: Mutex<Option<Preview>>,
     /// The capture failed for good (its window closed).
@@ -124,6 +125,99 @@ struct Layer {
     /// encoder while the pipeline plays hung the whole host within 60-135 s of churn
     /// (3 runs of 4), so a layer is only torn down with the pipeline.
     parked: Arc<AtomicBool>,
+    life: Arc<Life>,
+}
+
+/// Whether a layer works, for its own input and the others' (`layer_input`).
+#[derive(Default)]
+struct Life {
+    /// Its encoder failed: it makes no picture any more.
+    dead: AtomicBool,
+    /// The streamer was told (`Tended::failed`).
+    told: AtomicBool,
+    parked: Arc<AtomicBool>,
+}
+
+/// Those of all started layers. Its own lock, held for a moment only: streaming threads take it.
+type Lives = Arc<Mutex<Vec<std::sync::Weak<Life>>>>;
+
+/// Whether anyone gets a picture from a layer.
+fn any_lives(lives: &Lives) -> bool {
+    let lives = lives.lock().unwrap_or_else(|e| e.into_inner());
+    lives.iter().filter_map(|l| l.upgrade()).any(|l| !l.dead.load(Ordering::SeqCst) && !l.parked.load(Ordering::SeqCst))
+}
+
+/// The input of a layer's `bin`, into its element `first`. An error in there stays there: an
+/// encoder that failed (a graphics card with no room for one more) gave it back to the capture's
+/// tee, which stopped the capture, and with it every viewer's stream. `Host::housekeeping` then sees
+/// to that layer's viewers. With no other layer watched it does stop the stream: the streamer is told.
+fn layer_input(bin: &gst::Bin, first: &str, life: Arc<Life>, all: Lives) -> Result<gst::GhostPad, String> {
+    let target = bin.by_name(first).and_then(|e| e.static_pad("sink")).ok_or("a layer with no input")?;
+    let name = bin.name();
+    let pad = gst::GhostPad::builder(gst::PadDirection::Sink)
+        .name("sink")
+        .chain_function(move |pad, parent, buffer| match gst::ProxyPad::chain_default(pad, parent, buffer) {
+            Err(e @ (gst::FlowError::Error | gst::FlowError::NotNegotiated | gst::FlowError::NotSupported)) => {
+                if !life.dead.swap(true, Ordering::SeqCst) {
+                    eprintln!("host: {name} failed ({e:?})");
+                }
+                if any_lives(&all) { Ok(gst::FlowSuccess::Ok) } else { Err(e) }
+            }
+            r => r,
+        })
+        .with_target(&target)
+        .map_err(|e| e.to_string())?
+        .build();
+    bin.add_pad(&pad).map_err(|e| e.to_string())?;
+    Ok(pad)
+}
+
+/// Moves every viewer it can: the change is made already, and one viewer's failed encoder must not
+/// keep the others from it. An error only if none could move.
+fn move_all(moves: Vec<(u64, Quality)>, mut go: impl FnMut(u64, Quality) -> Result<(), String>) -> Result<(), String> {
+    let all = moves.len();
+    let mut failed = vec![];
+    for (id, q) in moves {
+        if let Err(e) = go(id, q) {
+            eprintln!("host: viewer {id} stays at its quality: {e}");
+            failed.push(e);
+        }
+    }
+    if failed.len() < all { Ok(()) } else { failed.into_iter().next().map_or(Ok(()), Err) }
+}
+
+/// What `Host::housekeeping` found.
+#[derive(Default, Debug)]
+pub struct Tended {
+    /// Encoders that failed since the last look, for the streamer to know.
+    pub failed: Vec<Quality>,
+    /// Viewers no encoder is left for (or none small enough for their relay): to be let go.
+    pub lost: Vec<u64>,
+}
+
+/// What a viewer needs after an encoder failed, or could not be had (`Host::tend`).
+#[derive(Debug, PartialEq)]
+enum Need {
+    Nothing,
+    /// Its move will never happen: it stays where it is.
+    Stay,
+    /// Its picture stands still, or is more than its relay takes.
+    Another,
+}
+
+fn need(now: Quality, pending: Option<Quality>, good: impl Fn(Quality) -> bool) -> Need {
+    match pending {
+        Some(p) if good(p) => Need::Nothing,
+        Some(_) if good(now) => Need::Stay,
+        None if good(now) => Need::Nothing,
+        _ => Need::Another,
+    }
+}
+
+/// Of the qualities there are, the one nearest to `want`: the biggest within its bitrate, or else
+/// the smallest over it.
+fn nearest(there: impl Iterator<Item = Quality>, want: Quality) -> Option<Quality> {
+    there.max_by_key(|q| if q.kbit <= want.kbit { (1, q.kbit as i64, q.height, q.fps) } else { (0, -(q.kbit as i64), q.height, q.fps) })
 }
 
 /// Which layer feeds a viewer's video, and the one it is moving to.
@@ -1061,6 +1155,7 @@ impl Host {
             apart: AtomicBool::new(false),
             viewers: Mutex::default(),
             layers: Mutex::default(),
+            lives: Lives::default(),
             preview: Mutex::default(),
             lost,
         })
@@ -1135,9 +1230,7 @@ impl Host {
         let moves: Vec<(u64, Quality)> = self.viewers.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(id, b)| (*id, self.quality_for(b.want, &b.peer))).collect();
         // STREAMER_DEBUG_NO_FOLLOW: viewers keep their layer (the spoiled variant).
         let moves = if std::env::var_os("STREAMER_DEBUG_NO_FOLLOW").is_some() { vec![] } else { moves };
-        for (id, q) in moves {
-            self.move_viewer(id, q)?;
-        }
+        move_all(moves, |id, q| self.move_viewer(id, q).map(|_| ()))?;
         eprintln!("host: reconfigured to {ceiling}");
         Ok(())
     }
@@ -1358,7 +1451,8 @@ impl Host {
         w
     }
 
-    /// Builds the encoder chain for one quality and codec and starts it with the pipeline.
+    /// Builds the encoder chain for one quality and codec and starts it with the pipeline. One that
+    /// does not start comes back `dead`: it is in the pipeline, and goes from there with the others.
     fn make_layer(&self, q: Quality, codec: Codec) -> Result<Layer, String> {
         let c = codec.short();
         let own = codec == self.cfg().codec;
@@ -1381,8 +1475,10 @@ impl Host {
                 format!("{c}parse config-interval=-1 ! video/x-{c},alignment=au")
             },
         );
-        let bin = gst::parse::bin_from_description(&desc, true).map_err(|e| format!("layer {q}: {e}"))?;
+        let bin = gst::parse::bin_from_description(&desc, false).map_err(|e| format!("layer {q}: {e}"))?;
         bin.set_property("name", format!("layer-{}x{}-{}-{}-{c}", q.width, q.height, q.fps, q.kbit));
+        let life = Arc::new(Life::default());
+        layer_input(&bin, "lqueue", life.clone(), self.lives.clone())?;
         let tee = bin.by_name("ltee").unwrap();
         if q.fps < self.cfg().mode.fps {
             thin_frames(&bin.by_name("lqueue").unwrap(), q.fps);
@@ -1391,7 +1487,7 @@ impl Host {
         watch_layer(&tee, stats.clone());
         self.pipeline.add(&bin).map_err(|e| e.to_string())?;
         let feed = self.pipeline.by_name("srctee").unwrap().request_pad_simple("src_%u").unwrap();
-        let parked = Arc::new(AtomicBool::new(false));
+        let parked = life.parked.clone();
         let p = parked.clone();
         feed.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
             if p.load(Ordering::Relaxed) {
@@ -1408,18 +1504,16 @@ impl Host {
         let gap = std::env::var("STREAMER_DEBUG_LAYER_GAP_MS").ok().and_then(|v| v.parse::<u64>().ok());
         let link = || feed.link(&bin.static_pad("sink").unwrap()).map(|_| ()).map_err(|e| format!("layer {q}: {e}"));
         let start = || bin.sync_state_with_parent().map_err(|e| format!("layer {q}: {e}"));
-        if std::env::var_os("STREAMER_DEBUG_LAYER_LINK_FIRST").is_some() {
-            link()?;
+        let steps: [&dyn Fn() -> Result<(), String>; 2] = if std::env::var_os("STREAMER_DEBUG_LAYER_LINK_FIRST").is_some() { [&link, &start] } else { [&start, &link] };
+        let begun = steps[0]().and_then(|_| {
             if let Some(ms) = gap {
                 std::thread::sleep(Duration::from_millis(ms));
             }
-            start()?;
-        } else {
-            start()?;
-            if let Some(ms) = gap {
-                std::thread::sleep(Duration::from_millis(ms));
-            }
-            link()?;
+            steps[1]()
+        });
+        if let Err(e) = begun {
+            eprintln!("host: {e}");
+            life.dead.store(true, Ordering::SeqCst);
         }
         if own && q == self.ceiling() {
             debug_switch_size(&bin, q.width, q.height);
@@ -1427,7 +1521,8 @@ impl Host {
         if debug_timeline() {
             eprintln!("timeline {:>9.1} ms: layer {q} {c} started", since_start_ms());
         }
-        Ok(Layer { bin, tee, feed, stats, parked })
+        self.lives.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&life));
+        Ok(Layer { bin, tee, feed, stats, parked, life })
     }
 
     /// The tee of the layer at quality `q` in `codec`, started (or unparked) if nobody watched it.
@@ -1435,31 +1530,84 @@ impl Host {
     /// keyframe and keep their current layer until then.
     fn layer_tee(&self, q: Quality, codec: Codec) -> Result<gst::Element, String> {
         let mut layers = self.layers.lock().unwrap();
-        if let Some(l) = layers.get(&(q, codec)) {
-            if l.parked.swap(false, Ordering::SeqCst) && debug_timeline() {
+        if !layers.contains_key(&(q, codec)) {
+            let l = self.make_layer(q, codec)?;
+            layers.insert((q, codec), l);
+        } else if let Some(l) = layers.get(&(q, codec)) {
+            if !l.life.dead.load(Ordering::SeqCst) && l.parked.swap(false, Ordering::SeqCst) && debug_timeline() {
                 eprintln!("timeline {:>9.1} ms: layer {q} unparked", since_start_ms());
             }
-            return Ok(l.tee.clone());
         }
-        let l = self.make_layer(q, codec)?;
-        let tee = l.tee.clone();
-        layers.insert((q, codec), l);
-        Ok(tee)
+        let l = &layers[&(q, codec)];
+        if l.life.dead.load(Ordering::SeqCst) {
+            return Err(format!("the encoder for {q} failed"));
+        }
+        Ok(l.tee.clone())
+    }
+
+    /// The working layer nearest to `want` that a viewer with this limit may have.
+    fn near_layer(&self, want: Quality, codec: Codec, most: Option<u32>) -> Option<Quality> {
+        let layers = self.layers.lock().unwrap();
+        nearest(layers.iter().filter(|((q, c), l)| *c == codec && !l.life.dead.load(Ordering::SeqCst) && q.within(most) == *q).map(|((q, _), _)| *q), want)
+    }
+
+    /// Viewers whose encoder failed, or whose relay takes less than they get as no smaller encoder
+    /// could be had: each gets another layer, or is `lost`. With `changes` held.
+    fn tend(&self) -> Tended {
+        let mut out = Tended::default();
+        let dead: Vec<(Quality, Codec)> = {
+            let layers = self.layers.lock().unwrap();
+            let dead: Vec<_> = layers.iter().filter(|(_, l)| l.life.dead.load(Ordering::SeqCst)).collect();
+            out.failed = dead.iter().filter(|(_, l)| !l.life.told.swap(true, Ordering::SeqCst)).map(|((q, _), _)| *q).collect();
+            dead.into_iter().map(|(k, _)| *k).collect()
+        };
+        let viewers: Vec<_> = {
+            let viewers = self.viewers.lock().unwrap_or_else(|e| e.into_inner());
+            viewers
+                .iter()
+                .map(|(id, b)| {
+                    let v = b.video.lock().unwrap();
+                    (*id, b.codec, v.quality, v.pending.as_ref().map(|p| p.0), self.quality_for(b.want, &b.peer), b.peer.stream_most())
+                })
+                .collect()
+        };
+        for (id, codec, now, pending, goal, most) in viewers {
+            let dead = |q: Quality| dead.contains(&(q, codec));
+            match need(now, pending, |q| !dead(q) && q.within(most) == q) {
+                Need::Nothing => {}
+                Need::Stay => {
+                    let _ = self.move_viewer(id, now);
+                }
+                Need::Another => {
+                    let moved = !dead(goal) && self.move_viewer(id, goal).is_ok();
+                    if !moved && !self.near_layer(goal, codec, most).is_some_and(|q| self.move_viewer(id, q).is_ok()) {
+                        eprintln!("host: no encoder left for viewer {id}");
+                        out.lost.push(id);
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Releases tee pads that viewers left and parks layers nobody watches or waits for.
     /// Must not run on a streaming thread; takes the viewers lock. Skipped while a change is
     /// in progress (`changes`: it may take seconds, and the caller, the statistics, must not
-    /// wait for it); the next call does it.
-    pub fn housekeeping(&self) {
+    /// wait for it); the next call does it. First, what failed encoders left (`tend`).
+    #[must_use = "the lost viewers are the caller's to let go"]
+    pub fn housekeeping(&self) -> Tended {
         let _changes = match self.changes.try_lock() {
             Ok(c) => c,
             // The spoiled variant waits, as it did for `viewers`.
-            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::WouldBlock) => return Tended::default(),
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         };
+        // Stuck or ended: nothing is started any more.
+        let still = !self.stopped.load(Ordering::SeqCst) && !self.wedged.load(Ordering::SeqCst);
+        let tended = if still { self.tend() } else { Tended::default() };
         let viewers = self.viewers.lock().unwrap_or_else(|e| e.into_inner());
         self.housekeeping_locked(&viewers);
+        tended
     }
 
     fn housekeeping_locked(&self, viewers: &HashMap<u64, Branch>) {
@@ -1985,7 +2133,14 @@ impl Host {
             video_pay.set_property_from_str("aggregate-mode", "zero-latency");
         }
         // A viewer starts on the quality it subscribed with, and may change it later.
-        let tee = self.layer_tee(start, codec)?;
+        // Its encoder failed: another that works, before no stream at all.
+        let (start, tee) = match self.layer_tee(start, codec) {
+            Ok(tee) => (start, tee),
+            Err(e) => {
+                let q = self.near_layer(start, codec, peer.stream_most()).ok_or(e)?;
+                (q, self.layer_tee(q, codec)?)
+            }
+        };
         let video_queue = branch_queue();
         crate::diag::watch_queue_drops(&video_queue, format!("viewer {id} video"));
         let video_out = link_sink(&peer, Route::Video, id);
@@ -2447,6 +2602,66 @@ mod source_tests {
         assert_eq!(viewer_codec(H265, Some(&[Av1, H264]), all), Av1);
         assert_eq!(viewer_codec(Av1, Some(&[H265]), |c| c == Av1), Av1, "nothing fits");
         assert_eq!(viewer_codec(Av1, None, all), Av1, "not known");
+    }
+
+    #[test]
+    fn one_viewer_that_cannot_move_does_not_keep_the_others() {
+        let q = Quality { width: 1280, height: 720, fps: 60, kbit: 8000 };
+        let run = |bad: &[u64]| {
+            let mut moved = vec![];
+            let r = move_all(vec![(1, q), (2, q), (3, q)], |id, _| if bad.contains(&id) { Err(format!("no {id}")) } else { moved.push(id); Ok(()) });
+            (r, moved)
+        };
+        assert_eq!(run(&[1]), (Ok(()), vec![2, 3]));
+        assert_eq!(run(&[1, 2, 3]), (Err("no 1".into()), vec![]));
+        assert_eq!(move_all(vec![], |_, _| Ok(())), Ok(()));
+    }
+
+    /// Who gets what when encoders fail: nobody keeps a picture that stands still, or more than
+    /// their relay takes; a move that will not happen is given up.
+    #[test]
+    fn a_failed_encoders_viewers_get_another() {
+        let q = |height: u32, kbit: u32| Quality { width: height * 16 / 9, height, fps: 60, kbit };
+        let (main, mid, small) = (q(1440, 20000), q(720, 8000), q(720, 4000));
+        let run = |now, pending, dead: &[Quality], most| need(now, pending, |q: Quality| !dead.contains(&q) && q.within(most) == q);
+        assert_eq!(run(main, None, &[mid], None), Need::Nothing);
+        assert_eq!(run(main, Some(mid), &[], None), Need::Nothing);
+        assert_eq!(run(main, Some(mid), &[mid], None), Need::Stay);
+        assert_eq!(run(mid, None, &[mid], None), Need::Another);
+        assert_eq!(run(mid, Some(main), &[mid], None), Need::Nothing, "on its way");
+        // Over to the relay: the small one is coming, or failed.
+        assert_eq!(run(main, Some(small), &[], Some(4000)), Need::Nothing);
+        assert_eq!(run(main, Some(small), &[small], Some(4000)), Need::Another);
+        assert_eq!(run(main, None, &[], Some(4000)), Need::Another);
+        assert_eq!(nearest([main, mid, small].into_iter(), mid), Some(mid));
+        assert_eq!(nearest([main, small].into_iter(), mid), Some(small));
+        assert_eq!(nearest([main, mid].into_iter(), small), Some(mid));
+        assert_eq!(nearest([].into_iter(), small), None);
+    }
+
+    /// One layer's encoder fails: the capture and the other layer go on. With no other one the
+    /// capture ends, and the streamer is told.
+    #[test]
+    fn a_failed_encoder_ends_its_own_layer_only() {
+        crate::init();
+        for other_watched in [true, false] {
+            let desc = "videotestsrc is-live=true ! video/x-raw,width=64,height=36,framerate=60/1 ! tee name=srctee allow-not-linked=true ! queue ! appsink name=other sync=false";
+            let p = gst::parse::launch(desc).unwrap().downcast::<gst::Pipeline>().unwrap();
+            let all = Lives::default();
+            let lives = [Arc::new(Life::default()), Arc::new(Life::default())];
+            lives[1].parked.store(!other_watched, Ordering::SeqCst);
+            all.lock().unwrap().push(Arc::downgrade(&lives[1]));
+            let bin = gst::parse::bin_from_description("queue name=lqueue max-size-buffers=1 leaky=downstream ! identity error-after=5 ! fakesink", false).unwrap();
+            let sink = layer_input(&bin, "lqueue", lives[0].clone(), all).unwrap();
+            p.add(&bin).unwrap();
+            p.by_name("srctee").unwrap().request_pad_simple("src_%u").unwrap().link(&sink).unwrap();
+            p.set_state(gst::State::Playing).unwrap();
+            let other = p.by_name("other").unwrap().downcast::<gst_app::AppSink>().unwrap();
+            let frames = (0..60).take_while(|_| other.try_pull_sample(gst::ClockTime::from_seconds(1)).is_some()).count();
+            p.set_state(gst::State::Null).unwrap();
+            assert!(lives[0].dead.load(Ordering::SeqCst));
+            assert_eq!(frames == 60, other_watched, "{frames} frames");
+        }
     }
 
     /// A running stream changes its window or monitor by building the new capture as a bin

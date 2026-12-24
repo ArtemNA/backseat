@@ -1446,6 +1446,8 @@ impl ChatLinks {
                 }
                 let started = Instant::now();
                 let mut asked = started;
+                // When we last got a hole: the punch it came of is over.
+                let mut met = None;
                 // One that does not know the relay (0.6.0-beta.1) punches again instead of offering:
                 // its punch is met here. It had no answer, and the pair went over the relay though
                 // the way was free again (2026-12-24).
@@ -1457,7 +1459,7 @@ impl ChatLinks {
                     if !current(&c) || c.stopped.load(Ordering::SeqCst) {
                         return;
                     }
-                    if join && c.puncher.asked_lately(id, "chat") && c.puncher.pause_left(id, "chat").is_zero() {
+                    if join && c.puncher.asked_after(id, "chat", met) && c.puncher.pause_left(id, "chat").is_zero() {
                         eprintln!("chat: {id} punches again; meeting it");
                         let puncher = c.puncher.clone();
                         drop(c);
@@ -1467,6 +1469,7 @@ impl ChatLinks {
                             return;
                         }
                         if let Ok(Punched::Hole(hole)) = got {
+                            met = Some(Instant::now());
                             c.pinned.lock().unwrap().insert(id, (hole, Instant::now()));
                             c.not_via(id);
                             puncher.send_done(id, "chat");
@@ -1668,7 +1671,10 @@ impl ChatLinks {
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
-        for id in self.trials.lock().unwrap().keys().copied().collect::<Vec<_>>() {
+        // Taken out first: in the `for` itself the lock would be held through the loop, and
+        // `drop_trial` takes it.
+        let trials: Vec<PeerId> = self.trials.lock().unwrap().keys().copied().collect();
+        for id in trials {
             self.drop_trial(id);
         }
         let links: Vec<(PeerId, Link)> = self.links.lock().unwrap().drain().collect();
