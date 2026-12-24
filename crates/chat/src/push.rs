@@ -239,6 +239,8 @@ fn wrap(_: &str, _: &str) -> Option<Vec<u8>> {
 /// One phone's notifications.
 struct Slot {
     to: Address,
+    /// The endpoint the last one went to.
+    sent_to: String,
     waiting: Vec<What>,
     /// With the service now, since.
     sending: Vec<What>,
@@ -254,7 +256,7 @@ struct Queue(HashMap<(String, String), Slot>);
 
 impl Queue {
     fn add(&mut self, k: &Kept, w: What) {
-        let s = self.0.entry((k.key.clone(), k.device.clone())).or_insert_with(|| Slot { to: k.to.clone(), waiting: vec![], sending: vec![], since: 0, next: i64::MIN, tries: 0 });
+        let s = self.0.entry((k.key.clone(), k.device.clone())).or_insert_with(|| Slot { to: k.to.clone(), sent_to: String::new(), waiting: vec![], sending: vec![], since: 0, next: i64::MIN, tries: 0 });
         s.to = k.to.clone();
         // The first ones: a flood's tail is caught up on when the phone opens.
         if s.waiting.len() < MAX_WAITING {
@@ -281,11 +283,20 @@ impl Queue {
             };
             s.sending = s.waiting.drain(..n).collect();
             s.since = now;
+            s.sent_to = s.to.endpoint.clone();
             s.next = now + GATHER_MS;
             let ttl = if s.sending.iter().any(|w| matches!(w, What::Message(_))) { MESSAGE_TTL_S } else { EVENT_TTL_S };
             out.push(Job { key: key.clone(), device: device.clone(), to: s.to.clone(), body, ttl });
         }
         out
+    }
+
+    /// The phone has another address by now than the one the last notification went to: the next
+    /// go there.
+    fn moved(&mut self, k: &Kept) -> bool {
+        let Some(s) = self.0.get_mut(&(k.key.clone(), k.device.clone())).filter(|s| s.sent_to != k.to.endpoint) else { return false };
+        s.to = k.to.clone();
+        true
     }
 
     fn done(&mut self, key: &str, device: &str, o: Outcome, now: i64) {
@@ -445,7 +456,14 @@ impl Engine {
 
     /// What came of a notification.
     pub fn pushed(&self, key: &str, device: &str, o: Outcome) {
-        self.push.state.lock().unwrap().queue.done(key, device, o, self.now_ms());
+        let kept = if o == Outcome::Gone { self.read(|s| s.push_addresses(self.room(), Some(key))).unwrap_or_default() } else { vec![] };
+        let o = {
+            let queue = &mut self.push.state.lock().unwrap().queue;
+            // Only the old address is gone.
+            let o = if kept.iter().any(|k| k.device == device && queue.moved(k)) { Outcome::Later(Some(0)) } else { o };
+            queue.done(key, device, o, self.now_ms());
+            o
+        };
         if o == Outcome::Gone {
             if let Err(e) = self.write(|s| s.drop_push(None, key, device)) {
                 eprintln!("chat: cannot drop a phone's address: {e}");
@@ -649,6 +667,18 @@ mod tests {
         assert_eq!(jobs.lock().unwrap().len(), 2);
         later(&net, 1);
         assert_eq!(all(3), ["2", "3", "4"]);
+        // The old address is gone, but the phone gave a new one meanwhile: that stays, and they go there.
+        let mut moved = ann.read(|s| s.push_addresses("room:r", None)).unwrap().remove(0);
+        let old = moved.to.endpoint.clone();
+        moved.to.endpoint.push_str("/new");
+        ann.write(|s| s.keep_push("room:r", &moved)).unwrap();
+        ann.pushed(&bob, DEVICE, Outcome::of(410, None));
+        later(&net, GATHER_MS);
+        assert_eq!(all(4), ["2", "3", "4"]);
+        {
+            let j = jobs.lock().unwrap();
+            assert_eq!([&j[2].to.endpoint, &j[3].to.endpoint], [&old, &moved.to.endpoint]);
+        }
         // The subscription is gone: so is the address, and nobody is reached.
         ann.pushed(&bob, DEVICE, Outcome::of(410, None));
         assert_eq!(ann.send(&room_conv("r"), "5", None), Err(SendError::NobodyOnline));

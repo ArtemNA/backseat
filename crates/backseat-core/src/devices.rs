@@ -104,14 +104,25 @@ fn sessions(app: &App) -> Vec<Arc<Session>> {
     all
 }
 
-fn tell_busy(app: &App) {
-    let now = sessions(app).iter().any(|s| s.voice().is_some() || !s.watching().is_empty());
-    let since = {
-        let mut b = BUSY.lock().unwrap();
-        *b = begun(*b, now, &mut LOST.lock().unwrap(), chat::now_ms());
-        *b
+fn tell_busy(app: &Arc<App>) {
+    let now = busy(app);
+    let (since, back) = {
+        let (mut b, mut lost) = (BUSY.lock().unwrap(), LOST.lock().unwrap());
+        let back = now && b.is_none() && lost.is_some();
+        *b = begun(*b, now, &mut lost, chat::now_ms());
+        (*b, back)
     };
-    chats::set_busy(since);
+    // Another device spoke up while this was coming back. (What it says from here on meets
+    // `BUSY`, in `on_busy`.)
+    if back && elsewhere(app).is_some() {
+        return leave_here(app.clone());
+    }
+    chats::set_busy(since, !back);
+}
+
+/// Whether we are in voice or watching.
+pub(crate) fn busy(app: &App) -> bool {
+    sessions(app).iter().any(|s| s.voice().is_some() || !s.watching().is_empty())
 }
 
 /// Whether we leave, when another device says since when it is in voice or watching: it started
@@ -125,8 +136,14 @@ pub(crate) fn on_busy(since: Option<i64>, now: bool) {
     if !yields(*BUSY.lock().unwrap(), since, now) {
         return;
     }
-    let Some(app) = crate::dm_direct::app() else { return };
-    // Off the link's thread: voice and streams take a moment to stop.
+    if let Some(app) = crate::dm_direct::app() {
+        leave_here(app);
+    }
+}
+
+/// Voice and watching end here: they go on at another device of ours.
+fn leave_here(app: Arc<App>) {
+    // Off the caller's thread: voice and streams take a moment to stop.
     std::thread::spawn(move || {
         eprintln!("devices: voice or watching started on another device of ours; leaving them here");
         let watched = sessions(&app).into_iter().flat_map(|s| s.watching().iter().map(|w| w.streamer).collect::<Vec<_>>().into_iter().map(move |id| (s.clone(), id)));
@@ -136,7 +153,7 @@ pub(crate) fn on_busy(since: Option<i64>, now: bool) {
         }
         crate::leave_voice(&app);
         *BUSY.lock().unwrap() = None;
-        chats::set_busy(None);
+        chats::set_busy(None, true);
         app.notify("other_device".into());
     });
 }

@@ -31,7 +31,8 @@ What is here:
 - `src/chat.js` and `pkg/` (made by `build.sh` from `crates/chat-web`): the chat, the app's own engine
   in WebAssembly, its history kept by the browser (`src/kept.js`).
 - `src/files.js`: the chat's files, both ways, on the disk (`src/filestore.js`) and never whole in
-  memory; `src/picture.js`: what of them shows here. An iPhone saves one of at most 150 MB: its share
+  memory; `src/picture.js`: what of them shows here, and that a picture comes by itself only
+  from the people and rooms allowed. An iPhone saves one of at most 150 MB: its share
   sheet takes the whole file into memory.
 - `src/push.js`, `src/pushed.js`, `sw.js`: notifications while the app is closed. A member's app or
   page encrypts each for the phone (`crates/chat/src/push.rs`); a page's go through the signaling

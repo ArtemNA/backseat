@@ -385,13 +385,13 @@ fn tick(app: &Arc<App>) {
     if let Some(s) = start_voice {
         run(app, |a| &a.come_back.voice_busy, move |a| {
             eprintln!("come back: joining voice in {} again", s.room);
-            super::join_voice_of(a, s).inspect_err(|_| super::devices::coming_back(None))
+            super::join_voice_of(a, s)
         });
     }
     if let Some((s, id, quality)) = start_watch {
         run(app, |a| &a.come_back.watch_busy, move |a| {
             eprintln!("come back: watching {id} in {} again", s.room);
-            s.watch(id, super::viewer_config(a), quality).inspect_err(|_| super::devices::coming_back(None))?;
+            s.watch(id, super::viewer_config(a), quality)?;
             // A room in the background shows no video.
             if !super::is_open_session(a, &Arc::downgrade(&s)) {
                 super::set_videos_hidden(&s, true);
@@ -420,8 +420,16 @@ fn run(app: &Arc<App>, busy: fn(&App) -> &AtomicBool, f: impl FnOnce(&Arc<App>) 
     }
     let done = Done(app.clone(), busy);
     let _ = std::thread::Builder::new().name("come-back-one".into()).spawn(move || {
-        if let Err(e) = f(&done.0) {
+        let app = done.0.clone();
+        let r = f(&app);
+        drop(done);
+        if let Err(e) = r {
             eprintln!("come back: {e}");
+            // Nothing came back: what the person starts next is no return.
+            let cb = &app.come_back;
+            if !cb.voice_busy.load(Ordering::SeqCst) && !cb.watch_busy.load(Ordering::SeqCst) && !super::devices::busy(&app) {
+                super::devices::coming_back(None);
+            }
         }
     });
 }

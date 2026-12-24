@@ -348,8 +348,8 @@ fn tell_devices(conv: &str) {
 }
 
 /// Since when this device is in voice or watching, for our other ones (`devices`).
-pub(crate) fn set_busy(since: Option<i64>) {
-    engines().iter().for_each(|e| e.set_busy(since));
+pub(crate) fn set_busy(since: Option<i64>, now: bool) {
+    engines().iter().for_each(|e| e.set_busy(since, now));
 }
 
 /// The members of `room` with our key that we have a link with now: our other devices.

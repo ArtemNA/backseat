@@ -100,11 +100,11 @@ test('the used up traffic: who is out of reach, and asked for the day it is back
   assert.deepEqual([relay.missed, relay.allow.max_file], [[], 50]);
 });
 
-test('10, 30, 60, 60 minutes while the direct connection keeps breaking', async t => {
+test('10, 10, 30, 60, 60 minutes while the direct connection keeps breaking', async t => {
   const after = clock(t);
   const relay = new Relay(() => {});
   relay.told(rules(), LOGIN);
-  for (const wait of [10, 30, 60, 60]) {
+  for (const wait of [10, 10, 30, 60, 60]) {
     assert.equal(relay.due(4), false);
     await after((wait - 1) * MINUTE);
     assert.equal(relay.due(4), false, `${wait} minutes`);

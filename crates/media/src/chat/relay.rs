@@ -87,12 +87,13 @@ struct Back {
 }
 
 impl Back {
-    /// A direct connection found beside the relay broke: the next wait. One that held for
-    /// `retry_secs` starts over.
+    /// A direct connection found beside the relay broke: the next wait, the usual one after the
+    /// first such break and longer each time after it (the user's call, 2026-12-24). One that held
+    /// for `retry_secs` starts over.
     fn broke(&mut self, rules: &Rules) {
         let Some(at) = self.returned.take() else { return };
         let (first, max) = waits(rules);
-        self.wait = (at.elapsed() < first).then(|| (self.wait.unwrap_or(first) * 3).min(max));
+        self.wait = (at.elapsed() < first).then(|| self.wait.map_or(first, |w| (w * 3).min(max)));
         self.quick = 0;
     }
 
@@ -776,7 +777,7 @@ mod tests {
             b.broke(&r);
             got.push(b.wait.map(|w| w.as_secs() / 60));
         }
-        assert_eq!(got, [Some(30), Some(60), Some(60)]);
+        assert_eq!(got, [Some(10), Some(30), Some(60)]);
         // A break of the relay itself changes nothing.
         b.broke(&r);
         assert_eq!(b.wait, Some(Duration::from_secs(3600)));
@@ -804,7 +805,7 @@ mod tests {
         assert_eq!(b.next(&r, false).as_secs(), 600);
         b.returned = Some(Instant::now());
         b.broke(&r);
-        assert_eq!(b.next(&r, true).as_secs(), 1800);
+        assert_eq!(b.next(&r, true).as_secs(), 600);
         // Held for the first wait: quick again.
         let mut short = r.clone();
         (short.retry_secs, b.returned) = (5, Instant::now().checked_sub(Duration::from_secs(5)));

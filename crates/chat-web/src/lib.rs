@@ -412,7 +412,7 @@ impl Chat {
     /// other ones.
     #[wasm_bindgen(js_name = setBusy)]
     pub fn set_busy(&self, since: Option<f64>) {
-        self.engine.set_busy(since.map(|t| t as i64));
+        self.engine.set_busy(since.map(|t| t as i64), true);
     }
 
     /// Our other devices look whether they lack something of chat `conv`.

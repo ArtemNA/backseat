@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { fits, plainName } from '../src/app.js';
 import { Files } from '../src/files.js';
-import { clipType, isAuto, look, pictureType } from '../src/picture.js';
+import { clipType, isAuto, look, mayCome, pictureType } from '../src/picture.js';
 
 const MB = 1024 * 1024;
 const sha = () => { const h = createHash('sha256'); return { update: b => h.update(b), hex: () => h.digest('hex') }; };
@@ -332,4 +332,12 @@ test('at the start only what the person asked for goes on', async () => {
   await again.start();
   await until(() => again.state(asked.file_id).is === 'waiting');
   assert.equal(again.state(itself.file_id).is, 'remote');
+});
+
+test('pictures come by themselves only from who or where it is allowed', () => {
+  const may = (allowed, author, conv = 'room:A') => mayCome(allowed, author, conv, 'me');
+  assert.deepEqual([may({}, 'ann'), may({}, 'me')], [false, true]);
+  assert.deepEqual([may({ ann: 'Ann' }, 'ann'), may({ ann: 'Ann' }, 'ann', 'dm:ann:me'), may({ ann: 'Ann' }, 'bob')], [true, true, false]);
+  assert.deepEqual([may({ 'room:A': 'Room' }, 'bob'), may({ 'room:A': 'Room' }, 'bob', 'room:B')], [true, false]);
+  assert.equal(may({}, 'toString'), false);
 });
