@@ -71,7 +71,7 @@ class Place {
 
 /** Events: `change` (anything shown), `message` {message, live}, `moved` (voice or watching went on on another device), `no-stream` (none comes over the relay), `relay-level` (`Links`), `not-kept`. */
 export class Backseat extends EventTarget {
-  #engine; #profile; #push; #without; #names; #meetings = new Map(); #devices; #busy = null; #away = null; #sound = true; #mic = true; #track = null;
+  #engine; #profile; #push; #without; #names; #meetings = new Map(); #devices; #busy = null; #away = null; #sound = true; #mic = true; #hold = false; #talks = false; #track = null;
 
   places = [];
   /** The room we are in voice in, and the stream we watch: {place, watch}; null: none. */
@@ -382,6 +382,21 @@ export class Backseat extends EventTarget {
     this.#state();
   }
 
+  /** `on`: heard only while `talk(true)`; the others see the microphone as on, as with the app's push-to-talk. */
+  setHold(on) {
+    this.#hold = on;
+    this.#talks = false;
+    this.#state();
+  }
+
+  /** The button to talk is held, or let go. */
+  talk(on) {
+    this.#talks = on;
+    this.#letIn();
+  }
+
+  #letIn() { if (this.#track) this.#track.enabled = this.mic && (!this.#hold || this.#talks); }
+
   setMic(on) {
     // With the sound off the microphone is too: turned on, both are.
     if (on) this.#sound = true;
@@ -395,7 +410,7 @@ export class Backseat extends EventTarget {
   }
 
   #state() {
-    if (this.#track) this.#track.enabled = this.mic;
+    this.#letIn();
     this.speaking?.voice.setState(this.mic, this.sound);
     this.#tellBusy();
     this.#changed();
