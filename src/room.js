@@ -9,15 +9,17 @@ const RETRY_MS = [500, 1000, 2000, 5000, 10000];
  * `left` (an id), `signal` {from, kind, payload}, `error` (text), `down` (ms until the next try).
  */
 export class Room extends EventTarget {
-  #url; #join; #ws; #alive; #retry; #resume = null; #tries = 0; #closed = false;
+  #url; #join; #pass; #ws; #alive; #retry; #resume = null; #tries = 0; #closed = false;
 
   /** This member's id; null before the first `welcome`. */
   id = null;
   /** Everyone else here: id to {id, name, streaming}. */
   peers = new Map();
 
-  constructor(url, { room, name, title }) {
+  /** `pass`: for a room only the apps use, gives the codes of our rooms on this server. */
+  constructor(url, { room, name, title, pass }) {
     super();
+    this.#pass = pass;
     this.#url = url;
     this.#join = { type: 'join', room, name, ...(title ? { title } : {}) };
     this.#connect();
@@ -52,7 +54,7 @@ export class Room extends EventTarget {
   #connect() {
     const ws = this.#ws = new WebSocket(this.#url);
     ws.onopen = () => {
-      this.send(this.#resume ? { ...this.#join, resume: this.#resume } : this.#join);
+      this.send({ ...this.#join, ...this.#resume && { resume: this.#resume }, ...this.#pass && { pass: this.#pass() } });
       this.#alive = setInterval(() => this.send({ type: 'alive' }), ALIVE_MS);
     };
     ws.onmessage = event => this.#take(event.data);

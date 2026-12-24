@@ -10,6 +10,9 @@ import { Room } from './room.js';
 
 const MARK = 'BACKSEAT-ADD:1:';
 const ABC = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+// As crates/protocol's `service`: rooms that only the apps use, which a server knows by these.
+const HANDOVER = 'handover-';
+const DEVICES = 'devices-';
 const NAME = 'phone';
 /** The person at the PC may take that long to say yes; then no piece comes for so long. */
 const ANSWER_MS = 130_000;
@@ -28,7 +31,7 @@ async function hkdf(salt, secret, info) {
 const code = bytes => Array.from(bytes.slice(0, 12), b => ABC[b & 31]).join('');
 
 /** The room where the devices with this profile's key meet. */
-export const devicesRoom = async profile => code(await hkdf('backseat devices v1', utf8.encode(profile.key), 'room'));
+export const devicesRoom = async profile => DEVICES + code(await hkdf('backseat devices v1', utf8.encode(profile.key), 'room'));
 
 const iv = n => {
   const bytes = new Uint8Array(12);
@@ -55,7 +58,7 @@ export class Taking {
     return taking;
   }
 
-  static async room({ key }) { return code(await hkdf('backseat handover v1', key, 'room')); }
+  static async room({ key }) { return HANDOVER + code(await hkdf('backseat handover v1', key, 'room')); }
 
   async #word(n, says) {
     const sealed = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv(n) }, this.#asks, utf8.encode(JSON.stringify(says)));
@@ -107,7 +110,8 @@ export async function signIn(invite, device, { progress = () => {}, iceServers =
       };
       const step = act => { steps = steps.then(act).catch(() => reject(new Error('broken'))); };
       within(THERE_MS, 'no-server');
-      room.addEventListener('error', () => reject(new Error('no-server')));
+      // Nobody waits there (a server for its owner's rooms), or too many came.
+      room.addEventListener('error', () => reject(new Error('refused')));
       room.addEventListener('welcome', ({ detail: { peers } }) => within(peers.length ? ANSWER_MS : THERE_MS, 'refused'), { once: true });
       // The PC leaves when we said it is all here, when its person said no, or when the code's
       // time is over.
