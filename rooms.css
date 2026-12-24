@@ -113,6 +113,11 @@ body.in #page { display: none; }
 .inside { display: flex; flex-direction: column; gap: 8px; padding: 0 16px calc(16px + env(safe-area-inset-bottom)); }
 .inside h2 { font-size: 18px; color: var(--bright); }
 .inside .line { min-height: 50px; }
+/* The swipe from the edge that goes back (swipe.js). */
+.swipe { position: fixed; z-index: 9; top: calc(50% - 22px); left: -48px; width: 44px; height: 44px; display: grid; place-items: center; border-radius: 50%; background: var(--select); color: var(--muted); opacity: 0; pointer-events: none; transform: translateX(var(--far, 0)); }
+.swipe:not(.drawn) { transition: transform .15s, opacity .15s; }
+.swipe.drawn { opacity: 1; }
+.swipe.enough { background: var(--accent); color: var(--on-accent); }
 .grip { margin: 0 -16px; padding: 8px 0 10px; touch-action: none; cursor: grab; }
 .grip::before { content: ''; display: block; width: 40px; height: 5px; margin: auto; border-radius: 3px; background: var(--strong); }
 .three { display: flex; gap: 8px; }
