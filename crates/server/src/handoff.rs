@@ -7,9 +7,8 @@
 //! with the owner's secret (STREAMER_TEMP_SECRET), which both have.
 
 use crate::{Outbox, Peer, Rooms, Server, TempKey};
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{Request, State};
+use axum::http::{header, StatusCode};
 use axum::routing::MethodRouter;
 use protocol::{PeerId, PeerInfo};
 use serde::{Deserialize, Serialize};
@@ -22,6 +21,8 @@ use std::time::Duration;
 const MAX_BODY: usize = 2 * 1024 * 1024;
 /// An older one is refused (both servers' clocks are the host's).
 const VALID_FOR: u64 = 60;
+/// How long a request's body may take.
+const READ_WITHIN: Duration = Duration::from_secs(5);
 const TRY_EVERY: Duration = Duration::from_millis(500);
 
 /// What tells one server from another at the same address.
@@ -29,11 +30,13 @@ pub(crate) struct Me {
     name: String,
     /// It gives its places away: it takes none.
     stopping: AtomicBool,
+    /// One request's body is read at a time.
+    one: tokio::sync::Semaphore,
 }
 
 impl Default for Me {
     fn default() -> Self {
-        Self { name: crate::new_token(0), stopping: AtomicBool::new(false) }
+        Self { name: crate::new_token(0), stopping: AtomicBool::new(false), one: tokio::sync::Semaphore::new(1) }
     }
 }
 
@@ -41,8 +44,6 @@ impl Default for Me {
 struct Places {
     /// `Me::name` of the server that gives them.
     from: String,
-    /// Unix seconds.
-    at: u64,
     titles: HashMap<String, String>,
     places: Vec<Place>,
 }
@@ -57,14 +58,27 @@ struct Place {
 }
 
 pub(crate) fn route() -> MethodRouter<Arc<Server>> {
-    axum::routing::post(take).layer(DefaultBodyLimit::max(MAX_BODY))
+    axum::routing::post(take)
 }
 
-async fn take(State(server): State<Arc<Server>>, headers: HeaderMap, body: Bytes) -> (StatusCode, &'static str) {
+async fn take(State(server): State<Arc<Server>>, request: Request) -> (StatusCode, &'static str) {
     let Some(key) = &server.temp else { return (StatusCode::NOT_FOUND, "no secret here") };
-    let signed = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).is_some_and(|mac| key.signed(&body, mac));
-    let places = signed.then(|| serde_json::from_slice::<Places>(&body).ok()).flatten();
-    let Some(places) = places.filter(|p| protocol::temp::now().abs_diff(p.at) <= VALID_FOR) else { return (StatusCode::FORBIDDEN, "not ours") };
+    const NOT_OURS: (StatusCode, &str) = (StatusCode::FORBIDDEN, "not ours");
+    // Known by its header, before anything of the body is read: a stranger makes this server hold
+    // nothing, and cannot take the one turn either.
+    let auth = request.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+    let mut parts = auth.split(' ');
+    let (Some(at), Some(head), Some(whole)) = (parts.next(), parts.next(), parts.next()) else { return NOT_OURS };
+    let fresh = at.parse::<u64>().is_ok_and(|t| protocol::temp::now().abs_diff(t) <= VALID_FOR);
+    if !fresh || !key.signed(&[at.as_bytes()], head) {
+        return NOT_OURS;
+    }
+    let Ok(_one) = server.me.one.try_acquire() else { return (StatusCode::SERVICE_UNAVAILABLE, "busy") };
+    let Ok(Ok(body)) = tokio::time::timeout(READ_WITHIN, axum::body::to_bytes(request.into_body(), MAX_BODY)).await else { return (StatusCode::BAD_REQUEST, "no places") };
+    if !key.signed(&[at.as_bytes(), b":", &body], whole) {
+        return NOT_OURS;
+    }
+    let Ok(places) = serde_json::from_slice::<Places>(&body) else { return (StatusCode::BAD_REQUEST, "no places") };
     // The address still leads to the server that is stopping: it asks again.
     if places.from == server.me.name || server.me.stopping.load(Ordering::SeqCst) {
         return (StatusCode::CONFLICT, "stopping");
@@ -77,7 +91,7 @@ async fn take(State(server): State<Arc<Server>>, headers: HeaderMap, body: Bytes
 impl Rooms {
     fn places(&self, from: &str) -> Places {
         let place = |p: &Peer| Place { info: p.info.clone(), room: p.room.clone(), token: p.token.clone(), watching: p.watching.clone(), relay_told: p.relay_told };
-        Places { from: from.into(), at: protocol::temp::now(), titles: self.titles.clone(), places: self.peers.values().map(place).collect() }
+        Places { from: from.into(), titles: self.titles.clone(), places: self.peers.values().map(place).collect() }
     }
 }
 
@@ -144,8 +158,10 @@ impl Server {
 
 fn give(url: &str, key: &TempKey, places: &Places) -> Result<(), String> {
     let body = serde_json::to_vec(places).map_err(|e| e.to_string())?;
+    let at = protocol::temp::now().to_string();
+    let auth = format!("{at} {} {}", key.sign(&[at.as_bytes()]), key.sign(&[at.as_bytes(), b":", &body]));
     let config = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(5))).max_redirects(0).http_status_as_error(false).build();
-    let r = ureq::Agent::from(config).post(url).header("Authorization", key.sign(&body)).header("Content-Type", "application/json").send(&body[..]);
+    let r = ureq::Agent::from(config).post(url).header("Authorization", auth).header("Content-Type", "application/json").send(&body[..]);
     match r {
         Ok(r) if r.status().as_u16() == 200 => Ok(()),
         Ok(r) => Err(format!("answered {}", r.status())),

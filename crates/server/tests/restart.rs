@@ -221,6 +221,41 @@ async fn places_are_taken_only_from_ones_own_server() {
     assert!(back.peers.is_empty());
 }
 
+/// The answer to a request that names a 2 MB body and sends none of it; "": none within 2 s. The
+/// connection, for as long as the request is to last.
+async fn ask_without_a_body(port: u16, auth: &str) -> (String, TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    s.write_all(format!("POST /handoff HTTP/1.1\r\nHost: x\r\nAuthorization: {auth}\r\nContent-Length: 2000000\r\n\r\n").as_bytes()).await.unwrap();
+    let mut b = [0; 12];
+    let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut b)).await.map_or(0, |n| n.unwrap());
+    (String::from_utf8_lossy(&b[..n]).into_owned(), s)
+}
+
+/// A stranger is refused before the body, and even our own servers' bodies are read one at a time.
+#[tokio::test]
+async fn bodies_are_not_held_for_strangers() {
+    use hmac::Mac;
+    let server = Process::start(None, SECRET).await;
+    let at = protocol::temp::now();
+    let sign = |at: u64| {
+        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
+        m.update(format!("backseat-handoff-v1:{at}").as_bytes());
+        m.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    let ours = format!("{at} {} 00", sign(at));
+    for stranger in ["00".to_string(), format!("{at} 00 00"), format!("{} {} 00", at - 100, sign(at - 100))] {
+        assert_eq!(ask_without_a_body(server.1, &stranger).await.0, "HTTP/1.1 403", "{stranger}");
+    }
+    let (said, first) = ask_without_a_body(server.1, &ours).await;
+    assert_eq!(said, "", "it waits for the body");
+    assert_eq!(ask_without_a_body(server.1, &ours).await.0, "HTTP/1.1 503");
+    // The turn is free again once the first one is gone.
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(ask_without_a_body(server.1, &ours).await.0, "");
+}
+
 /// With nobody to hand over to, it ends at once.
 #[tokio::test]
 async fn a_server_with_no_address_stops_at_once() {

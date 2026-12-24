@@ -34,20 +34,20 @@ impl TempKey {
         u64::from_be_bytes(out[..8].try_into().unwrap()) >> (64 - temp::MAC_BITS)
     }
 
-    fn handoff_mac(&self, body: &[u8]) -> Hmac<Sha256> {
+    fn handoff_mac(&self, parts: &[&[u8]]) -> Hmac<Sha256> {
         let mut m = Hmac::<Sha256>::new_from_slice(&self.0).expect("any key length");
         m.update(b"backseat-handoff-v1:");
-        m.update(body);
+        parts.iter().for_each(|p| m.update(p));
         m
     }
 
     /// Signs what one server gives the next (`handoff`), in hex.
-    pub(crate) fn sign(&self, body: &[u8]) -> String {
-        self.handoff_mac(body).finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
+    pub(crate) fn sign(&self, parts: &[&[u8]]) -> String {
+        self.handoff_mac(parts).finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    pub(crate) fn signed(&self, body: &[u8], mac: &str) -> bool {
-        crate::push::unhex(mac).is_some_and(|m| self.handoff_mac(body).verify_slice(&m).is_ok())
+    pub(crate) fn signed(&self, parts: &[&[u8]], mac: &str) -> bool {
+        crate::push::unhex(mac).is_some_and(|m| self.handoff_mac(parts).verify_slice(&m).is_ok())
     }
 
     /// A new room's code that ends at `ends` (unix seconds).
