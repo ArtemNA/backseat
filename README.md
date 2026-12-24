@@ -266,7 +266,7 @@ With Cloudflare the server can also watch the month's traffic:
 | `STREAMER_TURN_WARN_PCT` | from here people are warned; 0: never | `80` |
 | `STREAMER_TURN_LIMIT_PCT` | from here only the two below go through; 0: never | `90` |
 | `STREAMER_TURN_LIMITED_ALLOW`, `STREAMER_TURN_LIMITED_FILE_MB` | like the two above | `chat,voice`, `0` |
-| `STREAMER_TURN_OFF_PCT` | from here the relay is off until the count starts over; 0: never | `98` |
+| `STREAMER_TURN_OFF_PCT` | from here the relay is off until the count starts over; 0: never | `95` |
 
 At `STREAMER_TURN_OFF_PCT` the server stops giving out logins and the apps leave the relay by
 themselves; nothing has to be turned off at Cloudflare (the server also takes its logins back
@@ -282,6 +282,9 @@ has no limit and is always on.
 
 The apps keep to these rules; the server cannot see what goes through the relay. The count comes
 from Cloudflare and may lag, which is why the relay goes off a little before 100.
+
+At its start the server tries the TURN key and reads the count once. The log says `the TURN key
+works` and `the traffic count works`, or names the variables to check, never their values.
 
 ### On your own computer or server
 
