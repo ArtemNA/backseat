@@ -13,6 +13,7 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 **A viewer whose device shows no H.265 or AV1 gets another format it does show**, without a change for the others.
 
 - When Backseat starts with Windows, it now opens its window instead of going straight to the tray. To keep it in the tray, turn off "Open the window at that start" in Settings, under "Start Backseat with Windows".
+- For those who run a server: an update of it can keep everyone's voice and streams going (`STREAMER_HANDOFF_URL`, see the README).
 
 ## 0.6.0-beta.1
 
