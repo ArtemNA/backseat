@@ -1793,8 +1793,9 @@ fn main() {
         core.close_to_tray.store(false, Ordering::SeqCst);
     }
     autostart::sync();
-    // Started with Windows: the window stays hidden; the tray (or a later start) shows it.
-    let hidden = autostart::started_by_windows();
+    // Started with Windows and asked to stay in the tray: the window is hidden; the tray (or a
+    // later start) shows it.
+    let hidden = autostart::started_by_windows() && !autostart::opens_window();
     gpui_kit::application().with_assets(AppAssets).run(move |cx: &mut App| {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);

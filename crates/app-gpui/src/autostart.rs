@@ -1,10 +1,11 @@
-//! Start with Windows: a value under HKCU\...\Run that starts the app hidden in the tray. On by
-//! default; the setting "autostart" false turns it off. Only the installed app (backseat.exe)
+//! Start with Windows: a value under HKCU\...\Run that starts the app. On by default; the
+//! setting "autostart" false turns it off. Such a start opens the window, or stays hidden in the
+//! tray with the setting "autostart_window" false. Only the installed app (backseat.exe)
 //! writes it: dev builds and test runs never touch the registry, they log what they would do.
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE: &str = "Backseat";
-/// The argument the Run value passes: start hidden in the tray.
+/// The argument the Run value passes: this start is Windows', not the user's.
 pub const ARG: &str = "--autostart";
 
 /// This start came from Windows' autostart.
@@ -15,6 +16,15 @@ pub fn started_by_windows() -> bool {
 /// Whether the setting is on (the default).
 pub fn wanted() -> bool {
     crate::settings().get("autostart").and_then(|v| v.as_bool()) != Some(false)
+}
+
+/// Whether a start with Windows opens the window (the default) or stays in the tray.
+pub fn opens_window() -> bool {
+    window_setting(&crate::settings())
+}
+
+fn window_setting(settings: &serde_json::Map<String, serde_json::Value>) -> bool {
+    settings.get("autostart_window").and_then(|v| v.as_bool()) != Some(false)
 }
 
 /// The Run value's command for `exe`.
@@ -91,5 +101,14 @@ mod tests {
     fn command_quotes_the_path() {
         let c = super::command(std::path::Path::new(r"C:\Program Files\Backseat\backseat.exe"));
         assert_eq!(c, r#""C:\Program Files\Backseat\backseat.exe" --autostart"#);
+    }
+
+    #[test]
+    fn the_window_opens_unless_turned_off() {
+        let with = |key: &str, on: bool| super::window_setting(&serde_json::Map::from_iter([(key.to_string(), on.into())]));
+        // Settings from before this choice have no value: the window opens for them too.
+        assert!(with("autostart", true));
+        assert!(with("autostart_window", true));
+        assert!(!with("autostart_window", false));
     }
 }
