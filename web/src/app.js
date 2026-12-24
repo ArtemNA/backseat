@@ -248,7 +248,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   /** What comes of the watched stream: counted by `flow`, now `flowing`, and shown in the open panel (`openQuality`). */
   let flow = null, flowing = null, numbers = null;
   let streamLog = null, shownFrames = 0, firstOf = 0, rung = 0, dark = 0, before = { decoded: 0, shown: 0, at: 0 };
-  const countFrames = () => video.requestVideoFrameCallback?.(() => { if (shownFrames++ === firstOf) streamLog?.say('first picture'); countFrames(); });
+  const countFrames = () => video.requestVideoFrameCallback?.(() => { if (shownFrames++ === firstOf) { streamLog?.say('first picture'); update(); } countFrames(); });
   countFrames();
   for (const type of ['loadedmetadata', 'playing', 'pause', 'waiting', 'stalled', 'suspend', 'emptied', 'resize', 'error']) video.addEventListener(type, () => streamLog?.say(`video: ${type}`));
   let seen = [];
@@ -781,7 +781,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   const over = h('div', { class: 'over' }, lastSaid, quick);
   over.update = () => { lastSaid.update(); quick.update(); };
   const shown = [
-    part('div', { class: 'waiting' }, () => !app.watching ? null : app.watching.place.state === 'lost' ? text.lost : !watched().now && text.waiting, said => said && [h('span', { class: 'spin' }), h('p', {}, said)]),
+    part('div', { class: 'waiting' }, () => !app.watching ? null : app.watching.place.state === 'lost' ? text.lost : !watched().now && shownFrames <= firstOf && text.waiting, said => said && [h('span', { class: 'spin' }), h('p', {}, said)]),
     part('div', { class: 'controls up' }, () => pc && mode() === 'room' ? null : ({ mode: mode(), writing, controls, now: watched()?.now, by: streamer()?.name, sound: streamSound, relayed: app.watching ? app.watching.place.links.limits(watched().streamer) !== null : false, most: smallNow() && Number(wanted(settings, false, smallNow()).split(' ')[1]) }), now => now && (({ mode, now, by, sound, relayed, most }) => writing ? [] : mode === 'mini' ? [muteButton(sound), h('span', { class: 'space' }), iconButton('close', text.stopWatching, () => app.unwatch(), 'dark')] : controls && [
       mode === 'full' ? iconButton('small', text.notFull, () => setFull(false), 'dark') : iconButton('min', text.minimise, back, 'dark'),
       h('strong', { class: 'live' }, by), h('span', { class: 'space' }), h('button', { type: 'button', class: 'pill', title: text.quality, onclick: () => openQuality() }, relayed && icon('server', 16), now ? `${now.height}p \u00b7 ${most ? text.upTo(most / 1000) : text.fps(now.fps)}` : text.quality),
