@@ -28,11 +28,11 @@ pub struct PageFile {
 /// What came of asking for a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Asked {
-    /// This member, as this transfer.
-    Of(PeerId, u64),
+    /// This member, as this transfer; false: another device of ours, which may have fetched it.
+    Of(PeerId, u64, bool),
     /// Nobody: it is too big for the relay the pair is on, and waits for a direct connection.
     NeedsDirect,
-    /// No device of its owner's is here, but for those that do not have it.
+    /// No device of its owner's or of ours is here, but for those that do not have it.
     Nobody,
 }
 
@@ -72,8 +72,9 @@ impl Engine {
         }
     }
 
-    /// Sends a message with files the page keeps (their ids: in the message, in this order).
-    pub fn share_page_files(&self, conv: &str, text: &str, reply_to: Option<String>, files: Vec<PageFile>) -> Result<Message, SendError> {
+    /// Sends a message, with files the page keeps (their ids: in the message, in this order).
+    /// `later`: also with nobody here to take it, they fetch it once they are.
+    pub fn share_page_files(&self, conv: &str, text: &str, reply_to: Option<String>, files: Vec<PageFile>, later: bool) -> Result<Message, SendError> {
         if files.len() > MAX_FILES {
             return Err(SendError::TooBig);
         }
@@ -81,24 +82,26 @@ impl Engine {
             .into_iter()
             .map(|f| FileRef { file_id: random_hex(16), sha256: f.sha256, mime: mime_of(&f.name).into(), name: f.name.chars().take(200).collect(), size: f.size, owner: self.my_key().into(), thumb: None })
             .collect();
-        self.send_full(conv, text, reply_to, vec![], refs)
+        self.send_full(conv, text, reply_to, vec![], refs, later)
     }
 
-    /// Asks a file's owner for it from byte `offset`: of one of their
-    /// devices here, but for those in `without` (they do not have it).
+    /// Asks for a file from byte `offset`: another device of ours, which may have it already, else
+    /// its owner's; but for those in `without` (they do not have it).
     pub fn ask_page_file(&self, file_id: &str, offset: u64, rate: u64, without: &[PeerId]) -> Result<Asked, String> {
         if self.read(|s| s.file_clash(file_id))? {
             return Err(CLASH.into());
         }
         let owner = self.file_owner(file_id).ok_or("no such file")?;
-        let size = self.read(|s| s.file_message(file_id))?.and_then(|m| m.files.iter().find(|f| f.file_id == file_id).map(|f| f.size)).unwrap_or(0);
-        let there: Vec<PeerId> = self.proven().into_iter().filter(|(p, k, _)| *k == owner && !without.contains(p)).map(|(p, ..)| p).collect();
-        let Some(&peer) = there.iter().find(|p| self.max_file(**p).is_none_or(|m| size <= m)) else {
+        let Some(m) = self.read(|s| s.file_message(file_id))? else { return Ok(Asked::Nobody) };
+        let size = m.files.iter().find(|f| f.file_id == file_id).map_or(0, |f| f.size);
+        let mut there: Vec<(bool, PeerId)> = self.proven().into_iter().filter(|(p, k, _)| (*k == owner && self.allowed_conv(&m.conv, k) || k == self.my_key()) && !without.contains(p)).map(|(p, k, _)| (k != self.my_key(), p)).collect();
+        there.sort_unstable();
+        let Some(&(others, peer)) = there.iter().find(|(_, p)| self.max_file(*p).is_none_or(|m| size <= m)) else {
             return Ok(if there.is_empty() { Asked::Nobody } else { Asked::NeedsDirect });
         };
         let xfer = new_xfer();
         self.send_frame(peer, &frame_fget(file_id, xfer, offset, rate));
-        Ok(Asked::Of(peer, xfer))
+        Ok(Asked::Of(peer, xfer, others || owner == self.my_key()))
     }
 
     /// Our limit for a transfer to us changed (bytes a second, 0: none).

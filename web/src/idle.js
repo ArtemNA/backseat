@@ -1,0 +1,58 @@
+// Who stepped away in a room (crates/media/src/session.rs, `set_idle`), and whether this person
+// did (crates/backseat-core/src/idle.rs).
+
+const KIND = 'i/idle';
+/** With nothing touched for so long the person is away; watching, one sits still for longer. The app's. */
+const AFTER_MS = 10 * 60_000, AFTER_WATCHING_MS = 30 * 60_000;
+const MAX_S = 30 * 24 * 3600;
+
+/**
+ * Since when the person is away (ms), null while here. A page behind another app or a locked
+ * screen is away at once, as a locked PC; in voice they are here.
+ */
+export function awaySince({ hiddenAt, touchedAt, speaking, watching, now }) {
+  if (speaking) return null;
+  if (hiddenAt !== null) return hiddenAt;
+  return now - touchedAt >= (watching ? AFTER_WATCHING_MS : AFTER_MS) ? touchedAt : null;
+}
+
+/** One room's. `change`: a member left or came back. */
+export class Idle extends EventTarget {
+  #room; #since = null;
+
+  /** Members who are away: id to since when (ms). */
+  members = new Map();
+
+  constructor(room) {
+    super();
+    this.#room = room;
+    room.addEventListener('signal', ({ detail: { from, kind, payload } }) => { if (kind === KIND) this.#take(from, payload); });
+    room.addEventListener('left', e => { if (this.members.delete(e.detail)) this.#changed(); });
+    // They hear nothing when we are here: so it is for who just came.
+    room.addEventListener('peer', e => { if (this.#since !== null) this.#tell(e.detail.id); });
+    room.addEventListener('welcome', () => {
+      for (const id of this.members.keys()) if (!room.peers.has(id)) this.members.delete(id);
+      if (this.#since !== null) this.#tellAll();
+    });
+  }
+
+  /** This person is away since then (ms); null: here, or it is not to be shown. */
+  set(since) {
+    if ((since === null) === (this.#since === null)) return;
+    this.#since = since;
+    this.#tellAll();
+  }
+
+  #tellAll() { for (const id of this.#room.peers.keys()) this.#tell(id); }
+
+  #tell(id) { this.#room.signal(id, KIND, this.#since === null ? '' : String(Math.max(0, Math.floor((Date.now() - this.#since) / 1000)))); }
+
+  #take(id, said) {
+    const was = this.members.has(id);
+    if (/^\d+$/.test(said)) this.members.set(id, Date.now() - Math.min(Number(said), MAX_S) * 1000);
+    else this.members.delete(id);
+    if (was !== this.members.has(id)) this.#changed();
+  }
+
+  #changed() { this.dispatchEvent(new Event('change')); }
+}

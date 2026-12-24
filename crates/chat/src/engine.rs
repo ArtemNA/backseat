@@ -131,6 +131,8 @@ enum Write {
     Add(Message, bool),
     /// An ack from the member whose key is the second.
     Ack(String, String),
+    /// The member whose key is the third has all we have of a chat on a day.
+    AckDay(String, i64, String),
     /// The ML-DSA key kept for the member with the Ed25519 key (`ChatStore::pin_pq`; empty:
     /// seen with a 0.5 link, no layer).
     Pin(String, Vec<u8>),
@@ -532,12 +534,17 @@ impl Engine {
                 Write::Ack(id, key) => {
                     let count = self.write(|s| {
                         let mine = s.get(std::slice::from_ref(&id)).ok().and_then(|v| v.into_iter().next()).is_some_and(|m| m.author == self.my_key && self.allowed(&m.conv, &key));
-                        (mine && s.ack(&id, &key).is_ok()).then(|| s.acks(&id).unwrap_or(0))
+                        (mine && s.ack(&id, &key).is_ok()).then_some(())
                     });
-                    if let Some(count) = count {
-                        events.push(Event::Delivered { id, count });
+                    if count.is_some() {
+                        events.push(Event::Delivered { count: self.delivered(&id), id });
                     }
                 }
+                Write::AckDay(conv, day, key) => match self.write(|s| s.ack_day(&conv, day, &self.my_key, &key)) {
+                    Ok(Some(id)) => events.push(Event::Delivered { count: self.delivered(&id), id }),
+                    Ok(None) => {}
+                    Err(e) => eprintln!("chat: cannot keep what came to a member: {e}"),
+                },
                 Write::NameKey(name, key) => {
                     if let Err(e) = self.write(|s| s.add_name_key(&self.room, &name, &key)) {
                         eprintln!("chat: cannot keep a name's key: {e}");
@@ -601,6 +608,19 @@ impl Engine {
         devices.into_iter().for_each(|p| self.send_frame(p, &text));
     }
 
+    /// Something of ours came to chat `conv` here from another device of ours: the others here,
+    /// who may have no link with it, fetch it from us.
+    pub fn pass_on(&self, conv: &str) {
+        let now = (self.now)();
+        let to: Vec<PeerId> = self.peers().into_iter().filter(|(p, key, _)| self.allowed(conv, key) && self.chat_goes(*p)).map(|(p, ..)| p).collect();
+        if to.is_empty() || self.no_sync {
+            return;
+        }
+        let days = self.read(|s| s.days(conv, now.div_euclid(DAY_MS) - KEEP_DAYS)).unwrap_or_default();
+        let text = frame(&Frame::Have { conv: conv.into(), days, reply: false });
+        to.into_iter().for_each(|p| self.send_frame(p, &text));
+    }
+
     /// Everyone who proved who they are, our other devices too: (peer, key, name).
     pub fn proven(&self) -> Vec<(PeerId, String, String)> {
         let i = self.inner.lock().unwrap();
@@ -636,7 +656,18 @@ impl Engine {
 
     /// How many others have our message `id`.
     pub fn delivered(&self, id: &str) -> usize {
-        self.read(|s| s.acks(id)).unwrap_or(0)
+        self.read(|s| Ok::<_, String>(s.acks(id)?.saturating_sub(s.acked_by(id, &self.my_key)? as usize))).unwrap_or(0)
+    }
+
+    /// Whether another device of ours has our message `id`: it gives it to whoever it meets.
+    pub fn on_our_device(&self, id: &str) -> bool {
+        self.read(|s| s.acked_by(id, &self.my_key)).unwrap_or(false)
+    }
+
+    /// Everyone who wrote what is kept here, as they are shown (`person_name`): (key, name).
+    pub fn authors(&self) -> Vec<(String, String)> {
+        let all = self.read(|s| s.authors()).unwrap_or_default();
+        all.into_iter().map(|(key, name)| { let shown = self.person_name(&name, &key); (key, shown) }).collect()
     }
 
     /// Removes messages older than 30 days (at the start and once a day from `tick`).
@@ -937,11 +968,12 @@ impl Engine {
 
     /// `send` with link previews (`Embed`, made by the caller).
     pub fn send_with(&self, conv: &str, text: &str, reply_to: Option<String>, embeds: Vec<crate::model::Embed>) -> Result<Message, SendError> {
-        self.send_full(conv, text, reply_to, embeds, vec![])
+        self.send_full(conv, text, reply_to, embeds, vec![], false)
     }
 
-    /// `send_with` and file references (`share` makes them).
-    pub(crate) fn send_full(&self, conv: &str, text: &str, reply_to: Option<String>, embeds: Vec<crate::model::Embed>, files: Vec<crate::model::FileRef>) -> Result<Message, SendError> {
+    /// `send_with` and file references (`share` makes them). `later`: also with nobody here to
+    /// take it, they fetch it once they are.
+    pub(crate) fn send_full(&self, conv: &str, text: &str, reply_to: Option<String>, embeds: Vec<crate::model::Embed>, files: Vec<crate::model::FileRef>, later: bool) -> Result<Message, SendError> {
         if text.trim().is_empty() && files.is_empty() {
             return Err(SendError::Empty);
         }
@@ -975,7 +1007,7 @@ impl Engine {
         // after that: one let in meanwhile either is among them or its catch-up (`haves`,
         // read after it was let in) already has it.
         // Nobody here: for the phones of who is away, when they told where to notify them.
-        if nobody(&self.inner.lock().unwrap()) && !self.push_reaches(conv) {
+        if !later && nobody(&self.inner.lock().unwrap()) && !self.push_reaches(conv) {
             return Err(SendError::NobodyOnline);
         }
         self.write(|s| s.add(&msg)).map_err(SendError::Store)?;
@@ -1216,16 +1248,16 @@ impl Engine {
                     eprintln!("chat: a message from {peer} refused: not the name it proved");
                     return;
                 }
-                if live {
+                // One of theirs caught up on too: it waited for us there.
+                if live || (m.author == key && m.ts > now - DAY_MS) {
                     out.push((peer, frame(&Frame::Ack { id: m.id.clone() })));
                 }
                 // Kept (and told) in `apply`, out of the lock. Two members' copies of one
                 // message: the store keeps one (INSERT OR IGNORE), told once.
                 writes.push(Write::Add(m, live));
             }
-            // Our own other device is not one more it came to.
-            Frame::Ack { id } if key != self.my_key => writes.push(Write::Ack(id, key)),
-            Frame::Ack { .. } => {}
+            // (Our own other device is not one more it came to: `delivered`.)
+            Frame::Ack { id } => writes.push(Write::Ack(id, key)),
             Frame::Have { conv, days, reply } => {
                 if self.no_sync || !self.allowed(&conv, &key) {
                     return;
@@ -1236,6 +1268,8 @@ impl Engine {
                 for d in &theirs {
                     if mine.get(&d.day) != Some(*d) {
                         out.push((peer, frame(&Frame::Want { conv: conv.clone(), day: d.day })));
+                    } else {
+                        writes.push(Write::AckDay(conv.clone(), d.day, key.clone()));
                     }
                 }
                 // They may lack something of ours: they fetch it on our "have".
@@ -1414,6 +1448,26 @@ pub(crate) mod tests {
         pc.tell_devices(&dm);
         n.pump();
         assert!(n.texts(3, &dm).contains(&"to the pc".into()));
+        // Written on the phone with only the PC there: Bob has it from the PC, and both know.
+        let later = phone.share_page_files(&room_conv("r"), "by way of the pc", None, vec![], true).unwrap();
+        n.pump();
+        assert_eq!((phone.delivered(&later.id), phone.on_our_device(&later.id)), (0, true));
+        assert!(!n.texts(2, &room_conv("r")).contains(&"by way of the pc".into()));
+        pc.pass_on(&room_conv("r"));
+        n.pump();
+        assert!(n.texts(2, &room_conv("r")).contains(&"by way of the pc".into()));
+        // And with nobody at all: it waits for whoever comes.
+        n.unlink(1, 3);
+        let alone = phone.share_page_files(&room_conv("r"), "to nobody", None, vec![], true).unwrap();
+        assert_eq!((phone.delivered(&alone.id), phone.on_our_device(&alone.id)), (0, false));
+        n.link(2, 3);
+        assert!(n.texts(2, &room_conv("r")).contains(&"to nobody".into()));
+        assert_eq!(phone.delivered(&alone.id), 1);
+        n.clock.fetch_add(RESYNC_MS, Ordering::SeqCst);
+        bob.tick();
+        n.pump();
+        assert_eq!(phone.delivered(&later.id), 1, "he had it from the pc");
+        assert_eq!(phone.authors().into_iter().map(|(_, name)| name).collect::<HashSet<_>>(), HashSet::from(["Ann".into(), "Bob".into(), "Eve".into()]));
         // Bob is told nothing of what the devices tell each other.
         assert!(busy(&n, 2).is_empty());
         assert!(n.texts(2, &room_conv("other")).is_empty());

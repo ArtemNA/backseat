@@ -762,7 +762,7 @@ impl Shell {
                 .mx_2()
                 .px_2()
                 .rounded_md()
-                .when(p.away && !me, |d| d.opacity(0.55))
+                .when((p.away || p.connecting) && !me, |d| d.opacity(0.55))
                 .when(!me, |d| d.cursor_pointer().hover(|s| s.bg(rgb(color::hover()))))
                 .child(crate::with_moon(avatar(&p.name), p.idle, color::side()))
                 .when_some(p.idle, |d, secs| d.tooltip(crate::tip::tip(crate::idle_text(secs))))
@@ -774,6 +774,7 @@ impl Shell {
                         .flex_col()
                         .child(div().truncate().text_color(rgb(if me { color::bright() } else { color::text() })).child(if me { format!("{} ({})", p.name, t("room.you")) } else { p.name.clone() }))
                         .when(p.away && !me, |d| d.child(div().id(SharedString::from(format!("away-{id}"))).truncate().text_xs().text_color(rgb(color::muted())).child(t(if p.direct { "room.in_direct" } else { "room.away" }))))
+                        .when(p.connecting && !p.away, |d| d.child(div().id(SharedString::from(format!("connecting-{id}"))).truncate().text_xs().text_color(rgb(color::muted())).child(t("room.connecting"))))
                         // The game they play (they share it here), as Discord's "Playing".
                         .when_some(p.game.clone().filter(|_| !p.away || me), |d, g| d.child(div().id(SharedString::from(format!("playing-{id}"))).truncate().text_xs().text_color(rgb(color::muted())).child(crate::i18n::tf("room.playing", &[("game", &g)])))),
                 )

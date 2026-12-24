@@ -53,11 +53,11 @@ export class RoomChat extends EventTarget {
   get room() { return this.#chat.room(); }
   privateWith(key) { return this.#chat.private(key); }
 
-  /** Sends a message; its id. Throws 'nobody' (no one it is for is here), 'big' or 'empty'. */
-  send(conv, text, replyTo) { return this.#chat.send(conv, text, replyTo); }
+  /** Sends a message; its id. `later`: also with no one here to take it, they fetch it once they are. Throws 'nobody' (no one it is for is here), 'big' or 'empty'. */
+  send(conv, text, replyTo, later = false) { return this.#chat.send(conv, text, replyTo, later); }
 
   /** Sends a message with files, [{name, size, sha256}]; it, with their ids. Throws as `send`. */
-  share(conv, text, replyTo, files) { return JSON.parse(this.#chat.shareFiles(conv, text, replyTo, JSON.stringify(files))); }
+  share(conv, text, replyTo, files, later = false) { return JSON.parse(this.#chat.shareFiles(conv, text, replyTo, JSON.stringify(files), later)); }
 
   /** Done when this chat is over. */
   get signal() { return this.#stop.signal; }
@@ -88,6 +88,10 @@ export class RoomChat extends EventTarget {
   firstInVoice() { this.#chat.firstInVoice(); }
 
   delivered(id) { return this.#chat.delivered(id); }
+  /** Whether another device of this person has our message `id`: it gives it to whoever it meets. */
+  onOurDevice(id) { return this.#chat.onOurDevice(id); }
+  /** Everyone who wrote what is kept, as they are shown: key to name. */
+  authors() { return JSON.parse(this.#chat.authors()); }
   /** How the person with `key`, who calls themselves `name`, is shown. */
   personName(name, key) { return this.#chat.personName(name, key); }
 
@@ -109,6 +113,9 @@ export class RoomChat extends EventTarget {
 
   /** The person's other devices look whether they lack something of chat `conv`. */
   tellDevices(conv) { this.#chat.tellDevices(conv); }
+
+  /** Something of ours came to `conv` from another device of ours: the others here fetch it. */
+  passOn(conv) { this.#chat.passOn(conv); }
 
   /** This phone's subscription changed (`push.js`); null: no notifications any more. */
   setPush(mine) { this.#chat.setPush(mine ? JSON.stringify(mine) : undefined); }

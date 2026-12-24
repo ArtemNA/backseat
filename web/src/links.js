@@ -151,6 +151,12 @@ export class Links extends EventTarget {
     return pc?.localDescription && pc.remoteDescription ? binding(pc.localDescription.sdp, pc.remoteDescription.sdp) : null;
   }
 
+  /** Both descriptions of the link with `peer`: {ours, theirs}. */
+  descriptions(peer) {
+    const pc = this.#links.get(peer)?.pc;
+    return { ours: pc?.localDescription?.sdp, theirs: pc?.remoteDescription?.sdp };
+  }
+
   /** The stream formats both sides of the link with `peer` take; none of another shows here. */
   formats(peer) {
     const pc = this.#links.get(peer)?.pc;
