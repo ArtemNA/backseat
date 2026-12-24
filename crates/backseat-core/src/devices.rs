@@ -109,9 +109,13 @@ fn tell_busy(app: &Arc<App>) {
     let (since, by_hand) = {
         let (mut b, mut lost) = (BUSY.lock().unwrap(), LOST.lock().unwrap());
         let begins = now && b.is_none();
-        let back = lost.is_some();
+        let was = *lost;
         *b = begun(*b, now, &mut lost, chat::now_ms());
-        (*b, begins.then_some(!back))
+        // Something else is coming back still: it counts from then too.
+        if crate::come_back::starting(app) {
+            *lost = was;
+        }
+        (*b, begins.then_some(was.is_none()))
     };
     // Another device spoke up while this was coming back. (What it says from here on meets
     // `BUSY`, in `on_busy`.)
@@ -148,20 +152,17 @@ fn leave_here(app: Arc<App>) {
     // Off the caller's thread: voice and streams take a moment to stop.
     std::thread::spawn(move || {
         eprintln!("devices: voice or watching started on another device of ours; leaving them here");
-        // Something else may still be coming back (`come_back`): it gives way too, once it runs.
-        let ours = *BUSY.lock().unwrap();
-        coming_back(ours);
-        let more = crate::come_back::starting(&app);
         let watched = sessions(&app).into_iter().flat_map(|s| s.watching().iter().map(|w| w.streamer).collect::<Vec<_>>().into_iter().map(move |id| (s.clone(), id)));
         for (s, id) in watched {
             crate::come_back::unwatched(&app, id);
             s.unwatch(id);
         }
         crate::leave_voice(&app);
-        if !more {
-            coming_back(None);
+        {
+            let (mut b, mut lost) = (BUSY.lock().unwrap(), LOST.lock().unwrap());
+            // Something else may still be coming back (`come_back`), or just did: it gives way too.
+            *lost = b.take().filter(|_| crate::come_back::starting(&app) || busy(&app));
         }
-        *BUSY.lock().unwrap() = None;
         chats::set_busy(None, true);
         app.notify("other_device".into());
     });

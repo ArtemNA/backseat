@@ -63,6 +63,7 @@ pub struct Host {
     viewers: Mutex<HashMap<u64, Branch>>,
     /// In the stream's codec, and in others for viewers who do not take that (`viewer_codec`).
     layers: Mutex<HashMap<(Quality, Codec), Layer>>,
+    lives: Lives,
     /// The streamer's own small picture (`set_preview`), made on first use.
     preview: Mutex<Option<Preview>>,
     /// The capture failed for good (its window closed).
@@ -124,6 +125,50 @@ struct Layer {
     /// encoder while the pipeline plays hung the whole host within 60-135 s of churn
     /// (3 runs of 4), so a layer is only torn down with the pipeline.
     parked: Arc<AtomicBool>,
+    life: Arc<Life>,
+}
+
+/// Whether a layer works, for its own input and the others' (`layer_input`).
+#[derive(Default)]
+struct Life {
+    /// Its encoder failed: it makes no picture any more.
+    dead: AtomicBool,
+    parked: Arc<AtomicBool>,
+}
+
+/// Those of all layers. Its own lock, held for a moment only: streaming threads take it.
+type Lives = Arc<Mutex<Vec<std::sync::Weak<Life>>>>;
+
+/// Whether anyone gets a picture from a layer.
+fn any_lives(lives: &Lives) -> bool {
+    let lives = lives.lock().unwrap_or_else(|e| e.into_inner());
+    lives.iter().filter_map(|l| l.upgrade()).any(|l| !l.dead.load(Ordering::SeqCst) && !l.parked.load(Ordering::SeqCst))
+}
+
+/// The input of a layer's `bin`, into its element `first`. An error in there stays there: an
+/// encoder that failed (a graphics card with no room for one more) gave it back to the capture's
+/// tee, which stopped the capture, and with it every viewer's stream. That is right only when no other layer is
+/// watched: the streamer is told then.
+fn layer_input(bin: &gst::Bin, first: &str, life: Arc<Life>, all: Lives) -> Result<gst::GhostPad, String> {
+    let target = bin.by_name(first).and_then(|e| e.static_pad("sink")).ok_or("a layer with no input")?;
+    let name = bin.name();
+    all.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&life));
+    let pad = gst::GhostPad::builder(gst::PadDirection::Sink)
+        .name("sink")
+        .chain_function(move |pad, parent, buffer| match gst::ProxyPad::chain_default(pad, parent, buffer) {
+            Err(e @ (gst::FlowError::Error | gst::FlowError::NotNegotiated | gst::FlowError::NotSupported)) => {
+                if !life.dead.swap(true, Ordering::SeqCst) {
+                    eprintln!("host: {name} failed ({e:?})");
+                }
+                if any_lives(&all) { Ok(gst::FlowSuccess::Ok) } else { Err(e) }
+            }
+            r => r,
+        })
+        .with_target(&target)
+        .map_err(|e| e.to_string())?
+        .build();
+    bin.add_pad(&pad).map_err(|e| e.to_string())?;
+    Ok(pad)
 }
 
 /// Which layer feeds a viewer's video, and the one it is moving to.
@@ -1061,6 +1106,7 @@ impl Host {
             apart: AtomicBool::new(false),
             viewers: Mutex::default(),
             layers: Mutex::default(),
+            lives: Lives::default(),
             preview: Mutex::default(),
             lost,
         })
@@ -1381,8 +1427,10 @@ impl Host {
                 format!("{c}parse config-interval=-1 ! video/x-{c},alignment=au")
             },
         );
-        let bin = gst::parse::bin_from_description(&desc, true).map_err(|e| format!("layer {q}: {e}"))?;
+        let bin = gst::parse::bin_from_description(&desc, false).map_err(|e| format!("layer {q}: {e}"))?;
         bin.set_property("name", format!("layer-{}x{}-{}-{}-{c}", q.width, q.height, q.fps, q.kbit));
+        let life = Arc::new(Life::default());
+        layer_input(&bin, "lqueue", life.clone(), self.lives.clone())?;
         let tee = bin.by_name("ltee").unwrap();
         if q.fps < self.cfg().mode.fps {
             thin_frames(&bin.by_name("lqueue").unwrap(), q.fps);
@@ -1391,7 +1439,7 @@ impl Host {
         watch_layer(&tee, stats.clone());
         self.pipeline.add(&bin).map_err(|e| e.to_string())?;
         let feed = self.pipeline.by_name("srctee").unwrap().request_pad_simple("src_%u").unwrap();
-        let parked = Arc::new(AtomicBool::new(false));
+        let parked = life.parked.clone();
         let p = parked.clone();
         feed.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
             if p.load(Ordering::Relaxed) {
@@ -1427,7 +1475,7 @@ impl Host {
         if debug_timeline() {
             eprintln!("timeline {:>9.1} ms: layer {q} {c} started", since_start_ms());
         }
-        Ok(Layer { bin, tee, feed, stats, parked })
+        Ok(Layer { bin, tee, feed, stats, parked, life })
     }
 
     /// The tee of the layer at quality `q` in `codec`, started (or unparked) if nobody watched it.
@@ -1436,6 +1484,10 @@ impl Host {
     fn layer_tee(&self, q: Quality, codec: Codec) -> Result<gst::Element, String> {
         let mut layers = self.layers.lock().unwrap();
         if let Some(l) = layers.get(&(q, codec)) {
+            // Who watches another quality stays there.
+            if l.life.dead.load(Ordering::SeqCst) {
+                return Err(format!("the encoder for {q} failed"));
+            }
             if l.parked.swap(false, Ordering::SeqCst) && debug_timeline() {
                 eprintln!("timeline {:>9.1} ms: layer {q} unparked", since_start_ms());
             }
@@ -2447,6 +2499,31 @@ mod source_tests {
         assert_eq!(viewer_codec(H265, Some(&[Av1, H264]), all), Av1);
         assert_eq!(viewer_codec(Av1, Some(&[H265]), |c| c == Av1), Av1, "nothing fits");
         assert_eq!(viewer_codec(Av1, None, all), Av1, "not known");
+    }
+
+    /// One layer's encoder fails: the capture and the other layer go on. With no other one the
+    /// capture ends, and the streamer is told.
+    #[test]
+    fn a_failed_encoder_ends_its_own_layer_only() {
+        crate::init();
+        for other_watched in [true, false] {
+            let desc = "videotestsrc is-live=true ! video/x-raw,width=64,height=36,framerate=60/1 ! tee name=srctee allow-not-linked=true ! queue ! appsink name=other sync=false";
+            let p = gst::parse::launch(desc).unwrap().downcast::<gst::Pipeline>().unwrap();
+            let all = Lives::default();
+            let lives = [Arc::new(Life::default()), Arc::new(Life::default())];
+            lives[1].parked.store(!other_watched, Ordering::SeqCst);
+            all.lock().unwrap().push(Arc::downgrade(&lives[1]));
+            let bin = gst::parse::bin_from_description("queue name=lqueue max-size-buffers=1 leaky=downstream ! identity error-after=5 ! fakesink", false).unwrap();
+            let sink = layer_input(&bin, "lqueue", lives[0].clone(), all).unwrap();
+            p.add(&bin).unwrap();
+            p.by_name("srctee").unwrap().request_pad_simple("src_%u").unwrap().link(&sink).unwrap();
+            p.set_state(gst::State::Playing).unwrap();
+            let other = p.by_name("other").unwrap().downcast::<gst_app::AppSink>().unwrap();
+            let frames = (0..60).take_while(|_| other.try_pull_sample(gst::ClockTime::from_seconds(1)).is_some()).count();
+            p.set_state(gst::State::Null).unwrap();
+            assert!(lives[0].dead.load(Ordering::SeqCst));
+            assert_eq!(frames == 60, other_watched, "{frames} frames");
+        }
     }
 
     /// A running stream changes its window or monitor by building the new capture as a bin
