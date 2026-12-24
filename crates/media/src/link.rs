@@ -14,6 +14,7 @@
 //! - the answering side sets each transceiver from the offer to sendrecv before asking for
 //!   its sink pad (`sink_N` binds to m-line N), else webrtcbin refuses the pad.
 
+use crate::config::Codec;
 use gst::prelude::*;
 use gst_webrtc::{WebRTCRTPTransceiver, WebRTCRTPTransceiverDirection as Dir};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,6 +49,16 @@ pub fn video_pt(codec: &str) -> u32 {
         "av1" => AV1_PT as u32,
         _ => H264_PT as u32,
     }
+}
+
+/// The stream formats both descriptions of a connection name. A program names all three; a
+/// browser only those it shows (Safari on an iPhone 13: no AV1).
+fn video_codecs(ours: &str, theirs: &str) -> Vec<Codec> {
+    let names = |sdp: &str, c: Codec| {
+        let map = format!("a=rtpmap:{} {}/", video_pt(c.short()), c.rtp_name()).to_ascii_lowercase();
+        sdp.lines().any(|l| l.trim().to_ascii_lowercase().starts_with(&map))
+    };
+    [Codec::Av1, Codec::H265, Codec::H264].into_iter().filter(|c| names(ours, *c) && names(theirs, *c)).collect()
 }
 
 /// Which stream a received payload type belongs to.
@@ -446,6 +457,13 @@ impl Peer {
         self.now.lock().unwrap().as_ref().map(|(w, _)| w.clone())
     }
 
+    /// The stream formats agreed with the other side; None before both descriptions are there.
+    pub fn video_codecs(&self) -> Option<Vec<Codec>> {
+        let w = self.webrtc()?;
+        let sdp = |p: &str| w.property::<Option<gst_webrtc::WebRTCSessionDescription>>(p).and_then(|d| d.sdp().as_text().ok());
+        Some(video_codecs(&sdp("current-local-description")?, &sdp("current-remote-description")?))
+    }
+
     /// The other side proved who it is on the current connection (the chat's link proof); no
     /// media goes to it or is taken from it before (rounds 4 and 5 of the review, the user's
     /// call), where proofs are asked for (`ChatLinks::require_proof`).
@@ -740,6 +758,18 @@ mod tests {
         assert!(nothing_leaves(105_000, 104_990, 100_000, 90_000, 5000), "5 s in, nothing out");
         assert!(!nothing_leaves(105_000, 104_990, 100_000, 104_995, 5000), "it goes out");
         assert!(!nothing_leaves(105_000, 103_000, 100_000, 90_000, 5000), "nothing goes in now");
+    }
+
+    /// A browser without AV1 leaves it out of its description; its other payload types there
+    /// (RED under 101, a "100" that is something else) are not taken for a format.
+    #[test]
+    fn only_the_formats_both_sides_name() {
+        let app = "a=rtpmap:96 H264/90000\r\na=rtpmap:98 H265/90000\r\na=rtpmap:100 AV1/90000\r\n";
+        assert_eq!(video_codecs(app, app), vec![Codec::Av1, Codec::H265, Codec::H264]);
+        let iphone = "a=rtpmap:96 H264/90000\r\na=rtpmap:98 h265/90000\r\na=rtpmap:100 VP8/90000\r\na=rtpmap:101 red/90000\r\n";
+        assert_eq!(video_codecs(app, iphone), vec![Codec::H265, Codec::H264]);
+        assert_eq!(video_codecs(iphone, app), vec![Codec::H265, Codec::H264]);
+        assert_eq!(video_codecs(app, ""), vec![]);
     }
 
     /// The pairs of the one connection's video m-line (as webrtcbin offered it, 2026-12-11), and

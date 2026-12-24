@@ -3,7 +3,7 @@
 //! ceiling; viewers may ask for less and move between layers at keyframes.
 
 use crate::clock;
-use crate::config::{HostConfig, Quality, Source};
+use crate::config::{Codec, HostConfig, Quality, Source};
 use crate::platform;
 use crate::signal::Outbox;
 use gst::prelude::*;
@@ -61,7 +61,8 @@ pub struct Host {
     /// Viewer branches by viewer id. Held while a branch is built or torn down.
     /// Lock order: `viewers`, then `layers`. Streaming threads take neither.
     viewers: Mutex<HashMap<u64, Branch>>,
-    layers: Mutex<HashMap<Quality, Layer>>,
+    /// In the stream's codec, and in others for viewers who do not take that (`viewer_codec`).
+    layers: Mutex<HashMap<(Quality, Codec), Layer>>,
     /// The streamer's own small picture (`set_preview`), made on first use.
     preview: Mutex<Option<Preview>>,
     /// The capture failed for good (its window closed).
@@ -139,6 +140,7 @@ struct VideoLink {
 /// One row of the per-layer report.
 pub struct LayerReport {
     pub quality: Quality,
+    pub codec: Codec,
     /// Kept with an idle encoder because no viewer watches it.
     pub parked: bool,
     pub viewers: usize,
@@ -177,6 +179,8 @@ struct Branch {
     video: Arc<Mutex<VideoLink>>,
     /// Input of the branch's video queue, where a layer's tee pad links.
     video_in: gst::Pad,
+    /// What its video is encoded in, for as long as it watches (`viewer_codec`).
+    codec: Codec,
     /// The quality the viewer asked for; None: the host's own, whatever it becomes.
     want: Option<Quality>,
     /// Tee pads and the branch inputs they feed, linked only once the branch plays: a tee
@@ -1121,7 +1125,7 @@ impl Host {
         *self.cfg.lock().unwrap() = new;
         *self.ceiling.lock().unwrap() = ceiling;
         // Layers keep their quality; their picture takes the new source's shape.
-        for (q, l) in self.layers.lock().unwrap().iter() {
+        for ((q, _), l) in self.layers.lock().unwrap().iter() {
             if let Some(f) = l.bin.by_name("vsize") {
                 let w = self.layer_width(*q);
                 let caps = gst::Caps::builder("video/x-raw").features(["memory:D3D11Memory"]).field("format", "NV12").field("width", w as i32).field("height", q.height as i32).build();
@@ -1354,9 +1358,11 @@ impl Host {
         w
     }
 
-    /// Builds the encoder chain for one quality and starts it with the pipeline.
-    fn make_layer(&self, q: Quality) -> Result<Layer, String> {
-        let c = self.cfg().codec.short();
+    /// Builds the encoder chain for one quality and codec and starts it with the pipeline.
+    fn make_layer(&self, q: Quality, codec: Codec) -> Result<Layer, String> {
+        let c = codec.short();
+        let own = codec == self.cfg().codec;
+        let (encoder, kind) = if own { (self.encoder.clone(), self.kind) } else { platform::working_encoder(codec).ok_or_else(|| format!("no working hardware encoder for {c}"))? };
         // A leaky queue first: a slow encoder drops its own frames and never holds up the
         // capture or the other layers.
         let rate = if q.fps < self.cfg().mode.fps { format!("videorate drop-only=true max-rate={} ! ", q.fps) } else { String::new() };
@@ -1367,21 +1373,21 @@ impl Host {
              tee name=ltee allow-not-linked=true",
             w = self.layer_width(q),
             h = q.height,
-            enc = self.encoder,
-            props = platform::encoder_properties(self.kind, self.cfg().codec, q.kbit, q.fps, q.fps * self.cfg().keyframe_secs),
-            parse = if self.cfg().codec == crate::config::Codec::Av1 {
+            enc = encoder,
+            props = platform::encoder_properties(kind, codec, q.kbit, q.fps, q.fps * self.cfg().keyframe_secs),
+            parse = if codec == Codec::Av1 {
                 "av1parse ! video/x-av1,stream-format=obu-stream,alignment=tu".to_string()
             } else {
                 format!("{c}parse config-interval=-1 ! video/x-{c},alignment=au")
             },
         );
         let bin = gst::parse::bin_from_description(&desc, true).map_err(|e| format!("layer {q}: {e}"))?;
-        bin.set_property("name", format!("layer-{}x{}-{}-{}", q.width, q.height, q.fps, q.kbit));
+        bin.set_property("name", format!("layer-{}x{}-{}-{}-{c}", q.width, q.height, q.fps, q.kbit));
         let tee = bin.by_name("ltee").unwrap();
         if q.fps < self.cfg().mode.fps {
             thin_frames(&bin.by_name("lqueue").unwrap(), q.fps);
         }
-        let stats = if q == self.ceiling() { self.stats.clone() } else { Arc::new(HostStats::default()) };
+        let stats = if own && q == self.ceiling() { self.stats.clone() } else { Arc::new(HostStats::default()) };
         watch_layer(&tee, stats.clone());
         self.pipeline.add(&bin).map_err(|e| e.to_string())?;
         let feed = self.pipeline.by_name("srctee").unwrap().request_pad_simple("src_%u").unwrap();
@@ -1415,29 +1421,29 @@ impl Host {
             }
             link()?;
         }
-        if q == self.ceiling() {
+        if own && q == self.ceiling() {
             debug_switch_size(&bin, q.width, q.height);
         }
         if debug_timeline() {
-            eprintln!("timeline {:>9.1} ms: layer {q} started", since_start_ms());
+            eprintln!("timeline {:>9.1} ms: layer {q} {c} started", since_start_ms());
         }
         Ok(Layer { bin, tee, feed, stats, parked })
     }
 
-    /// The tee of the layer at quality `q`, started (or unparked) if nobody watched it.
+    /// The tee of the layer at quality `q` in `codec`, started (or unparked) if nobody watched it.
     /// An unparked encoder continues its stream; viewers move to it at its next periodic
     /// keyframe and keep their current layer until then.
-    fn layer_tee(&self, q: Quality) -> Result<gst::Element, String> {
+    fn layer_tee(&self, q: Quality, codec: Codec) -> Result<gst::Element, String> {
         let mut layers = self.layers.lock().unwrap();
-        if let Some(l) = layers.get(&q) {
+        if let Some(l) = layers.get(&(q, codec)) {
             if l.parked.swap(false, Ordering::SeqCst) && debug_timeline() {
                 eprintln!("timeline {:>9.1} ms: layer {q} unparked", since_start_ms());
             }
             return Ok(l.tee.clone());
         }
-        let l = self.make_layer(q)?;
+        let l = self.make_layer(q, codec)?;
         let tee = l.tee.clone();
-        layers.insert(q, l);
+        layers.insert((q, codec), l);
         Ok(tee)
     }
 
@@ -1462,9 +1468,9 @@ impl Host {
         for b in viewers.values() {
             let retired: Vec<_> = {
                 let mut v = b.video.lock().unwrap();
-                used.insert(v.quality);
+                used.insert((v.quality, b.codec));
                 if let Some((q, ..)) = &v.pending {
-                    used.insert(*q);
+                    used.insert((*q, b.codec));
                 }
                 v.retired.drain(..).collect()
             };
@@ -1478,10 +1484,10 @@ impl Host {
         // limit, and a stuck encoder would hold it (with `changes` and `viewers`) for good; parked
         // only (stopped apart already).
         let destroy = viewers.is_empty() && !self.wedged.load(Ordering::SeqCst);
-        let idle: Vec<Quality> = self.layers.lock().unwrap().keys().filter(|q| !used.contains(q)).copied().collect();
+        let idle: Vec<(Quality, Codec)> = self.layers.lock().unwrap().keys().filter(|q| !used.contains(q)).copied().collect();
         if !destroy {
-            for q in idle {
-                if let Some(l) = self.layers.lock().unwrap().get(&q) {
+            for (q, codec) in idle {
+                if let Some(l) = self.layers.lock().unwrap().get(&(q, codec)) {
                     if !l.parked.swap(true, Ordering::SeqCst) && debug_timeline() {
                         eprintln!("timeline {:>9.1} ms: layer {q} parked", since_start_ms());
                     }
@@ -1490,8 +1496,8 @@ impl Host {
             trace("housekeeping exit");
             return;
         }
-        for q in idle {
-            let Some(l) = self.layers.lock().unwrap().remove(&q) else { continue };
+        for (q, codec) in idle {
+            let Some(l) = self.layers.lock().unwrap().remove(&(q, codec)) else { continue };
             trace("housekeeping: detach layer");
             // Detach from the capture between buffers, then stop it on its own.
             let (tx, rx) = mpsc::channel();
@@ -1531,10 +1537,11 @@ impl Host {
             .lock()
             .unwrap()
             .iter()
-            .map(|(q, l)| LayerReport {
+            .map(|((q, codec), l)| LayerReport {
                 quality: *q,
+                codec: *codec,
                 parked: l.parked.load(Ordering::Relaxed),
-                viewers: viewers.values().filter(|b| b.video.lock().unwrap().quality == *q).count(),
+                viewers: viewers.values().filter(|b| b.codec == *codec && b.video.lock().unwrap().quality == *q).count(),
                 stats: l.stats.clone(),
             })
             .collect();
@@ -1571,7 +1578,7 @@ impl Host {
             }
         }
         trace("set_quality: layer_tee");
-        let tee = self.layer_tee(q)?;
+        let tee = self.layer_tee(q, b.codec)?;
         trace("set_quality: request pad");
         let pad = request_tee_pad(&tee);
         let (link, video_in) = (b.video.clone(), b.video_in.clone());
@@ -1727,9 +1734,15 @@ impl Host {
         if self.wedged.load(Ordering::SeqCst) {
             return Err("this stream got stuck (a start or stop did not end in time); no new viewers until it is started again".into());
         }
+        // Before `viewers`: the first look for an encoder tries it.
+        let stream = self.cfg().codec;
+        let codec = viewer_codec(stream, peer.video_codecs().as_deref(), |c| platform::working_encoder(c).is_some());
         let mut viewers = self.viewers.lock().unwrap_or_else(|e| e.into_inner());
         if viewers.contains_key(&id) {
             return Ok(());
+        }
+        if codec != stream {
+            eprintln!("host: viewer {id} does not take {}: it gets {}", stream.short(), codec.short());
         }
         // Tests only: STREAMER_DEBUG_HOST_OP_SLOW_MS=<n>: adding a viewer takes n ms more (a
         // slow start of capture and encoding), on whatever thread adds it.
@@ -1741,7 +1754,7 @@ impl Host {
             eprintln!("timeline {:>9.1} ms: add viewer {id}", since_start_ms());
         }
         let start = want.map_or(self.ceiling(), |w| w.clamp_to(self.ceiling()));
-        let mut branch = self.build_branch(id, start, peer)?;
+        let mut branch = self.build_branch(id, start, codec, peer)?;
         branch.want = want.filter(|w| *w != self.ceiling());
         if viewers.is_empty() {
             // Bounded, as a stop: a capture that hangs starting leaves the stream stuck
@@ -1935,10 +1948,9 @@ impl Host {
 
     /// A viewer's branch: the payloaders' packets go to the ways in of the pair's one connection
     /// (`link_sink`), with the pair's payload types.
-    fn build_branch(&self, id: u64, start: Quality, peer: Arc<crate::link::Peer>) -> Result<Branch, String> {
+    fn build_branch(&self, id: u64, start: Quality, codec: Codec, peer: Arc<crate::link::Peer>) -> Result<Branch, String> {
         use crate::link::Route;
-        let codec = self.cfg().codec.short();
-        let video_pay = make_pay(&format!("rtp{codec}pay"), crate::link::video_pt(codec));
+        let video_pay = make_pay(&format!("rtp{}pay", codec.short()), crate::link::video_pt(codec.short()));
         // H.26x payloaders: parameter sets with every key frame, no waiting to aggregate.
         if video_pay.has_property("config-interval") {
             video_pay.set_property("config-interval", -1i32);
@@ -1947,7 +1959,7 @@ impl Host {
             video_pay.set_property_from_str("aggregate-mode", "zero-latency");
         }
         // A viewer starts on the quality it subscribed with, and may change it later.
-        let tee = self.layer_tee(start)?;
+        let tee = self.layer_tee(start, codec)?;
         let video_queue = branch_queue();
         crate::diag::watch_queue_drops(&video_queue, format!("viewer {id} video"));
         let video_out = link_sink(&peer, Route::Video, id);
@@ -1959,6 +1971,7 @@ impl Host {
         let unlinked = vec![(pad.clone(), video_in.clone())];
         let video = VideoLink { quality: start, tee, pad, pending: None, retired: vec![] };
         let mut branch = Branch {
+            codec,
             want: None,
             peer: peer.clone(),
             elements: vec![video_out, video_pay, video_queue.clone()],
@@ -2033,6 +2046,17 @@ impl Host {
             }
             _ => {}
         }
+    }
+}
+
+/// What a viewer's video is encoded in: the stream's own codec, or, when the viewer does not
+/// take that (an iPhone 13 has no AV1: its picture stayed black), the one that gives the best
+/// picture for its bitrate of those it takes and this machine encodes. `takes`: None while it
+/// is not known. The stream's codec too when nothing fits.
+fn viewer_codec(stream: Codec, takes: Option<&[Codec]>, encodes: impl Fn(Codec) -> bool) -> Codec {
+    match takes {
+        Some(t) if !t.contains(&stream) => [Codec::Av1, Codec::H265, Codec::H264].into_iter().find(|c| t.contains(c) && encodes(*c)).unwrap_or(stream),
+        _ => stream,
     }
 }
 
@@ -2382,6 +2406,21 @@ mod source_tests {
         assert!(!w.mix_silent_due(-150.0, -150.0));
         assert!(!w.mix_silent_due(-40.0, -40.0));
         assert!(!w.mix_silent_due(-40.0, -60.0) && w.mix_silent_due(-40.0, -60.0), "the backoff cleared");
+    }
+
+    /// Only a viewer who does not take the stream's codec gets another: the best of those it
+    /// takes that this machine encodes.
+    #[test]
+    fn who_lacks_the_streams_codec_gets_the_best_other() {
+        use Codec::*;
+        let all = |_| true;
+        assert_eq!(viewer_codec(H264, Some(&[Av1, H265, H264]), |_| panic!("not asked")), H264, "the stream's own, no better one");
+        assert_eq!(viewer_codec(Av1, Some(&[H264, H265]), all), H265, "an iPhone 13");
+        assert_eq!(viewer_codec(Av1, Some(&[H264, H265]), |c| c != H265), H264, "no H.265 encoder here");
+        assert_eq!(viewer_codec(Av1, Some(&[H264]), all), H264);
+        assert_eq!(viewer_codec(H265, Some(&[Av1, H264]), all), Av1);
+        assert_eq!(viewer_codec(Av1, Some(&[H265]), |c| c == Av1), Av1, "nothing fits");
+        assert_eq!(viewer_codec(Av1, None, all), Av1, "not known");
     }
 
     /// A running stream changes its window or monitor by building the new capture as a bin
