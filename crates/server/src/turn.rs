@@ -5,7 +5,7 @@
 //!
 //! The TURN server's own keys stay here; an app gets only a login that ends by itself.
 
-use protocol::relay::{Allow, Level, Login, Rules, When};
+use protocol::relay::{Allow, Level, Login, Order, Rules};
 use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -98,7 +98,9 @@ impl Budget {
 pub struct Config {
     pub provider: Provider,
     pub rooms: Rooms,
-    pub when: When,
+    pub order: Order,
+    /// `Rules::retry_secs`, `Rules::retry_max_secs`.
+    pub retry: (u32, u32),
     pub allow: Allow,
     /// How long a login lasts.
     pub ttl: Duration,
@@ -134,11 +136,15 @@ impl Config {
             },
             _ => return Err(format!("STREAMER_TURN: {kind} is not one of cloudflare, fixed, off")),
         };
-        let when = match get("STREAMER_TURN_WHEN").as_deref() {
-            None | Some("fallback") => When::Fallback,
-            Some("always") => When::Always,
-            Some(v) => return Err(format!("STREAMER_TURN_WHEN: {v} is not one of fallback, always")),
+        let order = match get("STREAMER_TURN_ORDER").as_deref() {
+            None | Some("direct-first") => Order::DirectFirst,
+            Some("turn-first") => Order::TurnFirst,
+            Some(v) => return Err(format!("STREAMER_TURN_ORDER: {v} is not one of direct-first, turn-first")),
         };
+        // A day at most.
+        let minutes = |k: &str, default: u64| num(k, default).map(|m| (m.clamp(1, 1440) * 60) as u32);
+        let retry = minutes("STREAMER_TURN_DIRECT_RETRY_MINUTES", 10)?;
+        let retry = (retry, minutes("STREAMER_TURN_DIRECT_RETRY_MAX_MINUTES", 60)?.max(retry));
         let allow = allow("STREAMER_TURN_ALLOW", get, "chat,voice", num("STREAMER_TURN_FILE_MB", 50)?)?;
         let hours = num("STREAMER_TURN_LOGIN_HOURS", 12)?;
         // Cloudflare's longest is 48 h.
@@ -177,7 +183,7 @@ impl Config {
             (Provider::Fixed { .. }, Some(_)) => return Err("STREAMER_TURN_BUDGET_GB works with STREAMER_TURN=cloudflare only: nothing counts a fixed server's traffic".into()),
         };
         let rooms = Rooms::parse(&get("STREAMER_TURN_ROOMS").unwrap_or_default());
-        Ok(Some(Self { provider, rooms, when, allow, ttl: Duration::from_secs(hours * 3600), budget, meter }))
+        Ok(Some(Self { provider, rooms, order, retry, allow, ttl: Duration::from_secs(hours * 3600), budget, meter }))
     }
 }
 
@@ -230,7 +236,7 @@ impl Relay {
     }
 
     fn rules_at(&self, unix: u64, now: Instant) -> Rules {
-        let mut r = Rules { when: self.cfg.when, allow: self.cfg.allow, level: Level::Normal, used_pct: None, resets: None };
+        let mut r = Rules { order: self.cfg.order, retry_secs: self.cfg.retry.0, retry_max_secs: self.cfg.retry.1, allow: self.cfg.allow, ..Rules::default() };
         let Some(b) = &self.cfg.budget else { return r };
         let (start, next) = period(unix, b.reset_day);
         r.resets = Some(next);
@@ -408,15 +414,17 @@ mod tests {
         assert!(vars(&[("STREAMER_TURN", "off")]).unwrap().is_none());
         let c = vars(&CF).unwrap().unwrap();
         assert_eq!(c.allow, Allow { chat: true, voice: true, stream: false, max_file: 50 * MB });
-        assert_eq!(c.when, When::Fallback);
+        assert_eq!((c.order, c.retry), (Order::DirectFirst, (600, 3600)));
         // No room listed: none may use it.
         assert!(!c.rooms.has("8TJB5QCWEATF", true));
         assert!(c.budget.is_none() && c.meter.is_none());
         let with = |more: &[(&str, &str)]| vars(&[&CF[..], more].concat());
         assert_eq!(with(&[("STREAMER_TURN_ALLOW", "voice")]).unwrap().unwrap().allow, Allow { voice: true, ..Allow::default() });
+        let c = with(&[("STREAMER_TURN_ORDER", "turn-first"), ("STREAMER_TURN_DIRECT_RETRY_MINUTES", "90")]).unwrap().unwrap();
+        assert_eq!((c.order, c.retry), (Order::TurnFirst, (5400, 5400)));
         assert!(with(&[("STREAMER_TURN_ALLOW", "none")]).unwrap().unwrap().allow.nothing());
         // Mistakes are said, not guessed around.
-        for bad in [("STREAMER_TURN_ALLOW", "video"), ("STREAMER_TURN_FILE_MB", "50MB"), ("STREAMER_TURN_WHEN", "later"), ("STREAMER_TURN_LOGIN_HOURS", "72"), ("STREAMER_TURN_BUDGET_GB", "1000")] {
+        for bad in [("STREAMER_TURN_ALLOW", "video"), ("STREAMER_TURN_FILE_MB", "50MB"), ("STREAMER_TURN_ORDER", "later"), ("STREAMER_TURN_LOGIN_HOURS", "72"), ("STREAMER_TURN_BUDGET_GB", "1000")] {
             assert!(with(&[bad]).is_err(), "{bad:?}");
         }
         assert!(vars(&[("STREAMER_TURN", "cloudflare")]).is_err());

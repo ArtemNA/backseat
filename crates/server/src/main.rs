@@ -62,7 +62,7 @@ async fn main() {
     };
     match &relay {
         None => println!("server: relay off"),
-        Some(c) => println!("server: relay on: {:?}, {:?}, a month's limit {}", c.when, c.allow, c.budget.as_ref().map_or("none".into(), |b| format!("{} GB", b.bytes / server::turn::GB))),
+        Some(c) => println!("server: relay on: {:?}, {:?}, a month's limit {}", c.order, c.allow, c.budget.as_ref().map_or("none".into(), |b| format!("{} GB", b.bytes / server::turn::GB))),
     }
     if relay.as_ref().is_some_and(|c| matches!(&c.rooms, server::turn::Rooms::Some { codes, signed: false } if codes.is_empty())) {
         eprintln!("server: relay on, but STREAMER_TURN_ROOMS names no room: none may use it");

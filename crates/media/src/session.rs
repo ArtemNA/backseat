@@ -63,6 +63,8 @@ pub enum Event {
     Error(String),
     /// The other members who are in voice, after any change.
     VoiceMembers(Vec<PeerId>),
+    /// The relay's traffic for the month is running out, and someone here is connected over it.
+    RelayLevel(protocol::relay::Level),
 }
 
 /// Prefixes every kind it sends with the sender's role.
@@ -189,6 +191,10 @@ pub const DIRECT_INVITED: PeerId = 2;
 /// In the error of a watch of someone whose version is too old (the UI says it its own way).
 pub const OLD_VERSION: &str = "runs a version before 0.5";
 
+/// In the error of a watch, or the reason one ended: the pair's connection goes over the relay,
+/// and this server lets no streams through it.
+pub const RELAY_NO_STREAM: &str = "connected over the relay, which takes no streams here";
+
 pub struct Session {
     client: Arc<ServerClient>,
     /// A direct session: the server's part is played by a control connection to the one
@@ -294,6 +300,34 @@ impl Session {
                 }
             })
             .map_err(|e| e.to_string())?;
+        // The relay's messages go past the queue: a link being made on the "session" thread waits
+        // for the login they bring (`ChatLinks::relay_ready`).
+        let (queue, queued) = mpsc::channel();
+        let weak = Arc::downgrade(&s);
+        std::thread::Builder::new()
+            .name("session-in".into())
+            .spawn(move || {
+                while let Ok(m) = rx.recv() {
+                    match m {
+                        ServerMsg::Relay { rules, login } => {
+                            if let Some(s) = weak.upgrade() {
+                                if let Some(level) = s.chat().and_then(|c| c.relay_told(Some(rules), login)) {
+                                    let _ = s.events.send(Event::RelayLevel(level));
+                                }
+                            }
+                        }
+                        // The pairs go on without it.
+                        ServerMsg::Error { message } if message == protocol::relay::UNAVAILABLE || message == protocol::relay::NOT_HERE => eprintln!("session: {message}"),
+                        m => {
+                            if queue.send(m).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let rx = queued;
         let weak = Arc::downgrade(&s);
         std::thread::Builder::new()
             .name("session".into())
@@ -512,6 +546,9 @@ impl Session {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
+        if !peer.allows(crate::link::Route::Video) {
+            return Err(format!("{streamer}: {RELAY_NO_STREAM}"));
+        }
         // Still theirs to watch after the wait (they may have stopped, or left).
         if !self.state.lock().unwrap().peers.iter().any(|x| x.id == streamer && x.streaming) {
             return Err(format!("{streamer} stopped streaming while the connection was made"));
@@ -723,6 +760,19 @@ impl Session {
             crate::chat::ChatLinks::new(self.id, ice, self.puncher.clone(), move |to| client.to_peer(to))
         });
         if new {
+            let client = self.client.clone();
+            chat.use_relay(self.client.relay.clone(), move || client.send(ClientMsg::Relay));
+            // Streams going when their pair's connection moves to a relay that takes none.
+            let me = self.me.get().cloned();
+            chat.on_path(move |id, limits| {
+                if limits.is_none_or(|a| a.stream) {
+                    return;
+                }
+                if let Some(s) = me.as_ref().and_then(|w| w.upgrade()) {
+                    s.end_watch(id, RELAY_NO_STREAM, true);
+                    s.host_op(HostOp::Drop { viewer: id });
+                }
+            });
             // Clock pings over the pair's own link (`chat::CLOCK_PING`): as the stream's "ping"
             // over the signaling server, answered with our stream's running time; their pongs go
             // to the watch of that streamer. The clock keeps the quickest way's pings.
@@ -1212,14 +1262,17 @@ impl Session {
                     }
                 }
             }
-            // Only an answer to `ClientMsg::Relay`, which this app does not ask yet.
+            // Taken before the queue (`run`).
             ServerMsg::Relay { .. } => {}
             ServerMsg::Error { message } => {
                 let _ = self.events.send(Event::Error(message));
             }
             // The connection broke and we took our place back (see ServerClient): the room
             // may have changed meanwhile, and messages about it were lost.
-            ServerMsg::Welcome { peers: others, .. } => {
+            ServerMsg::Welcome { peers: others, relay, .. } => {
+                if let Some(c) = self.chat() {
+                    c.relay_told(relay, None);
+                }
                 let (peers, gone_watches, renamed) = {
                     let mut st = self.state.lock().unwrap();
                     let me = st.peers.iter().find(|p| p.id == self.id).cloned();
@@ -1430,6 +1483,10 @@ impl Session {
             eprintln!("host: no pair's connection with {viewer}: no stream to it");
             return;
         };
+        if !peer.allows(crate::link::Route::Video) {
+            eprintln!("host: {viewer}: {RELAY_NO_STREAM}");
+            return;
+        }
         match host.add_viewer(viewer, want, peer) {
             Ok(()) => {
                 // Checked and kept in one step: our stream may have ended (or another

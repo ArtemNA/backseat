@@ -13,7 +13,7 @@ pub mod dm_direct;
 pub mod file_rights;
 pub mod player;
 mod preview;
-pub use media::session::OLD_VERSION;
+pub use media::session::{OLD_VERSION, RELAY_NO_STREAM};
 pub use preview::{is_youtube, link_host};
 pub mod sampler;
 pub mod update;
@@ -470,6 +470,8 @@ pub struct VoiceView {
     pub connecting: Vec<u64>,
     pub punching: Vec<u64>,
     pub punched: Vec<u64>,
+    /// And up over the relay.
+    pub relayed: Vec<u64>,
     /// Push-to-talk is on, and whether its key is down now.
     pub ptt: bool,
     pub talking: bool,
@@ -521,7 +523,7 @@ pub fn voice_view(app: &App) -> VoiceView {
     let mut speaking = vec![];
     let voice = s.voice();
     let mut talking = false;
-    let (mut connecting, mut punching, mut punched) = (vec![], vec![], vec![]);
+    let (mut connecting, mut punching, mut punched, mut relayed) = (vec![], vec![], vec![], vec![]);
     if let Some(v) = &voice {
         let links = v.links();
         for id in members.iter().copied().filter(|id| *id != s.id) {
@@ -531,6 +533,7 @@ pub fn voice_view(app: &App) -> VoiceView {
                 None | Some(Link::Connecting) => connecting.push(id),
                 Some(Link::Punching) => punching.push(id),
                 Some(Link::Punched) => punched.push(id),
+                Some(Link::Relayed) => relayed.push(id),
                 Some(Link::Direct) => {}
             }
         }
@@ -555,10 +558,10 @@ pub fn voice_view(app: &App) -> VoiceView {
     deaf.sort_unstable();
     let elsewhere = if voice.is_some() { None } else { voice_session(app).filter(|v| v.voice().is_some()).map(|v| v.room.clone()) };
     let talking = talking || voice_session(app).and_then(|v| v.voice()).is_some_and(|v| v.transmitting());
-    for l in [&mut connecting, &mut punching, &mut punched] {
+    for l in [&mut connecting, &mut punching, &mut punched, &mut relayed] {
         l.sort_unstable();
     }
-    VoiceView { joined: voice.is_some(), members, speaking, mic_muted, deafened, muted, deaf, connecting, punching, punched, ptt, talking, elsewhere }
+    VoiceView { joined: voice.is_some(), members, speaking, mic_muted, deafened, muted, deaf, connecting, punching, punched, relayed, ptt, talking, elsewhere }
 }
 
 fn cue(app: &App, c: media::sounds::Cue) {
@@ -882,7 +885,7 @@ pub struct LinkPeer {
     pub name: String,
     pub voice_ms: Option<f64>,
     pub held_ms: f64,
-    /// "direct", "punched", "connecting", "punching".
+    /// "direct", "punched", "relayed", "connecting", "punching".
     pub path: &'static str,
 }
 
@@ -924,6 +927,7 @@ pub fn my_link(app: &App, watches: &[sampler::WatchStats]) -> MyLink {
             None | Some(Link::Connecting) => "connecting",
             Some(Link::Punching) => "punching",
             Some(Link::Punched) => "punched",
+            Some(Link::Relayed) => "relayed",
             Some(Link::Direct) => "direct",
         };
         l.peers.push(LinkPeer {
@@ -1429,6 +1433,7 @@ fn install_direct(app: &Arc<App>, control: Arc<media::direct::Control>, name: &s
             match e {
                 Event::WatchEnded { reason, .. } if !own_end(&reason) => a.notify(format!("watch_ended:{reason}")),
                 Event::LiveEnded { .. } => a.notify("live_ended".into()),
+                Event::RelayLevel(l) => a.notify(format!("relay_level:{}", relay_level(l))),
                 Event::Error(m) => a.notify(format!("error:{m}")),
                 // Left on purpose (another room opened): no news, and not ours to close.
                 Event::Lost if !is_open_session(&a, &mine) => break,
@@ -2129,6 +2134,7 @@ fn watch_events(app: &Arc<App>, s: &Arc<Session>, events: std::sync::mpsc::Recei
                     a.notify(format!("temp_ended:{room}"));
                 }
                 Event::LiveEnded { .. } => a.notify("live_ended".into()),
+                Event::RelayLevel(l) => a.notify(format!("relay_level:{}", relay_level(l))),
                 Event::Error(m) => a.notify(format!("error:{m}")),
                 // A room left on purpose (another one opened) ends too. That is no news, and the
                 // open session is the new room's: taking it here left the new room and showed "Lost
@@ -2920,6 +2926,16 @@ pub fn set_stream_volume(app: &App, streamer: u64, v: f32) -> Result<(), String>
     let w = s.watching().into_iter().find(|w| w.streamer == streamer).ok_or("not watching this stream")?;
     w.viewer.set_volume(v);
     Ok(())
+}
+
+fn relay_level(l: protocol::relay::Level) -> &'static str {
+    use protocol::relay::Level;
+    match l {
+        Level::Normal => "normal",
+        Level::Warn => "warn",
+        Level::Limited => "limited",
+        Level::Off => "off",
+    }
 }
 
 /// A watch we ended ourselves (Stop, closing its window, leaving the room) needs no notice;

@@ -132,15 +132,28 @@ pub fn parse_server(s: &str) -> Result<ServerMsg, String> {
 pub mod relay {
     use serde::{Deserialize, Serialize};
 
-    /// When a pair takes the relay.
+    /// Which way a pair tries first.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
-    pub enum When {
-        /// Only after a direct connection and a punched hole both failed.
+    pub enum Order {
+        /// The relay only after a direct connection and a punched hole both failed; from the
+        /// relay the pair looks for a direct way again (`Rules::retry_secs`).
         #[default]
-        Fallback,
-        /// Offered from the first try, beside the direct paths.
-        Always,
+        DirectFirst,
+        /// The relay at once, and it stays; a direct connection only when the relay fails.
+        TurnFirst,
+    }
+
+    /// `Rules::retry_secs` and `retry_max_secs` when a server says none.
+    pub const RETRY_SECS: u32 = 600;
+    pub const RETRY_MAX_SECS: u32 = 3600;
+
+    fn retry_secs() -> u32 {
+        RETRY_SECS
+    }
+
+    fn retry_max_secs() -> u32 {
+        RETRY_MAX_SECS
     }
 
     /// What may go through the relay. Direct connections are never limited by this.
@@ -177,10 +190,17 @@ pub mod relay {
         Off,
     }
 
-    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub struct Rules {
         #[serde(default)]
-        pub when: When,
+        pub order: Order,
+        /// How long a pair stays on the relay before it tries a direct connection beside it.
+        #[serde(default = "retry_secs")]
+        pub retry_secs: u32,
+        /// Each direct connection found that way and lost again makes the next wait longer, up
+        /// to this.
+        #[serde(default = "retry_max_secs")]
+        pub retry_max_secs: u32,
         /// What may go through now, at the current level.
         #[serde(default)]
         pub allow: Allow,
@@ -192,6 +212,12 @@ pub mod relay {
         /// When the period starts over (unix seconds), with a limit set.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub resets: Option<u64>,
+    }
+
+    impl Default for Rules {
+        fn default() -> Self {
+            Self { order: Order::default(), retry_secs: RETRY_SECS, retry_max_secs: RETRY_MAX_SECS, allow: Allow::default(), level: Level::default(), used_pct: None, resets: None }
+        }
     }
 
     /// A login to the relay. Never logged: `Debug` leaves the secret out.
@@ -337,7 +363,8 @@ mod tests {
         assert_eq!(w(None).to_json(), r#"{"type":"welcome","id":1,"room":"r","peers":[]}"#);
         assert_eq!(parse_server(&w(Some(rules.clone())).to_json()).unwrap(), w(Some(rules)));
         // Rules with parts missing allow nothing.
-        assert!(serde_json::from_str::<relay::Rules>("{}").unwrap().allow.nothing());
+        let r = serde_json::from_str::<relay::Rules>("{}").unwrap();
+        assert!(r.allow.nothing() && r == relay::Rules::default());
     }
 
     #[test]

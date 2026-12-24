@@ -232,11 +232,12 @@ like any invite. The server keeps no list: the end time and a signature are in t
 
 ### A relay for people who cannot connect directly (optional)
 
-*The server part only: no released app uses it yet.*
+*No released app uses it yet.*
 
 Some networks let no direct connection through. The server can then hand out short-lived
-logins to a TURN server, which passes on the (encrypted) data of such a pair. It is off until
-you set `STREAMER_TURN`:
+logins to a TURN server, which passes on the (encrypted) data of such a pair. While on it, the
+pair tries a direct connection beside it now and then, and moves there once that one holds,
+with no break in the voice. It is off until you set `STREAMER_TURN`:
 
 | Variable | Meaning | Default |
 |---|---|---|
@@ -244,7 +245,9 @@ you set `STREAMER_TURN`:
 | `STREAMER_TURN_KEY_ID`, `STREAMER_TURN_KEY_TOKEN` | Cloudflare: the TURN key | |
 | `STREAMER_TURN_URLS`, `STREAMER_TURN_USERNAME`, `STREAMER_TURN_CREDENTIAL` | `fixed`: addresses like `turn:HOST:3478?transport=udp` (comma-separated) and the login | |
 | `STREAMER_TURN_ROOMS` | who may use it: room codes, `signed` (rooms made with your secret), or `all` | nobody |
-| `STREAMER_TURN_WHEN` | `fallback` (only when nothing direct works) or `always` | `fallback` |
+| `STREAMER_TURN_ORDER` | `direct-first` (the relay only when nothing direct works) or `turn-first` | `direct-first` |
+| `STREAMER_TURN_DIRECT_RETRY_MINUTES` | `direct-first`: how long a pair stays on the relay before it tries a direct connection beside it | `10` |
+| `STREAMER_TURN_DIRECT_RETRY_MAX_MINUTES` | that wait grows up to this when the direct connection keeps breaking | `60` |
 | `STREAMER_TURN_ALLOW` | what may go through: `chat`, `voice`, `stream`, or `none` | `chat,voice` |
 | `STREAMER_TURN_FILE_MB` | the largest file, in MB; 0: no files | `50` |
 | `STREAMER_TURN_LOGIN_HOURS` | how long a login lasts, 1-48 | `12` |
