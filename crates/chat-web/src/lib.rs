@@ -3,7 +3,8 @@
 //! every room, as on a PC.
 #![cfg(target_arch = "wasm32")]
 
-use chat::files_page::{FileCall, PageFile};
+use chat::files::DataLink;
+use chat::files_page::{Asked, FileCall, PageFile};
 use chat::push::Outcome;
 use chat::{Engine, Event, Identity, SendError, SqliteStore};
 use js_sys::Function;
@@ -106,6 +107,39 @@ struct Shared {
     sha256: String,
 }
 
+/// What may go to and from a member over the relay (`links.js`, `limits`).
+#[derive(Deserialize)]
+struct Limits {
+    chat: bool,
+    max_file: u64,
+}
+
+/// `f(peer)`: a member's `Limits` (JSON); none: anything.
+struct PageLimits(Here<Function>);
+
+impl PageLimits {
+    fn of(&self, peer: u64) -> Option<Limits> {
+        let said = self.0 .0.call1(&JsValue::NULL, &(peer as f64).into()).ok()?.as_string()?;
+        serde_json::from_str(&said).ok()
+    }
+}
+
+impl DataLink for PageLimits {
+    // The page sends the pieces itself.
+    fn send_data(&self, _: u64, _: Vec<u8>) -> bool {
+        false
+    }
+    fn buffered(&self, _: u64) -> Option<u64> {
+        None
+    }
+    fn max_file(&self, peer: u64) -> Option<u64> {
+        self.of(peer).map(|l| l.max_file)
+    }
+    fn chat(&self, peer: u64) -> bool {
+        self.of(peer).is_none_or(|l| l.chat)
+    }
+}
+
 fn number(xfer: &str) -> u64 {
     xfer.parse().unwrap_or(0)
 }
@@ -202,9 +236,10 @@ impl Chat {
         chat::dm_conv(self.engine.my_key(), key)
     }
 
-    /// Sends a message; its id. Throws as `not_sent`.
-    pub fn send(&self, conv: &str, text: &str, reply_to: Option<String>) -> Result<String, JsValue> {
-        let sent = self.engine.send(conv, text, reply_to);
+    /// Sends a message; its id. `later`: also with nobody here, they fetch it once they are.
+    /// Throws as `not_sent`.
+    pub fn send(&self, conv: &str, text: &str, reply_to: Option<String>, later: bool) -> Result<String, JsValue> {
+        let sent = self.engine.share_page_files(conv, text, reply_to, vec![], later);
         self.tell();
         sent.map(|m| m.id).map_err(not_sent)
     }
@@ -213,21 +248,33 @@ impl Chat {
 
     /// Sends a message with files, [{name, size, sha256}] (JSON); it (JSON), with their ids. Throws as `send`.
     #[wasm_bindgen(js_name = shareFiles)]
-    pub fn share_files(&self, conv: &str, text: &str, reply_to: Option<String>, files: &str) -> Result<String, JsValue> {
+    pub fn share_files(&self, conv: &str, text: &str, reply_to: Option<String>, files: &str, later: bool) -> Result<String, JsValue> {
         let files: Vec<Shared> = serde_json::from_str(files).map_err(error)?;
         let files = files.into_iter().map(|f| PageFile { name: f.name, size: f.size, sha256: f.sha256 }).collect();
-        let sent = self.engine.share_page_files(conv, text, reply_to, files);
+        let sent = self.engine.share_page_files(conv, text, reply_to, files, later);
         self.tell();
         sent.map(|m| json!(m).to_string()).map_err(not_sent)
     }
 
-    /// Asks a file's owner for it from byte `offset`, at most `rate` bytes a second (0: any), but
-    /// for the devices in `without`: {peer, xfer} (JSON); none: no device of theirs is here.
+    /// Asks another device of ours or a file's owner for it from byte `offset`, at most `rate` bytes
+    /// a second (0: any), but for those in `without`: {peer, xfer, owner} (JSON; `owner`: it is
+    /// theirs), or {direct} when it is too
+    /// big for the relay (`setLimits`); none: no such device is here.
     #[wasm_bindgen(js_name = askFile)]
     pub fn ask_file(&self, file: &str, offset: f64, rate: f64, without: Vec<f64>) -> Result<Option<String>, JsValue> {
         let without: Vec<u64> = without.into_iter().map(|p| p as u64).collect();
         let asked = self.engine.ask_page_file(file, offset as u64, rate as u64, &without).map_err(error)?;
-        Ok(asked.map(|(peer, xfer)| json!({ "peer": peer, "xfer": xfer.to_string() }).to_string()))
+        Ok(match asked {
+            Asked::Of(peer, xfer, owner) => Some(json!({ "peer": peer, "xfer": xfer.to_string(), "owner": owner }).to_string()),
+            Asked::NeedsDirect => Some(json!({ "direct": true }).to_string()),
+            Asked::Nobody => None,
+        })
+    }
+
+    /// `f(peer)`: what may go to and from a member now, {chat, max_file} (JSON); none: anything.
+    #[wasm_bindgen(js_name = setLimits)]
+    pub fn set_limits(&self, f: Function) {
+        self.engine.set_page_limits(PageLimits(Here(f)));
     }
 
     /// Our limit for a transfer to us changed.
@@ -278,6 +325,23 @@ impl Chat {
     /// How many others have our message `id`.
     pub fn delivered(&self, id: &str) -> usize {
         self.engine.delivered(id)
+    }
+
+    /// Whether another device of ours has our message `id`.
+    #[wasm_bindgen(js_name = onOurDevice)]
+    pub fn on_our_device(&self, id: &str) -> bool {
+        self.engine.on_our_device(id)
+    }
+
+    /// Everyone who wrote what is kept here, as they are shown: {key: name} (JSON).
+    pub fn authors(&self) -> String {
+        json!(self.engine.authors().into_iter().collect::<std::collections::BTreeMap<_, _>>()).to_string()
+    }
+
+    /// Something of ours came to chat `conv` from another device of ours: the others fetch it.
+    #[wasm_bindgen(js_name = passOn)]
+    pub fn pass_on(&self, conv: &str) {
+        self.engine.pass_on(conv);
     }
 
     /// Lets the member on link `peer` in, who proved `key` as `name`: chat and files go both ways.

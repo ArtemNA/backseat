@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+mod handoff;
 mod push;
 pub mod temp;
 pub mod turn;
@@ -61,6 +62,11 @@ struct Outbox {
 }
 
 impl Outbox {
+    /// For a member who is not connected: what it is sent is lost, as on a broken connection.
+    fn nowhere() -> Self {
+        Self { tx: mpsc::unbounded_channel().0, queued: Arc::default(), overflow: Arc::default() }
+    }
+
     fn send(&self, msg: ServerMsg) {
         // A temporary room ended (or was refused for it): nothing more comes after it.
         let last = matches!(&msg, ServerMsg::Error { message } if message == protocol::temp::ENDED);
@@ -101,6 +107,12 @@ fn new_token(id: PeerId) -> String {
     let a = std::collections::hash_map::RandomState::new().hash_one((id, t));
     let b = std::collections::hash_map::RandomState::new().hash_one((t, id, a));
     format!("{a:016x}{b:016x}")
+}
+
+/// Ids go up from the time of the start in milliseconds: for a while two servers run side by side
+/// (`handoff`), and theirs must not meet. Below 2^53, for JavaScript.
+fn first_id() -> PeerId {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64)
 }
 
 #[derive(Default)]
@@ -161,6 +173,7 @@ pub struct Server {
     rooms: Mutex<Rooms>,
     next_id: AtomicU64,
     next_conn: AtomicU64,
+    me: handoff::Me,
     /// The relay (TURN) for pairs with no direct path; None: there is none.
     relay: Option<Arc<turn::Relay>>,
     /// Connections open now.
@@ -188,7 +201,7 @@ impl Server {
     /// traffic is watched only inside a tokio runtime (`watch_relay`, started by `serve`).
     pub fn with_relay(cfg: Config, temp: Option<TempKey>, owner_only: Option<std::collections::HashSet<String>>, relay: Option<turn::Config>) -> Arc<Self> {
         let relay = relay.map(|c| Arc::new(turn::Relay::new(c)));
-        Arc::new(Self { cfg, temp, owner_only, relay, rooms: Mutex::default(), next_id: AtomicU64::new(1), next_conn: AtomicU64::new(1), connections: AtomicUsize::new(0), bytes_in: AtomicU64::new(0) })
+        Arc::new(Self { cfg, temp, owner_only, relay, rooms: Mutex::default(), next_id: AtomicU64::new(first_id()), next_conn: AtomicU64::new(1), me: Default::default(), connections: AtomicUsize::new(0), bytes_in: AtomicU64::new(0) })
     }
 
     pub fn router(self: &Arc<Self>) -> Router {
@@ -198,6 +211,8 @@ impl Server {
             .route("/live", get(|| async { "ok" }))
             // A notification from a member's web page to a phone's push service.
             .route("/push", push::route())
+            // The members' places, from the server this one replaces.
+            .route("/handoff", handoff::route())
             // Invite links: a page that opens the app on that room, or shows the code.
             .route("/j/{code}", get(invite_page))
             // A temporary room's invite: the same page, with its end time.

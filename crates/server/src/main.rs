@@ -26,6 +26,26 @@ fn keep_alive() {
     });
 }
 
+/// How long a stopping server looks for the one that takes its members over; the hosting service
+/// ends the process 30 s after asking it to stop.
+const HAND_OVER_WITHIN: Duration = Duration::from_secs(20);
+
+/// Where the server that replaces this one answers: this server's own public address
+/// (`https://host`). Not set: off.
+fn handoff_url() -> Option<String> {
+    std::env::var("STREAMER_HANDOFF_URL").ok().filter(|u| !u.is_empty())
+}
+
+/// Returns when the hosting service asks the process to stop.
+async fn asked_to_stop() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        term.recv().await;
+        return;
+    }
+    std::future::pending().await
+}
+
 #[tokio::main]
 async fn main() {
     let listen = std::env::args()
@@ -87,7 +107,16 @@ async fn main() {
             last = now;
         }
     });
-    if let Err(e) = server::serve(listener, server).await {
-        eprintln!("server: {e}");
+    // Still serving while it hands over: until then nobody's connection breaks.
+    tokio::select! {
+        r = tokio::spawn(server::serve(listener, server.clone())) => eprintln!("server: {r:?}"),
+        _ = asked_to_stop() => {
+            println!("server: asked to stop, {} peers", server.peer_count());
+            if let Some(url) = handoff_url() {
+                server.hand_over(&url, HAND_OVER_WITHIN).await;
+            }
+        }
     }
+    // Not a return: that would wait for requests still running.
+    std::process::exit(0);
 }

@@ -13,6 +13,7 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 **A viewer whose device shows no H.265 or AV1 gets another format it does show**, without a change for the others.
 
 - When Backseat starts with Windows, it now opens its window instead of going straight to the tray. To keep it in the tray, turn off "Open the window at that start" in Settings, under "Start Backseat with Windows".
+- For those who run a server: an update of it can keep everyone's voice and streams going (`STREAMER_HANDOFF_URL`, see the README).
 
 **A way for friends who cannot connect directly.** A server can now offer a relay (TURN) for a pair with no direct connection: voice, chat and files up to a limit go through it, streams do not. The app says "over the server" beside such a friend, looks for a direct way again in the background, and moves back to it with no break in the voice. It works only on servers whose owner set it up (see the README), and both friends need this version for the way back.
 

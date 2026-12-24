@@ -204,6 +204,11 @@ time: the one that started last has it, and the other leaves by itself.
 messages, messages in rooms, a stream that started, someone first in voice. Each is encrypted for
 your phone, and sent by the app of the member who wrote or started it.
 
+**Over a relay (TURN).** On mobile data a direct connection is often impossible. If the server has
+a [relay](#a-relay-for-people-who-cannot-connect-directly-optional), the phone uses it just as the Windows app does, by the server's
+settings: only when nothing direct works or at once, for what the server allows, and back to a direct
+connection as soon as there is one. The app then shows *over the server* beside the person.
+
 What a phone cannot do:
 
 - **Stream.** It only watches. Which formats it shows depends on the phone; one that shows no
@@ -212,7 +217,6 @@ What a phone cannot do:
   you until you unlock it. The app keeps the screen on while you are in voice.
 - **Save a big file on an iPhone.** Up to 150 MB; a larger video can only be played in the app.
 - **Set the volume** of a person or a stream: only on and off.
-- **Use a relay (TURN).** The web app connects directly only.
 
 ## Requirements
 
@@ -278,6 +282,13 @@ cargo run --release -p server --bin maketemp -- --hours 24 --title "Friday games
 
 It prints a link like `https://YOUR-SERVICE-ADDRESS/t/XXXX-XXXX-XXXX-XXXX-XXXX` that opens
 like any invite. The server keeps no list: the end time and a signature are in the code.
+
+### Updates without a break
+
+If your service starts the new server before it stops the old one, set `STREAMER_HANDOFF_URL` to
+`https://YOUR-SERVICE-ADDRESS`, and `STREAMER_TEMP_SECRET` as above. The old server then gives the
+people in the rooms to the new one, and an update does not interrupt voice or streams. Without
+this, everyone comes back by themselves after a few seconds.
 
 ### A relay for people who cannot connect directly (optional)
 

@@ -20,6 +20,8 @@ What is here:
 - `src/invite.js`: invites, as the app reads and makes them.
 - `src/room.js`: a place in a room on the signaling server, taken back after a break.
 - `src/links.js`: the one connection with each member, as `crates/media` makes it.
+- `src/idle.js`: who stepped away, and whether this person did.
+- `src/relay.js`: the server's relay (TURN) and who goes over it, by the rules of `crates/media/src/chat/relay.rs`.
 - `src/sdp.js`: what has to be rewritten between a browser's SDP and the app's.
 - `src/chat.js` and `pkg/` (made by `build.sh` from `crates/chat-web`): the chat, the app's own engine
   in WebAssembly, its history kept by the browser (`src/kept.js`).
@@ -29,6 +31,12 @@ What is here:
 - `src/push.js`, `src/pushed.js`, `sw.js`: notifications while the app is closed. A member's app or
   page encrypts each for the phone (`crates/chat/src/push.rs`); a page's go through the signaling
   server (`POST /push`), as push services take none from a page.
+- `src/streamlog.js`: what a watched stream did here in the last 15 seconds, to copy and send when
+  it does not show. Nothing in it says who or where: no addresses, names, rooms, keys or messages.
+- `src/update.js`, `src/shipped.js`, `src/build.js`, `sw.js`: updates. `publish.mjs` puts a build
+  into the folder that is published, with a number and the hashes of its files. A phone downloads
+  the next build whole, beside the one it runs, and takes it at the start or after a minute away;
+  in voice, watching, sending a file or with text not sent it only says that there is one.
 - `src/profile.js`: the app's profile file, in and out.
 - `src/qr.js`: a QR code through the camera.
 - `check.html`: tries a phone's microphone behind a locked screen, its camera, a room and

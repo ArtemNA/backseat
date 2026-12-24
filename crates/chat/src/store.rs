@@ -35,6 +35,15 @@ pub trait ChatStore: Send {
     fn ack(&mut self, id: &str, by: &str) -> Result<(), String>;
     /// How many others have message `id`.
     fn acks(&self, id: &str) -> Result<usize, String>;
+    /// `by` has all the messages of `conv` on `day`: the newest of `author`'s not marked so yet.
+    fn ack_day(&mut self, conv: &str, day: i64, author: &str, by: &str) -> Result<Option<String>, String> {
+        let _ = (conv, day, author, by);
+        Ok(None)
+    }
+    /// Everyone who wrote a kept message, with the name on their last one: (key, name).
+    fn authors(&self) -> Result<Vec<(String, String)>, String> {
+        Ok(vec![])
+    }
     /// Every chat that holds messages, with its last message's time, newest first.
     fn convs(&self) -> Result<Vec<(String, i64)>, String>;
     /// The message a file was shared with.
@@ -457,6 +466,18 @@ impl ChatStore for SqliteStore {
 
     fn acks(&self, id: &str) -> Result<usize, String> {
         self.db.query_row("SELECT COUNT(*) FROM acks WHERE id = ?1", params![id], |r| r.get::<_, i64>(0)).map(|n| n as usize).map_err(e)
+    }
+
+    fn ack_day(&mut self, conv: &str, day: i64, author: &str, by: &str) -> Result<Option<String>, String> {
+        let mut st = self.db.prepare_cached("INSERT OR IGNORE INTO acks (id, by_key) SELECT id, ?4 FROM messages WHERE conv = ?1 AND day = ?2 AND json_extract(json, '$.author') = ?3 ORDER BY ts RETURNING id").map_err(e)?;
+        let rows = st.query_map(params![conv, day, author, by], |r| r.get(0)).map_err(e)?;
+        Ok(rows.collect::<Result<Vec<String>, _>>().map_err(e)?.pop())
+    }
+
+    fn authors(&self) -> Result<Vec<(String, String)>, String> {
+        let mut st = self.db.prepare("SELECT json_extract(json, '$.author') AS author, json_extract(json, '$.name'), MAX(ts) FROM messages GROUP BY author").map_err(e)?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
     fn push_addresses(&self, room: &str, key: Option<&str>) -> Result<Vec<Kept>, String> {

@@ -8,7 +8,7 @@ const SAVE_MS = 1000;
 
 /**
  * Events (`detail`): `message` {message, live}, `delivered` {id, count}, `peer` {peer, key, name,
- * trusted}, `gone` {peer}, `key-changed` {key, name}, `in-between` {peer, key, name},
+ * trusted}, `gone` {peer}, `limits` {peer} (what may go to and from them changed: `maxFile`), `key-changed` {key, name}, `in-between` {peer, key, name},
  * `file-asked` {peer, file, xfer, offset, rate}, `file-rate` {peer, xfer, rate}, `file-stop`
  * {peer, xfer}, `file-refused` {peer, xfer, why} and `piece` {peer, xfer, offset, body} (files.js),
  * `too-old` {peer}, `busy` {peer, since, now} (another device of this person is in voice or
@@ -29,6 +29,7 @@ export class RoomChat extends EventTarget {
     this.#links = links;
     this.#shows = shows;
     this.#chat = new engine.Chat(profile.key, profile.pq, name, room, (peer, text) => links.sendText(peer, text), text => this.#tell(JSON.parse(text)), peer => links.binding(peer) ?? '');
+    this.#chat.setLimits(peer => { const limits = links.limits(peer); return limits ? JSON.stringify(limits) : undefined; });
     const { signal } = this.#stop;
     if (sender) this.#chat.setPusher(text => this.#push(sender, JSON.parse(text)));
     if (push) this.#chat.setPush(JSON.stringify(push));
@@ -36,6 +37,7 @@ export class RoomChat extends EventTarget {
     this.addEventListener('peer', e => { if (e.detail.trusted) this.#know(e.detail.key, e.detail.name); }, { signal });
     links.addEventListener('open', e => this.#chat.open(e.detail.peer), { signal });
     links.addEventListener('closed', e => this.#chat.closed(e.detail.peer), { signal });
+    links.addEventListener('path', e => this.#emit('limits', { peer: e.detail.peer }), { signal });
     links.addEventListener('text', e => this.#chat.frame(e.detail.peer, e.detail.text), { signal });
     links.addEventListener('data', e => this.#data(e.detail), { signal });
     // A phone may end a page in the background without another word.
@@ -51,11 +53,11 @@ export class RoomChat extends EventTarget {
   get room() { return this.#chat.room(); }
   privateWith(key) { return this.#chat.private(key); }
 
-  /** Sends a message; its id. Throws 'nobody' (no one it is for is here), 'big' or 'empty'. */
-  send(conv, text, replyTo) { return this.#chat.send(conv, text, replyTo); }
+  /** Sends a message; its id. `later`: also with no one here to take it, they fetch it once they are. Throws 'nobody' (no one it is for is here), 'big' or 'empty'. */
+  send(conv, text, replyTo, later = false) { return this.#chat.send(conv, text, replyTo, later); }
 
   /** Sends a message with files, [{name, size, sha256}]; it, with their ids. Throws as `send`. */
-  share(conv, text, replyTo, files) { return JSON.parse(this.#chat.shareFiles(conv, text, replyTo, JSON.stringify(files))); }
+  share(conv, text, replyTo, files, later = false) { return JSON.parse(this.#chat.shareFiles(conv, text, replyTo, JSON.stringify(files), later)); }
 
   /** Done when this chat is over. */
   get signal() { return this.#stop.signal; }
@@ -65,6 +67,8 @@ export class RoomChat extends EventTarget {
   fileRate(peer, xfer, rate) { this.#chat.fileRate(peer, xfer, rate); }
   stopFile(peer, xfer) { this.#chat.stopFile(peer, xfer); }
   refuseFile(peer, xfer, why) { this.#chat.refuseFile(peer, xfer, why); }
+  /** The largest file that may go to or from `peer` now. */
+  maxFile(peer) { return this.#links.limits(peer)?.max_file ?? Infinity; }
   fileRoom(peer) { return this.#links.fileRoom(peer); }
   sendPiece(peer, xfer, offset, body) {
     const piece = this.#stop.signal.aborted ? [] : this.#chat.piece(peer, xfer, offset, body);
@@ -84,6 +88,10 @@ export class RoomChat extends EventTarget {
   firstInVoice() { this.#chat.firstInVoice(); }
 
   delivered(id) { return this.#chat.delivered(id); }
+  /** Whether another device of this person has our message `id`: it gives it to whoever it meets. */
+  onOurDevice(id) { return this.#chat.onOurDevice(id); }
+  /** Everyone who wrote what is kept, as they are shown: key to name. */
+  authors() { return JSON.parse(this.#chat.authors()); }
   /** How the person with `key`, who calls themselves `name`, is shown. */
   personName(name, key) { return this.#chat.personName(name, key); }
 
@@ -105,6 +113,9 @@ export class RoomChat extends EventTarget {
 
   /** The person's other devices look whether they lack something of chat `conv`. */
   tellDevices(conv) { this.#chat.tellDevices(conv); }
+
+  /** Something of ours came to `conv` from another device of ours: the others here fetch it. */
+  passOn(conv) { this.#chat.passOn(conv); }
 
   /** This phone's subscription changed (`push.js`); null: no notifications any more. */
   setPush(mine) { this.#chat.setPush(mine ? JSON.stringify(mine) : undefined); }

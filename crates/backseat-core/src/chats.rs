@@ -335,7 +335,8 @@ pub fn downloads(room: &str) -> std::path::PathBuf {
 }
 
 /// Chats with something new, for our other devices (`tell_devices`, with the next tick).
-static NEW_IN: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+/// True: some of it is ours, from another device maybe, and the others may have no link with it.
+static NEW_IN: Mutex<std::collections::BTreeMap<String, bool>> = Mutex::new(std::collections::BTreeMap::new());
 
 fn engines() -> Vec<Arc<Engine>> {
     state().lock().unwrap().rooms.values().map(|r| r.engine.clone()).collect()
@@ -375,8 +376,11 @@ fn start_ticker() {
             crate::dm_direct::prune();
             recheck_unlisted();
             let here = crate::idle::at_hand();
-            for conv in std::mem::take(&mut *NEW_IN.lock().unwrap()) {
+            for (conv, ours) in std::mem::take(&mut *NEW_IN.lock().unwrap()) {
                 tell_devices(&conv);
+                if ours {
+                    engines().iter().for_each(|e| e.pass_on(&conv));
+                }
             }
             for e in engines() {
                 e.set_here(here);
@@ -569,7 +573,7 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
         return crate::devices::on_busy(since, now);
     }
     if let Event::Message { msg, .. } = &e {
-        NEW_IN.lock().unwrap().insert(msg.conv.clone());
+        *NEW_IN.lock().unwrap().entry(msg.conv.clone()).or_default() |= msg.author == my;
     }
     let mut direct_step = None;
     // Whether files from its author may come by themselves here (0.5: only once allowed, for

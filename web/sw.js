@@ -1,32 +1,43 @@
-// Opens the app with no network. With one, the files always come from it, so an update is
-// there at the next start; the copy kept here only stands in.
+// Gives the app's files, the whole of one build, with a network or without. A new build is
+// downloaded beside it, checked, and used when the page says so (src/update.js) or when no page is
+// open. `publish.mjs` writes the two lines below; straight from the code the files are the network's.
 import { pickLanguage } from './src/install.js';
 import * as store from './src/kept.js';
 import { after, messages, read, shown } from './src/pushed.js';
+import { keepAll } from './src/shipped.js';
 import { STRINGS } from './src/strings.js';
 
-const KEPT = 'backseat';
+const BUILD = 0;
+const FILES = {};
+
+const KEPT = `backseat-${BUILD}`;
+/** The cache of the app before builds had numbers: its page knows nothing of updates. */
+const FIRST = 'backseat';
 /** Messages kept for the chat until its room is opened; the oldest go first. */
 const WAITING = 500;
 
-self.addEventListener('install', () => self.skipWaiting());
-self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));
+const ours = async () => (await caches.keys()).filter(name => name === FIRST || name.startsWith('backseat-'));
+
+self.addEventListener('install', event => event.waitUntil((async () => {
+  const others = await Promise.all((await ours()).filter(name => name !== KEPT).map(name => caches.open(name)));
+  await keepAll(FILES, await caches.open(KEPT), others);
+  // That page has loaded all it needs, and goes on with it; the next start is this build.
+  if (BUILD === 0 || await caches.has(FIRST)) await self.skipWaiting();
+})()));
+
+self.addEventListener('activate', event => event.waitUntil((async () => {
+  await Promise.all((await ours()).filter(name => name !== KEPT).map(name => caches.delete(name)));
+  await self.clients.claim();
+})()));
+
+self.addEventListener('message', event => { if (event.data === 'use') self.skipWaiting(); });
 
 self.addEventListener('fetch', event => {
   const { request } = event;
   if (request.method !== 'GET' || !request.url.startsWith(self.registration.scope)) return;
-  event.respondWith((async () => {
-    const kept = await caches.open(KEPT);
-    try {
-      const fresh = await fetch(request);
-      if (fresh.ok) event.waitUntil(kept.put(request, fresh.clone()));
-      return fresh;
-    } catch (error) {
-      const old = await kept.match(request, { ignoreSearch: true });
-      if (old) return old;
-      throw error;
-    }
-  })());
+  const path = new URL(request.url).pathname.slice(new URL(self.registration.scope).pathname.length) || 'index.html';
+  if (!Object.hasOwn(FILES, path)) return;
+  event.respondWith((async () => await (await caches.open(KEPT)).match(path) ?? fetch(request))());
 });
 
 /** What a push says, as {tag, title, lines}; its messages are kept for the page's chat. */

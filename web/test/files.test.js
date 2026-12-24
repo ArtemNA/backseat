@@ -33,14 +33,17 @@ class Carrier extends EventTarget {
   say(type, detail) { setImmediate(() => this.other.dispatchEvent(new CustomEvent(type, { detail: { peer: this.other.peer, ...detail } }))); }
   askFile(file, offset, rate, without) {
     if (!this.up || !this.owner || without.includes(this.peer)) return null;
+    if (this.direct) return { direct: true };
     const xfer = String(++Carrier.last);
     this.asked.push({ offset, rate });
     this.say('file-asked', { file, xfer, offset, rate });
-    return { peer: this.peer, xfer };
+    return { peer: this.peer, xfer, owner: this.theirs ?? true };
   }
   fileRate(peer, xfer, rate) { this.rates.push(rate); this.say('file-rate', { xfer, rate }); }
   stopFile(peer, xfer) { this.stopped++; this.say('file-stop', { xfer }); }
   refuseFile(peer, xfer, why) { this.say('file-refused', { xfer, why }); }
+  max = Infinity;
+  maxFile() { return this.max; }
   async fileRoom() { await this.gate; await new Promise(setImmediate); return this.up; }
   sendPiece(peer, xfer, offset, bytes) {
     if (!this.up) return false;
@@ -263,4 +266,70 @@ test('what is done with a file by its name and size', () => {
   assert.equal(plainName('photo\u202Egpj.exe'), 'photogpj.exe');
   assert.equal(plainName('../../a:b.txt'), '.._.._a_b.txt');
   assert.equal(plainName('\u0000'), 'file');
+});
+
+test('one too big for the relay waits for a direct connection', async () => {
+  const { ann, bob, anns, bobs } = two();
+  const [big, small] = [await share(anns, randomBytes(3 * MB)), await share(anns, randomBytes(1000))];
+  bob.direct = true;
+  await bobs.get(big, 'room:r');
+  assert.deepEqual([bobs.state(big.file_id), bob.asked.length], [{ is: 'waiting', received: 0, direct: true }, 0]);
+  // Only its owner knows of the limit yet.
+  bob.direct = false;
+  ann.max = 2 * MB;
+  bob.dispatchEvent(new CustomEvent('limits', { detail: { peer: 1 } }));
+  await until(() => bobs.state(big.file_id).is === 'waiting');
+  assert.deepEqual([bobs.state(big.file_id).direct, ann.sent], [true, 0]);
+  await bobs.get(small, 'room:r');
+  await until(() => bobs.state(small.file_id).is === 'done');
+  // A direct link; then the relay again, on the way.
+  ann.max = Infinity;
+  let open;
+  ann.gate = new Promise(done => { open = done; });
+  bob.dispatchEvent(new CustomEvent('limits', { detail: { peer: 1 } }));
+  assert.equal(bobs.state(big.file_id).is, 'getting');
+  [bob.max, bob.direct] = [2 * MB, true];
+  bob.dispatchEvent(new CustomEvent('limits', { detail: { peer: 1 } }));
+  assert.deepEqual([bobs.state(big.file_id).direct, bob.stopped], [true, 1]);
+  open();
+  [bob.max, bob.direct] = [Infinity, false];
+  bob.dispatchEvent(new CustomEvent('limits', { detail: { peer: 1 } }));
+  await until(() => bobs.state(big.file_id).is === 'done');
+});
+
+test('a file comes from another device of ours, else from its owner', async () => {
+  const { make } = two();
+  const [toPc, atPc, toOwner, atOwner] = [new Carrier(1), new Carrier(2), new Carrier(3), new Carrier(4)];
+  link(toPc, atPc);
+  link(toOwner, atOwner);
+  toPc.theirs = false;
+  const [pc, owner] = [make(new Store(), atPc), make(new Store(), atOwner)];
+  const phone = make(new Store(), toPc, toOwner);
+  const bytes = randomBytes(1000), file = await share(owner, bytes);
+  await phone.get(file, 'room:r');
+  await until(() => phone.state(file.file_id).is === 'done');
+  assert.deepEqual([toPc.asked.length, toOwner.asked.length], [1, 1], 'the PC does not have it');
+  const other = await share(owner, bytes);
+  await pc.share([new File([bytes], 'a.bin')], 'room:r', () => ({ files: [other] }));
+  await phone.get(other, 'room:r');
+  await until(() => phone.state(other.file_id).is === 'done');
+  assert.deepEqual([toPc.asked.length, toOwner.asked.length], [2, 1], 'the PC has this one');
+  toOwner.up = false;
+  const third = await share(owner, bytes);
+  await phone.get(third, 'room:r');
+  await until(() => toPc.asked.length === 3);
+  await new Promise(done => setTimeout(done, 20));
+  assert.equal(phone.state(third.file_id).is, 'waiting', 'the owner may still come');
+});
+
+test('at the start only what the person asked for goes on', async () => {
+  const { ann, bob, bobStore, anns, bobs, make } = two();
+  ann.up = false; bob.up = false;
+  const [asked, itself] = [await share(anns, randomBytes(10)), await share(anns, randomBytes(10))];
+  await bobs.get(asked, 'room:r');
+  await bobs.get(itself, 'room:r', false);
+  const again = make(bobStore, bob);
+  await again.start();
+  await until(() => again.state(asked.file_id).is === 'waiting');
+  assert.equal(again.state(itself.file_id).is, 'remote');
 });

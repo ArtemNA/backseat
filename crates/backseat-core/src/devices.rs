@@ -70,6 +70,7 @@ fn run(app: Weak<App>) {
         std::thread::sleep(Duration::from_secs(1));
         let Some(app) = app.upgrade() else { return };
         tell_busy(&app);
+        look(&app);
         // The state file is read now and then only.
         if n % 10 == 0 {
             used = used || on();
@@ -199,6 +200,48 @@ pub(crate) fn leave() {
     all.into_values().filter_map(|m| m.session).for_each(|s| s.leave());
 }
 
+/// Who has proven their key in a room, by the member's id: (name, key). A link that broke says
+/// nothing of the key any more, while the server keeps a lost member's place for 20 s (a phone
+/// whose app was closed): it is the same person until they have left, or go by another name.
+#[derive(Default)]
+struct Known(HashMap<u64, (String, String)>);
+
+impl Known {
+    /// The members now and who of them is proven now; gives everyone's key known.
+    fn now(&mut self, members: &[(u64, String)], proven: HashMap<u64, String>) -> HashMap<u64, String> {
+        self.0.retain(|id, (name, _)| members.iter().any(|(i, n)| i == id && n == name));
+        for (id, key) in proven {
+            if let Some((_, name)) = members.iter().find(|(i, _)| *i == id) {
+                self.0.insert(id, (name.clone(), key));
+            }
+        }
+        self.0.iter().map(|(id, (_, key))| (*id, key.clone())).collect()
+    }
+}
+
+/// By room.
+static KNOWN: Mutex<std::collections::BTreeMap<String, Known>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// The key of each member of the session's room who has proven it.
+pub(crate) fn keys(s: &Session) -> HashMap<u64, String> {
+    let members: Vec<_> = s.peers().into_iter().map(|p| (p.id, p.name)).collect();
+    let proven = chats::keys_in(&s.room);
+    KNOWN.lock().unwrap().entry(s.room.clone()).or_default().now(&members, proven)
+}
+
+/// Keeps `keys` of every room we are in, the ones in the background too.
+fn look(app: &App) {
+    let all = sessions(app);
+    KNOWN.lock().unwrap().retain(|room, _| all.iter().any(|s| s.room == *room));
+    all.iter().for_each(|s| drop(keys(s)));
+}
+
+/// Whether a member may be another device of ours whose key is not here yet: by our name. It
+/// may be a stranger as well, so it is shown, only not as one more of us.
+pub(crate) fn may_be_ours(me: &str, id: u64, name: &str, keys: &HashMap<u64, String>, no_link: bool) -> bool {
+    no_link && name == me && !keys.contains_key(&id)
+}
+
 /// Members to leave out of a list: of one person's devices (`keys`: each member's proven key)
 /// those with nothing going on, but one. `on`: we, or one that speaks, streams or is watched;
 /// `here`: at the device.
@@ -233,6 +276,30 @@ mod tests {
     fn the_rooms_of_one_server() {
         let keys = ["ws://a/ws|TWO|me", "ws://a/ws|ONE|me", "ws://a/ws|ONE|other", "ws://a/ws2|NOT|me", "ws://b/ws|NOT|me", "|NOT|me"].map(String::from);
         assert_eq!(rooms_in(&keys, "ws://a/ws"), ["ONE", "TWO"]);
+    }
+
+    #[test]
+    fn a_key_is_known_until_the_member_leaves() {
+        let mut known = Known::default();
+        let of = |m: &[(u64, &str)]| m.iter().map(|(i, n)| (*i, n.to_string())).collect::<Vec<_>>();
+        let key = |i: u64, k: &str| HashMap::from([(i, k.to_string())]);
+        assert!(known.now(&of(&[(1, "Ann"), (2, "Ann")]), HashMap::new()).is_empty(), "the name proves nothing");
+        assert_eq!(known.now(&of(&[(1, "Ann"), (2, "Ann")]), key(2, "ann")), key(2, "ann"));
+        assert_eq!(known.now(&of(&[(1, "Ann"), (2, "Ann")]), HashMap::new()), key(2, "ann"), "the link broke, the place is kept");
+        assert_eq!(known.now(&of(&[(1, "Ann"), (2, "Ann")]), key(2, "eve")), key(2, "eve"), "what is proven now goes first");
+        assert!(known.now(&of(&[(1, "Ann"), (2, "Bob")]), HashMap::new()).is_empty(), "another name");
+        known.now(&of(&[(2, "Bob")]), key(2, "bob"));
+        assert!(known.now(&of(&[(1, "Ann")]), HashMap::new()).is_empty(), "gone");
+        assert!(known.now(&of(&[(1, "Ann"), (2, "Bob")]), HashMap::new()).is_empty(), "and come anew");
+    }
+
+    #[test]
+    fn who_goes_by_our_name_is_shown_until_proven() {
+        let keys = HashMap::from([(3, "eve".to_string())]);
+        assert!(may_be_ours("Ann", 2, "Ann", &keys, true));
+        assert!(!may_be_ours("Ann", 2, "Bob", &keys, true));
+        assert!(!may_be_ours("Ann", 3, "Ann", &keys, true), "proven, and not ours");
+        assert!(!may_be_ours("Ann", 2, "Ann", &keys, false), "a link is there: whoever it is, they came");
     }
 
     #[test]

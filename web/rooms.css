@@ -10,7 +10,7 @@ body.in #page { display: none; }
   height: var(--height, 100dvh);
   padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
   display: grid;
-  grid-template: minmax(0, 1fr) auto / minmax(0, 1fr);
+  grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr);
   background: var(--main);
   font: 16px/1.4 system-ui, sans-serif;
   -webkit-tap-highlight-color: transparent;
@@ -28,7 +28,7 @@ body.in #page { display: none; }
 .quiet { font-size: 15px; color: var(--muted); }
 #app .quiet:is(p, a) { padding: 12px 16px; }
 
-.list, .screen { grid-area: 1 / 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.list, .screen { grid-area: 2 / 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .screen > * { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .nothing { align-items: center; justify-content: center; }
 
@@ -48,6 +48,10 @@ body.in #page { display: none; }
 .who { position: relative; }
 .who.online::after { content: ''; position: absolute; right: 0; bottom: 0; width: 14px; height: 14px; border: 3px solid var(--main); border-radius: 50%; background: var(--green); }
 
+.who { flex: none; }
+/* The app's moon. */
+.who.away::after { content: ''; position: absolute; right: -2px; bottom: -2px; width: 13px; height: 13px; border: 2px solid var(--main); border-radius: 50%; background: radial-gradient(circle at 30% 30%, var(--main) 0 5px, #f0b232 5.5px); }
+
 .home { display: flex; align-items: center; gap: 4px; padding: 6px 8px 6px 16px; }
 .brand { flex: 1; font-size: 28px; font-weight: 700; color: var(--bright); }
 .rows { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-bottom: env(safe-area-inset-bottom); }
@@ -64,7 +68,9 @@ body.in #page { display: none; }
 .voiced { display: flex; align-items: center; gap: 5px; color: var(--green); }
 .badge { min-width: 24px; height: 24px; padding: 0 7px; display: flex; align-items: center; justify-content: center; border-radius: 12px; background: var(--accent); color: var(--on-accent); font-size: 14px; font-weight: 700; }
 
-.bar { grid-area: 2 / 1; display: flex; align-items: center; gap: 4px; padding: 6px 8px calc(6px + env(safe-area-inset-bottom)) 16px; background: var(--bar); border-top: 1px solid var(--line); }
+.bar { grid-area: 3 / 1; display: flex; align-items: center; gap: 4px; padding: 6px 8px calc(6px + env(safe-area-inset-bottom)) 16px; background: var(--bar); border-top: 1px solid var(--line); }
+.news { grid-area: 1 / 1 / 2 / -1; display: flex; align-items: center; gap: 12px; padding: 8px 8px 8px 16px; background: var(--bar); border-bottom: 1px solid var(--line); }
+.news:empty { display: none; }
 .bar:empty, #app[data-screen=voice] .bar { display: none; }
 #app .now { flex: 1; min-width: 0; min-height: 44px; display: flex; flex-direction: column; justify-content: center; }
 .now strong { font-size: 15px; font-weight: 600; color: var(--green); }
@@ -78,6 +84,8 @@ body.in #page { display: none; }
 .strip { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; background: var(--side); border-bottom: 1px solid var(--line); }
 .strip:empty { display: none; }
 #app .strip p { padding: 0; }
+.strip .quiet { display: flex; gap: 10px; }
+.relayed { display: inline-flex; align-items: center; gap: 4px; margin-left: 8px; vertical-align: bottom; }
 #app .stream { min-height: 56px; padding: 6px 8px 6px 10px; display: flex; align-items: center; gap: 12px; border-radius: 12px; background: var(--select); }
 .stream .live { flex: 1; font-weight: 600; color: var(--bright); }
 .voices { display: flex; align-items: center; gap: 4px; font-size: 15px; }
@@ -199,7 +207,7 @@ form label { display: flex; flex-direction: column; gap: 6px; font-size: 15px; }
 
 @media (max-width: 899px), (max-height: 499px) {
   #app:not([data-screen=home]) .list, #app[data-screen=home] .screen { display: none; }
-  .watching > div:first-child, .watching .strip { display: none; }
+  .watching > div:first-child, .watching .strip > :not(.voices) { display: none; }
 }
 
 /* A tablet: the list and the voice bar at the left, the room beside, its chat at the right. */
@@ -212,7 +220,7 @@ form label { display: flex; flex-direction: column; gap: 6px; font-size: 15px; }
   #app .row.here { background: var(--select); }
   #app:is([data-screen=room], [data-screen=private]) .top { padding-left: 16px; }
   .home .brand { font-size: 22px; }
-  .screen { grid-area: 1 / 2 / 3 / 3; }
+  .screen { grid-area: 2 / 2 / 4 / 3; }
   #app[data-screen=voice] .bar:not(:empty) { display: flex; }
   .bar { border-right: 1px solid var(--line); }
   #app .composer { padding-bottom: calc(8px + env(safe-area-inset-bottom)); }
