@@ -6,6 +6,7 @@ import { Links } from './links.js';
 import { newProfile } from './profile.js';
 import { scan } from './qr.js';
 import { Room } from './room.js';
+import { VIDEO } from './sdp.js';
 
 const $ = id => document.getElementById(id);
 
@@ -205,12 +206,13 @@ on('join', 'click', async () => {
 
     step('Заходжу в кімнату. Сервер може прокидатися до хвилини');
     room = new Room($('server').value.trim(), { room: code, name: $('name').value.trim() || 'phone' });
-    links = new Links(room, { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+    links = new Links(room, { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }], without: JSON.parse(kept('not-shown') || '[]') });
     chat = new RoomChat(loaded, { profile: newProfile(loaded), name: $('name').value.trim() || 'phone', room: code, links });
     room.addEventListener('welcome', e => { welcome = true; report('у кімнаті, інших:', e.detail.peers.length); });
     room.addEventListener('down', () => report('немає сервера, пробую знову'));
     room.addEventListener('error', e => { refused = e.detail; report('сервер:', e.detail); });
-    links.addEventListener('open', e => report('з’єднано з', e.detail.peer));
+    let opened = 0;
+    links.addEventListener('open', e => { opened++; report('з’єднано з', e.detail.peer); });
     links.addEventListener('closed', e => report('з’єднання закрито:', e.detail.peer));
     links.addEventListener('track', e => {
       const { what, track } = e.detail;
@@ -269,17 +271,38 @@ on('join', 'click', async () => {
     else {
       step('Дивлюся стрім 20 секунд');
       $('stream').hidden = false;
-      room.send({ type: 'subscribe', streamer: streamer.id, quality: '720p30 2000' });
+      const watch = () => room.send({ type: 'subscribe', streamer: streamer.id, quality: '720p30 2000' });
+      const format = pt => Object.keys(VIDEO).find(name => VIDEO[name].pt === pt) ?? '?';
+      watch();
       const picture = async () => {
         const all = [...(await links.stats(streamer.id))?.values() ?? []];
         const video = all.find(s => s.type === 'inbound-rtp' && s.kind === 'video');
         const road = all.find(s => s.type === 'candidate-pair' && s.nominated && s.bytesReceived) ?? all.find(s => s.type === 'transport');
-        return { bytes: road?.bytesReceived ?? 0, packets: video?.packetsReceived ?? 0, frames: video?.framesDecoded ?? 0, came: video?.framesReceived ?? 0, freezes: video?.freezeCount ?? 0, lost: video?.packetsLost ?? 0, size: `${video?.frameWidth ?? 0}x${video?.frameHeight ?? 0}`, codec: all.find(s => s.id === video?.codecId)?.mimeType?.slice(6) ?? '?', by: video?.decoderImplementation ?? '?' };
+        return { bytes: road?.bytesReceived ?? 0, packets: video?.packetsReceived ?? 0, frames: video?.framesDecoded ?? 0, came: video?.framesReceived ?? 0, freezes: video?.freezeCount ?? 0, lost: video?.packetsLost ?? 0, size: `${video?.frameWidth ?? 0}x${video?.frameHeight ?? 0}`, codec: format(all.find(s => s.id === video?.codecId)?.payloadType), by: video?.decoderImplementation ?? '?' };
       };
-      const formats = links.formats(streamer.id);
+      let formats = links.formats(streamer.id);
       report('стрім: спільні формати:', formats.join(' ') || 'немає');
       await pause(5000);
-      const from = await picture();
+      let from = await picture();
+      const dark = [];
+      // Named by the browser, come and not shown: without it the app sends another. Chromium
+      // does not say what came before it has shown any; then only H.264 is left, which every
+      // phone shows.
+      while (from.packets > 50 && !from.frames && formats.length > 1) {
+        const bad = formats.includes(from.codec) ? [from.codec] : formats.filter(name => name !== 'H264');
+        if (bad.length === formats.length) break;
+        dark.push(...bad);
+        report(`стрім: приходить (${from.packets} пакетів), а картинки немає; пробую без ${bad.join(' і ')}`);
+        keep('not-shown', JSON.stringify([...new Set([...JSON.parse(kept('not-shown') || '[]'), ...bad])]));
+        room.send({ type: 'unsubscribe', streamer: streamer.id });
+        const before = opened;
+        links.refuse(streamer.id, bad);
+        if (!await until(() => opened > before, 40000)) break;
+        formats = links.formats(streamer.id);
+        watch();
+        await pause(5000);
+        from = await picture();
+      }
       await pause(15000);
       const to = await picture();
       const rate = (to.frames - from.frames) / 15;
@@ -288,7 +311,7 @@ on('join', 'click', async () => {
       report(`стрім: усього даних за 15 с ${((to.bytes - from.bytes) / 1000).toFixed(0)} КБ, доріжка ${track ? `${track.readyState}${track.muted ? ', мовчить' : ''}` : 'немає'}, відео ${$('stream').paused ? 'стоїть' : 'грає'} ${$('stream').videoWidth}x${$('stream').videoHeight}`);
       // Much came over the connection and none of it as a picture: a format not in `formats`.
       const foreign = !to.packets && to.bytes - from.bytes > 500_000;
-      result('Стрім', rate > 20, rate > 0 ? `${to.codec} ${to.size}, ${rate.toFixed(0)} кадрів/с, завмирань: ${to.freezes - from.freezes}`
+      result('Стрім', rate > 20, rate > 0 ? `${to.codec} ${to.size}, ${rate.toFixed(0)} кадрів/с, завмирань: ${to.freezes - from.freezes}${dark.length ? `; без ${dark.join(', ')}, бо картинки не було` : ''}`
         : foreign ? `іде у форматі, якого цей телефон не показує. У вікні стріму на ПК вибери ${formats[0] === 'H264' ? 'H.264' : formats.join(', ')}`
         : to.packets ? `${to.codec} приходить, але не показується` : 'нічого не приходить');
       room.send({ type: 'unsubscribe', streamer: streamer.id });
@@ -378,6 +401,7 @@ on('again', 'click', () => {
   for (const what of Object.keys(results)) delete results[what];
   keep('check-report', '');
   keep('check-results', '{}');
+  localStorage.removeItem('not-shown');
   showResults();
   $('report').textContent = '';
 });
