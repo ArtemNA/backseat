@@ -274,6 +274,8 @@ fn start(s: &Arc<Session>, name: &str) -> bool {
             e.on_data(peer, &d);
         }
     });
+    crate::push::attach(&engine);
+    engine.set_here(crate::idle::at_hand());
     engine.attach_files(Arc::new(FileLink(Arc::downgrade(&links))), downloads(&room));
     let caps = state().lock().unwrap().caps;
     engine.set_file_caps(caps.0, caps.1);
@@ -324,7 +326,9 @@ fn start_ticker() {
             std::thread::sleep(std::time::Duration::from_secs(5));
             crate::dm_direct::prune();
             let engines: Vec<Arc<Engine>> = state().lock().unwrap().rooms.values().map(|r| r.engine.clone()).collect();
+            let here = crate::idle::at_hand();
             for e in engines {
+                e.set_here(here);
                 e.tick();
             }
         })
@@ -547,6 +551,13 @@ fn engine(room: &str) -> Option<(Arc<Engine>, bool)> {
     Some((r.engine.clone(), r.session.upgrade().is_some()))
 }
 
+/// Tells the phones of who is away that we did `event` in `room` (`chat::push::STREAM`, `VOICE`).
+pub(crate) fn push_event(room: &str, event: &'static str) {
+    if let Some((e, true)) = engine(room) {
+        e.push_event(event);
+    }
+}
+
 /// Sends a direct connection's step to `key` over room `room`'s chat links (`dm_direct`).
 pub(crate) fn send_direct(room: &str, key: &str, what: &str, id: &str, text: &str) -> bool {
     engine(room).filter(|(_, alive)| *alive).is_some_and(|(e, _)| e.send_direct(key, what, id, text))
@@ -673,7 +684,7 @@ pub struct ChatConv {
     /// Their key, in a private chat.
     pub key: Option<String>,
     pub unread: u32,
-    /// Someone it is for is online (a message can go).
+    /// Someone it is for is online, or their phone is told (a message can go).
     pub online: bool,
 }
 
@@ -705,7 +716,7 @@ pub fn chat_convs(room: &str) -> Vec<ChatConv> {
     let room_conv = e.room().to_string();
     // A direct connection: only the private chat with the other person (and those before).
     let direct = room_conv.starts_with("room:direct-");
-    let mut out = if direct { vec![] } else { vec![ChatConv { conv: room_conv.clone(), name: String::new(), key: None, unread: unread(&room_conv), online: !peers.is_empty() }] };
+    let mut out = if direct { vec![] } else { vec![ChatConv { conv: room_conv.clone(), name: String::new(), key: None, unread: unread(&room_conv), online: !peers.is_empty() || (alive && e.push_reaches(&room_conv)) }] };
     let mut seen = std::collections::HashSet::new();
     for c in history {
         if let Some((a, b)) = chat::dm_keys(&c) {
@@ -800,6 +811,8 @@ pub struct DmItem {
     pub name: String,
     pub unread: u32,
     pub via: Option<String>,
+    /// The room whose chat tells their phone while they are away, if one does.
+    pub phone: Option<String>,
     /// Has messages (else: someone online in a shared room, no chat yet).
     pub history: bool,
 }
@@ -847,6 +860,7 @@ pub fn chat_dms() -> Vec<DmItem> {
     if let Some((_, e, _)) = engines.first() {
         name_from_history(e, &convs, &me);
     }
+    let mut phones: HashMap<String, String> = convs.iter().filter_map(|c| engines.iter().find(|(_, e, alive)| *alive && e.push_reaches(c)).map(|(r, ..)| (c.clone(), r.clone()))).collect();
     let st = state().lock().unwrap();
     let mut out = vec![];
     let mut listed = std::collections::HashSet::new();
@@ -855,9 +869,9 @@ pub fn chat_dms() -> Vec<DmItem> {
         let other = if a == me { b } else { a }.to_string();
         listed.insert(other.clone());
         let on = online.get(&other);
-        out.push(DmItem { unread: st.unread.get(&(String::new(), c.clone())).copied().unwrap_or(0), name: st.names.get(&other).cloned().or_else(|| on.map(|o| o.1.clone())).unwrap_or_else(|| other.chars().take(8).collect::<String>()), via: on.map(|o| o.0.clone()), conv: c, key: other, history: true });
+        out.push(DmItem { unread: st.unread.get(&(String::new(), c.clone())).copied().unwrap_or(0), name: st.names.get(&other).cloned().or_else(|| on.map(|o| o.1.clone())).unwrap_or_else(|| other.chars().take(8).collect::<String>()), via: on.map(|o| o.0.clone()), phone: phones.remove(&c), conv: c, key: other, history: true });
     }
-    let mut extra: Vec<DmItem> = online.iter().filter(|(k, _)| !listed.contains(*k)).map(|(k, (r, n))| DmItem { conv: chat::dm_conv(&me, k), key: k.clone(), name: n.clone(), unread: 0, via: Some(r.clone()), history: false }).collect();
+    let mut extra: Vec<DmItem> = online.iter().filter(|(k, _)| !listed.contains(*k)).map(|(k, (r, n))| DmItem { conv: chat::dm_conv(&me, k), key: k.clone(), name: n.clone(), unread: 0, via: Some(r.clone()), phone: None, history: false }).collect();
     extra.sort_by(|a, b| a.name.cmp(&b.name));
     out.extend(extra);
     out

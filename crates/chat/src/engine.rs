@@ -25,7 +25,7 @@ pub const MAX_FRAME: usize = 60_000;
 /// Live messages a member may send a second; more are dropped.
 const LIVE_PER_SEC: u32 = 20;
 /// A message may be this far ahead of our clock (the author's clock runs fast).
-const AHEAD_MS: i64 = 10 * 60_000;
+pub(crate) const AHEAD_MS: i64 = 10 * 60_000;
 /// Ids per "ids" frame, and per "get".
 const IDS_PER_FRAME: usize = 1000;
 const GET_PER_FRAME: usize = 200;
@@ -71,6 +71,12 @@ enum Frame {
     /// `what` is "invite", "answer", "decline" or "cancel"; `id` the invite's; `text` the
     /// connection's invite or answer text. Not kept: it is for now only.
     Direct { what: String, id: String, #[serde(default)] text: String },
+    /// Where to send notifications for the sender's phone `device` (`push`); none: nowhere any
+    /// more. Older versions ignore it and the next one.
+    Push { device: String, #[serde(default, skip_serializing_if = "Option::is_none")] to: Option<crate::push::Address> },
+    /// Whether the sender's person has this device in front of them. Said by 0.6 and later;
+    /// one that never says is taken as in front.
+    Here { active: bool },
 }
 
 /// The longest invite or answer text of a direct connection taken from a member.
@@ -115,6 +121,8 @@ enum Write {
     Pin(String, Vec<u8>),
     /// The key for a name in this room (`ChatStore::set_named_key`).
     NameKey(String, String),
+    /// A phone's address for notifications, or none any more: key, device.
+    Push(String, String, Option<crate::push::Address>),
 }
 
 /// Idle read-only ways in to the store kept for the next reads (`Engine::read`).
@@ -166,6 +174,10 @@ struct Peer {
     key: Option<String>,
     name: String,
     proven: bool,
+    /// Proven with the key known for the name (`Event::Peer`), or trusted by the user since.
+    trusted: bool,
+    /// They have that device in front of them (`Frame::Here`).
+    active: bool,
     /// Their proof held and the link's keys are set; waiting for their `Frame::Ready` (since).
     pending: bool,
     pending_since: i64,
@@ -221,6 +233,7 @@ pub struct Engine {
     pub(crate) events: Events,
     now: Now,
     pub(crate) files: crate::files::Files,
+    pub(crate) push: crate::push::Push,
     /// Tests only: STREAMER_DEBUG_CHAT_NO_SYNC: nothing is caught up on.
     no_sync: bool,
     /// Tests only: STREAMER_DEBUG_CHAT_LEAK_DM: private messages go to everyone and are taken
@@ -309,6 +322,7 @@ impl Engine {
             send: Box::new(send),
             events: Arc::new(events),
             files: Default::default(),
+            push: Default::default(),
             now: Box::new(now),
             no_sync: std::env::var_os("STREAMER_DEBUG_CHAT_NO_SYNC").is_some(),
             leak_dm: std::env::var_os("STREAMER_DEBUG_CHAT_LEAK_DM").is_some(),
@@ -327,6 +341,37 @@ impl Engine {
         if let Err(e) = self.write(|s| s.add_name_key(&self.room, &crate::files::name_key(name), key)) {
             eprintln!("chat: cannot keep a name's key: {e}");
         }
+        let peers: Vec<PeerId> = {
+            let mut i = self.inner.lock().unwrap();
+            i.peers.iter_mut().filter(|(_, p)| p.proven && !p.trusted && p.key.as_deref() == Some(key)).map(|(id, p)| { p.trusted = true; *id }).collect()
+        };
+        if let Some((device, to)) = self.push.address_for(key) {
+            peers.into_iter().for_each(|p| self.send_push_address(p, &device, Some(to.clone())));
+        }
+    }
+
+    /// The members here whose key is trusted for their name: (peer, key).
+    pub(crate) fn trusted_peers(&self) -> Vec<(PeerId, String)> {
+        self.inner.lock().unwrap().peers.iter().filter(|(_, p)| p.proven && p.trusted).filter_map(|(id, p)| Some((*id, p.key.clone()?))).collect()
+    }
+
+    /// The keys of who is here with a device in front of them.
+    pub(crate) fn active_keys(&self) -> HashSet<String> {
+        self.inner.lock().unwrap().peers.values().filter(|p| p.proven && p.active).filter_map(|p| p.key.clone()).collect()
+    }
+
+    pub(crate) fn send_push_address(&self, peer: PeerId, device: &str, to: Option<crate::push::Address>) {
+        self.send_frame(peer, &frame(&Frame::Push { device: device.into(), to }));
+    }
+
+    pub(crate) fn tell_here(&self, active: bool) {
+        for (peer, ..) in self.peers() {
+            self.send_frame(peer, &frame(&Frame::Here { active }));
+        }
+    }
+
+    pub(crate) fn now_ms(&self) -> i64 {
+        (self.now)()
     }
 
     /// What ties a link proof to the link with a member (the links' `binding`: both DTLS
@@ -393,6 +438,15 @@ impl Engine {
                         eprintln!("chat: cannot keep a name's key: {e}");
                     }
                 }
+                Write::Push(key, device, to) => {
+                    let kept = self.write(|s| match to {
+                        Some(to) => s.keep_push(&self.room, &crate::push::Kept { key, device, to }),
+                        None => s.drop_push(Some(&self.room), &key, &device),
+                    });
+                    if let Err(e) = kept {
+                        eprintln!("chat: cannot keep a phone's address: {e}");
+                    }
+                }
                 Write::Pin(key, pq) => {
                     if let Err(e) = self.write(|s| s.pin_pq(&key, &pq)) {
                         eprintln!("chat: cannot keep a post-quantum key: {e}");
@@ -454,6 +508,7 @@ impl Engine {
     /// again every few minutes.
     pub fn tick(&self) {
         self.files_retry();
+        self.push_tick();
         let now = (self.now)();
         // A link whose other side never said its keys were made (`Frame::Ready`): its layer
         // failed there; said once (it stays out until the link is made anew).
@@ -547,6 +602,8 @@ impl Engine {
                 key: None,
                 name: String::new(),
                 proven: false,
+                trusted: false,
+                active: true,
                 pending: false,
                 pending_since: 0,
                 my_digest,
@@ -665,7 +722,14 @@ impl Engine {
         if !trusted {
             eprintln!("chat: {peer} proved a key that is not the one known for its name here; its media waits for the user");
         }
+        p.trusted = trusted;
         events.push(Event::Peer { peer, key: key.clone(), name: p.name.clone(), trusted });
+        if !self.push.here() {
+            out.push((peer, frame(&Frame::Here { active: false })));
+        }
+        if let Some((device, to)) = self.push.address_for(&key).filter(|_| trusted) {
+            out.push((peer, frame(&Frame::Push { device, to: Some(to) })));
+        }
         later.push(Later::PeerBack(key.clone()));
         self.haves(peer, &key, now, false, out);
     }
@@ -741,12 +805,14 @@ impl Engine {
         // Kept before it goes out (an ack finds it), out of the lock; who gets it is taken
         // after that: one proven meanwhile either is among them or its catch-up (`haves`,
         // read after its proof) already has it.
-        if to(&self.inner.lock().unwrap()).is_empty() {
+        // Nobody here: for the phones of who is away, when they told where to notify them.
+        if to(&self.inner.lock().unwrap()).is_empty() && !self.push_reaches(conv) {
             return Err(SendError::NobodyOnline);
         }
         self.write(|s| s.add(&msg)).map_err(SendError::Store)?;
         let to = to(&self.inner.lock().unwrap());
         self.flush(to.into_iter().map(|p| (p, f.clone())).collect(), vec![Event::Message { msg: msg.clone(), live: true }]);
+        self.push_message(&msg);
         Ok(msg)
     }
 
@@ -923,6 +989,14 @@ impl Engine {
                     events.push(Event::Direct { peer, key, name: p.name.clone(), what, id, text });
                 }
             }
+            Frame::Push { device, to } => {
+                // From who is known by this name only: notifications are for those the user knows.
+                let holds = to.as_ref().is_none_or(|t| t.holds()) && (1..=32).contains(&device.len());
+                if holds && (p.trusted || to.is_none()) {
+                    writes.push(Write::Push(key, device, to));
+                }
+            }
+            Frame::Here { active } => p.active = active,
             Frame::Msg { m, live } => {
                 if live {
                     let sec = now.div_euclid(1000);
@@ -1014,7 +1088,7 @@ impl Engine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::model::room_conv;
     use crate::store::SqliteStore;
@@ -1040,20 +1114,20 @@ mod tests {
     }
 
     /// Engines on an in-memory network: frames queue up and are delivered by `pump`.
-    struct Net {
+    pub(crate) struct Net {
         queue: Arc<Mutex<VecDeque<(PeerId, PeerId, String)>>>,
-        engines: HashMap<PeerId, Arc<Engine>>,
+        pub(crate) engines: HashMap<PeerId, Arc<Engine>>,
         events: HashMap<PeerId, Arc<Mutex<Vec<Event>>>>,
         links: HashSet<(PeerId, PeerId)>,
-        clock: Arc<AtomicI64>,
+        pub(crate) clock: Arc<AtomicI64>,
     }
 
     impl Net {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self { queue: Arc::default(), engines: HashMap::new(), events: HashMap::new(), links: HashSet::new(), clock: Arc::new(AtomicI64::new(20_000 * DAY_MS + 3_600_000)) }
         }
 
-        fn add(&mut self, id: PeerId, name: &str, room: &str, store: SqliteStore, me: Identity) {
+        pub(crate) fn add(&mut self, id: PeerId, name: &str, room: &str, store: SqliteStore, me: Identity) {
             let (q, ev, clock) = (self.queue.clone(), Arc::new(Mutex::new(vec![])), self.clock.clone());
             let ev2 = ev.clone();
             let e = Engine::with_clock(me, name, room_conv(room), Box::new(store), move |to, f| q.lock().unwrap().push_back((id, to, f.to_string())), move |e| ev2.lock().unwrap().push(e), move || clock.load(Ordering::SeqCst));
@@ -1063,20 +1137,20 @@ mod tests {
             self.events.insert(id, ev);
         }
 
-        fn link(&mut self, a: PeerId, b: PeerId) {
+        pub(crate) fn link(&mut self, a: PeerId, b: PeerId) {
             self.links.insert((a.min(b), a.max(b)));
             self.engines[&a].link_open(b);
             self.engines[&b].link_open(a);
             self.pump();
         }
 
-        fn unlink(&mut self, a: PeerId, b: PeerId) {
+        pub(crate) fn unlink(&mut self, a: PeerId, b: PeerId) {
             self.links.remove(&(a.min(b), a.max(b)));
             self.engines[&a].link_closed(b);
             self.engines[&b].link_closed(a);
         }
 
-        fn pump(&self) {
+        pub(crate) fn pump(&self) {
             loop {
                 let next = self.queue.lock().unwrap().pop_front();
                 let Some((from, to, f)) = next else { break };
@@ -1086,7 +1160,7 @@ mod tests {
             }
         }
 
-        fn texts(&self, id: PeerId, conv: &str) -> Vec<String> {
+        pub(crate) fn texts(&self, id: PeerId, conv: &str) -> Vec<String> {
             self.engines[&id].history(conv, None, 1000).into_iter().map(|m| m.text).collect()
         }
     }

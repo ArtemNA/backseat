@@ -12,6 +12,9 @@ What is here:
 - `src/sdp.js`: what has to be rewritten between a browser's SDP and the app's.
 - `src/chat.js` and `pkg/` (made by `build.sh` from `crates/chat-web`): the chat, the app's own engine
   in WebAssembly, its history kept by the browser (`src/kept.js`).
+- `src/push.js`, `src/pushed.js`, `sw.js`: notifications while the app is closed. A member's app or
+  page encrypts each for the phone (`crates/chat/src/push.rs`); a page's go through the signaling
+  server (`POST /push`), as push services take none from a page. No screen turns them on yet.
 - `src/profile.js`: the app's profile file, in and out.
 - `src/qr.js`: a QR code through the camera.
 - `check.html`: tries a phone's microphone behind a locked screen, its camera, a room and

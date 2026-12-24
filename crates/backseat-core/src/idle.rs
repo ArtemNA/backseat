@@ -31,6 +31,13 @@ pub fn decide(quiet: Duration, watching: bool, locked: bool) -> Option<Duration>
     (locked || quiet >= if watching { AFTER_WATCHING } else { AFTER }).then_some(quiet)
 }
 
+/// The person is at this computer now: what Backseat shows and plays here is enough, and their
+/// phone stays quiet (`chat::push`). Not known yet: they just started it.
+pub fn at_hand() -> bool {
+    const FOR: Duration = Duration::from_secs(2 * 60);
+    SEEN.lock().unwrap().is_none_or(|s| !s.locked && s.input.elapsed() < FOR)
+}
+
 /// The settings' `"idle_status"`: whether the others see that we are away (on unless set off).
 pub fn status_on(settings: &serde_json::Map<String, serde_json::Value>) -> bool {
     settings.get("idle_status").and_then(|v| v.as_bool()).unwrap_or(true)

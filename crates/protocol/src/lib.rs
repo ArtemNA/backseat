@@ -4,6 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod push;
+
 pub type PeerId = u64;
 
 /// Limits in characters (not bytes).

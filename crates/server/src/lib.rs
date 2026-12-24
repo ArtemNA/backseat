@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+mod push;
 pub mod temp;
 pub use temp::TempKey;
 
@@ -176,6 +177,8 @@ impl Server {
             .route("/ws", get(upgrade))
             // Health check for the host, and the target of the keep-alive request.
             .route("/live", get(|| async { "ok" }))
+            // A notification from a member's web page to a phone's push service.
+            .route("/push", push::route())
             // Invite links: a page that opens the app on that room, or shows the code.
             .route("/j/{code}", get(invite_page))
             // A temporary room's invite: the same page, with its end time.

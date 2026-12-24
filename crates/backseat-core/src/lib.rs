@@ -13,6 +13,7 @@ pub mod dm_direct;
 pub mod file_rights;
 pub mod player;
 mod preview;
+mod push;
 pub use media::session::OLD_VERSION;
 pub use preview::{is_youtube, link_host};
 pub mod sampler;
@@ -575,7 +576,12 @@ pub fn join_voice(app: &Arc<App>) -> Result<(), String> {
     // A Leave of the voice asked just before (`in_order`) is done first.
     settle()?;
     let s = app.session.lock().unwrap().clone().ok_or("not in a room")?;
-    join_voice_of(app, s)
+    let first = s.voice().is_none() && s.voice_members().is_empty();
+    join_voice_of(app, s.clone())?;
+    if first && s.voice().is_some() {
+        chats::push_event(&s.room, chat::push::VOICE);
+    }
+    Ok(())
 }
 
 /// `join_voice` in the room of `s`: the open one, or (`come_back`) one in the background.
@@ -2833,6 +2839,7 @@ pub fn go_live(app: &Arc<App>, req: GoLive) -> Result<(), String> {
     let cfg = live_config(&req)?;
     eprintln!("live: {}x{}@{} {} kbit/s {} audio {}", cfg.mode.width, cfg.mode.height, cfg.mode.fps, cfg.kbit, cfg.codec.short(), if !cfg.audio { "none" } else if cfg.audio_pid.is_some() { "app" } else { "system" });
     s.start_streaming(cfg).inspect_err(|e| eprintln!("go_live failed: {e}"))?;
+    chats::push_event(&s.room, chat::push::STREAM);
     Ok(())
 }
 

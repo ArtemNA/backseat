@@ -45,4 +45,4 @@ function showSteps() {
   button: showButton,
 })[way({ ua: navigator.userAgent, touchPoints: navigator.maxTouchPoints, standalone })]();
 
-navigator.serviceWorker?.register('./sw.js').catch(error => console.warn('service worker:', error));
+navigator.serviceWorker?.register('./sw.js', { type: 'module', updateViaCache: 'none' }).catch(error => console.warn('service worker:', error));

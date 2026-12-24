@@ -3,6 +3,7 @@
 //! every room, as on a PC.
 #![cfg(target_arch = "wasm32")]
 
+use chat::push::Outcome;
 use chat::{Engine, Event, Identity, SendError, SqliteStore};
 use js_sys::Function;
 use serde_json::{json, Value};
@@ -166,6 +167,46 @@ impl Chat {
     /// The user trusts `key` for `name` in this room.
     pub fn trust(&self, name: &str, key: &str) {
         self.engine.trust(name, key);
+    }
+
+    /// `f(json)` sends each notification, {key, device, to, body (base64url), ttl}, and says what
+    /// came of it (`pushed`), later: not during the call.
+    #[wasm_bindgen(js_name = setPusher)]
+    pub fn set_pusher(&self, f: Function) {
+        let f = Here(f);
+        self.engine.set_pusher(move |j| {
+            let f = &f;
+            let job = json!({ "key": j.key, "device": j.device, "to": j.to, "body": chat::push::text(&j.body), "ttl": j.ttl });
+            let _ = f.0.call1(&JsValue::NULL, &job.to_string().into());
+        });
+    }
+
+    /// The push service's answer to a notification: its HTTP status (0: not reached) and Retry-After.
+    pub fn pushed(&self, key: &str, device: &str, status: u16, retry_after: Option<u32>) {
+        self.engine.pushed(key, device, Outcome::of(status, retry_after));
+    }
+
+    /// This phone's subscription (`chat::push::Mine`, JSON) for the members to send to; none: no more.
+    #[wasm_bindgen(js_name = setPush)]
+    pub fn set_push(&self, mine: Option<String>) -> Result<(), JsValue> {
+        self.engine.set_push(mine.map(|m| serde_json::from_str(&m)).transpose().map_err(error)?);
+        self.tell();
+        Ok(())
+    }
+
+    /// Whether the person has this page in front of them.
+    #[wasm_bindgen(js_name = setHere)]
+    pub fn set_here(&self, here: bool) {
+        self.engine.set_here(here);
+    }
+
+    /// Keeps a message (JSON) that came in a notification from the member with key `from`; false
+    /// when it is not one of this room's.
+    #[wasm_bindgen(js_name = takePushed)]
+    pub fn take_pushed(&self, from: &str, message: &str) -> bool {
+        let kept = serde_json::from_str(message).is_ok_and(|m| self.engine.take_pushed(from, m));
+        self.tell();
+        kept
     }
 
     fn tell(&self) {

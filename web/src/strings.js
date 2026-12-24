@@ -9,6 +9,7 @@ export const STRINGS = {
     installed: 'Installed. Open Backseat from the Home Screen.',
     app: 'Rooms are not here yet.',
     check: 'Check this phone',
+    push: { room: 'Room', file: 'File', unread: 'Something new in Backseat', streams: name => `${name} is streaming`, inVoice: name => `${name} is in voice` },
   },
   uk: {
     about: 'Голос, чат і стріми друзів на телефоні.',
@@ -20,6 +21,7 @@ export const STRINGS = {
     installed: 'Встановлено. Відкрий Backseat із головного екрана.',
     app: 'Кімнат тут ще немає.',
     check: 'Перевірити цей телефон',
+    push: { room: 'Кімната', file: 'Файл', unread: 'У Backseat щось нове', streams: name => `${name} стрімить`, inVoice: name => `${name} у голосі` },
   },
   ru: {
     about: 'Голос, чат и стримы друзей на телефоне.',
@@ -31,5 +33,6 @@ export const STRINGS = {
     installed: 'Установлено. Открой Backseat с главного экрана.',
     app: 'Комнат здесь пока нет.',
     check: 'Проверить этот телефон',
+    push: { room: 'Комната', file: 'Файл', unread: 'В Backseat что-то новое', streams: name => `${name} стримит`, inVoice: name => `${name} в голосе` },
   },
 };

@@ -15,10 +15,15 @@ pub mod pq;
 #[cfg(target_arch = "wasm32")]
 #[path = "pq_web.rs"]
 pub mod pq;
+/// Notifications for members' phones.
+pub mod push;
 /// The post-quantum layer on a chat link (handshake parts, sealed frames and pieces).
 #[cfg(pq)]
 pub mod seal;
 pub mod store;
+/// The request that takes a notification to a push service (a page makes its own).
+#[cfg(all(pq, not(target_arch = "wasm32")))]
+mod webpush;
 
 /// The clocks: a browser has its own (std's panic there).
 pub(crate) mod time {

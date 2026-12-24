@@ -148,20 +148,26 @@ impl ChatPanel {
     }
 
     /// The room whose chat carries the one on screen: the open room's, or for a private chat
-    /// one where that person is online now (else any: the history is in one store).
+    /// one where that person is online now or whose chat tells their phone (else any: the history
+    /// is in one store).
     pub fn via(&self) -> String {
         if !self.home {
             return self.room.clone();
         }
         let cur = self.current();
-        self.dms.iter().find(|d| d.conv == cur).and_then(|d| d.via.clone()).or_else(chats::chat_any_room).unwrap_or_default()
+        self.dms.iter().find(|d| d.conv == cur).and_then(carries).or_else(chats::chat_any_room).unwrap_or_default()
     }
 
     /// The private chat on screen can reach its person now.
-    pub fn dm_online(&self) -> bool {
+    pub fn dm_reaches(&self) -> bool {
         let cur = self.current();
-        self.dms.iter().any(|d| d.conv == cur && d.via.is_some())
+        self.dms.iter().any(|d| d.conv == cur && carries(d).is_some())
     }
+}
+
+/// The room whose chat takes a message to this private chat's person, if one does.
+fn carries(d: &chats::DmItem) -> Option<String> {
+    d.via.clone().or_else(|| d.phone.clone())
 }
 
 /// Local time of a message: "14:05", or "29.11 14:05" on another day.
@@ -259,7 +265,7 @@ fn read_chat(ask: ChatAsk) -> ChatRead {
     let peers = chats::chat_peers(&ask.room);
     let dms = chats::chat_dms();
     // Through the room as `ChatPanel::via` says, with the private chats' list just read.
-    let via = if !ask.home { ask.room.clone() } else { dms.iter().find(|d| d.conv == ask.conv).and_then(|d| d.via.clone()).or_else(chats::chat_any_room).unwrap_or_default() };
+    let via = if !ask.home { ask.room.clone() } else { dms.iter().find(|d| d.conv == ask.conv).and_then(carries).or_else(chats::chat_any_room).unwrap_or_default() };
     let msgs = chats::chat_messages(&via, &ask.conv, SHOWN);
     let files = msgs.iter().flat_map(|m| m.files.iter()).map(|f| (f.file_id.clone(), chats::chat_file_state(&via, &f.file_id))).collect();
     let foreign = msgs
@@ -971,9 +977,9 @@ impl Shell {
         let dm_name = p.dms.iter().find(|d| d.conv == cur).map(|d| d.name.clone()).or_else(|| p.convs.iter().find(|c| c.conv == cur).map(|c| c.name.clone())).unwrap_or_default();
         let title = if private { format!("@{dm_name}") } else { format!("# {}", t("chat.room")) };
         let can_send = if private {
-            p.dm_online() || (self.snap.direct.is_some() && !p.peers.is_empty())
+            p.dm_reaches() || (self.snap.direct.is_some() && !p.peers.is_empty())
         } else {
-            !p.peers.is_empty()
+            p.convs.iter().any(|c| c.conv == cur && c.online)
         };
         // A private chat with someone whose security key changed this run (0.5, "accept and show").
         let other = if private { chat::dm_keys(&cur).and_then(|(a, b)| chats::my_key().map(|me| if a == me { b.to_string() } else { a.to_string() })) } else { None };
