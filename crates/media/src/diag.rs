@@ -44,7 +44,7 @@ impl TsStats {
         }
         let pts = pts?;
         let mut out = None;
-        if let (Some(exp), false) = (self.expected, false) {
+        if let Some(exp) = self.expected {
             let d = pts as i64 - exp as i64;
             if d > BREAK_NS {
                 let ms = d as f64 / 1e6;
