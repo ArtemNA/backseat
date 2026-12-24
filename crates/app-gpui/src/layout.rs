@@ -69,6 +69,8 @@ pub struct Layout {
     pub theater: bool,
     /// The mouse last moved over the theater's picture (its other streams show for a while).
     pub stirred: Option<std::time::Instant>,
+    /// The pointer moved on a picture since `poll_video_input` last looked.
+    over_video: bool,
     /// The stream the theater showed big at its last draw.
     pub theater_main: Option<u64>,
     /// Tests: "theater: message box shown" said once.
@@ -112,6 +114,7 @@ impl Default for Layout {
             focus_sent: None,
             theater: false,
             stirred: None,
+            over_video: false,
             theater_main: None,
             theater_box_said: false,
             theater_chat_done: false,
@@ -1411,9 +1414,18 @@ impl Shell {
 
     /// Every 150 ms: what was done on the pictures (`sync_stage_focus`), and a redraw when it
     /// changed something or the theater's other streams are to show or go.
-    pub fn poll_video_input(&mut self, cx: &mut Context<Self>) {
+    pub fn poll_video_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let before = (self.layout.focus, self.layout.theater, self.layout.stirred);
         self.sync_stage_focus();
+        // The pointer went onto a picture (another process's window): GPUI keeps the last place it
+        // had here, and the button there stayed lit with its tooltip over the video. Told once
+        // that the pointer is outside. After this update: an event is not dispatched inside one.
+        let away = point(px(-1.), px(-1.));
+        if std::mem::take(&mut self.layout.over_video) && window.mouse_position() != away {
+            window.defer(cx, move |window, cx| {
+                window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: away, pressed_button: None, modifiers: Modifiers::default() }), cx);
+            });
+        }
         let stirring = self.layout.theater && self.layout.stirred.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(4));
         if before != (self.layout.focus, self.layout.theater, self.layout.stirred) || stirring {
             cx.notify();
@@ -1434,8 +1446,11 @@ impl Shell {
                 self.layout.focus = Some(i.streamer);
             }
             // Moves matter only in theater (elsewhere they woke the window every 150 ms).
-            if seen.moves < i.moves && self.layout.theater {
-                self.layout.stirred = Some(std::time::Instant::now());
+            if seen.moves < i.moves {
+                self.layout.over_video = true;
+                if self.layout.theater {
+                    self.layout.stirred = Some(std::time::Instant::now());
+                }
             }
             presses += i.theater_keys.saturating_sub(seen.theater_keys);
         }
