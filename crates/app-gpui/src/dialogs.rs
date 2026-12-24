@@ -741,7 +741,12 @@ impl Shell {
                             }
                         }
                         Err(e) => {
-                            g.error = Some(if e == core::SETTLE_BUSY { t("notice.last_action_busy").to_string() } else { e });
+                            g.error = match e.as_str() {
+                                core::SETTLE_BUSY => Some(t("notice.last_action_busy").to_string()),
+                                // The dialog says so itself, for as long as it is so.
+                                core::NOBODY_TO_STREAM => None,
+                                _ => Some(e),
+                            };
                             // A quick stream (`quick_live`) starts with the dialog hidden: it
                             // shows the reason, unless another dialog was opened meanwhile.
                             if s.dialogs.open.is_none() {
@@ -987,6 +992,8 @@ impl Shell {
                 }
                 cx.notify();
             }));
+        let wont_see = core::wont_see(&self.snap.peers);
+        let nobody = !g.editing && core::nobody_to_stream(&self.snap.peers);
         let card = div()
             // A click on the card does not reach the dim around it (that closes the dialog).
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1042,6 +1049,11 @@ impl Shell {
             // Above the buttons, not at the end of the scrolled list: a failed Apply showed
             // its reason out of sight, so the dialog only seemed not to close.
             .when_some(g.error.clone(), |d, e| d.child(div().px_6().pb_3().child(banner(e, false))))
+            // Over the relay no stream goes: said before the start, and gone by itself once a
+            // direct connection is found.
+            .when(!g.editing && !wont_see.is_empty(), |d| {
+                d.child(div().px_6().pb_3().child(if nobody { banner(t("relay.nobody_to_stream"), false) } else { banner(tf("relay.wont_see", &[("names", &wont_see.join(", "))]), true) }))
+            })
             .child(
                 div()
                     .px_6()
@@ -1052,7 +1064,7 @@ impl Shell {
                     .bg(rgb(color::side()))
                     .child(div().flex_1().min_w_0().text_size(px(13.)).text_color(rgb(if over { crate::ui::AMBER } else { color::muted() })).child(up))
                     .child(Button::new("gl-cancel").cursor_pointer().ghost().label(t("golive.cancel")).on_click(cx.listener(|s, _, _, cx| s.close_dialog(cx))))
-                    .child(Button::new("gl-start").cursor_pointer().primary().disabled(g.busy).label(t(if g.busy { "direct.making" } else if g.editing { "live.apply" } else { "golive.start" })).on_click(cx.listener(|s, _, _, cx| s.golive_start(cx)))),
+                    .child(Button::new("gl-start").cursor_pointer().primary().disabled(g.busy || nobody).label(t(if g.busy { "direct.making" } else if g.editing { "live.apply" } else { "golive.start" })).on_click(cx.listener(|s, _, _, cx| s.golive_start(cx)))),
             );
         card.into_any_element()
     }

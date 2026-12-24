@@ -164,7 +164,7 @@ impl Config {
                     reset_day: day as u32,
                     warn: step("STREAMER_TURN_WARN_PCT", 80)?,
                     limit: step("STREAMER_TURN_LIMIT_PCT", 90)?,
-                    off: step("STREAMER_TURN_OFF_PCT", 98)?,
+                    off: step("STREAMER_TURN_OFF_PCT", 95)?,
                     limited: self::allow("STREAMER_TURN_LIMITED_ALLOW", get, "chat,voice", num("STREAMER_TURN_LIMITED_FILE_MB", 0)?)?,
                 })
             }
@@ -268,9 +268,7 @@ impl Relay {
         match &self.cfg.provider {
             Provider::Fixed { urls, username, credential } => Ok(Login { urls: urls.clone(), username: username.clone(), credential: credential.clone(), ends: None }),
             Provider::Cloudflare { key_id, token, api } => {
-                let body = serde_json::json!({ "ttl": self.cfg.ttl.as_secs() }).to_string();
-                let answer = post(&format!("{api}/v1/turn/keys/{key_id}/credentials/generate-ice-servers"), token, &body)?;
-                let l = parse_login(&answer, ends)?;
+                let l = new_login(api, key_id, token, self.cfg.ttl, ends)?;
                 let mut given = self.given.lock().unwrap();
                 let now = protocol::temp::now();
                 given.retain(|g| g.ends.is_some_and(|e| e > now));
@@ -278,6 +276,30 @@ impl Relay {
                 Ok(l)
             }
         }
+    }
+
+    /// Whether the provider takes the key: a login of a minute, for nobody; blocking. So that a wrong
+    /// key is in the log at the start, not when someone first needs the relay.
+    pub fn check_key(&self) -> Result<(), String> {
+        let Provider::Cloudflare { key_id, token, api } = &self.cfg.provider else { return Ok(()) };
+        new_login(api, key_id, token, Duration::from_secs(60), 0)
+            .map(|_| ())
+            .map_err(|e| format!("the TURN key does not work: {}; check STREAMER_TURN_KEY_ID and STREAMER_TURN_KEY_TOKEN", self.hide(e)))
+    }
+
+    /// `text` from the provider without our keys and ids: it goes to the log.
+    fn hide(&self, mut text: String) -> String {
+        let mut own: Vec<&str> = vec![];
+        if let Provider::Cloudflare { key_id, token, .. } = &self.cfg.provider {
+            own.extend([key_id.as_str(), token]);
+        }
+        if let Some(m) = &self.cfg.meter {
+            own.extend([m.account.as_str(), &m.token]);
+        }
+        for v in own.into_iter().filter(|v| !v.is_empty()) {
+            text = text.replace(v, "...");
+        }
+        text
     }
 
     /// Whether `login` has enough of its time left to be handed out again.
@@ -305,6 +327,10 @@ impl Relay {
 
     /// Reads the period's traffic; blocking.
     pub fn measure(&self) -> Result<(), String> {
+        self.read_usage().map_err(|e| format!("the traffic is not known: {}; check STREAMER_TURN_ACCOUNT_ID and STREAMER_TURN_ANALYTICS_TOKEN if this goes on", self.hide(e)))
+    }
+
+    fn read_usage(&self) -> Result<(), String> {
         let (Some(m), Some(b)) = (&self.cfg.meter, &self.cfg.budget) else { return Ok(()) };
         let unix = protocol::temp::now();
         let (start, _) = period(unix, b.reset_day);
@@ -322,6 +348,12 @@ impl Relay {
 /// Only what both allow.
 fn narrower(a: Allow, b: Allow) -> Allow {
     Allow { chat: a.chat && b.chat, voice: a.voice && b.voice, stream: a.stream && b.stream, max_file: a.max_file.min(b.max_file) }
+}
+
+/// A login from Cloudflare that lasts `ttl`.
+fn new_login(api: &str, key_id: &str, token: &str, ttl: Duration, ends: u64) -> Result<Login, String> {
+    let body = serde_json::json!({ "ttl": ttl.as_secs() }).to_string();
+    parse_login(&post(&format!("{api}/v1/turn/keys/{key_id}/credentials/generate-ice-servers"), token, &body)?, ends)
 }
 
 /// The TURN part of the answer ("iceServers" also holds STUN).
@@ -467,9 +499,9 @@ mod tests {
         assert_eq!((at(800 * GB).level, at(800 * GB).allow, at(800 * GB).used_pct), (Level::Warn, full, Some(80)));
         assert_eq!((at(900 * GB).level, at(900 * GB).allow), (Level::Limited, Allow { max_file: 0, ..full }));
         // Off a little early: the count comes late.
-        assert_eq!(at(980 * GB - 1).level, Level::Limited);
-        assert_eq!(at(980 * GB).level, Level::Off);
-        assert!(at(980 * GB).allow.nothing());
+        assert_eq!(at(950 * GB - 1).level, Level::Limited);
+        assert_eq!(at(950 * GB).level, Level::Off);
+        assert!(at(950 * GB).allow.nothing());
         // The next period starts from nothing.
         assert_eq!(r.rules_at(unix_of(2027, 1, 1), now).level, Level::Normal);
         // A count a day old: limited, not trusted.
@@ -504,7 +536,7 @@ mod tests {
         let more = [("STREAMER_TURN_ALLOW", "voice"), ("STREAMER_TURN_LIMITED_ALLOW", "chat,voice,stream"), ("STREAMER_TURN_LIMITED_FILE_MB", "500")];
         let r = Relay::new(vars(&[&CF[..], &METER[..], &more[..]].concat()).unwrap().unwrap());
         let (unix, now) = (unix_of(2026, 12, 24), Instant::now());
-        r.used.lock().unwrap().read = Some((950 * GB, now, unix_of(2026, 12, 1)));
+        r.used.lock().unwrap().read = Some((940 * GB, now, unix_of(2026, 12, 1)));
         assert_eq!(r.rules_at(unix, now).allow, Allow { voice: true, ..Allow::default() });
     }
 

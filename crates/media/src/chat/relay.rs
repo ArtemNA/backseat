@@ -109,6 +109,20 @@ pub(super) struct Trial {
     going: bool,
 }
 
+/// Whether a stream would reach nobody: everyone with a link (`stream_ways`; None: no link) is on
+/// a relay that takes no streams. Alone, or with links still being made, one may start: whoever
+/// comes next can have a direct one.
+pub fn nobody_to_stream(ways: impl IntoIterator<Item = Option<bool>>) -> bool {
+    let mut refused = false;
+    for way in ways.into_iter().flatten() {
+        if way {
+            return false;
+        }
+        refused = true;
+    }
+    refused
+}
+
 impl ChatLinks {
     /// The relay as the server told at the join (none: this room has none), and how to ask for a
     /// login. Before `hello`.
@@ -282,6 +296,13 @@ impl ChatLinks {
         // The link's own word, not its media's (`link::Peer::relay`), which moves a little later.
         let relayed = self.links.lock().unwrap().get(&id).is_some_and(|l| l.relayed.load(Ordering::SeqCst));
         relayed.then(|| self.relay.lock().unwrap().allow().unwrap_or_default())
+    }
+
+    /// Who has a link open now, and whether our stream may go over it (not over a relay that
+    /// takes none).
+    pub fn stream_ways(&self) -> HashMap<PeerId, bool> {
+        let open: Vec<PeerId> = self.links.lock().unwrap().iter().filter(|(_, l)| l.chat_open()).map(|(id, _)| *id).collect();
+        open.into_iter().map(|id| (id, self.relay_limits(id).is_none_or(|a| a.stream))).collect()
     }
 
     /// A link with `id` broke that had been up: whether the next one goes over the relay at once.
@@ -704,6 +725,15 @@ mod tests {
         assert!(direct(&c), "a direct link instead");
         assert!(peer.allows(crate::link::Route::Video), "a direct link takes everything");
         c.stop();
+    }
+
+    /// A stream starts unless everyone connected is on a relay that takes none.
+    #[test]
+    fn when_a_stream_would_reach_nobody() {
+        let (yes, no) = (Some(true), Some(false));
+        for (ways, nobody) in [(vec![], false), (vec![None], false), (vec![no], true), (vec![no, None], true), (vec![no, no], true), (vec![no, yes], false), (vec![yes, no], false), (vec![yes], false)] {
+            assert_eq!(nobody_to_stream(ways.clone()), nobody, "{ways:?}");
+        }
     }
 
     /// The month's traffic is used up and nothing direct works: the member is named until the relay

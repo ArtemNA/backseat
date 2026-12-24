@@ -16,7 +16,10 @@ struct Fake {
     /// Percent of the month used; None: the usage query is refused.
     used: Option<u64>,
     made: u32,
+    checked: bool,
     down: bool,
+    /// The keys are not taken: 401, and an error that repeats the account's id.
+    strange: bool,
     /// Logins cannot be taken back.
     keeps: bool,
     revoked: Vec<String>,
@@ -30,11 +33,19 @@ async fn provider() -> (String, Shared) {
     let app = axum::Router::new()
         .route(
             "/v1/turn/keys/{key}/credentials/generate-ice-servers",
-            post(|State(f): State<Shared>, h: axum::http::HeaderMap, Path(key): Path<String>| async move {
+            post(|State(f): State<Shared>, h: axum::http::HeaderMap, Path(key): Path<String>, body: String| async move {
                 assert_eq!((key.as_str(), h["authorization"].to_str().unwrap()), ("key-1", "Bearer key-token"));
                 let mut f = f.lock().unwrap();
                 if f.down {
                     return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, String::new());
+                }
+                if f.strange {
+                    return (axum::http::StatusCode::UNAUTHORIZED, "key-1 key-token".into());
+                }
+                // The check of the key at the server's start: a login for nobody.
+                if body == r#"{"ttl":60}"# {
+                    f.checked = true;
+                    return (axum::http::StatusCode::CREATED, r#"{"iceServers":[{"urls":["turn:t:3478"],"username":"check","credential":"c"}]}"#.into());
                 }
                 f.made += 1;
                 let n = f.made;
@@ -58,6 +69,9 @@ async fn provider() -> (String, Shared) {
                 assert_eq!(h["authorization"].to_str().unwrap(), "Bearer read-token");
                 let mut f = f.lock().unwrap();
                 f.asked.push(body);
+                if f.strange {
+                    return r#"{"data":null,"errors":[{"message":"no access to account-1 with read-token"}]}"#.into();
+                }
                 match f.used {
                     Some(pct) => format!(r#"{{"data":{{"viewer":{{"accounts":[{{"callsTurnUsageAdaptiveGroups":[{{"sum":{{"egressBytes":{}}}}}]}}]}}}},"errors":null}}"#, pct * turn::GB / 100),
                     None => r#"{"data":null,"errors":[{"message":"no access"}]}"#.into(),
@@ -79,7 +93,7 @@ fn config(api: &str) -> turn::Config {
         ("STREAMER_TURN_KEY_TOKEN", "key-token"),
         ("STREAMER_TURN_ROOMS", "AAAA"),
         ("STREAMER_TURN_BUDGET_GB", "1"),
-        ("STREAMER_TURN_ACCOUNT_ID", "acc"),
+        ("STREAMER_TURN_ACCOUNT_ID", "account-1"),
         ("STREAMER_TURN_ANALYTICS_TOKEN", "read-token"),
     ];
     let mut c = turn::Config::from_vars(&|k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())).unwrap().unwrap();
@@ -220,7 +234,7 @@ async fn rules_tighten_as_the_month_runs_out() {
     }
     let f = f.lock().unwrap();
     assert_eq!((f.revoked.as_slice(), f.made), (&["user1".to_string()][..], 2));
-    assert!(f.asked[0].contains(r#""key":"key-1""#) && f.asked[0].contains(r#""account":"acc""#), "{}", f.asked[0]);
+    assert!(f.asked[0].contains(r#""key":"key-1""#) && f.asked[0].contains(r#""account":"account-1""#), "{}", f.asked[0]);
 }
 
 /// Turning the relay off needs nothing from the provider: with its logins impossible to take back,
@@ -234,7 +248,7 @@ async fn off_without_the_provider_s_help() {
     login(a.ask().await);
     {
         let mut f = f.lock().unwrap();
-        (f.keeps, f.down, f.used) = (true, true, Some(98));
+        (f.keeps, f.down, f.used) = (true, true, Some(95));
     }
     assert!(matches!(a.next().await, ServerMsg::Relay { rules, login: None } if rules.level == Level::Off && rules.allow.nothing()));
     let (mut b, rules) = Client::join(&url, "AAAA").await;
@@ -260,7 +274,7 @@ async fn off_without_the_provider_s_help() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_count_keeps_the_level() {
     let (api, f) = provider().await;
-    f.lock().unwrap().used = Some(95);
+    f.lock().unwrap().used = Some(94);
     let url = start(Some(config(&api))).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     f.lock().unwrap().used = None;
@@ -285,4 +299,22 @@ async fn none_for_service_rooms() {
         assert_eq!(c.ask().await, ServerMsg::Error { message: NOT_HERE.into() }, "{room}");
     }
     assert_eq!(f.lock().unwrap().made, 0);
+}
+
+/// Keys the provider does not take are said with the names of their settings, never with the values.
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_keys_are_named_not_shown() {
+    let (api, f) = provider().await;
+    let relay = Arc::new(turn::Relay::new(config(&api)));
+    let both = |r: Arc<turn::Relay>| async move { tokio::task::spawn_blocking(move || (r.check_key(), r.measure())).await.unwrap() };
+    assert_eq!(both(relay.clone()).await, (Ok(()), Ok(())));
+    assert!(f.lock().unwrap().checked);
+    f.lock().unwrap().strange = true;
+    let (key, count) = both(relay).await;
+    let (key, count) = (key.unwrap_err(), count.unwrap_err());
+    assert!(key.contains("401") && key.contains("STREAMER_TURN_KEY_ID") && key.contains("STREAMER_TURN_KEY_TOKEN"), "{key}");
+    assert!(count.contains("no access to ...") && count.contains("STREAMER_TURN_ACCOUNT_ID") && count.contains("STREAMER_TURN_ANALYTICS_TOKEN"), "{count}");
+    for v in ["key-1", "key-token", "read-token", "account-1"] {
+        assert!(!key.contains(v) && !count.contains(v), "{v}: {key} / {count}");
+    }
 }

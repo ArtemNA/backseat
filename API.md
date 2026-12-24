@@ -186,7 +186,7 @@ No token needed. Use it to check that the address is right.
 | `room.server` | The signaling server, `null` if unknown. |
 | `room.direct` | `"connected"` or `"waiting"` for a direct connection (beta, no server), else `null`. |
 | `room.me` | Your own member id. |
-| `room.members[]` | Everyone in the room, you included (`me: true`). |
+| `room.members[]` | Everyone in the room, you included (`me: true`). Someone here with a PC and a phone (not released yet) is one member: the device that speaks, streams or is watched, else the one they are at; its `id` changes when that moves to the other device. Two only while both do something. |
 | `members[].streaming` | They are live; you can watch them. |
 | `members[].watching` | You are watching them. |
 | `members[].game` | The game they play (0.4), `null` when none or when they do not share it in this room. For you: only while it is shared here. |
@@ -347,6 +347,8 @@ key: "stream my game, or let me choose"):
 The whole system's sound leaves out the programs listed in the settings (Discord by
 default). Already live: `409`; use `/live/update` (or, for a stream in a background room,
 stop it first).
+
+Nobody in the room connected directly, and the relay server takes no streams: `409`.
 
 The simplest call streams the primary monitor with the usual settings:
 
