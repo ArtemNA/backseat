@@ -130,7 +130,7 @@ async function openRooms() {
   // Not asked again: the browser may drop what is kept of a page it takes for a passing one.
   navigator.storage?.persist?.().catch(() => {});
   const shown = new AbortController();
-  showRooms(root, app, { signal: shown.signal, engine, settings, lang, updates: update, signIn: async () => {
+  showRooms(root, app, { signal: shown.signal, installed: standalone, engine, settings, lang, updates: update, signIn: async () => {
     shown.abort();
     await app.stop();
     root.remove();
