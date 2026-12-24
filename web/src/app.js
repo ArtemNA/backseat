@@ -237,8 +237,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   let refused = false;
   /** What comes of the watched stream: counted by `flow`, now `flowing`, and shown in the open panel (`openQuality`). */
   let flow = null, flowing = null, numbers = null;
-  let streamLog = null, shownFrames = 0, rung = 0, dark = 0, before = { decoded: 0, shown: 0, at: 0 };
-  const countFrames = () => video.requestVideoFrameCallback?.(() => { shownFrames++; countFrames(); });
+  let streamLog = null, shownFrames = 0, firstOf = 0, rung = 0, dark = 0, before = { decoded: 0, shown: 0, at: 0 };
+  const countFrames = () => video.requestVideoFrameCallback?.(() => { if (shownFrames++ === firstOf) streamLog?.say('first picture'); countFrames(); });
   countFrames();
   for (const type of ['loadedmetadata', 'playing', 'pause', 'waiting', 'stalled', 'suspend', 'emptied', 'resize', 'error']) video.addEventListener(type, () => streamLog?.say(`video: ${type}`));
   let seen = [];
@@ -287,6 +287,15 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     video.srcObject = tracks.length ? new MediaStream(tracks) : null;
     if (tracks.length) playStream();
     else loudness.set(alone, [], 1);
+    // An iPhone shows nothing of tracks it was given empty: given anew as soon as something comes, not once `heal` sees it.
+    const from = shownFrames;
+    tracks.find(t => t.kind === 'video' && t.muted)?.addEventListener('unmute', () => {
+      if (seen !== tracks) return;
+      streamLog?.say('first packets');
+      if (apart || shownFrames > from) return;
+      video.srcObject = new MediaStream(tracks);
+      playStream();
+    }, { once: true });
   };
   /**
    * An iPhone may decode a stream and show nothing of it: the element was given tracks with nothing
@@ -299,7 +308,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     const shows = video.videoWidth > 0 && !video.paused && (video.requestVideoFrameCallback ? now.shown > before.shown : now.at > before.at);
     dark = decoded > before.decoded && !shows && !document.hidden ? dark + 1 : 0;
     before = now;
-    if (dark < 2 || rung >= LADDER.length) return;
+    // The first picture is waited for: helped at once.
+    if (dark < (shownFrames > firstOf ? 2 : 1) || rung >= LADDER.length) return;
     dark = 0;
     streamLog.say(`not shown: ${LADDER[rung]}`);
     if (rung === 1) video.srcObject = new MediaStream(seen);
@@ -355,6 +365,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   const startWatching = (place, streamer) => {
     streamSound = controls = true;
     streamLog = new StreamLog();
+    firstOf = shownFrames;
     if (settings.streamLoud < 100) loudness.ready(alone);
     [rung, dark, before] = [0, 0, { decoded: 0, shown: shownFrames, at: 0 }];
     app.watch(place, streamer, () => wanted(settings, navigator.connection?.type === 'cellular', place.links.small(streamer)));
@@ -698,6 +709,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     if (conv !== at.conv) goPrivate(conv);
     aside = conv;
     update();
+    // Now, not in `update`'s own time: the chat behind the full screen takes no letters until then.
+    stage.update();
     screen.querySelector('textarea')?.focus();
   };
   const written = () => {
@@ -1187,6 +1200,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   };
   app.addEventListener('change', () => { tellAway(); update(); });
   app.addEventListener('moved', () => toast(text.moved));
+  app.addEventListener('asked', e => streamLog?.say(`asked again${e.detail.anew ? ', anew' : ''}`));
   app.addEventListener('no-stream', () => toast(text.noStream));
   app.addEventListener('relay-level', e => toast(text.relay[e.detail]));
   app.addEventListener('not-kept', () => toast(text.notKept));

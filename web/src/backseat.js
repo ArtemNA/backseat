@@ -100,7 +100,7 @@ export const persons = members => {
   return members.filter(m => !m.key || best.get(m.key) === m || busy(m) || wrong(m)).map(m => here.has(m.key) ? { ...m, away: null } : m);
 };
 
-/** Events: `change` (anything shown), `message` {message, live}, `moved` (voice or watching went on on another device), `no-stream` (none comes over the relay), `relay-level` (`Links`), `not-kept`. */
+/** Events: `change` (anything shown), `message` {message, live}, `moved` (voice or watching went on on another device), `no-stream` (none comes over the relay), `asked` (`Watch`), `relay-level` (`Links`), `not-kept`. */
 export class Backseat extends EventTarget {
   #engine; #profile; #push; #without; #names; #others = new Map(); #meetings = new Map(); #devices; #ids; #busy = null; #away = null; #sound = true; #mic = true; #hold = false; #talks = false; #track = null;
 
@@ -525,6 +525,7 @@ export class Backseat extends EventTarget {
     this.watching = { place, watch };
     watch.addEventListener('end', () => { if (this.watching?.watch === watch) this.unwatch(); });
     watch.addEventListener('look', () => this.#changed());
+    watch.addEventListener('asked', e => this.dispatchEvent(new CustomEvent('asked', { detail: e.detail })));
     watch.addEventListener('refused', e => {
       this.#without = [...new Set([...this.#without, ...e.detail.names])];
       this.#keep(kept.set({ without: this.#without }));
