@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { smallOnes, wanted } from '../src/app.js';
+import { sentStates, smallOnes, wanted } from '../src/app.js';
 import { Backseat, privateKeys, yields } from '../src/backseat.js';
 import { initials } from '../src/dom.js';
 import { ALL, USUAL, usual } from '../src/push.js';
@@ -25,6 +25,17 @@ test('the quality to ask for', () => {
   const over = (overServer, kbit) => wanted({ quality: 'own', mobile: 'own', overServer }, true, { kbit });
   assert.deepEqual([over(null, 4000), over('720p30 2000', 4000), over('1080p60 8000', 4000), over('720p60 4000', 2000)], ['720p60 4000', '720p30 2000', '720p60 4000', '720p30 2000']);
   assert.deepEqual([smallOnes(4000), smallOnes(1000)], [['720p60 4000', '720p30 2000'], ['720p30 1000']]);
+});
+
+test('every message nobody has yet says so, and only the last one that it came', () => {
+  const all = [['a', 'me'], ['b', 'me'], ['c', 'ann'], ['d', 'me'], ['e', 'me'], ['f', 'ann']].map(([id, author]) => ({ id, author }));
+  const said = (came, ours = []) => sentStates(all, { me: 'me', delivered: id => came.includes(id) ? 1 : 0, onOurDevice: id => ours.includes(id) });
+  assert.deepEqual(said([]), { a: 'not', b: 'not', d: 'not', e: 'waiting' });
+  assert.deepEqual(said(['a', 'd']), { b: 'not', e: 'waiting' });
+  assert.deepEqual(said(['a', 'b', 'd', 'e']), { e: 'delivered' });
+  assert.deepEqual(said(['a', 'e']), { b: 'not', d: 'not', e: 'delivered' });
+  assert.deepEqual(said([], ['a', 'b', 'd', 'e']), { a: 'not', b: 'not', d: 'not', e: 'ours' }, 'our other device is not the one it is for');
+  for (const { ui } of Object.values(STRINGS)) for (const state of ['waiting', 'ours']) assert.ok(ui.sent[state].startsWith(ui.sent.not));
 });
 
 test('initials as the app\u2019s', () => {

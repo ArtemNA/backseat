@@ -60,6 +60,17 @@ export function fits({ name, size }, ios) {
   return { get: save || clip !== null, save, clip };
 }
 
+/** What is said under our messages of `all`, by id: each one nobody else has yet says so (the last
+ *  one why, too), and only the last one that it came. `app`: `me`, `delivered`, `onOurDevice`. */
+export function sentStates(all, app) {
+  const mine = all.filter(m => m.author === app.me);
+  return Object.fromEntries(mine.map((m, i) => {
+    const last = i === mine.length - 1;
+    if (app.delivered(m.id) > 0) return [m.id, last && 'delivered'];
+    return [m.id, !last ? 'not' : app.onOurDevice(m.id) ? 'ours' : 'waiting'];
+  }).filter(([, state]) => state));
+}
+
 const mobileKnown = () => navigator.connection?.type !== undefined;
 
 /** The qualities a stream over the server may have, the best first; at least one. `kbit`: its limit. */
@@ -552,15 +563,14 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     const answer = m => { reply = m; answering.update(); field.focus(); };
     const log = h('div', { class: 'log', role: 'log', tabindex: 0 }, part('div', { class: 'messages' }, () => {
       const all = app.history(conv, { limit });
-      const mine = all.findLast(m => m.author === app.me);
-      return { all, people: [...new Set(all.map(m => m.author))].map(k => app.name(k)), last: mine && { id: mine.id, sent: app.delivered(mine.id) > 0 ? 'delivered' : app.onOurDevice(mine.id) ? 'ours' : 'waiting' } };
-    }, ({ all, last }) => {
+      return { all, people: [...new Set(all.map(m => m.author))].map(k => app.name(k)), sent: sentStates(all, app) };
+    }, ({ all, sent }) => {
       let today = null;
       if (!all.length) return h('p', { class: 'quiet' }, text.empty);
       return all.flatMap(m => {
         const date = day.format(m.ts), next = date !== today;
         today = date;
-        return [next && h('h2', { class: 'day' }, date), message(m, conv, answer, { said: all.find(x => x.id === m.reply_to), sent: m.id === last?.id && last.sent })];
+        return [next && h('h2', { class: 'day' }, date), message(m, conv, answer, { said: all.find(x => x.id === m.reply_to), sent: sent[m.id] })];
       });
     }));
     log.update = () => {

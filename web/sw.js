@@ -19,6 +19,8 @@ const WAITING = 500;
 const ours = async () => (await caches.keys()).filter(name => name === FIRST || name.startsWith('backseat-'));
 
 self.addEventListener('install', event => event.waitUntil((async () => {
+  // An old copy of this file, from a host that has not caught up: the phone has a later build.
+  if ((await ours()).some(name => Number(name.slice(FIRST.length + 1)) > BUILD)) throw new Error('an older build');
   const others = await Promise.all((await ours()).filter(name => name !== KEPT).map(name => caches.open(name)));
   await keepAll(FILES, await caches.open(KEPT), others);
   // That page has loaded all it needs, and goes on with it; the next start is this build.
