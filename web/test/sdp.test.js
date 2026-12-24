@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { binding, dropFec, fingerprint, fromApp, toApp, videoFormats } from '../src/sdp.js';
+import { binding, drop, dropFec, fingerprint, fromApp, toApp, videoFormats } from '../src/sdp.js';
 import { APP_OFFER } from './app-offer.sdp.js';
 
 const mlines = sdp => sdp.split('\r\n').filter(l => l.startsWith('m='));
@@ -59,6 +59,15 @@ test('a format the browser did not name is not offered', () => {
   const offer = BROWSER_OFFER.replace('a=rtpmap:45 AV1/90000\r\n', '');
   assert.deepEqual(videoFormats(offer), ['H264', 'H265']);
   assert.equal(mlines(toApp(offer))[1], 'm=video 9 UDP/TLS/RTP/SAVPF 96 98 103 107');
+});
+
+test('a format that did not show is dropped with its RTX, on both sides', () => {
+  const ours = toApp(drop(BROWSER_OFFER, ['H265']));
+  assert.equal(mlines(ours)[1], 'm=video 9 UDP/TLS/RTP/SAVPF 96 100 103 113');
+  const theirs = drop(fromApp(APP_OFFER), ['H265']);
+  assert.deepEqual(videoFormats(theirs), ['H264', 'AV1']);
+  assert.equal(mlines(theirs)[1], 'm=video 0 UDP/TLS/RTP/SAVPF 96 100 103 113');
+  assert.equal(drop(theirs, []), theirs);
 });
 
 test('an offer with other m-lines is refused', () => {

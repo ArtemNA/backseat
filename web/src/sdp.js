@@ -28,10 +28,14 @@ const numberOf = line => line.match(/^a=(?:rtpmap|fmtp|rtcp-fb):(\d+) /)?.[1] ??
  * Chromium does not get the packets it asks for again (their RTX names RED, not the codec):
  * a 25 s stream at 1% loss stood still for 12 s, and for 0.3 s without RED.
  */
-export function dropFec(sdp) {
+export const dropFec = sdp => drop(sdp, ['red', 'ulpfec']);
+
+/** Takes the formats `names` and their RTX out of every audio and video m-line. */
+export function drop(sdp, names) {
+  if (!names.length) return sdp;
   return parts(sdp).map(part => {
     if (!isMedia(part)) return part;
-    const gone = new Set([...part.matchAll(/^a=rtpmap:(\d+) (?:red|ulpfec)\//gim)].map(m => m[1]));
+    const gone = new Set([...part.matchAll(new RegExp(`^a=rtpmap:(\\d+) (?:${names.join('|')})/`, 'gim'))].map(m => m[1]));
     for (const [, rtx, of] of part.matchAll(/^a=fmtp:(\d+) apt=(\d+)/gm)) if (gone.has(of)) gone.add(rtx);
     return part.split(CRLF)
       .filter(line => !gone.has(numberOf(line)))

@@ -2,7 +2,7 @@
 // voice, a stream's picture and sound, and the chat's and files' data channels. This side never
 // sends a stream. What the chat's frames say is not looked at here.
 
-import { binding, fromApp, toApp, videoFormats } from './sdp.js';
+import { binding, drop, fromApp, toApp, videoFormats } from './sdp.js';
 
 const VERSION = '2';
 const KEEPALIVE = 'ka';
@@ -17,15 +17,16 @@ const TRACKS = ['voice', 'video', 'sound'];
  * Events (`detail` has the member's `peer` id): `track` {peer, what, track} (`what`: 'voice',
  * 'video' or 'sound'), `open` {peer} and `closed` {peer} of the chat channel, `text` {peer, text}
  * and `data` {peer, data} from the chat's and files' channels.
+ * `without`: stream formats this browser names and does not show (see `refuse`).
  */
 export class Links extends EventTarget {
-  #room; #config; #codecs; #links = new Map(); #known = new Set(); #mic = null; #timer;
+  #room; #config; #without; #links = new Map(); #known = new Set(); #mic = null; #timer;
 
-  constructor(room, { iceServers = [], codecs } = {}) {
+  constructor(room, { iceServers = [], without = [] } = {}) {
     super();
     this.#room = room;
     this.#config = { iceServers, bundlePolicy: 'max-bundle' };
-    this.#codecs = codecs;
+    this.#without = [...without];
     room.addEventListener('welcome', e => e.detail.peers.forEach(p => this.#greet(p.id)));
     room.addEventListener('peer', e => this.#greet(e.detail.id));
     room.addEventListener('left', e => { this.#known.delete(e.detail); this.#close(e.detail); });
@@ -62,6 +63,18 @@ export class Links extends EventTarget {
     if (!pc?.localDescription || !pc.remoteDescription) return [];
     const theirs = videoFormats(pc.remoteDescription.sdp);
     return videoFormats(pc.localDescription.sdp).filter(name => theirs.includes(name));
+  }
+
+  /**
+   * Names the stream formats `names` to nobody any more: the browser named them, and what came
+   * did not show. The link with `peer` is made anew without it (`open` again, voice breaks off
+   * for that long), the others when they next are. The app sends another one of the formats
+   * left to who subscribes after that.
+   */
+  refuse(peer, names) {
+    this.#without = [...new Set([...this.#without, ...names])];
+    const link = this.#links.get(peer);
+    if (link) this.#anew(peer, link);
   }
 
   stats(peer) {
@@ -148,13 +161,13 @@ export class Links extends EventTarget {
     this.#channel(peer, link, pc.createDataChannel('chat'));
     this.#channel(peer, link, pc.createDataChannel('files'));
     const { sdp } = await pc.createOffer();
-    await pc.setLocalDescription({ type: 'offer', sdp: toApp(sdp, this.#codecs) });
+    await pc.setLocalDescription({ type: 'offer', sdp: toApp(drop(sdp, this.#without)) });
     this.#say(peer, 'offer', pc.localDescription.sdp);
   }
 
   async #describe(peer, link, type, sdp) {
     const { pc } = link;
-    await pc.setRemoteDescription({ type, sdp: fromApp(sdp) });
+    await pc.setRemoteDescription({ type, sdp: drop(fromApp(sdp), this.#without) });
     if (type === 'answer') return;
     const [voice] = pc.getTransceivers();
     voice.direction = 'sendrecv';
@@ -193,14 +206,16 @@ export class Links extends EventTarget {
       }
       const dead = link.heard ? now - link.heard >= DEAD_MS : now - link.made >= OPEN_MS;
       if (!dead) continue;
-      if (link.offers) this.#remake(peer);
-      else {
-        // The offering side makes it anew. Asked again in as long, if nothing comes.
-        link.made = now;
-        link.heard = 0;
-        this.#say(peer, 'hi', 'again');
-      }
+      this.#anew(peer, link);
     }
+  }
+
+  #anew(peer, link) {
+    if (link.offers) return this.#remake(peer);
+    // The offering side makes it anew. Asked again in as long, if nothing comes.
+    link.made = Date.now();
+    link.heard = 0;
+    this.#say(peer, 'hi', 'again');
   }
 
   #remake(peer) {
