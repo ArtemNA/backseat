@@ -2,6 +2,12 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.6.0-beta.3
+
+**One person with two devices is one in the list at once.** After an update or a restart, a friend with a PC and a phone was shown twice until both had connected directly, which a phone may never do. Each device now signs, through the server, which member it is, and an app that already knows the friend's key shows one row right away. The server sees no key, and the signature lets nobody in: chat, voice and streams wait for the connection's own proof as before. Someone whose key your app does not know yet is still two rows until the first connection. Both sides need this version; older ones ignore the signature and need no update of the server.
+
+- On a phone, the list of members shows one row for each person, and closing and opening the page quickly no longer lists you several times.
+
 ## 0.6.0-beta.2
 
 **Chat and files wait for your *Trust* too.** Someone who comes under a name you know, but with another security key, or whose name is not the one the room shows, now gets nothing from you until you press *Trust*: no room history, no new messages, no files. Before, only their voice and stream waited. Once you trust them (and they you, if they are asked too), both of you catch up on what was missed. Each person decides for their own app: the room's chat still passes through those in the room who trust them, or who have not updated.

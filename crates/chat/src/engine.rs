@@ -290,6 +290,14 @@ fn link_v2(nonce: &str, signer: &str, receiver: &str, signer_pq: &str, bind: &st
     format!("{LINK_CONTEXT_V2}{nonce}\n{signer}\n{receiver}\n{signer_pq}\n{bind}")
 }
 
+/// Starts what a member signs to be known by before any link (`Engine::sign_member`).
+const MEMBER_CONTEXT: &str = "backseat-room-member-v1\n";
+
+/// The room and both ids are named: it holds for no other room, member or reader.
+fn member(room: &str, id: PeerId, to: PeerId) -> String {
+    format!("{MEMBER_CONTEXT}{room}\n{id}\n{to}")
+}
+
 /// A hello's layer part as it came (or as we send it), in one string to sign: "" for none.
 fn pq_digest(v: Option<&serde_json::Value>) -> String {
     use sha2::{Digest, Sha256};
@@ -628,6 +636,26 @@ impl Engine {
         let mut v: Vec<_> = i.peers.iter().filter(|(_, p)| p.admitted).map(|(id, p)| (*id, p.key.clone().unwrap_or_default(), p.name.clone())).collect();
         v.sort_by_key(|x| x.0);
         v
+    }
+
+    /// Our signature that we are the member `id` of this room, for the member `to`. It goes through
+    /// the server, before any link, and names no key: only who knows ours can check it.
+    pub fn sign_member(&self, id: PeerId, to: PeerId) -> String {
+        self.me.sign(member(&self.room, id, to).as_bytes())
+    }
+
+    /// Whose signature `sig` (`sign_member`) is, from the member `id` the room shows as `name`, for
+    /// us as `to`: of our own key, the ones known for that name here and those of who is let in now.
+    /// For what is shown only: it proves nothing of a link, so it lets nobody in.
+    pub fn signed_member(&self, id: PeerId, to: PeerId, name: &str, sig: &str) -> Option<String> {
+        let mut keys = vec![self.my_key.clone()];
+        let name = crate::files::name_key(name);
+        if !name.is_empty() {
+            keys.extend(self.read(|s| s.name_keys(&self.room, &name)).unwrap_or_default());
+        }
+        keys.extend(self.proven().into_iter().map(|(_, key, _)| key));
+        let said = member(&self.room, id, to);
+        keys.into_iter().find(|key| crate::model::verify_sig(key, said.as_bytes(), sig))
     }
 
     /// Tests only: a link `peer` opens, already proven as `key`'s.
@@ -1475,6 +1503,41 @@ pub(crate) mod tests {
         // Bob is told nothing of what the devices tell each other.
         assert!(busy(&n, 2).is_empty());
         assert!(n.texts(2, &room_conv("other")).is_empty());
+    }
+
+    #[test]
+    fn a_second_device_is_known_before_any_link() {
+        let secret = |n: u8| Identity::from_secret_hex(&crate::hex(&[n; 32])).unwrap();
+        let (ann, bob) = (secret(1).public(), secret(2).public());
+        let path = std::env::temp_dir().join(format!("backseat-signed-{}.db", crate::model::random_id()));
+        let mut n = Net::new();
+        n.add(1, "Ann", "r", SqliteStore::memory().unwrap(), secret(1));
+        n.add(2, "Bob", "r", SqliteStore::open(&path).unwrap(), secret(2));
+        // Ann's phone, with no link to Bob.
+        n.add(3, "Ann", "r", SqliteStore::memory().unwrap(), secret(1));
+        n.add(4, "Ann", "other", SqliteStore::memory().unwrap(), secret(1));
+        let sig = n.engines[&3].sign_member(3, 2);
+        assert_eq!(n.engines[&2].signed_member(3, 2, "Ann", &sig), None, "a key not known yet");
+        n.link(1, 2);
+        assert_eq!(n.engines[&2].signed_member(3, 2, "Ann", &sig), Some(ann.clone()));
+        assert_eq!(n.engines[&2].signed_member(3, 2, "Ann on a phone", &sig), Some(ann.clone()), "let in now, whatever the name");
+        // Bob starts anew: the key is kept with its name, nobody is linked.
+        n.add(2, "Bob", "r", SqliteStore::open(&path).unwrap(), secret(2));
+        let e = &n.engines[&2];
+        assert_eq!(e.signed_member(3, 2, "ann", &sig), Some(ann));
+        assert_eq!(e.signed_member(3, 2, "Zed", &sig), None, "no key known for that name");
+        assert_eq!(e.signed_member(3, 2, "", &sig), None);
+        // For another member, reader or room, of another key, or damaged: nobody's.
+        assert_eq!(e.signed_member(5, 2, "Ann", &sig), None);
+        assert_eq!(e.signed_member(3, 5, "Ann", &sig), None);
+        assert_eq!(e.signed_member(3, 2, "Ann", &n.engines[&4].sign_member(3, 2)), None);
+        assert_eq!(e.signed_member(3, 2, "Ann", &secret(9).sign(b"x")), None);
+        assert_eq!(e.signed_member(3, 2, "Ann", "?"), None);
+        assert_eq!(e.signed_member(3, 2, "anyone", &e.sign_member(3, 2)), Some(bob), "our own device");
+        // It lets nobody in.
+        assert!(e.proven().is_empty() && e.peers().is_empty());
+        drop(n);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
