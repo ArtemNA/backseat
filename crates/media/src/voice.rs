@@ -1170,6 +1170,15 @@ struct VoiceIn {
     times: Mutex<crate::link::SoundTimes>,
 }
 
+impl VoiceIn {
+    /// The volume the user gave them. Tests only: STREAMER_DEBUG_VOICE_PEER_VOLUME: every peer at
+    /// that volume.
+    fn volume(&self) -> f64 {
+        let test = std::env::var("STREAMER_DEBUG_VOICE_PEER_VOLUME").ok().and_then(|v| v.parse().ok());
+        test.unwrap_or_else(|| self.volumes.lock().unwrap().get(&self.id).copied().unwrap_or(1.0))
+    }
+}
+
 impl crate::link::Receiver for VoiceIn {
     fn jitterbuffer(&self, _route: crate::link::Route, jb: &gst::Element) {
         crate::platform::pro_audio_pad(&jb.static_pad("src").unwrap(), "voice jitter buffer");
@@ -1200,7 +1209,7 @@ impl crate::link::Receiver for VoiceIn {
                 if p.add(&src).is_err() {
                     return;
                 }
-                let volume = self.volumes.lock().unwrap().get(&id).copied().unwrap_or(1.0);
+                let volume = self.volume();
                 let off = self.deafened.load(Ordering::SeqCst) || self.muted.lock().unwrap().contains(&id);
                 match receive(&p, &self.mixer, &src.static_pad("src").unwrap(), id, &self.level, volume, off) {
                     Ok((mut chain, pad)) => {
@@ -1208,7 +1217,7 @@ impl crate::link::Receiver for VoiceIn {
                         // Set again now that it can be found by name: a "sound off", mute or
                         // volume while the chain was built went to no element.
                         if let Some(v) = p.by_name(&format!("vvol-{id}")) {
-                            v.set_property("volume", self.volumes.lock().unwrap().get(&id).copied().unwrap_or(1.0));
+                            v.set_property("volume", self.volume());
                             v.set_property("mute", self.deafened.load(Ordering::SeqCst) || self.muted.lock().unwrap().contains(&id));
                         }
                         *self.recv.lock().unwrap() = Some((chain, pad));
@@ -1413,8 +1422,6 @@ fn receive(pipeline: &gst::Pipeline, mixer: &gst::Element, pad: &gst::Pad, id: P
     // output every input waits for the slowest: a watched stream's sound came 170 ms later
     // while anyone was in voice. Loss concealment (plc) stays, as for a stream's sound.
     dec.set_property("use-inband-fec", false);
-    // Tests only: STREAMER_DEBUG_VOICE_PEER_VOLUME: every peer at that volume.
-    let volume = std::env::var("STREAMER_DEBUG_VOICE_PEER_VOLUME").ok().and_then(|v| v.parse().ok()).unwrap_or(volume);
     let vol = gst::ElementFactory::make("volume").name(format!("vvol-{id}")).property("volume", volume).property("mute", deaf).build().unwrap();
     let to_mix = gst::ElementFactory::make("capsfilter").property("caps", crate::playback::caps()).build().unwrap();
     // What the mixer does not take yet waits here (not in the jitter buffer), so the pile is
