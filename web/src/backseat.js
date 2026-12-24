@@ -4,6 +4,7 @@
 import { RoomChat } from './chat.js';
 import { Files } from './files.js';
 import * as filestore from './filestore.js';
+import { Idle } from './idle.js';
 import * as kept from './kept.js';
 import { Links } from './links.js';
 import { sender } from './push.js';
@@ -41,6 +42,7 @@ class Place {
     this.saved = saved;
     this.room = new Room(saved.server, { room: saved.room, name: saved.name, title: saved.title, pass: saved.pass });
     this.links = new Links(this.room, { iceServers: ICE, without });
+    this.idle = new Idle(this.room);
     this.voice = new Voice(this.room, this.links, id => this.known.get(id)?.trusted === true);
     this.chat = new RoomChat(engine, { profile, name: saved.name, room: saved.room, links: this.links, title: saved.title ?? saved.room, push, sender: sender(saved.server, this.room), shows: id => this.room.peers.get(id)?.name ?? null });
     this.room.addEventListener('peer', () => this.chat.relist());
@@ -52,6 +54,12 @@ class Place {
   /** Whether a stream may come from `peer`: not over a relay that takes none. */
   streams(peer) { return this.links.limits(peer)?.stream ?? true; }
 
+  /** For how many minutes the member `id` is away; null: here. */
+  away(id) {
+    const since = this.idle.members.get(id);
+    return since === undefined ? null : Math.floor((Date.now() - since) / 60_000);
+  }
+
   async stop() {
     this.links.stop();
     this.room.leave();
@@ -61,7 +69,7 @@ class Place {
 
 /** Events: `change` (anything shown), `message` {message, live}, `moved` (voice or watching went on on another device), `no-stream` (none comes over the relay), `relay-level` (`Links`), `not-kept`. */
 export class Backseat extends EventTarget {
-  #engine; #profile; #push; #without; #names; #meetings = new Map(); #devices; #busy = null; #sound = true; #mic = true; #track = null;
+  #engine; #profile; #push; #without; #names; #meetings = new Map(); #devices; #busy = null; #away = null; #sound = true; #mic = true; #track = null;
 
   places = [];
   /** The room we are in voice in, and the stream we watch: {place, watch}; null: none. */
@@ -73,13 +81,16 @@ export class Backseat extends EventTarget {
   files;
   /** The chat in front of the person; null: none. */
   viewing = null;
+  /** What was written since then is new here, not history. */
+  #since = Date.now();
+  #fresh = new Set();
 
   /** What `start` read from the browser. */
   constructor({ engine, profile, saved, push, without, names, unread }) {
     super();
     [this.#engine, this.#profile, this.#push, this.#without, this.#names] = [engine, profile, push, without, names];
     this.unread = unread;
-    this.files = new Files({ store: filestore, sha: () => new engine.Sha(), carriers: (conv, owner) => this.#carriers(conv, owner) });
+    this.files = new Files({ store: filestore, sha: () => new engine.Sha(), carriers: () => this.#carriers() });
     this.files.addEventListener('change', () => this.#changed());
     this.files.addEventListener('not-kept', e => this.dispatchEvent(new CustomEvent('not-kept', { detail: e.detail })));
     saved.forEach(room => this.#open(room));
@@ -89,6 +100,8 @@ export class Backseat extends EventTarget {
     const [profile, saved = [], history, without = [], names = {}, unread = {}] = await Promise.all(['profile', 'saved', 'history', 'without', 'people', 'unread'].map(kept.get));
     if (history) engine.load(history);
     const app = new Backseat({ engine, profile, saved: saved.filter(r => /^wss?:\/\//.test(r.server) && URL.canParse(r.server)), push, without, names: { ...names }, unread: { ...unread } });
+    // Who wrote what is kept, for those no link was made with here.
+    app.#names = { ...app.places[0]?.chat.authors(), ...app.#names };
     app.#devices = await devicesRoom(profile);
     app.#meet();
     app.#keep(app.files.start());
@@ -157,6 +170,8 @@ export class Backseat extends EventTarget {
     });
     links.addEventListener('relay-level', e => this.dispatchEvent(new CustomEvent('relay-level', { detail: e.detail })));
     voice.addEventListener('change', () => this.#changed());
+    place.idle.set(this.#away);
+    place.idle.addEventListener('change', () => this.#changed());
     chat.addEventListener('peer', e => {
       const { peer, key, name, trusted } = e.detail;
       place.known.set(peer, { key, name, trusted });
@@ -182,8 +197,10 @@ export class Backseat extends EventTarget {
   #hear({ chat }) {
     this.files.attach(chat, chat.signal);
     chat.addEventListener('message', e => {
-      const { message } = e.detail;
-      if (message.author !== this.me) {
+      const { message, live } = e.detail;
+      if (live) this.#fresh.add(message.id);
+      if (message.author === this.me) for (const p of this.places) p.chat.passOn(message.conv);
+      else {
         this.#names[message.author] ??= chat.personName(message.name, message.author);
         if (message.conv !== this.viewing || document.hidden) this.#count(message.conv, (this.unread[message.conv] ?? 0) + 1);
       }
@@ -226,12 +243,12 @@ export class Backseat extends EventTarget {
   /** How a person is called: as they were known last, else the start of their key. */
   name(key) { return key === this.me ? this.myName : this.#names[key] ?? key.slice(0, KEY_SHOWN); }
 
-  /** Everyone else in a room, one for each: {id, key, name, trusted, streaming, speaking, between, old, relayed, streams, missed}. `relayed`: over the relay; `streams`: a stream of theirs can come; `missed`: no connection, for the relay's traffic is used up. Our own other devices only when they do something. */
+  /** Everyone else in a room, one for each: {id, key, name, trusted, streaming, speaking, between, old, relayed, streams, missed, away}. `away`: for how many minutes; `relayed`: over the relay; `streams`: a stream of theirs can come; `missed`: no connection, for the relay's traffic is used up. Our own other devices only when they do something. */
   members(place) {
     const { links } = place, missed = new Set(links.missed);
     return [...place.room.peers.values()].map(p => {
       const known = place.known.get(p.id);
-      return { id: p.id, key: known?.key ?? null, name: p.name, trusted: known?.trusted ?? null, streaming: p.streaming, speaking: place.voice.members.has(p.id), between: place.between.has(p.id), old: place.old.has(p.id), relayed: links.limits(p.id) !== null, streams: place.streams(p.id), missed: missed.has(p.id) };
+      return { id: p.id, key: known?.key ?? null, name: p.name, trusted: known?.trusted ?? null, streaming: p.streaming, speaking: place.voice.members.has(p.id), between: place.between.has(p.id), old: place.old.has(p.id), relayed: links.limits(p.id) !== null, streams: place.streams(p.id), missed: missed.has(p.id), away: place.away(p.id) };
     }).filter(m => m.key !== this.me || m.streaming || m.speaking);
   }
 
@@ -241,6 +258,18 @@ export class Backseat extends EventTarget {
   trust(place, { id }) {
     place.chat.trust(id);
     this.#changed();
+  }
+
+  /** This person is away since then (ms); null: here, or not to be shown. */
+  setAway(since) {
+    this.#away = since;
+    for (const { idle } of this.places) idle.set(since);
+  }
+
+  /** For how many minutes the person with `key` is away; null: here or nowhere. */
+  awayFor(key) {
+    const all = this.places.flatMap(p => [...p.known].filter(([, k]) => k.key === key && k.trusted).map(([id]) => p.away(id)));
+    return all.length && all.every(m => m !== null) ? Math.min(...all) : null;
   }
 
   // ---- Chats
@@ -256,7 +285,7 @@ export class Backseat extends EventTarget {
     const convs = this.places[0]?.chat.chats().filter(c => privateKeys(c)) ?? [];
     return convs.map(conv => {
       const key = this.other(conv) ?? this.me;
-      return { conv, key, name: this.name(key), last: this.history(conv, { limit: 1 })[0] ?? null, unread: this.unread[conv] ?? 0, online: this.where(key) !== null };
+      return { conv, key, name: this.name(key), last: this.history(conv, { limit: 1 })[0] ?? null, unread: this.unread[conv] ?? 0, online: this.where(key) !== null, away: this.awayFor(key) };
     });
   }
 
@@ -264,45 +293,43 @@ export class Backseat extends EventTarget {
   history(conv, how) { return this.places[0]?.chat.history(conv, how) ?? []; }
   search(text) { return this.places[0]?.chat.search(text) ?? []; }
   delivered(id) { return this.places[0]?.chat.delivered(id) ?? 0; }
+  onOurDevice(id) { return this.places[0]?.chat.onOurDevice(id) ?? false; }
+  /** Whether a message came while we are here: its pictures come by themselves. */
+  isNew(message) { return this.#fresh.has(message.id) || message.ts >= this.#since; }
 
-  /** The chats by which the owner of a file in chat `conv` may be reached: ours, by any. */
-  #carriers(conv, owner) {
-    const mine = owner === this.me;
-    return [...this.places.filter(p => mine || p.conv === conv || privateKeys(conv)), ...mine ? this.#meetings.values() : []].map(p => p.chat);
-  }
+  /** The chats by which a file may be had: our other devices are in any, its owner in those the engine knows. */
+  #carriers() { return [...this.#meetings.values(), ...this.places].map(p => p.chat); }
 
-  /** Sends a message; throws as `RoomChat.send`. */
-  send(conv, text, replyTo) { this.#send(conv, chat => chat.send(conv, text, replyTo)); }
+  /** Sends a message, now or once someone it is for is here; throws as `RoomChat.send`, but never 'nobody'. */
+  send(conv, text, replyTo) { this.#send(conv, (chat, later) => chat.send(conv, text, replyTo, later)); }
 
   /** Sends a message with files; `told(part)`: how much of them is read. Throws as `send`. */
   share(conv, text, replyTo, files, told) {
-    return this.files.share(files, conv, refs => this.#send(conv, chat => chat.share(conv, text, replyTo, refs)), told);
+    return this.files.share(files, conv, refs => this.#send(conv, (chat, later) => chat.share(conv, text, replyTo, refs, later)), told);
   }
 
   #send(conv, send) {
     const place = this.places.find(p => p.conv === conv);
     let sent;
-    if (place) sent = send(place.chat);
+    if (place) sent = send(place.chat, true);
     else {
       const [here, rest] = [this.where(this.other(conv)), []];
       for (const p of this.places) if (p !== here) rest.push(p);
-      sent = this.#through(here ? [here, ...rest] : rest, p => send(p.chat));
+      sent = this.#through(here ? [here, ...rest] : rest, p => send(p.chat, false), p => send(p.chat, true));
     }
     for (const p of this.#meetings.values()) p.chat.tellDevices(conv);
     this.#changed();
     return sent;
   }
 
-  /** The first place where someone can take it. */
-  #through(places, send) {
-    let why = new Error('nobody');
+  /** The first place where someone can take it, or their phone is told; else it waits, in all of them. */
+  #through(places, send, later) {
     for (const place of places) {
       try { return send(place); } catch (error) {
         if (error.message !== 'nobody') throw error;
-        why = error;
       }
     }
-    throw why;
+    return later(places[0]);
   }
 
   /** The person has this chat in front of them now; null: none. */

@@ -3,6 +3,7 @@
 // list stays beside the room, and a watched stream beside the room's chat (app.css).
 
 import { face, h, icon, iconButton, initials, linked, part } from './dom.js';
+import { awaySince } from './idle.js';
 import { isIos } from './install.js';
 import { inviteLink, newCode, readInvite } from './invite.js';
 import * as kept from './kept.js';
@@ -13,6 +14,8 @@ import { STRINGS } from './strings.js';
 
 const PAGE = 50;
 const LEVEL_MS = 400;
+/** Whether this person is away, and for how long the others are, is looked at this often. */
+const AWAY_MS = 15_000;
 /** The loudness (0 to 1) from which someone is shown as talking. */
 const TALKING = 0.01;
 const TOAST_MS = 5000;
@@ -22,7 +25,7 @@ const NAME_MAX = 32, TITLE_MAX = 48;
 const OWN = 'own', AUTO = 'auto', BEST = '1080p60 8000', LIGHT = '720p30 2000';
 const QUALITIES = { [OWN]: null, [BEST]: '1080p60', '720p60 4000': '720p60', [LIGHT]: '720p30' };
 export const THEMES = ['dusk', 'slate', 'graphite', 'mocha', 'discord'];
-export const DEFAULTS = { suppress: true, quality: AUTO, mobile: LIGHT, lockText: true, theme: 'dusk' };
+export const DEFAULTS = { showAway: true, suppress: true, quality: AUTO, mobile: LIGHT, lockText: true, theme: 'dusk' };
 
 const FILES_MAX = 10;
 /**
@@ -250,7 +253,7 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
     ...rooms.map((r, i) => row(square(r.label), r.label, roomSaid(r), { ...r, act: () => goRoom(app.places[i], true) })),
     !rooms.length && h('p', { class: 'quiet' }, text.noRooms),
     privates.length > 0 && h('h2', {}, text.privates),
-    ...privates.map(p => row(h('span', { class: `who${p.online ? ' online' : ''}` }, face(p.name, p.key, 48)), p.name, p.last, { ...p, act: () => goPrivate(p.conv, true) })),
+    ...privates.map(p => row(h('span', { class: `who${p.away !== null ? ' away' : p.online ? ' online' : ''}` }, face(p.name, p.key, 48)), p.name, p.last, { ...p, act: () => goPrivate(p.conv, true) })),
   ]);
   const list = h('nav', { class: 'list', 'aria-label': text.rooms },
     h('header', { class: 'home' }, h('div', { class: 'brand' }, 'Backseat'), iconButton('search', text.search, () => go({ screen: 'search' })), iconButton('plus', text.add, () => go({ screen: 'add' })),
@@ -315,7 +318,7 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
     root.append(box);
     box.showModal();
   };
-  /** Pictures come by themselves once in sight. */
+  /** New pictures come by themselves once in sight; those of the history when asked for. */
   const inSight = new IntersectionObserver(seen => {
     for (const { target, isIntersecting } of seen) if (isIntersecting) { inSight.unobserve(target); target.sight(); }
   });
@@ -326,7 +329,7 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
     files.setThumb(f.file_id, await small(await files.whole(f.file_id)));
     looking.delete(f.file_id);
   };
-  const fileCard = (f, conv) => {
+  const fileCard = (f, conv, fresh) => {
     const id = f.file_id, can = fits(f, ios), percent = n => Math.floor(100 * n / Math.max(1, f.size));
     const name = plainName(f.name), get = () => files.get(f, conv);
     const card = part('div', { class: 'card' }, () => files.state(id), ({ is, received, direct, why, sent, thumb: pic }) => {
@@ -338,17 +341,17 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
       return h('div', { class: 'file' }, is === 'done' && can.clip ? iconButton('play', text.openIt, () => view(f)) : icon('file'),
         h('div', { class: 'space' }, h('div', { class: 'filename' }, name), said, is === 'getting' && h('progress', { max: f.size, value: received, 'aria-label': name })), act);
     });
-    card.sight = () => { if (files.state(id).is === 'remote') get(); };
-    if (isAuto({ ...f, name })) inSight.observe(card);
+    card.sight = () => { if (files.state(id).is === 'remote') files.get(f, conv, false); };
+    if (fresh && isAuto({ ...f, name })) inSight.observe(card);
     return card;
   };
-  const message = (m, conv, answer, { said, delivered }) => h('article', { class: 'message' }, face(app.name(m.author), m.author, 36), h('div', { class: 'body' },
+  const message = (m, conv, answer, { said, sent }) => h('article', { class: 'message' }, face(app.name(m.author), m.author, 36), h('div', { class: 'body' },
     h('div', { class: 'by' }, h('strong', {}, m.author === app.me ? app.myName : app.name(m.author)), h('time', { datetime: new Date(m.ts).toISOString() }, clock.format(m.ts))),
     m.reply_to && h('div', { class: 'answered' }, said ? lastLine(said) : '\u2026'),
     m.text && h('div', { class: 'text', onclick: e => { if (!e.target.closest('a') && !getSelection().toString()) menu(m, conv, answer); } }, linked(m.text)),
-    ...(m.files ?? []).map(f => fileCard(f, conv)),
+    ...(m.files ?? []).map(f => fileCard(f, conv, app.isNew(m))),
     ...(m.embeds ?? []).filter(e => /^https?:\/\//i.test(e.url) && URL.canParse(e.url)).map(e => h('a', { class: 'file', href: e.url, target: '_blank', rel: 'noopener noreferrer' }, thumb(e.thumb), h('div', {}, h('div', { class: 'sub' }, e.site), h('div', { class: 'filename' }, e.title)))),
-    delivered && h('div', { class: 'sub' }, text.delivered)));
+    sent && h('div', { class: 'sub' }, text.sent[sent])));
 
   /** A chat's messages and the field to write in: [log, composer]. */
   const chat = (conv, to) => {
@@ -357,14 +360,14 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
     const log = h('div', { class: 'log', role: 'log', tabindex: 0 }, part('div', { class: 'messages' }, () => {
       const all = app.history(conv, { limit });
       const mine = all.findLast(m => m.author === app.me);
-      return { all, people: [...new Set(all.map(m => m.author))].map(k => app.name(k)), delivered: mine && app.delivered(mine.id) > 0 ? mine.id : null };
-    }, ({ all, delivered }) => {
+      return { all, people: [...new Set(all.map(m => m.author))].map(k => app.name(k)), last: mine && { id: mine.id, sent: app.delivered(mine.id) > 0 ? 'delivered' : app.onOurDevice(mine.id) ? 'ours' : 'waiting' } };
+    }, ({ all, last }) => {
       let today = null;
       if (!all.length) return h('p', { class: 'quiet' }, text.empty);
       return all.flatMap(m => {
         const date = day.format(m.ts), next = date !== today;
         today = date;
-        return [next && h('h2', { class: 'day' }, date), message(m, conv, answer, { said: all.find(x => x.id === m.reply_to), delivered: m.id === delivered })];
+        return [next && h('h2', { class: 'day' }, date), message(m, conv, answer, { said: all.find(x => x.id === m.reply_to), sent: m.id === last?.id && last.sent })];
       });
     }));
     log.update = () => {
@@ -397,7 +400,7 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
           await app.share(conv, said, reply?.id, some, part => { reading = Math.floor(part * 100); attached.update(); });
         } else app.send(conv, said, reply?.id);
       } catch (error) {
-        toast({ nobody: text.alone, big: text.tooBig }[error.message] ?? text.notSent);
+        toast({ big: text.tooBig }[error.message] ?? text.notSent);
         return;
       } finally {
         reading = null;
@@ -490,8 +493,8 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
 
   const voiceScreen = () => {
     const { place } = at;
-    const people = part('div', { class: 'people' }, () => app.speaking === place && { others: [...place.voice.members].map(([id, s]) => ({ id, ...s, name: place.room.peers.get(id)?.name ?? '', key: place.known.get(id)?.key ?? null, talks: talking.has(id), relayed: place.links.limits(id) !== null })), mic: app.mic, sound: app.sound }, now => now && [
-      ...now.others.map(o => h('div', { class: `person${o.talks ? ' talks' : ''}` }, face(o.name, o.key, 88), h('strong', {}, o.name), h('span', { class: 'sub' }, !o.sound ? text.soundOff : !o.mic ? text.micOff : o.talks ? text.talks : text.silent, o.relayed && overServer()))),
+    const people = part('div', { class: 'people' }, () => app.speaking === place && { others: [...place.voice.members].map(([id, s]) => ({ id, ...s, name: place.room.peers.get(id)?.name ?? '', key: place.known.get(id)?.key ?? null, talks: talking.has(id), relayed: place.links.limits(id) !== null, away: place.away(id) })), mic: app.mic, sound: app.sound }, now => now && [
+      ...now.others.map(o => h('div', { class: `person${o.talks ? ' talks' : ''}` }, h('span', { class: `who${o.away !== null ? ' away' : ''}` }, face(o.name, o.key, 88)), h('strong', {}, o.name), h('span', { class: 'sub' }, !o.sound ? text.soundOff : !o.mic ? text.micOff : o.talks ? text.talks : text.silent, o.relayed && overServer()))),
       h('div', { class: `person${now.mic ? '' : ' muted'}` }, face(app.myName, app.me, 88), h('strong', {}, app.myName), h('span', { class: 'sub' }, !now.sound ? text.youSoundOff : now.mic ? text.youMicOn : text.youMicOff)),
     ]);
     const big = (name, label, said, act, bad) => h('button', { type: 'button', class: `big${bad ? ' bad' : ''}`, 'aria-label': label, onclick: act }, h('span', { class: 'disc' }, icon(name, 28)), said);
@@ -512,7 +515,7 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
   const peopleScreen = () => {
     const { place } = at;
     const people = part('div', { class: 'scroll' }, () => app.members(place), members => [
-      ...members.map(m => h('div', { class: 'member' }, h('div', { class: 'line' }, face(m.name, m.key, 44), h('div', { class: 'titles' }, h('strong', {}, m.name), h('div', { class: 'sub' }, m.streaming ? text.live(m.name) : m.speaking ? text.speaking : m.key || m.old ? text.online : text.connecting, m.relayed && overServer())),
+      ...members.map(m => h('div', { class: 'member' }, h('div', { class: 'line' }, h('span', { class: `who${m.away !== null ? ' away' : ''}` }, face(m.name, m.key, 44)), h('div', { class: 'titles' }, h('strong', {}, m.name), h('div', { class: 'sub' }, m.streaming ? text.live(m.name) : m.speaking ? text.speaking : m.away !== null ? text.away(m.away) : m.key || m.old ? text.online : text.connecting, m.relayed && overServer())),
         m.key && m.trusted && m.key !== app.me && iconButton('chat', text.write(m.name), () => goPrivate(app.privateWith(m.key)))), warned(m, place))),
       members.some(m => m.relayed) && h('p', { class: 'quiet' }, text.relayed),
       !members.length && h('p', { class: 'quiet' }, text.nobody),
@@ -614,7 +617,7 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
         if (app.speaking) microphone().then(t => app.setTrack(t), () => toast(text.noMic));
       }), choose(text.quality, qualities(), settings.quality, quality => setSettings({ quality })),
       mobileKnown() && choose(text.mobile, Object.fromEntries(Object.entries(qualities()).filter(([q]) => q !== AUTO)), settings.mobile, mobile => setSettings({ mobile }))),
-      group(text.profile, act(text.key, app.me.slice(0, 8), () => copy(app.me)), act(text.again, null, signIn), act(text.saveFile, null, () => ask(text.fileSecret, saveFile))),
+      group(text.profile, act(text.key, app.me.slice(0, 8), () => copy(app.me)), flip(text.showAway, settings.showAway, () => { setSettings({ showAway: !settings.showAway }); tellAway(); }), act(text.again, null, signIn), act(text.saveFile, null, () => ask(text.fileSecret, saveFile))),
       group(text.look, choose(text.theme, text.themes, settings.theme, theme => { document.documentElement.dataset.theme = theme; setSettings({ theme }); }),
         choose(STRINGS[lang].language, Object.fromEntries(Object.entries(STRINGS).map(([code, { name }]) => [code, name])), lang, async language => { await kept.set({ language }); location.reload(); }),
         fetched > 0 && act(text.kept, size(fetched), () => ask(text.forget(size(fetched)), () => files.forget().catch(() => toast(text.notKept))))),
@@ -653,7 +656,7 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
       screen?.update();
     });
   };
-  app.addEventListener('change', update);
+  app.addEventListener('change', () => { tellAway(); update(); });
   app.addEventListener('moved', () => toast(text.moved));
   app.addEventListener('no-stream', () => toast(text.noStream));
   app.addEventListener('relay-level', e => toast(text.relay[e.detail]));
@@ -670,6 +673,17 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
     }));
     update();
   }, LEVEL_MS);
+
+  // Whether this person is here, for the others.
+  let touchedAt = Date.now(), hiddenAt = document.hidden ? Date.now() : null;
+  const tellAway = () => app.setAway(settings.showAway ? awaySince({ hiddenAt, touchedAt, speaking: app.speaking !== null, watching: app.watching !== null, now: Date.now() }) : null);
+  for (const type of ['pointerdown', 'keydown', 'wheel']) document.addEventListener(type, () => { touchedAt = Date.now(); tellAway(); }, { passive: true, capture: true });
+  document.addEventListener('visibilitychange', () => {
+    hiddenAt = document.hidden ? Date.now() : null;
+    touchedAt = Date.now();
+    tellAway();
+  });
+  setInterval(() => { tellAway(); if (!document.hidden) update(); }, AWAY_MS);
 
   /** The page came to the front: what the phone stopped goes on. */
   const front = async () => {

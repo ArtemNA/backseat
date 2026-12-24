@@ -1,4 +1,4 @@
-// The files of the chats: fetched from their owner's device, given to who asks for ours. The
+// The files of the chats: fetched from another device of ours or their owner's, given to who asks for ours. The
 // frames, the pieces and who may have what are the engine's (crates/chat/src/files_page.rs);
 // the bytes are here, piece by piece, and on the disk (filestore.js), never whole in memory.
 
@@ -43,19 +43,19 @@ export class Files extends EventTarget {
   #store; #sha; #carriers; #kept = new Map(); #held = new Map(); #downs = new Map(); #ups = new Map(); #failed = new Map(); #busy = false; #told = 0; #telling;
 
   /**
-   * `store`: filestore.js; `sha()`: a new hash {update, hex}; `carriers(conv, owner)`: the ones
-   * by which the owner of a file in chat `conv` may be reached.
+   * `store`: filestore.js; `sha()`: a new hash {update, hex}; `carriers()`: the ones
+   * by which one who has a file may be reached.
    */
   constructor({ store, sha, carriers }) {
     super();
     [this.#store, this.#sha, this.#carriers] = [store, sha, carriers];
   }
 
-  /** Reads what is kept; what was being fetched goes on. */
+  /** Reads what is kept; what the person asked for goes on. */
   async start() {
     for (const info of await this.#store.all()) this.#kept.set(info.file_id, info);
     this.#tell();
-    for (const info of this.#kept.values()) if (!info.done) this.get(info, info.conv);
+    for (const info of this.#kept.values()) if (!info.done && info.wanted) this.get(info, info.conv);
   }
 
   /** A carrier's files are heard from now on, until `signal`. */
@@ -103,8 +103,8 @@ export class Files extends EventTarget {
 
   // ---- To us
 
-  /** Fetches a file (a message's reference) of chat `conv`, from where it stopped. */
-  async get(file, conv) {
+  /** Fetches a file (a message's reference) of chat `conv`, from where it stopped. `wanted`: the person asked, it did not come by itself. */
+  async get(file, conv, wanted = true) {
     const id = file.file_id;
     if (this.#downs.has(id) || (this.#kept.get(id)?.done)) return;
     const down = { file, conv, received: 0, chunks: [], chunked: 0, n: 0, waiting: 0, written: Promise.resolve(), sha: this.#sha(), from: null, without: new Map(), full: false, ready: false, retry: null, direct: false };
@@ -121,7 +121,7 @@ export class Files extends EventTarget {
       if (this.#downs.get(id) !== down) return;
       if (await this.#store.free() < file.size - down.received + SPARE) return this.#fail(down, 'space');
       const { file_id, sha256, name, size, mime, owner } = file;
-      const info = { file_id, sha256, name, size, mime, owner, conv, done: false, mine: false };
+      const info = { file_id, sha256, name, size, mime, owner, conv, wanted, done: false, mine: false };
       await this.#store.put(info);
       this.#kept.set(id, info);
     } catch (error) {
@@ -153,10 +153,10 @@ export class Files extends EventTarget {
   }
 
   #ask(down) {
-    const { file, conv, received, without } = down;
+    const { file, received, without } = down;
     clearTimeout(down.retry);
     [down.from, down.retry, down.direct] = [null, null, false];
-    for (const carrier of this.#carriers(conv, file.owner)) {
+    for (const carrier of this.#carriers()) {
       let asked;
       try { asked = carrier.askFile(file.file_id, received, this.#rate(file.size), without.get(carrier) ?? []); } catch (error) { return this.#fail(down, error.message, error); }
       if (!asked) continue;
@@ -178,10 +178,12 @@ export class Files extends EventTarget {
       return this.#tell();
     }
     if (!NOT_THERE.includes(why)) return this.#fail(down, why);
-    // Another device of the owner's may have it.
+    // Another device may have it.
+    const { owner } = down.from;
     down.without.set(carrier, [...down.without.get(carrier) ?? [], peer]);
     this.#ask(down);
-    if (!down.from) this.#fail(down, 'not-there');
+    // One of ours without it says nothing of its owner, who may still come.
+    if (!down.from && !down.direct && owner) this.#fail(down, 'not-there');
   }
 
   /** What may go to and from `peer` changed: one now too big stops and waits, one that waited is asked for. */

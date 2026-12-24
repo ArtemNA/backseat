@@ -832,7 +832,7 @@ impl Engine {
             refs.push(FileRef { file_id, sha256, mime: mime_of(&name).into(), name: name.chars().take(200).collect(), size: meta.len(), owner: me.clone(), thumb: None });
         }
         self.write(|s| locals.iter().try_for_each(|l| s.set_local(l))).map_err(SendError::Store)?;
-        self.send_full(conv, text, None, vec![], refs)
+        self.send_full(conv, text, None, vec![], refs, false)
     }
 
     /// How a file stands here.
@@ -2184,7 +2184,7 @@ mod tests {
         let src = p.file(100_000);
         let bytes = std::fs::read(&src).unwrap();
         let file = crate::files_page::PageFile { name: "a photo.jpg".into(), size: bytes.len() as u64, sha256: sha256_file(&src).unwrap() };
-        let m = p.e[0].share_page_files(&room_conv("r"), "look", None, vec![file]).unwrap();
+        let m = p.e[0].share_page_files(&room_conv("r"), "look", None, vec![file], false).unwrap();
         assert_eq!((m.files[0].mime.as_str(), m.files[0].owner.as_str()), ("image/jpeg", p.e[0].my_key()));
         let id = m.files[0].file_id.clone();
         assert!(p.pump(|| !p.e[1].history(&room_conv("r"), None, 10).is_empty(), || {}));
@@ -2204,7 +2204,7 @@ mod tests {
         let id = m.files[0].file_id.clone();
         assert!(p.pump(|| p.e[0].history(&room_conv("r"), None, 10).len() == 2, || {}));
         assert_eq!(p.e[0].ask_page_file(&id, 0, 0, &[2]), Ok(Asked::Nobody), "the only one with it does not have it");
-        let Ok(Asked::Of(peer, xfer)) = p.e[0].ask_page_file(&id, 1000, 0, &[]) else { panic!("not asked") };
+        let Ok(Asked::Of(peer, xfer, true)) = p.e[0].ask_page_file(&id, 1000, 0, &[]) else { panic!("not asked") };
         assert_eq!(peer, 2);
         let mut got = bytes[..1000].to_vec();
         let t = Instant::now();
@@ -2241,8 +2241,8 @@ mod tests {
             p.e[0].ask_page_file(&id, 0, 0, &[])
         };
         assert_eq!(ask(100_000), Ok(Asked::NeedsDirect), "a byte more than may go");
-        assert!(matches!(ask(100_001), Ok(Asked::Of(2, _))));
-        assert!(matches!(ask(0), Ok(Asked::Of(2, _))), "a direct link");
+        assert!(matches!(ask(100_001), Ok(Asked::Of(2, _, true))));
+        assert!(matches!(ask(0), Ok(Asked::Of(2, _, true))), "a direct link");
         p.relay[0].store(1, Ordering::SeqCst);
         assert!(matches!(p.e[0].send(&room_conv("r"), "over voice only", None), Err(crate::SendError::NobodyOnline)));
         p.relay[0].store(0, Ordering::SeqCst);
