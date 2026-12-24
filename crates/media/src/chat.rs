@@ -664,7 +664,9 @@ impl ChatLinks {
             }
             self.out(from).send("hi", "");
         }
-        if kind != "v" {
+        if kind == "v" {
+            self.heard_version(from, payload);
+        } else {
             self.handle(from, kind, payload);
         }
     }

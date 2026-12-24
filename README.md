@@ -373,6 +373,23 @@ set `STREAMER_TURN_ORDER=turn-first`: then all that is allowed goes through it, 
 even where a direct connection would work. Such a pair does not look for a direct connection, so
 nobody there can watch a stream unless `STREAMER_TURN_ALLOW` has `stream` too.
 
+**Streams to phones only.** A stream uses far more traffic than voice: at 4000 kbit/s about 2 GB an
+hour for each viewer. So `STREAMER_TURN_ALLOW` leaves streams out, but the server can let phones and
+tablets have a small one, while between two computers no stream goes over the relay:
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `STREAMER_TURN_PHONE_STREAM_KBIT` | the highest bitrate of such a stream, from 500 to 50000 (as much as the app can), for example `4000`; 0: no streams | `0` |
+| `STREAMER_TURN_PHONE_STREAM_ROOMS` | in which rooms, written like `STREAMER_TURN_ROOMS`; they have to be among those too | all that may use the relay |
+| `STREAMER_TURN_PHONE_STREAM_OFF_PCT` | from this part of the month's limit there are no more of them, and voice and chat keep the rest; 0: only the limits below | `70` |
+| `STREAMER_TURN_PHONE_STREAM_IDLE_MINUTES` | after so many minutes without a touch the phone asks whether you still watch, and stops if nobody answers; 0: never | `60` |
+| `STREAMER_TURN_PHONE_STREAM_HIDDEN_MINUTES` | it also stops after so many minutes with the screen locked or the app in the background; 0: never | `1` |
+
+None of this touches a phone that is connected directly.
+
+To let everyone stream over the relay, computers too and with no such rules, add `stream` to
+`STREAMER_TURN_ALLOW` instead. With both set, only the bitrate and the last two rows hold for phones.
+
 With Cloudflare the server can also watch the month's traffic:
 
 | Variable | Meaning | Default |
