@@ -1,8 +1,10 @@
 // The app's screens: the list of rooms and private chats, a room (its chat, the stream over it),
 // a private chat, voice, members, settings. On a phone one at a time; where there is room, the
-// list stays beside the room, and a watched stream beside the room's chat (app.css).
+// list stays beside the room, and a watched stream beside the room's chat (app.css). A computer's
+// screens are laid out in desktop.js.
 
-import { face, h, icon, iconButton, initials, linked, part } from './dom.js';
+import { desktop, face as namedFace, startsGroup } from './desktop.js';
+import { face as keyFace, h, icon, iconButton, initials, linked, part } from './dom.js';
 import { persons } from './backseat.js';
 import { awaySince, Still } from './idle.js';
 import { isIos } from './install.js';
@@ -14,7 +16,7 @@ import { clipType, isAuto, isPicture, mayCome, pictureType, small } from './pict
 import { ALL, subscribe, subscription, toAsk, unsubscribe } from './push.js';
 import { Loudness } from './loudness.js';
 import { StreamLog } from './streamlog.js';
-import { STRINGS } from './strings.js';
+import { STRINGS, textsFor } from './strings.js';
 import { Flow } from './watch.js';
 import { ownTaps } from './touch.js';
 import { noZoom, seen as inSightOf } from './zoom.js';
@@ -32,6 +34,8 @@ const BANNER_MS = 9000;
 /** So much less to see is a keyboard, not a browser's bar. */
 const KEYBOARD = 120;
 const TOAST_MS = 5000;
+/** A person who put off saving the profile's file is asked again after so long. */
+const GUARD_MS = 7 * 24 * 3600_000;
 /** A finger that went so far down (or up) means it. */
 const DRAG = 60;
 /** Lines of the chat over a full screen, and how long each stays. */
@@ -95,9 +99,13 @@ export function wanted({ quality, mobile, overServer }, onMobile, small = null) 
 /**
  * Shows `app` (a `Backseat`) in `root`. `updates`: the `Update`, or null. `engine`: the loaded pkg/chat_web.js; `settings`: as
  * `DEFAULTS`; `lang`; `signIn()`: leaves the app for the camera; `installed`: opened from the Home Screen.
+ * `computer`: a Mac or Linux; `installing`: how to install the page there (`main.js`), or null.
  */
-export function showApp(root, app, { engine, settings, lang, updates, signIn, signal, installed = false }) {
-  const text = STRINGS[lang].ui;
+export function showApp(root, app, { engine, settings, lang, updates, signIn, signal, installed = false, computer = false, installing = null }) {
+  const text = textsFor(lang, computer).ui;
+  const face = computer ? namedFace : keyFace;
+  /** A computer's own screens (desktop.js); null on a phone or a tablet. */
+  let pc = null;
   const clock = new Intl.DateTimeFormat(lang, { hour: '2-digit', minute: '2-digit' });
   const day = new Intl.DateTimeFormat(lang, { weekday: 'short', day: 'numeric', month: 'long' });
   const drafts = new Map();
@@ -123,6 +131,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     writing = null;
     at = to;
     root.dataset.screen = at.screen;
+    pc?.moved();
+    if (pc && at.place) kept.set({ lastRoom: at.conv }).catch(() => {});
     app.view(at.conv ?? null);
     screen = SCREENS[at.screen]();
     main.replaceChildren(screen);
@@ -370,6 +380,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     [rung, dark, before] = [0, 0, { decoded: 0, shown: shownFrames, at: 0 }];
     app.watch(place, streamer, () => wanted(settings, navigator.connection?.type === 'cellular', place.links.small(streamer)));
     corner = null;
+    pc?.setOnly(false);
     if (at.screen !== 'room' || at.place !== place) goRoom(place);
     if (lying.matches) setFull(turned = true);
     // In the tap, or the phone gives no sound; and with the element on the screen already.
@@ -377,7 +388,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     see();
   };
   /** A phone on its side, and whether that is why the stream has the whole screen: upright again, it gives it back. */
-  const lying = matchMedia('(orientation: landscape) and (max-height: 499px)');
+  const lying = matchMedia(computer ? 'not all' : '(orientation: landscape) and (max-height: 499px)');
   let turned = false;
   lying.addEventListener('change', () => {
     if (lying.matches) {
@@ -385,12 +396,13 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       else if (mode() === 'room') setFull(turned = true);
     } else if (turned) setFull(false);
   });
-  const setFull = on => {
+  /** `whole`: the computer's screen, or only the window. */
+  const setFull = (on, whole = true) => {
     full = on;
     controls = true;
     if (!on) turned = false;
     if (!on) written();
-    if (on) {
+    if (on && whole) {
       root.requestFullscreen?.({ navigationUI: 'hide' }).then(lockWide).catch(() => {});
     } else if (document.fullscreenElement) document.exitFullscreen();
     update();
@@ -468,6 +480,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     for (const one of bar.querySelectorAll('[data-who]')) one.classList.toggle('talks', talking.has(Number(one.dataset.who)));
     bar.querySelector('.says')?.update();
     sheet?.speak?.();
+    pc?.talking(talking);
   };
 
   /** The three sides of the app, under the thumb. */
@@ -478,6 +491,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   // ---- A new build of the app
 
   let attaching = false;
+  /** Gives files to the open chat's next message. */
+  let composerTakes = null;
   const typed = () => [...drafts.values()].some(said => said.trim()) || [...picked.values()].some(some => some.length)
     || [...root.querySelectorAll('textarea, input:not([type=file], [type=range])')].some(field => field.value.trim());
   /** What an update would break off (update.js). */
@@ -488,6 +503,19 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     h('div', { class: 'space' }, h('strong', {}, text.update), text.updateBreaks[now.why] && h('div', { class: 'sub' }, text.updateBreaks[now.why])),
     h('button', { type: 'button', class: 'main', onclick: () => updates.now() }, text.updateNow),
   ]);
+  /** The profile was made in this browser and its file never saved: true, false, or when it was last put off. */
+  let onlyHere = false;
+  const guard = part('div', { class: 'news guard', role: 'status' }, () => (computer || at.screen in TABS) && !updates?.ready && app.places.length > 0 && (onlyHere === true || (onlyHere && Date.now() - onlyHere > GUARD_MS)), now => now && [
+    h('div', { class: 'space' }, h('strong', {}, text.guard.title), h('div', { class: 'sub' }, text.guard.why, installing?.way() === 'dock' && ` ${text.guard.safari}`)),
+    h('button', { type: 'button', class: 'plain', onclick: () => { onlyHere = Date.now(); kept.set({ onlyHere }).catch(() => {}); update(); } }, text.guard.later),
+    h('button', { type: 'button', class: 'main', onclick: askSaveFile }, text.guard.save),
+  ]);
+  kept.get('onlyHere').then(is => {
+    onlyHere = is ?? false;
+    update();
+    // A new person has no room yet: first of all into one.
+    if (onlyHere && !app.places.length && at.screen === 'home') go({ screen: 'add' });
+  }).catch(() => {});
   updates?.addEventListener('change', () => news.update());
 
   // ---- A chat: messages and the field
@@ -574,12 +602,14 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     if (fresh && auto) inSight.observe(card);
     return card;
   };
+  const attachments = (m, conv) => [
+    ...(m.files ?? []).map(f => fileCard(f, conv, m.author, app.isNew(m))),
+    ...(m.embeds ?? []).filter(e => /^https?:\/\//i.test(e.url) && URL.canParse(e.url)).map(e => h('a', { class: 'file', href: e.url, target: '_blank', rel: 'noopener noreferrer' }, thumb(e.thumb), h('div', {}, h('div', { class: 'sub' }, e.site), h('div', { class: 'filename' }, e.title))))];
   const message = (m, conv, answer, { said, sent }) => h('article', { class: 'message' }, face(app.name(m.author), m.author, 36), h('div', { class: 'body' },
     h('div', { class: 'by' }, h('strong', {}, m.author === app.me ? app.myName : app.name(m.author)), h('time', { datetime: new Date(m.ts).toISOString() }, clock.format(m.ts))),
     m.reply_to && h('div', { class: 'answered' }, said ? lastLine(said) : '\u2026'),
     m.text && h('div', { class: 'text', onclick: e => { if (!e.target.closest('a') && !getSelection().toString()) menu(m, conv, answer); } }, linked(m.text)),
-    ...(m.files ?? []).map(f => fileCard(f, conv, m.author, app.isNew(m))),
-    ...(m.embeds ?? []).filter(e => /^https?:\/\//i.test(e.url) && URL.canParse(e.url)).map(e => h('a', { class: 'file', href: e.url, target: '_blank', rel: 'noopener noreferrer' }, thumb(e.thumb), h('div', {}, h('div', { class: 'sub' }, e.site), h('div', { class: 'filename' }, e.title)))),
+    ...attachments(m, conv),
     sent && h('div', { class: 'sub' }, text.sent[sent])));
 
   /** A chat's messages and the field to write in: [log, composer]. */
@@ -592,10 +622,11 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     }, ({ all, sent }) => {
       let today = null;
       if (!all.length) return h('p', { class: 'quiet' }, text.empty);
-      return all.flatMap(m => {
+      return all.flatMap((m, i) => {
         const date = day.format(m.ts), next = date !== today;
         today = date;
-        return [next && h('h2', { class: 'day' }, date), message(m, conv, answer, { said: all.find(x => x.id === m.reply_to), sent: sent[m.id] })];
+        const how = { said: all.find(x => x.id === m.reply_to), sent: sent[m.id], head: startsGroup(all[i - 1], m, !next) };
+        return [next && h('h2', { class: 'day' }, date), (pc?.message ?? message)(m, conv, answer, how)];
       });
     }));
     log.update = () => {
@@ -657,6 +688,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     };
     const attached = part('div', { class: 'attached' }, () => ({ reading, some: (picked.get(conv) ?? []).map(f => ({ name: plainName(f.name), size: f.size })) }), ({ reading, some }) => reading !== null ? h('span', { class: 'sub' }, text.reading(reading)) : some.map(({ name, size: bytes }, i) => h('div', { class: 'file' }, icon('file'), h('div', { class: 'space' }, h('div', { class: 'filename' }, name), h('div', { class: 'sub' }, size(bytes))), iconButton('close', text.detach(name), () => { picked.set(conv, picked.get(conv).toSpliced(i, 1)); attached.update(); }))));
     const picker = h('input', { type: 'file', multiple: true, hidden: true, onclick: () => { attaching = true; }, oncancel: () => { attaching = false; }, onchange: () => { attaching = false; attach([...picker.files]); picker.value = ''; } });
+    composerTakes = attach;
     field.addEventListener('paste', e => { if (e.clipboardData.files.length) { e.preventDefault(); attach([...e.clipboardData.files]); } });
     // The finger on "send" does not take the keyboard away.
     const sending = iconButton('send', text.send, send, 'send');
@@ -680,7 +712,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   // ---- The stream: one element over the screens, wherever it shows. A video moved in the page stops.
 
   /** 'off', 'room': in its room's place for it, 'mini': a small window over another screen, 'full'. */
-  const mode = () => !app.watching ? 'off' : full ? 'full' : at.screen === 'room' && at.place === app.watching.place ? 'room' : 'mini';
+  const mode = () => !app.watching ? 'off' : full ? 'full' : at.screen === 'room' && at.place === app.watching.place && !pc?.only() ? 'room' : 'mini';
   /** The small window's corner once it was moved: [bottom, right]. */
   let corner = null;
   const watched = () => app.watching?.watch ?? null;
@@ -695,7 +727,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   let writing = null;
   /** The chat written to on its own screen, since a turned picture has its keyboard upright: then back. */
   let aside = null, fullAgain = false;
-  const upright = matchMedia('(orientation: portrait)');
+  const upright = matchMedia(computer ? 'not all' : '(orientation: portrait)');
   const toWhom = conv => app.other(conv) ? app.name(app.other(conv)) : text.roomChat;
   const write = conv => {
     if (!upright.matches) {
@@ -744,21 +776,21 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     // The finger on these does not take the keyboard away before they do what they are for.
     return h('div', { class: 'field', onpointerdown: e => { if (e.target !== field) e.preventDefault(); } }, iconButton('min', text.hideKeyboard, () => field.blur(), 'dark'), field, iconButton('send', text.send, send, 'send'));
   };
-  const lastSaid = part('div', { class: 'lines' }, () => full && (lines || writing) && app.watching ? app.history(writing ?? app.watching.place.conv, { limit: writing && root.clientHeight < LOW ? OVER - 1 : OVER }) : [], some => some.map(m => h('span', {}, h('strong', {}, `${app.name(m.author)}: `), saidIn(m))));
+  const lastSaid = part('div', { class: 'lines' }, () => pc && !full ? pc.recent() : full && (lines || writing) && app.watching ? app.history(writing ?? app.watching.place.conv, { limit: writing && root.clientHeight < LOW ? OVER - 1 : OVER }) : [], some => some.map(m => h('span', {}, h('strong', {}, `${app.name(m.author)}: `), saidIn(m))));
   const quick = part('div', {}, () => full && (writing ?? (lines && controls ? 'ask' : null)), now => now && (now === 'ask' ? h('button', { type: 'button', class: 'ask', onclick: () => write(app.watching.place.conv) }, text.write(text.roomChat)) : quickField(now)));
   const over = h('div', { class: 'over' }, lastSaid, quick);
   over.update = () => { lastSaid.update(); quick.update(); };
   const shown = [
     part('div', { class: 'waiting' }, () => !app.watching ? null : app.watching.place.state === 'lost' ? text.lost : !watched().now && text.waiting, said => said && [h('span', { class: 'spin' }), h('p', {}, said)]),
-    part('div', { class: 'controls up' }, () => ({ mode: mode(), writing, controls, now: watched()?.now, by: streamer()?.name, sound: streamSound, relayed: app.watching ? app.watching.place.links.limits(watched().streamer) !== null : false, most: smallNow() && Number(wanted(settings, false, smallNow()).split(' ')[1]) }), ({ mode, now, by, sound, relayed, most }) => writing ? [] : mode === 'mini' ? [muteButton(sound), h('span', { class: 'space' }), iconButton('close', text.stopWatching, () => app.unwatch(), 'dark')] : controls && [
+    part('div', { class: 'controls up' }, () => pc && mode() === 'room' ? null : ({ mode: mode(), writing, controls, now: watched()?.now, by: streamer()?.name, sound: streamSound, relayed: app.watching ? app.watching.place.links.limits(watched().streamer) !== null : false, most: smallNow() && Number(wanted(settings, false, smallNow()).split(' ')[1]) }), now => now && (({ mode, now, by, sound, relayed, most }) => writing ? [] : mode === 'mini' ? [muteButton(sound), h('span', { class: 'space' }), iconButton('close', text.stopWatching, () => app.unwatch(), 'dark')] : controls && [
       mode === 'full' ? iconButton('small', text.notFull, () => setFull(false), 'dark') : iconButton('min', text.minimise, back, 'dark'),
       h('strong', { class: 'live' }, by), h('span', { class: 'space' }), h('button', { type: 'button', class: 'pill', title: text.quality, onclick: () => openQuality() }, relayed && icon('server', 16), now ? `${now.height}p \u00b7 ${most ? text.upTo(most / 1000) : text.fps(now.fps)}` : text.quality),
-      mode === 'room' && iconButton('close', text.stopWatching, () => app.unwatch(), 'dark')]),
+      mode === 'room' && iconButton('close', text.stopWatching, () => app.unwatch(), 'dark')])(now)),
     over,
-    part('div', { class: 'controls down' }, () => ({ mode: mode(), lines, writing, controls, sound: streamSound && settings.streamLoud > 0, voice: app.speaking !== null, mic: app.mic, hold: settings.hold, by: streamer()?.name }), ({ mode, sound, voice, by }) => writing ? voice && talkOrMic(settings.hold ? 'round' : 'dark') : mode === 'mini' ? h('strong', { class: 'live' }, by) : !controls ? mode === 'full' && voice && talkOrMic(settings.hold ? 'round' : 'dark') : [
+    part('div', { class: 'controls down' }, () => pc && mode() === 'room' ? null : ({ mode: mode(), lines, writing, controls, sound: streamSound && settings.streamLoud > 0, voice: app.speaking !== null, mic: app.mic, hold: settings.hold, by: streamer()?.name }), now => now && (({ mode, sound, voice, by }) => writing ? voice && talkOrMic(settings.hold ? 'round' : 'dark') : mode === 'mini' ? h('strong', { class: 'live' }, by) : !controls ? mode === 'full' && voice && talkOrMic(settings.hold ? 'round' : 'dark') : [
       mode === 'full' && iconButton(lines ? 'chat' : 'chatoff', lines ? text.overlayOff : text.overlay, () => { lines = !lines; update(); }, `dark${lines ? ' on' : ''}`),
       soundButton(sound),
-      mode === 'full' ? voice ? talkOrMic(settings.hold ? 'round' : 'dark') : joinButton(app.watching.place, text.voice) : iconButton('full', text.full, () => setFull(true), 'dark')]),
+      mode === 'full' ? voice ? talkOrMic(settings.hold ? 'round' : 'dark') : joinButton(app.watching.place, text.voice) : iconButton('full', text.full, () => setFull(true), 'dark')])(now)),
   ];
   const stage = h('div', { class: 'stage' }, h('div', { class: 'picture' }, video, shown));
   stage.update = () => {
@@ -773,7 +805,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     }
     root.classList.toggle('full', now === 'full');
     // Nothing behind a full screen is there to be touched.
-    for (const under of [news, list, main, bar, tabs]) under.inert = now === 'full';
+    for (const under of [news, guard, list, main, bar, tabs, ...pc ? [pc.rail, pc.side] : []]) under.inert = now === 'full';
     root.classList.toggle('writing', writing !== null);
     placeStage();
   };
@@ -785,7 +817,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       const hole = screen?.querySelector('.hole')?.getBoundingClientRect();
       if (hole) box = [hole.x - all.x, hole.y - all.y, hole.width, hole.height];
     } else if (now === 'mini') {
-      const around = main.offsetParent === null ? list : main, within = around.getBoundingClientRect(), chat = at.conv !== undefined;
+      const around = pc ? screen?.querySelector('.log') ?? main : main.offsetParent === null ? list : main, within = around.getBoundingClientRect(), chat = at.conv !== undefined;
       const width = Math.round(Math.min(MINI, within.width * .48)), height = Math.round(width * 9 / 16);
       const [bottom, right] = root.classList.contains('typing') ? [false, corner?.[1] ?? true] : corner ?? [!chat, true];
       const head = around.querySelector('header')?.getBoundingClientRect(), under = around.querySelector('.composer, .buttons')?.getBoundingClientRect().top;
@@ -798,18 +830,23 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   // A tap on the picture: the buttons go, and come back.
   let moved = false;
   stage.addEventListener('click', e => {
-    if (moved || !['room', 'full'].includes(pressed) || e.target.closest('button, .field')) return;
+    if (moved || !(pc ? ['full'] : ['room', 'full']).includes(pressed) || e.target.closest('button, .field')) return;
     if (writing) return over.querySelector('textarea')?.blur();
     controls = !controls;
     update();
   });
+  if (computer) {
+    stage.addEventListener('dblclick', e => { if (mode() !== 'mini' && !e.target.closest('button, .field')) setFull(!full); });
+    // Over the whole window, not the screen: the browser has nothing of its own to leave then.
+    document.addEventListener('keydown', e => { if (e.key === 'Escape' && full && !document.fullscreenElement && !writing && !root.querySelector('dialog[open]')) setFull(false); }, { signal });
+  }
   /** How the stream stood when it was touched. */
   let pressed = null;
   // The small window: a tap opens the room, a drag leaves it in the nearest corner. In the room: down makes it small.
   stage.addEventListener('pointerdown', down => {
     pressed = mode();
     moved = false;
-    if (!['mini', 'room'].includes(pressed) || down.target.closest('button')) return;
+    if (!(pc ? ['mini'] : ['mini', 'room']).includes(pressed) || down.target.closest('button')) return;
     stage.setPointerCapture(down.pointerId);
     let far = false;
     const by = e => [e.clientX - down.clientX, e.clientY - down.clientY];
@@ -824,7 +861,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       stage.style.transform = '';
       if (e.type === 'pointercancel' || mode() !== pressed) return;
       if (pressed === 'room') { if (by(e)[1] > DRAG) back(); return; }
-      if (!far) return goRoom(app.watching.place);
+      if (!far) { pc?.setOnly(false); return goRoom(app.watching.place); }
       corner = [now.y + now.height / 2 > all.y + all.height / 2, now.x + now.width / 2 > all.x + all.width / 2];
       placeStage();
     };
@@ -997,7 +1034,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       watched()?.fit();
       box.close();
     } }, h('span', { class: 'space' }, said), quality === now && h('span', { class: 'dot' })))),
-    h('button', { type: 'button', class: 'set', onclick: () => { if (streamLog) copy(streamLog.text(`${VERSION} ${BUILD}`)); box.close(); } }, h('span', { class: 'space' }, text.streamData), icon('copy', 20)));
+    h('button', { type: 'button', class: 'set data', onclick: () => { if (streamLog) copy(streamLog.text(`${VERSION} ${BUILD}`)); box.close(); } }, h('span', { class: 'space' }, text.streamData), icon('copy', 20)));
+    return box;
   };
 
   /** Everyone, whatever the room; and those written with before. */
@@ -1043,17 +1081,21 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
 
   const invite = async place => {
     const url = inviteLink(place.saved);
-    if (!navigator.share) return copy(url);
+    if (computer || !navigator.share) return copy(url);
     await navigator.share({ title: place.label, url }).catch(error => { if (error.name !== 'AbortError') copy(url); });
   };
 
+  const enterRoom = async (room, name) => {
+    goRoom(await app.add({ ...room, name: name || app.myName || 'phone' }), true);
+    if (installed) navigator.serviceWorker?.ready.then(offerPush).catch(() => {});
+  };
   const labelled = (said, field) => h('label', {}, h('span', {}, said), field);
   const addScreen = () => {
-    const name = h('input', { value: app.myName, maxlength: NAME_MAX, autocomplete: 'nickname' });
+    const name = h('input', { value: app.myName, required: computer || onlyHere !== false, maxlength: NAME_MAX, autocomplete: 'nickname' });
     const code = h('input', { autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false' });
     const title = h('input', { maxlength: TITLE_MAX, autocomplete: 'off' });
     const known = app.places[0]?.saved.server ?? null;
-    const enter = async room => goRoom(await app.add({ ...room, name: name.value.trim() || app.myName || 'phone' }), true);
+    const enter = room => enterRoom(room, name.value.trim());
     const node = h('section', { class: 'room' }, top(text.add), h('div', { class: 'scroll' },
       h('form', { onsubmit: e => {
         e.preventDefault();
@@ -1131,29 +1173,46 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   const saveFile = async () => {
     const [profile, name] = [await kept.get('profile'), 'backseat-profile.json'];
     const file = new File([writeProfile(profile, engine, engine.save())], name, { type: 'application/json' });
-    if (navigator.canShare?.({ files: [file] })) return navigator.share({ files: [file] }).catch(() => {});
-    const url = URL.createObjectURL(file);
-    h('a', { href: url, download: name }).click();
-    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    // A Mac's share sheet has no "save to a file".
+    if (!computer && navigator.canShare?.({ files: [file] })) {
+      try { await navigator.share({ files: [file] }); } catch { return; }
+    } else {
+      const url = URL.createObjectURL(file);
+      h('a', { href: url, download: name }).click();
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    }
+    onlyHere = false;
+    await kept.set({ onlyHere }).catch(() => toast(text.notKept));
+    update();
   };
+  const askSaveFile = () => ask(text.fileSecret, saveFile);
+  const openInstall = () => {
+    const by = installing.way();
+    if (by === 'button') return installing.now();
+    openSheet(text.installApp, null, h('p', {}, text.installBy[by]),
+      by === 'dock' && h('button', { type: 'button', class: 'main', onclick: () => { sheet.close(); askSaveFile(); } }, text.saveFile));
+  };
+  const setTheme = theme => { document.documentElement.dataset.theme = theme; setSettings({ theme }); };
+  const settingsState = () => ({ settings, push: push?.on ?? null, fetched: files.fetched });
+  /** The settings' groups, by name; false: none now. */
+  const settingGroups = () => ({
+    voice: group(text.voiceAndWatching, flip(text.holdToTalk, settings.hold, () => setHold(!settings.hold)), flip(text.suppress, settings.suppress, async () => {
+      setSettings({ suppress: !settings.suppress });
+      if (app.speaking) microphone().then(t => app.setTrack(t), () => toast(text.noMic));
+    }), choose(text.quality, qualities(), settings.quality, quality => setSettings({ quality })),
+    mobileKnown() && choose(text.mobile, Object.fromEntries(Object.entries(qualities()).filter(([q]) => q !== AUTO)), settings.mobile, mobile => setSettings({ mobile }))),
+    notifications: group(text.notifications, ...push ? [
+      ...['private', 'room', 'stream', 'voice'].map(what => flip(text.tell[what], push.on.includes(what), () => tell(what, !push.on.includes(what)))),
+      flip(text.lockText, settings.lockText, () => setSettings({ lockText: !settings.lockText })), act(text.turnOff, null, turnOff),
+    ] : [act(text.turnOn, null, turnOn)]),
+    pictures: Object.keys(settings.pictures).length > 0 && group(text.pictures, ...Object.entries(settings.pictures).map(([whom, called]) => flip(called, true, () => setSettings({ pictures: Object.fromEntries(Object.entries(settings.pictures).filter(([w]) => w !== whom)) })))),
+    profile: group([text.profile, app.myName].filter(Boolean).join(', '), act(text.key, app.me.slice(0, 8), () => copy(app.me)), flip(text.showAway, settings.showAway, () => { setSettings({ showAway: !settings.showAway }); tellAway(); }), act(text.again, null, signIn), act(text.saveFile, null, askSaveFile), installing?.way() && act(text.installApp, null, openInstall)),
+    look: group(text.look, pc ? pc.themes() : choose(text.theme, text.themes, settings.theme, setTheme),
+      choose(STRINGS[lang].language, Object.fromEntries(Object.entries(STRINGS).map(([code, { name }]) => [code, name])), lang, async language => { await kept.set({ language }); location.reload(); }),
+      files.fetched > 0 && act(text.kept, size(files.fetched), () => ask(text.forget(size(files.fetched)), () => files.forget().catch(() => toast(text.notKept))))),
+  });
   const settingsScreen = () => {
-    const all = part('div', { class: 'scroll' }, () => ({ settings, push: push?.on ?? null, fetched: files.fetched }), ({ fetched }) => [
-      group(text.voiceAndWatching, flip(text.holdToTalk, settings.hold, () => setHold(!settings.hold)), flip(text.suppress, settings.suppress, async () => {
-        setSettings({ suppress: !settings.suppress });
-        if (app.speaking) microphone().then(t => app.setTrack(t), () => toast(text.noMic));
-      }), choose(text.quality, qualities(), settings.quality, quality => setSettings({ quality })),
-      mobileKnown() && choose(text.mobile, Object.fromEntries(Object.entries(qualities()).filter(([q]) => q !== AUTO)), settings.mobile, mobile => setSettings({ mobile }))),
-      group(text.notifications, ...push ? [
-        ...['private', 'room', 'stream', 'voice'].map(what => flip(text.tell[what], push.on.includes(what), () => tell(what, !push.on.includes(what)))),
-        flip(text.lockText, settings.lockText, () => setSettings({ lockText: !settings.lockText })), act(text.turnOff, null, turnOff),
-      ] : [act(text.turnOn, null, turnOn)]),
-      Object.keys(settings.pictures).length > 0 && group(text.pictures, ...Object.entries(settings.pictures).map(([whom, called]) => flip(called, true, () => setSettings({ pictures: Object.fromEntries(Object.entries(settings.pictures).filter(([w]) => w !== whom)) })))),
-      group([text.profile, app.myName].filter(Boolean).join(', '), act(text.key, app.me.slice(0, 8), () => copy(app.me)), flip(text.showAway, settings.showAway, () => { setSettings({ showAway: !settings.showAway }); tellAway(); }), act(text.again, null, signIn), act(text.saveFile, null, () => ask(text.fileSecret, saveFile))),
-      group(text.look, choose(text.theme, text.themes, settings.theme, theme => { document.documentElement.dataset.theme = theme; setSettings({ theme }); }),
-        choose(STRINGS[lang].language, Object.fromEntries(Object.entries(STRINGS).map(([code, { name }]) => [code, name])), lang, async language => { await kept.set({ language }); location.reload(); }),
-        fetched > 0 && act(text.kept, size(fetched), () => ask(text.forget(size(fetched)), () => files.forget().catch(() => toast(text.notKept))))),
-      h('p', { class: 'quiet' }, text.build(VERSION, BUILD)),
-    ]);
+    const all = part('div', { class: 'scroll' }, settingsState, () => [...Object.values(settingGroups()), h('p', { class: 'quiet' }, text.build(VERSION, BUILD))]);
     const node = h('section', { class: 'room' }, h('header', { class: 'home' }, h('h1', { class: 'brand' }, text.settings)), all);
     node.update = () => all.update();
     return node;
@@ -1166,11 +1225,25 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   };
   const SCREENS = { home: homeScreen, room: roomScreen, private: privateScreen, folk: folkScreen, people: peopleScreen, add: addScreen, search: searchScreen, settings: settingsScreen };
 
+  if (computer) {
+    pc = desktop(root, app, {
+      text, settings, clock, day, placed, nameMax: NAME_MAX, titleMax: TITLE_MAX, build: text.build(VERSION, BUILD), at: () => at, holding: () => holding, flowing: () => flowing, update: () => update(),
+      goRoom, goPrivate, goHome: () => go({ screen: 'home' }), goAdd: () => go({ screen: 'add' }), back, enter: enterRoom, make: (server, title, name) => enterRoom({ server, room: newCode(), title }, name),
+      invite, copy, toast, warnings, warned, linking, overServer, remove: place => ask(text.removeSure(place.label), () => app.remove(place)),
+      chat, attachments, lastLine, saidIn, watch, joinVoice, leave, openVoice, talkButton,
+      openQuality, setFull, streamHeard: () => streamSound && settings.streamLoud > 0,
+      muteStream: () => { if (!settings.streamLoud) { settings.streamLoud = 100; streamSound = true; setSettings({}); } else streamSound = !streamSound; playStream(); update(); },
+      streamLoud: loud => { loudness.ready(alone); settings.streamLoud = loud; streamSound ||= loud > 0; playStream(); update(); },
+      setSettings, setTheme, settingGroups, settingsState,
+    });
+    Object.assign(SCREENS, pc.screens);
+  }
+
   // ---- Drawing
 
   const main = h('main', { class: 'screen' });
   noZoom();
-  root.append(news, list, main, bar, tabs, stage, h('div', { class: 'layer' }, banner, toasts));
+  root.append(news, guard, ...pc ? [pc.rail, pc.side, main] : [list, main, bar, tabs], stage, h('div', { class: 'layer' }, banner, toasts));
   ownTaps(root, stage, { signal });
   app.setHold(settings.hold);
   let asked = false;
@@ -1188,8 +1261,10 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       if (!holding) bar.update();
       showTalking();
       tabs.update();
+      pc?.update();
       sheet?.update();
       news.update();
+      guard.update();
       banner.update();
       root.classList.toggle('speaking', app.speaking !== null);
       root.classList.toggle('tabbed', at.screen in TABS);
@@ -1262,6 +1337,13 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     goTag(tag);
   };
   document.addEventListener('visibilitychange', front, { signal });
+  // Files dropped on the page would open in place of it, and end voice with it.
+  const dropped = e => {
+    if (!e.dataTransfer?.types.includes('Files')) return;
+    e.preventDefault();
+    if (e.type === 'drop' && at.conv && e.dataTransfer.files.length) composerTakes?.([...e.dataTransfer.files]);
+  };
+  if (computer) for (const type of ['dragover', 'drop']) document.addEventListener(type, dropped, { signal });
   document.addEventListener('click', () => {
     loudness.wake();
     if (refused && app.watching) playStream();
@@ -1295,7 +1377,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     const width = document.documentElement.clientWidth;
     tallest = width === widest ? Math.max(tallest, height) : height;
     widest = width;
-    const was = root.classList.contains('typing'), typing = document.activeElement?.tagName === 'TEXTAREA' && tallest - height > KEYBOARD;
+    const was = root.classList.contains('typing'), typing = !computer && document.activeElement?.tagName === 'TEXTAREA' && tallest - height > KEYBOARD;
     root.classList.toggle('typing', typing);
     root.style.setProperty('--keyboard', `${typing ? tallest - height : 0}px`);
     // An Android's own "back" hides the keyboard and leaves the field as it was.
@@ -1312,8 +1394,12 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     push = mine;
     if (mine) app.setPush(mine);
     update();
-    if (installed) await offerPush(on);
+    // Someone new is asked once in a room: before it there is nothing to be told of.
+    if (installed && app.places.length) await offerPush(on);
   }).catch(() => {});
   open();
+  if (computer && !app.places.length) go({ screen: 'add' });
+  // As the program opens: in the room one was in last.
+  else if (computer && same(trail(), [{ screen: 'home' }])) kept.get('lastRoom').then(last => { if (at.screen === 'home') goRoom(app.places.find(p => p.conv === last) ?? app.places[0], true); }).catch(() => {});
   front();
 }

@@ -6,7 +6,7 @@ import { Files } from './files.js';
 import * as filestore from './filestore.js';
 import { Idle } from './idle.js';
 import * as kept from './kept.js';
-import { isPhone } from './install.js';
+import { here, isPhone } from './install.js';
 import { Links } from './links.js';
 import { sender } from './push.js';
 import { Room } from './room.js';
@@ -49,7 +49,7 @@ class Place {
   constructor(saved, { engine, profile, push, without }) {
     this.saved = saved;
     this.room = new Room(saved.server, { room: saved.room, name: saved.name, title: saved.title, pass: saved.pass });
-    this.links = new Links(this.room, { iceServers: ICE, without, phone: isPhone({ ua: navigator.userAgent, touchPoints: navigator.maxTouchPoints }) });
+    this.links = new Links(this.room, { iceServers: ICE, without, phone: isPhone(here()) });
     this.idle = new Idle(this.room);
     this.voice = new Voice(this.room, this.links, id => this.known.get(id)?.trusted === true);
     this.chat = new RoomChat(engine, { profile, name: saved.name, room: saved.room, links: this.links, title: saved.title ?? saved.room, push, sender: sender(saved.server, this.room), shows: id => this.room.peers.get(id)?.name ?? null });
