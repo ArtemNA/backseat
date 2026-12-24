@@ -9,7 +9,7 @@ default-run = "server"
 [dependencies]
 protocol = { path = "../protocol" }
 axum = { version = "0.8", features = ["ws"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 ureq = "3"
 serde = { version = "1", features = ["derive"] }

@@ -279,6 +279,13 @@ cargo run --release -p server --bin maketemp -- --hours 24 --title "Friday games
 It prints a link like `https://YOUR-SERVICE-ADDRESS/t/XXXX-XXXX-XXXX-XXXX-XXXX` that opens
 like any invite. The server keeps no list: the end time and a signature are in the code.
 
+### Updates without a break
+
+If your service starts the new server before it stops the old one, set `STREAMER_HANDOFF_URL` to
+`https://YOUR-SERVICE-ADDRESS`, and `STREAMER_TEMP_SECRET` as above. The old server then gives the
+people in the rooms to the new one, and an update does not interrupt voice or streams. Without
+this, everyone comes back by themselves after a few seconds.
+
 ### A relay for people who cannot connect directly (optional)
 
 *Works with versions of the app after 0.6.0-beta.1.*
