@@ -7,11 +7,16 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 **One person with two devices is one in the list at once.** After an update or a restart, a friend with a PC and a phone was shown twice until both had connected directly, which a phone may never do. Each device now signs, through the server, which member it is, and an app that already knows the friend's key shows one row right away. The server sees no key, and the signature lets nobody in: chat, voice and streams wait for the connection's own proof as before. Someone whose key your app does not know yet is still two rows until the first connection. Both sides need this version; older ones ignore the signature and need no update of the server.
 
 - On a phone, the list of members shows one row for each person, and closing and opening the page quickly no longer lists you several times.
+- On a phone, your PC is in your own row of that list (*You · in voice on your other device*), also while it is still being connected, and a friend who is in the room is no longer listed again under *Others who wrote here*. Works with friends and PCs on older versions.
 - The tooltip of a button no longer stays over the video, or over full screen after a click on "Fullscreen (F11)".
 - After the network held a stream back for about 0.6 s, the picture could stand for up to 0.68 s; now it is about half a second again.
 - A room removed from the list no longer comes back when two are removed while one of them is connecting.
 - After a start with the chat's files locked by another program, a room joined again keeps its chat and voice.
 - "My connection" no longer shows "-0.0 Mbit/s".
+
+**Backseat on a Mac or Linux, in the browser.** The [web page](https://artemna.github.io/backseat/) now opens there at once and looks like the Windows app: voice, chat with files, watching streams and notifications, with a new profile made on the spot or the one from your PC. It can be installed as an app, but does not have to be. A profile made in a browser is only there, so the page offers to save its file.
+
+**A new profile on a phone.** Without Backseat on a PC, a phone can now start with a profile of its own. The QR code stays the first choice, and the app asks before it makes a second person of you.
 
 ## 0.6.0-beta.2
 

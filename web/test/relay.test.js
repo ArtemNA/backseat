@@ -198,9 +198,9 @@ const mics = pcs => pcs.map(pc => pc.transceivers[0].sender.track);
 test('nothing direct works: over the relay, within its limits', async t => {
   const after = clock(t), { links, live, heard } = two(t, { direct: false });
   links.forEach((l, i) => l.setMic(`mic ${i}`));
-  await after(19_000);
-  assert.deepEqual(links.map(l => l.limits(2) ?? l.limits(1)), [null, null]);
-  await after(3000);
+  await after(7000);
+  assert.deepEqual(links.map(l => l.limits(2) ?? l.limits(1)), [null, null], 'directly first');
+  await after(2500);
   assert.deepEqual([links[0].up(2), links[1].up(1), links[0].limits(2)], [true, true, ALLOW]);
   assert.deepEqual(live().map(pc => pc.relayed), [true, true]);
   assert.deepEqual(mics(live()).sort(), ['mic 0', 'mic 1']);
@@ -283,7 +283,7 @@ test('both see the link break: one new link comes of it', async t => {
 
 test('the one who does not offer saw first that the link did not come up', async t => {
   const after = clock(t), { said, rooms, links } = two(t, { direct: false });
-  await after(19_000);
+  await after(4000);
   rooms[0].emit('signal', { from: 2, kind: 'm/hi', payload: 'again' });
   await after(1000);
   assert.deepEqual([links[0].up(2), links[0].limits(2), said.some(s => s[1] === 'm/relay')], [true, ALLOW, true]);
@@ -313,6 +313,24 @@ test('the relay comes while a pair waits for its next try: over it at once', asy
   rooms.forEach(room => room.emit('relay', { rules: world.rules, login: null }));
   await after(22_000);
   assert.deepEqual([links[0].up(2), links[0].limits(2)], [true, ALLOW]);
+});
+
+test('a first link over the relay that does not open costs seconds, not a minute', async t => {
+  const after = clock(t), { world, links } = two(t, { direct: false });
+  world.relay = false;
+  await after(12_000);
+  world.relay = true;
+  await after(17_000);
+  assert.deepEqual([links[0].up(2), links[0].limits(2)], [true, ALLOW]);
+});
+
+test('no login for the relay: a direct link keeps its whole time', async t => {
+  const after = clock(t), { rooms, live } = two(t, { direct: false });
+  rooms.forEach(room => { room.send = () => {}; });
+  await after(500);
+  const first = live();
+  await after(18_000);
+  assert.deepEqual(live(), first);
 });
 
 test('waits before a next try, as the app\u2019s', () => {
