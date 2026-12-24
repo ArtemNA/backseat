@@ -1810,7 +1810,13 @@ impl Host {
             .into_iter()
             .map(|(id, p)| {
                 let link = if p.up() {
-                    if p.on_hole() && !no_hole { Link::Punched } else { Link::Direct }
+                    if p.relay().is_some() {
+                        Link::Relayed
+                    } else if p.on_hole() && !no_hole {
+                        Link::Punched
+                    } else {
+                        Link::Direct
+                    }
                 } else if p.punching() {
                     Link::Punching
                 } else {

@@ -1342,7 +1342,7 @@ impl Shell {
             FileState::Done { .. } => (t("chat.downloaded").to_string(), vec![btn(t("chat.show_folder"), "show", false)], None),
             FileState::Remote if m.mine => (t("chat.not_here").to_string(), vec![], None),
             FileState::Remote => (String::new(), vec![btn(t("chat.download"), "get", true)], None),
-            FileState::Waiting { received } => (tf("chat.waiting", &[("name", &m.name)]).to_string(), vec![btn(t("chat.cancel"), "cancel", false)], Some(bar(*received, f.size))),
+            FileState::Waiting { received } => (if chats::chat_needs_direct(&self.chat.room, &f.file_id) { t("chat.needs_direct") } else { tf("chat.waiting", &[("name", &m.name)]) }.to_string(), vec![btn(t("chat.cancel"), "cancel", false)], Some(bar(*received, f.size))),
             FileState::Downloading { received, size, bps, limited } => {
                 let mut acts = vec![btn(t("chat.cancel"), "cancel", false)];
                 if *limited {

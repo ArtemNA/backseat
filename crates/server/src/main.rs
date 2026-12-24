@@ -51,7 +51,23 @@ async fn main() {
             eprintln!("server: owner-only rooms without STREAMER_TEMP_SECRET: only the listed rooms open");
         }
     }
-    let server = server::Server::with_rooms(server::Config::default(), temp, owner_only);
+    // The relay (TURN), off unless STREAMER_TURN is set. A mistake in its settings leaves it off
+    // and the server running: rooms and direct connections need none of it.
+    let relay = match server::turn::Config::from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("server: {e}; the relay is off");
+            None
+        }
+    };
+    match &relay {
+        None => println!("server: relay off"),
+        Some(c) => println!("server: relay on: {:?}, {:?}, a month's limit {}", c.order, c.allow, c.budget.as_ref().map_or("none".into(), |b| format!("{} GB", b.bytes / server::turn::GB))),
+    }
+    if relay.as_ref().is_some_and(|c| matches!(&c.rooms, server::turn::Rooms::Some { codes, signed: false } if codes.is_empty())) {
+        eprintln!("server: relay on, but STREAMER_TURN_ROOMS names no room: none may use it");
+    }
+    let server = server::Server::with_relay(server::Config::default(), temp, owner_only, relay);
     let listener = match tokio::net::TcpListener::bind(&listen).await {
         Ok(l) => l,
         Err(e) => {

@@ -480,6 +480,13 @@ impl Shell {
                 }
                 // The video process gave up: said in the app's language, not as a raw reason.
                 "watch_ended" if rest == "the video stopped working" => t("notice.video_failed").to_string(),
+                "relay_level" => match rest {
+                    "warn" => t("relay.warn"),
+                    "limited" => t("relay.limited"),
+                    _ => t("relay.off"),
+                }
+                .to_string(),
+                "watch_ended" if rest == core::RELAY_NO_STREAM => t("relay.no_stream").to_string(),
                 "watch_ended" => tf("notice.watch_ended", &[("reason", &rest)]).to_string(),
                 _ => tf("notice.error", &[("msg", &rest)]).to_string(),
             };
@@ -1400,6 +1407,8 @@ fn voice_link(v: &backseat_core::VoiceView, id: u64) -> &'static str {
         "connecting"
     } else if v.punched.contains(&id) {
         "punched"
+    } else if v.relayed.contains(&id) {
+        "relayed"
     } else {
         "direct"
     }
@@ -1412,12 +1421,13 @@ fn link_look(link: &str) -> Option<(&'static str, u32, &'static str)> {
         "punching" => ("icons/zap.svg", color::punching(), "voice.link_punching"),
         "connecting" => ("icons/loader-circle.svg", color::muted(), "voice.link_connecting"),
         "punched" => ("icons/link-2.svg", color::quiet(), "voice.link_punched"),
+        "relayed" => ("icons/link.svg", color::quiet(), "voice.link_relayed"),
         _ => return None,
     })
 }
 
-/// A small icon for how a connection stands ("connecting", "punching", "punched"), with a
-/// tooltip; nothing when it is up the usual way. Quiet grey while it stays punched.
+/// A small icon for how a connection stands ("connecting", "punching", "punched", "relayed"), with a
+/// tooltip; nothing when it is up the usual way. Quiet grey while it stays punched or relayed.
 pub(crate) fn link_badge(id: String, link: &str) -> Option<Stateful<Div>> {
     use gpui_kit::component::{Icon, Sizable as _};
     let (icon, colour, tip) = link_look(link)?;
@@ -1517,6 +1527,7 @@ impl Render for Shell {
             .children(self.key_bar(cx))
             // Members we have no connection with because of their version.
             .children(self.old_version_bar(cx))
+            .children(self.relay_missed_bar())
             // Theater mode: the highlighted stream on the whole window, nothing else.
             .when(theater, |d| d.child(self.theater_view(window, cx)))
             .when(!theater && self.narrow(), |d| d.child(self.narrow_body(window, cx)))

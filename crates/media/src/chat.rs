@@ -10,6 +10,10 @@
 //!
 //! Versions before 0.5 are not talked to (`Age`): 0.4 says a lower version, 0.3 says none and
 //! uses "t/<kind>" messages; the UI asks to update them.
+//!
+//! Over a relay when nothing direct works, and back from it: `relay`.
+
+mod relay;
 
 use crate::config::IceConfig;
 use crate::punch::{Pinned, Punched, Puncher};
@@ -98,6 +102,11 @@ struct Link {
     /// Still the link with its member: cleared as it closes, so its chat frames still queued
     /// are dropped, never handled as the next link's (round 5 of the review).
     alive: Arc<AtomicBool>,
+    /// It goes over the relay, ours or the other side's (`relay`).
+    relayed: Arc<AtomicBool>,
+    /// Made beside the one in use and not taken yet (`relay::Trial`): it opens and its chat
+    /// frames are handed on only once it is.
+    trial: Arc<AtomicBool>,
     /// Tests only: the relay the media of this link goes through (`crate::netsim`).
     relay: Option<Arc<crate::netsim::LossRelay>>,
 }
@@ -316,6 +325,12 @@ pub struct ChatLinks {
     /// second `add`) waits for it here instead (`wait_made`), as it waited for the lock.
     making: Mutex<std::collections::HashSet<PeerId>>,
     made: std::sync::Condvar,
+    /// The relay, and who goes over it.
+    relay: Mutex<relay::Relay>,
+    /// Direct links being tried beside the relay's (locked before `links` where both are), and
+    /// holes punched for them.
+    trials: Mutex<HashMap<PeerId, relay::Trial>>,
+    trial_holes: Mutex<HashMap<PeerId, (Pinned, Instant)>>,
 }
 
 /// The longest `wait_made` waits for a link being made.
@@ -343,7 +358,7 @@ fn no_reconnect() -> bool {
 impl ChatLinks {
     pub fn new(me: PeerId, ice: IceConfig, puncher: Arc<Puncher>, out: impl Fn(PeerId) -> Arc<dyn Outbox> + Send + Sync + 'static) -> Arc<Self> {
         let _ = epoch();
-        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), kinds: Mutex::default(), told: Mutex::default(), peers: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), on_data: Arc::default(), on_clock: Arc::default(), stopped: AtomicBool::new(false), need_proof: AtomicBool::new(false), me_weak: Default::default(), tries: Mutex::default(), last_up: Mutex::default(), remaking: Mutex::default(), needs_hole: Mutex::default(), making: Mutex::default(), made: std::sync::Condvar::new() });
+        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), kinds: Mutex::default(), told: Mutex::default(), peers: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), on_data: Arc::default(), on_clock: Arc::default(), stopped: AtomicBool::new(false), need_proof: AtomicBool::new(false), me_weak: Default::default(), tries: Mutex::default(), last_up: Mutex::default(), remaking: Mutex::default(), needs_hole: Mutex::default(), making: Mutex::default(), made: std::sync::Condvar::new(), relay: Mutex::default(), trials: Mutex::default(), trial_holes: Mutex::default() });
         let _ = c.me_weak.set(Arc::downgrade(&c));
         // The other side started punching for our link (its failure came first): join in. Also
         // for an open link on a punched hole that went quiet (its break, seen there first: it
@@ -353,6 +368,10 @@ impl ChatLinks {
             let Some(c) = weak.upgrade() else { return };
             c.wait_made(id);
             let found = c.links.lock().unwrap().get(&id).and_then(|l| {
+                // On the relay: their punch is for a try beside it, and joined there.
+                if l.relayed.load(Ordering::SeqCst) {
+                    return None;
+                }
                 let open = l.was_open.load(Ordering::SeqCst);
                 // The pair, not this link: one side's hole may have been too old to use for its link.
                 let on_hole = l.hole.is_some() || c.needs_hole.lock().unwrap().contains(&id);
@@ -525,6 +544,7 @@ impl ChatLinks {
     /// `id` is gone from the room: its link closes and what we knew of it goes.
     pub fn gone(&self, id: PeerId) {
         self.remove(id);
+        self.relay_gone(id);
         self.kinds.lock().unwrap().remove(&id);
         self.told.lock().unwrap().remove(&id);
         self.peers.lock().unwrap().remove(&id);
@@ -685,6 +705,7 @@ impl ChatLinks {
     /// Keepalives out; links that went quiet are taken as broken.
     fn tick(&self) {
         self.tell_unknown();
+        self.tick_trials();
         static KILLED: AtomicBool = AtomicBool::new(false);
         if kill_at().is_some_and(|k| epoch().elapsed() >= k) && !KILLED.swap(true, Ordering::SeqCst) {
             eprintln!("chat: (test) every link stops dead now");
@@ -721,7 +742,8 @@ impl ChatLinks {
                     }
                     continue;
                 }
-                up.push((*id, l.hole.is_some()));
+                // The relay says nothing about holes.
+                up.push((*id, (!l.relayed.load(Ordering::SeqCst)).then_some(l.hole.is_some())));
                 if l.sent.lock().unwrap().elapsed() >= KEEPALIVE {
                     if let Some(ch) = l.chat.lock().unwrap().clone() {
                         *l.sent.lock().unwrap() = Instant::now();
@@ -747,10 +769,14 @@ impl ChatLinks {
             for (id, on_hole) in up {
                 t.remove(&id);
                 u.insert(id, Instant::now());
-                if on_hole {
-                    h.insert(id);
-                } else {
-                    h.remove(&id);
+                match on_hole {
+                    Some(true) => {
+                        h.insert(id);
+                    }
+                    Some(false) => {
+                        h.remove(&id);
+                    }
+                    None => {}
                 }
             }
         }
@@ -767,7 +793,12 @@ impl ChatLinks {
         }
         // A link with them being made: its answer, candidates or "hi" are for it.
         self.wait_made(from);
+        if let Some(kind) = kind.strip_prefix("x-") {
+            self.handle_trial(from, kind, payload);
+            return;
+        }
         match kind {
+            "relay" => self.relay_word(from, payload == "1"),
             "hi" => {
                 let (has, age, offerer) = {
                     let links = self.links.lock().unwrap();
@@ -787,7 +818,7 @@ impl ChatLinks {
                             // it cut off the punch the other side had started, 2026-12-23).
                             let l = self.links.lock().unwrap().get(&from).map(|l| (l.webrtc.clone(), l.was_open.load(Ordering::SeqCst)));
                             match l {
-                                Some((w, was_up)) if self.hole_only(from) => self.failed(from, w, if was_up { Why::Broke } else { Why::NotOpen }),
+                                Some((w, was_up)) if self.hole_only(from) && !self.is_via(from) => self.failed(from, w, if was_up { Why::Broke } else { Why::NotOpen }),
                                 _ => self.reconnect(from),
                             }
                         }
@@ -813,38 +844,9 @@ impl ChatLinks {
                 if !self.links.lock().unwrap().contains_key(&from) {
                     self.connect(from);
                 }
-                let Some((w, hole, media)) = self.links.lock().unwrap().get(&from).map(|l| (l.webrtc.clone(), l.hole, l.media.clone())) else { return };
-                let Ok(sdp) = gst_sdp::SDPMessage::parse_buffer(payload.as_bytes()) else { return };
-                // Each transceiver of the offer gets its way in before the answer (`link::Media::answer`), off this thread (it waits on webrtcbin).
-                let out = self.out(from);
-                std::thread::spawn(move || {
-                    let p = gst::Promise::new();
-                    w.emit_by_name::<()>("set-remote-description", &[&WebRTCSessionDescription::new(WebRTCSDPType::Offer, sdp), &p]);
-                    let _ = p.wait();
-                    crate::ice::add_pinned(&w, hole);
-                    if let Err(e) = media.answer(&w) {
-                        eprintln!("chat: the one connection with {from}: {e}");
-                    }
-                    let p = gst::Promise::new();
-                    w.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &p]);
-                    let _ = p.wait();
-                    let Some(answer) = p.get_reply().and_then(|r| r.get::<WebRTCSessionDescription>("answer").ok()) else {
-                        eprintln!("chat: the one connection with {from}: no answer made");
-                        return;
-                    };
-                    w.emit_by_name::<()>("set-local-description", &[&answer, &None::<gst::Promise>]);
-                    let text = answer.sdp().as_text().unwrap_or_default();
-                    eprintln!("link: answer to {from}: {}", crate::link::mlines(&text));
-                    out.send("answer", &crate::ice::sdp_out(text));
-                });
+                self.take_offer(from, payload, false);
             }
-            "answer" => {
-                let Some((w, hole)) = self.links.lock().unwrap().get(&from).map(|l| (l.webrtc.clone(), l.hole)) else { return };
-                if let Ok(sdp) = gst_sdp::SDPMessage::parse_buffer(payload.as_bytes()) {
-                    w.emit_by_name::<()>("set-remote-description", &[&WebRTCSessionDescription::new(WebRTCSDPType::Answer, sdp), &None::<gst::Promise>]);
-                    crate::ice::add_pinned(&w, hole);
-                }
-            }
+            "answer" => self.take_answer(from, payload, false),
             "ice" => {
                 let w = self.links.lock().unwrap().get(&from).map(|l| (l.webrtc.clone(), l.relay.clone()));
                 match w {
@@ -860,6 +862,51 @@ impl ChatLinks {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Something of the link with `id`: the one in use, or the one tried beside it.
+    fn of_link<T>(&self, id: PeerId, trial: bool, f: impl Fn(&Link) -> T) -> Option<T> {
+        if trial {
+            self.trials.lock().unwrap().get(&id).map(|t| f(&t.link))
+        } else {
+            self.links.lock().unwrap().get(&id).map(f)
+        }
+    }
+
+    /// The other side's offer for the link with it, answered.
+    fn take_offer(&self, from: PeerId, payload: &str, trial: bool) {
+        let Some((w, hole, media)) = self.of_link(from, trial, |l| (l.webrtc.clone(), l.hole, l.media.clone())) else { return };
+        let Ok(sdp) = gst_sdp::SDPMessage::parse_buffer(payload.as_bytes()) else { return };
+        // Each transceiver of the offer gets its way in before the answer (`link::Media::answer`), off this thread (it waits on webrtcbin).
+        let out = self.out(from);
+        std::thread::spawn(move || {
+            let p = gst::Promise::new();
+            w.emit_by_name::<()>("set-remote-description", &[&WebRTCSessionDescription::new(WebRTCSDPType::Offer, sdp), &p]);
+            let _ = p.wait();
+            crate::ice::add_pinned(&w, hole);
+            if let Err(e) = media.answer(&w) {
+                eprintln!("chat: the one connection with {from}: {e}");
+            }
+            let p = gst::Promise::new();
+            w.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &p]);
+            let _ = p.wait();
+            let Some(answer) = p.get_reply().and_then(|r| r.get::<WebRTCSessionDescription>("answer").ok()) else {
+                eprintln!("chat: the one connection with {from}: no answer made");
+                return;
+            };
+            w.emit_by_name::<()>("set-local-description", &[&answer, &None::<gst::Promise>]);
+            let text = answer.sdp().as_text().unwrap_or_default();
+            eprintln!("link: answer to {from}: {}", crate::link::mlines(&text));
+            out.send(if trial { "x-answer" } else { "answer" }, &crate::ice::sdp_out(text));
+        });
+    }
+
+    fn take_answer(&self, from: PeerId, payload: &str, trial: bool) {
+        let Some((w, hole)) = self.of_link(from, trial, |l| (l.webrtc.clone(), l.hole)) else { return };
+        if let Ok(sdp) = gst_sdp::SDPMessage::parse_buffer(payload.as_bytes()) {
+            w.emit_by_name::<()>("set-remote-description", &[&WebRTCSessionDescription::new(WebRTCSDPType::Answer, sdp), &None::<gst::Promise>]);
+            crate::ice::add_pinned(&w, hole);
         }
     }
 
@@ -898,7 +945,7 @@ impl ChatLinks {
                 return Ok(());
             }
         }
-        let built = self.build(id);
+        let built = self.build(id, None);
         let left = match built {
             Ok((link, early)) => {
                 let mut links = self.links.lock().unwrap();
@@ -946,8 +993,9 @@ impl ChatLinks {
     }
 
     /// A new link with `id` (its pipeline playing, its offer asked for when it offers), and
-    /// whether the pair's first link punches early.
-    fn build(&self, id: PeerId) -> Result<(Link, bool), String> {
+    /// whether the pair's first link punches early. `trial`: a direct one beside the one in use,
+    /// on that hole if there is one (`relay`).
+    fn build(&self, id: PeerId, trial: Option<Option<Pinned>>) -> Result<(Link, bool), String> {
         let offerer = self.me < id;
         let pipeline = gst::Pipeline::with_name(&format!("link-{id}"));
         let webrtc = gst::ElementFactory::make("webrtcbin").build().map_err(|e| format!("webrtcbin: {e}"))?;
@@ -955,7 +1003,19 @@ impl ChatLinks {
         webrtc.set_property_from_str("bundle-policy", "max-bundle");
         let mut ice = self.ice.clone();
         // A hole is good for a moment only (the NAT drops it when nothing uses it).
-        ice.pinned = self.pinned.lock().unwrap().remove(&id).filter(|(_, at)| at.elapsed() < Duration::from_secs(15)).map(|(p, _)| p);
+        let pinned = self.pinned.lock().unwrap().remove(&id).filter(|(_, at)| at.elapsed() < Duration::from_secs(15)).map(|(p, _)| p);
+        let via = if trial.is_none() { self.relay_for(id) } else { None };
+        ice.pinned = match (&trial, &via) {
+            (Some(hole), _) => *hole,
+            (None, Some(_)) => None,
+            (None, None) => pinned,
+        };
+        if let Some(urls) = &via {
+            eprintln!("chat: connecting with {id} over the relay ({})", if urls.is_empty() { "theirs".to_string() } else { format!("{} addresses", urls.len()) });
+            // Theirs is marked so too, whatever made us take it.
+            self.out(id).send("relay", "1");
+            ice.turn = urls.clone();
+        }
         if let Some(p) = ice.pinned {
             eprintln!("chat: connecting with {id} through a punched hole (local port {})", p.port);
         }
@@ -981,7 +1041,8 @@ impl ChatLinks {
             media.offer(&webrtc)?;
         }
         let peer = self.media_peer(id);
-        peer.receive(&pipeline, &webrtc, id);
+        let proven = Arc::new(AtomicBool::new(!self.need_proof.load(Ordering::SeqCst)));
+        peer.receive(&pipeline, &webrtc, id, proven.clone());
         crate::fec::watch_video_fec(&webrtc);
         crate::diag::watch_jitterbuffers(&webrtc, format!("link {id}"));
         // Tests only: STREAMER_DEBUG_VOICE_SEND_LOSS=<pct>: that share of the voice we send
@@ -1007,12 +1068,15 @@ impl ChatLinks {
             handled: Arc::default(),
             was_open: Arc::default(),
             bind,
-            proven: Arc::new(AtomicBool::new(!self.need_proof.load(Ordering::SeqCst))),
+            proven,
             alive: Arc::new(AtomicBool::new(true)),
+            relayed: Arc::new(AtomicBool::new(via.is_some())),
+            trial: Arc::new(AtomicBool::new(trial.is_some())),
             relay: relay.clone(),
         };
         let out = self.out(id);
         let send_candidates = std::env::var_os("STREAMER_DEBUG_ICE_NO_CANDIDATES").is_none();
+        let is_trial = trial.is_some();
         {
             let out = out.clone();
             webrtc.connect("on-ice-candidate", false, move |v| {
@@ -1024,19 +1088,19 @@ impl ChatLinks {
                     }
                 }
                 if send_candidates {
-                    out.send("ice", &format!("{m} {c}"));
+                    out.send(if is_trial { "x-ice" } else { "ice" }, &format!("{m} {c}"));
                 }
                 None
             });
         }
         // Not `ice::watch`: webrtcbin with data channels only never says its ICE connected.
         // A chat channel not open in time is the failure (the offerer's channel opens on
-        // the answerer's side too).
-        {
+        // the answerer's side too). A trial's time is its maker's (`relay::try_direct`).
+        if !is_trial {
             let (me, this, was_open) = (self.me_weak.get().cloned().unwrap_or_default(), webrtc.downgrade(), link.was_open.clone());
             let full = std::env::var("STREAMER_DEBUG_ICE_TIMEOUT_SECS").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs).unwrap_or(OPEN_WITHIN);
             // A direct try with a member whose last link needed a hole: short (it fails anyway).
-            let hole_pair = ice.pinned.is_none() && hole_first() && self.needs_hole.lock().unwrap().contains(&id);
+            let hole_pair = ice.pinned.is_none() && via.is_none() && hole_first() && self.needs_hole.lock().unwrap().contains(&id);
             let wait = if hole_pair { full.min(HOLE_PAIR_DIRECT_WITHIN) } else { full };
             if hole_pair {
                 eprintln!("chat: the last link with {id} needed a punched hole; this direct try gets {} s", wait.as_secs());
@@ -1049,7 +1113,7 @@ impl ChatLinks {
                 }
             });
         }
-        let hooks = Hooks { id, chat: link.chat.clone(), files: link.files.clone(), heard: link.heard.clone(), was_open: link.was_open.clone(), on_text: self.on_text.clone(), on_link: self.on_link.clone(), on_data: self.on_data.clone(), on_clock: self.on_clock.clone(), bind: link.bind.clone(), alive: link.alive.clone() };
+        let hooks = Hooks { id, chat: link.chat.clone(), files: link.files.clone(), heard: link.heard.clone(), was_open: link.was_open.clone(), on_text: self.on_text.clone(), on_link: self.on_link.clone(), on_data: self.on_data.clone(), on_clock: self.on_clock.clone(), bind: link.bind.clone(), alive: link.alive.clone(), trial: link.trial.clone(), links: self.me_weak.get().cloned().unwrap_or_default() };
         {
             let h = hooks.clone();
             webrtc.connect("on-data-channel", false, move |v| {
@@ -1061,7 +1125,13 @@ impl ChatLinks {
         }
         crate::drain_bus(&pipeline, "chat");
         pipeline.set_state(gst::State::Playing).map_err(|e| format!("chat link: {e}"))?;
-        peer.attach(&webrtc, &link.media, link.hole.is_some(), link.proven.clone());
+        if !is_trial {
+            peer.attach(&webrtc, &link.media, link.hole.is_some(), link.proven.clone());
+            // Also back from the relay: what it limits goes with it.
+            if via.is_some() || peer.relay().is_some() {
+                self.path(id, via.is_some());
+            }
+        }
         if offerer {
             for label in ["chat", "files"] {
                 if let Some(ch) = webrtc.emit_by_name::<Option<WebRTCDataChannel>>("create-data-channel", &[&label, &None::<gst::Structure>]) {
@@ -1075,7 +1145,7 @@ impl ChatLinks {
                 w.emit_by_name::<()>("set-local-description", &[&offer, &None::<gst::Promise>]);
                 let text = offer.sdp().as_text().unwrap_or_default();
                 eprintln!("link: offer to {id}: {}", crate::link::mlines(&text));
-                out.send("offer", &crate::ice::sdp_out(text));
+                out.send(if is_trial { "x-offer" } else { "offer" }, &crate::ice::sdp_out(text));
             });
             webrtc.emit_by_name::<()>("create-offer", &[&None::<gst::Structure>, &promise]);
         }
@@ -1084,7 +1154,7 @@ impl ChatLinks {
         // only when one side keeps ports and the other changes them; other pairs keep the
         // direct try alone. Such a pair waited 20 s for its direct try at every start
         // (2026-12-04/05).
-        let early = link.hole.is_none() && early_on() && !self.last_up.lock().unwrap().contains_key(&id) && !self.needs_hole.lock().unwrap().contains(&id);
+        let early = !is_trial && via.is_none() && link.hole.is_none() && early_on() && !self.last_up.lock().unwrap().contains_key(&id) && !self.needs_hole.lock().unwrap().contains(&id);
         Ok((link, early))
     }
 
@@ -1155,6 +1225,7 @@ impl ChatLinks {
             return false;
         };
         eprintln!("chat: making the link with {id} anew");
+        self.drop_trial(id);
         self.detach(id, &l);
         l.stop();
         self.closed(id, &l);
@@ -1174,8 +1245,8 @@ impl ChatLinks {
         let Some(me) = self.me_weak.get().cloned() else { return };
         std::thread::spawn(move || {
             let Some(c) = me.upgrade() else { return };
-            let found = c.links.lock().unwrap().get(&id).filter(|l| l.webrtc == w).map(|l| (l.handled.clone(), l.offerer, l.hole.is_some(), l.was_open.clone()));
-            let Some((handled, offerer, on_hole, was_open)) = found else { return };
+            let found = c.links.lock().unwrap().get(&id).filter(|l| l.webrtc == w).map(|l| (l.handled.clone(), l.offerer, l.hole.is_some(), l.was_open.clone(), l.relayed.load(Ordering::SeqCst)));
+            let Some((handled, offerer, on_hole, was_open, relayed)) = found else { return };
             if handled.swap(true, Ordering::SeqCst) || no_reconnect() {
                 return;
             }
@@ -1197,6 +1268,16 @@ impl ChatLinks {
                 return;
             }
             let current = |c: &ChatLinks| c.links.lock().unwrap().get(&id).is_some_and(|l| l.webrtc == w) && !opened();
+            // Asked for early, so it is here when the punch came to nothing.
+            c.ask_login();
+            // One that never opened over the relay: directly again.
+            if relayed && !was_up {
+                eprintln!("chat: the link with {id} did not open over the relay; a direct one next");
+                c.go_via(id, false);
+            }
+            // One on the relay that broke (or a direct one found beside it lately): the relay again,
+            // with no direct try and no punch first.
+            let mut over_relay = was_up && c.relay_next(id, relayed);
             // A link that never opened: waits longer each time in a row.
             let tries = {
                 let mut t = c.tries.lock().unwrap();
@@ -1233,7 +1314,9 @@ impl ChatLinks {
             if anew {
                 eprintln!("chat: the link with {id} went through a punched hole; punching anew at once");
             }
-            let punch = (!was_up || anew) && std::env::var_os("STREAMER_DEBUG_PUNCH_OFF").is_none();
+            // Both sides have a hole for the next link.
+            let mut got_hole = false;
+            let punch = !over_relay && !relayed && (!was_up || anew) && std::env::var_os("STREAMER_DEBUG_PUNCH_OFF").is_none();
             if punch && c.hole_only(id) {
                 drop(c);
                 if !Self::punch_until_through(&me, id, &w, offerer, never_open, &opened) {
@@ -1250,6 +1333,10 @@ impl ChatLinks {
                     loop {
                         let w = chat_punch_wait(Instant::now(), &mut CHAT_PUNCHED.lock().unwrap(), CHAT_PUNCH_EVERY);
                         if w.is_zero() {
+                            break;
+                        }
+                        // The relay needs no punch.
+                        if me.upgrade().is_some_and(|c| c.relay_ready()) {
                             break;
                         }
                         eprintln!("chat: another chat hole was punched lately; punching for {id} in {} s", w.as_secs());
@@ -1274,7 +1361,9 @@ impl ChatLinks {
                     if offerer {
                         // Their hole kept first, or their new link would not sit on it.
                         drop(c);
-                        if !puncher.wait_done(id, "chat", started, Duration::from_secs(8)) {
+                        let done = puncher.wait_done(id, "chat", started, Duration::from_secs(8));
+                        got_hole = done;
+                        if !done {
                             eprintln!("chat: {id} did not say its hole is ready; making the link anew anyway");
                         }
                     } else {
@@ -1287,6 +1376,16 @@ impl ChatLinks {
             let Some(c) = me.upgrade() else { return };
             if !current(&c) {
                 return;
+            }
+            // Neither directly nor through a hole.
+            if !over_relay && !relayed && !got_hole && (!was_up || anew) {
+                over_relay = c.relay_ready();
+                if !over_relay {
+                    c.no_way(id);
+                }
+            }
+            if over_relay && current(&c) {
+                c.go_via(id, true);
             }
             if offerer {
                 if !never_open {
@@ -1343,7 +1442,7 @@ impl ChatLinks {
     /// in between: it cannot work for such a pair, and it replaced the link the other side was
     /// punching for (2026-12-23: 25 direct tries in 3 minutes, no punch). True: a direct try is
     /// due after all (no hole can be made between the two any more, or the offering side had no
-    /// answer UNANSWERED_MAX times). False: a new link is made or on its way, or this is over.
+    /// answer UNANSWERED_MAX times), or the relay can be used. False: a new link is made or on its way, or this is over.
     fn punch_until_through(me: &Weak<Self>, id: PeerId, w: &gst::Element, offerer: bool, never_open: bool, opened: &dyn Fn() -> bool) -> bool {
         let on = || me.upgrade().filter(|c| !c.stopped.load(Ordering::SeqCst) && c.links.lock().unwrap().get(&id).is_some_and(|l| &l.webrtc == w) && !opened());
         let step = Duration::from_millis(300);
@@ -1365,6 +1464,9 @@ impl ChatLinks {
                 }
                 if left.is_zero() {
                     break;
+                }
+                if c.relay_ready() {
+                    return true;
                 }
                 if told.is_zero() {
                     told = left;
@@ -1419,17 +1521,29 @@ impl ChatLinks {
                     }
                     let Some(c) = on() else { return false };
                     c.pinned.lock().unwrap().remove(&id);
+                    if c.relay_ready() {
+                        return true;
+                    }
                     eprintln!("chat: only our side has a hole with {id}; punching again");
                 }
-                Punched::Nothing => unanswered = 0,
+                Punched::Nothing => {
+                    unanswered = 0;
+                    if c.relay_ready() {
+                        return true;
+                    }
+                    c.no_way(id);
+                }
                 Punched::NoWay => {
                     c.needs_hole.lock().unwrap().remove(&id);
                     return true;
                 }
                 Punched::Unanswered => {
                     unanswered += 1;
-                    if offerer && unanswered >= UNANSWERED_MAX {
+                    if (offerer && unanswered >= UNANSWERED_MAX) || c.relay_ready() {
                         return true;
+                    }
+                    if unanswered >= UNANSWERED_MAX {
+                        c.no_way(id);
                     }
                     if !offerer {
                         // Their link may still stand: ours broke.
@@ -1472,6 +1586,7 @@ impl ChatLinks {
     /// Closes the link with `id` (they left, or it is made anew).
     pub fn remove(&self, id: PeerId) {
         self.wait_made(id);
+        self.drop_trial(id);
         let l = self.links.lock().unwrap().remove(&id);
         if let Some(l) = l {
             self.detach(id, &l);
@@ -1494,6 +1609,9 @@ impl ChatLinks {
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
+        for id in self.trials.lock().unwrap().keys().copied().collect::<Vec<_>>() {
+            self.drop_trial(id);
+        }
         let links: Vec<(PeerId, Link)> = self.links.lock().unwrap().drain().collect();
         for (id, l) in &links {
             self.out(*id).send("bye", "");
@@ -1510,7 +1628,8 @@ impl ChatLinks {
 
 impl Drop for ChatLinks {
     fn drop(&mut self) {
-        let links: Vec<Link> = self.links.get_mut().unwrap().drain().map(|(_, l)| l).collect();
+        let mut links: Vec<Link> = self.links.get_mut().unwrap().drain().map(|(_, l)| l).collect();
+        links.extend(self.trials.get_mut().unwrap().drain().map(|(_, t)| t.link));
         stop_pipelines(&links.iter().map(|l| l.pipeline.clone()).collect::<Vec<_>>());
         for l in links {
             l.forget();
@@ -1532,14 +1651,20 @@ struct Hooks {
     on_clock: Arc<Mutex<Option<OnClock>>>,
     /// The link's checked certificates (`Link::bind`).
     bind: Arc<Mutex<Option<String>>>,
-    /// `Link::alive`.
+    /// `Link::alive`, `Link::trial`.
     alive: Arc<AtomicBool>,
+    trial: Arc<AtomicBool>,
+    links: Weak<ChatLinks>,
 }
 
 impl Hooks {
     fn opened(&self) {
         *self.heard.lock().unwrap() = Instant::now();
         if !self.was_open.swap(true, Ordering::SeqCst) {
+            if self.trial.load(Ordering::SeqCst) {
+                eprintln!("chat: a direct link with {} open beside the relay's", self.id);
+                return;
+            }
             eprintln!("chat: link with {} open", self.id);
             // Not under the lock while it runs (a hook may take a while: round 10).
             let f = self.on_link.lock().unwrap().clone();
@@ -1562,8 +1687,9 @@ impl Hooks {
                 // yet, or faster than the chat takes them: dropped, round 5 of the review).
                 let (tx, rx) = std::sync::mpsc::sync_channel::<String>(512);
                 let full_said = AtomicBool::new(false);
+                let (trial, links) = (self.trial.clone(), self.links.clone());
                 {
-                    let (bind, on_text, alive) = (self.bind.clone(), on_text.clone(), self.alive.clone());
+                    let (bind, on_text, alive, trial) = (self.bind.clone(), on_text.clone(), self.alive.clone(), self.trial.clone());
                     let spawned = std::thread::Builder::new().name(format!("chat-in-{id}")).spawn(move || {
                         let since = Instant::now();
                         let mut ready = false;
@@ -1571,6 +1697,9 @@ impl Hooks {
                             // A closed link's frames are not the next link's.
                             if !alive.load(Ordering::SeqCst) {
                                 continue;
+                            }
+                            while trial.load(Ordering::SeqCst) && alive.load(Ordering::SeqCst) {
+                                std::thread::sleep(Duration::from_millis(5));
                             }
                             while !ready && alive.load(Ordering::SeqCst) && bind.lock().unwrap().is_none() && since.elapsed() < Duration::from_secs(30) {
                                 std::thread::sleep(Duration::from_millis(20));
@@ -1600,7 +1729,11 @@ impl Hooks {
                 ch.connect("on-message-string", false, move |v| {
                     *heard.lock().unwrap() = Instant::now();
                     if let Ok(Some(t)) = v[1].get::<Option<String>>() {
-                        if t.starts_with(CLOCK_PING) || t.starts_with(CLOCK_PONG) {
+                        if t == relay::GO {
+                            if let Some(c) = links.upgrade().filter(|_| trial.load(Ordering::SeqCst)) {
+                                c.go(id);
+                            }
+                        } else if t.starts_with(CLOCK_PING) || t.starts_with(CLOCK_PONG) {
                             let reply = on_clock.lock().unwrap().clone().and_then(|f| f(id, &t));
                             if let (Some(r), Some(ch)) = (reply, wch.upgrade()) {
                                 ch.emit_by_name::<()>("send-string", &[&Some(r)]);

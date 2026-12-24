@@ -914,7 +914,7 @@ impl Engine {
     }
 
     fn haves(&self, peer: PeerId, key: &str, now: i64, reply: bool, out: &mut Vec<(PeerId, String)>) {
-        if self.no_sync {
+        if self.no_sync || !self.chat_goes(peer) {
             return;
         }
         let since = now.div_euclid(DAY_MS) - KEEP_DAYS;
@@ -969,8 +969,8 @@ impl Engine {
             return Err(SendError::TooBig);
         }
         let own = |p: &Peer| p.key.as_ref() == Some(&self.my_key);
-        let to = |i: &Inner| -> Vec<PeerId> { i.peers.iter().filter(|(_, p)| p.admitted && (other.is_none() || self.leak_dm || p.key == other || own(p))).map(|(id, _)| *id).collect() };
-        let nobody = |i: &Inner| !i.peers.values().any(|p| p.admitted && !own(p) && (other.is_none() || self.leak_dm || p.key == other));
+        let to = |i: &Inner| -> Vec<PeerId> { i.peers.iter().filter(|(_, p)| p.admitted && (other.is_none() || self.leak_dm || p.key == other || own(p))).map(|(id, _)| *id).filter(|id| self.chat_goes(*id)).collect() };
+        let nobody = |i: &Inner| !i.peers.iter().any(|(id, p)| p.admitted && !own(p) && (other.is_none() || self.leak_dm || p.key == other) && self.chat_goes(*id));
         // Kept before it goes out (an ack finds it), out of the lock; who gets it is taken
         // after that: one let in meanwhile either is among them or its catch-up (`haves`,
         // read after it was let in) already has it.

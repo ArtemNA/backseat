@@ -281,6 +281,8 @@ pub enum Link {
     Direct,
     /// Up through a punched hole.
     Punched,
+    /// Up over the relay (TURN): nothing direct worked.
+    Relayed,
 }
 
 pub struct Voice {
@@ -1093,7 +1095,13 @@ impl Voice {
             .iter()
             .map(|(id, p)| {
                 let link = if p.pair.live() {
-                    if p.pair.on_hole() && !no_hole { Link::Punched } else { Link::Direct }
+                    if p.pair.relay().is_some() {
+                        Link::Relayed
+                    } else if p.pair.on_hole() && !no_hole {
+                        Link::Punched
+                    } else {
+                        Link::Direct
+                    }
                 } else if p.pair.punching() {
                     Link::Punching
                 } else {

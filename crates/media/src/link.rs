@@ -327,6 +327,9 @@ pub struct Peer {
     /// The connection's jitter buffers and their routes: each watch sets up those there
     /// already (`set_receiver`), not only those made for it.
     jbs: Mutex<Vec<(Route, gst::glib::WeakRef<gst::Element>)>>,
+    /// What may go through while the current connection is on the relay (`crate::chat`'s
+    /// `on_path`); None: a direct one.
+    relay: Mutex<Option<protocol::relay::Allow>>,
     /// When media was last taken in by the current connection (`ms`): the watchdog's half.
     pushed: AtomicU64,
     /// Since when it has gone in with no second's pause.
@@ -428,7 +431,7 @@ impl Peer {
             return false;
         }
         // Not to someone not proven on this connection.
-        if !self.proven() {
+        if !self.proven() || !self.allows(route) {
             return false;
         }
         let Some(src) = now.as_ref().and_then(|(_, m)| m.srcs.iter().find(|(r, _)| *r == route).map(|(_, s)| s)) else { return false };
@@ -450,6 +453,23 @@ impl Peer {
             eprintln!("link: {route:?} sent ({:?}, caps {:?})", r, sample.caps().map(|c| c.to_string()));
         }
         r.is_ok()
+    }
+
+    /// The current connection is on the relay, and what may go through it.
+    pub fn relay(&self) -> Option<protocol::relay::Allow> {
+        *self.relay.lock().unwrap()
+    }
+
+    pub(crate) fn set_relay(&self, allow: Option<protocol::relay::Allow>) {
+        *self.relay.lock().unwrap() = allow;
+    }
+
+    /// Whether `route`'s media may go now: a relay takes what the server allows on it.
+    pub fn allows(&self, route: Route) -> bool {
+        self.relay().is_none_or(|a| match route {
+            Route::Voice => a.voice,
+            Route::Video | Route::Sound => a.stream,
+        })
     }
 
     /// The current connection, if any.
@@ -586,7 +606,7 @@ impl Peer {
 
     /// Takes what comes on `webrtc` (the connection with `who`): each stream to whoever
     /// takes its route (`Receiver`), else nowhere; each jitter buffer told its route.
-    pub(crate) fn receive(self: &Arc<Self>, pipeline: &gst::Pipeline, webrtc: &gst::Element, who: u64) {
+    pub(crate) fn receive(self: &Arc<Self>, pipeline: &gst::Pipeline, webrtc: &gst::Element, who: u64, proven: Arc<std::sync::atomic::AtomicBool>) {
         static STREAMS: AtomicU64 = AtomicU64::new(1);
         let (p, me) = (pipeline.downgrade(), Arc::downgrade(self));
         // Each stream's sink here, by its pad: taken away with the pad (the pair's connection
@@ -627,7 +647,7 @@ impl Peer {
             let stream = STREAMS.fetch_add(1, Ordering::Relaxed);
             eprintln!("link: {who} sends {route:?} (payload type {pt}, stream {stream})");
             let sink = gst_app::AppSink::builder().sync(false).async_(false).enable_last_sample(false).qos(false).build();
-            let me = me.clone();
+            let (me, proven) = (me.clone(), proven.clone());
             sink.set_callbacks(
                 gst_app::AppSinkCallbacks::builder()
                     .new_sample(move |s| {
@@ -635,7 +655,8 @@ impl Peer {
                         let Some(peer) = me.upgrade() else { return Ok(gst::FlowSuccess::Ok) };
                         // Nothing taken from someone not proven on this connection: someone in
                         // between could send its own voice or video under their name.
-                        if !peer.proven() {
+                        // This connection's own word: two are up while the pair moves (`crate::chat`'s relay).
+                        if !proven.load(Ordering::SeqCst) || !peer.allows(route) {
                             return Ok(gst::FlowSuccess::Ok);
                         }
                         match peer.receiver_for(route) {

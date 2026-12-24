@@ -128,6 +128,8 @@ impl Shell {
                     if e.contains(core::OLD_VERSION) {
                         let name = s.snap.peers.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_default();
                         s.problem(tf("version.old", &[("names", &name)]), None);
+                    } else if e.contains(core::RELAY_NO_STREAM) {
+                        s.problem(t("relay.no_stream"), Some(crate::notice::Again::Watch(id)));
                     } else {
                         s.problem(tf("notice.error", &[("msg", e)]), Some(crate::notice::Again::Watch(id)));
                     }
