@@ -1211,11 +1211,12 @@ impl Shell {
             })))
     }
 
-    /// Joins the room's voice. Opening the microphone may take a moment: off the UI thread.
+    /// Joins the room's voice (a button).
     pub(crate) fn join_voice(&mut self, cx: &mut Context<Self>) {
-        self.join_voice_then(cx, None);
+        self.start_here(dialogs::Start::Voice, cx);
     }
 
+    /// Opening the microphone may take a moment: off the UI thread.
     pub(crate) fn join_voice_then(&mut self, cx: &mut Context<Self>, done: Option<api::Done>) {
         let core = self.core.clone();
         let task = cx.background_executor().spawn(async move { core::join_voice(&core) });

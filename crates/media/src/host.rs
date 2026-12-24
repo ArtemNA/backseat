@@ -1132,7 +1132,7 @@ impl Host {
                 f.set_property("caps", &caps);
             }
         }
-        let moves: Vec<(u64, Quality)> = self.viewers.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(id, b)| (*id, b.want.map_or(ceiling, |w| w.clamp_to(ceiling)))).collect();
+        let moves: Vec<(u64, Quality)> = self.viewers.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(id, b)| (*id, self.quality_for(b.want, &b.peer))).collect();
         // STREAMER_DEBUG_NO_FOLLOW: viewers keep their layer (the spoiled variant).
         let moves = if std::env::var_os("STREAMER_DEBUG_NO_FOLLOW").is_some() { vec![] } else { moves };
         for (id, q) in moves {
@@ -1553,12 +1553,32 @@ impl Host {
     /// current layer until the new one sends a keyframe, so the picture never stops.
     pub fn set_quality(&self, id: u64, want: Quality) -> Result<Quality, String> {
         let _changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
-        let q = want.clamp_to(self.ceiling());
-        if let Some(b) = self.viewers.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
-            // Asking for the host's own quality means following it.
-            b.want = (want != self.ceiling()).then_some(want);
-        }
+        let q = match self.viewers.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
+            Some(b) => {
+                // Asking for the host's own quality means following it.
+                b.want = (want != self.ceiling()).then_some(want);
+                self.quality_for(b.want, &b.peer)
+            }
+            None => return Err(format!("no viewer {id}")),
+        };
         self.move_viewer(id, q)
+    }
+
+    /// What a viewer that asked for `want` (None: the host's own) gets over `peer`: at most the
+    /// host's, and at most what the relay takes while the connection is on it.
+    pub fn quality_for(&self, want: Option<Quality>, peer: &crate::link::Peer) -> Quality {
+        let ceiling = self.ceiling();
+        want.map_or(ceiling, |w| w.clamp_to(ceiling)).within(peer.stream_most())
+    }
+
+    /// The viewer's connection went over to the relay or off it, or its limits changed: the quality
+    /// that fits it now.
+    pub fn refit_viewer(&self, id: u64) {
+        let _changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(q) = self.viewers.lock().unwrap_or_else(|e| e.into_inner()).get(&id).map(|b| self.quality_for(b.want, &b.peer)) else { return };
+        if let Err(e) = self.move_viewer(id, q) {
+            eprintln!("host: viewer {id} stays at its quality: {e}");
+        }
     }
 
     fn move_viewer(&self, id: u64, q: Quality) -> Result<Quality, String> {
@@ -1753,7 +1773,7 @@ impl Host {
         if debug_timeline() {
             eprintln!("timeline {:>9.1} ms: add viewer {id}", since_start_ms());
         }
-        let start = want.map_or(self.ceiling(), |w| w.clamp_to(self.ceiling()));
+        let start = self.quality_for(want, &peer);
         let mut branch = self.build_branch(id, start, codec, peer)?;
         branch.want = want.filter(|w| *w != self.ceiling());
         if viewers.is_empty() {

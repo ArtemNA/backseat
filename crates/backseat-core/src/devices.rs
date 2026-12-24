@@ -125,6 +125,58 @@ pub(crate) fn on_busy(since: Option<i64>, now: bool) {
     });
 }
 
+/// What voice or watching here would end on another device of ours (`yields`). A stream it leads
+/// goes on.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Elsewhere {
+    Voice,
+    /// Watching, or voice in a room that is not open here.
+    Some,
+}
+
+/// Our other devices that said they are in voice or watching: (the room we meet in, their id
+/// there).
+#[derive(Default)]
+struct Others(std::collections::BTreeSet<(String, u64)>);
+
+impl Others {
+    fn heard(&mut self, room: &str, peer: u64, busy: bool) {
+        if busy {
+            self.0.insert((room.to_string(), peer));
+        } else {
+            self.0.remove(&(room.to_string(), peer));
+        }
+    }
+
+    /// Whether one of them is there still; `here`: a room's devices we have a link with.
+    fn any(&mut self, here: impl Fn(&str) -> Vec<u64>) -> bool {
+        self.0.retain(|(room, peer)| here(room).contains(peer));
+        !self.0.is_empty()
+    }
+}
+
+static OTHERS: Mutex<Others> = Mutex::new(Others(std::collections::BTreeSet::new()));
+
+/// Another device of ours in `room` says whether it is in voice or watching.
+pub(crate) fn heard(room: &str, peer: u64, busy: bool) {
+    OTHERS.lock().unwrap().heard(room, peer, busy);
+}
+
+/// Asked of the person before voice or watching starts here by their hand. Of a device we have
+/// no link with nothing is known.
+pub fn elsewhere(app: &App) -> Option<Elsewhere> {
+    let voice = sessions(app).iter().any(|s| {
+        let ours = chats::our_devices(&s.room);
+        s.voice_members().iter().any(|id| ours.contains(id))
+    });
+    let busy = OTHERS.lock().unwrap().any(chats::our_devices);
+    if voice {
+        Some(Elsewhere::Voice)
+    } else {
+        busy.then_some(Elsewhere::Some)
+    }
+}
+
 /// The servers we are in a room on now (a place's key is "server|room|name").
 fn servers(app: &App) -> Vec<String> {
     let mut keys: Vec<String> = app.background.lock().unwrap().iter().map(|(k, _)| k.clone()).collect();
@@ -270,6 +322,22 @@ mod tests {
         assert!(yields(Some(5), Some(9), false));
         assert!(!yields(Some(9), Some(5), false));
         assert!(!yields(None, Some(5), true) && !yields(Some(5), None, true));
+    }
+
+    #[test]
+    fn a_device_is_asked_of_while_it_is_busy_and_there() {
+        let mut o = Others::default();
+        let here = |room: &str| if room == "A" { vec![1, 2] } else { vec![] };
+        assert!(!o.any(here), "nobody said a thing");
+        o.heard("A", 1, true);
+        assert!(o.any(here));
+        o.heard("A", 1, false);
+        assert!(!o.any(here), "it left voice");
+        o.heard("A", 3, true);
+        o.heard("B", 1, true);
+        assert!(!o.any(here), "gone, or another member by the same number in another room");
+        o.heard("B", 1, true);
+        assert!(!o.any(here) && !o.any(|_| vec![1, 3]), "and forgotten, whoever comes by that number");
     }
 
     #[test]

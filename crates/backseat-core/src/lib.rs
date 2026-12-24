@@ -14,7 +14,7 @@ pub mod file_rights;
 pub mod player;
 mod preview;
 mod push;
-mod devices;
+pub mod devices;
 pub mod add_phone;
 pub use media::session::{OLD_VERSION, RELAY_NO_STREAM};
 

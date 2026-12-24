@@ -154,6 +154,23 @@ pub mod relay {
     pub const RETRY_SECS: u32 = 600;
     pub const RETRY_MAX_SECS: u32 = 3600;
 
+    /// `Rules::phone_idle_secs` when a server says none.
+    pub const PHONE_IDLE_SECS: u32 = 3600;
+
+    /// `Rules::phone_hidden_secs` when a server says none.
+    pub const PHONE_HIDDEN_SECS: u32 = 60;
+
+    fn phone_idle_secs() -> u32 {
+        PHONE_IDLE_SECS
+    }
+
+    fn phone_hidden_secs() -> u32 {
+        PHONE_HIDDEN_SECS
+    }
+
+    /// The word after the version ("m/v") by which a phone says that it is one: "2 phone".
+    pub const PHONE: &str = "phone";
+
     fn retry_secs() -> u32 {
         RETRY_SECS
     }
@@ -174,11 +191,15 @@ pub mod relay {
         /// The largest file, in bytes; 0: no files.
         #[serde(default)]
         pub max_file: u64,
+        /// Streams to a phone, at most this many kbit/s; 0: only as `stream` says. A field of its
+        /// own: an app from before it keeps to `stream` and sends nobody a full stream.
+        #[serde(default)]
+        pub phone_kbit: u32,
     }
 
     impl Allow {
         pub fn nothing(&self) -> bool {
-            !self.chat && !self.voice && !self.stream && self.max_file == 0
+            !self.chat && !self.voice && !self.stream && self.max_file == 0 && self.phone_kbit == 0
         }
     }
 
@@ -218,11 +239,18 @@ pub mod relay {
         /// When the period starts over (unix seconds), with a limit set.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub resets: Option<u64>,
+        /// A phone that watches under `Allow::phone_kbit` and was not touched for this long asks whether
+        /// someone still watches; 0: never.
+        #[serde(default = "phone_idle_secs")]
+        pub phone_idle_secs: u32,
+        /// One with its screen locked, or the app in the background, for this long stops; 0: never.
+        #[serde(default = "phone_hidden_secs")]
+        pub phone_hidden_secs: u32,
     }
 
     impl Default for Rules {
         fn default() -> Self {
-            Self { order: Order::default(), retry_secs: RETRY_SECS, retry_max_secs: RETRY_MAX_SECS, allow: Allow::default(), level: Level::default(), used_pct: None, resets: None }
+            Self { order: Order::default(), retry_secs: RETRY_SECS, retry_max_secs: RETRY_MAX_SECS, allow: Allow::default(), level: Level::default(), used_pct: None, resets: None, phone_idle_secs: PHONE_IDLE_SECS, phone_hidden_secs: PHONE_HIDDEN_SECS }
         }
     }
 
@@ -411,7 +439,7 @@ mod tests {
     fn relay_messages() {
         assert_eq!(parse_client(r#"{"type":"relay"}"#).unwrap(), ClientMsg::Relay);
         let login = relay::Login { urls: vec!["turn:t.example:3478?transport=udp".into()], username: "user-name".into(), credential: "s3cret".into(), ends: Some(5) };
-        let rules = relay::Rules { allow: relay::Allow { chat: true, voice: true, stream: false, max_file: 50_000_000 }, level: relay::Level::Warn, used_pct: Some(81), ..Default::default() };
+        let rules = relay::Rules { allow: relay::Allow { chat: true, voice: true, stream: false, max_file: 50_000_000, phone_kbit: 4000 }, level: relay::Level::Warn, used_pct: Some(81), ..Default::default() };
         let m = ServerMsg::Relay { rules: rules.clone(), login: Some(login) };
         assert_eq!(parse_server(&m.to_json()).unwrap(), m);
         // A log line with the message never shows the login.
@@ -421,6 +449,9 @@ mod tests {
         let w = |relay| ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: None, token: None, relay };
         assert_eq!(w(None).to_json(), r#"{"type":"welcome","id":1,"room":"r","peers":[]}"#);
         assert_eq!(parse_server(&w(Some(rules.clone())).to_json()).unwrap(), w(Some(rules)));
+        // An app from before a new rule passes it over, and keeps to those it knows.
+        let r: relay::Rules = serde_json::from_str(r#"{"allow":{"chat":true,"phone_kbit":4000,"later":1},"later":{}}"#).unwrap();
+        assert_eq!((r.allow.chat, r.allow.stream, r.allow.phone_kbit, r.phone_idle_secs, r.phone_hidden_secs), (true, false, 4000, 3600, 60));
         // Rules with parts missing allow nothing.
         let r = serde_json::from_str::<relay::Rules>("{}").unwrap();
         assert!(r.allow.nothing() && r == relay::Rules::default());
