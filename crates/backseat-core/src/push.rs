@@ -61,7 +61,9 @@ fn send(agent: &ureq::Agent, job: &Job) -> Outcome {
         }
     };
     let outcome = Outcome::of(status, after);
-    if status != 0 && outcome != Outcome::Sent {
+    if outcome == Outcome::Sent {
+        eprintln!("push: the service took a notification ({status})");
+    } else if status != 0 {
         eprintln!("push: the service answered {status}");
     }
     outcome
