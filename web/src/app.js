@@ -11,6 +11,7 @@ import * as kept from './kept.js';
 import { writeProfile } from './profile.js';
 import { clipType, isAuto, isPicture, pictureType, small } from './picture.js';
 import { ALL, subscribe, subscription, unsubscribe } from './push.js';
+import { Loudness } from './loudness.js';
 import { StreamLog } from './streamlog.js';
 import { STRINGS } from './strings.js';
 
@@ -20,14 +21,22 @@ const LEVEL_MS = 400;
 const AWAY_MS = 15_000;
 /** The loudness (0 to 1) from which someone is shown as talking. */
 const TALKING = 0.01;
+const TAIL_MS = 200;
+/** The small stream: its width at most, its place from the edges, how long it goes to them (rooms.css). */
+const MINI = 188, GAP = 10, MOVE_MS = 260;
+const BANNER_MS = 9000;
+/** So much less to see is a keyboard, not a browser's bar. */
+const KEYBOARD = 120;
 const TOAST_MS = 5000;
 /** Lines of the chat over a full screen, and how long each stays. */
-const OVER = 3, OVER_MS = 120_000;
+const OVER = 3;
+/** Lower than this there is room for one line less. */
+const LOW = 350;
 const NAME_MAX = 32, TITLE_MAX = 48;
 const OWN = 'own', AUTO = 'auto', BEST = '1080p60 8000', LIGHT = '720p30 2000';
 const QUALITIES = { [OWN]: null, [BEST]: '1080p60', '720p60 4000': '720p60', [LIGHT]: '720p30' };
 export const THEMES = ['dusk', 'slate', 'graphite', 'mocha', 'discord'];
-export const DEFAULTS = { showAway: true, suppress: true, quality: AUTO, mobile: LIGHT, lockText: true, theme: 'dusk' };
+export const DEFAULTS = { showAway: true, suppress: true, quality: AUTO, mobile: LIGHT, lockText: true, theme: 'dusk', hold: false, voiceLoud: 100, streamLoud: 100 };
 
 const FILES_MAX = 10;
 /**
@@ -68,13 +77,18 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
   const ios = isIos({ ua: navigator.userAgent, touchPoints: navigator.maxTouchPoints });
   /** Where we are: {screen, place, conv}. */
   let at = { screen: 'home' };
-  let screen = null, full = false, over = true, streamSound = true, push = null;
+  let screen = null, full = false, lines = true, streamSound = true, push = null;
+  /** The button to talk is held: nothing is drawn over it, or the phone would not tell when it is let go. */
+  let holding = false;
   const talking = new Set();
 
   // ---- Going between screens; the phone's own "back" goes too.
 
   const show = to => {
-    if (to.screen !== 'room') full = false;
+    full = to.screen === 'room' && (full || (fullAgain && to.place === app.watching?.place));
+    fullAgain = false;
+    if (to.conv !== aside) aside = null;
+    writing = null;
     at = to;
     root.dataset.screen = at.screen;
     app.view(at.conv ?? null);
@@ -142,7 +156,9 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
   const copy = async said => {
     try { await navigator.clipboard.writeText(said); toast(text.copied); } catch { toast(said); }
   };
-  const top = (title, sub, ...acts) => h('header', { class: 'top' }, iconButton('back', text.back, back, 'back'), h('div', { class: 'titles' }, h('h1', {}, title), sub && h('div', { class: 'sub' }, sub)), ...acts);
+  /** How many messages wait in the other chats. */
+  const elsewhere = () => Object.entries(app.unread).reduce((n, [conv, more]) => n + (conv === at.conv ? 0 : more), 0);
+  const top = (title, sub, ...acts) => h('header', { class: 'top' }, iconButton('back', text.back, back, 'back'), at.conv && badge(elsewhere()), h('div', { class: 'titles' }, h('h1', {}, title), sub && h('div', { class: 'sub' }, sub)), ...acts);
   const badge = n => n > 0 && h('span', { class: 'badge', 'aria-label': text.unread(n) }, n > 99 ? '99+' : n);
   const square = label => h('span', { class: 'square', 'aria-hidden': 'true' }, initials(label));
 
@@ -154,15 +170,21 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
     for (const { sound } of voices.values()) sound.play().catch(() => {});
     if (video.srcObject) playStream();
   };
-  /** The stream's sound when it is not the video's (`heal`). */
+  const loudness = new Loudness();
+  /** The stream's sound when it is not the video's: `apart` (`heal`), or an iPhone has to play it quieter. */
   const alone = new Audio();
+  let apart = false;
   let streamLog = null, shownFrames = 0, rung = 0, dark = 0, before = { decoded: 0, shown: 0, at: 0 };
   const countFrames = () => video.requestVideoFrameCallback?.(() => { shownFrames++; countFrames(); });
   countFrames();
   for (const type of ['loadedmetadata', 'playing', 'pause', 'waiting', 'stalled', 'suspend', 'emptied', 'resize', 'error']) video.addEventListener(type, () => streamLog?.say(`video: ${type}`));
+  let seen = [];
   const playStream = () => {
-    video.muted = !streamSound;
+    const loud = settings.streamLoud / 100, beside = apart || (!loudness.own && loud < 1);
+    video.muted = !streamSound || beside;
+    if (loudness.own) video.volume = loud;
     alone.muted = !streamSound;
+    loudness.set(alone, beside ? seen.filter(t => t.kind === 'audio') : [], loud);
     if (alone.srcObject) alone.play().catch(() => {});
     video.play().then(() => streamLog?.say('play: done'), error => {
       streamLog?.say(`play: ${error.name}${video.muted ? ', muted' : ''}`);
@@ -177,27 +199,27 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
   const hear = () => {
     const place = app.speaking;
     const now = new Map((place?.voice.heard ?? []).flatMap(peer => place.links.voices(peer)).map(track => [track.id, track]));
-    for (const [id, one] of voices) if (now.get(id) !== one.track) { one.sound.srcObject = null; voices.delete(id); }
+    for (const [id, one] of voices) if (now.get(id) !== one.track) { loudness.drop(one.sound); one.sound.srcObject = null; voices.delete(id); }
     for (const [id, track] of now) {
       if (voices.has(id)) continue;
-      const sound = new Audio();
-      sound.srcObject = new MediaStream([track]);
-      voices.set(id, { track, sound });
-      sound.play().catch(() => {});
+      voices.set(id, { track, sound: new Audio() });
     }
-    for (const { sound } of voices.values()) sound.muted = !app.sound;
+    for (const { track, sound } of voices.values()) {
+      sound.muted = !app.sound;
+      loudness.set(sound, [track], settings.voiceLoud / 100);
+    }
   };
-  let seen = [];
   const see = () => {
     const { place, watch } = app.watching ?? {};
     const tracks = watch ? ['video', 'sound'].map(what => place.links.track(watch.streamer, what)).filter(Boolean) : [];
     if (tracks.length === seen.length && tracks.every((t, i) => t === seen[i])) return;
     seen = tracks;
     streamLog?.say(`tracks: ${tracks.map(t => `${t.kind}${t.muted ? ' muted' : ''}`).join(', ') || 'none'}`);
-    alone.srcObject = null;
+    apart = false;
     rung = 0;
     video.srcObject = tracks.length ? new MediaStream(tracks) : null;
     if (tracks.length) playStream();
+    else loudness.set(alone, [], 1);
   };
   /**
    * An iPhone may decode a stream and show nothing of it: the element was given tracks with nothing
@@ -216,7 +238,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
     if (rung === 1) video.srcObject = new MediaStream(seen);
     if (rung === 2) {
       video.srcObject = new MediaStream(seen.filter(t => t.kind === 'video'));
-      alone.srcObject = new MediaStream(seen.filter(t => t.kind === 'audio'));
+      apart = true;
     }
     rung++;
     playStream();
@@ -262,13 +284,24 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
     streamLog = new StreamLog();
     [rung, dark, before] = [0, 0, { decoded: 0, shown: shownFrames, at: 0 }];
     app.watch(place, streamer, wanted(settings, navigator.connection?.type === 'cellular'));
+    corner = null;
     if (at.screen !== 'room' || at.place !== place) goRoom(place);
+    if (lying.matches) setFull(turned = true);
     // In the tap, or the phone gives no sound; and with the element on the screen already.
-    screen.update();
+    stage.update();
     see();
   };
+  /** A phone on its side, and whether the stream took the whole screen for that. */
+  const lying = matchMedia('(orientation: landscape) and (max-height: 499px)');
+  let turned = false;
+  lying.addEventListener('change', () => {
+    if (lying.matches && mode() === 'room') setFull(turned = true);
+    else if (!lying.matches && turned) setFull(false);
+  });
   const setFull = on => {
     full = on;
+    if (!on) turned = false;
+    if (!on) written();
     if (on) {
       root.requestFullscreen?.({ navigationUI: 'hide' }).then(lockWide).catch(() => {});
     } else if (document.fullscreenElement) document.exitFullscreen();
@@ -309,9 +342,35 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
     rows);
 
   const micButton = more => app.mic ? iconButton('mic', text.turnMicOff, () => app.setMic(false), more) : iconButton('micoff', text.turnMicOn, () => app.setMic(true), `${more} bad`);
-  const bar = part('div', { class: 'bar' }, () => app.speaking && { label: app.speaking.label, n: app.speaking.voice.members.size + 1, mic: app.mic }, now => now && [
-    h('button', { type: 'button', class: 'now', onclick: () => go({ screen: 'voice', place: app.speaking }) }, h('strong', {}, text.speaking), h('span', {}, `${now.label}, ${text.people(now.n)}`)),
-    micButton(''), iconButton('out', text.leaveVoice, () => app.leaveVoice(), 'red'),
+  /** Held to talk (the setting `hold`); with it the microphone itself is on. */
+  const talkButton = more => {
+    const button = h('button', { type: 'button', class: `talk ${more}`, 'aria-label': text.holdToTalk, onpointerdown: e => { e.preventDefault(); talk(true); }, oncontextmenu: e => e.preventDefault(),
+      onkeydown: e => { if (e.key === ' ' && !e.repeat) { e.preventDefault(); talk(true); } }, onkeyup: e => { if (e.key === ' ') talk(false); } },
+      icon('mic', more === 'round' ? 30 : 22), h('span', { class: 'let' }, text.holdToTalk), h('span', { class: 'held' }, text.heard));
+    return button;
+  };
+  let letGo = 0;
+  const talk = on => {
+    if (on === holding) return;
+    holding = on;
+    root.classList.toggle('talking', on);
+    clearTimeout(letGo);
+    // The end of a word is said while the finger already goes up.
+    if (on) app.talk(true);
+    else letGo = setTimeout(() => app.talk(false), TAIL_MS);
+    if (!on) update();
+  };
+  for (const type of ['pointerup', 'pointercancel', 'blur']) addEventListener(type, () => talk(false));
+  document.addEventListener('visibilitychange', () => { if (document.hidden) talk(false); });
+  const talkOrMic = (more = '') => settings.hold ? talkButton(more) : micButton(more === 'round' ? '' : more);
+  const faces = place => [...place.voice.members.keys()].slice(0, 3).map(id => ({ name: place.room.peers.get(id)?.name ?? '', key: place.known.get(id)?.key ?? null }));
+  const joinButton = (place, said) => h('button', { type: 'button', class: 'main', 'aria-label': text.joinVoice, onclick: () => joinVoice(place) }, icon('head', 20), said);
+  const bar = part('div', { class: 'bar' }, () => app.speaking ? { label: app.speaking.label, n: app.speaking.voice.members.size + 1, mic: app.mic, hold: settings.hold, faces: faces(app.speaking), relayed: [...app.speaking.voice.members.keys()].some(id => app.speaking.links.limits(id) !== null) }
+    : at.screen === 'room' && at.place.state === 'in' ? { join: true, n: at.place.voice.members.size, faces: faces(at.place), at: at.place.conv } : null, now => now && [
+    now.faces.length > 0 && h('span', { class: 'faces' }, now.faces.map(f => face(f.name, f.key, 30))),
+    now.join ? h('div', { class: 'now' }, h('span', {}, now.n ? text.inVoice(now.n) : text.noVoice))
+      : h('button', { type: 'button', class: 'now', onclick: () => go({ screen: 'voice', place: app.speaking }) }, h('strong', {}, text.speaking), h('span', {}, now.relayed && icon('server', 13), `${now.label}, ${text.people(now.n)}`)),
+    ...now.join ? [joinButton(at.place, text.joinVoice)] : [talkOrMic(), iconButton('out', text.leaveVoice, () => app.leaveVoice(), 'red')],
   ]);
 
   // ---- A new build of the app
@@ -435,6 +494,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
     }));
     log.update = () => {
       log.firstChild.update();
+      if (!holding) log.speak();
       for (const card of log.querySelectorAll('.card')) card.update();
     };
     // The newest is at the bottom (app.css): the way up is negative.
@@ -443,7 +503,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
       limit += PAGE;
       update();
     });
-    const field = h('textarea', { rows: 1, 'aria-label': text.write(to), placeholder: text.write(to), enterkeyhint: 'send', value: drafts.get(conv) ?? '', oninput: () => { drafts.set(conv, field.value); fit(); }, onkeydown: e => {
+    const field = h('textarea', { rows: 1, 'aria-label': text.write(to), placeholder: text.write(to), enterkeyhint: 'send', value: drafts.get(conv) ?? '', oninput: () => { drafts.set(conv, field.value); fit(); }, onblur: () => setTimeout(() => { if (aside === conv && document.activeElement !== field) fullBack(); }, 100), onkeydown: e => {
       if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
       e.preventDefault();
       send();
@@ -476,6 +536,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
       reply = null;
       fit();
       log.scrollTop = 0;
+      if (aside === conv) field.blur();
       update();
     };
     const answering = part('div', { class: 'answering' }, () => reply && { by: app.name(reply.author), text: reply.text }, now => now && [h('span', {}, text.replyTo(now.by), h('br'), h('span', { class: 'sub' }, now.text)), iconButton('close', text.cancel, () => { reply = null; answering.update(); })]);
@@ -492,7 +553,10 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
     const sending = iconButton('send', text.send, send, 'send');
     sending.addEventListener('pointerdown', e => e.preventDefault());
     requestAnimationFrame(fit);
-    return [log, h('div', { class: 'composer' }, answering, attached, h('div', { class: 'field' }, iconButton('clip', text.attach, () => picker.click()), picker, field, sending))];
+    // The voice's bar goes while the keyboard is there.
+    const beside = part('div', { class: 'beside', onpointerdown: e => e.preventDefault() }, () => app.speaking && { hold: settings.hold, mic: app.mic }, now => now && talkOrMic('small'));
+    log.speak = () => beside.update();
+    return [log, h('div', { class: 'composer' }, answering, attached, h('div', { class: 'field' }, beside, iconButton('clip', text.attach, () => picker.click()), picker, field, sending))];
   };
 
   // ---- The screens
@@ -504,48 +568,192 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
     m.trusted === false && h('div', { class: 'warn' }, h('p', {}, text.newKey), h('button', { type: 'button', class: 'plain', onclick: () => app.trust(place, m) }, text.trust)),
   ];
 
+  // ---- The stream: one element over the screens, wherever it shows. A video moved in the page stops.
+
+  /** 'off', 'room': in its room's place for it, 'mini': a small window over another screen, 'full'. */
+  const mode = () => !app.watching ? 'off' : full ? 'full' : at.screen === 'room' && at.place === app.watching.place ? 'room' : 'mini';
+  /** The small window's corner once it was moved: [bottom, right]. */
+  let corner = null;
+  const watched = () => app.watching?.watch ?? null;
+  const streamer = () => app.watching?.place.room.peers.get(watched().streamer) ?? null;
+  const soundButton = on => iconButton(on ? 'vol' : 'voloff', on ? text.streamSoundOff : text.streamSoundOn, () => { streamSound = !streamSound; playStream(); update(); }, 'dark');
+  // Writing over the whole screen: the lines and the field go up over the keyboard, the picture stays as it was.
+
+  /** The chat written to there; null: none. */
+  let writing = null;
+  /** The chat written to on its own screen, since a turned picture has its keyboard upright: then back. */
+  let aside = null, fullAgain = false;
+  const upright = matchMedia('(orientation: portrait)');
+  const toWhom = conv => app.other(conv) ? app.name(app.other(conv)) : text.roomChat;
+  const write = conv => {
+    if (!upright.matches) {
+      writing = conv;
+      app.view(conv);
+      stage.update();
+      over.querySelector('textarea').focus();
+      return;
+    }
+    full = false;
+    if (conv !== at.conv) goPrivate(conv);
+    aside = conv;
+    update();
+    screen.querySelector('textarea')?.focus();
+  };
+  const written = () => {
+    if (writing === null) return;
+    writing = null;
+    app.view(at.conv ?? null);
+    update();
+  };
+  const fullBack = () => {
+    aside = null;
+    if (!app.watching) return;
+    if (mode() === 'room') return setFull(true);
+    fullAgain = true;
+    goRoom(app.watching.place);
+  };
+  const quickField = conv => {
+    const field = h('textarea', { rows: 1, 'aria-label': text.write(toWhom(conv)), placeholder: text.write(toWhom(conv)), enterkeyhint: 'send', value: drafts.get(conv) ?? '', oninput: () => drafts.set(conv, field.value), onblur: written, onkeydown: e => {
+      if (e.key === 'Escape') return field.blur();
+      if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
+      e.preventDefault();
+      send();
+    } });
+    const send = () => {
+      const said = field.value.trim();
+      if (!said) return;
+      try { app.send(conv, said); } catch (error) { return toast({ big: text.tooBig }[error.message] ?? text.notSent); }
+      drafts.delete(conv);
+      if (app.other(conv)) toast(text.sentTo(toWhom(conv)));
+      field.blur();
+    };
+    // The finger on these does not take the keyboard away before they do what they are for.
+    return h('div', { class: 'field', onpointerdown: e => { if (e.target !== field) e.preventDefault(); } }, iconButton('min', text.hideKeyboard, () => field.blur(), 'dark'), field, iconButton('send', text.send, send, 'send'));
+  };
+  const lastSaid = part('div', { class: 'lines' }, () => full && (lines || writing) && app.watching ? app.history(writing ?? app.watching.place.conv, { limit: writing && root.clientHeight < LOW ? OVER - 1 : OVER }) : [], some => some.map(m => h('span', {}, h('strong', {}, `${app.name(m.author)}: `), saidIn(m))));
+  const quick = part('div', {}, () => full && (writing ?? (lines ? 'ask' : null)), now => now && (now === 'ask' ? h('button', { type: 'button', class: 'ask', onclick: () => write(app.watching.place.conv) }, text.write(text.roomChat)) : quickField(now)));
+  const over = h('div', { class: 'over' }, lastSaid, quick);
+  over.update = () => { lastSaid.update(); quick.update(); };
+  const shown = [
+    part('div', { class: 'waiting' }, () => app.watching && !watched().now, waiting => waiting && h('p', {}, text.waiting)),
+    part('div', { class: 'controls up' }, () => ({ mode: mode(), writing, now: watched()?.now, by: streamer()?.name, sound: streamSound }), ({ mode, now, by, sound }) => writing ? [] : mode === 'mini' ? [soundButton(sound), h('span', { class: 'space' }), iconButton('close', text.stopWatching, () => app.unwatch(), 'dark')] : [
+      mode === 'full' ? iconButton('small', text.notFull, () => setFull(false), 'dark') : iconButton('min', text.minimise, back, 'dark'),
+      mode === 'full' && h('strong', {}, by), h('span', { class: 'space' }), now && h('span', { class: 'pill' }, `${now.height}p \u00b7 ${text.fps(now.fps)}`),
+      mode === 'room' && iconButton('close', text.stopWatching, () => app.unwatch(), 'dark')]),
+    over,
+    part('div', { class: 'controls down' }, () => ({ mode: mode(), lines, writing, sound: streamSound, voice: app.speaking !== null, mic: app.mic, hold: settings.hold, by: streamer()?.name }), ({ mode, sound, voice, by }) => writing ? voice && talkOrMic(settings.hold ? 'round' : 'dark') : mode === 'mini' ? h('strong', { class: 'live' }, by) : [
+      mode === 'full' && iconButton(lines ? 'chat' : 'chatoff', lines ? text.overlayOff : text.overlay, () => { lines = !lines; update(); }, 'dark'),
+      soundButton(sound),
+      mode === 'full' ? voice ? talkOrMic(settings.hold ? 'round' : 'dark') : joinButton(app.watching.place, text.voice) : iconButton('full', text.full, () => setFull(true), 'dark')]),
+  ];
+  const stage = h('div', { class: 'stage' }, h('div', { class: 'picture' }, video, shown));
+  stage.update = () => {
+    if (!holding) for (const one of shown) one.update();
+    const now = mode();
+    if (stage.dataset.mode !== now) {
+      // It goes there in sight, but does not trail behind a list that is scrolled or a phone that turns.
+      const moves = ['room', 'mini'].includes(now) && ['room', 'mini'].includes(stage.dataset.mode);
+      stage.dataset.mode = now;
+      stage.classList.toggle('moves', moves);
+      if (moves) setTimeout(() => stage.classList.remove('moves'), MOVE_MS);
+    }
+    root.classList.toggle('full', now === 'full');
+    root.classList.toggle('writing', writing !== null);
+    placeStage();
+  };
+  const placeStage = () => {
+    const now = mode();
+    let box = null;
+    const all = root.getBoundingClientRect();
+    if (now === 'room') {
+      const hole = screen?.querySelector('.hole')?.getBoundingClientRect();
+      if (hole) box = [hole.x - all.x, hole.y - all.y, hole.width, hole.height];
+    } else if (now === 'mini') {
+      const around = main.offsetParent === null ? list : main, within = around.getBoundingClientRect(), chat = at.conv !== undefined;
+      const width = Math.round(Math.min(MINI, within.width * .48)), height = Math.round(width * 9 / 16);
+      const [bottom, right] = root.classList.contains('typing') ? [false, corner?.[1] ?? true] : corner ?? [!chat, true];
+      const head = around.querySelector('header')?.getBoundingClientRect(), under = around.querySelector('.composer, .buttons')?.getBoundingClientRect().top;
+      box = [(right ? within.right - width - GAP : within.x + GAP) - all.x, (bottom ? (under ?? within.bottom) - height - GAP : Math.max(within.y, head?.bottom ?? 0) + GAP) - all.y, width, height];
+    }
+    for (const [i, side] of ['left', 'top', 'width', 'height'].entries()) stage.style[side] = box ? `${box[i]}px` : '';
+  };
+  const placed = new ResizeObserver(() => placeStage());
+  placed.observe(root);
+  video.addEventListener('click', () => over.querySelector('textarea')?.blur());
+  // The small window: a tap opens the room, a drag leaves it in the nearest corner.
+  stage.addEventListener('pointerdown', down => {
+    if (mode() !== 'mini' || down.target.closest('button')) return;
+    stage.setPointerCapture(down.pointerId);
+    let far = false;
+    const by = e => [e.clientX - down.clientX, e.clientY - down.clientY];
+    const move = e => {
+      const [x, y] = by(e);
+      far ||= Math.hypot(x, y) > 8;
+      if (far) stage.style.transform = `translate(${x}px, ${y}px)`;
+    };
+    const end = e => {
+      for (const [type, act] of [['pointermove', move], ['pointerup', end], ['pointercancel', end]]) stage.removeEventListener(type, act);
+      const now = stage.getBoundingClientRect(), all = root.getBoundingClientRect();
+      stage.style.transform = '';
+      if (e.type === 'pointercancel' || mode() !== 'mini') return;
+      if (!far) return goRoom(app.watching.place);
+      corner = [now.y + now.height / 2 > all.y + all.height / 2, now.x + now.width / 2 > all.x + all.width / 2];
+      placeStage();
+    };
+    for (const [type, act] of [['pointermove', move], ['pointerup', end], ['pointercancel', end]]) stage.addEventListener(type, act);
+  });
+
+  // ---- A private message while another screen is open
+
+  let said1 = null, newsTimer = 0;
+  const hush = () => { said1 = null; banner.update(); };
+  const banner = part('div', { class: 'banner', role: 'status' }, () => said1 && { ...said1, full }, now => now && [face(now.name, now.key, 40),
+    h('button', { type: 'button', class: 'titles', onclick: () => { hush(); setFull(false); goPrivate(now.conv); } }, h('strong', {}, now.name), h('span', { class: 'said' }, now.said)),
+    now.full ? h('button', { type: 'button', class: 'plain', onclick: () => { hush(); write(now.conv); } }, text.answer) : iconButton('close', text.cancel, hush)]);
+  app.addEventListener('message', ({ detail: { message: m, live } }) => {
+    if (!live || m.author === app.me || !app.other(m.conv) || (m.conv === at.conv && !full) || m.conv === writing || document.hidden) return;
+    said1 = { conv: m.conv, key: m.author, name: app.name(m.author), said: saidIn(m) };
+    clearTimeout(newsTimer);
+    newsTimer = setTimeout(hush, BANNER_MS);
+    banner.update();
+  });
+  banner.addEventListener('pointerdown', down => banner.addEventListener('pointermove', function up(e) {
+    if (e.clientY - down.clientY > -20) return;
+    banner.removeEventListener('pointermove', up);
+    hush();
+  }));
+
   const roomScreen = () => {
     const { place } = at;
     const watched = () => app.watching?.place === place ? app.watching.watch : null;
     const streamer = () => { const w = watched(); return w && place.room.peers.get(w.streamer); };
-    // Each piece by itself: a video moved in the page stops.
-    const shown = [
-      part('div', { class: 'waiting' }, () => !watched()?.now, waiting => waiting && h('p', {}, text.waiting)),
-      part('div', { class: 'controls up' }, () => ({ full, now: watched()?.now, by: streamer()?.name }), ({ now, by }) => [
-        full ? iconButton('small', text.notFull, () => setFull(false), 'dark') : iconButton('back', text.stopWatching, () => app.unwatch(), 'dark'),
-        full && h('strong', {}, by), h('span', { class: 'space' }), now && h('span', { class: 'pill' }, `${now.height}p \u00b7 ${text.fps(now.fps)}`)]),
-      part('div', { class: 'over' }, () => full && over ? app.history(place.conv, { limit: OVER }).filter(m => Date.now() - m.ts < OVER_MS) : [], lines => lines.map(m => h('span', {}, h('strong', {}, `${app.name(m.author)}: `), m.text || text.file))),
-      part('div', { class: 'controls down' }, () => ({ full, over, sound: streamSound, voice: app.speaking !== null, mic: app.mic }), ({ sound, voice }) => [
-        full && iconButton(over ? 'chat' : 'chatoff', over ? text.overlayOff : text.overlay, () => { over = !over; update(); }, 'dark'), full && voice && micButton('dark'),
-        iconButton(sound ? 'vol' : 'voloff', sound ? text.streamSoundOff : text.streamSoundOn, () => { streamSound = !streamSound; playStream(); update(); }, 'dark'),
-        !full && iconButton('full', text.full, () => setFull(true), 'dark')]),
-      part('div', { class: 'streamer' }, () => ({ by: streamer()?.name ?? '', key: place.known.get(watched()?.streamer)?.key ?? null, quality: settings.quality }), ({ by, key, quality }) => [
-        face(by, key, 36), h('div', { class: 'titles' }, h('strong', {}, by), h('div', { class: 'sub' }, place.label)),
-        iconButton('copy', text.streamData, () => { if (streamLog) copy(streamLog.text(`${VERSION} ${BUILD}`)); }),
-        select(text.quality, qualities(), quality, to => { setSettings({ quality: to }); watched()?.setQuality(wanted(settings, navigator.connection?.type === 'cellular')); })]),
-    ];
-    const stage = h('div', { class: 'stage' }, h('div', { class: 'picture' }, video, shown.slice(0, -1)), shown.at(-1));
-    const strip = part('div', { class: 'strip' }, () => ({ live: app.members(place).filter(m => m.streaming && m.id !== watched()?.streamer), voice: [...place.voice.members.keys()].map(id => ({ name: place.room.peers.get(id)?.name ?? '', key: place.known.get(id)?.key })), here: app.speaking === place, state: place.state, why: place.why, warnings: warnings(place).length, missed: app.members(place).filter(m => m.missed).map(m => m.name) }), ({ live, voice, here, state, why, warnings: n, missed }) => [
+    const by = part('div', { class: 'streamer' }, () => watched() && { by: streamer()?.name ?? '', key: place.known.get(watched().streamer)?.key ?? null, quality: settings.quality }, now => now && [
+      face(now.by, now.key, 36), h('div', { class: 'titles' }, h('strong', {}, now.by), h('div', { class: 'sub' }, place.label)),
+      iconButton('copy', text.streamData, () => { if (streamLog) copy(streamLog.text(`${VERSION} ${BUILD}`)); }),
+      select(text.quality, qualities(), now.quality, to => { setSettings({ quality: to }); watched()?.setQuality(wanted(settings, navigator.connection?.type === 'cellular')); })]);
+    const hole = h('div', { class: 'hole' });
+    placed.observe(hole);
+    const strip = part('div', { class: 'strip' }, () => ({ live: app.members(place).filter(m => m.streaming && m.id !== watched()?.streamer), voice: [...place.voice.members.keys()].map(id => ({ name: place.room.peers.get(id)?.name ?? '', key: place.known.get(id)?.key })), here: app.speaking === place, elsewhere: app.speaking !== null, state: place.state, why: place.why, warnings: warnings(place).length, missed: app.members(place).filter(m => m.missed).map(m => m.name) }), ({ live, voice, here, elsewhere, state, why, warnings: n, missed }) => [
       state !== 'in' && h('p', { class: 'quiet' }, { joining: text.joining, lost: text.lost, refused: text.refused }[state], state === 'refused' && why ? `: ${why}` : ''),
       n > 0 && h('button', { type: 'button', class: 'warn', onclick: () => go({ screen: 'people', place }) }, icon('people'), warnings(place)[0].trusted === false ? text.newKey : warnings(place)[0].between ? text.between : text.tooOld),
       missed.length > 0 && h('p', { class: 'quiet' }, icon('server', 20), h('span', {}, h('strong', {}, text.noWay(missed.join(', '))), ` ${text.noWayHint}`)),
       ...live.map(m => !m.streams ? h('div', { class: 'stream' }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name)), h('button', { type: 'button', class: 'plain', 'aria-label': text.noStream, onclick: () => toast(text.noStream) }, icon('server', 20))) : h('button', { type: 'button', class: 'stream', onclick: () => watch(place, m.id) }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name)), h('span', { class: 'main' }, text.watch))),
-      !here && h('div', { class: 'voices' }, voice.slice(0, 4).map(v => face(v.name, v.key, 28)), h('span', { class: 'space' }, voice.length ? text.inVoice(voice.length) : text.noVoice), h('button', { type: 'button', class: 'plain', disabled: state !== 'in', onclick: () => joinVoice(place) }, icon('head', 20), text.joinVoice)),
+      // Not in voice at all: the bar below asks to join.
+      !here && elsewhere && h('div', { class: 'voices' }, voice.slice(0, 4).map(v => face(v.name, v.key, 28)), h('span', { class: 'space' }, voice.length ? text.inVoice(voice.length) : text.noVoice), h('button', { type: 'button', class: 'plain', disabled: state !== 'in', onclick: () => joinVoice(place) }, icon('head', 20), text.joinVoice)),
     ]);
-    const head = part('div', {}, () => ({ label: place.label, n: app.members(place).length + 1, state: place.state }), ({ label, n, state }) => top(label, state === 'in' ? text.here(n) : '', iconButton('invite', text.invite, () => invite(place)), iconButton('people', text.members, () => go({ screen: 'people', place }))));
+    const head = part('div', {}, () => ({ label: place.label, n: app.members(place).length + 1, state: place.state, more: elsewhere() }), ({ label, n, state }) => top(label, state === 'in' ? text.here(n) : '', iconButton('invite', text.invite, () => invite(place)), iconButton('people', text.members, () => go({ screen: 'people', place }))));
     const [log, composer] = chat(place.conv, text.roomChat);
-    const node = h('section', { class: 'room' }, head, stage, strip, h('div', { class: 'chat' }, log, composer));
+    const node = h('section', { class: 'room' }, head, hole, by, strip, h('div', { class: 'chat' }, log, composer));
     node.update = () => {
-      [head, ...shown, strip, log].forEach(p => p.update());
+      [head, by, strip, log].forEach(p => p.update());
       node.classList.toggle('watching', watched() !== null);
-      root.classList.toggle('full', full && watched() !== null);
     };
     return node;
   };
 
   const privateScreen = () => {
     const { conv } = at, key = app.other(conv) ?? app.me;
-    const head = part('div', {}, () => ({ name: app.name(key), here: app.where(key) !== null, live: app.where(key) && app.members(app.where(key)).some(m => m.key === key && m.streaming) }), ({ name, here, live }) => top(name, live ? text.live(name) : here ? text.online : text.offline));
+    const head = part('div', {}, () => ({ name: app.name(key), here: app.where(key) !== null, live: app.where(key) && app.members(app.where(key)).some(m => m.key === key && m.streaming), more: elsewhere() }), ({ name, here, live }) => top(name, live ? text.live(name) : here ? text.online : text.offline));
     const [log, composer] = chat(conv, app.name(key));
     const node = h('section', { class: 'room' }, head, h('div', { class: 'chat' }, log, composer));
     node.update = () => { head.update(); log.update(); };
@@ -555,6 +763,22 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
   /** Beside someone reached over the relay. */
   const overServer = () => h('span', { class: 'relayed', title: text.relayed }, icon('server', 14), text.overServer);
 
+  /** How loud voice or the stream is, by itself; the phone's own buttons change both. */
+  const level = (name, label, what) => {
+    const said = h('span', { class: 'sub' }, `${settings[what]}%`);
+    return h('label', { class: 'level' }, icon(name), h('span', {}, label), h('input', { type: 'range', min: 0, max: 100, step: 5, value: settings[what], oninput: e => {
+      settings[what] = Number(e.target.value);
+      said.textContent = `${settings[what]}%`;
+      hear();
+      if (app.watching) playStream();
+    }, onchange: () => setSettings({}) }), said);
+  };
+  const setHold = hold => {
+    setSettings({ hold });
+    app.setHold(hold);
+    if (hold) app.setMic(true);
+  };
+
   const voiceScreen = () => {
     const { place } = at;
     const people = part('div', { class: 'people' }, () => app.speaking === place && { others: [...place.voice.members].map(([id, s]) => ({ id, ...s, name: place.room.peers.get(id)?.name ?? '', key: place.known.get(id)?.key ?? null, talks: talking.has(id), relayed: place.links.limits(id) !== null, away: place.away(id) })), mic: app.mic, sound: app.sound }, now => now && [
@@ -562,16 +786,21 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
       h('div', { class: `person${now.mic ? '' : ' muted'}` }, face(app.myName, app.me, 88), h('strong', {}, app.myName), h('span', { class: 'sub' }, !now.sound ? text.youSoundOff : now.mic ? text.youMicOn : text.youMicOff)),
     ]);
     const big = (name, label, said, act, bad) => h('button', { type: 'button', class: `big${bad ? ' bad' : ''}`, 'aria-label': label, onclick: act }, h('span', { class: 'disc' }, icon(name, 28)), said);
-    const buttons = part('div', { class: 'buttons' }, () => ({ mic: app.mic, sound: app.sound }), ({ mic, sound }) => [
-      big(mic ? 'mic' : 'micoff', mic ? text.turnMicOff : text.turnMicOn, mic ? text.mic : text.off, () => app.setMic(!mic), !mic),
+    const buttons = part('div', { class: 'buttons' }, () => ({ mic: app.mic, sound: app.sound, hold: settings.hold }), ({ mic, sound, hold }) => [
+      hold ? h('div', { class: 'big' }, talkButton('round'), text.holdToTalk) : big(mic ? 'mic' : 'micoff', mic ? text.turnMicOff : text.turnMicOn, mic ? text.mic : text.off, () => app.setMic(!mic), !mic),
       big(sound ? 'head' : 'headoff', sound ? text.turnSoundOff : text.turnSoundOn, sound ? text.sound : text.off, () => app.setSound(!sound), !sound),
       big('out', text.leaveVoice, text.leave, () => app.leaveVoice()),
     ]);
-    const node = h('section', { class: 'voice' }, top(text.voice, place.label, iconButton('chat', text.roomChat, () => goRoom(place))), h('div', { class: 'scroll' }, people, h('p', { class: 'note' }, text.awake)), buttons);
+    const modes = part('div', { class: 'modes', role: 'group', 'aria-label': text.mic }, () => settings.hold, hold => [false, true].map(on =>
+      h('button', { type: 'button', 'aria-pressed': String(on === hold), onclick: () => setHold(on) }, on ? text.holdToTalk : text.alwaysOn)));
+    const node = h('section', { class: 'voice' }, top(text.voice, place.label, iconButton('chat', text.roomChat, () => goRoom(place))), h('div', { class: 'scroll' }, people, h('div', { class: 'levels' },
+      level('head', text.voice, 'voiceLoud'), level('vol', text.stream, 'streamLoud'),
+      modes), h('p', { class: 'note' }, text.awake)), buttons);
     node.update = () => {
       if (app.speaking !== place) return back();
       people.update();
-      buttons.update();
+      if (!holding) buttons.update();
+      modes.update();
     };
     return node;
   };
@@ -681,7 +910,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
         ...['private', 'room', 'stream', 'voice'].map(what => flip(text.tell[what], push.on.includes(what), () => tell(what, !push.on.includes(what)))),
         flip(text.lockText, settings.lockText, () => setSettings({ lockText: !settings.lockText })), act(text.turnOff, null, turnOff),
       ] : [act(text.turnOn, null, turnOn)]),
-      group(text.voiceAndWatching, flip(text.suppress, settings.suppress, async () => {
+      group(text.voiceAndWatching, flip(text.holdToTalk, settings.hold, () => setHold(!settings.hold)), flip(text.suppress, settings.suppress, async () => {
         setSettings({ suppress: !settings.suppress });
         if (app.speaking) microphone().then(t => app.setTrack(t), () => toast(text.noMic));
       }), choose(text.quality, qualities(), settings.quality, quality => setSettings({ quality })),
@@ -708,7 +937,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
   // ---- Drawing
 
   const main = h('main', { class: 'screen' });
-  root.append(news, list, main, bar, toasts);
+  root.append(news, list, main, bar, stage, h('div', { class: 'layer' }, banner, toasts));
+  app.setHold(settings.hold);
   let asked = false;
   const update = () => {
     if (asked) return;
@@ -721,10 +951,13 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
       see();
       keepAwake();
       rows.update();
-      bar.update();
+      if (!holding) bar.update();
       news.update();
+      banner.update();
       root.classList.toggle('speaking', app.speaking !== null);
+      root.classList.toggle('docked', bar.childElementCount > 0);
       screen?.update();
+      stage.update();
     });
   };
   app.addEventListener('change', () => { tellAway(); update(); });
@@ -760,6 +993,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
   const front = async () => {
     if (document.hidden) return;
     app.view(at.conv ?? null);
+    loudness.wake();
     playAll();
     update();
     const tag = await kept.get('open').catch(() => null);
@@ -774,9 +1008,19 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
   addEventListener('pagehide', () => app.quit());
   addEventListener('pageshow', e => { if (e.persisted) location.reload(); });
   // The keyboard takes its part of the page (an iPhone tells it only so).
+  let tallest = 0, widest = 0;
   const fitScreen = () => {
     root.style.setProperty('--height', `${visualViewport.height}px`);
     root.style.setProperty('--top', `${visualViewport.offsetTop}px`);
+    // While one writes on a phone, the title and the voice's bar leave their place to the chat.
+    tallest = innerWidth === widest ? Math.max(tallest, visualViewport.height) : visualViewport.height;
+    widest = innerWidth;
+    const was = root.classList.contains('typing'), typing = document.activeElement?.tagName === 'TEXTAREA' && tallest - visualViewport.height > KEYBOARD;
+    root.classList.toggle('typing', typing);
+    root.style.setProperty('--keyboard', `${typing ? tallest - visualViewport.height : 0}px`);
+    // An Android's own "back" hides the keyboard and leaves the field as it was.
+    if (was && !typing && (writing || aside)) document.activeElement.blur();
+    placeStage();
   };
   for (const type of ['resize', 'scroll']) globalThis.visualViewport?.addEventListener(type, fitScreen);
   if (globalThis.visualViewport) fitScreen();
