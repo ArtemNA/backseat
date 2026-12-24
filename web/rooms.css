@@ -105,6 +105,7 @@ body.in #page { display: none; }
 
 /* A panel from the bottom; over a turned picture it is turned with it. */
 #app .sheet { width: 100%; max-width: 560px; max-height: 80dvh; margin: auto auto 0; padding: 0; border-radius: 18px 18px 0 0; overflow-y: auto; overscroll-behavior: contain; }
+.sheet .head { display: flex; align-items: center; justify-content: space-between; }
 .inside { display: flex; flex-direction: column; gap: 8px; padding: 0 16px calc(16px + env(safe-area-inset-bottom)); }
 .inside h2 { font-size: 18px; color: var(--bright); }
 .inside .line { min-height: 50px; }
