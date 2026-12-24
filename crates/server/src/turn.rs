@@ -80,8 +80,12 @@ pub struct Budget {
 }
 
 impl Budget {
+    fn past(&self, used: u64, pct: Option<u32>) -> bool {
+        pct.is_some_and(|p| used as u128 * 100 >= self.bytes as u128 * p as u128)
+    }
+
     fn level(&self, used: u64) -> Level {
-        let past = |pct: Option<u32>| pct.is_some_and(|p| used as u128 * 100 >= self.bytes as u128 * p as u128);
+        let past = |pct| self.past(used, pct);
         if past(self.off) {
             Level::Off
         } else if past(self.limit) {
@@ -94,6 +98,20 @@ impl Budget {
     }
 }
 
+/// Streams to phones over the relay (`Allow::phone_kbit`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhoneStream {
+    /// At most this; 0: none.
+    pub kbit: u32,
+    /// Only these of `Config::rooms`; None: all of them.
+    pub rooms: Option<Rooms>,
+    /// Percent of `Budget::bytes` from which there are none; None: until the limited rules.
+    pub off: Option<u32>,
+    /// `Rules::phone_idle_secs`, `Rules::phone_hidden_secs`.
+    pub idle_secs: u32,
+    pub hidden_secs: u32,
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub provider: Provider,
@@ -102,6 +120,7 @@ pub struct Config {
     /// `Rules::retry_secs`, `Rules::retry_max_secs`.
     pub retry: (u32, u32),
     pub allow: Allow,
+    pub phone: PhoneStream,
     /// How long a login lasts.
     pub ttl: Duration,
     pub budget: Option<Budget>,
@@ -146,6 +165,18 @@ impl Config {
         let retry = minutes("STREAMER_TURN_DIRECT_RETRY_MINUTES", 10)?;
         let retry = (retry, minutes("STREAMER_TURN_DIRECT_RETRY_MAX_MINUTES", 60)?.max(retry));
         let allow = allow("STREAMER_TURN_ALLOW", get, "chat,voice", num("STREAMER_TURN_FILE_MB", 50)?)?;
+        let phone = PhoneStream {
+            kbit: match num("STREAMER_TURN_PHONE_STREAM_KBIT", 0)? {
+                0 => 0,
+                k @ 500..=50_000 => k as u32,
+                _ => return Err("STREAMER_TURN_PHONE_STREAM_KBIT: 0, or from 500 to 50000".into()),
+            },
+            rooms: get("STREAMER_TURN_PHONE_STREAM_ROOMS").map(|r| Rooms::parse(&r)),
+            off: Some(num("STREAMER_TURN_PHONE_STREAM_OFF_PCT", 70)?.min(1000) as u32).filter(|p| *p > 0),
+            // A day at most.
+            idle_secs: num("STREAMER_TURN_PHONE_STREAM_IDLE_MINUTES", 60)?.min(1440) as u32 * 60,
+            hidden_secs: num("STREAMER_TURN_PHONE_STREAM_HIDDEN_MINUTES", 1)?.min(1440) as u32 * 60,
+        };
         let hours = num("STREAMER_TURN_LOGIN_HOURS", 12)?;
         // Cloudflare's longest is 48 h.
         if !(1..=48).contains(&hours) {
@@ -183,7 +214,7 @@ impl Config {
             (Provider::Fixed { .. }, Some(_)) => return Err("STREAMER_TURN_BUDGET_GB works with STREAMER_TURN=cloudflare only: nothing counts a fixed server's traffic".into()),
         };
         let rooms = Rooms::parse(&get("STREAMER_TURN_ROOMS").unwrap_or_default());
-        Ok(Some(Self { provider, rooms, order, retry, allow, ttl: Duration::from_secs(hours * 3600), budget, meter }))
+        Ok(Some(Self { provider, rooms, order, retry, allow, phone, ttl: Duration::from_secs(hours * 3600), budget, meter }))
     }
 }
 
@@ -230,13 +261,22 @@ impl Relay {
         self.cfg.rooms.has(room, signed)
     }
 
-    /// The rules now.
+    /// The rules now, for a room that has all of them.
     pub fn rules(&self) -> Rules {
         self.rules_at(protocol::temp::now(), Instant::now())
     }
 
+    /// `rules` as they are in `room`, one of those that may use the relay.
+    pub fn rules_in(&self, rules: &Rules, room: &str, signed: bool) -> Rules {
+        let mut r = rules.clone();
+        if self.cfg.phone.rooms.as_ref().is_some_and(|p| !p.has(room, signed)) {
+            r.allow.phone_kbit = 0;
+        }
+        r
+    }
+
     fn rules_at(&self, unix: u64, now: Instant) -> Rules {
-        let mut r = Rules { order: self.cfg.order, retry_secs: self.cfg.retry.0, retry_max_secs: self.cfg.retry.1, allow: self.cfg.allow, ..Rules::default() };
+        let mut r = Rules { order: self.cfg.order, retry_secs: self.cfg.retry.0, retry_max_secs: self.cfg.retry.1, allow: Allow { phone_kbit: self.cfg.phone.kbit, ..self.cfg.allow }, phone_idle_secs: self.cfg.phone.idle_secs, phone_hidden_secs: self.cfg.phone.hidden_secs, ..Rules::default() };
         let Some(b) = &self.cfg.budget else { return r };
         let (start, next) = period(unix, b.reset_day);
         r.resets = Some(next);
@@ -244,6 +284,11 @@ impl Relay {
         // A count from before the reset says nothing about this period.
         if let Some((bytes, _, _)) = u.read.filter(|(_, _, s)| *s == start) {
             r.level = b.level(bytes);
+            // Where everyone may have streams, `phone_kbit` only limits a phone's: without it they
+            // would get more.
+            if !r.allow.stream && b.past(bytes, self.cfg.phone.off) {
+                r.allow.phone_kbit = 0;
+            }
             r.used_pct = Some((bytes as u128 * 100 / b.bytes.max(1) as u128).min(u32::MAX as u128) as u32);
         }
         let stale = match (u.read, u.since) {
@@ -280,10 +325,11 @@ impl Relay {
 
     /// Whether the provider takes the key: a login of a minute, for nobody; blocking. So that a wrong
     /// key is in the log at the start, not when someone first needs the relay.
-    pub fn check_key(&self) -> Result<(), String> {
-        let Provider::Cloudflare { key_id, token, api } = &self.cfg.provider else { return Ok(()) };
+    /// False: a fixed login, which only a connection could check.
+    pub fn check_key(&self) -> Result<bool, String> {
+        let Provider::Cloudflare { key_id, token, api } = &self.cfg.provider else { return Ok(false) };
         new_login(api, key_id, token, Duration::from_secs(60), 0)
-            .map(|_| ())
+            .map(|_| true)
             .map_err(|e| format!("the TURN key does not work: {}; check STREAMER_TURN_KEY_ID and STREAMER_TURN_KEY_TOKEN", self.hide(e)))
     }
 
@@ -347,7 +393,7 @@ impl Relay {
 
 /// Only what both allow.
 fn narrower(a: Allow, b: Allow) -> Allow {
-    Allow { chat: a.chat && b.chat, voice: a.voice && b.voice, stream: a.stream && b.stream, max_file: a.max_file.min(b.max_file) }
+    Allow { chat: a.chat && b.chat, voice: a.voice && b.voice, stream: a.stream && b.stream, max_file: a.max_file.min(b.max_file), phone_kbit: if b.stream { a.phone_kbit } else { 0 } }
 }
 
 /// A login from Cloudflare that lasts `ttl`.
@@ -445,7 +491,7 @@ mod tests {
         assert!(vars(&[]).unwrap().is_none());
         assert!(vars(&[("STREAMER_TURN", "off")]).unwrap().is_none());
         let c = vars(&CF).unwrap().unwrap();
-        assert_eq!(c.allow, Allow { chat: true, voice: true, stream: false, max_file: 50 * MB });
+        assert_eq!(c.allow, Allow { chat: true, voice: true, stream: false, max_file: 50 * MB, phone_kbit: 0 });
         assert_eq!((c.order, c.retry), (Order::DirectFirst, (600, 3600)));
         // No room listed: none may use it.
         assert!(!c.rooms.has("8TJB5QCWEATF", true));
@@ -492,7 +538,7 @@ mod tests {
             r.used.lock().unwrap().read = Some((used, now, start));
             r.rules_at(unix, now)
         };
-        let full = Allow { chat: true, voice: true, stream: false, max_file: 50 * MB };
+        let full = Allow { chat: true, voice: true, max_file: 50 * MB, ..Allow::default() };
         let first = r.rules_at(unix, now);
         assert_eq!((first.level, first.used_pct, first.resets), (Level::Normal, None, Some(unix_of(2027, 1, 1))));
         assert_eq!((at(800 * GB - 1).level, at(800 * GB - 1).allow), (Level::Normal, full));
@@ -528,6 +574,43 @@ mod tests {
         let r = Relay::new(vars(&[&CF[..], &METER[..], &only_warns[..]].concat()).unwrap().unwrap());
         r.used.lock().unwrap().read = Some((5000 * GB, now, unix_of(2026, 12, 1)));
         assert_eq!((r.rules_at(unix, now).level, r.rules_at(unix, now).allow), (Level::Warn, r.cfg.allow));
+    }
+
+    /// Streams to phones: off unless asked for, in the rooms named only, and over from the percent
+    /// set; the rest goes on. An app that does not know them reads `stream`, which stays off.
+    #[test]
+    fn streams_to_phones() {
+        let with = |more: &[(&str, &str)]| vars(&[&CF[..], &METER[..], more].concat());
+        assert_eq!(with(&[]).unwrap().unwrap().phone, PhoneStream { kbit: 0, rooms: None, off: Some(70), idle_secs: 3600, hidden_secs: 60 });
+        for bad in [("STREAMER_TURN_PHONE_STREAM_KBIT", "4"), ("STREAMER_TURN_PHONE_STREAM_KBIT", "4 Mbit"), ("STREAMER_TURN_PHONE_STREAM_IDLE_MINUTES", "hour")] {
+            assert!(with(&[bad]).is_err(), "{bad:?}");
+        }
+        let on = ("STREAMER_TURN_PHONE_STREAM_KBIT", "4000");
+        let r = Relay::new(with(&[on, ("STREAMER_TURN_PHONE_STREAM_ROOMS", "AAAA")]).unwrap().unwrap());
+        let (unix, now) = (unix_of(2026, 12, 24), Instant::now());
+        let at = |used: u64| {
+            r.used.lock().unwrap().read = Some((used, now, unix_of(2026, 12, 1)));
+            r.rules_at(unix, now)
+        };
+        let a = at(700 * GB - 1);
+        assert_eq!((a.level, a.allow.phone_kbit, a.allow.stream, a.phone_idle_secs), (Level::Normal, 4000, false, 3600));
+        assert_eq!((r.rules_in(&a, "AAAA", false), r.rules_in(&a, "BBBB", false).allow), (a.clone(), r.cfg.allow));
+        assert_eq!((at(700 * GB).level, at(700 * GB).allow), (Level::Normal, r.cfg.allow));
+        // Never turned off by itself: until the limited rules.
+        let r = Relay::new(with(&[on, ("STREAMER_TURN_PHONE_STREAM_OFF_PCT", "0")]).unwrap().unwrap());
+        for (gb, kbit) in [(899, 4000), (900, 0)] {
+            r.used.lock().unwrap().read = Some((gb * GB, now, unix_of(2026, 12, 1)));
+            assert_eq!(r.rules_in(&r.rules_at(unix, now), "BBBB", false).allow.phone_kbit, kbit);
+        }
+        // Every limit taken off: for phones alone, and for everyone (a phone's bitrate stays, if set).
+        let off = [("STREAMER_TURN_PHONE_STREAM_KBIT", "50000"), ("STREAMER_TURN_PHONE_STREAM_OFF_PCT", "0"), ("STREAMER_TURN_PHONE_STREAM_IDLE_MINUTES", "0"), ("STREAMER_TURN_PHONE_STREAM_HIDDEN_MINUTES", "0"), ("STREAMER_TURN_LIMIT_PCT", "0"), ("STREAMER_TURN_OFF_PCT", "0")];
+        let all = [on, ("STREAMER_TURN_ALLOW", "chat,voice,stream"), ("STREAMER_TURN_LIMITED_ALLOW", "chat,voice,stream")];
+        for (more, gb, want) in [(&off[..], 5000, (50_000, false, 0, 0)), (&all[..], 940, (4000, true, 3600, 60))] {
+            let r = Relay::new(with(more).unwrap().unwrap());
+            r.used.lock().unwrap().read = Some((gb * GB, now, unix_of(2026, 12, 1)));
+            let a = r.rules_at(unix, now);
+            assert_eq!((a.allow.phone_kbit, a.allow.stream, a.phone_idle_secs, a.phone_hidden_secs), want);
+        }
     }
 
     /// The limited rules never give back what the ordinary ones refuse.

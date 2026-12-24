@@ -352,6 +352,11 @@ pub(crate) fn set_busy(since: Option<i64>) {
     engines().iter().for_each(|e| e.set_busy(since));
 }
 
+/// The members of `room` with our key that we have a link with now: our other devices.
+pub(crate) fn our_devices(room: &str) -> Vec<u64> {
+    engine(room).map(|(e, _)| e.devices()).unwrap_or_default()
+}
+
 /// The room where the devices with our key meet.
 pub(crate) fn devices_room() -> Option<String> {
     let key = std::fs::read_to_string(dir()?.join("chat.key")).ok()?;
@@ -569,7 +574,8 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
         _ => None,
     };
     let room = other_room.as_deref().unwrap_or(room);
-    if let Event::Busy { since, now, .. } = e {
+    if let Event::Busy { peer, since, now } = e {
+        crate::devices::heard(room, peer, since.is_some());
         return crate::devices::on_busy(since, now);
     }
     if let Event::Message { msg, .. } = &e {

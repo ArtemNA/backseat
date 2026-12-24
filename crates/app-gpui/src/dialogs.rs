@@ -22,6 +22,15 @@ pub enum Open {
     GoLive,
     Settings,
     Rename,
+    /// Whether to go on here, when it ends voice or watching on another device of ours.
+    TakeOver,
+}
+
+/// What to start here once the person said yes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Start {
+    Voice,
+    Watch(u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -163,6 +172,7 @@ pub struct Dialogs {
     pub settings: Option<SettingsState>,
     /// The room whose name in it is being changed, and the field.
     pub rename: Option<(crate::Room, Entity<InputState>)>,
+    pub take_over: Option<(Start, core::devices::Elsewhere)>,
     /// The upload limit field's subscription when the go-live dialog was made in its own
     /// window (`rebuild_dialog_in`).
     pub limit_sub: Option<Subscription>,
@@ -1124,6 +1134,55 @@ impl Shell {
                         let v = name.read(cx).value().to_string();
                         s.dialogs.open = None;
                         s.rename_room(&r, &v, cx);
+                    }))),
+            )
+            .into_any_element()
+    }
+
+    /// Voice or watching, by the person's hand: asked first if it ends the same on another device
+    /// of theirs. Coming back by itself (`come_back`) and the local API do not ask.
+    pub(crate) fn start_here(&mut self, what: Start, cx: &mut Context<Self>) {
+        match core::devices::elsewhere(&self.core) {
+            Some(there) => {
+                self.dialogs.take_over = Some((what, there));
+                self.dialogs.open = Some(Open::TakeOver);
+                cx.notify();
+            }
+            None => self.start_now(what, cx),
+        }
+    }
+
+    fn start_now(&mut self, what: Start, cx: &mut Context<Self>) {
+        match what {
+            Start::Voice => self.join_voice_then(cx, None),
+            Start::Watch(id) => self.watch_stream_then(id, None, cx, None),
+        }
+    }
+
+    fn render_take_over(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some((what, there)) = self.dialogs.take_over else { return div().into_any_element() };
+        let text = t(match there {
+            core::devices::Elsewhere::Voice => "take_over.voice",
+            core::devices::Elsewhere::Some => "take_over.some",
+        });
+        div()
+            .w(px(380.))
+            .p_6()
+            .bg(rgb(color::main()))
+            .rounded(px(12.))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().text_color(rgb(color::bright())).child(text))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(Button::new("take-no").cursor_pointer().label(t("take_over.no")).on_click(cx.listener(|s, _, _, cx| s.close_dialog(cx))))
+                    .child(Button::new("take-yes").cursor_pointer().primary().label(t("take_over.yes")).on_click(cx.listener(move |s, _, _, cx| {
+                        s.close_dialog(cx);
+                        s.start_now(what, cx);
                     }))),
             )
             .into_any_element()
@@ -2128,6 +2187,7 @@ impl Shell {
         let card = match self.dialogs.open? {
             Open::GoLive => self.render_golive(cx),
             Open::Rename => self.render_rename(cx),
+            Open::TakeOver => self.render_take_over(cx),
             Open::Settings => self.render_settings(cx),
         };
         Some(

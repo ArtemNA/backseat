@@ -65,6 +65,8 @@ pub(super) struct Relay {
     /// Members neither a direct try nor a hole got through to while the relay was off for want of
     /// traffic (`ChatLinks::relay_missed`).
     missed: std::collections::HashSet<PeerId>,
+    /// Members on a phone, by their own word (`protocol::relay::PHONE`).
+    phones: std::collections::HashSet<PeerId>,
     on_path: Option<OnPath>,
 }
 
@@ -117,6 +119,17 @@ fn usable(login: &Login) -> bool {
 impl Relay {
     fn allow(&self) -> Option<Allow> {
         self.rules.as_ref().map(|r| r.allow).filter(|a| !a.nothing())
+    }
+
+    /// What may go through a link with `id` that is on the relay: a phone may get streams others may
+    /// not, and then `phone_kbit` is its limit; 0 for anyone else.
+    fn allow_for(&self, id: PeerId) -> Allow {
+        let mut a = self.allow().unwrap_or_default();
+        if !self.phones.contains(&id) {
+            a.phone_kbit = 0;
+        }
+        a.stream |= a.phone_kbit > 0;
+        a
     }
 
     /// Off because the month's traffic ran out, not by the server's ordinary rules.
@@ -282,6 +295,18 @@ impl ChatLinks {
         }
     }
 
+    /// The version `id` told says whether it is a phone.
+    pub(super) fn heard_version(&self, id: PeerId, version: &str) {
+        let phone = version.split_whitespace().skip(1).any(|w| w == protocol::relay::PHONE);
+        let new = {
+            let mut r = self.relay.lock().unwrap();
+            if phone { r.phones.insert(id) } else { r.phones.remove(&id) }
+        };
+        if new && self.relay_limits(id).is_some() {
+            self.path(id, true);
+        }
+    }
+
     pub(super) fn is_via(&self, id: PeerId) -> bool {
         self.relay.lock().unwrap().via.contains(&id)
     }
@@ -309,7 +334,7 @@ impl ChatLinks {
     pub(super) fn path(&self, id: PeerId, relayed: bool) {
         let (allow, f) = {
             let r = self.relay.lock().unwrap();
-            (relayed.then(|| r.allow().unwrap_or_default()), r.on_path.clone())
+            (relayed.then(|| r.allow_for(id)), r.on_path.clone())
         };
         self.media_peer(id).set_relay(allow);
         // On its own thread: called while a link is made, and it may end streams.
@@ -322,7 +347,7 @@ impl ChatLinks {
     pub fn relay_limits(&self, id: PeerId) -> Option<Allow> {
         // The link's own word, not its media's (`link::Peer::relay`), which moves a little later.
         let relayed = self.links.lock().unwrap().get(&id).is_some_and(|l| l.relayed.load(Ordering::SeqCst));
-        relayed.then(|| self.relay.lock().unwrap().allow().unwrap_or_default())
+        relayed.then(|| self.relay.lock().unwrap().allow_for(id))
     }
 
     /// Who has a link open now, and whether our stream may go over it (not over a relay that
@@ -370,6 +395,7 @@ impl ChatLinks {
     pub(super) fn relay_gone(&self, id: PeerId) {
         let mut r = self.relay.lock().unwrap();
         r.missed.remove(&id);
+        r.phones.remove(&id);
         r.via.remove(&id);
         r.no_use.remove(&id);
         r.back.remove(&id);
@@ -712,7 +738,7 @@ mod tests {
     use super::*;
 
     fn rules(order: Order) -> Rules {
-        Rules { order, retry_secs: 600, retry_max_secs: 3600, allow: Allow { chat: true, voice: true, stream: false, max_file: 50_000_000 }, ..Rules::default() }
+        Rules { order, retry_secs: 600, retry_max_secs: 3600, allow: Allow { chat: true, voice: true, max_file: 50_000_000, ..Allow::default() }, ..Rules::default() }
     }
 
     fn login(ends: Option<u64>) -> Login {
@@ -803,6 +829,41 @@ mod tests {
         }
         assert!(direct(&c), "a direct link instead");
         assert!(peer.allows(crate::link::Route::Video), "a direct link takes everything");
+        c.stop();
+    }
+
+    /// Streams to phones only: to one that says it is a phone, at most at the rate told, and to
+    /// nobody else on the relay. Said before or after its link is there; over when the server says
+    /// so, or on a direct link.
+    #[test]
+    fn a_phone_gets_a_small_stream_over_the_relay() {
+        gst::init().unwrap();
+        let c = links();
+        let told = |phone_kbit: u32| {
+            let r = rules(Order::DirectFirst);
+            c.relay_told(Some(Rules { allow: Allow { phone_kbit, ..r.allow }, ..r }), Some(login(None)));
+        };
+        told(4000);
+        c.on_message(4, "v", "2 phone");
+        for id in [4, 5] {
+            c.go_via(id, true);
+            c.connect(id);
+        }
+        let video = |id| (c.media_peer(id).allows(crate::link::Route::Video), c.media_peer(id).stream_most());
+        assert_eq!((video(4), video(5)), ((true, Some(4000)), (false, None)));
+        assert!(c.relay_limits(4).unwrap().stream && !c.relay_limits(5).unwrap().stream);
+        c.on_message(5, "v", "2 phone");
+        assert_eq!(video(5), (true, Some(4000)));
+        c.on_message(5, "v", "2");
+        assert_eq!(video(5), (false, None));
+        told(0);
+        assert_eq!(video(4), (false, None));
+        told(2000);
+        assert_eq!(video(4), (true, Some(2000)));
+        c.path(4, false);
+        assert_eq!(video(4), (true, None), "a direct link takes everything");
+        c.relay_gone(4);
+        assert!(c.relay.lock().unwrap().phones.is_empty());
         c.stop();
     }
 

@@ -683,7 +683,9 @@ impl ChatLinks {
             // Told again: ours may have been lost too.
             self.tell_back(from);
         }
-        if kind != "v" {
+        if kind == "v" {
+            self.heard_version(from, payload);
+        } else {
             self.handle(from, kind, payload);
         }
     }

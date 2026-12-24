@@ -107,12 +107,12 @@ pub(crate) fn card() -> Div {
 }
 
 impl Shell {
-    /// Watch a streamer (a Watch button). Joining the video blocks: off the UI thread.
+    /// Watch a streamer (a Watch button).
     pub fn watch_stream(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.watch_stream_then(id, None, cx, None);
+        self.start_here(crate::dialogs::Start::Watch(id), cx);
     }
 
-    /// `watch_stream`; `quality` ("720p30 4000") instead of the settings' and of the tile's
+    /// Joining the video blocks: off the UI thread. `quality` ("720p30 4000") instead of the settings' and of the tile's
     /// pickers; `done` hears how it went (the local API).
     pub fn watch_stream_then(&mut self, id: u64, quality: Option<String>, cx: &mut Context<Self>, done: Option<crate::api::Done>) {
         let core = self.core.clone();

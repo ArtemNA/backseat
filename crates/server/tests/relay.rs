@@ -237,6 +237,37 @@ async fn rules_tighten_as_the_month_runs_out() {
     assert!(f.asked[0].contains(r#""key":"key-1""#) && f.asked[0].contains(r#""account":"account-1""#), "{}", f.asked[0]);
 }
 
+/// Streams to phones in one room of two. Everyone there hears how much of the month is used, and when
+/// the streams are over; the other room's rules never have them.
+#[tokio::test(flavor = "multi_thread")]
+async fn streams_to_phones_in_one_room() {
+    let (api, f) = provider().await;
+    let mut c = config(&api);
+    c.rooms = turn::Rooms::All;
+    c.phone = turn::PhoneStream { kbit: 4000, rooms: Some(turn::Rooms::Some { codes: ["AAAA".to_string()].into(), signed: false }), off: Some(70), idle_secs: 3600, hidden_secs: 60 };
+    let url = start(Some(c)).await;
+    let (mut a, ra) = Client::join(&url, "AAAA").await;
+    let (mut b, rb) = Client::join(&url, "BBBB").await;
+    assert_eq!((ra.unwrap().allow.phone_kbit, rb.unwrap().allow.phone_kbit), (4000, 0));
+    let kbit = |m: ServerMsg| match m {
+        ServerMsg::Relay { rules, .. } => (rules.used_pct, rules.allow.phone_kbit, rules.allow.voice),
+        m => panic!("{m:?}"),
+    };
+    let first = (a.ask().await, b.ask().await);
+    assert_eq!((kbit(first.0).1, kbit(first.1).1), (4000, 0));
+    for (pct, left) in [(33, 4000), (70, 0)] {
+        f.lock().unwrap().used = Some(pct);
+        for (c, left) in [(&mut a, left), (&mut b, 0)] {
+            // The first count (0 %) may come before.
+            let mut got = kbit(c.next().await);
+            while got.0 != Some(pct as u32) {
+                got = kbit(c.next().await);
+            }
+            assert_eq!(got, (Some(pct as u32), left, true));
+        }
+    }
+}
+
 /// Turning the relay off needs nothing from the provider: with its logins impossible to take back,
 /// and no new ones to be had, everyone is told all the same, and gets no login. Someone who came
 /// while it was off and asked hears that it is back.
@@ -307,7 +338,7 @@ async fn wrong_keys_are_named_not_shown() {
     let (api, f) = provider().await;
     let relay = Arc::new(turn::Relay::new(config(&api)));
     let both = |r: Arc<turn::Relay>| async move { tokio::task::spawn_blocking(move || (r.check_key(), r.measure())).await.unwrap() };
-    assert_eq!(both(relay.clone()).await, (Ok(()), Ok(())));
+    assert_eq!(both(relay.clone()).await, (Ok(true), Ok(())));
     assert!(f.lock().unwrap().checked);
     f.lock().unwrap().strange = true;
     let (key, count) = both(relay).await;
