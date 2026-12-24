@@ -9,6 +9,8 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 - On a phone, the list of members shows one row for each person, and closing and opening the page quickly no longer lists you several times.
 - On a phone, your PC is in your own row of that list (*You · in voice on your other device*), also while it is still being connected, and a friend who is in the room is no longer listed again under *Others who wrote here*. Works with friends and PCs on older versions.
 
+**A phone connects and shows a stream sooner.** Where only the server's relay gets through, the page now goes over it after 2 seconds instead of 8 and looks for a direct way beside it at once: the pair moves there when there is one. With a friend's app older than 0.6.0-beta.2 it takes as long as before. The sign over a stream that is starting leaves with the first picture, and a slow start is not begun again. A tap on the stream no longer presses what is behind it.
+
 **Backseat on a Mac or Linux, in the browser.** The [web page](https://artemna.github.io/backseat/) now opens there at once and looks like the Windows app: voice, chat with files, watching streams and notifications, with a new profile made on the spot or the one from your PC. It can be installed as an app, but does not have to be. A profile made in a browser is only there, so the page offers to save its file.
 
 **A new profile on a phone.** Without Backseat on a PC, a phone can now start with a profile of its own. The QR code stays the first choice, and the app asks before it makes a second person of you.

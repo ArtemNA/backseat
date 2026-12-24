@@ -100,10 +100,29 @@ test('the used up traffic: who is out of reach, and asked for the day it is back
   assert.deepEqual([relay.missed, relay.allow.max_file], [[], 50]);
 });
 
+test('a direct way is looked for at once, in a minute, then every 10', async t => {
+  const after = clock(t), relay = new Relay(() => {});
+  relay.told(rules(), LOGIN);
+  for (const secs of [1, 60, 600, 600]) {
+    assert.equal(relay.due(4), false);
+    await after((secs - 1) * 1000);
+    if (secs > 1) assert.equal(relay.due(4), false);
+    await after(1000);
+    assert.equal(relay.due(4), true, `${secs} s`);
+    relay.tried(4, false);
+  }
+  assert.equal(relay.due(4, false), false);
+  await after(11 * MINUTE);
+  assert.equal(relay.due(4, false), false, 'the later tries are for who offers');
+});
+
 test('10, 10, 30, 60, 60 minutes while the direct connection keeps breaking', async t => {
   const after = clock(t);
   const relay = new Relay(() => {});
   relay.told(rules(), LOGIN);
+  // The two soon tries came to nothing.
+  relay.tried(4, false);
+  relay.tried(4, false);
   for (const wait of [10, 10, 30, 60, 60]) {
     assert.equal(relay.due(4), false);
     await after((wait - 1) * MINUTE);
@@ -119,8 +138,8 @@ test('10, 10, 30, 60, 60 minutes while the direct connection keeps breaking', as
   await after(61 * MINUTE);
   assert.equal(relay.broke(4, false), false);
   relay.due(4);
-  await after(10 * MINUTE);
-  assert.equal(relay.due(4), true);
+  await after(1000);
+  assert.equal(relay.due(4), true, 'soon again');
   const turn = new Relay(() => {});
   turn.told(rules({ order: 'turn_first' }), LOGIN);
   turn.due(4);
@@ -139,7 +158,7 @@ class Channel extends EventTarget {
 }
 
 /** Two pages joined by a server; `world.direct`: whether a direct link comes up. */
-function two(t, { direct = true, order } = {}) {
+function two(t, { direct = true, order, can = () => '1' } = {}) {
   const world = { direct, relay: true, pcs: [] };
   const sdp = pc => `v=0\r\na=fingerprint:sha-256 ${pc.n}\r\n`;
   class FakePc {
@@ -178,7 +197,7 @@ function two(t, { direct = true, order } = {}) {
   t.after(() => { delete globalThis.RTCPeerConnection; });
   const said = [], rooms = [1, 2].map(id => Object.assign(new EventTarget(), {
     id,
-    signal(to, kind, payload = '') { said.push([id, kind, payload]); queueMicrotask(() => rooms[to - 1].emit('signal', { from: id, kind, payload })); },
+    signal(to, kind, payload = '') { if (kind === 'm/x-can' && (payload = can(id)) === null) return; said.push([id, kind, payload]); queueMicrotask(() => rooms[to - 1].emit('signal', { from: id, kind, payload })); },
     send(m) { if (m.type === 'relay') queueMicrotask(() => this.emit('relay', { rules: world.rules, login: LOGIN })); },
     emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })); },
   }));
@@ -198,13 +217,46 @@ const mics = pcs => pcs.map(pc => pc.transceivers[0].sender.track);
 test('nothing direct works: over the relay, within its limits', async t => {
   const after = clock(t), { links, live, heard } = two(t, { direct: false });
   links.forEach((l, i) => l.setMic(`mic ${i}`));
-  await after(7000);
+  await after(1500);
   assert.deepEqual(links.map(l => l.limits(2) ?? l.limits(1)), [null, null], 'directly first');
   await after(2500);
   assert.deepEqual([links[0].up(2), links[1].up(1), links[0].limits(2)], [true, true, ALLOW]);
   assert.deepEqual(live().map(pc => pc.relayed), [true, true]);
   assert.deepEqual(mics(live()).sort(), ['mic 0', 'mic 1']);
   assert.deepEqual(heard.map(h => h.filter(x => x === 'open')), [['open'], ['open']]);
+});
+
+test('who does not look for a direct way beside the relay gets the whole time for one', async t => {
+  const after = clock(t), { links } = two(t, { direct: false, can: () => null });
+  await after(7000);
+  assert.equal(links[0].limits(2), null);
+  await after(2500);
+  assert.deepEqual([links[0].up(2), links[0].limits(2)], [true, ALLOW]);
+});
+
+test('an app that offers: asked for a direct link beside the relay, and taken from here', async t => {
+  let app = null;
+  const after = clock(t), { links, rooms, world, said } = two(t, { direct: false, can: id => id === 1 ? 'punch' : null });
+  await after(3500);
+  assert.deepEqual([links[1].up(1), links[1].limits(1)], [true, ALLOW]);
+  world.direct = true;
+  rooms[0].addEventListener('signal', async ({ detail: { kind, payload } }) => {
+    if (kind === 'm/x-answer') return app.setRemoteDescription({ type: 'answer', sdp: payload });
+    if (kind !== 'm/x-offer' || payload) return;
+    app = Object.assign(new RTCPeerConnection({}), { ontrack: () => {} });
+    for (let i = 0; i < 3; i++) app.addTransceiver();
+    app.chat = app.createDataChannel('chat');
+    const alive = setInterval(() => app.chat.readyState === 'open' && app.chat.send('ka'), 1000);
+    t.after(() => clearInterval(alive));
+    await app.setLocalDescription({ type: 'offer', ...await app.createOffer() });
+    rooms[1].emit('signal', { from: 1, kind: 'm/x-offer', payload: app.localDescription.sdp });
+  });
+  await after(3000);
+  assert.ok(app, 'asked for at once');
+  assert.deepEqual(links[1].limits(1), ALLOW, 'not before it held for a while');
+  await after(12_000);
+  assert.deepEqual([links[1].limits(1), app.chat.other.sent.includes('x-go')], [null, true]);
+  assert.ok(!said.some(([id, kind]) => id === 2 && kind === 'm/x-end'));
 });
 
 test('a relay that takes no voice gets none', async t => {
