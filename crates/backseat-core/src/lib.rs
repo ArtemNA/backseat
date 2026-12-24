@@ -420,6 +420,8 @@ pub struct PeerView {
     /// Whether our stream can reach them (and theirs us): not over a relay that takes none.
     /// None: no connection with them (yet).
     pub streams: Option<bool>,
+    /// Goes by our name and has no connection with us yet: perhaps our phone, coming.
+    pub connecting: bool,
 }
 
 /// Whether a stream started now would reach nobody (`go_live` refuses it).
@@ -1397,14 +1399,16 @@ fn snapshot_with(app: &App, take: bool) -> Snapshot {
     // Someone with a PC and a phone here is one person (`devices`).
     let speaking = s.voice_members();
     let here: Vec<(u64, bool, bool)> = s.peers().iter().map(|p| (p.id, p.id == s.id || p.streaming || speaking.contains(&p.id), !away.contains(&p.id) && !idle.contains_key(&p.id))).collect();
-    let mut keys = chats::keys_in(&s.room);
+    let mut keys = devices::keys(&s);
     keys.extend(chats::my_key().map(|k| (s.id, k)));
     let doubles = devices::doubles(&here, &keys);
+    let my_name = s.peers().into_iter().find(|p| p.id == s.id).map(|p| p.name).unwrap_or_default();
+    let connecting = |p: &protocol::PeerInfo| p.id != s.id && devices::may_be_ours(&my_name, p.id, &p.name, &keys, !ways.contains_key(&p.id) && !outdated.contains_key(&p.id));
     let peers = s
         .peers()
         .into_iter()
         .filter(|p| !doubles.contains(&p.id))
-        .map(|p| PeerView { me: p.id == s.id, watching: watching.contains(&p.id), away: away.contains(&p.id), direct: in_direct.contains(&p.id), game: if p.id == s.id { mine.clone() } else { games.get(&p.id).cloned() }, idle: if p.id == s.id { my_idle } else { idle.get(&p.id).map(|d| d.as_secs()) }, outdated: outdated.get(&p.id).copied(), relay_missed: relay_missed.contains(&p.id), streams: ways.get(&p.id).copied(), id: p.id, name: p.name, streaming: p.streaming })
+        .map(|p| PeerView { connecting: connecting(&p), me: p.id == s.id, watching: watching.contains(&p.id), away: away.contains(&p.id), direct: in_direct.contains(&p.id), game: if p.id == s.id { mine.clone() } else { games.get(&p.id).cloned() }, idle: if p.id == s.id { my_idle } else { idle.get(&p.id).map(|d| d.as_secs()) }, outdated: outdated.get(&p.id).copied(), relay_missed: relay_missed.contains(&p.id), streams: ways.get(&p.id).copied(), id: p.id, name: p.name, streaming: p.streaming })
         .collect();
     Snapshot {
         connected: true,

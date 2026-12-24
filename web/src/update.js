@@ -94,7 +94,7 @@ export class Update extends EventTarget {
 
   /** Updates if nobody is busy, here or in another tab: they all get the new build at once. */
   async #quietly() {
-    if (!this.ready || this.busy()) return;
+    if (!this.ready) return;
     const { held = [] } = await this.#locks?.query() ?? {};
     if (held.some(({ name }) => name.startsWith(LOCK) && name !== this.#lock) || this.busy()) return;
     this.#take();

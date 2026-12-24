@@ -34,6 +34,8 @@ class Place {
   why = null;
   /** Members whose key is proven: id to {key, name, trusted}. */
   known = new Map();
+  /** The members who had proven to be another device of ours, until they leave: the server keeps the place of one that is lost for a while. */
+  ours = new Set();
   /** Ids of members someone is in between with, and of those with a Backseat too old for us. */
   between = new Set();
   old = new Set();
@@ -175,6 +177,7 @@ export class Backseat extends EventTarget {
     chat.addEventListener('peer', e => {
       const { peer, key, name, trusted } = e.detail;
       place.known.set(peer, { key, name, trusted });
+      if (key === this.me) place.ours.add(peer); else place.ours.delete(peer);
       if (trusted) links.prove(peer);
       voice.relet();
       if (trusted && key !== this.me) this.#names[key] = chat.personName(name, key);
@@ -189,6 +192,7 @@ export class Backseat extends EventTarget {
       this.#changed();
     };
     chat.addEventListener('gone', gone);
+    room.addEventListener('left', e => place.ours.delete(e.detail));
     links.addEventListener('closed', gone);
     return place;
   }
@@ -249,7 +253,7 @@ export class Backseat extends EventTarget {
     return [...place.room.peers.values()].map(p => {
       const known = place.known.get(p.id);
       return { id: p.id, key: known?.key ?? null, name: p.name, trusted: known?.trusted ?? null, streaming: p.streaming, speaking: place.voice.members.has(p.id), between: place.between.has(p.id), old: place.old.has(p.id), relayed: links.limits(p.id) !== null, streams: place.streams(p.id), missed: missed.has(p.id), away: place.away(p.id) };
-    }).filter(m => m.key !== this.me || m.streaming || m.speaking);
+    }).filter(m => !(m.key === this.me || (m.key === null && place.ours.has(m.id))) || m.streaming || m.speaking);
   }
 
   /** The place where the person with `key` is now; null: nowhere. */
