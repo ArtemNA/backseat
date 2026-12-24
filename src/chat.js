@@ -15,17 +15,19 @@ const SAVE_MS = 1000;
  * watching since then, or no more), `not-kept` (an error: the history is not saved).
  */
 export class RoomChat extends EventTarget {
-  #engine; #chat; #links; #tick; #save; #opened; #stop = new AbortController();
+  #engine; #chat; #links; #shows; #waiting = new Map(); #tick; #save; #opened; #stop = new AbortController();
 
   /**
    * `engine`: the loaded pkg/chat_web.js; `profile`: {key, pq}; `links`: a `Links`. For
    * notifications (`push.js`): `title`, the room's name in them; `push`, this phone's
-   * subscription, or null; `sender`, how the ones to others' phones go.
+   * subscription, or null; `sender`, how the ones to others' phones go. `shows(peer)`: the name the
+   * room shows for a member, null when it lists none yet; without it nobody is compared with it.
    */
-  constructor(engine, { profile, name, room, links, title, push = null, sender }) {
+  constructor(engine, { profile, name, room, links, title, push = null, sender, shows = null }) {
     super();
     this.#engine = engine;
     this.#links = links;
+    this.#shows = shows;
     this.#chat = new engine.Chat(profile.key, profile.pq, name, room, (peer, text) => links.sendText(peer, text), text => this.#tell(JSON.parse(text)), peer => links.binding(peer) ?? '');
     const { signal } = this.#stop;
     if (sender) this.#chat.setPusher(text => this.#push(sender, JSON.parse(text)));
@@ -39,7 +41,10 @@ export class RoomChat extends EventTarget {
     // A phone may end a page in the background without another word.
     globalThis.document?.addEventListener('visibilitychange', () => this.#shown(!document.hidden), { signal });
     this.#opened = this.#shown(!globalThis.document?.hidden);
-    this.#tick = setInterval(() => this.#chat.tick(), TICK_MS);
+    this.#tick = setInterval(() => {
+      this.#chat.tick();
+      this.relist();
+    }, TICK_MS);
   }
 
   /** The room's chat; `privateWith(key)`: the one with a member. Both for `send` and `history`. */
@@ -79,10 +84,21 @@ export class RoomChat extends EventTarget {
   firstInVoice() { this.#chat.firstInVoice(); }
 
   delivered(id) { return this.#chat.delivered(id); }
-  trust(name, key) {
-    this.#chat.trust(name, key);
-    this.#know(key, name);
+  /** How the person with `key`, who calls themselves `name`, is shown. */
+  personName(name, key) { return this.#chat.personName(name, key); }
+
+  /** The user trusts the member on link `peer`, who waits to be let in. */
+  trust(peer) {
+    const who = this.#waiting.get(peer);
+    if (!who) return;
+    const { key, name } = who, shown = this.#shows?.(peer);
+    // Under another name than the room shows: let in for now, the name is not kept for them.
+    if (!this.#shows || (shown != null && this.#engine.sameName(shown, name))) this.#chat.trust(name, key);
+    this.#letIn(peer, who);
   }
+
+  /** The room lists someone new: who waited only for that is let in. */
+  relist() { for (const [peer, who] of [...this.#waiting]) if (who.trusted) this.#meet(peer, who); }
 
   /** Since when this device is in voice or watching (ms), or null: for the person's others. */
   setBusy(since) { this.#chat.setBusy(since ?? undefined); }
@@ -155,9 +171,35 @@ export class RoomChat extends EventTarget {
     this.dispatchEvent(new CustomEvent('piece', { detail: { peer, xfer, offset, body } }));
   }
 
+  /**
+   * Someone proved their key. Let in are those whose key is the one known for their name, and whose
+   * name is the one the room shows: else a server could show anyone as a friend. The others wait
+   * for `trust`; until then nothing of the chats goes to them or is taken from them.
+   */
+  #meet(peer, who) {
+    const shown = this.#shows?.(peer);
+    if (who.trusted && (!this.#shows || (shown != null && this.#engine.sameName(shown, who.name)))) return this.#letIn(peer, who);
+    this.#waiting.set(peer, who);
+    // Not listed yet: nothing to ask the user about.
+    if (!who.trusted || shown != null) this.#emit('peer', { peer, ...who, trusted: false });
+  }
+
+  #letIn(peer, { key, name }) {
+    this.#waiting.delete(peer);
+    this.#chat.admit(peer, key, name);
+    this.#emit('peer', { peer, key, name, trusted: true });
+  }
+
+  #emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })); }
+
   #tell({ type, ...detail }) {
     // Also who was seen with which key, not only the messages.
     this.#save ??= setTimeout(() => this.save(), SAVE_MS);
-    this.dispatchEvent(new CustomEvent(type, { detail }));
+    if (type === 'peer') {
+      const { peer, ...who } = detail;
+      return this.#meet(peer, who);
+    }
+    if (type === 'gone') this.#waiting.delete(detail.peer);
+    this.#emit(type, detail);
   }
 }

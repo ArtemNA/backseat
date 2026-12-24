@@ -42,7 +42,8 @@ class Place {
     this.room = new Room(saved.server, { room: saved.room, name: saved.name, title: saved.title });
     this.links = new Links(this.room, { iceServers: ICE, without });
     this.voice = new Voice(this.room, this.links);
-    this.chat = new RoomChat(engine, { profile, name: saved.name, room: saved.room, links: this.links, title: saved.title ?? saved.room, push, sender: sender(saved.server, this.room) });
+    this.chat = new RoomChat(engine, { profile, name: saved.name, room: saved.room, links: this.links, title: saved.title ?? saved.room, push, sender: sender(saved.server, this.room), shows: id => this.room.peers.get(id)?.name ?? null });
+    this.room.addEventListener('peer', () => this.chat.relist());
   }
 
   get label() { return this.saved.title || this.saved.room; }
@@ -147,7 +148,7 @@ export class Backseat extends EventTarget {
     chat.addEventListener('peer', e => {
       const { peer, key, name, trusted } = e.detail;
       place.known.set(peer, { key, name, trusted });
-      if (trusted && key !== this.me) this.#names[key] = name;
+      if (trusted && key !== this.me) this.#names[key] = chat.personName(name, key);
       this.#changed();
     });
     for (const [type, ids] of [['in-between', place.between], ['too-old', place.old]]) chat.addEventListener(type, e => { ids.add(e.detail.peer); this.#changed(); });
@@ -164,7 +165,7 @@ export class Backseat extends EventTarget {
     chat.addEventListener('message', e => {
       const { message } = e.detail;
       if (message.author !== this.me) {
-        this.#names[message.author] ??= message.name;
+        this.#names[message.author] ??= chat.personName(message.name, message.author);
         if (message.conv !== this.viewing || document.hidden) this.#count(message.conv, (this.unread[message.conv] ?? 0) + 1);
       }
       this.dispatchEvent(new CustomEvent('message', { detail: e.detail }));
@@ -212,8 +213,8 @@ export class Backseat extends EventTarget {
   /** The place where the person with `key` is now; null: nowhere. */
   where(key) { return this.places.find(p => [...p.known.values()].some(k => k.key === key && k.trusted)) ?? null; }
 
-  trust(place, { name, key }) {
-    place.chat.trust(name, key);
+  trust(place, { id }) {
+    place.chat.trust(id);
     this.#changed();
   }
 

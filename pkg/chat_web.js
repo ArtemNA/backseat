@@ -13,6 +13,27 @@ export class Chat {
         wasm.__wbg_chat_free(ptr, 0);
     }
     /**
+     * Lets the member on link `peer` in, who proved `key` as `name`: chat and files go both ways.
+     * @param {number} peer
+     * @param {string} key
+     * @param {string} name
+     */
+    admit(peer, key, name) {
+        const val3 = +peer;
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        wasm.chat_admit(this.__wbg_ptr, val3, ptr0, len0, ptr1, len1);
+    }
+    /**
      * Asks a file's owner for it from byte `offset`, at most `rate` bytes a second (0: any), but
      * for the devices in `without`: {peer, xfer} (JSON); none: no device of theirs is here.
      * @param {string} file
@@ -189,6 +210,36 @@ export class Chat {
      */
     open(peer) {
         wasm.chat_open(this.__wbg_ptr, peer);
+    }
+    /**
+     * The name of the person with `key`, who calls themselves `name`: with the start of the key
+     * when it is another's or ours.
+     * @param {string} name
+     * @param {string} key
+     * @returns {string}
+     */
+    personName(name, key) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            let ptr0, len0, ptr1, len1;
+            try {
+                ptr0 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len0 = WASM_VECTOR_LEN;
+                ptr1 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len1 = WASM_VECTOR_LEN;
+            } catch (e) {
+                if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+                if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+                throw e;
+            }
+            const ret = wasm.chat_personName(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+            deferred3_0 = ret[0];
+            deferred3_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
     }
     /**
      * A piece of a file as it goes on `peer`'s files channel; empty: it must not go.
@@ -708,6 +759,28 @@ export function readQr(luma, width) {
         wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
     }
     return v3;
+}
+
+/**
+ * Whether two names read the same (look-alike letters are one).
+ * @param {string} a
+ * @param {string} b
+ * @returns {boolean}
+ */
+export function sameName(a, b) {
+    let ptr0, len0, ptr1, len1;
+    try {
+        ptr0 = passStringToWasm0(a, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passStringToWasm0(b, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len1 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.sameName(ptr0, len0, ptr1, len1);
+    return ret !== 0;
 }
 
 /**
