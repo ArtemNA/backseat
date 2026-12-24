@@ -399,7 +399,9 @@ fn main() {
             let indirect: Vec<String> = indirect.iter().map(|x| x.to_string()).collect();
             let peers: Vec<String> = s.peers().iter().filter(|p| p.id != s.id).map(|p| format!("{}={}", p.id, p.name)).collect();
             let relayed: Vec<String> = chat.states().iter().filter(|(id, _)| chat.relay_limits(*id).is_some()).map(|(id, _)| id.to_string()).collect();
-            println!("chat: t {} links [{}] got [{}] away [{}] peers [{}] direct [{}] relay [{}] data out {} KB in {} KB", el.as_secs(), states.join(" "), counts.join(" "), away.join(" "), peers.join(" "), indirect.join(" "), relayed.join(" "), data_out / 1024, data_in.load(std::sync::atomic::Ordering::Relaxed) / 1024);
+            let mut ways: Vec<String> = chat.stream_ways().iter().map(|(id, ok)| format!("{id}:{}", if *ok { "yes" } else { "no" })).collect();
+            ways.sort();
+            println!("chat: t {} links [{}] got [{}] away [{}] peers [{}] direct [{}] relay [{}] data out {} KB in {} KB streams [{}]", el.as_secs(), states.join(" "), counts.join(" "), away.join(" "), peers.join(" "), indirect.join(" "), relayed.join(" "), data_out / 1024, data_in.load(std::sync::atomic::Ordering::Relaxed) / 1024, ways.join(" "));
         }
     }
     if let Some(e) = &engine {

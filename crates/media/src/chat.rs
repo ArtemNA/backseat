@@ -14,6 +14,7 @@
 //! Over a relay when nothing direct works, and back from it: `relay`.
 
 mod relay;
+pub use relay::nobody_to_stream;
 
 use crate::config::IceConfig;
 use crate::punch::{Pinned, Punched, Puncher};

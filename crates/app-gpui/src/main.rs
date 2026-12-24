@@ -1419,7 +1419,7 @@ fn link_look(link: &str) -> Option<(&'static str, u32, &'static str)> {
         "punching" => ("icons/zap.svg", color::punching(), "voice.link_punching"),
         "connecting" => ("icons/loader-circle.svg", color::muted(), "voice.link_connecting"),
         "punched" => ("icons/link-2.svg", color::quiet(), "voice.link_punched"),
-        "relayed" => ("icons/link.svg", color::quiet(), "voice.link_relayed"),
+        "relayed" => ("icons/server.svg", color::quiet(), "voice.link_relayed"),
         _ => return None,
     })
 }

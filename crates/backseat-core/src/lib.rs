@@ -14,6 +14,9 @@ pub mod file_rights;
 pub mod player;
 mod preview;
 pub use media::session::{OLD_VERSION, RELAY_NO_STREAM};
+
+/// `go_live`'s refusal: everyone connected here is over a relay that takes no streams.
+pub const NOBODY_TO_STREAM: &str = "nobody here has a direct connection with you, and the relay server takes no streams";
 pub use preview::{is_youtube, link_host};
 pub mod sampler;
 pub mod update;
@@ -411,6 +414,19 @@ pub struct PeerView {
     pub outdated: Option<bool>,
     /// No connection with them: nothing direct works, and the relay's traffic is used up.
     pub relay_missed: bool,
+    /// Whether our stream can reach them (and theirs us): not over a relay that takes none.
+    /// None: no connection with them (yet).
+    pub streams: Option<bool>,
+}
+
+/// Whether a stream started now would reach nobody (`go_live` refuses it).
+pub fn nobody_to_stream(peers: &[PeerView]) -> bool {
+    media::chat::nobody_to_stream(peers.iter().filter(|p| !p.me).map(|p| p.streams))
+}
+
+/// Who here would not see our stream: connected over a relay that takes none.
+pub fn wont_see(peers: &[PeerView]) -> Vec<&str> {
+    peers.iter().filter(|p| !p.me && p.streams == Some(false)).map(|p| p.name.as_str()).collect()
 }
 
 /// The game we play now (`games::main_game`), for the bar above our name.
@@ -1367,12 +1383,13 @@ fn snapshot_with(app: &App, take: bool) -> Snapshot {
     let games = s.game_peers();
     let idle = s.idle_peers();
     let relay_missed = s.chat().map(|c| c.relay_missed()).unwrap_or_default();
+    let ways = s.chat().map(|c| c.stream_ways()).unwrap_or_default();
     let outdated: std::collections::HashMap<u64, bool> = s.chat().map(|c| c.outdated().into_iter().map(|(id, age)| (id, age == media::chat::Age::Old)).collect()).unwrap_or_default();
     let mine = game.as_ref().filter(|g| g.shared).map(|g| g.name.clone());
     let peers = s
         .peers()
         .into_iter()
-        .map(|p| PeerView { me: p.id == s.id, watching: watching.contains(&p.id), away: away.contains(&p.id), direct: in_direct.contains(&p.id), game: if p.id == s.id { mine.clone() } else { games.get(&p.id).cloned() }, idle: if p.id == s.id { my_idle } else { idle.get(&p.id).map(|d| d.as_secs()) }, outdated: outdated.get(&p.id).copied(), relay_missed: relay_missed.contains(&p.id), id: p.id, name: p.name, streaming: p.streaming })
+        .map(|p| PeerView { me: p.id == s.id, watching: watching.contains(&p.id), away: away.contains(&p.id), direct: in_direct.contains(&p.id), game: if p.id == s.id { mine.clone() } else { games.get(&p.id).cloned() }, idle: if p.id == s.id { my_idle } else { idle.get(&p.id).map(|d| d.as_secs()) }, outdated: outdated.get(&p.id).copied(), relay_missed: relay_missed.contains(&p.id), streams: ways.get(&p.id).copied(), id: p.id, name: p.name, streaming: p.streaming })
         .collect();
     Snapshot {
         connected: true,
@@ -2838,6 +2855,10 @@ pub fn go_live(app: &Arc<App>, req: GoLive) -> Result<(), String> {
     // An End asked just before (`in_order`) is done first.
     settle()?;
     let s = app.session.lock().unwrap().clone().ok_or("not in a room")?;
+    let ways = s.chat().map(|c| c.stream_ways()).unwrap_or_default();
+    if media::chat::nobody_to_stream(ways.into_values().map(Some)) {
+        return Err(NOBODY_TO_STREAM.into());
+    }
     quiet_background(app);
     let cfg = live_config(&req)?;
     eprintln!("live: {}x{}@{} {} kbit/s {} audio {}", cfg.mode.width, cfg.mode.height, cfg.mode.fps, cfg.kbit, cfg.codec.short(), if !cfg.audio { "none" } else if cfg.audio_pid.is_some() { "app" } else { "system" });

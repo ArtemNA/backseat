@@ -8,7 +8,7 @@ use crate::i18n::{t, tf, tu};
 use crate::{avatar, color, icon_button, row, set_setting, settings, voice_avatar, voice_link, Room, Shell};
 use backseat_core::{self as core, chats, PeerView};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -218,6 +218,12 @@ fn live_row(id: SharedString, who: &str, title: String, game: Option<String>, on
                 )
                 .children(game.map(|g| div().truncate().text_xs().text_color(rgb(color::muted())).child(g))),
         )
+}
+
+/// In place of "Watch" on a stream that cannot reach us: over the relay, which takes none. A click
+/// on its row says the same.
+fn no_stream_mark(id: u64) -> Stateful<Div> {
+    div().id(SharedString::from(format!("no-stream-{id}"))).flex_none().text_color(rgb(color::muted())).tooltip(crate::tip::tip(t("relay.no_stream"))).child(Icon::default().path("icons/server.svg").small())
 }
 
 impl Shell {
@@ -505,9 +511,11 @@ impl Shell {
                                 let id = p.id;
                                 live_row(SharedString::from(format!("ch-live-{id}")), &p.name, p.name.clone(), p.game.clone(), false)
                                     .child(if p.watching {
-                                        div().flex_none().text_xs().text_color(rgb(color::muted())).child(t("lay.watching"))
+                                        div().flex_none().text_xs().text_color(rgb(color::muted())).child(t("lay.watching")).into_any_element()
+                                    } else if p.streams == Some(false) {
+                                        no_stream_mark(id).into_any_element()
                                     } else {
-                                        div().flex_none().h(px(26.)).px_2p5().flex().items_center().rounded_md().bg(rgb(color::accent())).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::on_accent())).child(t("card.watch"))
+                                        div().flex_none().h(px(26.)).px_2p5().flex().items_center().rounded_md().bg(rgb(color::accent())).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::on_accent())).child(t("card.watch")).into_any_element()
                                     })
                                     .on_click(cx.listener(move |s, _, _, cx| {
                                         s.layout.studio = false;
@@ -593,7 +601,11 @@ impl Shell {
         }
         let block = div().flex_none().px_3().py(px(10.)).bg(rgb(color::bar()));
         if !live {
-            return Some(block.child(Button::new("go-live").cursor_pointer().primary().w_full().icon(Icon::default().path("icons/screen-share.svg")).label(t("room.go_live")).on_click(cx.listener(|s, _, w, cx| s.open_golive(false, w, cx)))));
+            // Everyone here is on a relay that takes no streams: why, at once, instead of a start
+            // nobody could watch. Works again by itself with the first direct connection.
+            let nobody = core::nobody_to_stream(&self.snap.peers);
+            let start = Button::new("go-live").cursor_pointer().primary().w_full().disabled(nobody).icon(Icon::default().path("icons/screen-share.svg")).label(t("room.go_live")).on_click(cx.listener(|s, _, w, cx| s.open_golive(false, w, cx)));
+            return Some(block.child(start).when(nobody, |d| d.child(div().pt_1p5().text_xs().text_color(rgb(color::muted())).child(t("relay.nobody_to_stream")))));
         }
         let head = self.snap.live.as_ref().map(|l| {
             let tip = crate::room::live_for(l.since_secs);
@@ -1136,7 +1148,7 @@ impl Shell {
                     .hover(|s| s.bg(rgb(color::hover())))
                     .child(div().size_2().rounded_full().bg(rgb(color::live())))
                     .child(div().text_color(rgb(color::text())).child(p.name.clone()))
-                    .child(div().text_color(rgb(color::accent())).child(t("card.watch")))
+                    .child(if p.streams == Some(false) { no_stream_mark(id).into_any_element() } else { div().text_color(rgb(color::accent())).child(t("card.watch")).into_any_element() })
                     .on_click(cx.listener(move |s, _, _, cx| s.watch_stream(id, cx)))
             }))
         })

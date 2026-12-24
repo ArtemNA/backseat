@@ -348,6 +348,8 @@ The whole system's sound leaves out the programs listed in the settings (Discord
 default). Already live: `409`; use `/live/update` (or, for a stream in a background room,
 stop it first).
 
+Nobody in the room connected directly, and the relay server takes no streams: `409`.
+
 The simplest call streams the primary monitor with the usual settings:
 
 ```
