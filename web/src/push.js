@@ -59,6 +59,14 @@ export async function subscription(worker) {
   return globalThis.Notification?.permission === 'granted' ? subscribe(worker, mine).catch(() => null) : null;
 }
 
+/**
+ * Whether the installed app asks by itself, when it opens, to turn notifications on. `was`: the
+ * subscription kept from before (null: turned off by the person, undefined: never on); `asked`: the
+ * person has answered. Once only; but one the phone has forgotten (its permission too) was wanted.
+ */
+export const toAsk = ({ able, permission, was, asked }) => able && permission !== 'denied'
+  && (was ? permission === 'default' : was === undefined && !asked);
+
 export async function unsubscribe(worker) {
   await (await worker.pushManager?.getSubscription())?.unsubscribe();
   await kept.set({ push: null });

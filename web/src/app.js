@@ -3,6 +3,7 @@
 // list stays beside the room, and a watched stream beside the room's chat (app.css).
 
 import { face, h, icon, iconButton, initials, linked, part } from './dom.js';
+import { persons } from './backseat.js';
 import { awaySince, Still } from './idle.js';
 import { isIos } from './install.js';
 import { inviteLink, newCode, readInvite } from './invite.js';
@@ -10,7 +11,7 @@ import { BUILD, VERSION } from './build.js';
 import * as kept from './kept.js';
 import { writeProfile } from './profile.js';
 import { clipType, isAuto, isPicture, mayCome, pictureType, small } from './picture.js';
-import { ALL, subscribe, subscription, unsubscribe } from './push.js';
+import { ALL, subscribe, subscription, toAsk, unsubscribe } from './push.js';
 import { Loudness } from './loudness.js';
 import { StreamLog } from './streamlog.js';
 import { STRINGS } from './strings.js';
@@ -92,9 +93,9 @@ export function wanted({ quality, mobile, overServer }, onMobile, small = null) 
 
 /**
  * Shows `app` (a `Backseat`) in `root`. `updates`: the `Update`, or null. `engine`: the loaded pkg/chat_web.js; `settings`: as
- * `DEFAULTS`; `lang`; `signIn()`: leaves the app for the camera.
+ * `DEFAULTS`; `lang`; `signIn()`: leaves the app for the camera; `installed`: opened from the Home Screen.
  */
-export function showApp(root, app, { engine, settings, lang, updates, signIn, signal }) {
+export function showApp(root, app, { engine, settings, lang, updates, signIn, signal, installed = false }) {
   const text = STRINGS[lang].ui;
   const clock = new Intl.DateTimeFormat(lang, { hour: '2-digit', minute: '2-digit' });
   const day = new Intl.DateTimeFormat(lang, { weekday: 'short', day: 'numeric', month: 'long' });
@@ -1004,9 +1005,9 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     // Who wrote here, by the keys in the history: a room's member with no link yet has shown no key, and
     // the same name is no proof of being the same person.
     const wrote = [...new Set(app.history(place.conv, { limit: 500 }).map(m => m.author))].filter(key => key !== app.me);
-    const people = part('div', { class: 'scroll' }, () => app.members(place), members => [
+    const people = part('div', { class: 'scroll' }, () => persons(app.members(place)), members => [
       h('div', { class: 'member' }, h('div', { class: 'line' }, face(app.myName, app.me, 44), h('div', { class: 'titles' }, h('strong', {}, app.myName), h('div', { class: 'sub' }, text.thisIsYou)))),
-      ...members.map(m => h('div', { class: 'member' }, h('div', { class: 'line' }, h('span', { class: `who${m.away !== null ? ' away' : ''}` }, face(m.name, m.key, 44)), h('div', { class: 'titles' }, h('strong', {}, m.name), h('div', { class: 'sub' }, m.streaming ? text.live(m.name) : m.speaking ? text.speaking : m.away !== null ? text.away(m.away) : m.key || m.old ? text.online : text.connecting, m.relayed && overServer())),
+      ...members.map(m => h('div', { class: 'member' }, h('div', { class: 'line' }, h('span', { class: `who${m.away !== null ? ' away' : ''}` }, face(m.name, m.key, 44)), h('div', { class: 'titles' }, h('strong', {}, m.name), h('div', { class: 'sub' }, m.streaming ? text.live(m.name) : m.speaking ? text.speaking : m.away !== null ? text.away(m.away) : m.trusted !== null || m.old ? text.online : text.connecting, m.relayed && overServer())),
         m.key && m.trusted && m.key !== app.me && iconButton('chat', text.write(m.name), () => goPrivate(app.privateWith(m.key)))), warned(m, place))),
       members.some(m => m.relayed) && h('p', { class: 'quiet' }, text.relayed),
       !members.length && h('p', { class: 'quiet' }, text.nobody),
@@ -1077,6 +1078,22 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     try { push = await subscribe(await worker()); } catch (error) { return toast(error.message === 'refused' ? text.refusedPush : text.noPush); }
     app.setPush(push);
     update();
+  };
+  /** The installed app's own question about notifications: the phone's comes only after a tap, and in the settings few find it. */
+  const offerPush = async on => {
+    if (push || signal?.aborted) return;
+    const [was, asked] = await Promise.all(['push', 'askedPush'].map(kept.get));
+    if (!toAsk({ able: Boolean(globalThis.Notification && on.pushManager), permission: globalThis.Notification?.permission, was, asked })) return;
+    let turning = null;
+    const box = h('dialog', { class: 'offer', 'aria-label': text.offer.title, onclose: async () => {
+      box.remove();
+      await turning;
+      // Answered, also by "back": from now on it is in the settings.
+      await kept.set({ askedPush: true, ...!push && was ? { push: null } : {} }).catch(() => {});
+    } }, icon('bell', 40), h('h2', {}, text.offer.title), h('p', {}, text.offer.what), h('p', { class: 'quiet' }, text.offer.more),
+    h('button', { type: 'button', class: 'main', onclick: () => { turning = turnOn(); box.close(); } }, text.offer.yes), h('button', { type: 'button', class: 'plain', onclick: () => box.close() }, text.offer.no));
+    root.append(box);
+    box.showModal();
   };
   const turnOff = async () => {
     await unsubscribe(await worker()).catch(() => {});
@@ -1262,10 +1279,12 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   for (const type of ['resize', 'scroll']) globalThis.visualViewport?.addEventListener(type, fitScreen);
   if (globalThis.visualViewport) fitScreen();
 
-  navigator.serviceWorker?.ready.then(subscription).then(mine => {
+  navigator.serviceWorker?.ready.then(async on => {
+    const mine = await subscription(on);
     push = mine;
     if (mine) app.setPush(mine);
     update();
+    if (installed) await offerPush(on);
   }).catch(() => {});
   open();
   front();

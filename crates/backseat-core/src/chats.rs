@@ -316,6 +316,7 @@ fn start(s: &Arc<Session>, name: &str, slow: std::time::Duration) -> bool {
     std::thread::sleep(slow);
     // The old engine (a room joined again) is dropped after the lock: closing its store
     // and readers is not done while the UI waits on the chat state.
+    let signer = Arc::downgrade(&engine);
     let old = {
         let mut st = state().lock().unwrap();
         // Left while this ran (a start tried again): the room may be joined anew already, and its
@@ -332,6 +333,12 @@ fn start(s: &Arc<Session>, name: &str, slow: std::time::Duration) -> bool {
         st.rooms.insert(room, RoomChat { session: Arc::downgrade(s), engine })
     };
     drop(old);
+    // Who we are, told through the server before any link: our two devices are one row at once
+    // (`devices::keys`). In the devices' own room, and on a direct connection, nobody needs it.
+    if !s.direct && !crate::devices::is_ours(&s.room) {
+        let me = s.id;
+        s.sign_members(move |to| signer.upgrade().map(|e| e.sign_member(me, to)));
+    }
     start_ticker();
     GEN.fetch_add(1, Ordering::SeqCst);
     true
@@ -394,6 +401,19 @@ pub(crate) fn devices_room() -> Option<String> {
 /// The members of `room` who proved who they are, each one's key.
 pub(crate) fn keys_in(room: &str) -> HashMap<u64, String> {
     engine(room).map(|(e, _)| e.proven().into_iter().map(|(id, k, _)| (id, k)).collect()).unwrap_or_default()
+}
+
+/// The members of `room` held for the user (`trust_held`): their link says more of them than
+/// what they signed.
+pub(crate) fn held_in(room: &str) -> Vec<u64> {
+    state().lock().unwrap().held.iter().filter(|h| h.room == room).map(|h| h.peer).collect()
+}
+
+/// Whose each signature (id, name, signature) to us as `me` is (`Engine::signed_member`); None
+/// while the room has no chat yet.
+pub(crate) fn signed_in(room: &str, me: u64, said: Vec<crate::devices::Signed>) -> Option<Vec<(crate::devices::Signed, Option<String>)>> {
+    let (e, _) = engine(room)?;
+    Some(said.into_iter().map(|s| (s.clone(), e.signed_member(s.id, me, &s.name, &s.sig))).collect())
 }
 
 /// Prunes and resyncs every engine now and then.

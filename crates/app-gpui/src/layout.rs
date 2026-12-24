@@ -417,7 +417,9 @@ impl Shell {
         if std::env::var_os("STREAMER_DEBUG_WRITE_NOOP").is_some() {
             return;
         }
-        let key = chats::chat_peers(&self.snap.room).into_iter().find(|(id, _, _)| *id == peer).map(|(_, k, _)| k);
+        let key = chats::chat_peers(&self.snap.room).into_iter().find(|(id, _, _)| *id == peer).map(|(_, k, _)| k)
+            // Shown by the device we have no link with yet: the person is known all the same.
+            .or_else(|| core::devices::person(&self.snap.room, peer));
         if let Some(dm) = key.and_then(|k| chats::chat_dm(&k)) {
             self.open_conv(Some(dm), window, cx);
         }

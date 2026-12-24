@@ -357,6 +357,19 @@ impl Chat {
         self.engine.person_name(name, key)
     }
 
+    /// Our signature that we are the member `id` of this room, for the member `to`.
+    #[wasm_bindgen(js_name = signMember)]
+    pub fn sign_member(&self, id: f64, to: f64) -> String {
+        self.engine.sign_member(id as u64, to as u64)
+    }
+
+    /// Whose such a signature is (`chat::Engine::signed_member`), from the member `id` shown as
+    /// `name`, for us as `to`; none: nobody's we know. For what is shown only.
+    #[wasm_bindgen(js_name = signedMember)]
+    pub fn signed_member(&self, id: f64, to: f64, name: &str, sig: &str) -> Option<String> {
+        self.engine.signed_member(id as u64, to as u64, name, sig)
+    }
+
     /// The user trusts `key` for `name` in this room.
     pub fn trust(&self, name: &str, key: &str) {
         self.engine.trust(name, key);

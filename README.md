@@ -200,8 +200,9 @@ can open (*Use a profile file*). That file holds your secret key: delete it afte
 each other what one of them missed when both are online. Voice and watching are on one at a
 time: the one that started last has it, and the other leaves by itself. You are asked first.
 
-**Notifications** (turn them on in the phone's *Settings*) come while the app is closed: private
-messages and messages in rooms, and if you turn them on there, a stream that started and someone
+**Notifications** come while the app is closed: the installed app asks about them once, when you
+have signed in, and they can be turned on and off in its *Settings*. Private messages and messages
+in rooms, and if you turn them on there, a stream that started and someone
 first in voice. Each is encrypted for
 your phone, and sent by the app of the member who wrote or started it.
 
