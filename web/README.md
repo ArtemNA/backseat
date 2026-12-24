@@ -10,6 +10,14 @@ What is here:
   `icons/page.svg`, a code with the page's address; on a Mac or Linux a link that opens it as is.
 - `src/signin.js`: this phone gets the profile of a PC with Backseat by the code that "Add a phone"
   shows there (`crates/chat/src/handover.rs`).
+- `src/app.js`, `src/dom.js`, `rooms.css`: the screens: rooms and private chats, a room's chat with
+  the stream over it, voice, members, search, settings. One at a time on a phone, side by side on a
+  tablet.
+- `src/backseat.js`: what they show and do, with no screen in it: every saved room, the chats, what is
+  not read, voice in one room, one watched stream, and giving way to the person's other device.
+- `src/voice.js`, `src/watch.js`: who is in voice, and watching a stream (another format when the one
+  that comes does not show).
+- `src/invite.js`: invites, as the app reads and makes them.
 - `src/room.js`: a place in a room on the signaling server, taken back after a break.
 - `src/links.js`: the one connection with each member, as `crates/media` makes it.
 - `src/sdp.js`: what has to be rewritten between a browser's SDP and the app's.
@@ -17,14 +25,15 @@ What is here:
   in WebAssembly, its history kept by the browser (`src/kept.js`).
 - `src/push.js`, `src/pushed.js`, `sw.js`: notifications while the app is closed. A member's app or
   page encrypts each for the phone (`crates/chat/src/push.rs`); a page's go through the signaling
-  server (`POST /push`), as push services take none from a page. No screen turns them on yet.
+  server (`POST /push`), as push services take none from a page.
 - `src/profile.js`: the app's profile file, in and out.
 - `src/qr.js`: a QR code through the camera.
 - `check.html`: tries a phone's microphone behind a locked screen, its camera, a room and
   notifications (`check-sw.js`); gives a report to copy. Not a part of the app.
 - `sw.js`, `manifest.webmanifest`, `icons`: what a browser needs to install it.
 
-What is not: the rooms' screens, files in the chat, voice and stream controls.
+What is not: files in the chat (their names show), the volume of a person or a stream (only on and off:
+an iPhone lets no page set it), streaming.
 
 No packages from npm; the chat's engine is built with `./build.sh` (what it needs is said there).
 Tests, with Node 22 or newer (the engine's are left out when it is not built):

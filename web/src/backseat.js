@@ -1,0 +1,381 @@
+// The rooms, the private chats and what this phone does in them, with no screens in it. Every
+// saved room is connected while the page is open, as in the app; voice is in one of them.
+
+import { RoomChat } from './chat.js';
+import * as kept from './kept.js';
+import { Links } from './links.js';
+import { sender } from './push.js';
+import { Room } from './room.js';
+import { devicesRoom } from './signin.js';
+import { Voice } from './voice.js';
+import { Watch } from './watch.js';
+
+const ICE = [{ urls: 'stun:stun.l.google.com:19302' }];
+/** The name in the devices' own room, as the app's: who it is, only the key says. */
+const DEVICE = 'device';
+const KEY_SHOWN = 8;
+
+/**
+ * Whether we leave, when another device of ours says since when it is in voice or watching: it
+ * started just now, or both did while they had no link and it was later. (The app's `yields`.)
+ */
+export const yields = (ours, theirs, now) => ours !== null && theirs != null && (now || theirs > ours);
+
+/** The keys of a private chat's two people; null for a room's. */
+export const privateKeys = conv => conv.match(/^dm:([0-9a-f]{64}):([0-9a-f]{64})$/)?.slice(1) ?? null;
+
+/** One saved room: its place on the server, links, chat and voice. */
+class Place {
+  /** 'joining', 'in', 'lost' (tried again) or 'refused' (`why`: the server's words). */
+  state = 'joining';
+  why = null;
+  /** Members whose key is proven: id to {key, name, trusted}. */
+  known = new Map();
+  /** Ids of members someone is in between with, and of those with a Backseat too old for us. */
+  between = new Set();
+  old = new Set();
+
+  constructor(saved, { engine, profile, push, without }) {
+    this.saved = saved;
+    this.room = new Room(saved.server, { room: saved.room, name: saved.name, title: saved.title });
+    this.links = new Links(this.room, { iceServers: ICE, without });
+    this.voice = new Voice(this.room, this.links);
+    this.chat = new RoomChat(engine, { profile, name: saved.name, room: saved.room, links: this.links, title: saved.title ?? saved.room, push, sender: sender(saved.server, this.room) });
+  }
+
+  get label() { return this.saved.title || this.saved.room; }
+  get conv() { return this.chat.room; }
+
+  async stop() {
+    this.links.stop();
+    this.room.leave();
+    await this.chat.stop();
+  }
+}
+
+/** Events: `change` (anything shown), `message` {message, live}, `moved` (voice or watching went on on another device), `not-kept`. */
+export class Backseat extends EventTarget {
+  #engine; #profile; #push; #without; #names; #meetings = new Map(); #devices; #busy = null; #sound = true; #mic = true; #track = null;
+
+  places = [];
+  /** The room we are in voice in, and the stream we watch: {place, watch}; null: none. */
+  speaking = null;
+  watching = null;
+  /** Chat to the number of messages not seen. */
+  unread;
+  /** The chat in front of the person; null: none. */
+  viewing = null;
+
+  /** What `start` read from the browser. */
+  constructor({ engine, profile, saved, push, without, names, unread }) {
+    super();
+    [this.#engine, this.#profile, this.#push, this.#without, this.#names] = [engine, profile, push, without, names];
+    this.unread = unread;
+    saved.forEach(room => this.#open(room));
+  }
+
+  static async start(engine, push) {
+    const [profile, saved = [], history, without = [], names = {}, unread = {}] = await Promise.all(['profile', 'saved', 'history', 'without', 'people', 'unread'].map(kept.get));
+    if (history) engine.load(history);
+    const app = new Backseat({ engine, profile, saved: saved.filter(r => /^wss?:\/\//.test(r.server) && URL.canParse(r.server)), push, without, names: { ...names }, unread: { ...unread } });
+    app.#devices = await devicesRoom(profile);
+    app.#meet();
+    return app;
+  }
+
+  get me() { return this.#profile.public; }
+  get myName() { return this.places[0]?.saved.name ?? ''; }
+
+  // ---- Rooms
+
+  /** Adds a room (or finds it) and joins it; its place. */
+  async add({ server, room, title = null, name }) {
+    const there = this.places.find(p => p.saved.room === room && p.saved.server === server);
+    if (there) return there;
+    const place = this.#open({ server, room, name, ...title ? { title } : {} });
+    await this.#keepRooms();
+    this.#meet();
+    return place;
+  }
+
+  async remove(place) {
+    if (this.speaking === place) this.leaveVoice();
+    if (this.watching?.place === place) this.unwatch();
+    this.places = this.places.filter(p => p !== place);
+    await this.#keepRooms();
+    await place.stop();
+    this.#meet();
+    this.#changed();
+  }
+
+  #keepRooms() { return this.#keep(kept.set({ saved: this.places.map(p => p.saved) })); }
+
+  #open(saved) {
+    const place = new Place(saved, { engine: this.#engine, profile: this.#profile, push: this.#push, without: this.#without });
+    const { room, links, chat, voice } = place;
+    this.places.push(place);
+    this.#hear(place);
+    room.addEventListener('welcome', ({ detail: { title } }) => {
+      [place.state, place.why] = ['in', null];
+      // The one who made the room named it.
+      if (title && !saved.title) {
+        saved.title = title;
+        this.#keepRooms();
+      }
+      this.#changed();
+    });
+    room.addEventListener('down', () => {
+      if (place.state !== 'refused') place.state = 'lost';
+      this.#changed();
+    });
+    room.addEventListener('error', e => {
+      if (place.state === 'in') return;
+      [place.state, place.why] = ['refused', e.detail];
+      this.#changed();
+    });
+    for (const type of ['peer', 'left']) room.addEventListener(type, () => this.#changed());
+    links.addEventListener('track', () => this.#changed());
+    voice.addEventListener('change', () => this.#changed());
+    chat.addEventListener('peer', e => {
+      const { peer, key, name, trusted } = e.detail;
+      place.known.set(peer, { key, name, trusted });
+      if (trusted && key !== this.me) this.#names[key] = name;
+      this.#changed();
+    });
+    for (const [type, ids] of [['in-between', place.between], ['too-old', place.old]]) chat.addEventListener(type, e => { ids.add(e.detail.peer); this.#changed(); });
+    chat.addEventListener('gone', e => {
+      for (const ids of [place.known, place.between, place.old]) ids.delete(e.detail.peer);
+      this.#changed();
+    });
+    return place;
+  }
+
+  /** What any chat says, a room's or our devices'. */
+  #hear({ chat }) {
+    chat.addEventListener('message', e => {
+      const { message } = e.detail;
+      if (message.author !== this.me) {
+        this.#names[message.author] ??= message.name;
+        if (message.conv !== this.viewing || document.hidden) this.#count(message.conv, (this.unread[message.conv] ?? 0) + 1);
+      }
+      this.dispatchEvent(new CustomEvent('message', { detail: e.detail }));
+      this.#changed();
+    });
+    chat.addEventListener('delivered', () => this.#changed());
+    chat.addEventListener('key-changed', () => this.#changed());
+    chat.addEventListener('busy', e => {
+      if (!yields(this.#busy, e.detail.since, e.detail.now)) return;
+      this.leaveVoice();
+      this.unwatch();
+      this.dispatchEvent(new Event('moved'));
+    });
+    chat.addEventListener('not-kept', e => this.dispatchEvent(new CustomEvent('not-kept', { detail: e.detail })));
+    chat.setBusy(this.#busy);
+  }
+
+  /** Our devices meet in a room of their own on each server, whichever rooms each is in. */
+  #meet() {
+    const servers = new Set(this.places.map(p => p.saved.server));
+    for (const [server, place] of this.#meetings) if (!servers.has(server)) { this.#meetings.delete(server); place.stop(); }
+    for (const server of servers) {
+      if (this.#meetings.has(server) || !this.#devices) continue;
+      const place = new Place({ server, room: this.#devices, name: DEVICE }, { engine: this.#engine, profile: this.#profile, push: null, without: [] });
+      this.#meetings.set(server, place);
+      this.#hear(place);
+      // A server that opens only its owner's rooms.
+      place.room.addEventListener('error', () => { if (!place.room.id) place.room.leave(); });
+    }
+  }
+
+  // ---- People
+
+  /** How a person is called: as they were known last, else the start of their key. */
+  name(key) { return key === this.me ? this.myName : this.#names[key] ?? key.slice(0, KEY_SHOWN); }
+
+  /** Everyone else in a room, one for each: {id, key, name, trusted, streaming, speaking, between, old}. Our own other devices only when they do something. */
+  members(place) {
+    return [...place.room.peers.values()].map(p => {
+      const known = place.known.get(p.id);
+      return { id: p.id, key: known?.key ?? null, name: p.name, trusted: known?.trusted ?? null, streaming: p.streaming, speaking: place.voice.members.has(p.id), between: place.between.has(p.id), old: place.old.has(p.id) };
+    }).filter(m => m.key !== this.me || m.streaming || m.speaking);
+  }
+
+  /** The place where the person with `key` is now; null: nowhere. */
+  where(key) { return this.places.find(p => [...p.known.values()].some(k => k.key === key && k.trusted)) ?? null; }
+
+  trust(place, { name, key }) {
+    place.chat.trust(name, key);
+    this.#changed();
+  }
+
+  // ---- Chats
+
+  /** The private chat with the person who has `key`. */
+  privateWith(key) { return this.places[0].chat.privateWith(key); }
+
+  /** The other one in a private chat; null for a room's. */
+  other(conv) { return privateKeys(conv)?.find(key => key !== this.me) ?? null; }
+
+  /** The private chats, newest first: {conv, key, name, last, unread, online}. */
+  privates() {
+    const convs = this.places[0]?.chat.chats().filter(c => privateKeys(c)) ?? [];
+    return convs.map(conv => {
+      const key = this.other(conv) ?? this.me;
+      return { conv, key, name: this.name(key), last: this.history(conv, { limit: 1 })[0] ?? null, unread: this.unread[conv] ?? 0, online: this.where(key) !== null };
+    });
+  }
+
+  /** Any room's engine reads every chat: there is one store. */
+  history(conv, how) { return this.places[0]?.chat.history(conv, how) ?? []; }
+  search(text) { return this.places[0]?.chat.search(text) ?? []; }
+  delivered(id) { return this.places[0]?.chat.delivered(id) ?? 0; }
+
+  /** Sends a message; throws as `RoomChat.send`. */
+  send(conv, text, replyTo) {
+    const place = this.places.find(p => p.conv === conv);
+    if (place) place.chat.send(conv, text, replyTo);
+    else {
+      const [here, rest] = [this.where(this.other(conv)), []];
+      for (const p of this.places) if (p !== here) rest.push(p);
+      this.#through(here ? [here, ...rest] : rest, p => p.chat.send(conv, text, replyTo));
+    }
+    for (const p of this.#meetings.values()) p.chat.tellDevices(conv);
+    this.#changed();
+  }
+
+  /** The first place where someone can take it. */
+  #through(places, send) {
+    let why = new Error('nobody');
+    for (const place of places) {
+      try { return send(place); } catch (error) {
+        if (error.message !== 'nobody') throw error;
+        why = error;
+      }
+    }
+    throw why;
+  }
+
+  /** The person has this chat in front of them now; null: none. */
+  view(conv) {
+    this.viewing = conv;
+    if (conv && this.unread[conv] && !document.hidden) this.#count(conv, 0);
+  }
+
+  #count(conv, n) {
+    if (n) this.unread[conv] = n;
+    else delete this.unread[conv];
+    this.#keep(kept.set({ unread: { ...this.unread } }));
+    this.#changed();
+  }
+
+  // ---- Voice
+
+  /** Whether the microphone and the sound are on. */
+  get mic() { return this.#mic && this.#sound; }
+  get sound() { return this.#sound; }
+
+  joinVoice(place, track) {
+    if (this.speaking !== place) this.leaveVoice();
+    this.#track = track;
+    if (!place.voice.members.size) place.chat.firstInVoice();
+    this.speaking = place;
+    place.voice.setState(this.mic, this.sound);
+    place.voice.join(track);
+    this.#state();
+  }
+
+  /** Another microphone's track. */
+  setTrack(track) {
+    this.#track = track;
+    this.speaking?.voice.setMic(track);
+    this.#state();
+  }
+
+  leaveVoice() {
+    const place = this.speaking;
+    if (!place) return;
+    this.speaking = null;
+    place.voice.leave();
+    this.#track?.stop();
+    this.#track = null;
+    this.#state();
+  }
+
+  setMic(on) {
+    // With the sound off the microphone is too: turned on, both are.
+    if (on) this.#sound = true;
+    this.#mic = on;
+    this.#state();
+  }
+
+  setSound(on) {
+    this.#sound = on;
+    this.#state();
+  }
+
+  #state() {
+    if (this.#track) this.#track.enabled = this.mic;
+    this.speaking?.voice.setState(this.mic, this.sound);
+    this.#tellBusy();
+    this.#changed();
+  }
+
+  // ---- Watching
+
+  watch(place, streamer, quality) {
+    this.unwatch();
+    const watch = new Watch(place.room, place.links, streamer, quality);
+    this.watching = { place, watch };
+    watch.addEventListener('end', () => { if (this.watching?.watch === watch) this.unwatch(); });
+    watch.addEventListener('look', () => this.#changed());
+    watch.addEventListener('refused', e => {
+      this.#without = [...new Set([...this.#without, ...e.detail.names])];
+      this.#keep(kept.set({ without: this.#without }));
+    });
+    this.#tellBusy();
+    this.#changed();
+  }
+
+  unwatch() {
+    const watched = this.watching;
+    if (!watched) return;
+    this.watching = null;
+    watched.watch.stop();
+    this.#tellBusy();
+    this.#changed();
+  }
+
+  #tellBusy() {
+    const now = this.speaking !== null || this.watching !== null;
+    const since = now ? this.#busy ?? Date.now() : null;
+    if (since === this.#busy) return;
+    this.#busy = since;
+    for (const { chat } of [...this.places, ...this.#meetings.values()]) chat.setBusy(since);
+  }
+
+  // ---- Notifications
+
+  setPush(mine) {
+    this.#push = mine;
+    for (const { chat } of this.places) chat.setPush(mine);
+  }
+
+  /** The page is over: there is no time for more. */
+  quit() {
+    this.leaveVoice();
+    this.unwatch();
+    for (const { room } of [...this.places, ...this.#meetings.values()]) room.leave();
+  }
+
+  async stop() {
+    this.leaveVoice();
+    this.unwatch();
+    await Promise.all([...this.places, ...this.#meetings.values()].map(p => p.stop()));
+  }
+
+  async #keep(act) {
+    try { await act; } catch (error) { this.dispatchEvent(new CustomEvent('not-kept', { detail: error })); }
+  }
+
+  #changed() { this.dispatchEvent(new Event('change')); }
+}

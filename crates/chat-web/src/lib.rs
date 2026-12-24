@@ -159,6 +159,11 @@ impl Chat {
         json!(self.engine.history_convs()).to_string()
     }
 
+    /// Kept messages with all the words of `text`, newest first (JSON).
+    pub fn search(&self, text: &str, limit: usize) -> String {
+        json!(self.engine.search(&chat::Search { text: text.into(), ..Default::default() }, limit)).to_string()
+    }
+
     /// How many others have our message `id`.
     pub fn delivered(&self, id: &str) -> usize {
         self.engine.delivered(id)
@@ -179,6 +184,12 @@ impl Chat {
             let job = json!({ "key": j.key, "device": j.device, "to": j.to, "body": chat::push::text(&j.body), "ttl": j.ttl });
             let _ = f.0.call1(&JsValue::NULL, &job.to_string().into());
         });
+    }
+
+    /// This person is the first in voice in this room: told to the phones of who is not here.
+    #[wasm_bindgen(js_name = firstInVoice)]
+    pub fn first_in_voice(&self) {
+        self.engine.push_event(chat::push::VOICE);
     }
 
     /// The push service's answer to a notification: its HTTP status (0: not reached) and Retry-After.

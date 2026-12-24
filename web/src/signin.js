@@ -137,11 +137,14 @@ export async function signIn(invite, device, { progress = () => {}, iceServers =
 /**
  * This phone is now whose profile file it is: `profile` {key, pq, public}, `saved`, the PC's
  * rooms, and `history`. One it has of the same person stays: it may have what the PC's lacks,
- * and the devices tell each other the rest.
+ * and the devices tell each other the rest. A file saved by hand has no rooms: those here stay.
+ * `server`: the code's, for rooms on the PC's built-in one, saved with none.
  */
-export async function keepProfile(file, engine) {
+export async function keepProfile(file, engine, server = '') {
   const { db, ...profile } = readProfile(file, engine);
   const [before, history] = [await kept.get('profile'), await kept.get('history')];
   const same = before?.public === profile.public && history;
-  await kept.set({ profile, saved: JSON.parse(file).rooms ?? [], ...same ? {} : { history: db } });
+  const { rooms } = JSON.parse(file);
+  const saved = rooms ? { saved: rooms.map(r => ({ ...r, server: r.server || server })) } : {};
+  await kept.set({ profile, ...saved, ...same ? {} : { history: db, unread: {} } });
 }

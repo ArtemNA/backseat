@@ -1,0 +1,584 @@
+// The app's screens: the list of rooms and private chats, a room (its chat, the stream over it),
+// a private chat, voice, members, settings. On a phone one at a time; where there is room, the
+// list stays beside the room, and a watched stream beside the room's chat (app.css).
+
+import { face, h, icon, iconButton, initials, linked, part } from './dom.js';
+import { inviteLink, newCode, readInvite } from './invite.js';
+import * as kept from './kept.js';
+import { writeProfile } from './profile.js';
+import { ALL, subscribe, subscription, unsubscribe } from './push.js';
+import { STRINGS } from './strings.js';
+
+const PAGE = 50;
+const LEVEL_MS = 400;
+/** The loudness (0 to 1) from which someone is shown as talking. */
+const TALKING = 0.01;
+const TOAST_MS = 5000;
+/** Lines of the chat over a full screen, and how long each stays. */
+const OVER = 3, OVER_MS = 120_000;
+const NAME_MAX = 32, TITLE_MAX = 48;
+const OWN = 'own', AUTO = 'auto', BEST = '1080p60 8000', LIGHT = '720p30 2000';
+const QUALITIES = { [OWN]: null, [BEST]: '1080p60', '720p60 4000': '720p60', [LIGHT]: '720p30' };
+export const THEMES = ['dusk', 'slate', 'graphite', 'mocha', 'discord'];
+export const DEFAULTS = { suppress: true, quality: AUTO, mobile: LIGHT, lockText: true, theme: 'dusk' };
+
+const mobileKnown = () => navigator.connection?.type !== undefined;
+
+/** What to ask of a streamer; null: their own quality. */
+export function wanted({ quality, mobile }, onMobile) {
+  const one = quality === AUTO ? onMobile ? mobile : BEST : quality;
+  return one === OWN ? null : one;
+}
+
+/**
+ * Shows `app` (a `Backseat`) in `root`. `engine`: the loaded pkg/chat_web.js; `settings`: as
+ * `DEFAULTS`; `lang`; `signIn()`: leaves the app for the camera.
+ */
+export function showApp(root, app, { engine, settings, lang, signIn }) {
+  const text = STRINGS[lang].ui;
+  const clock = new Intl.DateTimeFormat(lang, { hour: '2-digit', minute: '2-digit' });
+  const day = new Intl.DateTimeFormat(lang, { weekday: 'short', day: 'numeric', month: 'long' });
+  const drafts = new Map();
+  /** Where we are: {screen, place, conv}. */
+  let at = { screen: 'home' };
+  let screen = null, full = false, over = true, streamSound = true, push = null;
+  const talking = new Set();
+
+  // ---- Going between screens; the phone's own "back" goes too.
+
+  const show = to => {
+    if (to.screen !== 'room') full = false;
+    at = to;
+    root.dataset.screen = at.screen;
+    app.view(at.conv ?? null);
+    screen = (SCREENS[at.screen] ?? SCREENS.home)();
+    main.replaceChildren(screen);
+    update();
+  };
+  // The browser keeps the way here from the list, `trail`, with each step.
+  const step = ({ screen, place, conv }) => ({ screen, room: place && { server: place.saved.server, room: place.saved.room }, conv });
+  const trail = () => history.state?.trail ?? [{ screen: 'home' }];
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  /** Until the browser is there, `trail` is of where we were: nothing else goes meanwhile. */
+  let going = false;
+  const goBack = n => {
+    if (going) return;
+    going = true;
+    history.go(-n);
+  };
+  /** To a screen on the way here: back to it. `over`: in place of all but the list. */
+  const go = (to, over = false) => {
+    if (going) return;
+    const [way, next] = [trail(), step(to)];
+    const there = way.findIndex(s => same(s, next));
+    if (there >= 0) return there < way.length - 1 ? goBack(way.length - 1 - there) : show(to);
+    if (over && way.length > 1) history.replaceState({ trail: [way[0], next] }, '');
+    else history.pushState({ trail: [...way, next] }, '');
+    show(to);
+  };
+  const back = () => trail().length > 1 ? goBack(1) : show({ screen: 'home' });
+  const restore = () => {
+    going = false;
+    const { screen, room, conv } = trail().at(-1);
+    const place = room && app.places.find(p => p.saved.server === room.server && p.saved.room === room.room);
+    show(room && !place ? { screen: 'home' } : { screen, place, conv });
+  };
+  const goRoom = (place, over) => go({ screen: 'room', place, conv: place.conv }, over);
+  const goPrivate = (conv, over) => go({ screen: 'private', conv }, over);
+  /** A notification's chat or room (its tag, pushed.js). */
+  const goTag = tag => {
+    const place = app.places.find(p => tag === p.conv || tag.startsWith(`${p.conv} `));
+    if (place) goRoom(place);
+    else if (app.other(tag)) goPrivate(tag);
+  };
+
+  // ---- Small things
+
+  const toasts = h('div', { class: 'toasts', role: 'status' });
+  const toast = said => {
+    const one = h('div', { class: 'toast' }, said);
+    toasts.replaceChildren(one);
+    setTimeout(() => one.remove(), TOAST_MS);
+  };
+  const ask = (said, act) => {
+    const box = h('dialog', { class: 'ask', onclose: () => box.remove() }, h('p', {}, said),
+      h('div', { class: 'choices' }, h('button', { type: 'button', class: 'plain', onclick: () => box.close() }, text.cancel), h('button', { type: 'button', class: 'main', onclick: () => { box.close(); act(); } }, text.yes)));
+    root.append(box);
+    box.showModal();
+  };
+  const setSettings = change => {
+    Object.assign(settings, change);
+    kept.set({ settings: { ...settings } }).catch(() => toast(text.notKept));
+    update();
+  };
+  const copy = async said => {
+    try { await navigator.clipboard.writeText(said); toast(text.copied); } catch { toast(said); }
+  };
+  const top = (title, sub, ...acts) => h('header', { class: 'top' }, iconButton('back', text.back, back, 'back'), h('div', { class: 'titles' }, h('h1', {}, title), sub && h('div', { class: 'sub' }, sub)), ...acts);
+  const badge = n => n > 0 && h('span', { class: 'badge', 'aria-label': text.unread(n) }, n > 99 ? '99+' : n);
+  const square = label => h('span', { class: 'square', 'aria-hidden': 'true' }, initials(label));
+
+  // ---- Voice and the stream: what is heard and seen
+
+  const voices = new Map();
+  const video = h('video', { playsinline: true, autoplay: true });
+  const playAll = () => {
+    for (const { sound } of voices.values()) sound.play().catch(() => {});
+    if (video.srcObject) playStream();
+  };
+  const playStream = () => {
+    video.muted = !streamSound;
+    video.play().catch(error => {
+      if (error.name !== 'NotAllowedError' || video.muted) return;
+      // The phone wants a tap for sound: the picture goes without it until one.
+      streamSound = false;
+      video.muted = true;
+      video.play().catch(() => {});
+      update();
+    });
+  };
+  const hear = () => {
+    const place = app.speaking;
+    const now = new Map((place?.voice.heard ?? []).map(peer => [`${place.saved.room} ${peer}`, place.links.track(peer, 'voice')]).filter(([, track]) => track));
+    for (const [id, one] of voices) if (now.get(id) !== one.track) { one.sound.srcObject = null; voices.delete(id); }
+    for (const [id, track] of now) {
+      if (voices.has(id)) continue;
+      const sound = new Audio();
+      sound.srcObject = new MediaStream([track]);
+      voices.set(id, { track, sound });
+      sound.play().catch(() => {});
+    }
+    for (const { sound } of voices.values()) sound.muted = !app.sound;
+  };
+  let seen = [];
+  const see = () => {
+    const { place, watch } = app.watching ?? {};
+    const tracks = watch ? ['video', 'sound'].map(what => place.links.track(watch.streamer, what)).filter(Boolean) : [];
+    if (tracks.length === seen.length && tracks.every((t, i) => t === seen[i])) return;
+    seen = tracks;
+    video.srcObject = tracks.length ? new MediaStream(tracks) : null;
+    if (tracks.length) playStream();
+  };
+
+  let awake = null, wanting = false;
+  const keepAwake = async () => {
+    const want = app.speaking !== null || app.watching !== null;
+    if (!want) { awake?.release(); awake = null; }
+    if (!want || document.hidden || wanting || (awake && !awake.released)) return;
+    wanting = true;
+    awake = await navigator.wakeLock?.request('screen').catch(() => null) ?? null;
+    wanting = false;
+  };
+
+  const microphone = async () => {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, autoGainControl: true, noiseSuppression: settings.suppress } });
+    const [track] = stream.getAudioTracks();
+    // Taken by a call or another app: asked for again, once.
+    track.addEventListener('ended', () => { if (app.speaking) microphone().then(t => app.setTrack(t), () => toast(text.noMic)); });
+    return track;
+  };
+  let joining = false;
+  const joinVoice = async place => {
+    if (joining) return;
+    joining = true;
+    try { app.joinVoice(place, await microphone()); } catch (error) {
+      console.warn('voice:', error);
+      toast(text.noMic);
+    } finally { joining = false; }
+  };
+  const watch = (place, streamer) => {
+    streamSound = true;
+    app.watch(place, streamer, wanted(settings, navigator.connection?.type === 'cellular'));
+    if (at.screen !== 'room' || at.place !== place) goRoom(place);
+    // In the tap, or the phone gives no sound.
+    see();
+  };
+  const setFull = on => {
+    full = on;
+    if (on) {
+      root.requestFullscreen?.({ navigationUI: 'hide' }).then(lockWide).catch(() => {});
+    } else if (document.fullscreenElement) document.exitFullscreen();
+    update();
+  };
+  /** An iPhone turns nothing: there the picture is turned (app.css). */
+  const lockWide = () => globalThis.screen.orientation?.lock?.('landscape').catch(() => {});
+  document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement && full) setFull(false); });
+
+  // ---- The list
+
+  const saidIn = m => m.text.trim() || m.embeds?.[0]?.title || text.file;
+  const lastLine = m => {
+    if (!m) return text.empty;
+    return `${m.author === app.me ? text.you : app.name(m.author)}: ${saidIn(m)}`;
+  };
+  const roomRow = place => {
+    const live = app.members(place).filter(m => m.streaming).map(m => m.name);
+    const inVoice = place.voice.members.size + (app.speaking === place ? 1 : 0);
+    const last = app.history(place.conv, { limit: 1 })[0];
+    return { label: place.label, live, inVoice, state: place.state, unread: app.unread[place.conv] ?? 0, here: at.place === place, last: last ? lastLine(last) : app.members(place).length ? text.here(app.members(place).length + 1) : text.nobody };
+  };
+  const row = (picture, name, said, { unread, here, act }) => h('button', { type: 'button', class: `row${here ? ' here' : ''}${unread ? ' new' : ''}`, onclick: act }, picture, h('span', { class: 'lines' }, h('span', { class: 'name' }, name), h('span', { class: 'said' }, said)), badge(unread));
+  const roomSaid = r => r.live.length || r.inVoice ? [
+    ...r.live.map(name => h('span', { class: 'live' }, text.live(name))),
+    r.inVoice > 0 && h('span', { class: 'voiced' }, icon('head', 16), r.inVoice),
+  ].filter(Boolean) : { joining: text.joining, lost: text.lost, refused: text.refused }[r.state] ?? r.last;
+  const rows = part('div', { class: 'rows' }, () => ({ rooms: app.places.map(roomRow), privates: app.privates().map(p => ({ ...p, last: p.last && p.last.author !== app.me ? saidIn(p.last) : lastLine(p.last), here: at.conv === p.conv })) }), ({ rooms, privates }) => [
+    h('h2', {}, text.rooms),
+    ...rooms.map((r, i) => row(square(r.label), r.label, roomSaid(r), { ...r, act: () => goRoom(app.places[i], true) })),
+    !rooms.length && h('p', { class: 'quiet' }, text.noRooms),
+    privates.length > 0 && h('h2', {}, text.privates),
+    ...privates.map(p => row(h('span', { class: `who${p.online ? ' online' : ''}` }, face(p.name, p.key, 48)), p.name, p.last, { ...p, act: () => goPrivate(p.conv, true) })),
+  ]);
+  const list = h('nav', { class: 'list', 'aria-label': text.rooms },
+    h('header', { class: 'home' }, h('div', { class: 'brand' }, 'Backseat'), iconButton('search', text.search, () => go({ screen: 'search' })), iconButton('plus', text.add, () => go({ screen: 'add' })),
+      h('button', { type: 'button', class: 'ib', 'aria-label': text.settings, onclick: () => go({ screen: 'settings' }) }, face(app.myName, app.me, 34))),
+    rows);
+
+  const micButton = more => app.mic ? iconButton('mic', text.turnMicOff, () => app.setMic(false), more) : iconButton('micoff', text.turnMicOn, () => app.setMic(true), `${more} bad`);
+  const bar = part('div', { class: 'bar' }, () => app.speaking && { label: app.speaking.label, n: app.speaking.voice.members.size + 1, mic: app.mic }, now => now && [
+    h('button', { type: 'button', class: 'now', onclick: () => go({ screen: 'voice', place: app.speaking }) }, h('strong', {}, text.speaking), h('span', {}, `${now.label}, ${text.people(now.n)}`)),
+    micButton(''), iconButton('out', text.leaveVoice, () => app.leaveVoice(), 'red'),
+  ]);
+
+  // ---- A chat: messages and the field
+
+  const menu = (m, conv, answer) => {
+    const box = h('dialog', { class: 'menu', onclose: () => box.remove(), onclick: e => { if (e.target === box) box.close(); } },
+      h('button', { type: 'button', onclick: () => { box.close(); answer(m); } }, icon('reply'), text.reply),
+      m.text && h('button', { type: 'button', onclick: () => { box.close(); copy(m.text); } }, icon('file'), text.copy));
+    root.append(box);
+    box.showModal();
+  };
+  const size = bytes => {
+    const at = Math.min(3, Math.floor(Math.log(Math.max(1, bytes)) / Math.log(1024)));
+    return new Intl.NumberFormat(lang, { style: 'unit', unit: ['byte', 'kilobyte', 'megabyte', 'gigabyte'][at], maximumFractionDigits: at > 1 ? 1 : 0 }).format(bytes / 1024 ** at);
+  };
+  const thumb = said => /^(iVBORw0KGgo|\/9j\/)/.test(said ?? '') && h('img', { class: 'thumb', alt: '', src: `data:image/${said.startsWith('/') ? 'jpeg' : 'png'};base64,${said}` });
+  const message = (m, conv, answer, { said, delivered }) => h('article', { class: 'message' }, face(app.name(m.author), m.author, 36), h('div', { class: 'body' },
+    h('div', { class: 'by' }, h('strong', {}, m.author === app.me ? app.myName : app.name(m.author)), h('time', { datetime: new Date(m.ts).toISOString() }, clock.format(m.ts))),
+    m.reply_to && h('div', { class: 'answered' }, said ? lastLine(said) : '\u2026'),
+    m.text && h('div', { class: 'text', onclick: e => { if (!e.target.closest('a') && !getSelection().toString()) menu(m, conv, answer); } }, linked(m.text)),
+    ...(m.files ?? []).map(f => h('div', { class: 'file' }, thumb(f.thumb) || icon('file'), h('div', {}, h('div', { class: 'filename' }, f.name), h('div', { class: 'sub' }, `${size(f.size)} \u00b7 ${text.filesLater}`)))),
+    ...(m.embeds ?? []).filter(e => /^https?:\/\//i.test(e.url) && URL.canParse(e.url)).map(e => h('a', { class: 'file', href: e.url, target: '_blank', rel: 'noopener noreferrer' }, thumb(e.thumb), h('div', {}, h('div', { class: 'sub' }, e.site), h('div', { class: 'filename' }, e.title)))),
+    delivered && h('div', { class: 'sub' }, text.delivered)));
+
+  /** A chat's messages and the field to write in: [log, composer]. */
+  const chat = (conv, to) => {
+    let limit = PAGE, reply = null;
+    const answer = m => { reply = m; answering.update(); field.focus(); };
+    const log = h('div', { class: 'log', role: 'log', tabindex: 0 }, part('div', { class: 'messages' }, () => {
+      const all = app.history(conv, { limit });
+      const mine = all.findLast(m => m.author === app.me);
+      return { all, people: [...new Set(all.map(m => m.author))].map(k => app.name(k)), delivered: mine && app.delivered(mine.id) > 0 ? mine.id : null };
+    }, ({ all, delivered }) => {
+      let today = null;
+      if (!all.length) return h('p', { class: 'quiet' }, text.empty);
+      return all.flatMap(m => {
+        const date = day.format(m.ts), next = date !== today;
+        today = date;
+        return [next && h('h2', { class: 'day' }, date), message(m, conv, answer, { said: all.find(x => x.id === m.reply_to), delivered: m.id === delivered })];
+      });
+    }));
+    // The newest is at the bottom (app.css): the way up is negative.
+    log.addEventListener('scroll', () => {
+      if (-log.scrollTop + log.clientHeight < log.scrollHeight - 200 || app.history(conv, { limit: limit + 1 }).length <= limit) return;
+      limit += PAGE;
+      update();
+    });
+    const field = h('textarea', { rows: 1, 'aria-label': text.write(to), placeholder: text.write(to), enterkeyhint: 'send', value: drafts.get(conv) ?? '', oninput: () => { drafts.set(conv, field.value); fit(); }, onkeydown: e => {
+      if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
+      e.preventDefault();
+      send();
+    } });
+    const fit = () => {
+      field.style.height = 'auto';
+      field.style.height = `${field.scrollHeight}px`;
+    };
+    const send = () => {
+      if (!field.value.trim()) return;
+      try { app.send(conv, field.value.trim(), reply?.id); } catch (error) {
+        toast({ nobody: text.alone, big: text.tooBig }[error.message] ?? text.notSent);
+        return;
+      }
+      field.value = '';
+      drafts.delete(conv);
+      reply = null;
+      fit();
+      log.scrollTop = 0;
+      update();
+    };
+    const answering = part('div', { class: 'answering' }, () => reply && { by: app.name(reply.author), text: reply.text }, now => now && [h('span', {}, text.replyTo(now.by), h('br'), h('span', { class: 'sub' }, now.text)), iconButton('close', text.cancel, () => { reply = null; answering.update(); })]);
+    // The finger on "send" does not take the keyboard away.
+    const sending = iconButton('send', text.send, send, 'send');
+    sending.addEventListener('pointerdown', e => e.preventDefault());
+    requestAnimationFrame(fit);
+    return [log, h('div', { class: 'composer' }, answering, h('div', { class: 'field' }, field, sending))];
+  };
+
+  // ---- The screens
+
+  /** The names of the members who cannot get our messages, and why. */
+  const warnings = place => app.members(place).filter(m => m.trusted === false || m.between || m.old);
+  const warned = (m, place) => [
+    m.between && h('p', { class: 'warn' }, text.between), m.old && h('p', { class: 'warn' }, text.tooOld),
+    m.trusted === false && h('div', { class: 'warn' }, h('p', {}, text.newKey), h('button', { type: 'button', class: 'plain', onclick: () => app.trust(place, m) }, text.trust)),
+  ];
+
+  const roomScreen = () => {
+    const { place } = at;
+    const watched = () => app.watching?.place === place ? app.watching.watch : null;
+    const streamer = () => { const w = watched(); return w && place.room.peers.get(w.streamer); };
+    // Each piece by itself: a video moved in the page stops.
+    const shown = [
+      part('div', { class: 'waiting' }, () => !watched()?.now, waiting => waiting && h('p', {}, text.waiting)),
+      part('div', { class: 'controls up' }, () => ({ full, now: watched()?.now, by: streamer()?.name }), ({ now, by }) => [
+        full ? iconButton('small', text.notFull, () => setFull(false), 'dark') : iconButton('back', text.stopWatching, () => app.unwatch(), 'dark'),
+        full && h('strong', {}, by), h('span', { class: 'space' }), now && h('span', { class: 'pill' }, `${now.height}p \u00b7 ${text.fps(now.fps)}`)]),
+      part('div', { class: 'over' }, () => full && over ? app.history(place.conv, { limit: OVER }).filter(m => Date.now() - m.ts < OVER_MS) : [], lines => lines.map(m => h('span', {}, h('strong', {}, `${app.name(m.author)}: `), m.text || text.file))),
+      part('div', { class: 'controls down' }, () => ({ full, sound: streamSound, voice: app.speaking !== null, mic: app.mic }), ({ sound, voice }) => [
+        full && iconButton('chat', text.overlay, () => { over = !over; update(); }, 'dark'), full && voice && micButton('dark'),
+        iconButton(sound ? 'vol' : 'voloff', sound ? text.streamSoundOff : text.streamSoundOn, () => { streamSound = !streamSound; playStream(); update(); }, 'dark'),
+        !full && iconButton('full', text.full, () => setFull(true), 'dark')]),
+      part('div', { class: 'streamer' }, () => ({ by: streamer()?.name ?? '', key: place.known.get(watched()?.streamer)?.key ?? null, quality: settings.quality }), ({ by, key, quality }) => [
+        face(by, key, 36), h('div', { class: 'titles' }, h('strong', {}, by), h('div', { class: 'sub' }, place.label)),
+        select(text.quality, qualities(), quality, to => { setSettings({ quality: to }); watched()?.setQuality(wanted(settings, navigator.connection?.type === 'cellular')); })]),
+    ];
+    const stage = h('div', { class: 'stage' }, h('div', { class: 'picture' }, video, shown.slice(0, -1)), shown.at(-1));
+    const strip = part('div', { class: 'strip' }, () => ({ live: app.members(place).filter(m => m.streaming && m.id !== watched()?.streamer), voice: [...place.voice.members.keys()].map(id => ({ name: place.room.peers.get(id)?.name ?? '', key: place.known.get(id)?.key })), here: app.speaking === place, state: place.state, why: place.why, warnings: warnings(place).length }), ({ live, voice, here, state, why, warnings: n }) => [
+      state !== 'in' && h('p', { class: 'quiet' }, { joining: text.joining, lost: text.lost, refused: text.refused }[state], state === 'refused' && why ? `: ${why}` : ''),
+      n > 0 && h('button', { type: 'button', class: 'warn', onclick: () => go({ screen: 'people', place }) }, icon('people'), warnings(place)[0].trusted === false ? text.newKey : warnings(place)[0].between ? text.between : text.tooOld),
+      ...live.map(m => h('button', { type: 'button', class: 'stream', onclick: () => watch(place, m.id) }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name)), h('span', { class: 'main' }, text.watch))),
+      !here && h('div', { class: 'voices' }, voice.slice(0, 4).map(v => face(v.name, v.key, 28)), h('span', { class: 'space' }, voice.length ? text.inVoice(voice.length) : text.noVoice), h('button', { type: 'button', class: 'plain', disabled: state !== 'in', onclick: () => joinVoice(place) }, icon('head', 20), text.joinVoice)),
+    ]);
+    const head = part('div', {}, () => ({ label: place.label, n: app.members(place).length + 1, state: place.state }), ({ label, n, state }) => top(label, state === 'in' ? text.here(n) : '', iconButton('invite', text.invite, () => invite(place)), iconButton('people', text.members, () => go({ screen: 'people', place }))));
+    const [log, composer] = chat(place.conv, text.roomChat);
+    const node = h('section', { class: 'room' }, head, stage, strip, h('div', { class: 'chat' }, log, composer));
+    node.update = () => {
+      [head, ...shown, strip, log.firstChild].forEach(p => p.update());
+      node.classList.toggle('watching', watched() !== null);
+      root.classList.toggle('full', full && watched() !== null);
+    };
+    return node;
+  };
+
+  const privateScreen = () => {
+    const { conv } = at, key = app.other(conv) ?? app.me;
+    const head = part('div', {}, () => ({ name: app.name(key), here: app.where(key) !== null, live: app.where(key) && app.members(app.where(key)).some(m => m.key === key && m.streaming) }), ({ name, here, live }) => top(name, live ? text.live(name) : here ? text.online : text.offline));
+    const [log, composer] = chat(conv, app.name(key));
+    const node = h('section', { class: 'room' }, head, h('div', { class: 'chat' }, log, composer));
+    node.update = () => { head.update(); log.firstChild.update(); };
+    return node;
+  };
+
+  const voiceScreen = () => {
+    const { place } = at;
+    const people = part('div', { class: 'people' }, () => app.speaking === place && { others: [...place.voice.members].map(([id, s]) => ({ id, ...s, name: place.room.peers.get(id)?.name ?? '', key: place.known.get(id)?.key ?? null, talks: talking.has(id) })), mic: app.mic, sound: app.sound }, now => now && [
+      ...now.others.map(o => h('div', { class: `person${o.talks ? ' talks' : ''}` }, face(o.name, o.key, 88), h('strong', {}, o.name), h('span', { class: 'sub' }, !o.sound ? text.soundOff : !o.mic ? text.micOff : o.talks ? text.talks : text.silent))),
+      h('div', { class: `person${now.mic ? '' : ' muted'}` }, face(app.myName, app.me, 88), h('strong', {}, app.myName), h('span', { class: 'sub' }, !now.sound ? text.youSoundOff : now.mic ? text.youMicOn : text.youMicOff)),
+    ]);
+    const big = (name, label, said, act, bad) => h('button', { type: 'button', class: `big${bad ? ' bad' : ''}`, 'aria-label': label, onclick: act }, h('span', { class: 'disc' }, icon(name, 28)), said);
+    const buttons = part('div', { class: 'buttons' }, () => ({ mic: app.mic, sound: app.sound }), ({ mic, sound }) => [
+      big(mic ? 'mic' : 'micoff', mic ? text.turnMicOff : text.turnMicOn, mic ? text.mic : text.off, () => app.setMic(!mic), !mic),
+      big(sound ? 'head' : 'headoff', sound ? text.turnSoundOff : text.turnSoundOn, sound ? text.sound : text.off, () => app.setSound(!sound), !sound),
+      big('out', text.leaveVoice, text.leave, () => app.leaveVoice()),
+    ]);
+    const node = h('section', { class: 'voice' }, top(text.voice, place.label, iconButton('chat', text.roomChat, () => goRoom(place))), h('div', { class: 'scroll' }, people, h('p', { class: 'note' }, text.awake)), buttons);
+    node.update = () => {
+      if (app.speaking !== place) return back();
+      people.update();
+      buttons.update();
+    };
+    return node;
+  };
+
+  const peopleScreen = () => {
+    const { place } = at;
+    const people = part('div', { class: 'scroll' }, () => app.members(place), members => [
+      ...members.map(m => h('div', { class: 'member' }, h('div', { class: 'line' }, face(m.name, m.key, 44), h('div', { class: 'titles' }, h('strong', {}, m.name), h('div', { class: 'sub' }, m.streaming ? text.live(m.name) : m.speaking ? text.speaking : m.key || m.old ? text.online : text.connecting)),
+        m.key && m.trusted && m.key !== app.me && iconButton('chat', text.write(m.name), () => goPrivate(app.privateWith(m.key)))), warned(m, place))),
+      !members.length && h('p', { class: 'quiet' }, text.nobody),
+      h('button', { type: 'button', class: 'main', onclick: () => invite(place) }, text.invite),
+      h('button', { type: 'button', class: 'plain red', onclick: () => ask(text.removeSure(place.label), () => app.remove(place)) }, text.remove),
+    ]);
+    const node = h('section', { class: 'room' }, top(text.members, place.label), people);
+    node.update = () => people.update();
+    return node;
+  };
+
+  const invite = async place => {
+    const url = inviteLink(place.saved);
+    if (!navigator.share) return copy(url);
+    await navigator.share({ title: place.label, url }).catch(error => { if (error.name !== 'AbortError') copy(url); });
+  };
+
+  const labelled = (said, field) => h('label', {}, h('span', {}, said), field);
+  const addScreen = () => {
+    const name = h('input', { value: app.myName, maxlength: NAME_MAX, autocomplete: 'nickname' });
+    const code = h('input', { autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false' });
+    const title = h('input', { maxlength: TITLE_MAX, autocomplete: 'off' });
+    const known = app.places[0]?.saved.server ?? null;
+    const enter = async room => goRoom(await app.add({ ...room, name: name.value.trim() || app.myName || 'phone' }), true);
+    const node = h('section', { class: 'room' }, top(text.add), h('div', { class: 'scroll' },
+      h('form', { onsubmit: e => {
+        e.preventDefault();
+        const read = readInvite(code.value);
+        if (!read) return toast(text.badCode);
+        if (!read.server && !known) return toast(text.noServer);
+        enter({ ...read, server: read.server ?? known });
+      } }, labelled(text.name, name), labelled(text.code, code), h('button', { class: 'main' }, text.join)),
+      known && h('form', { onsubmit: e => { e.preventDefault(); enter({ server: known, room: newCode(), title: title.value.trim() || null }); } }, h('h2', {}, text.make), labelled(text.roomName, title), h('button', { class: 'plain' }, text.make))));
+    node.update = () => {};
+    return node;
+  };
+
+  const searchScreen = () => {
+    let found = null;
+    const field = h('input', { type: 'search', 'aria-label': text.search, placeholder: text.search, autocomplete: 'off', oninput: () => { found = field.value.trim() ? app.search(field.value.trim()) : null; results.update(); } });
+    const results = part('div', { class: 'rows' }, () => found, now => now && (now.length ? now.map(m => {
+      const place = app.places.find(p => p.conv === m.conv), key = app.other(m.conv);
+      const where = place?.label ?? (key ? app.name(key) : null);
+      return where && row(face(app.name(m.author), m.author, 48), where, `${day.format(m.ts)} \u00b7 ${lastLine(m)}`, { act: () => place ? goRoom(place) : goPrivate(m.conv) });
+    }) : h('p', { class: 'quiet' }, text.nothing)));
+    const node = h('section', { class: 'room' }, h('header', { class: 'top' }, iconButton('back', text.back, back, 'back'), field), results);
+    node.update = () => {};
+    queueMicrotask(() => field.focus());
+    return node;
+  };
+
+  // ---- Settings
+
+  const select = (label, options, now, act) => {
+    const made = h('select', { 'aria-label': label, onchange: () => act(made.value) }, Object.entries(options).map(([value, said]) => h('option', { value, selected: value === now }, said)));
+    return made;
+  };
+  const qualities = () => ({ [AUTO]: text.auto, ...Object.fromEntries(Object.entries(QUALITIES).map(([q, said]) => [q, said ?? text.own])) });
+  const flip = (said, on, act) => h('button', { type: 'button', class: 'set', role: 'switch', 'aria-checked': String(on), onclick: act }, h('span', { class: 'space' }, said), h('span', { class: 'switch' }));
+  const choose = (said, options, now, act) => h('label', { class: 'set' }, h('span', { class: 'space' }, said), select(said, options, now, act));
+  const act = (said, value, does) => h('button', { type: 'button', class: 'set', onclick: does }, h('span', { class: 'space' }, said), value && h('span', { class: 'sub' }, value), icon('next', 18));
+  const group = (said, ...rows) => h('section', { class: 'group' }, h('h2', {}, said), h('div', {}, ...rows.filter(Boolean)));
+
+  const worker = () => navigator.serviceWorker.ready;
+  const turnOn = async () => {
+    // The question to the person must come in the tap: the worker is ready by then.
+    try { push = await subscribe(await worker()); } catch (error) { return toast(error.message === 'refused' ? text.refusedPush : text.noPush); }
+    app.setPush(push);
+    update();
+  };
+  const turnOff = async () => {
+    await unsubscribe(await worker()).catch(() => {});
+    push = null;
+    app.setPush(null);
+    update();
+  };
+  const tell = async (what, on) => {
+    push = { ...push, on: ALL.filter(w => w === what ? on : push.on.includes(w)) };
+    app.setPush(push);
+    update();
+    await kept.set({ push }).catch(() => toast(text.notKept));
+  };
+  const saveFile = async () => {
+    const [profile, name] = [await kept.get('profile'), 'backseat-profile.json'];
+    const file = new File([writeProfile(profile, engine, engine.save())], name, { type: 'application/json' });
+    if (navigator.canShare?.({ files: [file] })) return navigator.share({ files: [file] }).catch(() => {});
+    const url = URL.createObjectURL(file);
+    h('a', { href: url, download: name }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  };
+  const settingsScreen = () => {
+    const all = part('div', { class: 'scroll' }, () => ({ settings, push: push?.on ?? null }), () => [
+      group(text.notifications, ...push ? [
+        ...['private', 'room', 'stream', 'voice'].map(what => flip(text.tell[what], push.on.includes(what), () => tell(what, !push.on.includes(what)))),
+        flip(text.lockText, settings.lockText, () => setSettings({ lockText: !settings.lockText })), act(text.turnOff, null, turnOff),
+      ] : [act(text.turnOn, null, turnOn)]),
+      group(text.voiceAndWatching, flip(text.suppress, settings.suppress, async () => {
+        setSettings({ suppress: !settings.suppress });
+        if (app.speaking) microphone().then(t => app.setTrack(t), () => toast(text.noMic));
+      }), choose(text.quality, qualities(), settings.quality, quality => setSettings({ quality })),
+      mobileKnown() && choose(text.mobile, Object.fromEntries(Object.entries(qualities()).filter(([q]) => q !== AUTO)), settings.mobile, mobile => setSettings({ mobile }))),
+      group(text.profile, act(text.key, app.me.slice(0, 8), () => copy(app.me)), act(text.again, null, signIn), act(text.saveFile, null, () => ask(text.fileSecret, saveFile))),
+      group(text.look, choose(text.theme, text.themes, settings.theme, theme => { document.documentElement.dataset.theme = theme; setSettings({ theme }); }),
+        choose(STRINGS[lang].language, Object.fromEntries(Object.entries(STRINGS).map(([code, { name }]) => [code, name])), lang, async language => { await kept.set({ language }); location.reload(); })),
+      h('a', { class: 'quiet', href: 'check.html' }, STRINGS[lang].check),
+    ]);
+    const node = h('section', { class: 'room' }, top(text.settings, app.myName), all);
+    node.update = () => all.update();
+    return node;
+  };
+
+  const homeScreen = () => {
+    const node = h('section', { class: 'nothing' }, h('p', { class: 'quiet' }, text.choose));
+    node.update = () => {};
+    return node;
+  };
+  const SCREENS = { home: homeScreen, room: roomScreen, private: privateScreen, voice: voiceScreen, people: peopleScreen, add: addScreen, search: searchScreen, settings: settingsScreen };
+
+  // ---- Drawing
+
+  const main = h('main', { class: 'screen' });
+  root.append(list, main, bar, toasts);
+  let asked = false;
+  const update = () => {
+    if (asked) return;
+    asked = true;
+    // Not `requestAnimationFrame`: voice goes on behind another app, with nothing drawn.
+    queueMicrotask(() => {
+      asked = false;
+      if (at.place && !app.places.includes(at.place)) return go({ screen: 'home' });
+      hear();
+      see();
+      keepAwake();
+      rows.update();
+      bar.update();
+      root.classList.toggle('speaking', app.speaking !== null);
+      screen?.update();
+    });
+  };
+  app.addEventListener('change', update);
+  app.addEventListener('moved', () => toast(text.moved));
+  app.addEventListener('not-kept', () => toast(text.notKept));
+
+  // Who talks: asked of the links only while the voice screen is there.
+  setInterval(async () => {
+    if (at.screen !== 'voice' || !app.speaking || document.hidden) return;
+    const { voice, links } = app.speaking;
+    await Promise.all(voice.heard.map(async peer => {
+      const id = links.track(peer, 'voice')?.id;
+      const said = [...(await links.stats(peer))?.values() ?? []].find(s => s.type === 'inbound-rtp' && s.kind === 'audio' && s.trackIdentifier === id);
+      if (said?.audioLevel > TALKING) talking.add(peer); else talking.delete(peer);
+    }));
+    update();
+  }, LEVEL_MS);
+
+  /** The page came to the front: what the phone stopped goes on. */
+  const front = async () => {
+    if (document.hidden) return;
+    app.view(at.conv ?? null);
+    playAll();
+    update();
+    const tag = await kept.get('open').catch(() => null);
+    if (!tag) return;
+    await kept.set({ open: null });
+    goTag(tag);
+  };
+  document.addEventListener('visibilitychange', front);
+  navigator.serviceWorker?.addEventListener('message', front);
+  addEventListener('popstate', restore);
+  // The others see at once that this page is over, not when the server misses it.
+  addEventListener('pagehide', () => app.quit());
+  addEventListener('pageshow', e => { if (e.persisted) location.reload(); });
+  // The keyboard takes its part of the page (an iPhone tells it only so).
+  const fitScreen = () => {
+    root.style.setProperty('--height', `${visualViewport.height}px`);
+    root.style.setProperty('--top', `${visualViewport.offsetTop}px`);
+  };
+  for (const type of ['resize', 'scroll']) globalThis.visualViewport?.addEventListener(type, fitScreen);
+  if (globalThis.visualViewport) fitScreen();
+
+  navigator.serviceWorker?.ready.then(subscription).then(mine => {
+    push = mine;
+    if (mine) app.setPush(mine);
+    update();
+  }).catch(() => {});
+  restore();
+  front();
+}

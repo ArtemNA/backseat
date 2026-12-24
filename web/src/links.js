@@ -20,7 +20,7 @@ const TRACKS = ['voice', 'video', 'sound'];
  * `without`: stream formats this browser names and does not show (see `refuse`).
  */
 export class Links extends EventTarget {
-  #room; #config; #without; #links = new Map(); #known = new Set(); #mic = null; #timer;
+  #room; #config; #without; #links = new Map(); #known = new Set(); #mic = null; #hears = null; #timer;
 
   constructor(room, { iceServers = [], without = [] } = {}) {
     super();
@@ -37,11 +37,20 @@ export class Links extends EventTarget {
     this.#timer = setInterval(() => this.#tick(), 1000);
   }
 
-  /** The microphone's track, sent to everyone from now on; null: none. */
-  setMic(track) {
+  /** The microphone's track, sent from now on to the members in `hears` (null: to all); null: none. */
+  setMic(track, hears = null) {
     this.#mic = track;
-    for (const link of this.#links.values()) link.voice?.replaceTrack(track);
+    this.#hears = hears && new Set(hears);
+    for (const [peer, link] of this.#links) link.voice?.replaceTrack(this.#micFor(peer));
   }
+
+  #micFor(peer) { return !this.#hears || this.#hears.has(peer) ? this.#mic : null; }
+
+  /** Whether the chat channel with `peer` is open. */
+  up(peer) { return this.#links.get(peer)?.chat?.readyState === 'open'; }
+
+  /** What comes from `peer` as `what` (see `track`); null with no link. */
+  track(peer, what) { return this.#links.get(peer)?.tracks[what] ?? null; }
 
   /** A chat frame to `peer`; false when its channel is not open. */
   sendText(peer, text) {
@@ -137,7 +146,7 @@ export class Links extends EventTarget {
   /** A new link; the lower id offers. */
   #make(peer) {
     const pc = new RTCPeerConnection(this.#config);
-    const link = { pc, offers: this.#room.id < peer, made: Date.now(), heard: 0, steps: Promise.resolve(), chat: null, files: null, voice: null };
+    const link = { pc, offers: this.#room.id < peer, made: Date.now(), heard: 0, steps: Promise.resolve(), chat: null, files: null, voice: null, tracks: {} };
     this.#links.set(peer, link);
     pc.onicecandidate = e => {
       if (e.candidate?.candidate) this.#say(peer, 'ice', `${e.candidate.sdpMLineIndex} ${e.candidate.candidate}`);
@@ -145,7 +154,9 @@ export class Links extends EventTarget {
     pc.ondatachannel = e => this.#channel(peer, link, e.channel);
     pc.ontrack = e => {
       const what = TRACKS[pc.getTransceivers().indexOf(e.transceiver)];
-      if (what) this.#emit('track', { peer, what, track: e.track });
+      if (!what) return;
+      link.tracks[what] = e.track;
+      this.#emit('track', { peer, what, track: e.track });
     };
     if (link.offers) this.#step(peer, link, () => this.#offer(peer, link));
     return link;
@@ -154,7 +165,7 @@ export class Links extends EventTarget {
   async #offer(peer, link) {
     const { pc } = link;
     link.voice = pc.addTransceiver('audio', { direction: 'sendrecv' }).sender;
-    await link.voice.replaceTrack(this.#mic);
+    await link.voice.replaceTrack(this.#micFor(peer));
     // The app answers only what it could send both ways.
     pc.addTransceiver('video', { direction: 'sendrecv' });
     pc.addTransceiver('audio', { direction: 'sendrecv' });
@@ -172,7 +183,7 @@ export class Links extends EventTarget {
     const [voice] = pc.getTransceivers();
     voice.direction = 'sendrecv';
     link.voice = voice.sender;
-    await link.voice.replaceTrack(this.#mic);
+    await link.voice.replaceTrack(this.#micFor(peer));
     await pc.setLocalDescription(await pc.createAnswer());
     this.#say(peer, 'answer', pc.localDescription.sdp);
   }

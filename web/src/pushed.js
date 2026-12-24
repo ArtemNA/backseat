@@ -40,9 +40,10 @@ export const messages = ({ from, items }) => items.filter(i => i.m).map(i => ({ 
 /**
  * What to show: a list of {tag, title, lines}, one for each chat. `name`: how the sender is
  * known here (what the notification calls them is only their word); `room`: the room's name;
- * `text`: the language's words.
+ * `text`: the language's words; `open`: false when a message's own are not to be on the locked
+ * screen.
  */
-export function shown({ room, items }, { name, roomName, text }) {
+export function shown({ room, items }, { name, roomName, text, open = true }) {
   const out = new Map();
   for (const item of items) {
     const m = item.m ?? item;
@@ -50,7 +51,7 @@ export function shown({ room, items }, { name, roomName, text }) {
     const ours = event || m.conv === room;
     const tag = event ? `${room} ${event}` : String(m.conv);
     const line = event ? (event === 'stream' ? text.streams : text.inVoice)(name)
-      : String(m.text || '').trim() || text.file;
+      : !open ? text.message : String(m.text || '').trim() || text.file;
     const one = out.get(tag) ?? { tag, title: ours ? roomName || text.room : name, lines: [] };
     one.lines.push(ours && !event ? `${name}: ${line}` : line);
     out.set(tag, one);

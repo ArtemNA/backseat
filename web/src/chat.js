@@ -52,6 +52,12 @@ export class RoomChat extends EventTarget {
   /** The chats with messages, newest first. */
   chats() { return JSON.parse(this.#chat.chats()); }
 
+  /** Kept messages with all the words of `text`, newest first. */
+  search(text, limit = 50) { return JSON.parse(this.#chat.search(text, limit)); }
+
+  /** This person is the first in voice here: for the phones of who is away. */
+  firstInVoice() { this.#chat.firstInVoice(); }
+
   delivered(id) { return this.#chat.delivered(id); }
   trust(name, key) {
     this.#chat.trust(name, key);
