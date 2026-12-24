@@ -34,6 +34,7 @@ struct Welcomed {
     peers: Vec<PeerInfo>,
     title: Option<String>,
     token: Option<String>,
+    relay: Option<protocol::relay::Rules>,
 }
 
 /// Connects and sends `join`; returns the socket and the server's Welcome.
@@ -79,7 +80,7 @@ fn connect(url: &str, join: &ClientMsg) -> Result<(Ws, Welcomed), String> {
         }
         match ws.read().map_err(|e| e.to_string())? {
             Message::Text(t) => match protocol::parse_server(&t)? {
-                ServerMsg::Welcome { id, peers, title, token, .. } => break Welcomed { id, peers, title, token },
+                ServerMsg::Welcome { id, peers, title, token, relay, .. } => break Welcomed { id, peers, title, token, relay },
                 ServerMsg::Error { message } => return Err(format!("server refused join: {message}")),
                 _ => continue,
             },
@@ -266,6 +267,8 @@ pub struct ServerClient {
     pub peers: Vec<PeerInfo>,
     /// The room's display name from the server, if it has one.
     pub title: Option<String>,
+    /// The relay (TURN) this room may use and what for, as the server said at the join.
+    pub relay: Option<protocol::relay::Rules>,
     /// For taking this place back later, also from a new start of the app.
     pub resume: Option<Resume>,
     /// The join took back a place kept from an earlier start (`join_resuming`).
@@ -358,21 +361,21 @@ impl ServerClient {
                 let Some((s, w)) = resumed else { return };
                 eprintln!("signaling: reconnected, still peer {id}");
                 ws = s;
-                let welcome = ServerMsg::Welcome { id, room: String::new(), peers: w.peers, title: w.title, token: w.token };
+                let welcome = ServerMsg::Welcome { id, room: String::new(), peers: w.peers, title: w.title, token: w.token, relay: w.relay };
                 if in_tx.send(welcome).is_err() {
                     return;
                 }
             })
             .unwrap();
         let resume = w.token.clone().map(|token| Resume { id, token });
-        Ok((Arc::new(Self { out: out_tx, id, peers: w.peers, title: w.title, resume, resumed, reconnecting, rtt_ms, keep_place, thread: std::sync::Mutex::new(Some(thread)) }), in_rx))
+        Ok((Arc::new(Self { out: out_tx, id, peers: w.peers, title: w.title, relay: w.relay, resume, resumed, reconnecting, rtt_ms, keep_place, thread: std::sync::Mutex::new(Some(thread)) }), in_rx))
     }
 
     /// A client with no server, for a direct session: what it is asked to send comes out of
     /// the returned receiver, for the direct link to carry.
     pub fn local(id: PeerId, peers: Vec<PeerInfo>) -> (Arc<Self>, mpsc::Receiver<ClientMsg>) {
         let (out, rx) = mpsc::channel();
-        (Arc::new(Self { out, id, peers, title: None, resume: None, resumed: false, reconnecting: Arc::default(), rtt_ms: Arc::default(), keep_place: Arc::default(), thread: std::sync::Mutex::new(None) }), rx)
+        (Arc::new(Self { out, id, peers, title: None, relay: None, resume: None, resumed: false, reconnecting: Arc::default(), rtt_ms: Arc::default(), keep_place: Arc::default(), thread: std::sync::Mutex::new(None) }), rx)
     }
 
     /// Closes the connection with no Leave: the server keeps our place for a while, and we

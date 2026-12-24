@@ -716,7 +716,8 @@ fn status(core: &Arc<Core>) -> Value {
                     "mic_muted": in_voice && if p.me { v.mic_muted || v.deafened } else { v.muted.contains(&p.id) },
                     "deafened": in_voice && if p.me { v.deafened } else { v.deaf.contains(&p.id) },
                     // Our voice connection with them (we in voice, they not us): "connecting",
-                    // "punching", "punched" (through a hole punched in the NAT) or "direct".
+                    // "punching", "punched" (through a hole punched in the NAT), "relayed"
+                    // (over the relay server) or "direct".
                     "voice_link": (!p.me && in_voice && v.joined).then(|| {
                         // In the order the member list shows it.
                         if v.punching.contains(&p.id) {
@@ -725,6 +726,8 @@ fn status(core: &Arc<Core>) -> Value {
                             "connecting"
                         } else if v.punched.contains(&p.id) {
                             "punched"
+                        } else if v.relayed.contains(&p.id) {
+                            "relayed"
                         } else {
                             "direct"
                         }

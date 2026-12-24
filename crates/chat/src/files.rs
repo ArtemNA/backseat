@@ -25,6 +25,16 @@ pub trait DataLink: Send + Sync {
     fn send_data(&self, peer: PeerId, data: Vec<u8>) -> bool;
     /// Bytes waiting to go out to `peer`; None when there is no open channel.
     fn buffered(&self, peer: PeerId) -> Option<u64>;
+    /// The largest file that may go to or from `peer` now: a pair on a relay (TURN) has a limit,
+    /// 0: no files. None: any.
+    fn max_file(&self, _peer: PeerId) -> Option<u64> {
+        None
+    }
+    /// Whether messages may go to `peer` now (a relay may take voice only). What was held back is
+    /// caught up on the next link.
+    fn chat(&self, _peer: PeerId) -> bool {
+        true
+    }
 }
 
 /// Tests only: STREAMER_DEBUG_CHAT_NO_CAPS: the limits are ignored (the spoiled variant).
@@ -127,6 +137,8 @@ pub(crate) struct Down {
     asked: u64,
     /// Its owner was busy with others (`BUSY`): asked again from then on.
     retry_at: Option<Instant>,
+    /// Too big for the relay the pair is on: it waits for a direct connection.
+    needs_direct: bool,
 }
 
 pub(crate) struct DownIo {
@@ -178,6 +190,11 @@ const MAX_UPS: usize = 64;
 pub(crate) const BUSY: &str = "too many at once";
 /// How long a download told `BUSY` waits before asking again.
 const BUSY_WAIT: Duration = Duration::from_secs(3);
+/// What the asker is told when the file is too big for the relay the pair is on: it waits for a
+/// direct connection, and asks again then, or this much later (the two may see it at different
+/// moments).
+const RELAY: &str = "too big for the relay";
+const RELAY_WAIT: Duration = Duration::from_secs(60);
 
 /// A file name from someone else, made safe to create in a folder: no folders in it, no
 /// characters Windows refuses, not a reserved device name, not too long.
@@ -892,7 +909,7 @@ impl Engine {
         let mut out = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part).map_err(|e| e.to_string())?;
         out.set_len(received).map_err(|e| e.to_string())?;
         out.seek(SeekFrom::Start(received)).map_err(|e| e.to_string())?;
-        let d = Down { file, conv: msg.conv, peer: None, xfer: 0, part, io: Arc::new(Mutex::new(DownIo { out: Some(std::io::BufWriter::with_capacity(1 << 20, out)), hasher })), received, state: FileState::Waiting { received }, told: Instant::now(), since: (Instant::now(), received), asked: 0, retry_at: None };
+        let d = Down { file, conv: msg.conv, peer: None, xfer: 0, part, io: Arc::new(Mutex::new(DownIo { out: Some(std::io::BufWriter::with_capacity(1 << 20, out)), hasher })), received, state: FileState::Waiting { received }, told: Instant::now(), since: (Instant::now(), received), asked: 0, retry_at: None, needs_direct: false };
         let whole = received == d.file.size;
         let io = d.io.clone();
         self.files.downs.lock().unwrap().insert(file_id.to_string(), d);
@@ -920,8 +937,16 @@ impl Engine {
             return;
         };
         let (xfer, offset, stop_old, rate) = {
+            let max = self.max_file(peer);
             let mut downs = self.files.downs.lock().unwrap();
             let Some(d) = downs.get_mut(file_id) else { return };
+            d.needs_direct = max.is_some_and(|m| d.file.size > m);
+            if d.needs_direct {
+                drop(downs);
+                eprintln!("chat: file {} is too big for the relay; it waits for a direct connection", &file_id[..8.min(file_id.len())]);
+                self.tell_file(file_id);
+                return;
+            }
             // Asked again while a request runs (a retry and the owner's return at once): the
             // old one stops (sent below, out of the lock), or it went on to its end into
             // nothing and held a place there.
@@ -942,6 +967,24 @@ impl Engine {
         eprintln!("chat: asking for file {} from byte {offset}{}", &file_id[..8.min(file_id.len())], if rate > 0 { format!(", at most {} KB/s", rate / 1024) } else { String::new() });
         self.send_frame(peer, &crate::engine::frame_fget(file_id, xfer, offset, rate));
         self.tell_file(file_id);
+    }
+
+    /// The largest file that may go to or from `peer` now (`DataLink::max_file`).
+    fn max_file(&self, peer: PeerId) -> Option<u64> {
+        let link = self.files.link.lock().unwrap().clone();
+        link.and_then(|l| l.max_file(peer))
+    }
+
+    /// Whether messages may go to `peer` now (`DataLink::chat`).
+    pub(crate) fn chat_goes(&self, peer: PeerId) -> bool {
+        let link = self.files.link.lock().unwrap().clone();
+        link.is_none_or(|l| l.chat(peer))
+    }
+
+    /// Whether a waiting download waits for a direct connection with its owner: it is too big
+    /// for the relay the pair is on.
+    pub fn needs_direct(&self, file_id: &str) -> bool {
+        self.files.downs.lock().unwrap().get(file_id).is_some_and(|d| d.needs_direct && matches!(d.state, FileState::Waiting { .. }))
     }
 
     /// Stops a download and removes its part.
@@ -998,6 +1041,7 @@ impl Engine {
             Some(l) if !self.allowed_conv(&l.conv, key) => Some("not yours to have"),
             Some(l) if std::fs::metadata(&l.path).map(|m| m.len()).ok() != Some(l.size) => Some("gone or changed"),
             Some(l) if offset > l.size => Some("bad offset"),
+            Some(l) if self.max_file(peer).is_some_and(|m| l.size > m) => Some(RELAY),
             _ => None,
         };
         let link = self.files.link.lock().unwrap().clone();
@@ -1097,11 +1141,12 @@ impl Engine {
             let mut downs = self.files.downs.lock().unwrap();
             let Some((id, d)) = downs.iter_mut().find(|(_, d)| d.xfer == xfer && d.peer == Some(peer)) else { return };
             d.peer = None;
-            if why == BUSY {
+            if why == BUSY || why == RELAY {
                 // Its owner sends many others now: this one waits its turn (pictures from a
                 // message of ten to a room of four were failed for good, review 2026-12-02).
                 d.state = FileState::Waiting { received: d.received };
-                d.retry_at = Some(Instant::now() + BUSY_WAIT);
+                d.needs_direct = why == RELAY;
+                d.retry_at = Some(Instant::now() + if why == RELAY { RELAY_WAIT } else { BUSY_WAIT });
                 (id.clone(), None)
             } else {
                 // Their words, one line (no control characters: round 2 of the 0.5 review).
@@ -1294,6 +1339,7 @@ impl Engine {
     /// Downloads whose owner was busy (`BUSY`) and whose wait is over ask again (the engine's
     /// tick, every few seconds).
     pub(crate) fn files_retry(&self) {
+        self.files_limits();
         let now = Instant::now();
         let ids: Vec<String> = {
             let mut downs = self.files.downs.lock().unwrap();
@@ -1308,6 +1354,32 @@ impl Engine {
         };
         for id in ids {
             self.request(&id);
+        }
+    }
+
+    /// The relay's limit changed while a pair is on it (the month's traffic runs out, or starts
+    /// over): a download now too big stops and waits, one held that fits now goes on.
+    fn files_limits(&self) {
+        let peers = self.peers();
+        let downs: Vec<(String, u64, String, Option<PeerId>, bool)> = self.files.downs.lock().unwrap().iter().map(|(id, d)| (id.clone(), d.file.size, d.file.owner.clone(), d.peer, d.needs_direct)).collect();
+        for (id, size, owner, from, held) in downs {
+            let Some(peer) = from.or_else(|| peers.iter().find(|(_, k, _)| *k == owner).map(|(p, _, _)| *p)) else { continue };
+            let fits = self.max_file(peer).is_none_or(|m| size <= m);
+            if from.is_some() && !fits {
+                let stopped = {
+                    let mut downs = self.files.downs.lock().unwrap();
+                    let Some(d) = downs.get_mut(&id).filter(|d| d.peer == from) else { continue };
+                    d.peer = None;
+                    d.needs_direct = true;
+                    d.state = FileState::Waiting { received: d.received };
+                    d.xfer
+                };
+                eprintln!("chat: file {} is too big for the relay now; it waits for a direct connection", &id[..8.min(id.len())]);
+                self.send_frame(peer, &crate::engine::frame_fstop(stopped));
+                self.tell_file(&id);
+            } else if from.is_none() && held && fits && self.files.downs.lock().unwrap().get(&id).is_some_and(|d| d.retry_at.is_none()) {
+                self.request(&id);
+            }
         }
     }
 
@@ -1586,13 +1658,15 @@ mod tests {
         text: Q<String>,
         data: Q<Vec<u8>>,
         up: Arc<AtomicBool>,
+        /// Each side's relay limit plus one (0: a direct link; 1: no files and no messages).
+        relay: [Arc<AtomicU64>; 2],
         events: [Arc<Mutex<Vec<Event>>>; 2],
         dir: PathBuf,
         /// File bytes delivered so far.
         moved: AtomicU64,
     }
 
-    struct Link(PeerId, Q<Vec<u8>>, Arc<AtomicBool>);
+    struct Link(PeerId, Q<Vec<u8>>, Arc<AtomicBool>, Arc<AtomicU64>);
     impl DataLink for Link {
         fn send_data(&self, peer: PeerId, data: Vec<u8>) -> bool {
             self.2.load(Ordering::SeqCst) && {
@@ -1603,6 +1677,12 @@ mod tests {
         fn buffered(&self, peer: PeerId) -> Option<u64> {
             self.2.load(Ordering::SeqCst).then(|| self.1.lock().unwrap().iter().filter(|(f, t, _)| *f == self.0 && *t == peer).map(|(_, _, d)| d.len() as u64).sum())
         }
+        fn max_file(&self, _: PeerId) -> Option<u64> {
+            self.3.load(Ordering::SeqCst).checked_sub(1)
+        }
+        fn chat(&self, _: PeerId) -> bool {
+            self.3.load(Ordering::SeqCst) != 1
+        }
     }
 
     impl Pair {
@@ -1611,14 +1691,15 @@ mod tests {
             let (text, data): (Q<String>, Q<Vec<u8>>) = (Arc::default(), Arc::default());
             let up = Arc::new(AtomicBool::new(false));
             let events = [Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![]))];
+            let relay: [Arc<AtomicU64>; 2] = Default::default();
             let mk = |id: PeerId| {
                 let (t, ev) = (text.clone(), events[id as usize - 1].clone());
                 let e = Arc::new(Engine::new(Identity::generate(), &format!("U{id}"), room_conv("r"), Box::new(SqliteStore::memory().unwrap()), move |to, f| t.lock().unwrap().push_back((id, to, f.to_string())), move |e| ev.lock().unwrap().push(e)));
-                e.attach_files(Arc::new(Link(id, data.clone(), up.clone())), dir.join(format!("dl{id}")));
+                e.attach_files(Arc::new(Link(id, data.clone(), up.clone(), relay[id as usize - 1].clone())), dir.join(format!("dl{id}")));
                 e
             };
             let e = [mk(1), mk(2)];
-            Pair { e, text, data, up, events, dir, moved: AtomicU64::new(0) }
+            Pair { e, text, data, up, relay, events, dir, moved: AtomicU64::new(0) }
         }
         fn link(&self) {
             self.up.store(true, Ordering::SeqCst);
@@ -1685,6 +1766,66 @@ mod tests {
             FileState::Done { path } => Some(path),
             _ => None,
         }
+    }
+
+    /// On a relay with a limit: a small file goes, a bigger one waits (whichever side knows of the
+    /// limit), one on its way stops when the limit falls, and each goes on once the pair is
+    /// connected directly.
+    #[test]
+    fn the_relay_s_limit_holds_big_files() {
+        let limit = |p: &Pair, side: usize, v: u64| p.relay[side].store(v, Ordering::SeqCst);
+        for side in [0, 1] {
+            let p = Pair::new();
+            p.link();
+            assert!(p.pump(|| p.e.iter().all(|e| !e.peers().is_empty()), || {}));
+            limit(&p, side, 200_001);
+            let small = p.e[0].share(p.e[0].room(), "", &[p.file(200_000)]).unwrap().files[0].file_id.clone();
+            let big = p.e[0].share(p.e[0].room(), "", &[p.file(200_001)]).unwrap().files[0].file_id.clone();
+            assert!(p.pump(|| p.e[1].read(|s| s.file_message(&big)).unwrap().is_some(), || {}));
+            p.e[1].download(&small).unwrap();
+            p.e[1].download(&big).unwrap();
+            assert!(p.pump(|| done(&p.e[1], &small).is_some() && p.e[1].needs_direct(&big), || {}), "side {side}");
+            assert_eq!(p.moved.load(Ordering::SeqCst), 200_000, "nothing of the big one went");
+            assert!(!p.e[1].needs_direct(&small));
+            p.cut();
+            limit(&p, side, 0);
+            p.link();
+            assert!(p.pump(|| done(&p.e[1], &big).is_some(), || {}), "goes on directly, side {side}");
+        }
+        let p = Pair::new();
+        p.link();
+        assert!(p.pump(|| p.e.iter().all(|e| !e.peers().is_empty()), || {}));
+        p.relay.iter().for_each(|r| r.store(10_000_001, Ordering::SeqCst));
+        let id = p.e[0].share(p.e[0].room(), "", &[p.file(3_000_000)]).unwrap().files[0].file_id.clone();
+        assert!(p.pump(|| p.e[1].read(|s| s.file_message(&id)).unwrap().is_some(), || {}));
+        p.e[1].download(&id).unwrap();
+        assert!(p.pump(|| p.moved.load(Ordering::SeqCst) > 500_000, || {}));
+        p.relay.iter().for_each(|r| r.store(1_000_001, Ordering::SeqCst));
+        p.e[1].files_retry();
+        assert!(p.e[1].needs_direct(&id));
+        // The month starts over: it goes on on the relay.
+        p.relay.iter().for_each(|r| r.store(10_000_001, Ordering::SeqCst));
+        p.e[1].files_retry();
+        assert!(p.pump(|| done(&p.e[1], &id).is_some(), || {}));
+    }
+
+    /// A relay for voice only: no message goes (and the sender is told), on a direct link it does.
+    #[test]
+    fn messages_wait_for_a_link_that_takes_them() {
+        let p = Pair::new();
+        p.link();
+        assert!(p.pump(|| p.e.iter().all(|e| !e.peers().is_empty()), || {}));
+        let seen = |t: &str| p.e[1].history(p.e[1].room(), None, 10).iter().any(|m| m.text == t);
+        p.e[0].send(p.e[0].room(), "one", None).unwrap();
+        assert!(p.pump(|| seen("one"), || {}));
+        p.relay.iter().for_each(|r| r.store(1, Ordering::SeqCst));
+        assert!(matches!(p.e[0].send(p.e[0].room(), "two", None), Err(SendError::NobodyOnline)));
+        assert!(!seen("two"));
+        p.cut();
+        p.relay.iter().for_each(|r| r.store(0, Ordering::SeqCst));
+        p.link();
+        assert!(p.pump(|| p.e[0].send(p.e[0].room(), "three", None).is_ok(), || {}));
+        assert!(p.pump(|| seen("three"), || {}));
     }
 
     /// A file is its first message's owner's: another member's message with that id (come

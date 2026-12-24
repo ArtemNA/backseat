@@ -10,6 +10,8 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 - When Backseat starts with Windows, it now opens its window instead of going straight to the tray. To keep it in the tray, turn off "Open the window at that start" in Settings, under "Start Backseat with Windows".
 
+**A way for friends who cannot connect directly.** A server can now offer a relay (TURN) for a pair with no direct connection: voice, chat and files up to a limit go through it, streams do not. The app says "over the server" beside such a friend, looks for a direct way again in the background, and moves back to it with no break in the voice. It works only on servers whose owner set it up (see the README), and both friends need this version for the way back.
+
 ## 0.6.0-beta.1
 
 **Only 0.5 and later talk to each other now.** Versions before 0.5 no longer connect with this one: no chat, voice or stream with them. When a friend in your room still has one, a bar at the top says who, so you can ask them to update (in their app: Settings, Updates). Your own rooms, chat history, keys and settings stay as they are, whatever version you update from.

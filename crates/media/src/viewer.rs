@@ -57,6 +57,8 @@ pub enum Link {
     Punching,
     Direct,
     Punched,
+    /// Up over the relay (TURN).
+    Relayed,
 }
 
 pub struct Viewer {
@@ -408,7 +410,13 @@ impl Viewer {
     pub fn link(&self) -> Link {
         if self.peer.up() {
             let hole = self.peer.on_hole() && std::env::var_os("STREAMER_DEBUG_LINK_NO_HOLE").is_none();
-            if hole { Link::Punched } else { Link::Direct }
+            if self.peer.relay().is_some() {
+                Link::Relayed
+            } else if hole {
+                Link::Punched
+            } else {
+                Link::Direct
+            }
         } else if self.peer.punching() {
             Link::Punching
         } else {

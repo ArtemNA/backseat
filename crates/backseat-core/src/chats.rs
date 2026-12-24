@@ -317,6 +317,12 @@ impl chat::DataLink for FileLink {
     fn buffered(&self, peer: u64) -> Option<u64> {
         self.0.upgrade()?.buffered(peer)
     }
+    fn max_file(&self, peer: u64) -> Option<u64> {
+        self.0.upgrade()?.relay_limits(peer).map(|a| a.max_file)
+    }
+    fn chat(&self, peer: u64) -> bool {
+        self.0.upgrade().and_then(|l| l.relay_limits(peer)).is_none_or(|a| a.chat)
+    }
 }
 
 /// Where a room's downloads go: Downloads\Backseat\<room> (STREAMER_CHAT_DOWNLOADS instead of
@@ -1118,6 +1124,11 @@ pub fn chat_force(room: &str, file_id: &str) {
 
 pub fn chat_upload_limited(room: &str, file_id: &str) -> bool {
     engine(room).is_some_and(|(e, _)| e.upload_limited(file_id))
+}
+
+/// Whether a waiting download waits for a direct connection (too big for the relay).
+pub fn chat_needs_direct(room: &str, file_id: &str) -> bool {
+    engine(room).is_some_and(|(e, _)| e.needs_direct(file_id))
 }
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 pub mod temp;
+pub mod turn;
 pub use temp::TempKey;
 
 #[derive(Clone, Copy, Debug)]
@@ -81,6 +82,12 @@ struct Peer {
     conn: u64,
     /// The connection broke and the peer has not come back yet.
     away: bool,
+    /// The relay login this member got (asked for again after each break); None: never asked.
+    relay: Option<protocol::relay::Login>,
+    /// It asked for the relay: it is told when the rules change, also back from `Off`.
+    relay_told: bool,
+    /// A login is being made for it.
+    relay_asked: bool,
 }
 
 /// A secret nobody else can guess: two hashes keyed from the OS's randomness.
@@ -150,6 +157,8 @@ pub struct Server {
     rooms: Mutex<Rooms>,
     next_id: AtomicU64,
     next_conn: AtomicU64,
+    /// The relay (TURN) for pairs with no direct path; None: there is none.
+    relay: Option<Arc<turn::Relay>>,
     /// Connections open now.
     connections: AtomicUsize,
     /// Bytes received from all clients, for checking that no media passes through.
@@ -168,7 +177,14 @@ impl Server {
 
     /// Like `with_temp`; `owner_only`: only signed codes and the rooms listed open.
     pub fn with_rooms(cfg: Config, temp: Option<TempKey>, owner_only: Option<std::collections::HashSet<String>>) -> Arc<Self> {
-        Arc::new(Self { cfg, temp, owner_only, rooms: Mutex::default(), next_id: AtomicU64::new(1), next_conn: AtomicU64::new(1), connections: AtomicUsize::new(0), bytes_in: AtomicU64::new(0) })
+        Self::with_relay(cfg, temp, owner_only, None)
+    }
+
+    /// Like `with_rooms`; `relay`: the TURN server pairs with no direct path may use. Its
+    /// traffic is watched only inside a tokio runtime (`watch_relay`, started by `serve`).
+    pub fn with_relay(cfg: Config, temp: Option<TempKey>, owner_only: Option<std::collections::HashSet<String>>, relay: Option<turn::Config>) -> Arc<Self> {
+        let relay = relay.map(|c| Arc::new(turn::Relay::new(c)));
+        Arc::new(Self { cfg, temp, owner_only, relay, rooms: Mutex::default(), next_id: AtomicU64::new(1), next_conn: AtomicU64::new(1), connections: AtomicUsize::new(0), bytes_in: AtomicU64::new(0) })
     }
 
     pub fn router(self: &Arc<Self>) -> Router {
@@ -187,12 +203,102 @@ impl Server {
         self.rooms.lock().unwrap().peers.len()
     }
 
+    /// The relay, if `room` may use it.
+    fn relay_for(&self, room: &str) -> Option<&Arc<turn::Relay>> {
+        let signed = || self.temp.as_ref().is_some_and(|k| k.check(room).is_some());
+        self.relay.as_ref().filter(|r| r.room_may(room, signed()))
+    }
+
+    /// Answers `ClientMsg::Relay`: the rules and a login. The login is made out of the locks (a
+    /// request to the provider), one at a time per member, and handed out again while fresh.
+    fn give_login(self: &Arc<Self>, id: PeerId) -> Option<String> {
+        use protocol::relay::{NOT_HERE, UNAVAILABLE};
+        let mut rooms = self.rooms.lock().unwrap();
+        let p = rooms.peers.get_mut(&id)?;
+        let Some(relay) = self.relay_for(&p.room).cloned() else { return Some(NOT_HERE.into()) };
+        p.relay_told = true;
+        let rules = relay.rules();
+        if rules.allow.nothing() {
+            p.tx.send(ServerMsg::Relay { rules, login: None });
+            return None;
+        }
+        if let Some(login) = p.relay.clone().filter(|l| relay.fresh(l)) {
+            p.tx.send(ServerMsg::Relay { rules, login: Some(login) });
+            return None;
+        }
+        if std::mem::replace(&mut p.relay_asked, true) {
+            return None;
+        }
+        drop(rooms);
+        let me = self.clone();
+        tokio::spawn(async move {
+            let r = relay.clone();
+            let made = tokio::task::spawn_blocking(move || r.login()).await.unwrap_or_else(|_| Err("the request broke".into()));
+            let mut rooms = me.rooms.lock().unwrap();
+            // The traffic may have run out meanwhile: the login is then not given (and
+            // `take_back` has it).
+            let rules = relay.rules();
+            let Some(p) = rooms.peers.get_mut(&id) else { return };
+            p.relay_asked = false;
+            match made {
+                Ok(login) => {
+                    let login = (!rules.allow.nothing()).then_some(login);
+                    p.relay = login.clone();
+                    p.tx.send(ServerMsg::Relay { rules, login });
+                }
+                Err(e) => {
+                    eprintln!("server: relay: no login: {e}");
+                    p.tx.send(ServerMsg::Error { message: UNAVAILABLE.into() });
+                }
+            }
+        });
+        None
+    }
+
+    /// Reads the relay's traffic every few minutes, and tells everyone who asked for the relay when
+    /// the rules change; at the limit's end the logins are taken back.
+    async fn watch_relay(server: std::sync::Weak<Self>, relay: Arc<turn::Relay>) {
+        let Some(every) = relay.cfg.meter.as_ref().map(|m| m.every) else { return };
+        let mut told = relay.rules();
+        loop {
+            let r = relay.clone();
+            match tokio::task::spawn_blocking(move || r.measure()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("server: relay: the traffic is not known: {e}"),
+                Err(_) => eprintln!("server: relay: reading the traffic broke"),
+            }
+            let rules = relay.rules();
+            let Some(me) = server.upgrade() else { return };
+            if (rules.level, rules.allow) != (told.level, told.allow) {
+                println!("server: relay: {:?}, {}% of the month used", rules.level, rules.used_pct.map_or("?".into(), |p| p.to_string()));
+                let mut rooms = me.rooms.lock().unwrap();
+                for p in rooms.peers.values_mut().filter(|p| p.relay_told) {
+                    p.tx.send(ServerMsg::Relay { rules: rules.clone(), login: None });
+                    if rules.allow.nothing() {
+                        p.relay = None;
+                    }
+                }
+            }
+            told = rules;
+            drop(me);
+            // Each round while it is off: one that could not be taken back is tried again.
+            if told.level == protocol::relay::Level::Off {
+                let r = relay.clone();
+                let _ = tokio::task::spawn_blocking(move || r.take_back()).await;
+            }
+            tokio::time::sleep(every).await;
+        }
+    }
+
     /// Applies one message from `id`. Returns an error to send back, if any.
-    fn handle(&self, id: PeerId, msg: ClientMsg) -> Option<String> {
+    fn handle(self: &Arc<Self>, id: PeerId, msg: ClientMsg) -> Option<String> {
+        if msg == ClientMsg::Relay {
+            return self.give_login(id);
+        }
         let mut rooms = self.rooms.lock().unwrap();
         match msg {
             ClientMsg::Join { .. } => Some("already joined".into()),
-            ClientMsg::Alive | ClientMsg::Leave => None,
+            ClientMsg::Alive | ClientMsg::Leave | ClientMsg::Relay => None,
             ClientMsg::SetStreaming { streaming } => {
                 let p = rooms.peers.get_mut(&id)?;
                 p.info.streaming = streaming;
@@ -314,6 +420,7 @@ impl Server {
 
     fn join_checked(&self, room: String, name: String, title: Option<String>, resume: Option<Resume>, tx: Outbox) -> Result<(PeerId, u64), String> {
         let conn = self.next_conn.fetch_add(1, Ordering::Relaxed);
+        let relay = self.relay_for(&room).map(|r| r.rules());
         let mut rooms = self.rooms.lock().unwrap();
         if let Some(r) = resume {
             let others: Vec<PeerInfo> = rooms.peers.iter().filter(|(k, p)| **k != r.id && p.room == room).map(|(_, p)| p.info.clone()).collect();
@@ -322,7 +429,7 @@ impl Server {
                 p.tx = tx.clone();
                 p.conn = conn;
                 p.away = false;
-                tx.send(ServerMsg::Welcome { id: r.id, room, peers: others, title, token: Some(r.token) });
+                tx.send(ServerMsg::Welcome { id: r.id, room, peers: others, title, token: Some(r.token), relay });
                 return Ok((r.id, conn));
             }
             // Too late or unknown: an ordinary join below, with a new id.
@@ -339,9 +446,9 @@ impl Server {
         }
         let title = rooms.titles.get(&room).cloned();
         let token = new_token(id);
-        tx.send(ServerMsg::Welcome { id, room: room.clone(), peers: members, title, token: Some(token.clone()) });
+        tx.send(ServerMsg::Welcome { id, room: room.clone(), peers: members, title, token: Some(token.clone()), relay });
         rooms.broadcast(&room, id, &ServerMsg::PeerJoined { peer: info.clone() });
-        rooms.peers.insert(id, Peer { info, room, tx, watching: HashSet::new(), token, conn, away: false });
+        rooms.peers.insert(id, Peer { info, room, tx, watching: HashSet::new(), token, conn, away: false, relay: None, relay_told: false, relay_asked: false });
         Ok((id, conn))
     }
 
@@ -677,5 +784,8 @@ async fn session(server: Arc<Server>, socket: WebSocket) {
 
 /// Serves until the process ends.
 pub async fn serve(listener: tokio::net::TcpListener, server: Arc<Server>) -> std::io::Result<()> {
+    if let Some(relay) = &server.relay {
+        tokio::spawn(Server::watch_relay(Arc::downgrade(&server), relay.clone()));
+    }
     axum::serve(listener, server.router()).await
 }

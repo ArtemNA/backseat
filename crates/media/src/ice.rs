@@ -17,6 +17,50 @@ pub fn configure(webrtc: &gst::Element, ice: &IceConfig) {
     if let Some(stun) = &ice.stun {
         webrtc.set_property("stun-server", stun);
     }
+    if !ice.turn.is_empty() {
+        for url in &ice.turn {
+            if !webrtc.emit_by_name::<bool>("add-turn-server", &[url]) {
+                eprintln!("ice: a relay address was not taken");
+            }
+        }
+        // Nothing direct beside it: such a link is made when that failed, and what may go through
+        // depends on knowing which way it goes.
+        webrtc.set_property_from_str("ice-transport-policy", "relay");
+    }
+}
+
+/// `login`'s addresses as webrtcbin takes them: one each over UDP, TCP and TLS (every one more
+/// is one more place kept on the relay and more pairs for ICE to try).
+pub fn turn_urls(login: &protocol::relay::Login) -> Vec<String> {
+    let enc = |s: &str| s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+    let (user, pass) = (enc(&login.username), enc(&login.credential));
+    let mut ways = std::collections::HashSet::new();
+    login
+        .urls
+        .iter()
+        .filter_map(|u| {
+            let (scheme, rest) = u.split_once(':').filter(|(s, _)| matches!(*s, "turn" | "turns"))?;
+            let tcp = rest.contains("transport=tcp");
+            // Only what an address holds: a server's text goes into a URL.
+            if !rest.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._:[]?=".contains(&b)) || !ways.insert((scheme.to_string(), tcp)) {
+                return None;
+            }
+            Some(format!("{scheme}://{user}:{pass}@{rest}"))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn relay_addresses_carry_the_login() {
+        let urls = ["turn:t.example:3478?transport=udp", "turn:t.example:3478?transport=tcp", "turn:t.example:80?transport=tcp", "turns:t.example:443?transport=tcp", "stun:t.example:3478", "turn:evil/x@y"];
+        let l = protocol::relay::Login { urls: urls.map(String::from).to_vec(), username: "1:a".into(), credential: "p/w@".into(), ends: None };
+        assert_eq!(
+            super::turn_urls(&l),
+            ["turn://1%3Aa:p%2Fw%40@t.example:3478?transport=udp", "turn://1%3Aa:p%2Fw%40@t.example:3478?transport=tcp", "turns://1%3Aa:p%2Fw%40@t.example:443?transport=tcp"]
+        );
+    }
 }
 
 /// After the remote description: the other side's punched address as one more candidate
@@ -170,6 +214,10 @@ pub fn ready(webrtc: &gst::Element) -> Arc<AtomicBool> {
         Pc::Disconnected | Pc::Failed | Pc::Closed => r.store(false, Ordering::SeqCst),
         _ => {}
     });
+    // One taken into use after it came up (the direct link found beside the relay).
+    if webrtc.property::<Pc>("connection-state") == Pc::Connected {
+        ready.store(true, Ordering::SeqCst);
+    }
     ready
 }
 

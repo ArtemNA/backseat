@@ -59,6 +59,8 @@ fn main() {
     // Voice: in it all along with a tone (`--voice HZ`).
     let mut voice_tone = None::<f64>;
     let mut stream_kbit = 3000u32;
+    // Media waits for the chat's link proof, as in the app (`--prove 1`, with --db and --key).
+    let mut prove = false;
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < argv.len() {
@@ -67,7 +69,7 @@ fn main() {
             "--server" => server = Some(val),
             "--room" => room = val,
             "--name" => name = val,
-            "--stun" => ice = IceConfig { stun: (val != "none").then_some(val), pinned: None },
+            "--stun" => ice = IceConfig { stun: (val != "none").then_some(val), ..IceConfig::default() },
             "--seconds" => seconds = val.parse().unwrap_or(30),
             "--leave-after" => leave_after = val.parse().unwrap_or(0),
             "--db" => db = Some(val),
@@ -82,6 +84,7 @@ fn main() {
             "--off" => off = val.parse().unwrap_or(3),
             "--blast" => blast = val.parse().unwrap_or(0),
             "--voice" => voice_tone = val.parse().ok(),
+            "--prove" => prove = val == "1",
             "--kbit" => stream_kbit = val.parse().unwrap_or(3000),
             "--caps" => caps = val.split([',', ' ']).filter_map(|x| x.parse().ok()).collect(),
             _ => {
@@ -200,6 +203,10 @@ fn main() {
             let me = chat::Identity::load_or_create(std::path::Path::new(&key)).expect("chat key");
             let store = chat::SqliteStore::open(std::path::Path::new(&db)).expect("chat store");
             let links: Weak<media::chat::ChatLinks> = Arc::downgrade(&chat);
+            let proofs = links.clone();
+            if prove {
+                chat.require_proof();
+            }
             let e = Arc::new(chat::Engine::new(
                 me,
                 &name,
@@ -210,13 +217,18 @@ fn main() {
                         l.send_text(to, f);
                     }
                 },
-                |ev| match ev {
+                move |ev| match ev {
                     chat::Event::Message { msg, live } => {
                         let conv = if msg.conv.starts_with("dm:") { "dm" } else { "room" };
                         println!("chatmsg {} {conv} {} {}", if live { "live" } else { "sync" }, msg.name, msg.text);
                     }
                     chat::Event::Delivered { id, count } => println!("chatdelivered {id} {count}"),
-                    chat::Event::Peer { peer, name, .. } => println!("chatpeer {peer} {name}"),
+                    chat::Event::Peer { peer, name, .. } => {
+                        println!("chatpeer {peer} {name}");
+                        if let (Some(l), Some(on)) = (proofs.upgrade(), media::chat::current_link()) {
+                            l.proven_on(peer, &on);
+                        }
+                    }
                     chat::Event::PeerGone { peer } => println!("chatpeergone {peer}"),
                     chat::Event::File { file_id, state } => match state {
                         chat::FileState::Done { path } => println!("chatfile {} done {}", &file_id[..8], path.display()),
@@ -258,6 +270,12 @@ fn main() {
                     }
                     fn buffered(&self, peer: u64) -> Option<u64> {
                         self.0.upgrade()?.buffered(peer)
+                    }
+                    fn max_file(&self, peer: u64) -> Option<u64> {
+                        self.0.upgrade()?.relay_limits(peer).map(|a| a.max_file)
+                    }
+                    fn chat(&self, peer: u64) -> bool {
+                        self.0.upgrade().and_then(|l| l.relay_limits(peer)).is_none_or(|a| a.chat)
                     }
                 }
                 e.attach_files(Arc::new(L(Arc::downgrade(&chat))), d.into());
@@ -380,7 +398,8 @@ fn main() {
             indirect.sort();
             let indirect: Vec<String> = indirect.iter().map(|x| x.to_string()).collect();
             let peers: Vec<String> = s.peers().iter().filter(|p| p.id != s.id).map(|p| format!("{}={}", p.id, p.name)).collect();
-            println!("chat: t {} links [{}] got [{}] away [{}] peers [{}] direct [{}] data out {} KB in {} KB", el.as_secs(), states.join(" "), counts.join(" "), away.join(" "), peers.join(" "), indirect.join(" "), data_out / 1024, data_in.load(std::sync::atomic::Ordering::Relaxed) / 1024);
+            let relayed: Vec<String> = chat.states().iter().filter(|(id, _)| chat.relay_limits(*id).is_some()).map(|(id, _)| id.to_string()).collect();
+            println!("chat: t {} links [{}] got [{}] away [{}] peers [{}] direct [{}] relay [{}] data out {} KB in {} KB", el.as_secs(), states.join(" "), counts.join(" "), away.join(" "), peers.join(" "), indirect.join(" "), relayed.join(" "), data_out / 1024, data_in.load(std::sync::atomic::Ordering::Relaxed) / 1024);
         }
     }
     if let Some(e) = &engine {
