@@ -240,6 +240,17 @@ pub enum Age {
     Silent,
 }
 
+/// How the punching for a broken link ended (`ChatLinks::punch_until_through`).
+enum Through {
+    /// A new link is made or on its way, or this is over.
+    Done,
+    /// None yet: the relay is due, or (without one) the offering side had no answer
+    /// UNANSWERED_MAX times and tries directly after all.
+    Not,
+    /// No hole can be made between the two any more.
+    NoWay,
+}
+
 /// Why a link is made anew (`ChatLinks::failed`).
 #[derive(Clone, Copy, PartialEq)]
 enum Why {
@@ -313,6 +324,9 @@ pub struct ChatLinks {
     tries: Mutex<HashMap<PeerId, u32>>,
     /// When the link with a member was last seen open (each keepalive round): `recently_up`.
     last_up: Mutex<HashMap<PeerId, Instant>>,
+    /// Since when there has been no link with a member that broke or did not open (until one is
+    /// open again): `relay_due`.
+    down: Mutex<HashMap<PeerId, Instant>>,
     /// Members whose link `reconnect` is making anew (between taking the old one out and
     /// putting the new one in): their "hi" makes no link of its own meanwhile.
     remaking: Mutex<std::collections::HashSet<PeerId>>,
@@ -359,7 +373,7 @@ fn no_reconnect() -> bool {
 impl ChatLinks {
     pub fn new(me: PeerId, ice: IceConfig, puncher: Arc<Puncher>, out: impl Fn(PeerId) -> Arc<dyn Outbox> + Send + Sync + 'static) -> Arc<Self> {
         let _ = epoch();
-        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), kinds: Mutex::default(), told: Mutex::default(), peers: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), on_data: Arc::default(), on_clock: Arc::default(), stopped: AtomicBool::new(false), need_proof: AtomicBool::new(false), me_weak: Default::default(), tries: Mutex::default(), last_up: Mutex::default(), remaking: Mutex::default(), needs_hole: Mutex::default(), making: Mutex::default(), made: std::sync::Condvar::new(), relay: Mutex::default(), trials: Mutex::default(), trial_holes: Mutex::default() });
+        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), kinds: Mutex::default(), told: Mutex::default(), peers: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), on_data: Arc::default(), on_clock: Arc::default(), stopped: AtomicBool::new(false), need_proof: AtomicBool::new(false), me_weak: Default::default(), tries: Mutex::default(), last_up: Mutex::default(), down: Mutex::default(), remaking: Mutex::default(), needs_hole: Mutex::default(), making: Mutex::default(), made: std::sync::Condvar::new(), relay: Mutex::default(), trials: Mutex::default(), trial_holes: Mutex::default() });
         let _ = c.me_weak.set(Arc::downgrade(&c));
         // The other side started punching for our link (its failure came first): join in. Also
         // for an open link on a punched hole that went quiet (its break, seen there first: it
@@ -548,6 +562,7 @@ impl ChatLinks {
         self.relay_gone(id);
         self.kinds.lock().unwrap().remove(&id);
         self.told.lock().unwrap().remove(&id);
+        self.down.lock().unwrap().remove(&id);
         self.peers.lock().unwrap().remove(&id);
     }
 
@@ -662,7 +677,11 @@ impl ChatLinks {
             if !self.told.lock().unwrap().contains_key(&from) {
                 self.tell_version(from, TELL_AGAIN);
             }
+            self.tell_back(from);
             self.out(from).send("hi", "");
+        } else if kind == "v" {
+            // Told again: ours may have been lost too.
+            self.tell_back(from);
         }
         if kind == "v" {
             self.heard_version(from, payload);
@@ -771,6 +790,7 @@ impl ChatLinks {
             let (mut t, mut u, mut h) = (self.tries.lock().unwrap(), self.last_up.lock().unwrap(), self.needs_hole.lock().unwrap());
             for (id, on_hole) in up {
                 t.remove(&id);
+                self.down.lock().unwrap().remove(&id);
                 u.insert(id, Instant::now());
                 match on_hole {
                     Some(true) => {
@@ -792,6 +812,9 @@ impl ChatLinks {
     /// One message of the link with `from` ("m/" taken off).
     fn handle(&self, from: PeerId, kind: &str, payload: &str) {
         if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.note_back(from, kind, payload) {
             return;
         }
         // A link with them being made: its answer, candidates or "hi" are for it.
@@ -1248,8 +1271,8 @@ impl ChatLinks {
         let Some(me) = self.me_weak.get().cloned() else { return };
         std::thread::spawn(move || {
             let Some(c) = me.upgrade() else { return };
-            let found = c.links.lock().unwrap().get(&id).filter(|l| l.webrtc == w).map(|l| (l.handled.clone(), l.offerer, l.hole.is_some(), l.was_open.clone(), l.relayed.load(Ordering::SeqCst)));
-            let Some((handled, offerer, on_hole, was_open, relayed)) = found else { return };
+            let found = c.links.lock().unwrap().get(&id).filter(|l| l.webrtc == w).map(|l| (l.handled.clone(), l.offerer, l.hole.is_some(), l.was_open.clone(), l.relayed.load(Ordering::SeqCst), l.made));
+            let Some((handled, offerer, on_hole, was_open, relayed, made)) = found else { return };
             if handled.swap(true, Ordering::SeqCst) || no_reconnect() {
                 return;
             }
@@ -1271,6 +1294,7 @@ impl ChatLinks {
                 return;
             }
             let current = |c: &ChatLinks| c.links.lock().unwrap().get(&id).is_some_and(|l| l.webrtc == w) && !opened();
+            c.down.lock().unwrap().entry(id).or_insert(if never_open { made } else { Instant::now() });
             // Asked for early, so it is here when the punch came to nothing.
             c.ask_login();
             // One that never opened over the relay: directly again.
@@ -1319,11 +1343,15 @@ impl ChatLinks {
             }
             // Both sides have a hole for the next link.
             let mut got_hole = false;
+            // None can be made between the two: the relay without waiting (`relay_due`).
+            let mut no_way = false;
             let punch = !over_relay && !relayed && (!was_up || anew) && std::env::var_os("STREAMER_DEBUG_PUNCH_OFF").is_none();
             if punch && c.hole_only(id) {
                 drop(c);
-                if !Self::punch_until_through(&me, id, &w, offerer, never_open, &opened) {
-                    return;
+                match Self::punch_until_through(&me, id, &w, offerer, never_open, &opened) {
+                    Through::Done => return,
+                    Through::Not => {}
+                    Through::NoWay => no_way = true,
                 }
             } else if punch {
                 // One chat punch a minute in the whole process (see CHAT_PUNCHED).
@@ -1339,7 +1367,7 @@ impl ChatLinks {
                             break;
                         }
                         // The relay needs no punch.
-                        if me.upgrade().is_some_and(|c| c.relay_ready()) {
+                        if me.upgrade().is_some_and(|c| c.relay_due(id)) {
                             break;
                         }
                         eprintln!("chat: another chat hole was punched lately; punching for {id} in {} s", w.as_secs());
@@ -1359,8 +1387,10 @@ impl ChatLinks {
                 if !current(&c) {
                     return;
                 }
-                if let Some(hole) = hole {
+                no_way = hole == Some(Punched::NoWay);
+                if let Some(Punched::Hole(hole)) = hole {
                     c.pinned.lock().unwrap().insert(id, (hole, Instant::now()));
+                    c.not_via(id);
                     if offerer {
                         // Their hole kept first, or their new link would not sit on it.
                         drop(c);
@@ -1382,8 +1412,9 @@ impl ChatLinks {
             }
             // Neither directly nor through a hole.
             if !over_relay && !relayed && !got_hole && (!was_up || anew) {
-                over_relay = c.relay_ready();
-                if !over_relay {
+                let ready = c.relay_ready();
+                over_relay = ready && (no_way || c.relay_due(id));
+                if !ready {
                     c.no_way(id);
                 }
             }
@@ -1414,13 +1445,38 @@ impl ChatLinks {
                     drop(c);
                 }
                 let started = Instant::now();
+                let mut asked = started;
+                // One that does not know the relay (0.6.0-beta.1) punches again instead of offering:
+                // its punch is met here. It had no answer, and the pair went over the relay though
+                // the way was free again (2026-12-24).
+                // Tests only: STREAMER_DEBUG_PUNCH_NO_JOIN: not met (the spoiled variant).
+                let join = std::env::var_os("STREAMER_DEBUG_PUNCH_NO_JOIN").is_none() && std::env::var_os("STREAMER_DEBUG_PUNCH_OFF").is_none();
                 while started.elapsed() < Duration::from_secs(30) {
-                    std::thread::sleep(Duration::from_secs(4));
+                    std::thread::sleep(Duration::from_millis(300));
                     let Some(c) = me.upgrade() else { return };
                     if !current(&c) || c.stopped.load(Ordering::SeqCst) {
                         return;
                     }
-                    c.out(id).send("hi", "again");
+                    if join && c.puncher.asked_lately(id, "chat") && c.puncher.pause_left(id, "chat").is_zero() {
+                        eprintln!("chat: {id} punches again; meeting it");
+                        let puncher = c.puncher.clone();
+                        drop(c);
+                        let got = puncher.punch_told(id, "chat");
+                        let Some(c) = me.upgrade() else { return };
+                        if !current(&c) {
+                            return;
+                        }
+                        if let Ok(Punched::Hole(hole)) = got {
+                            c.pinned.lock().unwrap().insert(id, (hole, Instant::now()));
+                            c.not_via(id);
+                            puncher.send_done(id, "chat");
+                        }
+                        continue;
+                    }
+                    if asked.elapsed() >= Duration::from_secs(4) {
+                        asked = Instant::now();
+                        c.out(id).send("hi", "again");
+                    }
                 }
                 // Nothing came of it in 30 s (their signaling down, say): the link may be found
                 // dead or stuck again and asked anew, not left as it is for good (it carries the
@@ -1443,10 +1499,8 @@ impl ChatLinks {
     /// The failed link `w` with `id`, of a pair that needs a hole: punches until both sides have
     /// one (the offering side then makes the link on it), with the puncher's pauses. No direct try
     /// in between: it cannot work for such a pair, and it replaced the link the other side was
-    /// punching for (2026-12-23: 25 direct tries in 3 minutes, no punch). True: a direct try is
-    /// due after all (no hole can be made between the two any more, or the offering side had no
-    /// answer UNANSWERED_MAX times), or the relay can be used. False: a new link is made or on its way, or this is over.
-    fn punch_until_through(me: &Weak<Self>, id: PeerId, w: &gst::Element, offerer: bool, never_open: bool, opened: &dyn Fn() -> bool) -> bool {
+    /// punching for (2026-12-23: 25 direct tries in 3 minutes, no punch).
+    fn punch_until_through(me: &Weak<Self>, id: PeerId, w: &gst::Element, offerer: bool, never_open: bool, opened: &dyn Fn() -> bool) -> Through {
         let on = || me.upgrade().filter(|c| !c.stopped.load(Ordering::SeqCst) && c.links.lock().unwrap().get(&id).is_some_and(|l| &l.webrtc == w) && !opened());
         let step = Duration::from_millis(300);
         let mut unanswered = 0;
@@ -1455,7 +1509,7 @@ impl ChatLinks {
             // The puncher's pause; and for a link not open lately one chat punch a minute in the
             // whole process (CHAT_PUNCHED), but for one the other side has started.
             loop {
-                let Some(c) = on() else { return false };
+                let Some(c) = on() else { return Through::Done };
                 let mut left = c.puncher.pause_left(id, "chat");
                 if left.is_zero() {
                     let mut last = CHAT_PUNCHED.lock().unwrap();
@@ -1468,8 +1522,8 @@ impl ChatLinks {
                 if left.is_zero() {
                     break;
                 }
-                if c.relay_ready() {
-                    return true;
+                if c.relay_due(id) {
+                    return Through::Not;
                 }
                 if told.is_zero() {
                     told = left;
@@ -1479,7 +1533,7 @@ impl ChatLinks {
                 std::thread::sleep(left.min(step));
             }
             told = Duration::ZERO;
-            let Some(c) = on() else { return false };
+            let Some(c) = on() else { return Through::Done };
             let puncher = c.puncher.clone();
             drop(c);
             let started = Instant::now();
@@ -1491,12 +1545,13 @@ impl ChatLinks {
                     continue;
                 }
             };
-            let Some(c) = on() else { return false };
+            let Some(c) = on() else { return Through::Done };
             match got {
                 Punched::Hole(hole) => {
                     unanswered = 0;
                     c.pinned.lock().unwrap().insert(id, (hole, Instant::now()));
                     if !offerer {
+                        c.not_via(id);
                         puncher.send_done(id, "chat");
                     }
                     drop(c);
@@ -1504,46 +1559,47 @@ impl ChatLinks {
                         // Only on both holes: a link on ours alone fails.
                         if puncher.wait_done(id, "chat", started, Duration::from_secs(8)) {
                             if let Some(c) = on() {
+                                c.not_via(id);
                                 if !never_open {
                                     c.reconnect(id);
                                 } else if !c.reconnect_unopened(id, w) {
                                     opened();
                                 }
                             }
-                            return false;
+                            return Through::Done;
                         }
                     } else {
                         // Their new link replaces this one.
                         let until = Instant::now() + Duration::from_secs(10);
                         while Instant::now() < until {
                             if on().is_none() {
-                                return false;
+                                return Through::Done;
                             }
                             std::thread::sleep(step);
                         }
                     }
-                    let Some(c) = on() else { return false };
+                    let Some(c) = on() else { return Through::Done };
                     c.pinned.lock().unwrap().remove(&id);
-                    if c.relay_ready() {
-                        return true;
+                    if c.relay_due(id) {
+                        return Through::Not;
                     }
                     eprintln!("chat: only our side has a hole with {id}; punching again");
                 }
                 Punched::Nothing => {
                     unanswered = 0;
-                    if c.relay_ready() {
-                        return true;
+                    if c.relay_due(id) {
+                        return Through::Not;
                     }
                     c.no_way(id);
                 }
                 Punched::NoWay => {
                     c.needs_hole.lock().unwrap().remove(&id);
-                    return true;
+                    return Through::NoWay;
                 }
                 Punched::Unanswered => {
                     unanswered += 1;
-                    if (offerer && unanswered >= UNANSWERED_MAX) || c.relay_ready() {
-                        return true;
+                    if c.relay_due(id) || (offerer && unanswered >= UNANSWERED_MAX && !c.relay_ready()) {
+                        return Through::Not;
                     }
                     if unanswered >= UNANSWERED_MAX {
                         c.no_way(id);
@@ -1820,7 +1876,7 @@ mod tests {
         assert!(take().is_empty() && c.states().is_empty() && c.peer(4).is_none() && c.is_old(4));
         c.on_message(4, "v", "2");
         assert!(c.outdated().is_empty() && c.peer(4).is_some());
-        assert_eq!(take(), [("m/hi".to_string(), String::new())]);
+        assert_eq!(take(), [("m/x-can".to_string(), "punch".to_string()), ("m/hi".to_string(), String::new())]);
         // 0.3: its version never comes, its "t/" messages do.
         c.on_old_message(3);
         assert_eq!(take(), [("m/v".to_string(), crate::link::VERSION.to_string())]);

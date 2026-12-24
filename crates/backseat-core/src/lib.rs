@@ -495,6 +495,8 @@ pub struct VoiceView {
     pub punched: Vec<u64>,
     /// And up over the relay.
     pub relayed: Vec<u64>,
+    /// Of those, whom a direct way is looked for to meanwhile.
+    pub relay_looks: Vec<u64>,
     /// Push-to-talk is on, and whether its key is down now.
     pub ptt: bool,
     pub talking: bool,
@@ -584,7 +586,9 @@ pub fn voice_view(app: &App) -> VoiceView {
     for l in [&mut connecting, &mut punching, &mut punched, &mut relayed] {
         l.sort_unstable();
     }
-    VoiceView { joined: voice.is_some(), members, speaking, mic_muted, deafened, muted, deaf, connecting, punching, punched, relayed, ptt, talking, elsewhere }
+    let chat = s.chat();
+    let relay_looks = relayed.iter().copied().filter(|id| chat.as_ref().is_some_and(|c| c.relay_looks(*id))).collect();
+    VoiceView { joined: voice.is_some(), members, speaking, mic_muted, deafened, muted, deaf, connecting, punching, punched, relayed, relay_looks, ptt, talking, elsewhere }
 }
 
 fn cue(app: &App, c: media::sounds::Cue) {

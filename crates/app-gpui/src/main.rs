@@ -1409,7 +1409,7 @@ fn voice_link(v: &backseat_core::VoiceView, id: u64) -> &'static str {
     } else if v.punched.contains(&id) {
         "punched"
     } else if v.relayed.contains(&id) {
-        "relayed"
+        if v.relay_looks.contains(&id) { "relayed_looks" } else { "relayed" }
     } else {
         "direct"
     }
@@ -1423,6 +1423,7 @@ fn link_look(link: &str) -> Option<(&'static str, u32, &'static str)> {
         "connecting" => ("icons/loader-circle.svg", color::muted(), "voice.link_connecting"),
         "punched" => ("icons/link-2.svg", color::quiet(), "voice.link_punched"),
         "relayed" => ("icons/server.svg", color::quiet(), "voice.link_relayed"),
+        "relayed_looks" => ("icons/server.svg", color::quiet(), "voice.link_relayed_looks"),
         _ => return None,
     })
 }

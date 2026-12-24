@@ -211,8 +211,10 @@ export class Links extends EventTarget {
     if (!this.#known.has(peer)) {
       this.#known.add(peer);
       this.#say(peer, 'v', this.#version);
+      // A direct way can be looked for beside the relay; a browser punches no holes for it.
+      this.#say(peer, 'x-can', '1');
       this.#say(peer, 'hi');
-    }
+    } else if (kind === 'v') this.#say(peer, 'x-can', '1');
     const link = this.#links.get(peer);
     if (kind === 'hi') {
       if (!link) this.#make(peer);

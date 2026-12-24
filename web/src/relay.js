@@ -131,15 +131,15 @@ export class Relay {
 
   /**
    * A link with `peer` broke that had been up, `relayed`: over the relay or not. True: the next
-   * one goes over it at once: that one was on it, or a direct one found beside it lately.
+   * one goes over it at once: that one was on it, or a direct one found beside it lately (it held for less than the first wait).
    */
   broke(peer, relayed) {
     if (!this.#rules) return false;
     const b = this.#backOf(peer), [first, max] = this.#waits;
     b.due = null;
     if (b.returned === null) return relayed;
-    const lately = Date.now() - b.returned < max;
-    // One that held for the longest wait starts over.
+    const lately = Date.now() - b.returned < first;
+    // One that held for longer starts over.
     b.wait = lately ? Math.min((b.wait ?? first) * 3, max) : null;
     b.returned = null;
     return relayed || lately;
