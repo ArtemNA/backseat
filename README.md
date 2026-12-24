@@ -172,7 +172,7 @@ Good to know before you use it:
 
 ## On a phone or tablet
 
-*In the making. The web app works today; "Add a phone" on the PC is in no released version yet.*
+*In beta: "Add a phone" on the PC is in Backseat 0.6.0-beta.2 and later.*
 
 A web app, with nothing to get from a store: **<https://artemna.github.io/backseat/>**. It
 joins the same rooms, connects directly to the others as the PC app does, and has voice, chat
@@ -294,7 +294,7 @@ this, everyone comes back by themselves after a few seconds.
 
 ### A relay for people who cannot connect directly (optional)
 
-*Works with versions of the app after 0.6.0-beta.1.*
+*Works with Backseat 0.6.0-beta.2 and later.*
 
 Some networks let no direct connection through. The server can then hand out logins to a TURN
 server, which passes on the (encrypted) data of such a pair. While on it, the pair tries a direct
