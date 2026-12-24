@@ -939,9 +939,14 @@ impl MyLink {
     }
 }
 
+/// What the watches bring together. Not `sum`: of none it is -0.0 ("Receiving -0.0 Mbit/s").
+fn down_mbit(watches: &[sampler::WatchStats]) -> f64 {
+    watches.iter().fold(0.0, |all, w| all + w.mbit)
+}
+
 /// Reads "My connection" (short locks: the sessions', the voice's latency table).
 pub fn my_link(app: &App, watches: &[sampler::WatchStats]) -> MyLink {
-    let mut l = MyLink { down_mbit: watches.iter().map(|w| w.mbit).sum(), ..Default::default() };
+    let mut l = MyLink { down_mbit: down_mbit(watches), ..Default::default() };
     l.up_mbit = app.sampler.live().map(|x| x.upload_mbit);
     l.server_ms = app.session.lock().unwrap().clone().and_then(|s| s.server_rtt_ms());
     let Some(s) = voice_session(app) else { return l };
@@ -2995,6 +3000,14 @@ fn relay_level(l: protocol::relay::Level) -> &'static str {
 fn own_end(reason: &str) -> bool {
     let own: &[&str] = &["left the room", "stopped", "window closed"];
     own.contains(&reason)
+}
+
+#[cfg(test)]
+mod my_link_tests {
+    #[test]
+    fn nothing_watched_is_a_plain_zero() {
+        assert_eq!(format!("{:.1}", super::down_mbit(&[])), "0.0");
+    }
 }
 
 #[cfg(test)]
