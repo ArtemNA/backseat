@@ -123,16 +123,13 @@ fn frame_signed(key: &Key, tag: &[u8; TAG_LEN], kind: u8, seq: u32, body: &[u8])
 }
 
 /// The frame without its signature when `f` is ours and signed with `key`.
-/// STREAMER_DEBUG_LINK_NO_MAC (the spoiled variant of its test): the signature is not checked.
 fn verified<'a>(key: &Key, tag: &[u8; TAG_LEN], f: &'a [u8]) -> Option<&'a [u8]> {
     if f.len() < HEAD + MAC_LEN || &f[..MAGIC.len()] != MAGIC || f[MAGIC.len()..MAGIC.len() + TAG_LEN] != tag[..] {
         return None;
     }
     let (frame, sig) = f.split_at(f.len() - MAC_LEN);
-    if std::env::var_os("STREAMER_DEBUG_LINK_NO_MAC").is_none() {
-        // Constant time.
-        mac(key, frame).verify_truncated_left(sig).ok()?;
-    }
+    // Constant time.
+    mac(key, frame).verify_truncated_left(sig).ok()?;
     Some(frame)
 }
 
@@ -178,7 +175,13 @@ impl UdpLink {
                 let mut inn = In::default();
                 let mut heard = Instant::now();
                 // A ping at once: the other side hears us (and uses the link) without waiting.
-                let mut pinged = Instant::now().checked_sub(PING_EVERY).unwrap_or_else(Instant::now);
+                // Before the first read, not after it: a read that ends by its time limit may lose
+                // a datagram that comes just then (Windows), and with both sides started together
+                // that was the other's first ping; the next one is `PING_EVERY` later.
+                if let Some(l) = weak.upgrade() {
+                    let _ = l.sock.send_to(&l.frame(PING, 0, &[]), l.peer());
+                }
+                let mut pinged = Instant::now();
                 let mut buf = vec![0u8; 2048];
                 loop {
                     let Some(l) = weak.upgrade() else { return };
@@ -196,8 +199,7 @@ impl UdpLink {
                             if first && kind == BYE {
                                 continue;
                             }
-                            // STREAMER_DEBUG_LINK_NO_FOLLOW: not (the spoiled variant of its test).
-                            if from != peer && first && std::env::var_os("STREAMER_DEBUG_LINK_NO_FOLLOW").is_none() {
+                            if from != peer && first {
                                 eprintln!("udplink: the other side is on {}, not {}; following it", crate::punch::masked(from), crate::punch::masked(peer));
                                 *l.peer.lock().unwrap() = from;
                             }
@@ -325,12 +327,8 @@ impl UdpLink {
         }
     }
 
-    /// Sends again what was not acknowledged in time. STREAMER_DEBUG_LINK_NO_RESEND: never
-    /// (the spoiled variant of the loss test).
+    /// Sends again what was not acknowledged in time.
     fn resend(&self) {
-        if std::env::var_os("STREAMER_DEBUG_LINK_NO_RESEND").is_some() {
-            return;
-        }
         let due: Vec<Vec<u8>> = {
             let mut out = self.out.lock().unwrap();
             out.unacked
@@ -414,8 +412,7 @@ mod tests {
     use super::*;
 
     /// Frames someone else made are dropped: one with a byte changed on the way, one signed
-    /// with another key (an on-path stranger who saw the tag). Spoiled:
-    /// STREAMER_DEBUG_LINK_NO_MAC (the changed one gets through).
+    /// with another key (an on-path stranger who saw the tag).
     #[test]
     fn frames_not_signed_with_the_key_are_dropped() {
         let a = UdpSocket::bind("127.0.0.1:0").unwrap();

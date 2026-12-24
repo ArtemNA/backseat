@@ -1,5 +1,5 @@
 //! Host: one capture, one encoder per quality that some viewer watches (a layer), fan-out
-//! through each layer's `tee` to one webrtcbin per viewer. The host's settings are the
+//! through each layer's `tee` to the pair's one connection with each viewer (`crate::link`). The host's settings are the
 //! ceiling; viewers may ask for less and move between layers at keyframes.
 
 use crate::clock;
@@ -7,16 +7,13 @@ use crate::config::{HostConfig, Quality, Source};
 use crate::platform;
 use crate::signal::Outbox;
 use gst::prelude::*;
-use gst_webrtc::{WebRTCRTPTransceiver, WebRTCSDPType, WebRTCSessionDescription};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-pub const VIDEO_PT: u32 = 96;
 /// Signaling message kind: a viewer asks for a quality, as "720p30 4000" (kbit/s optional).
 pub const QUALITY_MSG: &str = "quality";
-const AUDIO_PT: u32 = 111;
 
 #[derive(Default)]
 pub struct HostStats {
@@ -69,11 +66,6 @@ pub struct Host {
     preview: Mutex<Option<Preview>>,
     /// The capture failed for good (its window closed).
     lost: Arc<SourceLost>,
-    /// Holes punched for viewers, for their next connection (good for a moment only).
-    pinned: Mutex<HashMap<u64, (crate::punch::Pinned, std::time::Instant)>>,
-    on_viewer_failed: Arc<Mutex<Option<ViewerFailHook>>>,
-    /// Tells whether a punch with a viewer is probing now (an early one too), for the UI.
-    probing: Mutex<Option<Arc<dyn Fn(u64) -> bool + Send + Sync>>>,
 }
 
 /// The capture failed (its window was closed): the stream cannot go on with it. Told once,
@@ -174,11 +166,9 @@ pub struct ViewerQuality {
 
 /// Everything one viewer adds to the pipeline.
 struct Branch {
-    /// Its own connection; None when it goes over the pair's one connection (`linked`).
-    webrtc: Option<gst::Element>,
-    /// The pair's one connection carries it (0.4, `crate::link`).
-    linked: Option<Arc<crate::link::Peer>>,
-    /// Queues and payloaders, one pair per tee.
+    /// The pair's one connection, which carries it (`crate::link`).
+    peer: Arc<crate::link::Peer>,
+    /// Queues, payloaders and the ways out to the connection, one of each per tee.
     elements: Vec<gst::Element>,
     /// Tee request pads feeding this branch, audio only; video is in `video`.
     tee_pads: Vec<(gst::Element, gst::Pad)>,
@@ -193,35 +183,13 @@ struct Branch {
     /// pushing into a branch still in NULL gets FLUSHING and passes it up, which stopped
     /// the layer, the capture tee and the capture (stress test, 2026-11-06).
     unlinked: Vec<(gst::Pad, gst::Pad)>,
-    /// The punched hole this branch's connection uses, if any (told to ICE with the answer).
-    hole: Option<crate::punch::Pinned>,
-    /// Its connection's failure is being (or was) handled.
-    handled: Arc<AtomicBool>,
-    /// A punch for its connection is running.
-    punching: Arc<AtomicBool>,
-    /// The viewer's "restart" was taken (once per branch).
-    restarted: AtomicBool,
-    /// A failure told while an early punch held `handled` (its `was_up`).
-    missed: Mutex<Option<bool>>,
-    /// Its connection's failure was told (not only an early punch holding it).
-    failure_seen: AtomicBool,
 }
 
-impl Branch {
-    /// The connection it goes over now: its own, or the pair's one connection.
-    fn conn(&self) -> Option<gst::Element> {
-        match &self.linked {
-            Some(p) => p.webrtc(),
-            None => self.webrtc.clone(),
-        }
-    }
-}
-
-/// The end of a viewer branch over the one connection: each RTP packet to the connection's
-/// way in for `route` (`crate::link::Peer::send`), dropped while there is none.
 /// Makes the names of viewers' elements unique (one left behind keeps its name).
 static BRANCH_SERIAL: AtomicU64 = AtomicU64::new(0);
 
+/// The end of a viewer branch: each RTP packet to the connection's way in for `route`
+/// (`crate::link::Peer::send`), dropped while there is none.
 pub(crate) fn link_sink(peer: &Arc<crate::link::Peer>, route: crate::link::Route, id: u64) -> gst::Element {
     let sink = gst_app::AppSink::builder().name(format!("viewer-{id}-{route:?}-{}", BRANCH_SERIAL.fetch_add(1, Ordering::Relaxed)).to_lowercase()).sync(false).async_(false).enable_last_sample(false).qos(false).build();
     let p = peer.clone();
@@ -237,23 +205,11 @@ pub(crate) fn link_sink(peer: &Arc<crate::link::Peer>, route: crate::link::Route
     sink.upcast()
 }
 
-/// Told when the connection `w` with viewer `id` fails (`was_up`: it had worked).
-pub type ViewerFailHook = Arc<dyn Fn(u64, gst::Element, bool) + Send + Sync>;
-
 /// The capture as a pipeline description. The caps end in a named capsfilter, not bare caps:
 /// a description that ends in caps parses inside the whole pipeline (`Host::new`) but not as
 /// a bin on its own (`swap_video_source`: "no element D3D11Memory", so a running stream could
 /// not change to another window or monitor, nor change its frame rate).
-/// STREAMER_DEBUG_SOURCE_BARE_CAPS: the old description, the spoiled variant.
 fn video_source(cfg: &HostConfig) -> String {
-    let desc = video_source_desc(cfg);
-    if std::env::var_os("STREAMER_DEBUG_SOURCE_BARE_CAPS").is_some() {
-        return desc.replace("capsfilter caps=\"", "").replace("/1\"", "/1");
-    }
-    desc
-}
-
-fn video_source_desc(cfg: &HostConfig) -> String {
     // Test only: STREAMER_DEBUG_SOURCE replaces the capture with any pipeline description
     // that ends in D3D11 memory (e.g. a raw clip from disk played in real time).
     if let Ok(desc) = std::env::var("STREAMER_DEBUG_SOURCE") {
@@ -307,49 +263,15 @@ fn system_sound(exclude: &[String]) -> Result<gst::Element, String> {
     // The captures are stamped on arrival (below), so they are not late anyway.
     // STREAMER_DEBUG_SYSMIX_LATENCY_MS: another (30: the spoiled variant).
     let mixer = gst::ElementFactory::make("audiomixer").name("sysmix").property("latency", std::env::var("STREAMER_DEBUG_SYSMIX_LATENCY_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) * 1_000_000).build().map_err(|e| e.to_string())?;
-    if std::env::var_os("STREAMER_DEBUG_SYSMIX_NO_SILENCE").is_some() {
-        bin.add(&mixer).unwrap();
-    } else {
-        bin.add_many([&silence, &scaps, &mixer]).unwrap();
-        gst::Element::link_many([&silence, &scaps, &mixer]).map_err(|e| e.to_string())?;
-    }
-    // The mix stays in the inputs' format (F32): left to choose, it took the encoder's S16 and
-    // sent silence (0.2.13, 0.2.14). STREAMER_DEBUG_SYSMIX_ANY_FORMAT: as then.
+    bin.add_many([&silence, &scaps, &mixer]).unwrap();
+    gst::Element::link_many([&silence, &scaps, &mixer]).map_err(|e| e.to_string())?;
+    // The mix stays in the inputs' format (F32): left to choose, it took the encoder's S16 and sent
+    // silence (0.2.13, 0.2.14).
     let outcaps = gst::ElementFactory::make("capsfilter").property("caps", &caps).build().unwrap();
-    let out = if std::env::var_os("STREAMER_DEBUG_SYSMIX_ANY_FORMAT").is_some() {
-        mixer.clone()
-    } else {
-        bin.add(&outcaps).unwrap();
-        mixer.link(&outcaps).map_err(|e| e.to_string())?;
-        outcaps.clone()
-    };
+    bin.add(&outcaps).unwrap();
+    mixer.link(&outcaps).map_err(|e| e.to_string())?;
     crate::diag::watch_ts(&mixer.static_pad("src").unwrap(), "system sound mix".into());
-    bin.add_pad(&gst::GhostPad::with_target(&out.static_pad("src").unwrap()).unwrap()).unwrap();
-    // Tests: STREAMER_DEBUG_SYSMIX_LEVEL logs the mix's level once a second (packets alone
-    // flow with silence too: 0.2.13 passed that check and sent silence).
-    if std::env::var_os("STREAMER_DEBUG_SYSMIX_LEVEL").is_some() {
-        let acc = std::sync::Mutex::new((0f64, 0usize));
-        let mixer_dbg = mixer.clone();
-        let pad_rt = |e: &gst::Element| e.current_running_time();
-        eprintln!("host: mixer caps check later");
-        mixer.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
-            if let Some(c) = pad.current_caps() { let _ = c; }
-            if let Some(map) = info.buffer().and_then(|b| b.map_readable().ok()) {
-                let mut a = acc.lock().unwrap();
-                for c in map.as_slice().chunks_exact(4) {
-                    let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64;
-                    a.0 += v * v;
-                    a.1 += 1;
-                }
-                if a.1 >= 96_000 {
-                    let db = if a.0 > 0.0 { 10.0 * (a.0 / a.1 as f64).log10() } else { -100.0 };
-                    eprintln!("host: system sound level {db:.0} dB, pts {:?}, running {:?}", info.buffer().and_then(|b| b.pts()), pad_rt(&mixer_dbg));
-                    *a = (0.0, 0);
-                }
-            }
-            gst::PadProbeReturn::Ok
-        });
-    }
+    bin.add_pad(&gst::GhostPad::with_target(&outcaps.static_pad("src").unwrap()).unwrap()).unwrap();
     // Tests: STREAMER_DEBUG_SYSMIX_DUMP=<file> writes the mix (F32 stereo 48 kHz, raw).
     if let Some(path) = std::env::var_os("STREAMER_DEBUG_SYSMIX_DUMP") {
         if let Ok(f) = std::fs::File::create(path) {
@@ -435,7 +357,7 @@ fn system_sound(exclude: &[String]) -> Result<gst::Element, String> {
         } else {
             let src = mk("wasapi2src")?;
             src.set_property("loopback", true);
-            src.set_property("low-latency", crate::playback::capture_low_latency());
+            src.set_property("low-latency", false);
             src.set_property("loopback-target-pid", if is_fake { std::process::id() } else { app.pid });
             src.set_property_from_str("loopback-mode", "include-process-tree");
             // Not the pipeline's clock: a program's capture leaves when the program ends (or
@@ -557,29 +479,6 @@ fn system_sound(exclude: &[String]) -> Result<gst::Element, String> {
             }
             gst::PadProbeReturn::Ok
         });
-        if std::env::var_os("STREAMER_DEBUG_SYSMIX_LEVEL").is_some() {
-            let (acc, exe, n) = (std::sync::Mutex::new((0f64, 0usize)), app.exe.clone(), std::sync::atomic::AtomicU64::new(0));
-            src.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
-                let k = n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if k == 0 {
-                    eprintln!("host: sound of {exe}: first buffer, caps {:?}", pad.current_caps().map(|c| c.to_string()));
-                }
-                if let Some(map) = info.buffer().and_then(|b| b.map_readable().ok()) {
-                    let mut a = acc.lock().unwrap();
-                    for c in map.as_slice().chunks_exact(2) {
-                        let v = i16::from_le_bytes([c[0], c[1]]) as f64 / 32768.0;
-                        a.0 += v * v;
-                        a.1 += 1;
-                    }
-                    if k % 100 == 99 {
-                        let db = if a.0 > 0.0 { 10.0 * (a.0 / a.1 as f64).log10() } else { -100.0 };
-                        eprintln!("host: sound of {exe}: buffers {} level {db:.0} dB", k + 1);
-                        *a = (0.0, 0);
-                    }
-                }
-                gst::PadProbeReturn::Ok
-            });
-        }
         bin.add(&branch).map_err(|e| e.to_string())?;
         levels_in.lock().unwrap().insert(pid, (0.0, 0));
         let linked = (|| -> Result<(), String> {
@@ -604,17 +503,6 @@ fn system_sound(exclude: &[String]) -> Result<gst::Element, String> {
                         gst::PadProbeReturn::Ok
                     });
                 }
-            }
-            if std::env::var_os("STREAMER_DEBUG_SYSMIX_LEVEL").is_some() {
-                let (exe, n) = (app.exe.clone(), std::sync::atomic::AtomicU64::new(0));
-                pad.add_probe(gst::PadProbeType::BUFFER, move |p, info| {
-                    let k = n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if k % 100 == 0 {
-                        let nz = info.buffer().and_then(|b| b.map_readable().ok()).map(|m| m.as_slice().iter().filter(|x| **x != 0).count()).unwrap_or(0);
-                        eprintln!("host: mixer input {exe}: buffer {k}, nonzero bytes {nz}, caps {:?}, pts {:?}", p.current_caps().map(|c| c.to_string()), info.buffer().and_then(|b| b.pts()));
-                    }
-                    gst::PadProbeReturn::Ok
-                });
             }
             branch.sync_state_with_parent().map_err(|e| e.to_string())?;
             Ok(())
@@ -1054,7 +942,7 @@ fn audio_source(cfg: &HostConfig) -> Result<gst::Element, String> {
             let src = gst::ElementFactory::make("wasapi2src")
                 .name("audiosrc")
                 .property("loopback", true)
-                .property("low-latency", crate::playback::capture_low_latency())
+                .property("low-latency", false)
                 .build()
                 .map_err(|e| format!("system audio capture unavailable: {e}"))?;
             if !src.has_property("loopback-mode") {
@@ -1075,11 +963,11 @@ fn audio_source(cfg: &HostConfig) -> Result<gst::Element, String> {
                         src.set_property("provide-clock", false);
                     }
                 }
-                // Everything but our own playback, one program at a time (sound routers would
-                // bring ours back). STREAMER_DEBUG_SYSTEM_EXCLUDE_SELF: one capture of all but
-                // our process, as before (a router's copy of our sound gets in).
+                // Everything but our own playback, one program at a time (sound routers would bring
+                // ours back).
                 #[cfg(windows)]
-                None if std::env::var_os("STREAMER_DEBUG_SYSTEM_EXCLUDE_SELF").is_none() => return system_sound(&cfg.audio_exclude),
+                None => return system_sound(&cfg.audio_exclude),
+                #[cfg(not(windows))]
                 None => {
                     src.set_property_from_str("loopback-mode", "exclude-process-tree");
                     src.set_property("loopback-target-pid", std::process::id());
@@ -1137,8 +1025,6 @@ impl Host {
             gst::Element::link_many(&chain).map_err(|e| format!("audio link: {e}"))?;
         }
 
-        debug_source_error(&pipeline);
-        debug_source_stuck(&pipeline);
         // An error from the capture itself (not an encoder or a viewer's branch) ends it:
         // WGC says "Capture item was closed" and sends EOS on, so nothing more comes.
         let lost = Arc::new(SourceLost::default());
@@ -1149,8 +1035,7 @@ impl Host {
             Some(Box::new(move |e: String, src: Option<gst::Object>| {
                 let (Some(p), Some(src)) = (weak.upgrade(), src) else { return };
                 let ours = capture_elements(&p).iter().any(|c| src == *c.upcast_ref::<gst::Object>() || src.has_as_ancestor(c));
-                // STREAMER_DEBUG_KEEP_LOST_SOURCE: the stream goes on without it (the spoiled variant).
-                if ours && std::env::var_os("STREAMER_DEBUG_KEEP_LOST_SOURCE").is_none() {
+                if ours {
                     l.fail(e);
                 }
             })),
@@ -1174,9 +1059,6 @@ impl Host {
             layers: Mutex::default(),
             preview: Mutex::default(),
             lost,
-            pinned: Mutex::default(),
-            on_viewer_failed: Arc::default(),
-            probing: Mutex::default(),
         })
     }
 
@@ -1219,8 +1101,6 @@ impl Host {
         eprintln!("host: reconfigure from {} to {}", self.ceiling(), Quality::new(new.mode, new.kbit));
         // Not `viewers`: a change of source waits up to seconds for the capture, and the
         // viewers' signaling, the statistics and an ending stream must not wait with it.
-        // STREAMER_DEBUG_RECONFIGURE_VIEWERS_LOCK: `viewers` held throughout and the old sound
-        // capture stopped here, as before (the spoiled variant).
         let _changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
         // Ended meanwhile (an End before this change's turn): no new capture for it. Stuck:
         // a new capture would push into encoders that may be stopped apart.
@@ -1230,7 +1110,6 @@ impl Host {
         if self.wedged.load(Ordering::SeqCst) {
             return Err("this stream got stuck (a start or stop did not end in time); end it and go live again".into());
         }
-        let held = debug_reconfigure_viewers_lock().then(|| self.viewers.lock().unwrap_or_else(|e| e.into_inner()));
         if new.source != old.source || new.mode.fps != old.mode.fps {
             self.swap_video_source(&new)?;
             self.source_changed.store(new.source != old.source, Ordering::SeqCst);
@@ -1249,12 +1128,7 @@ impl Host {
                 f.set_property("caps", &caps);
             }
         }
-        let follow = |viewers: &HashMap<u64, Branch>| -> Vec<(u64, Quality)> { viewers.iter().map(|(id, b)| (*id, b.want.map_or(ceiling, |w| w.clamp_to(ceiling)))).collect() };
-        let moves = match &held {
-            Some(viewers) => follow(viewers),
-            None => follow(&self.viewers.lock().unwrap_or_else(|e| e.into_inner())),
-        };
-        drop(held);
+        let moves: Vec<(u64, Quality)> = self.viewers.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(id, b)| (*id, b.want.map_or(ceiling, |w| w.clamp_to(ceiling)))).collect();
         // STREAMER_DEBUG_NO_FOLLOW: viewers keep their layer (the spoiled variant).
         let moves = if std::env::var_os("STREAMER_DEBUG_NO_FOLLOW").is_some() { vec![] } else { moves };
         for (id, q) in moves {
@@ -1296,14 +1170,7 @@ impl Host {
                 return Err("new source: it did not start".into());
             }
         }
-        debug_source_stuck_now();
         // The old one: off the tee and out of the pipeline at once, stopped on its own thread.
-        // STREAMER_DEBUG_SWAP_INLINE_STOP: stopped here first, as before (the spoiled variant).
-        if std::env::var_os("STREAMER_DEBUG_SWAP_INLINE_STOP").is_some() {
-            for e in &old {
-                let _ = e.set_state(gst::State::Null);
-            }
-        }
         if let Some(peer) = sink.peer() {
             let _ = peer.unlink(&sink);
         }
@@ -1330,18 +1197,13 @@ impl Host {
         let src = self.pipeline.by_name("audiosrc").ok_or("no sound capture")?;
         let next = src.static_pad("src").and_then(|p| p.peer()).ok_or("sound capture not linked")?;
         let new = audio_source(cfg)?;
-        if debug_reconfigure_viewers_lock() {
+        // Out of the pipeline (which unlinks it) at once, stopped on its own thread.
+        let _ = self.pipeline.remove(&src);
+        std::thread::spawn(move || {
+            let t = std::time::Instant::now();
             let _ = src.set_state(gst::State::Null);
-            let _ = self.pipeline.remove(&src);
-        } else {
-            // Out of the pipeline (which unlinks it) at once, stopped on its own thread.
-            let _ = self.pipeline.remove(&src);
-            std::thread::spawn(move || {
-                let t = std::time::Instant::now();
-                let _ = src.set_state(gst::State::Null);
-                eprintln!("host: old sound capture stopped in {} ms", t.elapsed().as_millis());
-            });
-        }
+            eprintln!("host: old sound capture stopped in {} ms", t.elapsed().as_millis());
+        });
         self.pipeline.add(&new).map_err(|e| e.to_string())?;
         new.static_pad("src").ok_or("no sound output")?.link(&next).map_err(|e| format!("sound: {e}"))?;
         new.sync_state_with_parent().map_err(|e| format!("sound: {e}"))?;
@@ -1367,7 +1229,7 @@ impl Host {
             viewers.is_empty() && self.layers.lock().unwrap().is_empty()
         };
         let r = self.switch_preview(&mut self.preview.lock().unwrap(), on);
-        if idle && std::env::var_os("STREAMER_DEBUG_PREVIEW_NO_CAPTURE").is_none() {
+        if idle {
             let target = if on && r.is_ok() { gst::State::Playing } else { gst::State::Null };
             if self.pipeline.current_state() != target && self.pipeline.pending_state() != target {
                 eprintln!("host: capture {} for the preview", if target == gst::State::Playing { "started" } else { "stopped" });
@@ -1396,9 +1258,7 @@ impl Host {
             *p = Some(self.make_preview()?);
         }
         let p = p.as_ref().unwrap();
-        // STREAMER_DEBUG_PREVIEW_STUCK: it never turns on (the spoiled variant).
-        let on = on && std::env::var_os("STREAMER_DEBUG_PREVIEW_STUCK").is_none();
-        if p.on.swap(on, Ordering::SeqCst) != on {
+                if p.on.swap(on, Ordering::SeqCst) != on {
             eprintln!("host: preview {}", if on { "on" } else { "off" });
         }
         Ok(())
@@ -1491,9 +1351,6 @@ impl Host {
             }
             _ => q.width,
         };
-        if std::env::var_os("STREAMER_DEBUG_LAYER_SIZE").is_some() {
-            eprintln!("layer {q}: source {src:?} -> encoded {w}x{}", q.height);
-        }
         w
     }
 
@@ -1521,7 +1378,7 @@ impl Host {
         let bin = gst::parse::bin_from_description(&desc, true).map_err(|e| format!("layer {q}: {e}"))?;
         bin.set_property("name", format!("layer-{}x{}-{}-{}", q.width, q.height, q.fps, q.kbit));
         let tee = bin.by_name("ltee").unwrap();
-        if q.fps < self.cfg().mode.fps && std::env::var_os("STREAMER_DEBUG_VIDEORATE_ONLY").is_none() {
+        if q.fps < self.cfg().mode.fps {
             thin_frames(&bin.by_name("lqueue").unwrap(), q.fps);
         }
         let stats = if q == self.ceiling() { self.stats.clone() } else { Arc::new(HostStats::default()) };
@@ -1592,7 +1449,6 @@ impl Host {
         let _changes = match self.changes.try_lock() {
             Ok(c) => c,
             // The spoiled variant waits, as it did for `viewers`.
-            Err(std::sync::TryLockError::WouldBlock) if debug_reconfigure_viewers_lock() => self.changes.lock().unwrap_or_else(|e| e.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => return,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         };
@@ -1604,21 +1460,24 @@ impl Host {
         trace("housekeeping enter");
         let mut used = std::collections::HashSet::new();
         for b in viewers.values() {
-            let mut v = b.video.lock().unwrap();
-            for (tee, pad) in v.retired.drain(..) {
+            let retired: Vec<_> = {
+                let mut v = b.video.lock().unwrap();
+                used.insert(v.quality);
+                if let Some((q, ..)) = &v.pending {
+                    used.insert(*q);
+                }
+                v.retired.drain(..).collect()
+            };
+            // With the lock let go, as in `remove_viewer_changing`.
+            for (tee, pad) in retired {
                 release_tee_pad(&tee, &pad);
             }
-            used.insert(v.quality);
-            if let Some((q, ..)) = &v.pending {
-                used.insert(*q);
-            }
         }
-        // While viewers remain the pipeline plays: park idle layers. Once it has stopped
-        // (no viewers) tearing them down is safe. STREAMER_DEBUG_DESTROY_LAYERS restores the
-        // tear-down while playing, the spoiled variant for the churn gate.
-        // Not when stuck: a layer's stop here has no time limit, and a stuck encoder would hold
-        // it (with `changes` and `viewers`) for good; parked only (stopped apart already).
-        let destroy = (viewers.is_empty() && !self.wedged.load(Ordering::SeqCst)) || std::env::var_os("STREAMER_DEBUG_DESTROY_LAYERS").is_some();
+        // While viewers remain the pipeline plays: park idle layers. Once it has stopped (no
+        // viewers) tearing them down is safe. Not when stuck: a layer's stop here has no time
+        // limit, and a stuck encoder would hold it (with `changes` and `viewers`) for good; parked
+        // only (stopped apart already).
+        let destroy = viewers.is_empty() && !self.wedged.load(Ordering::SeqCst);
         let idle: Vec<Quality> = self.layers.lock().unwrap().keys().filter(|q| !used.contains(q)).copied().collect();
         if !destroy {
             for q in idle {
@@ -1686,9 +1545,8 @@ impl Host {
     /// Moves viewer `id` to the layer at `want`, clamped to the host's quality. It keeps the
     /// current layer until the new one sends a keyframe, so the picture never stops.
     pub fn set_quality(&self, id: u64, want: Quality) -> Result<Quality, String> {
-        // STREAMER_DEBUG_NO_CLAMP is the spoiled variant for the layers gate.
         let _changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
-        let q = if std::env::var_os("STREAMER_DEBUG_NO_CLAMP").is_some() { want } else { want.clamp_to(self.ceiling()) };
+        let q = want.clamp_to(self.ceiling());
         if let Some(b) = self.viewers.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
             // Asking for the host's own quality means following it.
             b.want = (want != self.ceiling()).then_some(want);
@@ -1717,6 +1575,9 @@ impl Host {
         trace("set_quality: request pad");
         let pad = request_tee_pad(&tee);
         let (link, video_in) = (b.video.clone(), b.video_in.clone());
+        // Held until `pending` is set: a keyframe before that found nothing to hand over, and
+        // the probe went away with it.
+        let mut v = b.video.lock().unwrap();
         let probe = pad
             .add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
                 let Some(buf) = info.buffer() else { return gst::PadProbeReturn::Ok };
@@ -1727,6 +1588,10 @@ impl Host {
                 // continues sends this keyframe, with the new caps, to the viewer.
                 trace("handover enter");
                 let mut v = link.lock().unwrap();
+                // Another move since: that one's pad hands over, not this.
+                if v.pending.as_ref().is_some_and(|(_, _, p, _)| p != pad) {
+                    return gst::PadProbeReturn::Remove;
+                }
                 let Some((q, tee, ..)) = v.pending.take() else { return gst::PadProbeReturn::Remove };
                 let _ = v.pad.unlink(&video_in);
                 let _ = pad.link(&video_in);
@@ -1740,13 +1605,13 @@ impl Host {
                 gst::PadProbeReturn::Remove
             })
             .ok_or("cannot watch the new layer")?;
-        b.video.lock().unwrap().pending = Some((q, tee, pad, probe));
+        v.pending = Some((q, tee, pad, probe));
+        drop(v);
         trace("set_quality: pending set");
         // The previous target, if any, may now be unused.
         self.housekeeping_locked(&viewers);
         Ok(q)
     }
-
 
     pub fn running_time(&self) -> Option<u64> {
         clock::running_time(&self.pipeline)
@@ -1760,7 +1625,7 @@ impl Host {
     /// viewer with problems. Only that viewer is affected by them (decision D1).
     pub fn viewer_quality(&self) -> Vec<ViewerQuality> {
         let webrtcs: Vec<(u64, gst::Element, Arc<crate::catchup::Gate>)> =
-            self.viewers.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|(id, b)| Some((*id, b.conn()?, b.gate.clone()))).collect();
+            self.viewers.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|(id, b)| Some((*id, b.peer.webrtc()?, b.gate.clone()))).collect();
         webrtcs
             .into_iter()
             .map(|(id, w, gate)| {
@@ -1822,15 +1687,6 @@ impl Host {
             .collect()
     }
 
-    /// Adds one viewer branch and starts negotiation over the link. The first viewer starts
-    /// capture and encoding; until then the host uses no encoder and sends nothing.
-    /// `want`: the quality to start at, clamped to the host's; None is the host's own.
-    pub fn add_viewer(&self, id: u64, link: Arc<dyn Outbox>, want: Option<Quality>, via: Option<Arc<crate::link::Peer>>) -> Result<(), String> {
-        let _changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
-        self.add_viewer_changing(id, link, want, via)
-    }
-
-    /// `add_viewer`, with `changes` held by the caller.
     /// A stuck stream (`wedged`): the pipeline's stop would wait on the stuck part, so the
     /// capture, the sound capture, the layers' encoders and the preview are stopped each on
     /// their own (a viewer's branch is behind a leaky queue: they do not wait on it).
@@ -1860,7 +1716,11 @@ impl Host {
         self.stopped.load(Ordering::SeqCst) || (self.wedged.load(Ordering::SeqCst) && self.wedge_told.swap(true, Ordering::SeqCst))
     }
 
-    fn add_viewer_changing(&self, id: u64, link: Arc<dyn Outbox>, want: Option<Quality>, via: Option<Arc<crate::link::Peer>>) -> Result<(), String> {
+    /// Adds one viewer, its stream going over the pair's connection `peer`. The first viewer
+    /// starts capture and encoding; until then the host uses no encoder and sends nothing.
+    /// `want`: the quality to start at, clamped to the host's; None is the host's own.
+    pub fn add_viewer(&self, id: u64, want: Option<Quality>, peer: Arc<crate::link::Peer>) -> Result<(), String> {
+        let _changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
         if self.stopped.load(Ordering::SeqCst) {
             return Err("the stream has ended".into());
         }
@@ -1881,7 +1741,7 @@ impl Host {
             eprintln!("timeline {:>9.1} ms: add viewer {id}", since_start_ms());
         }
         let start = want.map_or(self.ceiling(), |w| w.clamp_to(self.ceiling()));
-        let mut branch = self.build_branch(id, link, start, via)?;
+        let mut branch = self.build_branch(id, start, peer)?;
         branch.want = want.filter(|w| *w != self.ceiling());
         if viewers.is_empty() {
             // Bounded, as a stop: a capture that hangs starting leaves the stream stuck
@@ -1904,14 +1764,11 @@ impl Host {
                 }
             });
         }
-        for e in branch.webrtc.iter().chain(&branch.elements) {
+        for e in &branch.elements {
             e.sync_state_with_parent().map_err(|e| e.to_string())?;
         }
-        // STREAMER_DEBUG_LINK_FIRST links before the branch plays: the spoiled variant.
-        if std::env::var_os("STREAMER_DEBUG_LINK_FIRST").is_none() {
-            for (src, sink) in branch.unlinked.drain(..) {
-                src.link(&sink).map_err(|e| format!("viewer {id}: {e}"))?;
-            }
+        for (src, sink) in branch.unlinked.drain(..) {
+            src.link(&sink).map_err(|e| format!("viewer {id}: {e}"))?;
         }
         // A keyframe now, so the new viewer (who gets nothing before one) need not wait up
         // to a GOP. Marked, so the filter that keeps viewers' own requests away lets it pass.
@@ -1929,146 +1786,20 @@ impl Host {
         Ok(())
     }
 
-    /// `f(viewer)`: whether a punch with that viewer is probing now (shown as punching).
-    pub fn on_probing(&self, f: Arc<dyn Fn(u64) -> bool + Send + Sync>) {
-        *self.probing.lock().unwrap() = Some(f);
-    }
-
-    /// `f(viewer, connection, was_up)` when a connection with a viewer fails.
-    pub fn on_viewer_failed(&self, f: ViewerFailHook) {
-        *self.on_viewer_failed.lock().unwrap() = Some(f);
-    }
-
-    /// Takes the failure of connection `w` with `id` to punch for: its "punching" flag, or
-    /// None when `w` is no longer that viewer's connection, its failure is handled already,
-    /// or it was on a punched hole already (punching again would go round and round).
-    /// `note`: a failure's `was_up` (None for an early punch): kept for `unclaim_viewer` when
-    /// another holds the claim, in the same step (the viewers lock).
-    pub fn claim_viewer(&self, id: u64, w: &gst::Element, note: Option<bool>) -> Option<Arc<AtomicBool>> {
-        let viewers = self.viewers.lock().unwrap_or_else(|e| e.into_inner());
-        let b = viewers.get(&id).filter(|b| b.webrtc.as_ref() == Some(w))?;
-        if note.is_some() {
-            b.failure_seen.store(true, Ordering::SeqCst);
-        }
-        if b.hole.is_some() {
-            // On a hole already: no punch for it (and no claim, so nothing shows as held).
-            return None;
-        }
-        if b.handled.swap(true, Ordering::SeqCst) {
-            if let Some(was_up) = note {
-                *b.missed.lock().unwrap() = Some(was_up);
-            }
-            return None;
-        }
-        Some(b.punching.clone())
-    }
-
-    /// Gives back the claim on connection `w` with `id` (an early punch was not needed): its
-    /// failure is handled when it comes.
-    /// Returns a failure of it told meanwhile (`note_missed`), to handle now.
-    pub fn unclaim_viewer(&self, id: u64, w: &gst::Element) -> Option<bool> {
-        let viewers = self.viewers.lock().unwrap_or_else(|e| e.into_inner());
-        let b = viewers.get(&id).filter(|b| b.webrtc.as_ref() == Some(w))?;
-        b.handled.store(false, Ordering::SeqCst);
-        let missed = b.missed.lock().unwrap().take();
-        missed
-    }
-
-    /// Whether a failure of connection `w` with `id` was noted while held (`claim_viewer`).
-    pub fn missed_noted(&self, id: u64, w: &gst::Element) -> bool {
-        self.viewers.lock().unwrap_or_else(|e| e.into_inner()).get(&id).filter(|b| b.webrtc.as_ref() == Some(w)).is_some_and(|b| b.missed.lock().unwrap().is_some())
-    }
-
-    /// A failure of connection `w` with `id` came while its failure was held (an early
-    /// punch): kept for `unclaim_viewer`.
-    pub fn note_missed(&self, id: u64, w: &gst::Element, was_up: bool) {
-        if let Some(b) = self.viewers.lock().unwrap_or_else(|e| e.into_inner()).get(&id).filter(|b| b.webrtc.as_ref() == Some(w)) {
-            *b.missed.lock().unwrap() = Some(was_up);
-        }
-    }
-
-    /// The connection with viewer `id` now, and whether it is up.
-    pub fn viewer_connection(&self, id: u64) -> Option<(gst::Element, bool)> {
-        use gst_webrtc::WebRTCICEConnectionState as State;
-        // None over the one connection: that one punches and makes itself anew (`crate::chat`).
-        let w = self.viewers.lock().unwrap_or_else(|e| e.into_inner()).get(&id).and_then(|b| b.webrtc.clone())?;
-        let up = matches!(w.property::<State>("ice-connection-state"), State::Connected | State::Completed);
-        Some((w, up))
-    }
-
-    /// Drops a hole kept for viewer `id` (one it did not use), unless its "restart" was taken
-    /// meanwhile (that one builds the new branch on the hole): checked and done under the
-    /// viewers lock, as `restart_viewer` takes it.
-    pub fn unpin(&self, id: u64, w: &gst::Element) {
-        let viewers = self.viewers.lock().unwrap_or_else(|e| e.into_inner());
-        if viewers.get(&id).is_some_and(|b| b.webrtc.as_ref() == Some(w) && !b.restarted.load(Ordering::SeqCst)) {
-            self.pinned.lock().unwrap().remove(&id);
-        }
-    }
-
-    /// Keeps a hole punched for viewer `id` for its next connection (`restart_viewer`).
-    pub fn set_pinned(&self, id: u64, hole: crate::punch::Pinned) {
-        let mut p = self.pinned.lock().unwrap();
-        p.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(15));
-        p.insert(id, (hole, std::time::Instant::now()));
-    }
-
-    /// Builds viewer `id`'s branch again (a new connection, on a hole punched for it if one
-    /// is kept), at the quality it has; the viewer asked for it ("restart"), having made a
-    /// new connection itself. Only for a connection that never came up.
-    pub fn restart_viewer(&self, id: u64, link: Arc<dyn Outbox>) -> Result<(), String> {
-        use gst_webrtc::WebRTCICEConnectionState as State;
-        let _changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
-        let (webrtc, want) = {
-            let viewers = self.viewers.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(b) = viewers.get(&id) else { return Err(format!("no viewer {id}")) };
-            let Some(webrtc) = b.webrtc.clone() else { return Err(format!("viewer {id}: restart refused (over the one connection)")) };
-            // On a punched hole already: its failure is final (punching again would go round).
-            if b.hole.is_some() {
-                return Err(format!("viewer {id}: restart refused (on a punched hole already)"));
-            }
-            // Only after our side of it failed too (and so punched), once per branch: a
-            // viewer cannot make us take its branch down again and again.
-            // Not while our punch for it runs either (its hole is not kept yet).
-            // And only with a hole kept for it (our punch for it came through): a viewer
-            // cannot make us take a healthy branch down while an early punch holds it.
-            let kept = self.pinned.lock().unwrap().get(&id).is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(15));
-            // (or after a real failure of it, as before: a viewer whose punch came through
-            // while ours did not gets its try).
-            if !b.handled.load(Ordering::SeqCst) || b.punching.load(Ordering::SeqCst) || !(kept || b.failure_seen.load(Ordering::SeqCst)) || b.restarted.swap(true, Ordering::SeqCst) {
-                return Err(format!("viewer {id}: restart refused (not failed here, or done already)"));
-            }
-            (webrtc, b.want)
-        };
-        if matches!(webrtc.property::<State>("ice-connection-state"), State::Connected | State::Completed) {
-            return Err(format!("viewer {id}: the connection is up"));
-        }
-        eprintln!("host: viewer {id} asked to start over");
-        self.remove_viewer_changing(id);
-        self.add_viewer_changing(id, link, want, None)
-    }
-
     /// How each viewer's connection stands. STREAMER_DEBUG_LINK_NO_HOLE: a hole is not told.
     pub fn viewer_links(&self) -> Vec<(u64, crate::viewer::Link)> {
         use crate::viewer::Link;
-        use gst_webrtc::WebRTCICEConnectionState as State;
         let no_hole = std::env::var_os("STREAMER_DEBUG_LINK_NO_HOLE").is_some();
-        let probing = self.probing.lock().unwrap().clone();
         // The elements' state is read outside the lock (one viewer's busy element must not
         // hold up the others).
-        let branches: Vec<_> = self.viewers.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(id, b)| (*id, b.conn(), b.hole.is_some() || b.linked.as_ref().is_some_and(|p| p.on_hole()), b.punching.clone(), b.failure_seen.load(Ordering::SeqCst))).collect();
-        branches
+        let peers: Vec<_> = self.viewers.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(id, b)| (*id, b.peer.clone())).collect();
+        peers
             .into_iter()
-            .map(|(id, webrtc, hole, punching, failure_seen)| {
-                let state = webrtc.map_or(State::New, |w| w.property::<State>("ice-connection-state"));
-                let up = matches!(state, State::Connected | State::Completed);
-                let link = if up {
-                    if hole && !no_hole { Link::Punched } else { Link::Direct }
-                } else if punching.load(Ordering::SeqCst) || probing.as_ref().is_some_and(|f| f(id)) {
+            .map(|(id, p)| {
+                let link = if p.up() {
+                    if p.on_hole() && !no_hole { Link::Punched } else { Link::Direct }
+                } else if p.punching() {
                     Link::Punching
-                } else if failure_seen || state == State::Failed {
-                    // Failed, and no punch for it now: nothing more to come for this one.
-                    Link::Failed
                 } else {
                     Link::Connecting
                 };
@@ -2092,19 +1823,23 @@ impl Host {
         if debug_timeline() {
             eprintln!("timeline {:>9.1} ms: remove viewer {id}", since_start_ms());
         }
-        if let (Some(peer), Some(out)) = (&branch.linked, branch.elements.first()) {
-            peer.clear_sender(crate::link::Route::Video, out);
+        if let Some(out) = branch.elements.first() {
+            branch.peer.clear_sender(crate::link::Route::Video, out);
         }
-        {
+        let gone = {
             let mut v = branch.video.lock().unwrap();
+            let mut gone: Vec<_> = v.retired.drain(..).collect();
             if let Some((_, tee, pad, probe)) = v.pending.take() {
                 pad.remove_probe(probe);
-                release_tee_pad(&tee, &pad);
-            }
-            for (tee, pad) in v.retired.drain(..) {
-                release_tee_pad(&tee, &pad);
+                gone.push((tee, pad));
             }
             branch.tee_pads.push((v.tee.clone(), v.pad.clone()));
+            gone
+        };
+        // Released with the lock let go: a release waits for the pad's thread, which may be in
+        // the handover probe (`move_viewer`), waiting for that lock.
+        for (tee, pad) in gone {
+            release_tee_pad(&tee, &pad);
         }
 
         trace("remove_viewer: wait idle");
@@ -2126,11 +1861,9 @@ impl Host {
             }
         }
         trace("remove_viewer: to NULL");
-        // webrtcbin first: a branch that never finished negotiating blocks its input, and
-        // stopping the queue first would deadlock on that push. Waited for a while only: a
-        // stop that hangs (dtlsenc) leaves the branch behind, not the caller (the stream's
-        // end, the next viewer) for good.
-        if !null_within(branch.webrtc.iter().chain(&branch.elements).cloned().collect(), &format!("viewer {id}'s branch")) {
+        // Waited for a while only: a stop that hangs leaves the branch behind, not the caller
+        // (the stream's end, the next viewer) for good.
+        if !null_within(branch.elements.clone(), &format!("viewer {id}'s branch")) {
             self.wedged.store(true, Ordering::SeqCst);
             // The layer's tee pads go anyway: one left linked to the stuck branch could hold
             // up the layer's other viewers.
@@ -2147,20 +1880,13 @@ impl Host {
             }
             return;
         }
-        // Links inside the branch and webrtcbin's request pads keep every element alive,
-        // with webrtcbin's ICE sockets (stage 3: ~0.6 MB and 2 handles leaked per viewer).
-        for e in branch.webrtc.iter().chain(&branch.elements) {
+        // Links inside the branch keep every element alive.
+        for e in &branch.elements {
             for pad in e.pads() {
                 if let Some(peer) = pad.peer() {
                     let _ = if pad.direction() == gst::PadDirection::Src { pad.unlink(&peer) } else { peer.unlink(&pad) };
                 }
             }
-        }
-        if let Some(w) = &branch.webrtc {
-            for pad in w.sink_pads() {
-                w.release_request_pad(&pad);
-            }
-            let _ = self.pipeline.remove(w);
         }
         for e in &branch.elements {
             let _ = self.pipeline.remove(e);
@@ -2187,29 +1913,6 @@ impl Host {
         }
         let viewers = self.viewers.lock().unwrap_or_else(|e| e.into_inner());
         self.housekeeping_locked(&viewers);
-        if std::env::var_os("STREAMER_DEBUG_LEAKS").is_some() {
-            for e in branch.webrtc.iter().chain(&branch.elements) {
-                eprintln!(
-                    "leak check: {} refcount {} parent {:?} state {:?}",
-                    e.name(),
-                    e.ref_count(),
-                    e.parent().map(|p| p.name()),
-                    e.current_state()
-                );
-            }
-            let weak = branch.webrtc.as_ref().map(|w| w.downgrade());
-            let others: Vec<_> = branch.elements.iter().map(|e| e.downgrade()).collect();
-            drop(branch);
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(2));
-                let alive = others.iter().filter(|w| w.upgrade().is_some()).count();
-                match weak.and_then(|w| w.upgrade()) {
-                    Some(w) => eprintln!("leak check: webrtcbin of viewer {id} still alive, refcount {}", w.ref_count() - 1),
-                    None => eprintln!("leak check: webrtcbin of viewer {id} freed"),
-                }
-                eprintln!("leak check: {alive} of {} queue/payloader elements still alive", others.len());
-            });
-        }
     }
 
     /// Stops everything: all viewers and the pipeline.
@@ -2230,66 +1933,12 @@ impl Host {
         }
     }
 
-    fn build_branch(&self, id: u64, link: Arc<dyn Outbox>, start: Quality, via: Option<Arc<crate::link::Peer>>) -> Result<Branch, String> {
-        if let Some(peer) = via {
-            return self.build_linked_branch(id, start, peer);
-        }
-        let webrtc = gst::ElementFactory::make("webrtcbin")
-            // Unique: a branch left behind (`wedged`) keeps its name in the pipeline.
-            .name(format!("viewer-{id}-{}", BRANCH_SERIAL.fetch_add(1, Ordering::Relaxed)))
-            .build()
-            .unwrap();
-        webrtc.set_property_from_str("bundle-policy", "max-bundle");
-        // A hole punched for this viewer (its connection failed before): its port, once.
-        let mut ice = self.cfg().ice;
-        ice.pinned = self.pinned.lock().unwrap().remove(&id).filter(|(_, at)| at.elapsed() < Duration::from_secs(15)).map(|(p, _)| p);
-        if let Some(p) = ice.pinned {
-            eprintln!("host: connecting with viewer {id} through a punched hole (local port {})", p.port);
-        }
-        crate::ice::configure(&webrtc, &ice);
-        let (hook, w) = (self.on_viewer_failed.clone(), webrtc.downgrade());
-        let _ = crate::ice::watch(&webrtc, format!("viewer {id}"), ice.turn.is_some(), move |was_up| {
-            let f = hook.lock().unwrap().clone();
-            if let (Some(f), Some(w)) = (f, w.upgrade()) {
-                f(id, w, was_up);
-            }
-        });
-
-        let l = link.clone();
-        // Tests only: STREAMER_DEBUG_ICE_NO_CANDIDATES: our candidates are not sent (a
-        // connection without a punched hole fails, as between two NATs).
-        let send_candidates = std::env::var_os("STREAMER_DEBUG_ICE_NO_CANDIDATES").is_none();
-        webrtc.connect("on-ice-candidate", false, move |v| {
-            let mline = v[1].get::<u32>().unwrap();
-            let cand = v[2].get::<String>().unwrap();
-            if send_candidates {
-                l.send("ice", &format!("{mline} {cand}"));
-            }
-            None
-        });
-
-        let offered = Arc::new(AtomicBool::new(false));
-        webrtc.connect("on-negotiation-needed", false, move |v| {
-            if offered.swap(true, Ordering::SeqCst) {
-                return None;
-            }
-            let w = v[0].get::<gst::Element>().unwrap();
-            if let Some(t) = w.emit_by_name::<Option<WebRTCRTPTransceiver>>("get-transceiver", &[&0i32]) {
-                t.set_property("do-nack", true);
-            }
-            let (w2, l) = (w.clone(), link.clone());
-            let promise = gst::Promise::with_change_func(move |reply| {
-                let Ok(Some(reply)) = reply else { return };
-                let Ok(offer) = reply.get::<WebRTCSessionDescription>("offer") else { return };
-                w2.emit_by_name::<()>("set-local-description", &[&offer, &None::<gst::Promise>]);
-                l.send("offer", &crate::ice::sdp_out(offer.sdp().as_text().unwrap()));
-            });
-            w.emit_by_name::<()>("create-offer", &[&None::<gst::Structure>, &promise]);
-            None
-        });
-
-        self.pipeline.add(&webrtc).map_err(|e| format!("viewer {id}: {e}"))?;
-        let video_pay = make_pay(&format!("rtp{}pay", self.cfg().codec.short()), VIDEO_PT);
+    /// A viewer's branch: the payloaders' packets go to the ways in of the pair's one connection
+    /// (`link_sink`), with the pair's payload types.
+    fn build_branch(&self, id: u64, start: Quality, peer: Arc<crate::link::Peer>) -> Result<Branch, String> {
+        use crate::link::Route;
+        let codec = self.cfg().codec.short();
+        let video_pay = make_pay(&format!("rtp{codec}pay"), crate::link::video_pt(codec));
         // H.26x payloaders: parameter sets with every key frame, no waiting to aggregate.
         if video_pay.has_property("config-interval") {
             video_pay.set_property("config-interval", -1i32);
@@ -2301,115 +1950,27 @@ impl Host {
         let tee = self.layer_tee(start)?;
         let video_queue = branch_queue();
         crate::diag::watch_queue_drops(&video_queue, format!("viewer {id} video"));
-        self.pipeline.add_many([&video_queue, &video_pay]).unwrap();
-        gst::Element::link_many([&video_queue, &video_pay, &webrtc]).unwrap();
-        // ULPFEC for the picture (`crate::fec::video`), before the offer.
-        if let Some(t) = video_pay.static_pad("src").and_then(|p| p.peer()).and_then(|p| p.property::<Option<WebRTCRTPTransceiver>>("transceiver")) {
-            crate::fec::video(&t);
-        }
-        let video_in = video_queue.static_pad("sink").unwrap();
-        let pad = request_tee_pad(&tee);
-        let mut unlinked = vec![(pad.clone(), video_in.clone())];
-        if std::env::var_os("STREAMER_DEBUG_LINK_FIRST").is_some() {
-            pad.link(&video_in).map_err(|e| format!("viewer {id}: {e}"))?;
-            unlinked.clear();
-        }
-        let video = VideoLink { quality: start, tee, pad, pending: None, retired: vec![] };
-        let mut branch = Branch {
-            want: None,
-            webrtc: Some(webrtc.clone()),
-            linked: None,
-            elements: vec![video_pay, video_queue.clone()],
-            tee_pads: vec![],
-            // STREAMER_DEBUG_NO_JOIN_KEY: deltas go out from the start (the spoiled variant).
-            gate: Arc::new(if join_key_off() { Default::default() } else { crate::catchup::Gate::starting() }),
-            video: Arc::new(Mutex::new(video)),
-            video_in,
-            unlinked,
-            hole: ice.pinned,
-            handled: Arc::default(),
-            punching: Arc::default(),
-            restarted: AtomicBool::new(false),
-            missed: Mutex::default(),
-            failure_seen: AtomicBool::new(false),
-        };
-        // Between the queue and the payloader, so dropped frames leave no gaps in RTP
-        // sequence numbers.
-        let gate = branch.gate.clone();
-        let key_pad = video_queue.static_pad("sink").unwrap();
-        let queue_src = video_queue.static_pad("src").unwrap();
-        queue_src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-            let Some(buf) = info.buffer() else { return gst::PadProbeReturn::Ok };
-            let pass = gate.pass(!buf.flags().contains(gst::BufferFlags::DELTA_UNIT));
-            if gate.take_key_request() {
-                ask_key_after_pause(&key_pad);
-            }
-            if pass {
-                gst::PadProbeReturn::Ok
-            } else {
-                gst::PadProbeReturn::Drop
-            }
-        });
-        if self.cfg().audio {
-            let pay = make_pay("rtpopuspay", AUDIO_PT);
-            crate::diag::watch_send(&pay, format!("stream sound to viewer {id}"));
-            self.feed(&mut branch, "atee", pay.clone(), &webrtc);
-            // The sound with a copy of the packet before in each (`crate::fec`): on its
-            // transceiver, before the offer.
-            crate::fec::copies(&webrtc);
-            if let Some(t) = pay.static_pad("src").and_then(|p| p.peer()).and_then(|p| p.property::<Option<WebRTCRTPTransceiver>>("transceiver")) {
-                crate::fec::sound(&t);
-            }
-        }
-        Ok(branch)
-    }
-
-    /// A viewer's branch over the pair's one connection (`crate::link`): as the other, but the
-    /// payloaders' packets go to the connection's own ways in (appsink here, `Peer::send`),
-    /// with the pair's payload types; no connection of its own, so no offer, ICE or punch
-    /// (the one connection does those, and its FEC is set there).
-    fn build_linked_branch(&self, id: u64, start: Quality, peer: Arc<crate::link::Peer>) -> Result<Branch, String> {
-        use crate::link::Route;
-        let codec = self.cfg().codec.short();
-        let video_pay = make_pay(&format!("rtp{codec}pay"), crate::link::video_pt(codec));
-        if video_pay.has_property("config-interval") {
-            video_pay.set_property("config-interval", -1i32);
-        }
-        if video_pay.has_property("aggregate-mode") {
-            video_pay.set_property_from_str("aggregate-mode", "zero-latency");
-        }
-        let tee = self.layer_tee(start)?;
-        let video_queue = branch_queue();
-        crate::diag::watch_queue_drops(&video_queue, format!("viewer {id} video"));
         let video_out = link_sink(&peer, Route::Video, id);
         peer.set_sender(Route::Video, &video_out);
         self.pipeline.add_many([&video_queue, &video_pay, &video_out]).unwrap();
         gst::Element::link_many([&video_queue, &video_pay, &video_out]).unwrap();
         let video_in = video_queue.static_pad("sink").unwrap();
         let pad = request_tee_pad(&tee);
-        let mut unlinked = vec![(pad.clone(), video_in.clone())];
-        if std::env::var_os("STREAMER_DEBUG_LINK_FIRST").is_some() {
-            pad.link(&video_in).map_err(|e| format!("viewer {id}: {e}"))?;
-            unlinked.clear();
-        }
+        let unlinked = vec![(pad.clone(), video_in.clone())];
         let video = VideoLink { quality: start, tee, pad, pending: None, retired: vec![] };
         let mut branch = Branch {
             want: None,
-            webrtc: None,
-            linked: Some(peer.clone()),
+            peer: peer.clone(),
             elements: vec![video_out, video_pay, video_queue.clone()],
             tee_pads: vec![],
+            // STREAMER_DEBUG_NO_JOIN_KEY: deltas go out from the start (the spoiled variant).
             gate: Arc::new(if join_key_off() { Default::default() } else { crate::catchup::Gate::starting() }),
             video: Arc::new(Mutex::new(video)),
             video_in,
             unlinked,
-            hole: None,
-            handled: Arc::default(),
-            punching: Arc::default(),
-            restarted: AtomicBool::new(false),
-            missed: Mutex::default(),
-            failure_seen: AtomicBool::new(false),
         };
+        // Between the queue and the payloader, so dropped frames leave no gaps in RTP
+        // sequence numbers.
         let gate = branch.gate.clone();
         let key_pad = video_queue.static_pad("sink").unwrap();
         video_queue.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, info| {
@@ -2436,8 +1997,7 @@ impl Host {
         Ok(branch)
     }
 
-    /// Links tee -> leaky queue -> payloader -> `to` (the branch's webrtcbin, or its way
-    /// into the one connection).
+    /// Links tee -> leaky queue -> payloader -> `to` (the way out to the connection).
     fn feed(&self, branch: &mut Branch, tee: &str, pay: gst::Element, to: &gst::Element) {
         let queue = branch_queue();
         // Leaky: a full queue drops its oldest buffer, silently but for this (0.2.24's half
@@ -2448,37 +2008,15 @@ impl Host {
         let tee = self.pipeline.by_name(tee).unwrap();
         let pad = tee.request_pad_simple("src_%u").unwrap();
         let sink = queue.static_pad("sink").unwrap();
-        if std::env::var_os("STREAMER_DEBUG_LINK_FIRST").is_some() {
-            pad.link(&sink).unwrap();
-        } else {
-            branch.unlinked.push((pad.clone(), sink));
-        }
+        branch.unlinked.push((pad.clone(), sink));
         branch.elements.extend([pay, queue]);
         branch.tee_pads.push((tee, pad));
     }
 
     /// Applies one signaling message from viewer `id`.
     pub fn on_message(&self, id: u64, link: &dyn Outbox, kind: &str, payload: &str) {
-        let Some((webrtc, gate, hole)) = self.viewers.lock().unwrap_or_else(|e| e.into_inner()).get(&id).map(|b| (b.webrtc.clone(), b.gate.clone(), b.hole)) else {
-            return;
-        };
+        let Some(gate) = self.viewers.lock().unwrap_or_else(|e| e.into_inner()).get(&id).map(|b| b.gate.clone()) else { return };
         match kind {
-            // Its own connection's: none over the one connection (`crate::chat` has those).
-            "answer" | "ice" if webrtc.is_none() => {}
-            "answer" => {
-                let Some(webrtc) = &webrtc else { return };
-                if let Ok(sdp) = gst_sdp::SDPMessage::parse_buffer(payload.as_bytes()) {
-                    let answer = WebRTCSessionDescription::new(WebRTCSDPType::Answer, sdp);
-                    webrtc.emit_by_name::<()>("set-remote-description", &[&answer, &None::<gst::Promise>]);
-                    // A punched hole: the viewer's address there as a candidate.
-                    crate::ice::add_pinned(webrtc, hole);
-                }
-            }
-            "ice" => {
-                if let Some(w) = &webrtc {
-                    add_ice(w, payload);
-                }
-            }
             QUALITY_MSG => match Quality::parse_request(payload, self.ceiling()).and_then(|want| self.set_quality(id, want)) {
                 Ok(q) => println!("host: viewer {id} asked for {}, gets {q}", payload.trim()),
                 Err(e) => eprintln!("host: viewer {id} quality request {}: {e}", payload.trim()),
@@ -2498,29 +2036,6 @@ impl Host {
     }
 }
 
-/// Probe for viewer-chosen modes: STREAMER_DEBUG_SWITCH_SECS=N alternates the encoded size
-/// between the mode and 1280x720 every N seconds, so decoders meet a new resolution mid-stream
-/// exactly as when a viewer moves to another encoder.
-/// The captured size of a screen or window source, as far as it is known before capture
-/// starts; None for test sources (they are made at the mode's size).
-/// Test only: STREAMER_DEBUG_SOURCE_ERROR_SECS=N fails the first capture N seconds after its
-/// first frame, as a closed window does ("Capture item was closed": the source posts an
-/// error and sends EOS downstream).
-fn debug_source_error(pipeline: &gst::Pipeline) {
-    let Some(secs) = std::env::var("STREAMER_DEBUG_SOURCE_ERROR_SECS").ok().and_then(|v| v.parse::<f64>().ok()) else { return };
-    let Some(pad) = pipeline.by_name("srctee").and_then(|t| t.static_pad("sink")).and_then(|p| p.peer()) else { return };
-    let first = std::sync::OnceLock::new();
-    pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-        if first.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() < secs {
-            return gst::PadProbeReturn::Ok;
-        }
-        // Handled, not Drop: only then does the push return the probe's flow result.
-        info.data.take();
-        info.flow_res = Err(gst::FlowError::Error);
-        gst::PadProbeReturn::Handled
-    });
-}
-
 /// The capture: every element upstream of the capture tee.
 fn capture_elements(pipeline: &gst::Pipeline) -> Vec<gst::Element> {
     let mut out = Vec::new();
@@ -2531,32 +2046,6 @@ fn capture_elements(pipeline: &gst::Pipeline) -> Vec<gst::Element> {
         out.push(e);
     }
     out
-}
-
-/// Test only: STREAMER_DEBUG_SOURCE_STUCK makes the first capture's streaming thread hang for
-/// good once a change of source begins, so stopping it never returns (as a window capture
-/// that hung on stop).
-static DEBUG_STUCK: AtomicBool = AtomicBool::new(false);
-
-fn debug_source_stuck(pipeline: &gst::Pipeline) {
-    if std::env::var_os("STREAMER_DEBUG_SOURCE_STUCK").is_none() {
-        return;
-    }
-    let Some(pad) = pipeline.by_name("srctee").and_then(|t| t.static_pad("sink")).and_then(|p| p.peer()) else { return };
-    pad.add_probe(gst::PadProbeType::BUFFER, |_, _| {
-        while DEBUG_STUCK.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        gst::PadProbeReturn::Ok
-    });
-}
-
-/// Hangs the first capture's streaming thread (STREAMER_DEBUG_SOURCE_STUCK) and waits until
-/// it is caught there.
-fn debug_source_stuck_now() {
-    if std::env::var_os("STREAMER_DEBUG_SOURCE_STUCK").is_some() && !DEBUG_STUCK.swap(true, Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(100));
-    }
 }
 
 fn source_size(source: &Source) -> Option<(i32, i32)> {
@@ -2659,13 +2148,6 @@ fn state_within(e: gst::Element, state: gst::State, what: &str) -> Option<Result
     }
 }
 
-/// STREAMER_DEBUG_RECONFIGURE_VIEWERS_LOCK: `reconfigure` holds `viewers` throughout and stops
-/// the old sound capture itself, as before (the spoiled variant).
-fn debug_reconfigure_viewers_lock() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("STREAMER_DEBUG_RECONFIGURE_VIEWERS_LOCK").is_some())
-}
-
 /// STREAMER_DEBUG_HOST_OP_SLOW_MS=<n>: adding a viewer takes n ms more (tests).
 fn debug_host_op_slow_ms() -> Option<u64> {
     static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -2710,22 +2192,16 @@ fn request_tee_pad(tee: &gst::Element) -> gst::Pad {
 fn release_tee_pad(tee: &gst::Element, pad: &gst::Pad) {
     match pad.downcast_ref::<gst::GhostPad>() {
         Some(ghost) => {
-            // The tee first, so it stops pushing here; only then the ghost. Deactivating the
-            // ghost while the tee still pushed returned FLUSHING into the layer, which paused
-            // its queue and, through the capture tee, the capture itself: the whole host
-            // stopped (stress test, 2026-11-06). STREAMER_DEBUG_GHOST_FIRST is that order.
+            // The tee first, so it stops pushing here; only then the ghost. Deactivating the ghost
+            // while the tee still pushed returned FLUSHING into the layer, which paused its queue
+            // and, through the capture tee, the capture itself: the whole host stopped (stress
+            // test, 2026-11-06).
             let target = ghost.target();
-            let ghost_first = std::env::var_os("STREAMER_DEBUG_GHOST_FIRST").is_some();
-            if ghost_first {
-                let _ = ghost.set_active(false);
-            }
             if let Some(t) = &target {
                 tee.release_request_pad(t);
             }
             let _ = ghost.set_target(None::<&gst::Pad>);
-            if !ghost_first {
-                let _ = ghost.set_active(false);
-            }
+            let _ = ghost.set_active(false);
             if let Some(bin) = ghost.parent().and_downcast::<gst::Element>() {
                 let _ = bin.remove_pad(ghost);
             }
@@ -2737,7 +2213,6 @@ fn release_tee_pad(tee: &gst::Element, pad: &gst::Pad) {
 /// Keeps at most `fps` frames per second by timestamp, before the layer's videorate.
 /// videorate alone (drop-only, max-rate) let a 720p30 layer through at 60 fps after its
 /// first seconds, and the encoder, configured for 30, then sent 6.9 instead of 4 Mbit/s.
-/// STREAMER_DEBUG_VIDEORATE_ONLY leaves it to videorate: the spoiled variant.
 fn thin_frames(queue: &gst::Element, fps: u32) {
     let period = 1_000_000_000u64 / fps as u64;
     // Half a frame of slack, so capture jitter does not drop a frame that is due.
@@ -2871,10 +2346,10 @@ pub fn add_ice(webrtc: &gst::Element, payload: &str) {
 #[cfg(test)]
 mod source_tests {
     use super::*;
-    use crate::config::{Codec, IceConfig, VideoMode};
+    use crate::config::{Codec, VideoMode};
 
     fn cfg(source: Source) -> HostConfig {
-        HostConfig { mode: VideoMode::parse("1080p60").unwrap(), kbit: 8000, codec: Codec::H264, keyframe_secs: 2, audio: false, audio_pid: None, audio_exclude: vec![], source, ice: IceConfig::default() }
+        HostConfig { mode: VideoMode::parse("1080p60").unwrap(), kbit: 8000, codec: Codec::H264, keyframe_secs: 2, audio: false, audio_pid: None, audio_exclude: vec![], source }
     }
 
     /// The watch restarts the captures when the mix is silent or much quieter than a capture

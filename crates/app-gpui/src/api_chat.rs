@@ -14,9 +14,6 @@ const DAY_MS: i64 = 24 * 3600 * 1000;
 
 /// The calls under `/chats`; `p` is the path after it.
 pub fn handle(r: &Request, get: bool, post: bool, p: &[&str], rooms: &[(String, String)]) -> Reply {
-    if !chats::enabled() {
-        return Reply::err(404, "the chat is off in this app");
-    }
     match (get, post, p) {
         (true, _, []) => Reply::ok(list(rooms)),
         (true, _, ["messages"]) => messages(r),

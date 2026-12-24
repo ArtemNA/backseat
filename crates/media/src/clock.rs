@@ -64,11 +64,6 @@ impl HostClock {
         Some(rtt)
     }
 
-    /// The latest round trip of the ping (through the signaling path, not the media one).
-    pub fn last_rtt_ns(&self) -> Option<u64> {
-        self.samples.lock().unwrap().back().map(|s| s.0)
-    }
-
     pub fn note_server_rtt(&self, rtt: u64) {
         self.server_rtt_ns.store(rtt, Ordering::Relaxed);
     }

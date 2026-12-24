@@ -115,23 +115,18 @@ pub fn shared_in(settings: &serde_json::Map<String, serde_json::Value>, room: &s
     settings.get("game_share").and_then(|m| m.get(room)).and_then(|v| v.as_bool()).unwrap_or_else(|| protocol::temp::ends(room).is_none())
 }
 
-/// Whether what we play is shown at all: the settings' `"game_status"` (on unless set off).
-/// Off, nothing is told to any room, whatever each room's own choice (`shared_in`; the user's
-/// decision 2026-12-04). STREAMER_DEBUG_STATUS_IGNORED: always on (the spoiled variant).
+/// Whether what we play is shown at all: the settings' `"game_status"` (on unless set off). Off,
+/// nothing is told to any room, whatever each room's own choice (`shared_in`; the user's decision
+/// 2026-12-04).
 pub fn status_on(settings: &serde_json::Map<String, serde_json::Value>) -> bool {
-    std::env::var_os("STREAMER_DEBUG_STATUS_IGNORED").is_some() || settings.get("game_status").and_then(|v| v.as_bool()).unwrap_or(true)
+    settings.get("game_status").and_then(|v| v.as_bool()).unwrap_or(true)
 }
 
 /// The name the others see: the game's folder in its library ("Elden Ring" for
 /// `...\steamapps\common\Elden Ring\Game\eldenring.exe`), else the program's name without
 /// ".exe". Not the window's title: it may be anything (a document's name in a full-screen
 /// viewer), and some games put their frame rate in it, a new name every 2 s (review 2026-12-04).
-/// STREAMER_DEBUG_GAME_TITLE: the window's title and every game shown, the old way (the
-/// spoiled variant for the game gate).
 pub fn name_of(w: &WindowInfo) -> String {
-    if std::env::var_os("STREAMER_DEBUG_GAME_TITLE").is_some() && !w.title.trim().is_empty() {
-        return w.title.trim().chars().take(80).collect();
-    }
     let path = w.path.replace('/', "\\");
     let lower = path.to_ascii_lowercase();
     let from_library = LIBRARIES.iter().find_map(|l| lower.find(l).map(|i| i + l.len())).and_then(|start| path[start..].split_once('\\').map(|(dir, _)| dir)).map(str::trim).filter(|n| !n.is_empty());
@@ -151,9 +146,6 @@ pub fn name_of(w: &WindowInfo) -> String {
 /// remote desktop full screen; user's decision 2026-12-04).
 pub fn shown_to_others(w: &WindowInfo, marks: &Marks) -> bool {
     let r = reason(&w.path, &w.exe, w.fullscreen, marks);
-    if std::env::var_os("STREAMER_DEBUG_GAME_TITLE").is_some() {
-        return r.is_some();
-    }
     matches!(r, Some("library" | "marked"))
 }
 

@@ -230,8 +230,7 @@ impl SqliteStore {
         // Several rooms' engines (and a second app instance) may write at once: wait for
         // each other instead of failing.
         db.busy_timeout(std::time::Duration::from_secs(5)).map_err(e)?;
-        db.execute_batch(
-            "PRAGMA journal_mode=WAL;
+        let tables = "PRAGMA journal_mode=WAL;
              CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, conv TEXT NOT NULL, ts INTEGER NOT NULL, day INTEGER NOT NULL, json TEXT NOT NULL);
              CREATE INDEX IF NOT EXISTS messages_conv ON messages (conv, day, ts);
              CREATE TABLE IF NOT EXISTS acks (id TEXT NOT NULL, by_key TEXT NOT NULL, PRIMARY KEY (id, by_key));
@@ -241,9 +240,16 @@ impl SqliteStore {
              CREATE TABLE IF NOT EXISTS known_names (scope TEXT NOT NULL, name TEXT NOT NULL, key TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY (scope, name, key));
              CREATE TABLE IF NOT EXISTS local_files (file_id TEXT PRIMARY KEY, path TEXT NOT NULL, conv TEXT NOT NULL, size INTEGER NOT NULL, mine INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS search (id TEXT PRIMARY KEY, conv TEXT NOT NULL, ts INTEGER NOT NULL, who TEXT NOT NULL, body TEXT NOT NULL, has INTEGER NOT NULL);
-             CREATE INDEX IF NOT EXISTS search_ts ON search (ts);",
-        )
-        .map_err(e)?;
+             CREATE INDEX IF NOT EXISTS search_ts ON search (ts);";
+        // The first change to WAL does not wait for others (SQLite gives up at once there): of
+        // several rooms on a new profile one got "database is locked" and had no chat.
+        let since = std::time::Instant::now();
+        loop {
+            match db.execute_batch(tables) {
+                Err(x) if x.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) && since.elapsed().as_secs() < 5 => std::thread::sleep(std::time::Duration::from_millis(20)),
+                r => break r.map_err(e)?,
+            }
+        }
         let mut s = Self { db, path: None };
         s.index_missing()?;
         Ok(s)
@@ -575,6 +581,24 @@ mod tests {
         assert_eq!(SqliteStore::open(&p).unwrap().search(&Search { text: "old".into(), ..Default::default() }, 10).unwrap(), vec![m]);
         for ext in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{ext}", p.display()));
+        }
+    }
+
+    /// Several rooms open the store of a new profile at once: all get it (one was refused as
+    /// "database is locked" and had no chat until the next start).
+    #[test]
+    fn a_new_store_opens_for_all_at_once() {
+        for _ in 0..20 {
+            let p = std::env::temp_dir().join(format!("chat-store-{}.db", crate::model::random_hex(4)));
+            let start = std::sync::Barrier::new(3);
+            let failed: Vec<String> = std::thread::scope(|s| {
+                let all: Vec<_> = (0..3).map(|_| s.spawn(|| { start.wait(); SqliteStore::open(&p).err() })).collect();
+                all.into_iter().filter_map(|t| t.join().unwrap()).collect()
+            });
+            for ext in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{ext}", p.display()));
+            }
+            assert!(failed.is_empty(), "{failed:?}");
         }
     }
 

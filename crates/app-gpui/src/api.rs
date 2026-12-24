@@ -281,8 +281,7 @@ fn handle(core: &Arc<Core>, r: &Request) -> Reply {
             // As the app's button: deafened counts as muted, and turning the microphone on
             // turns the sound on too.
             let v = core::voice_view(core);
-            // STREAMER_DEBUG_API_MUTE_RAW: the raw switch only (the spoiled variant).
-            let shown = if std::env::var_os("STREAMER_DEBUG_API_MUTE_RAW").is_some() { v.mic_muted } else { v.mic_muted || v.deafened };
+            let shown = v.mic_muted || v.deafened;
             let on = field!(r.opt_bool("muted")).unwrap_or(!shown);
             if !spoiled() {
                 core::set_mic_muted(core, on);
@@ -347,12 +346,7 @@ fn handle(core: &Arc<Core>, r: &Request) -> Reply {
         (_, true, ["live", "start"]) => live(core, r, false),
         (_, true, ["live", "update"]) => live(core, r, true),
         (_, true, ["live", "stop"]) => {
-            // STREAMER_DEBUG_API_STOP_OPEN_ONLY: only the open room's (the spoiled variant).
-            if std::env::var_os("STREAMER_DEBUG_API_STOP_OPEN_ONLY").is_some() {
-                core::end_live(core);
-            } else {
-                core::end_live_anywhere(core);
-            }
+            core::end_live_anywhere(core);
             Reply::ok(status(core))
         }
         (_, true, ["watch", id, rest @ ..]) => {

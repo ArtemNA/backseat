@@ -141,9 +141,6 @@ const WINDOW: u64 = 4096;
 impl Seen {
     /// Takes `n` if it is new; false: seen already, or too far behind.
     fn take(&mut self, n: u64) -> bool {
-        if std::env::var_os("STREAMER_DEBUG_SEAL_REPLAY").is_some() {
-            return true;
-        }
         if n == 0 || (self.top >= WINDOW && n <= self.top - WINDOW) || self.got.contains(&n) {
             return false;
         }
@@ -241,7 +238,6 @@ impl Seal {
         let (nn, ct) = all.split_at(crate::pq::NONCE);
         let n = counter(nn, 0)?;
         let plain = crate::pq::open(&key, nn.try_into().ok()?, ct).ok()?;
-        // Each counter once (STREAMER_DEBUG_SEAL_REPLAY: any, as before).
         let mut l = self.links.lock().unwrap();
         let s = l.get_mut(&peer)?;
         if !s.in_text.take(n) {

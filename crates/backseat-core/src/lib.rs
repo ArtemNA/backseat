@@ -1,5 +1,5 @@
 //! What the app does apart from drawing its window: rooms, the direct connection (beta),
-//! streaming and watching, short codes, the state file and updates. The UI (Tauri or GPUI)
+//! streaming and watching, short codes, the state file and updates. The UI (app-gpui)
 //! calls these and shows `snapshot` once a second; a sampler thread keeps the numbers.
 //! Video goes to each viewer's own native window, never through the UI (decision D4).
 
@@ -13,6 +13,7 @@ pub mod dm_direct;
 pub mod file_rights;
 pub mod player;
 mod preview;
+pub use media::session::OLD_VERSION;
 pub use preview::{is_youtube, link_host};
 pub mod sampler;
 pub mod update;
@@ -80,6 +81,8 @@ pub struct App {
     keep_gen: std::sync::atomic::AtomicU64,
     /// The place `rejoin` is joining again, while it runs (a Leave meanwhile marks it left).
     rejoin_key: Mutex<Option<String>>,
+    /// The number of the newest `rejoin`: an earlier one still waiting between tries stops.
+    rejoin_gen: std::sync::atomic::AtomicU64,
     /// The app is quitting: no room joins in the background any more.
     quitting: std::sync::atomic::AtomicBool,
     /// A direct connection made from a private chat: the room open before it (its place's
@@ -123,17 +126,19 @@ fn load_left(app: &App) {
 /// Marks a kept room left on purpose (`left`), or opened again; saved, so a restart keeps it.
 fn set_left(app: &App, key: &str, left: bool) {
     load_left(app);
-    let keys: Vec<String> = {
+    {
         let mut l = app.left_rooms.lock().unwrap();
         let changed = if left { l.insert(key.to_string()) } else { l.remove(key) };
         if !changed {
             return;
         }
-        l.iter().cloned().collect()
-    };
-    let mut st = state_load();
-    st.insert("leftRooms".into(), serde_json::Value::Array(keys.into_iter().map(serde_json::Value::String).collect()));
-    if let Err(e) = state_save(&serde_json::Value::Object(st).to_string()) {
+    }
+    // The list as it is once ours is the turn to write: of two at once the last has both.
+    let saved = state_update(|st| {
+        let keys = app.left_rooms.lock().unwrap().iter().cloned().map(serde_json::Value::String).collect();
+        st.insert("leftRooms".into(), serde_json::Value::Array(keys));
+    });
+    if let Err(e) = saved {
         eprintln!("state: {e}");
     }
 }
@@ -285,7 +290,6 @@ fn join_background(app: &Arc<App>, r: KeptRoom, after: std::time::Duration) {
     });
 }
 
-
 /// Runs a closure on the UI's main thread; set by the UI at start (tests use it).
 pub static ON_MAIN: std::sync::OnceLock<Box<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>> = std::sync::OnceLock::new();
 
@@ -402,6 +406,9 @@ pub struct PeerView {
     pub game: Option<String>,
     /// Away from the computer for this many seconds (`idle`); None: here, or not shown.
     pub idle: Option<u64>,
+    /// No connection with them because of their version: surely before 0.5 (true), or they never
+    /// said it (false: older still, or the server loses their messages).
+    pub outdated: Option<bool>,
 }
 
 /// The game we play now (`games::main_game`), for the bar above our name.
@@ -575,13 +582,10 @@ pub fn join_voice(app: &Arc<App>) -> Result<(), String> {
 fn join_voice_of(app: &Arc<App>, s: Arc<Session>) -> Result<(), String> {
     // Joined by the user: a rejoin still running from a settings change is no longer theirs
     // to finish or undo (it saw "left" and took down the voice joined here).
-    // STREAMER_DEBUG_JOIN_KEEPS_REJOIN: it is (the spoiled variant).
-    let my = if std::env::var_os("STREAMER_DEBUG_JOIN_KEEPS_REJOIN").is_none() {
+    let my = {
         let mut r = app.rejoin.lock().unwrap();
         *r = (r.0 + 1, false);
-        Some(r.0)
-    } else {
-        None
+        r.0
     };
     struct Joining<'a>(&'a App, Arc<Session>);
     impl Drop for Joining<'_> {
@@ -605,14 +609,14 @@ fn join_voice_of(app: &Arc<App>, s: Arc<Session>) -> Result<(), String> {
     // The user's last voice action wins, not the join that ended last. `rejoin` holds the
     // number of the latest join (or a settings rejoin) and whether a Leave came after it.
     let (latest_n, left_mark) = *app.rejoin.lock().unwrap();
-    let latest = my.is_none_or(|my| latest_n == my);
+    let latest = latest_n == my;
     // The room itself was left (or closed) while the microphone opened: nobody holds this
     // voice any more.
     let gone = !room_alive(app, &s);
     let drop_ours = if latest {
         // Left while the microphone opened (`leave_voice` found no voice yet and only marked
         // it): the voice goes again.
-        (my.is_some() && left_mark) || gone
+        left_mark || gone
     } else {
         // A later join (or its Leave) came while this one opened the microphone: that one
         // decides. Ours goes if that one has its voice already, or was left; if it is still
@@ -680,19 +684,16 @@ fn join_voice_in(app: &Arc<App>, s: Arc<Session>) -> Result<(), String> {
 
 /// What a voice is built from: the microphone and the processing except the denoiser's
 /// strength, which the running denoiser takes on the fly (`denoise::set_strength`).
-/// STREAMER_DEBUG_STRENGTH_REJOINS: the strength too (the spoiled variant: voice rejoins).
 fn rebuild_key(mic: &Option<String>, dsp: &media::voice::DspConfig) -> (Option<String>, media::voice::DspConfig) {
     let mut d = dsp.clone();
-    if std::env::var_os("STREAMER_DEBUG_STRENGTH_REJOINS").is_none() {
-        d.deepfilter_strength = 0;
-    }
+    d.deepfilter_strength = 0;
     (mic.clone(), d)
 }
 
 /// A room in the background kept only for what it did (its voice, its stream) and not saved:
 /// closed keeping its place, as `leave_voice` does.
 fn close_if_idle(app: &App, s: &Arc<Session>) {
-    if s.busy() || std::env::var_os("STREAMER_DEBUG_KEEP_IDLE_BACKGROUND").is_some() {
+    if s.busy() {
         return;
     }
     let idle = {
@@ -739,7 +740,7 @@ pub fn leave_voice(app: &App) {
             eprintln!("voice: left");
             // A room kept in the background only for its voice has nothing left to do there:
             // it closes keeping its place, as one switched away from idle does.
-            if !s.busy() && std::env::var_os("STREAMER_DEBUG_KEEP_IDLE_BACKGROUND").is_none() {
+            if !s.busy() {
                 let idle = {
                     let mut bg = app.background.lock().unwrap();
                     bg.iter().position(|(k, b)| Arc::ptr_eq(b, &s) && !is_kept(app, k)).map(|i| bg.remove(i))
@@ -810,8 +811,7 @@ pub fn set_mic_test(app: &App, on: bool) -> Result<(), String> {
         (st.mic.clone(), st.speakers.clone(), st.dsp.clone())
     };
     let tone = std::env::var("STREAMER_APP_TEST_VOICE").ok().and_then(|v| v.parse().ok());
-    // STREAMER_APP_TEST_MICTEST_AUDIBLE: the tone is played (to measure what reaches the speakers).
-    let silent = tone.is_some() && std::env::var_os("STREAMER_APP_TEST_MICTEST_AUDIBLE").is_none();
+    let silent = tone.is_some();
     let t = media::mictest::MicTest::start(mic, speakers, &dsp, tone, silent)?;
     *app.mic_test.lock().unwrap() = Some(t);
     Ok(())
@@ -1002,7 +1002,6 @@ pub fn set_voice_settings(app: &Arc<App>, new: VoiceSettings) {
     if rebuild && voice.is_some() {
         eprintln!("voice: microphone changed, rejoining");
         // The voice joins again where it was, also in a room kept in the background.
-        // STREAMER_DEBUG_REJOIN_OPEN_ROOM: in the open room (the spoiled variant).
         if let Some(s) = voice_session(app) {
             s.leave_voice();
             let my = {
@@ -1012,21 +1011,18 @@ pub fn set_voice_settings(app: &Arc<App>, new: VoiceSettings) {
             };
             *app.voice_rejoining.lock().unwrap() = Some(s.clone());
             let a = app.clone();
-            let open_room = std::env::var_os("STREAMER_DEBUG_REJOIN_OPEN_ROOM").is_some();
             // Whether this rejoin may go on: not taken over by a newer one, the voice not left
             // meanwhile, its room still ours (a room switched away from while it rejoined is
-            // closed). STREAMER_DEBUG_REJOIN_UNCHECKED: always (the spoiled variant).
-            let unchecked = std::env::var_os("STREAMER_DEBUG_REJOIN_UNCHECKED").is_some();
+            // closed).
             let still = move |a: &Arc<App>, s: &Arc<Session>| -> (bool, bool) {
                 let (n, left) = *a.rejoin.lock().unwrap();
                 let mine = n == my;
-                (unchecked || (mine && !left && room_alive(a, s)), mine)
+                (mine && !left && room_alive(a, s), mine)
             };
             std::thread::spawn(move || {
                 // Done (whichever way): the room no longer counts as busy for it.
                 // A room kept in the background only for this rejoin and left without a voice
                 // closes keeping its place, as leave_voice does: it stayed online for good.
-                // STREAMER_DEBUG_REJOIN_NO_CLOSE: it stays (the spoiled variant).
                 struct Done(Arc<App>, Arc<Session>);
                 impl Drop for Done {
                     fn drop(&mut self) {
@@ -1035,9 +1031,6 @@ pub fn set_voice_settings(app: &Arc<App>, new: VoiceSettings) {
                             if r.as_ref().is_some_and(|x| Arc::ptr_eq(x, &self.1)) {
                                 *r = None;
                             }
-                        }
-                        if std::env::var_os("STREAMER_DEBUG_REJOIN_NO_CLOSE").is_some() {
-                            return;
                         }
                         let idle = {
                             let mut bg = self.0.background.lock().unwrap();
@@ -1049,9 +1042,8 @@ pub fn set_voice_settings(app: &Arc<App>, new: VoiceSettings) {
                         }
                     }
                 }
-                // After a join that should not have happened: the voice is left when this
-                // rejoin still owns it, or when its room is gone (nothing else can reach that
-                // microphone). STREAMER_DEBUG_REJOIN_KEEP_ORPHAN: only when owned (spoiled).
+                // After a join that should not have happened: the voice is left when this rejoin
+                // still owns it, or when its room is gone (nothing else can reach that microphone).
                 let settle = |a: &Arc<App>, s: &Arc<Session>, joined: bool| -> bool {
                     let (ok, mine) = still(a, s);
                     if ok {
@@ -1061,7 +1053,7 @@ pub fn set_voice_settings(app: &Arc<App>, new: VoiceSettings) {
                     let elsewhere = voice_elsewhere(a, s);
                     // Or the user's last voice action was a Leave (after a later join).
                     let left_after = a.rejoin.lock().unwrap().1;
-                    let orphan = (!room_alive(a, s) || elsewhere || left_after) && std::env::var_os("STREAMER_DEBUG_REJOIN_KEEP_ORPHAN").is_none();
+                    let orphan = !room_alive(a, s) || elsewhere || left_after;
                     if joined && (mine || orphan) {
                         eprintln!("voice: rejoined after leaving or into a closed room, left again");
                         s.leave_voice();
@@ -1079,25 +1071,22 @@ pub fn set_voice_settings(app: &Arc<App>, new: VoiceSettings) {
                 // Tests only: STREAMER_DEBUG_REJOIN_SLOW=<ms>, a microphone slow to open.
                 if let Some(ms) = std::env::var("STREAMER_DEBUG_REJOIN_SLOW").ok().and_then(|v| v.parse().ok()) {
                     std::thread::sleep(std::time::Duration::from_millis(ms));
-                    // Checked again right before joining. STREAMER_DEBUG_REJOIN_NO_LAST_CHECK:
-                    // not (the spoiled variant).
-                    if std::env::var_os("STREAMER_DEBUG_REJOIN_NO_LAST_CHECK").is_none() && !still(&a, &s).0 {
+                    // Checked again right before joining.
+                    if !still(&a, &s).0 {
                         eprintln!("voice: rejoin dropped (left, taken over or room closed)");
                         return;
                     }
                 }
-                let mut r = if open_room { join_voice(&a) } else { join_voice_in(&a, s.clone()) };
+                let mut r = join_voice_in(&a, s.clone());
                 // Joined after the voice was left or the room closed: the microphone it opened
                 // would stay open, out of reach. A newer rejoin owns the voice: leave it be.
                 if settle(&a, &s, r.is_ok()) {
                     return;
                 }
                 // A change made while this joined found no voice to rejoin and was lost: the
-                // voice ran with the earlier settings. Join again until it has the current
-                // ones. STREAMER_DEBUG_NO_REJOIN_RECHECK: no check (the spoiled variant).
-                let recheck = !open_room && std::env::var_os("STREAMER_DEBUG_NO_REJOIN_RECHECK").is_none();
+                // voice ran with the earlier settings. Join again until it has the current ones.
                 for _ in 0..5 {
-                    if r.is_err() || !recheck || s.voice().is_none() || !still(&a, &s).0 {
+                    if r.is_err() || s.voice().is_none() || !still(&a, &s).0 {
                         break;
                     }
                     let now = {
@@ -1371,11 +1360,12 @@ fn snapshot_with(app: &App, take: bool) -> Snapshot {
     let in_direct = s.direct_peers();
     let games = s.game_peers();
     let idle = s.idle_peers();
+    let outdated: std::collections::HashMap<u64, bool> = s.chat().map(|c| c.outdated().into_iter().map(|(id, age)| (id, age == media::chat::Age::Old)).collect()).unwrap_or_default();
     let mine = game.as_ref().filter(|g| g.shared).map(|g| g.name.clone());
     let peers = s
         .peers()
         .into_iter()
-        .map(|p| PeerView { me: p.id == s.id, watching: watching.contains(&p.id), away: away.contains(&p.id), direct: in_direct.contains(&p.id), game: if p.id == s.id { mine.clone() } else { games.get(&p.id).cloned() }, idle: if p.id == s.id { my_idle } else { idle.get(&p.id).map(|d| d.as_secs()) }, id: p.id, name: p.name, streaming: p.streaming })
+        .map(|p| PeerView { me: p.id == s.id, watching: watching.contains(&p.id), away: away.contains(&p.id), direct: in_direct.contains(&p.id), game: if p.id == s.id { mine.clone() } else { games.get(&p.id).cloned() }, idle: if p.id == s.id { my_idle } else { idle.get(&p.id).map(|d| d.as_secs()) }, outdated: outdated.get(&p.id).copied(), id: p.id, name: p.name, streaming: p.streaming })
         .collect();
     Snapshot {
         connected: true,
@@ -1397,12 +1387,38 @@ fn snapshot_with(app: &App, take: bool) -> Snapshot {
     }
 }
 
+/// Whether `c` is the direct connection now.
+fn is_direct(app: &App, c: &Arc<media::direct::Control>) -> bool {
+    app.direct.lock().unwrap().as_ref().is_some_and(|(d, _)| Arc::ptr_eq(d, c))
+}
+
+/// A pasted-text direct connection that did not start: forgotten (left in `app.direct`, every
+/// later room was refused as "busy" to rejoin and invites from private chats too).
+fn drop_direct(app: &App, c: &Arc<media::direct::Control>) {
+    let d = {
+        let mut d = app.direct.lock().unwrap();
+        if d.as_ref().is_some_and(|(d, _)| Arc::ptr_eq(d, c)) { d.take() } else { None }
+    };
+    let c = d.map_or_else(|| c.clone(), |(c, _)| c);
+    std::thread::spawn(move || c.close());
+}
+
 /// Makes a session of a direct connection the open one.
 fn install_direct(app: &Arc<App>, control: Arc<media::direct::Control>, name: &str, other: &str, inviter: bool) -> Result<(), String> {
     let c = control.clone();
     let (s, events) = Session::direct(control, name, other, inviter)?;
+    {
+        let mut open = app.session.lock().unwrap();
+        // Another room was opened (or this was left) while the texts were made: that stays. The
+        // direct session took its place, and the room went on unseen.
+        if open.is_some() || !is_direct(app, &c) {
+            drop(open);
+            std::thread::spawn(move || s.leave());
+            return Err("left meanwhile".into());
+        }
+        *open = Some(s.clone());
+    }
     chats::attach(&s, name);
-    *app.session.lock().unwrap() = Some(s.clone());
     let mine = Arc::downgrade(&s);
     app.sampler.attach(s);
     let a = app.clone();
@@ -1463,8 +1479,7 @@ pub(crate) fn go_direct(app: &Arc<App>, control: Arc<media::direct::Control>, na
     // both get here: the second tore the first down and lost the room, review round 2).
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    // STREAMER_DEBUG_DIRECT_OVER: not refused (the spoiled variant).
-    if app.direct.lock().unwrap().is_some() && std::env::var_os("STREAMER_DEBUG_DIRECT_OVER").is_none() {
+    if app.direct.lock().unwrap().is_some() {
         std::thread::spawn(move || control.close());
         return Err("already in a direct connection".into());
     }
@@ -1524,14 +1539,14 @@ pub fn direct_invite(app: &Arc<App>, name: &str) -> Result<String, String> {
     leave_for_good(app, std::time::Duration::from_millis(300));
     let control = media::direct::Control::new(&IceConfig::default())?;
     *app.direct.lock().unwrap() = Some((control.clone(), name.to_string()));
-    control.invite(name, std::time::Duration::from_secs(8))
+    control.invite(name, std::time::Duration::from_secs(8)).inspect_err(|_| drop_direct(app, &control))
 }
 
 /// Direct connection, the inviting side: the friend's answer. Connects in a moment.
 pub fn direct_accept(app: &Arc<App>, text: &str) -> Result<(), String> {
     let (control, name) = app.direct.lock().unwrap().clone().ok_or("make an invite first")?;
     let other = control.accept(text)?;
-    install_direct(app, control, &name, &other, true)
+    install_direct(app, control.clone(), &name, &other, true).inspect_err(|_| drop_direct(app, &control))
 }
 
 /// Direct connection, the invited side: takes the invite, returns our answer text.
@@ -1540,9 +1555,8 @@ pub fn direct_answer(app: &Arc<App>, text: &str, name: &str) -> Result<String, S
     leave_for_good(app, std::time::Duration::from_millis(300));
     let control = media::direct::Control::new(&IceConfig::default())?;
     *app.direct.lock().unwrap() = Some((control.clone(), name.to_string()));
-    let (answer, other) = control.answer(text, name, std::time::Duration::from_secs(8))?;
-    install_direct(app, control, name, &other, false)?;
-    Ok(answer)
+    let made = control.answer(text, name, std::time::Duration::from_secs(8)).and_then(|(answer, other)| install_direct(app, control.clone(), name, &other, false).map(|_| answer));
+    made.inspect_err(|_| drop_direct(app, &control))
 }
 
 const BUILT_IN_SERVER: Option<&str> = option_env!("STREAMER_SERVER_URL");
@@ -1611,11 +1625,10 @@ pub fn shortcode_get(code: &str) -> Result<String, String> {
     r.inspect_err(|e| eprintln!("shortcode: get failed: {e}"))
 }
 
-/// The UI's saved rooms and settings (%LOCALAPPDATA%\Backseat\state.json). The Tauri UI
-/// mirrors its localStorage here; the GPUI UI keeps them only here.
+/// The UI's saved rooms and settings (%LOCALAPPDATA%\Backseat\state.json).
 pub fn state_file() -> Option<std::path::PathBuf> {
-    // Test runs keep their data apart from the real one, next to their own WebView2 profile
-    // (the webview UI's saved data in a test run): runs that share a profile share the file.
+    // Test runs keep their data apart from the real one, in the folder
+    // WEBVIEW2_USER_DATA_FOLDER names (the gates' name for it): runs that share it share the file.
     // The state gate (STREAMER_APP_TEST_STATE) uses the real place under its own LOCALAPPDATA.
     let testing = std::env::vars().any(|(k, _)| k.starts_with("STREAMER_APP_") && k != "STREAMER_APP_TEST_STATE");
     if testing && std::env::var_os("STREAMER_APP_TEST_STATE").is_none() {
@@ -1625,9 +1638,19 @@ pub fn state_file() -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Backseat").join("state.json"))
 }
 
+/// Changes the state file: read, changed by `f` and written as one step. The UI and the rooms'
+/// threads both change it: read and written apart, the later write dropped the other's change.
+pub fn state_update(f: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) -> Result<(), String> {
+    static TURN: Mutex<()> = Mutex::new(());
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut m = state_load();
+    f(&mut m);
+    state_save(&serde_json::Value::Object(m).to_string())
+}
+
 /// Writes the state file whole: a temporary file first, then a rename over the old one.
 /// `json` must be a JSON object; it is written as given, so keys keep their order.
-pub fn state_save(json: &str) -> Result<(), String> {
+fn state_save(json: &str) -> Result<(), String> {
     let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
     if !value.is_object() {
         return Err("the state is not a JSON object".into());
@@ -1656,19 +1679,15 @@ pub fn state_save(json: &str) -> Result<(), String> {
 /// STREAMER_APP_STATE_FILE reads another file (tests of the GPUI UI).
 pub fn state_load() -> serde_json::Map<String, serde_json::Value> {
     let path = std::env::var_os("STREAMER_APP_STATE_FILE").map(std::path::PathBuf::from).or_else(state_file);
-    // Read from the disk once, then kept (saving updates it): the window read and parsed the
-    // whole file several times a second (review 2026-12-01). STREAMER_DEBUG_STATE_NO_CACHE:
-    // read every time (the old way).
-    let cached = std::env::var_os("STREAMER_DEBUG_STATE_NO_CACHE").is_none();
-    if cached {
-        if let Some((p, m)) = STATE_CACHE.lock().unwrap().as_ref() {
-            if Some(p) == path.as_ref() {
-                return m.clone();
-            }
+    // Read from the disk once, then kept (saving updates it): the window read and parsed the whole
+    // file several times a second (review 2026-12-01).
+    if let Some((p, m)) = STATE_CACHE.lock().unwrap().as_ref() {
+        if Some(p) == path.as_ref() {
+            return m.clone();
         }
     }
     let m = state_read(path.clone());
-    if let (true, Some(p)) = (cached, path) {
+    if let Some(p) = path {
         *STATE_CACHE.lock().unwrap() = Some((p, m.clone()));
     }
     m
@@ -1693,11 +1712,6 @@ fn state_read(path: Option<std::path::PathBuf>) -> serde_json::Map<String, serde
 pub fn open_logs() -> Result<(), String> {
     let dir = media::logfile::dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    if std::env::var_os("STREAMER_APP_TEST_OPEN_LOGS").is_some() {
-        // Tests: say what would open instead of opening a window.
-        eprintln!("test: open logs {}", dir.display());
-        return Ok(());
-    }
     std::process::Command::new("explorer").arg(&dir).spawn().map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -1728,6 +1742,20 @@ pub fn check_update(app: &App) -> Result<update::Release, String> {
 /// Downloads the release found by `check_update`, checks it and starts the installer.
 /// Returns true when the app must quit now so the installer can replace its files. Blocks.
 pub fn install_update(app: &App) -> Result<bool, String> {
+    // One at a time (the start's own, the bar's button and the settings' one): a second wrote
+    // the same file while the first ran it. Kept once the installer runs: we quit then.
+    static ONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Err("an update is being installed already".into());
+    }
+    let r = install_update_one(app);
+    if !matches!(r, Ok(true)) {
+        ONE.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    r
+}
+
+fn install_update_one(app: &App) -> Result<bool, String> {
     let r = app.release.lock().unwrap().clone().filter(|r| r.newer).ok_or("no newer release")?;
     let path = update::download(&r).inspect_err(|e| eprintln!("update: {e}"))?;
     eprintln!("update: downloaded and checked {}", path.display());
@@ -1950,9 +1978,8 @@ fn do_connect_unless(app: &Arc<App>, server: &str, room: &str, name: &str, title
     // for before the one-join lock, so opening another room meanwhile does not wait on it.
     wait_left(&key);
     // A room kept in the background opens again as it is, with no join: before the one-join
-    // lock, which a rejoin against a dead server holds up to 15 s at a time.
-    // STREAMER_DEBUG_KEPT_AFTER_JOIN_LOCK: after it, as before (the spoiled variant).
-    // Only while no other open by the user runs: the later click wins, as before.
+    // lock, which a rejoin against a dead server holds up to 15 s at a time. Only while no other
+    // open by the user runs: the later click wins, as before.
     static USER_JOINS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     struct UserJoin(bool);
     impl Drop for UserJoin {
@@ -1964,7 +1991,7 @@ fn do_connect_unless(app: &Arc<App>, server: &str, room: &str, name: &str, title
     }
     let _user = UserJoin(cancel.is_none());
     let others = if cancel.is_none() { USER_JOINS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) } else { 0 };
-    let early = std::env::var_os("STREAMER_DEBUG_KEPT_AFTER_JOIN_LOCK").is_none() && others == 0;
+    let early = others == 0;
     if early && cancel.is_none() && app.background.lock().unwrap().iter().any(|(k, _)| *k == key) {
         // A rejoin running holds the lock: it gives up (it sees this flag under the open
         // room's lock before it installs its room) and its room goes back to the background.
@@ -1999,11 +2026,6 @@ fn do_connect_unless(app: &Arc<App>, server: &str, room: &str, name: &str, title
     }
     if let Some(r) = open_kept(app, &key, t_join, room) {
         return r;
-    }
-    // STREAMER_DEBUG_STEP_AWAY_FIRST: the open room is left before the join, as before (the
-    // spoiled variant): a refused or unreachable join left the user in no room at all.
-    if std::env::var_os("STREAMER_DEBUG_STEP_AWAY_FIRST").is_some() {
-        step_away(app);
     }
     let (s, events) = Session::join_resuming(server, room, name, title, saved_places().remove(&key))?;
     eprintln!("rooms: joined {room} in {} ms", t_join.elapsed().as_millis());
@@ -2108,10 +2130,10 @@ fn watch_events(app: &Arc<App>, s: &Arc<Session>, events: std::sync::mpsc::Recei
                 }
                 Event::LiveEnded { .. } => a.notify("live_ended".into()),
                 Event::Error(m) => a.notify(format!("error:{m}")),
-                // A room left on purpose (another one opened) ends too. That is no news, and
-                // the open session is the new room's: taking it here left the new room and
-                // showed "Lost the connection". STREAMER_DEBUG_LOST_ANY_SESSION: the old way.
-                Event::Lost if !open_soon(&a, &mine) && std::env::var_os("STREAMER_DEBUG_LOST_ANY_SESSION").is_none() => {
+                // A room left on purpose (another one opened) ends too. That is no news, and the
+                // open session is the new room's: taking it here left the new room and showed "Lost
+                // the connection".
+                Event::Lost if !open_soon(&a, &mine) => {
                     // A room kept in the background lost its connection: it ends.
                     let gone = {
                         let mut bg = a.background.lock().unwrap();
@@ -2131,12 +2153,9 @@ fn watch_events(app: &Arc<App>, s: &Arc<Session>, events: std::sync::mpsc::Recei
                     break;
                 }
                 Event::Lost => {
-                    // The place is gone, not the room: join it again as a new member, unless
-                    // the room ended. STREAMER_DEBUG_NO_REJOIN: give up, as before.
-                    let again = !ended && std::env::var_os("STREAMER_DEBUG_NO_REJOIN").is_none();
-                    if !ended && !again {
-                        a.notify("lost".into());
-                    }
+                    // The place is gone, not the room: join it again as a new member, unless the
+                    // room ended.
+                    let again = !ended;
                     // Stop the stream and the watches first: dropping them while their
                     // pipelines played crashed the app (0xC0000005) when the hosting's TLS
                     // connection broke during a stream. STREAMER_DEBUG_DROP_ON_LOST keeps
@@ -2234,14 +2253,17 @@ fn rejoin(app: &Arc<App>, key: String) {
     let a = app.clone();
     a.rejoining.store(true, std::sync::atomic::Ordering::SeqCst);
     *a.rejoin_key.lock().unwrap() = Some(key.clone());
+    let gen = a.rejoin_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
-        struct Clear(Arc<App>);
+        struct Clear(Arc<App>, u64);
         impl Drop for Clear {
             fn drop(&mut self) {
-                *self.0.rejoin_key.lock().unwrap() = None;
+                if self.0.rejoin_gen.load(std::sync::atomic::Ordering::SeqCst) == self.1 {
+                    *self.0.rejoin_key.lock().unwrap() = None;
+                }
             }
         }
-        let _clear = Clear(a.clone());
+        let _clear = Clear(a.clone(), gen);
         let mut ok = false;
         let since = std::time::Instant::now();
         // STREAMER_DEBUG_NO_COME_BACK: a minute, as before (the spoiled variant).
@@ -2251,6 +2273,13 @@ fn rejoin(app: &Arc<App>, key: String) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_secs(if since.elapsed().as_secs() < 60 { 2 } else { 5 }));
+            // A room was opened and lost its connection too between two looks here: that one is
+            // being joined again now, not ours (`rejoin_cancelled` was reset for it).
+            if a.rejoin_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                eprintln!("rooms: a newer rejoin runs; not rejoining {room}");
+                keep_again(&a, &key);
+                return;
+            }
             let open = a.session.lock().unwrap().is_some();
             let joined = a.joined.lock().unwrap().is_some();
             if open || joined {
@@ -2312,9 +2341,8 @@ fn set_videos_hidden(s: &Session, hidden: bool) {
 /// The open room steps aside for another: watching or streaming there, it stays connected
 /// in the background (its video hidden); otherwise its connection closes with no Leave, so
 /// the server keeps the place 20 s and coming back takes it again. A direct connection ends.
-/// STREAMER_DEBUG_LEAVE_ON_SWITCH: every room is left, as before.
 fn step_away(app: &App) {
-    if app.direct.lock().unwrap().is_some() || std::env::var_os("STREAMER_DEBUG_LEAVE_ON_SWITCH").is_some() {
+    if app.direct.lock().unwrap().is_some() {
         // Another room opened over a direct connection: not the room before it, then.
         app.direct_return.lock().unwrap().take();
         leave_for_good(app, std::time::Duration::from_millis(300));
@@ -2328,8 +2356,7 @@ fn step_away(app: &App) {
     let (Some(s), Some(key)) = (s, key) else { return };
     // A room whose voice is rejoining after a settings change has no voice for that moment:
     // it is still busy (closed, the voice was lost without a word).
-    // STREAMER_DEBUG_REJOIN_NOT_BUSY: not counted (the spoiled variant).
-    let rejoining = std::env::var_os("STREAMER_DEBUG_REJOIN_NOT_BUSY").is_none() && app.voice_rejoining.lock().unwrap().as_ref().is_some_and(|r| Arc::ptr_eq(r, &s));
+    let rejoining = app.voice_rejoining.lock().unwrap().as_ref().is_some_and(|r| Arc::ptr_eq(r, &s));
     // Or its voice is being joined by the user right now (no voice yet).
     let rejoining = rejoining || app.voice_joining.lock().unwrap().iter().any(|j| Arc::ptr_eq(j, &s));
     if s.busy() || rejoining || is_kept(app, &key) {
@@ -2589,9 +2616,6 @@ pub fn video_window_do(app: &App, streamer: u64, action: &str) -> Result<(), Str
 /// Where a stream's video goes in the main window, in physical pixels of its client area;
 /// None: not on screen.
 pub fn video_place(app: &App, streamer: u64, rect: Option<(i32, i32, i32, i32)>) {
-    if std::env::var_os("STREAMER_DEBUG_PLACE").is_some() {
-        eprintln!("video_place {streamer} {rect:?}");
-    }
     video_place_z(app, streamer, rect, false);
 }
 
@@ -2725,7 +2749,6 @@ pub struct Thumb {
 
 /// Pictures for the source picker. Slow: run it off the UI thread.
 pub fn thumbnails(kind: &str, ids: Vec<u64>) -> Vec<Thumb> {
-    let t0 = std::time::Instant::now();
     // Diagnosis only: STREAMER_APP_THUMBS=off|monitors|windows limits which pictures are taken.
     let only = std::env::var("STREAMER_APP_THUMBS").unwrap_or_default();
     let skip = match only.as_str() {
@@ -2737,8 +2760,7 @@ pub fn thumbnails(kind: &str, ids: Vec<u64>) -> Vec<Thumb> {
     if skip {
         return ids.into_iter().map(|id| Thumb { id, image: None, icon: None }).collect();
     }
-    let out: Vec<Thumb> = ids
-        .into_iter()
+    ids.into_iter()
         .map(|id| {
             if id == 0 && dev_sources() {
                 return Thumb { id, image: Some(media::thumbs::test_pattern(256, 144)), icon: None };
@@ -2748,12 +2770,7 @@ pub fn thumbnails(kind: &str, ids: Vec<u64>) -> Vec<Thumb> {
                 _ => Thumb { id, image: media::thumbs::monitor(id, 256, 144), icon: None },
             }
         })
-        .collect();
-    if std::env::var_os("STREAMER_APP_DEBUG_THUMBS").is_some() {
-        let bytes: usize = out.iter().map(|t| t.image.as_ref().map_or(0, |s| s.len()) + t.icon.as_ref().map_or(0, |s| s.len())).sum();
-        eprintln!("thumbs: {} {kind} in {} ms, {} KB", out.len(), t0.elapsed().as_millis(), bytes / 1024);
-    }
-    out
+        .collect()
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
@@ -2796,7 +2813,6 @@ fn live_config(req: &GoLive) -> Result<HostConfig, String> {
         audio_pid: if req.audio == "app" { req.audio_pid } else { None },
         audio_exclude: req.audio_exclude.clone(),
         source,
-        ice: IceConfig::default(),
     })
 }
 
@@ -2900,9 +2916,8 @@ pub fn set_stream_volume(app: &App, streamer: u64, v: f32) -> Result<(), String>
 
 /// A watch we ended ourselves (Stop, closing its window, leaving the room) needs no notice;
 /// "the stream ended: stopped" showed after the viewer's own Stop.
-/// STREAMER_DEBUG_NOTIFY_OWN_STOP: the old way, the spoiled variant.
 fn own_end(reason: &str) -> bool {
-    let own: &[&str] = if std::env::var_os("STREAMER_DEBUG_NOTIFY_OWN_STOP").is_some() { &["left the room"] } else { &["left the room", "stopped", "window closed"] };
+    let own: &[&str] = &["left the room", "stopped", "window closed"];
     own.contains(&reason)
 }
 
@@ -2924,16 +2939,9 @@ mod own_end_tests {
 /// Our stream's preview on or off. Done on a thread of its own, the latest wish only: before
 /// the first viewer turning it on starts the capture (and off stops it), which takes up to
 /// hundreds of ms; the window asks every 150 ms and never waits for it.
-/// STREAMER_DEBUG_PREVIEW_SYNC: done on the caller's thread, as before (the spoiled variant).
 pub fn set_preview(app: &App, on: bool) {
     let s = app.session.lock().unwrap().clone();
     let Some(h) = s.and_then(|s| s.host()) else { return };
-    if std::env::var_os("STREAMER_DEBUG_PREVIEW_SYNC").is_some() {
-        if let Err(e) = h.set_preview(on) {
-            eprintln!("preview: {e}");
-        }
-        return;
-    }
     static WORKER: Mutex<Option<std::sync::mpsc::Sender<(Arc<media::host::Host>, bool)>>> = Mutex::new(None);
     let mut w = WORKER.lock().unwrap();
     let tx = w.get_or_insert_with(|| {
@@ -2971,25 +2979,10 @@ pub fn preview_frame(app: &App) -> Option<(u32, u32, Vec<u8>)> {
     s.host()?.preview_frame()
 }
 
-pub fn end_live(app: &App) {
-    come_back::live_ended(app);
-    let s = app.session.lock().unwrap().clone();
-    if let Some(s) = s {
-        s.stop_streaming();
-    }
-    come_back::live_ended(app);
-}
-
 /// A watch's settings: the stream's sound through the shared output only if asked
 /// (`VoiceSettings::stream_echo`).
 fn viewer_config(app: &App) -> ViewerConfig {
-    let mut cfg = ViewerConfig { shared_audio: app.voice_settings.lock().unwrap().stream_echo, ..Default::default() };
-    // Tests only: STREAMER_DEBUG_NET_LOSS=<percent> drops that share of the stream's packets
-    // on the way in (as viewer.exe --debug-loss), for the app's own viewer.
-    if let Some(p) = std::env::var("STREAMER_DEBUG_NET_LOSS").ok().and_then(|v| v.parse::<f64>().ok()) {
-        cfg.impair.loss_pct = p;
-    }
-    cfg
+    ViewerConfig { shared_audio: app.voice_settings.lock().unwrap().stream_echo, ..Default::default() }
 }
 
 /// Watches a streamer in the open room. Blocks: run it off the UI thread (creating the
@@ -3076,14 +3069,6 @@ pub fn automate(app: &Arc<App>) {
                 if let Some(s) = s {
                     todo.retain(|(name, quality)| {
                         let Some(p) = s.peers().into_iter().find(|p| p.streaming && &p.name == name && p.id != s.id) else { return true };
-                        // Tests only: STREAMER_TEST_LINK_WAIT_SECS: the pair's one connection up
-                        // first, that long at most (as a watch started later than the join).
-                        if let Some(secs) = std::env::var("STREAMER_TEST_LINK_WAIT_SECS").ok().and_then(|v| v.parse::<u64>().ok()) {
-                            let t = std::time::Instant::now();
-                            while t.elapsed() < std::time::Duration::from_secs(secs) && !s.chat().and_then(|c| c.peer(p.id)).is_some_and(|l| l.up()) {
-                                std::thread::sleep(std::time::Duration::from_millis(50));
-                            }
-                        }
                         match s.watch(p.id, viewer_config(&app), quality.clone()) {
                             Ok(w) => {
                                 test_window_actions(w.viewer.window.clone());
@@ -3301,8 +3286,7 @@ pub fn start(on_message: impl Fn(&Arc<App>, String) + Send + Sync + 'static) -> 
 #[cfg(test)]
 mod switch_tests {
     /// STREAMER_TEST_SERVER=ws://127.0.0.1:PORT/ws (a running server): in room A, a join to an
-    /// unreachable server fails and A stays the open room, still connected. Skipped without
-    /// it. Spoiled: STREAMER_DEBUG_STEP_AWAY_FIRST.
+    /// unreachable server fails and A stays the open room, still connected. Skipped without it.
     #[test]
     fn a_failed_join_keeps_the_open_room() {
         let Ok(url) = std::env::var("STREAMER_TEST_SERVER") else { return };
@@ -3339,8 +3323,7 @@ mod voice_room_tests {
     }
 
     /// STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE: the denoiser's strength changes in
-    /// place: the same voice keeps running (no rejoin the others would hear). Spoiled:
-    /// STREAMER_DEBUG_STRENGTH_REJOINS.
+    /// place: the same voice keeps running (no rejoin the others would hear).
     #[test]
     fn strength_changes_without_rejoining() {
         let (Ok(url), Ok(_)) = (std::env::var("STREAMER_TEST_SERVER"), std::env::var("STREAMER_APP_TEST_VOICE")) else { return };
@@ -3363,8 +3346,7 @@ mod voice_room_tests {
     }
 
     /// STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE: leaving voice while a settings change
-    /// rejoins it: the voice does not come back (its microphone would stay open, out of
-    /// reach). Spoiled: STREAMER_DEBUG_REJOIN_UNCHECKED.
+    /// rejoins it: the voice does not come back (its microphone would stay open, out of reach).
     #[test]
     fn leaving_during_a_rejoin_stays_left() {
         let (Ok(url), Ok(_)) = (std::env::var("STREAMER_TEST_SERVER"), std::env::var("STREAMER_APP_TEST_VOICE")) else { return };
@@ -3385,8 +3367,7 @@ mod voice_room_tests {
     }
 
     /// STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE: leave and join again at once while a
-    /// settings change rejoins: the voice joined last stays. Spoiled:
-    /// STREAMER_DEBUG_JOIN_KEEPS_REJOIN.
+    /// settings change rejoins: the voice joined last stays.
     #[test]
     fn joining_again_during_a_rejoin_stays_joined() {
         let (Ok(url), Ok(_)) = (std::env::var("STREAMER_TEST_SERVER"), std::env::var("STREAMER_APP_TEST_VOICE")) else { return };
@@ -3410,9 +3391,9 @@ mod voice_room_tests {
         super::leave_everything(&app, Duration::from_millis(300));
     }
 
-    /// STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE: switching rooms while a settings
-    /// change rejoins the voice keeps the first room in the background with its voice (it was
-    /// closed: the voice gone without a word). Spoiled: STREAMER_DEBUG_REJOIN_NOT_BUSY.
+    /// STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE: switching rooms while a settings change
+    /// rejoins the voice keeps the first room in the background with its voice (it was closed: the
+    /// voice gone without a word).
     #[test]
     fn switching_rooms_during_a_rejoin_keeps_the_voice() {
         let (Ok(url), Ok(_)) = (std::env::var("STREAMER_TEST_SERVER"), std::env::var("STREAMER_APP_TEST_VOICE")) else { return };
@@ -3432,11 +3413,10 @@ mod voice_room_tests {
         super::leave_everything(&app, Duration::from_millis(300));
     }
 
-    /// STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE: a settings change rejoins slowly in
-    /// room A, the user switches to B, joins voice there (A closes) and leaves it again (with
-    /// voice in B, A's microphone could not open at all): A's rejoin, no longer the owner,
-    /// does not open a microphone in the closed room. Spoiled: STREAMER_DEBUG_REJOIN_NO_LAST_CHECK
-    /// with STREAMER_DEBUG_REJOIN_KEEP_ORPHAN.
+    /// STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE: a settings change rejoins slowly in room
+    /// A, the user switches to B, joins voice there (A closes) and leaves it again (with voice in
+    /// B, A's microphone could not open at all): A's rejoin, no longer the owner, does not open a
+    /// microphone in the closed room.
     #[test]
     fn a_rejoin_into_a_closed_room_does_not_open_the_microphone() {
         let (Ok(url), Ok(_)) = (std::env::var("STREAMER_TEST_SERVER"), std::env::var("STREAMER_APP_TEST_VOICE")) else { return };
@@ -3465,8 +3445,7 @@ mod voice_room_tests {
 
     /// STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE: a settings change rejoins slowly in
     /// room A, the user switches to B (A stays in the background for the rejoin) and leaves
-    /// voice: A, idle, is closed then instead of staying online. Spoiled:
-    /// STREAMER_DEBUG_REJOIN_NO_CLOSE.
+    /// voice: A, idle, is closed then instead of staying online.
     #[test]
     fn a_room_kept_for_a_dropped_rejoin_closes() {
         let (Ok(url), Ok(_)) = (std::env::var("STREAMER_TEST_SERVER"), std::env::var("STREAMER_APP_TEST_VOICE")) else { return };
@@ -3492,8 +3471,8 @@ mod voice_room_tests {
     }
 
     /// STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE: two settings changes in a row while
-    /// in voice. The second comes while the first rejoins (no voice to rejoin then); the
-    /// voice still ends up built with it. Spoiled: STREAMER_DEBUG_NO_REJOIN_RECHECK.
+    /// in voice. The second comes while the first rejoins (no voice to rejoin then); the voice
+    /// still ends up built with it.
     #[test]
     fn quick_second_change_reaches_the_voice() {
         let (Ok(url), Ok(_)) = (std::env::var("STREAMER_TEST_SERVER"), std::env::var("STREAMER_APP_TEST_VOICE")) else { return };
@@ -3517,8 +3496,7 @@ mod voice_room_tests {
     /// STREAMER_TEST_SERVER (a running server) and STREAMER_APP_TEST_VOICE (a tone, silent):
     /// in voice in room A, then room B opens (A stays in the background for its voice). A
     /// settings change that joins voice again does it in A, not in B; leaving voice then
-    /// closes A (nothing left to do there). Skipped without them. Spoiled:
-    /// STREAMER_DEBUG_REJOIN_OPEN_ROOM, STREAMER_DEBUG_KEEP_IDLE_BACKGROUND.
+    /// closes A (nothing left to do there). Skipped without them.
     #[test]
     fn voice_stays_in_its_room() {
         let (Ok(url), Ok(_)) = (std::env::var("STREAMER_TEST_SERVER"), std::env::var("STREAMER_APP_TEST_VOICE")) else { return };
@@ -3545,4 +3523,35 @@ mod voice_room_tests {
         super::leave_everything(&app, Duration::from_millis(300));
     }
 
+}
+
+#[cfg(test)]
+mod state_tests {
+    /// Two threads change the state file at once (the UI a setting, a room's thread the rooms
+    /// left): nothing of either is lost.
+    #[test]
+    fn changes_at_once_are_all_kept() {
+        let dir = std::env::temp_dir().join(format!("bs-state-{}", std::process::id()));
+        std::env::set_var("STREAMER_APP_TEST_STATE_FILE", "1");
+        std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &dir);
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    for i in 0..25 {
+                        super::state_update(|m| {
+                            m.insert(format!("{t}-{i}"), true.into());
+                        })
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let m = super::state_load();
+        let lost: Vec<String> = (0..4).flat_map(|t| (0..25).map(move |i| format!("{t}-{i}"))).filter(|k| !m.contains_key(k)).collect();
+        assert!(lost.is_empty(), "lost: {lost:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

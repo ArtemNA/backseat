@@ -7,9 +7,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How long a peer may stay unconnected before we call the attempt failed.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-
 pub fn configure(webrtc: &gst::Element, ice: &IceConfig) {
     // A punched hole: the agent takes exactly its port (the NAT keeps the hole on it).
     if let Some(p) = ice.pinned {
@@ -19,12 +16,6 @@ pub fn configure(webrtc: &gst::Element, ice: &IceConfig) {
     }
     if let Some(stun) = &ice.stun {
         webrtc.set_property("stun-server", stun);
-    }
-    if let Some(turn) = &ice.turn {
-        let ok = webrtc.emit_by_name::<bool>("add-turn-server", &[turn]);
-        if !ok {
-            eprintln!("ice: the TURN server address was rejected (check its format: turn://user:pass@host:port)");
-        }
     }
 }
 
@@ -40,7 +31,7 @@ pub fn add_pinned(webrtc: &gst::Element, hole: Option<crate::punch::Pinned>) {
 /// The DTLS certificates this connection really uses, as SHA-256 of each (upper-case hex):
 /// (ours, theirs). From its data channels' transport, else its first media transceiver's.
 /// None until DTLS is up. webrtcbin itself never checks theirs against the fingerprint their
-/// offer or answer said (round 3 of the 0.5 review): `dtls_ok` does.
+/// offer or answer said (round 3 of the 0.5 review): `dtls_verified` does.
 pub fn dtls_certs(webrtc: &gst::Element) -> Option<(String, String)> {
     let dtls = webrtc
         .property::<Option<gst::glib::Object>>("sctp-transport")
@@ -66,14 +57,9 @@ fn pem_sha256(pem: &str) -> Option<String> {
 }
 
 /// Whether the other side's DTLS certificate is one their description named (`a=fingerprint`,
-/// sha-256); None until DTLS is up. False: someone in between (a signaling server answering with
-/// its own) holds the connection. STREAMER_DEBUG_DTLS_ANY: always true (the spoiled variant).
-pub fn dtls_ok(webrtc: &gst::Element) -> Option<bool> {
-    dtls_verified(webrtc).map(|r| r.is_ok())
-}
-
-/// `dtls_ok` with both certificates read in the same step: Ok((ours, theirs)) when theirs is the
-/// one they named, Err when not, None until DTLS is up.
+/// sha-256): Ok((ours, theirs)); None until DTLS is up. Err: someone in between (a signaling
+/// server answering with its own) holds the connection. STREAMER_DEBUG_DTLS_ANY: always Ok (the
+/// spoiled variant).
 pub fn dtls_verified(webrtc: &gst::Element) -> Option<Result<(String, String), ()>> {
     let (mine, theirs) = dtls_certs(webrtc)?;
     if std::env::var_os("STREAMER_DEBUG_DTLS_ANY").is_some() {
@@ -89,7 +75,7 @@ pub fn dtls_verified(webrtc: &gst::Element) -> Option<Result<(String, String), (
     Some(if named.contains(&theirs) { Ok((mine, theirs)) } else { Err(()) })
 }
 
-/// Once the connection is up (ICE and DTLS), checks the other side's certificate (`dtls_ok`)
+/// Once the connection is up (ICE and DTLS), checks the other side's certificate (`dtls_verified`)
 /// on a thread of its own (never on webrtcbin's or a data channel's: reading webrtcbin's
 /// properties there waits on its lock, held by whoever waits for that thread); `on_good` with
 /// both certificates' SHA-256 (ours, theirs) when it is the one they named, `on_bad` when not.
@@ -154,76 +140,9 @@ pub fn check_dtls(webrtc: &gst::Element, label: String, on_good: impl Fn(String,
     });
 }
 
-/// Reports connection progress for one peer. `label` names the other side in messages.
-/// Calls `on_failed` once if ICE fails or does not connect in time, telling whether the
-/// connection had been up before. A connection that comes up after that (late, while the
-/// failure is being handled) is watched again: its next failure is told too. Returns
-/// whether it is (or was) up, as it goes.
-pub fn watch(webrtc: &gst::Element, label: String, has_turn: bool, on_failed: impl Fn(bool) + Send + Sync + 'static) -> Arc<AtomicBool> {
-    watch_unless(webrtc, label, has_turn, Arc::default(), on_failed)
-}
-
-/// `watch`, silent (no message, no `on_failed`) once `unused` is set: a connection made but
-/// not used (a viewer's own one while the stream comes over the pair's one connection).
-pub fn watch_unless(webrtc: &gst::Element, label: String, has_turn: bool, unused: Arc<AtomicBool>, on_failed: impl Fn(bool) + Send + Sync + 'static) -> Arc<AtomicBool> {
-    let connected = Arc::new(AtomicBool::new(false));
-    let failed = Arc::new(AtomicBool::new(false));
-    let on_failed = Arc::new(on_failed);
-    let hint = if has_turn {
-        "the TURN server did not help either; check its address and credentials"
-    } else {
-        "both networks probably block direct connections (run natcheck on both sides); \
-         another network on one side, or your own TURN server (--turn), can help"
-    };
-    let report = {
-        let (failed, on_failed, label, was_up) = (failed.clone(), on_failed.clone(), label.clone(), connected.clone());
-        move |why: &str| {
-            if unused.load(Ordering::SeqCst) {
-                return;
-            }
-            if !failed.swap(true, Ordering::SeqCst) {
-                eprintln!("ice: no direct connection with {label}: {why}; {hint}");
-                on_failed(was_up.load(Ordering::SeqCst));
-            }
-        }
-    };
-    // The other side's DTLS certificate checked once it is up (round 3 of the 0.5 review).
-    {
-        let r = report.clone();
-        check_dtls(webrtc, label.clone(), |_, _| {}, move || r("its DTLS certificate is not the one it named, or could not be checked"));
-    }
-        let (c, r, l, f) = (connected.clone(), report.clone(), label.clone(), failed.clone());
-    webrtc.connect_notify(Some("ice-connection-state"), move |w, _| {
-        let state = w.property::<State>("ice-connection-state");
-        match state {
-            State::Connected | State::Completed => {
-                if !c.swap(true, Ordering::SeqCst) {
-                    println!("ice: connected with {l}");
-                    f.store(false, Ordering::SeqCst);
-                }
-            }
-            State::Failed => r("ICE failed"),
-            State::Disconnected => eprintln!("ice: connection with {l} interrupted, waiting for it to recover"),
-            _ => {}
-        }
-    });
-    let up = connected.clone();
-    // Tests only: STREAMER_DEBUG_ICE_TIMEOUT_SECS: another wait (two sides that notice a
-    // failure far apart).
-    let wait = std::env::var("STREAMER_DEBUG_ICE_TIMEOUT_SECS").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs).unwrap_or(CONNECT_TIMEOUT);
-    std::thread::spawn(move || {
-        std::thread::sleep(wait);
-        if !connected.load(Ordering::SeqCst) {
-            report(&format!("not connected after {} s", wait.as_secs()));
-        }
-    });
-    up
-}
-
-/// Whether the connection is up right now: set on Connected or Completed, cleared on
-/// Disconnected, Failed or Closed (unlike `watch`'s flag, which stays set once it connected).
-/// For indicators read often: no property read of `webrtc` (it waits on webrtcbin's lock).
-pub fn live(webrtc: &gst::Element) -> Arc<AtomicBool> {
+/// Whether ICE is connected right now: set on Connected or Completed, cleared on Disconnected,
+/// Failed or Closed.
+fn live(webrtc: &gst::Element) -> Arc<AtomicBool> {
     let live = Arc::new(AtomicBool::new(false));
     let l = live.clone();
     webrtc.connect_notify(Some("ice-connection-state"), move |w, _| match w.property::<State>("ice-connection-state") {

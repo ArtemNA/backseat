@@ -17,10 +17,6 @@ static STRENGTH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(
 
 /// Every running denoiser takes this strength from its next 10 ms step.
 pub fn set_strength(s: u8) {
-    // STREAMER_DEBUG_DFN_STRENGTH_FIXED: ignored (a test's spoiled run).
-    if std::env::var_os("STREAMER_DEBUG_DFN_STRENGTH_FIXED").is_some() {
-        return;
-    }
     STRENGTH.store(s, Ordering::SeqCst);
 }
 
@@ -64,18 +60,15 @@ fn work(mut model: DfTract, rx: Receiver<Vec<f32>>, tx: Sender<Vec<f32>>, s: u8,
     // One NaN or infinity in the network's state stays there for good (its running means and
     // recurrent state): the microphone would stay silent or noisy until rebuilt. The input is
     // made finite and bounded; an output that is not finite anyway reloads the network.
-    // STREAMER_DEBUG_DFN_NO_GUARD: neither (the spoiled variant).
-    let guard = std::env::var_os("STREAMER_DEBUG_DFN_NO_GUARD").is_none();
     let mut cur = s;
     // A network that keeps failing (steps or reloads) is given up: the input then passes as
     // it is, instead of silence or a 0.15-0.4 s reload on every step stalling the microphone.
     let mut broken = false;
     // The network skips a step whose mean square is below 1e-7 (about -70 dBFS): it outputs
     // zeros without moving its buffers, so the 30 ms still in them were lost (word ends cut)
-    // and came back stale when sound did (a piece of the last word, a click). Such a step
-    // (digital silence: a muted or gated microphone, the echo canceller) gets a faint noise
-    // (about -68 dBFS) it then removes; steps under twice that cut-off get it, for margin. STREAMER_DEBUG_DFN_NO_DITHER: none (spoiled run).
-    let dither = std::env::var_os("STREAMER_DEBUG_DFN_NO_DITHER").is_none();
+    // and came back stale when sound did (a piece of the last word, a click). Such a step (digital
+    // silence: a muted or gated microphone, the echo canceller) gets a faint noise (about -68 dBFS)
+    // it then removes; steps under twice that cut-off get it, for margin.
     let mut seed = 0x2545_f491_u32;
     while let Ok(mut buf) = rx.recv() {
         inq.extend(buf.iter().copied());
@@ -92,7 +85,7 @@ fn work(mut model: DfTract, rx: Receiver<Vec<f32>>, tx: Sender<Vec<f32>>, s: u8,
             for (d, s) in noisy.iter_mut().zip(inq.drain(..hop)) {
                 *d = s;
             }
-            if dither && noisy.iter().map(|v| v * v).sum::<f32>() / (hop as f32) < 2e-7 {
+            if noisy.iter().map(|v| v * v).sum::<f32>() / (hop as f32) < 2e-7 {
                 dithered += 1;
                 for v in noisy.iter_mut() {
                     seed ^= seed << 13;
@@ -101,10 +94,8 @@ fn work(mut model: DfTract, rx: Receiver<Vec<f32>>, tx: Sender<Vec<f32>>, s: u8,
                     *v += (seed as f32 / u32::MAX as f32 * 2.0 - 1.0) * 7e-4;
                 }
             }
-            if guard {
-                for v in noisy.iter_mut() {
-                    *v = if v.is_finite() { v.clamp(-4.0, 4.0) } else { 0.0 };
-                }
+            for v in noisy.iter_mut() {
+                *v = if v.is_finite() { v.clamp(-4.0, 4.0) } else { 0.0 };
             }
             if broken {
                 enh.assign(&noisy);
@@ -116,7 +107,7 @@ fn work(mut model: DfTract, rx: Receiver<Vec<f32>>, tx: Sender<Vec<f32>>, s: u8,
                 errors += 1;
                 enh.fill(0.0);
             }
-            if guard && enh.iter().any(|v| !v.is_finite()) {
+            if enh.iter().any(|v| !v.is_finite()) {
                 resets += 1;
                 enh.fill(0.0);
                 match std::panic::catch_unwind(|| load(s)) {
@@ -170,12 +161,7 @@ fn element_with(s: u8, load: fn(u8) -> Result<DfTract, String>) -> Result<(gst::
         .name("deepfilter".into())
         // The library panics on some failures (unwrap) instead of returning them: caught, so
         // that a failed load lets the sound through instead of leaving the microphone silent.
-        // STREAMER_DEBUG_DFN_NO_CATCH: not caught, as before (the spoiled variant).
-        .spawn(move || match if std::env::var_os("STREAMER_DEBUG_DFN_NO_CATCH").is_some() {
-            load(s)
-        } else {
-            std::panic::catch_unwind(|| load(s)).unwrap_or_else(|_| Err("the network panicked while loading".into()))
-        } {
+        .spawn(move || match std::panic::catch_unwind(|| load(s)).unwrap_or_else(|_| Err("the network panicked while loading".into())) {
             Ok(m) => {
                 r2.store(true, Ordering::SeqCst);
                 work(m, w_rx, w_tx, s, load);
@@ -206,11 +192,8 @@ fn element_with(s: u8, load: fn(u8) -> Result<DfTract, String>) -> Result<(gst::
         let Some(b) = info.buffer_mut() else { return gst::PadProbeReturn::Ok };
         let Ok(mut m) = b.make_mut().map_writable() else { return gst::PadProbeReturn::Ok };
         let data = m.as_mut_slice();
-        // STREAMER_DEBUG_DFN_LIVE_UNTIL_READY: the sound passes until ready, as before (spoiled).
         if !ready.load(Ordering::SeqCst) {
-            if std::env::var_os("STREAMER_DEBUG_DFN_LIVE_UNTIL_READY").is_none() {
-                data.fill(0);
-            }
+            data.fill(0);
             return gst::PadProbeReturn::Ok;
         }
         let samples: Vec<f32> = data.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
@@ -238,8 +221,7 @@ mod tests {
         }
     }
 
-    /// A running denoiser takes a new strength from its next step. Spoiled:
-    /// STREAMER_DEBUG_DFN_STRENGTH_FIXED (set_strength ignored).
+    /// A running denoiser takes a new strength from its next step.
     #[test]
     fn a_running_denoiser_takes_a_new_strength() {
         use gst::prelude::*;
@@ -316,8 +298,7 @@ mod tests {
         assert!(loud > 400, "only {loud} of 480 samples came through");
     }
 
-    /// NaN and infinite samples do not poison the network: after them a tone comes through
-    /// again. Spoiled: STREAMER_DEBUG_DFN_NO_GUARD.
+    /// NaN and infinite samples do not poison the network: after them a tone comes through again.
     #[test]
     fn nan_input_does_not_silence_the_microphone() {
         use gst::prelude::*;
@@ -356,8 +337,7 @@ mod tests {
     }
 
     /// Until the network is ready the element gives silence, not the live sound: the switch
-    /// from live sound to the network's first 30 ms of zeros was a click. Spoiled:
-    /// STREAMER_DEBUG_DFN_LIVE_UNTIL_READY.
+    /// from live sound to the network's first 30 ms of zeros was a click.
     #[test]
     fn silent_until_the_network_is_ready() {
         use gst::prelude::*;

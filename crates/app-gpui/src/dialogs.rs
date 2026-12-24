@@ -1,6 +1,5 @@
 //! Dialogs over the window: going live (pick a screen or a program window, sound, quality;
-//! also changing the running stream) and the settings. Same rules as the webview UI
-//! (app.js: renderGoLive, openGoLive, openSettings, fillPrefs). While one is open the video
+//! also changing the running stream) and the settings. While one is open the video
 //! windows are hidden: they are native windows and would cover it.
 
 use crate::room::PRESETS;
@@ -70,6 +69,8 @@ pub struct GoLiveState {
     pub sources: Option<Sources>,
     /// (screen tab, id) -> picture and program icon.
     pub(crate) thumbs: HashMap<(bool, u64), (Option<Arc<Image>>, Option<Arc<Image>>)>,
+    /// Pictures being taken now, for the windows' and the monitors' tab.
+    thumbs_busy: [bool; 2],
     pub pick: Option<u64>,
     pub res: &'static str,
     pub fps: &'static str,
@@ -185,13 +186,13 @@ pub fn upload_limit() -> f64 {
 }
 
 fn set_upload_limit(v: f64) {
-    let mut state = core::state_load();
-    if v > 0.0 {
-        state.insert("uploadLimit".into(), serde_json::json!(v));
-    } else {
-        state.remove("uploadLimit");
-    }
-    let _ = core::state_save(&serde_json::Value::Object(state).to_string());
+    let _ = core::state_update(|state| {
+        if v > 0.0 {
+            state.insert("uploadLimit".into(), serde_json::json!(v));
+        } else {
+            state.remove("uploadLimit");
+        }
+    });
 }
 
 fn pref(section: &str, key: &str) -> String {
@@ -199,7 +200,7 @@ fn pref(section: &str, key: &str) -> String {
 }
 
 fn set_pref(section: Option<&str>, key: &str, value: &str) {
-    // The language is the state file's own "lang", as the webview keeps it.
+    // The language is the state file's own "lang".
     if section.is_none() && key == "lang" {
         crate::i18n::set_language(value);
         return;
@@ -273,10 +274,6 @@ fn pick_source(g: &mut GoLiveState, id: u64) {
 /// While changing a stream: a source other than the running one (clicked, or picked by the
 /// dialog after a tab switch) lets the resolution follow it, unless the settings fix one.
 fn follow_new_source(g: &mut GoLiveState) {
-    // STREAMER_DEBUG_CHANGE_NO_FOLLOW: never (the spoiled variant).
-    if std::env::var_os("STREAMER_DEBUG_CHANGE_NO_FOLLOW").is_some() {
-        return;
-    }
     let other = g.pick.is_some_and(|p| Some((g.screen, p)) != g.live_pick);
     if g.editing && other && !g.res_hand && pref("stream", "res").is_empty() {
         g.res_picked = false;
@@ -386,6 +383,7 @@ impl Shell {
             screen: true,
             sources: None,
             thumbs: HashMap::new(),
+            thumbs_busy: [false; 2],
             pick: None,
             res: "1080",
             fps: "60",
@@ -421,8 +419,7 @@ impl Shell {
         g.res_hand = false;
         // Changing: start from what runs now. It may have been started or changed through the
         // API, and the dialog's last state would undo that (or offer another codec).
-        // STREAMER_DEBUG_CHANGE_FROM_DIALOG: the dialog's last state, the spoiled variant.
-        if let Some(l) = core::live_now(&self.core).filter(|_| editing && std::env::var_os("STREAMER_DEBUG_CHANGE_FROM_DIALOG").is_none()) {
+        if let Some(l) = core::live_now(&self.core).filter(|_| editing) {
             g.screen = l.kind != "window";
             g.pick = Some(l.id);
             g.live_pick = Some((g.screen, l.id));
@@ -446,8 +443,8 @@ impl Shell {
             g.live_audio_none = l.audio == "none";
             // The running resolution stays as it is; picking another source lets it follow that
             // source (unless the settings fix it), as at the start. The codec and sound are fixed
-            // while live. STREAMER_DEBUG_CHANGE_RES_FOLLOWS: it follows at once (the spoiled variant).
-            g.res_picked = std::env::var_os("STREAMER_DEBUG_CHANGE_RES_FOLLOWS").is_none() || !pref("stream", "res").is_empty();
+            // while live.
+            g.res_picked = true;
             (g.codec_picked, g.audio_picked) = (true, true);
         }
         g.error = None;
@@ -482,8 +479,7 @@ impl Shell {
         g.limit.update(cx, |i, cx| i.set_value(if limit > 0.0 { format!("{limit}") } else { String::new() }, window, cx));
         g.sources = Some(core::sources_now());
         // A quick stream: the game being played is picked first, as in Discord.
-        // STREAMER_DEBUG_NO_MAIN_GAME: not (the spoiled variant).
-        if quick && !editing && std::env::var_os("STREAMER_DEBUG_NO_MAIN_GAME").is_none() {
+        if quick && !editing {
             if let Some(w) = g.sources.as_ref().and_then(|x| core::games::main_game(&x.windows)) {
                 g.screen = false;
                 g.pick = Some(w.hwnd);
@@ -623,7 +619,14 @@ impl Shell {
             return;
         }
         let Some(s) = &g.sources else { return };
+        // One round per tab at a time: with a window that answers slowly they piled up.
+        if g.thumbs_busy[screen as usize] {
+            return;
+        }
         let ids: Vec<u64> = if screen { s.monitors.iter().map(|m| m.handle).collect() } else { s.windows.iter().map(|w| w.hwnd).collect() };
+        if let Some(g) = self.dialogs.golive.as_mut() {
+            g.thumbs_busy[screen as usize] = true;
+        }
         let task = cx.background_executor().spawn(async move {
             core::thumbnails(if screen { "monitor" } else { "window" }, ids).into_iter().map(|t| (t.id, t.image.as_deref().and_then(decode_data_url), t.icon.as_deref().and_then(decode_data_url))).collect::<Vec<_>>()
         });
@@ -631,6 +634,7 @@ impl Shell {
             let shots = task.await;
             let _ = this.update(cx, |s, cx| {
                 if let Some(g) = s.dialogs.golive.as_mut() {
+                    g.thumbs_busy[screen as usize] = false;
                     for (id, image, icon) in shots {
                         if image.is_some() || icon.is_some() {
                             g.thumbs.insert((screen, id), (image, icon));
@@ -1462,7 +1466,7 @@ impl Shell {
                         }
                         cx.notify();
                     })))
-                    .when(core::chats::enabled(), |d| {
+                    .when(true, |d| {
                         d.child(Button::new("set-send-logs").cursor_pointer().label(t("set.send_logs")).on_click(cx.listener(|s, _, _, cx| {
                             if let Some(st) = s.dialogs.settings.as_mut() {
                                 st.send_logs = !st.send_logs;
@@ -1583,6 +1587,9 @@ impl Shell {
     }
 
     fn install_update(&mut self, cx: &mut Context<Self>) {
+        if self.installing.is_some() {
+            return;
+        }
         if let Some(s) = self.dialogs.settings.as_mut() {
             s.status = t("set.installing").to_string();
             self.installing = s.update.as_ref().map(|u| u.latest.clone());
@@ -1594,8 +1601,10 @@ impl Shell {
             let _ = this.update(cx, |s, cx| {
                 match r {
                     Ok(true) => cx.quit(),
-                    Ok(false) => {}
+                    Ok(false) => s.installing = None,
                     Err(e) => {
+                        // The bar at the top said "downloading" for good after a failed one.
+                        s.installing = None;
                         if let Some(st) = s.dialogs.settings.as_mut() {
                             st.status = tf("set.failed", &[("e", &e)]).to_string();
                         }
@@ -2267,7 +2276,7 @@ pub fn test_dialogs(window: &mut Window, cx: &mut Context<Shell>) {
             }
         }
         if let Some(g) = golive {
-            // 3 s after start, as the webview's driver (gates take pictures by that clock);
+            // 3 s after start (gates take pictures by that clock);
             // later only if the app is not in a room yet.
             ex.timer(Duration::from_secs(1)).await;
             for _ in 0..40 {

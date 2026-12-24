@@ -87,10 +87,7 @@ impl Shell {
         if g.exe.is_empty() {
             return;
         }
-        // STREAMER_DEBUG_MARK_NOTHING: the click marks nothing (the spoiled variant for the gate).
-        if std::env::var_os("STREAMER_DEBUG_MARK_NOTHING").is_none() {
-            crate::set_setting("games", core::games::Marks::from_settings(&settings()).with(&g.exe, Some(true)));
-        }
+        crate::set_setting("games", core::games::Marks::from_settings(&settings()).with(&g.exe, Some(true)));
         if core::testing() {
             eprintln!("test: game marked {}", g.exe);
         }

@@ -1,6 +1,5 @@
 //! The join form: make a room, join one by its invite code, or a direct connection (beta)
 //! where two people swap two texts (or short codes for them) through any messenger.
-//! Same rules as the webview UI's form (app.js, renderJoinForm and renderDirectSteps).
 
 use crate::i18n::{t, tf, tu};
 use crate::{color, settings, set_setting, Room, Shell};
@@ -79,7 +78,7 @@ pub struct Join {
     pub pending_server: Option<String>,
     /// The page's scroll, so a tall form (the direct texts) scrolls inside the window.
     pub scroll: ScrollHandle,
-    /// The language, also on the form (as the webview had it), and its listener.
+    /// The language, also on the form, and its listener.
     pub lang: Entity<SelectState<Vec<SharedString>>>,
     _lang_sub: Subscription,
 }
@@ -221,11 +220,10 @@ fn looks_like_short(v: &str) -> bool {
 }
 
 /// Whether an invite's server is one we already use (a built-in server, the settings', or a
-/// saved room's): only then the app goes there by itself. Spoiled:
-/// STREAMER_DEBUG_TRUST_ANY_SERVER.
+/// saved room's): only then the app goes there by itself.
 pub fn server_known<'a>(server: &str, built_in: bool, ours: impl IntoIterator<Item = &'a str>) -> bool {
     let same = |a: &str| a.trim().trim_end_matches('/').eq_ignore_ascii_case(server.trim().trim_end_matches('/'));
-    built_in || std::env::var_os("STREAMER_DEBUG_TRUST_ANY_SERVER").is_some() || ours.into_iter().any(same)
+    built_in || ours.into_iter().any(same)
 }
 
 pub fn show_short(c: &str) -> String {
@@ -412,9 +410,9 @@ impl Shell {
                     Ok(()) => {
                         s.current = Some(r.clone());
                         s.remember(&r);
-                        let mut state = core::state_load();
-                        state.insert("join".into(), r.to_json());
-                        let _ = core::state_save(&serde_json::Value::Object(state).to_string());
+                        let _ = core::state_update(|state| {
+                            state.insert("join".into(), r.to_json());
+                        });
                         s.join.open = false;
                         s.clear_problem();
                         s.failed = None;
@@ -800,12 +798,12 @@ impl Shell {
 }
 
 /// A field on the darkest colour: gpui-component draws a dark-theme field see-through, so
-/// what is under it makes it darker than the card, as in the webview.
+/// what is under it makes it darker than the card.
 fn sunk(field: impl IntoElement) -> Div {
     div().rounded_md().bg(rgb(color::rail())).child(field)
 }
 
-/// A segmented switch like the webview's: options on a sunk strip, the chosen one lighter.
+/// A segmented switch: options on a sunk strip, the chosen one lighter.
 /// The whole width of the form, the options sharing it; a long name (in a translation)
 /// takes a second line instead of pushing out of the card.
 fn seg_bar() -> Div {
@@ -833,7 +831,7 @@ fn seg(id: &'static str, label: SharedString, on: bool) -> Stateful<Div> {
 
 /// Tests only: STREAMER_APP_TEST_DIRECT="invite|answer NAME DIR [code|nocode] [leave]" drives
 /// the direct form like a person; the texts go through files in DIR instead of a messenger.
-/// Reports in the same words as the webview's driver, so the same gate reads both.
+/// The gates read the words it reports in.
 pub fn test_direct(window: &mut Window, cx: &mut Context<Shell>) {
     let Ok(spec) = std::env::var("STREAMER_APP_TEST_DIRECT") else { return };
     let parts: Vec<String> = spec.split(' ').map(String::from).collect();
@@ -939,7 +937,7 @@ pub fn test_direct(window: &mut Window, cx: &mut Context<Shell>) {
 
 /// Tests only: STREAMER_APP_TEST_FORM="create|Room title|Name|server" or
 /// "code|K7Q2-...|Name|server" fills the join form and submits it, then reports the room it
-/// is in, in the webview driver's words.
+/// is in.
 pub fn test_form(window: &mut Window, cx: &mut Context<Shell>) {
     let Ok(spec) = std::env::var("STREAMER_APP_TEST_FORM") else { return };
     let p: Vec<String> = spec.split('|').map(String::from).collect();

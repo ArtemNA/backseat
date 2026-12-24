@@ -2,7 +2,7 @@
 //! invite, then an answer) through any messenger. The texts set up a control connection:
 //! WebRTC with only a data channel. It then carries what the server would, for these two
 //! only (see `Session::direct`): who streams, requests to watch, the opening of each stream
-//! and everything after it. Media goes in its own connections, as in a room.
+//! and everything after it. Media goes over the pair's one connection, as in a room.
 //!
 //! When the two NATs are one that keeps ports and one that changes them (a provider's CGNAT),
 //! the direct try fails as a rule: each text also names its side's NAT kind, and from its
@@ -245,6 +245,9 @@ impl Control {
     /// (the link once it heard the other side), those waiting first. False when they did not
     /// go that way or the other one does not work.
     fn move_off(&self, lost: u8) -> bool {
+        // Asked before `pending` is taken: webrtcbin answers under its own lock, and it holds that
+        // one while its "channel closed" comes here for `pending`.
+        let usable = lost != VIA_CHANNEL && self.channel_usable();
         let mut p = self.pending.lock().unwrap();
         if self.closed.load(Ordering::SeqCst) || self.via.load(Ordering::SeqCst) != lost {
             return false;
@@ -257,7 +260,7 @@ impl Control {
             }
             eprintln!("direct: the WebRTC channel is gone; the control messages move to the punched hole");
         } else {
-            if !self.channel_usable() {
+            if !usable {
                 return false;
             }
             let Some(c) = self.channel.lock().unwrap().clone() else { return false };

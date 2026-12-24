@@ -60,8 +60,7 @@ impl Outbox {
         // A temporary room ended (or was refused for it): nothing more comes after it.
         let last = matches!(&msg, ServerMsg::Error { message } if message == protocol::temp::ENDED);
         let text = msg.to_json();
-        let limit = std::env::var("STREAMER_DEBUG_QUEUE_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_QUEUED_BYTES);
-        if self.queued.load(Ordering::SeqCst) + text.len() > limit {
+        if self.queued.load(Ordering::SeqCst) + text.len() > MAX_QUEUED_BYTES {
             self.overflow.notify_one();
             return;
         }
@@ -279,11 +278,10 @@ impl Server {
         Ok(Some(ends))
     }
 
-    /// Once per temporary room while it has members: at its end everyone in it is told and
-    /// dropped, with no place kept. STREAMER_DEBUG_TEMP_NO_EXPIRY: nobody is (the spoiled
-    /// variant for the gates).
+    /// Once per temporary room while it has members: at its end everyone in it is told and dropped,
+    /// with no place kept.
     fn schedule_end(self: &Arc<Self>, room: String, ends: u64) {
-        if std::env::var_os("STREAMER_DEBUG_TEMP_NO_EXPIRY").is_some() || !self.rooms.lock().unwrap().temp_ends.insert(room.clone()) {
+        if !self.rooms.lock().unwrap().temp_ends.insert(room.clone()) {
             return;
         }
         let me = self.clone();
@@ -389,8 +387,7 @@ async fn invite_page(
     let lasting = server.temp.as_ref().and_then(|k| k.check(&clean)).is_some_and(protocol::temp::is_forever);
     // With owner-only rooms on, a room not on the list is no invite either: the page would
     // otherwise show for any code and the app be refused only on joining.
-    // STREAMER_DEBUG_PAGE_ANY_ROOM: it shows (the spoiled variant).
-    let listed = || server.owner_only.as_ref().is_none_or(|allow| allow.contains(&clean)) || std::env::var_os("STREAMER_DEBUG_PAGE_ANY_ROOM").is_some();
+    let listed = || server.owner_only.as_ref().is_none_or(|allow| allow.contains(&clean));
     if !lasting && (clean.len() != 12 || !listed()) {
         return (axum::http::StatusCode::NOT_FOUND, "no such invite").into_response();
     }
@@ -533,15 +530,13 @@ else setTimeout(function(){location.href="backseat://join/{HREF}"},300);
 
 async fn upgrade(ws: WebSocketUpgrade, State(server): State<Arc<Server>>) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let max = std::env::var("STREAMER_DEBUG_MAX_CONNECTIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_CONNECTIONS);
-    if server.connections.load(Ordering::SeqCst) >= max {
+    if server.connections.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
         return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "server is full").into_response();
     }
     // A frame's header names its length and the reader reserves that much at once: without
     // this limit (16 MiB by default) a 14-byte header made the server hold 16 MiB.
-    // STREAMER_DEBUG_ANY_FRAME_SIZE keeps the default (the spoiled variant).
     let ws = ws.max_message_size(MAX_PAYLOAD_LEN * 2);
-    let ws = if std::env::var_os("STREAMER_DEBUG_ANY_FRAME_SIZE").is_some() { ws } else { ws.max_frame_size(MAX_PAYLOAD_LEN * 2) };
+    let ws = ws.max_frame_size(MAX_PAYLOAD_LEN * 2);
     ws.on_upgrade(move |socket| session(server, socket))
 }
 
@@ -612,7 +607,7 @@ async fn session(server: Arc<Server>, socket: WebSocket) {
             Ok(Some(Ok(f))) => f,
             _ => break,
         };
-        if heartbeat && last_text.elapsed() > cfg.idle_timeout && std::env::var_os("STREAMER_DEBUG_NO_HEARTBEAT").is_none() {
+        if heartbeat && last_text.elapsed() > cfg.idle_timeout {
             break;
         }
         // Pings and pongs keep a connection open, but not one that never joins.
@@ -623,7 +618,7 @@ async fn session(server: Arc<Server>, socket: WebSocket) {
             (second, in_second) = (tokio::time::Instant::now(), 0);
         }
         in_second += 1;
-        if in_second > MAX_MSGS_PER_SEC && std::env::var_os("STREAMER_DEBUG_NO_RATE_LIMIT").is_none() {
+        if in_second > MAX_MSGS_PER_SEC {
             eprintln!("connection {}: more than {MAX_MSGS_PER_SEC} messages a second, cut off", id.map_or("(not joined)".to_string(), |i| i.to_string()));
             break;
         }

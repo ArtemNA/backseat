@@ -158,8 +158,6 @@ pub enum Source {
 pub struct IceConfig {
     /// Public STUN server, as stun://host:port, or None for local candidates only.
     pub stun: Option<String>,
-    /// The user's own TURN server, as turn(s)://user:pass@host:port. Never logged.
-    pub turn: Option<String>,
     /// A punched hole for this connection (`crate::punch`): the ICE agent sits on its port
     /// and is told the other side's address there.
     pub pinned: Option<crate::punch::Pinned>,
@@ -167,7 +165,7 @@ pub struct IceConfig {
 
 impl Default for IceConfig {
     fn default() -> Self {
-        Self { stun: Some("stun://stun.l.google.com:19302".into()), turn: None, pinned: None }
+        Self { stun: Some("stun://stun.l.google.com:19302".into()), pinned: None }
     }
 }
 
@@ -184,7 +182,6 @@ pub struct HostConfig {
     /// The whole system's sound leaves out these programs (executable names, any case).
     pub audio_exclude: Vec<String>,
     pub source: Source,
-    pub ice: IceConfig,
 }
 
 #[derive(Clone, Debug)]
@@ -196,17 +193,10 @@ pub struct ViewerConfig {
     pub wait_keyframe: bool,
     /// Decoder element override, for comparisons.
     pub decoder: Option<String>,
-    /// Audio sink follows stream timing (drift correction). Video never syncs.
-    pub audio_sync: bool,
     /// Tests only: receive video but do not decode or show it.
     pub headless: bool,
-    /// Tests only: loss, a slow link or delay applied to traffic from the host.
-    pub impair: crate::netsim::Impairment,
-    pub ice: IceConfig,
-    /// Tests only: never answer the offer, like a stuck peer.
-    pub debug_never_answer: bool,
-    /// Tests only: neither send nor accept ICE candidates, so no path can exist.
-    pub debug_no_ice: bool,
+    /// Tests only: subscribes and takes nothing of what comes, like a stuck peer.
+    pub debug_never_take: bool,
     /// The stream's sound to the speakers through the shared output (with the voices), so
     /// a voice chat's echo canceller hears it too; ~20 ms later than through its own sink.
     /// Off: its own sink, as before voice chat existed.
@@ -220,12 +210,8 @@ impl Default for ViewerConfig {
             audio: true,
             wait_keyframe: false,
             decoder: None,
-            audio_sync: true,
             headless: false,
-            impair: Default::default(),
-            ice: IceConfig::default(),
-            debug_never_answer: false,
-            debug_no_ice: false,
+            debug_never_take: false,
             shared_audio: false,
         }
     }

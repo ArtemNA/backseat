@@ -1,20 +1,15 @@
-//! The chat link: a WebRTC connection with only data channels to each other member of a room,
-//! its own (not the one that carries voice or a stream, so chat never waits behind them):
-//! "chat" for text and control, "files" for file data. The lower id offers. Kept up while
-//! both are in the room: a link that stops hearing the other side (a keepalive every 2 s) or
-//! never comes up is made again; one that never came up first punches a hole (`crate::punch`,
-//! slot "chat") when the NATs need it.
+//! The pair's one connection with each other member of a room (`crate::link`): "chat" for text
+//! and control, "files" for file data, and every media transceiver from the start (voice and
+//! streams). The lower id offers. Kept up while both are in the room: a link that stops hearing
+//! the other side (a keepalive every 2 s) or never comes up is made again; one that never came up
+//! first punches a hole (`crate::punch`, slot "chat") when the NATs need it.
 //!
-//! Its messages go through the session as "t/<kind>": "hi" (I have chat; "join": I made my
-//! link with you anew, make yours anew too; "again": mine with you broke, the offering side
-//! makes it anew), "bye" (I left), "offer", "answer", "ice". Older versions drop them.
+//! Its messages go through the session as "m/<kind>": "v" (our version, `link::VERSION`, first),
+//! "hi" (I have chat; "join": I made my link with you anew, make yours anew too; "again": mine
+//! with you broke, the offering side makes it anew), "bye" (I left), "offer", "answer", "ice".
 //!
-//! 0.4.0: with a member of 0.4 or later the link is the pair's one connection (`crate::link`):
-//! the same data channels, keepalive, punching and remaking, but its webrtcbin also has every
-//! media transceiver from the start, and its messages are "m/<kind>" (the same kinds). Which
-//! one: "m/v" (our version) goes to each member first; one that answers it gets the one
-//! connection, one that does not within `link::DECIDE_AFTER` (an older version) the old link,
-//! and its "t/" messages that came meanwhile are handled then.
+//! Versions before 0.5 are not talked to (`Age`): 0.4 says a lower version, 0.3 says none and
+//! uses "t/<kind>" messages; the UI asks to update them.
 
 use crate::config::IceConfig;
 use crate::punch::{Pinned, Punched, Puncher};
@@ -83,8 +78,8 @@ struct Link {
     pipeline: gst::Pipeline,
     webrtc: gst::Element,
     offerer: bool,
-    /// The pair's one connection (`crate::link`), with its media ways in.
-    media: Option<crate::link::Media>,
+    /// Its media ways in (`crate::link`).
+    media: crate::link::Media,
     hole: Option<Pinned>,
     made: Instant,
     chat: Arc<Mutex<Option<WebRTCDataChannel>>>,
@@ -97,11 +92,9 @@ struct Link {
     was_open: Arc<AtomicBool>,
     /// Both DTLS certificates' SHA-256, in order, once checked (`ice::check_dtls`; `binding`).
     bind: Arc<Mutex<Option<String>>>,
-    /// Its media may go: the other side proved who it is on this link (`proofed`), or it is a
-    /// 0.4 one (`seen`); read by the media (`link::Peer::proven`).
+    /// Its media may go: the other side proved who it is on this link, or no chat here asks for
+    /// proofs (`require_proof`); read by the media (`link::Peer::proven`).
     proven: Arc<AtomicBool>,
-    /// The other side proved who it is on this link (`proven`).
-    proofed: AtomicBool,
     /// Still the link with its member: cleared as it closes, so its chat frames still queued
     /// are dropped, never handled as the next link's (round 5 of the review).
     alive: Arc<AtomicBool>,
@@ -134,27 +127,13 @@ const STOP_WAIT: Duration = Duration::from_secs(3);
 /// stop for good in PAUSED->READY while data goes on the link (KNOWLEDGE/one-connection.md;
 /// 0.3.1 too): the link made anew, the room left, the test break must not stop with it. A
 /// pipeline that did not stop in time is left to its own thread.
-/// STREAMER_DEBUG_LINK_STOP_BLOCKING: waited for as long as it takes (the spoiled variant, tests).
 fn stop_pipeline(p: &gst::Pipeline) {
     stop_pipelines(std::slice::from_ref(p));
 }
 
 /// `stop_pipeline` for several at once: all stop side by side, waited for at most STOP_WAIT
 /// in all (one after another, leaving a room with N members waited up to N x 3 s).
-/// STREAMER_DEBUG_LINK_STOP_SERIAL: one after another, as before (the spoiled variant).
 fn stop_pipelines(ps: &[gst::Pipeline]) {
-    if std::env::var_os("STREAMER_DEBUG_LINK_STOP_BLOCKING").is_some() {
-        for p in ps {
-            let _ = p.set_state(gst::State::Null);
-        }
-        return;
-    }
-    if ps.len() > 1 && std::env::var_os("STREAMER_DEBUG_LINK_STOP_SERIAL").is_some() {
-        for p in ps {
-            stop_pipeline(p);
-        }
-        return;
-    }
     let (tx, rx) = std::sync::mpsc::channel();
     let mut waiting = std::collections::BTreeSet::new();
     for (i, p) in ps.iter().enumerate() {
@@ -186,10 +165,8 @@ fn stop_pipelines(ps: &[gst::Pipeline]) {
 
 /// Chat holes punched in this process (all rooms), with when: punching is costly for the
 /// routers on the way (256 sockets on one side, up to 3000 probes from the other), and every
-/// room shared with a person has a chat link of its own. A link that broke on a lossy network
-/// punched again each time, once per room (2026-12-01). At most one chat punch a minute here;
-/// the voice and the stream punch as before. STREAMER_DEBUG_CHAT_PUNCH_ANY: no such limit
-/// (the spoiled variant).
+/// room shared with a person has a link of its own. A link that broke on a lossy network
+/// punched again each time, once per room (2026-12-01). At most one such punch a minute here.
 static CHAT_PUNCHED: Mutex<Option<Instant>> = Mutex::new(None);
 const CHAT_PUNCH_EVERY: Duration = Duration::from_secs(60);
 
@@ -233,38 +210,71 @@ pub const CLOCK_PONG: &str = "clk! ";
 /// 2026-11-28).
 pub const MAX_DATA: usize = 64 * 1024;
 
-/// What we know of a member's version (`crate::link`).
+/// What we know of a member's version.
 enum Kind {
-    /// Asked ("m/v"), no answer yet: their "t/" messages wait here; `hello`: ours waits too.
-    Unknown { since: Instant, queued: Vec<(String, String)>, hello: bool },
-    /// An older version: the old chat link ("t/").
-    Legacy,
-    /// 0.4 or later: the one connection ("m/").
-    Unified,
+    /// Asked ("m/v"), no answer yet; `old_chat`: since when it uses 0.3's messages ("t/": a 0.5
+    /// one also does, until our version reaches it).
+    Unknown { since: Instant, old_chat: Option<Instant> },
+    /// Before 0.5: no link with it.
+    Old,
+    /// 0.5 or later.
+    Known,
 }
 
-/// Adds a prefix to each kind sent ("t/", "m/").
-struct Prefixed {
-    inner: Arc<dyn Outbox>,
-    tag: &'static str,
+/// A member we have no link with because of its version (`ChatLinks::outdated`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Age {
+    /// It runs a version before 0.5.
+    Old,
+    /// It never said its version: before 0.4, or its messages do not come through.
+    Silent,
 }
+
+/// A member that uses 0.3's messages and has not told its version by then runs 0.3.
+const OLD_CHAT_AFTER: Duration = Duration::from_secs(5);
+/// A member that told nothing by then is `Age::Silent`.
+const SILENT_AFTER: Duration = Duration::from_secs(20);
+/// Our version is told again this often to a member that has not told its own (one lost with a
+/// server's break is not told anew by itself).
+const TELL_EVERY: Duration = Duration::from_secs(10);
+
+/// Not told sooner than this after the last time (their messages may cross ours).
+const TELL_AGAIN: Duration = Duration::from_secs(2);
+
+impl Kind {
+    fn asked() -> Self {
+        Kind::Unknown { since: Instant::now(), old_chat: None }
+    }
+
+    fn age(&self) -> Option<Age> {
+        match self {
+            Kind::Known => None,
+            Kind::Old => Some(Age::Old),
+            Kind::Unknown { old_chat: Some(t), .. } if t.elapsed() >= OLD_CHAT_AFTER => Some(Age::Old),
+            Kind::Unknown { since, .. } => (since.elapsed() >= SILENT_AFTER).then_some(Age::Silent),
+        }
+    }
+}
+
+/// Adds "m/" to each kind sent.
+struct Prefixed(Arc<dyn Outbox>);
 
 impl Outbox for Prefixed {
     fn send(&self, kind: &str, payload: &str) {
-        self.inner.send(&format!("{}{kind}", self.tag), payload);
+        self.0.send(&format!("m/{kind}"), payload);
     }
 }
 
 pub struct ChatLinks {
     me: PeerId,
     ice: IceConfig,
-    /// The outbox to a member, as it is ("t/" or "m/" is added here).
+    /// The outbox to a member, as it is ("m/" is added here).
     out: Box<dyn Fn(PeerId) -> Arc<dyn Outbox> + Send + Sync>,
     /// Each member's version, as far as known.
     kinds: Mutex<HashMap<PeerId, Kind>>,
     /// When we last told a member our version ("m/v").
     told: Mutex<HashMap<PeerId, Instant>>,
-    /// The one connection's media with each member that has it (`crate::link::Peer`).
+    /// The link's media with each member (`crate::link::Peer`).
     peers: Mutex<HashMap<PeerId, Arc<crate::link::Peer>>>,
     puncher: Arc<Puncher>,
     links: Mutex<HashMap<PeerId, Link>>,
@@ -277,9 +287,6 @@ pub struct ChatLinks {
     stopped: AtomicBool,
     /// A chat proves who is on each link (`require_proof`): its media waits for that.
     need_proof: AtomicBool,
-    /// What each member said in its chat hello (`seen`): true for a 0.5 one (or one seen with a
-    /// 0.5 link before): its media only over the link it proves itself on.
-    modes: Mutex<HashMap<PeerId, bool>>,
     me_weak: std::sync::OnceLock<Weak<ChatLinks>>,
     /// Links with a member in a row that did not open (reset when one was up): `retry_wait`.
     tries: Mutex<HashMap<PeerId, u32>>,
@@ -325,13 +332,13 @@ fn no_reconnect() -> bool {
 impl ChatLinks {
     pub fn new(me: PeerId, ice: IceConfig, puncher: Arc<Puncher>, out: impl Fn(PeerId) -> Arc<dyn Outbox> + Send + Sync + 'static) -> Arc<Self> {
         let _ = epoch();
-        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), kinds: Mutex::default(), told: Mutex::default(), peers: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), on_data: Arc::default(), on_clock: Arc::default(), stopped: AtomicBool::new(false), need_proof: AtomicBool::new(false), modes: Mutex::default(), me_weak: Default::default(), tries: Mutex::default(), last_up: Mutex::default(), remaking: Mutex::default(), needs_hole: Mutex::default(), making: Mutex::default(), made: std::sync::Condvar::new() });
+        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), kinds: Mutex::default(), told: Mutex::default(), peers: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), on_data: Arc::default(), on_clock: Arc::default(), stopped: AtomicBool::new(false), need_proof: AtomicBool::new(false), me_weak: Default::default(), tries: Mutex::default(), last_up: Mutex::default(), remaking: Mutex::default(), needs_hole: Mutex::default(), making: Mutex::default(), made: std::sync::Condvar::new() });
         let _ = c.me_weak.set(Arc::downgrade(&c));
         // The other side started punching for our link (its failure came first): join in. Also
         // for an open link on a punched hole that went quiet (its break, seen there first: it
         // punches at once, `failed`), not only for one that never opened.
         let weak = Arc::downgrade(&c);
-        c.puncher.on_info("chat", move |id, _| {
+        c.puncher.on_info(move |id| {
             let Some(c) = weak.upgrade() else { return };
             c.wait_made(id);
             let found = c.links.lock().unwrap().get(&id).and_then(|l| {
@@ -406,12 +413,8 @@ impl ChatLinks {
     /// What ties a chat proof to this very link (0.5, rounds 2 and 3 of the review): the SHA-256
     /// of both DTLS certificates the link really uses, in order. Someone passing a proof on from
     /// another link (a member in between, or a server holding the DTLS) has other ones there.
-    /// None: DTLS not up yet, or their certificate not the one they named (`ice::dtls_ok`).
-    /// STREAMER_DEBUG_NO_LINK_BINDING: none, as before.
+    /// None: DTLS not up yet, or their certificate not the one they named (`ice::dtls_verified`).
     pub fn binding(&self, id: PeerId) -> Option<String> {
-        if std::env::var_os("STREAMER_DEBUG_NO_LINK_BINDING").is_some() {
-            return None;
-        }
         // As checked once the link came up (`ice::check_dtls`, on its own thread), never read
         // from webrtcbin here; the chat's frames wait for it on their own thread (`attach`).
         self.links.lock().unwrap().get(&id).and_then(|l| l.bind.lock().unwrap().clone())
@@ -419,64 +422,17 @@ impl ChatLinks {
 
     /// From now on each new link's media waits until its other side proved who it is there
     /// (`proven`, told by the chat): a chat that checks proofs calls this before links open.
+    /// Tests only: STREAMER_DEBUG_OLD_BY_SIGNALING: no proofs are asked for (the other side is a
+    /// tool with no chat, which proves nothing).
     pub fn require_proof(&self) {
+        if std::env::var_os("STREAMER_DEBUG_OLD_BY_SIGNALING").is_some() {
+            return;
+        }
         self.need_proof.store(true, Ordering::SeqCst);
         // Links made before (no chat yet to prove anything on them) wait too (round 5).
-        let modes = self.modes.lock().unwrap().clone();
-        for (id, l) in self.links.lock().unwrap().iter() {
-            l.proven.store(modes.get(id) == Some(&false) || l.proofed.load(Ordering::SeqCst), Ordering::SeqCst);
+        for l in self.links.lock().unwrap().values() {
+            l.proven.store(false, Ordering::SeqCst);
         }
-    }
-
-    /// What the member with `id` said in its chat hello: `strict` for a 0.5 one (or one seen with
-    /// a 0.5 link before).
-    pub fn seen(&self, id: PeerId, strict: bool) {
-        // Only ever stricter: a later hello or version cannot loosen it (a server could send one
-        // in someone's name, round 6 of the review).
-        let now = {
-            let mut m = self.modes.lock().unwrap();
-            let e = m.entry(id).or_insert(strict);
-            *e |= strict;
-            *e
-        };
-        // A 0.4 one's media goes without proofs (as before); a strict one's waits for its proof.
-        if let Some(l) = self.links.lock().unwrap().get(&id) {
-            l.proven.store(!now || l.proofed.load(Ordering::SeqCst), Ordering::SeqCst);
-        }
-    }
-
-    /// The member with `id` proved a key that is not the one known for its name (held until
-    /// the user trusts it): strict, and its media waits (round 7 of the review: one taken for a
-    /// 0.4 one went on).
-    pub fn hold(&self, id: PeerId) {
-        self.seen(id, true);
-    }
-
-    /// A trusted 0.4 member proved itself on the link `on` (or the user trusted a held one):
-    /// its media goes the 0.4 way, on that link only, checked and set in one step (rounds 9 and
-    /// 12 of the review).
-    pub fn loosen_on(&self, id: PeerId, on: &LinkToken) {
-        let links = self.links.lock().unwrap();
-        let Some(l) = links.get(&id).filter(|l| Arc::ptr_eq(&l.alive, &on.0) && l.alive.load(Ordering::SeqCst)) else { return };
-        self.modes.lock().unwrap().insert(id, false);
-        l.proofed.store(true, Ordering::SeqCst);
-        l.proven.store(true, Ordering::SeqCst);
-    }
-
-    /// The member with `id` left: what it said goes with it (an id the server gives again later
-    /// is someone new).
-    pub fn forget_mode(&self, id: PeerId) {
-        self.modes.lock().unwrap().remove(&id);
-    }
-
-    /// Whether the member with `id` takes media only over the pair's proven link (Some(true): a
-    /// 0.5 one), any way as before (Some(false): 0.4), or not known yet (no chat hello). Without a
-    /// chat that asks for proofs: any way (round 5 of the review, the user's call).
-    pub fn strict(&self, id: PeerId) -> Option<bool> {
-        if !self.need_proof.load(Ordering::SeqCst) || std::env::var_os("STREAMER_DEBUG_MEDIA_UNPROVEN").is_some() {
-            return Some(false);
-        }
-        self.modes.lock().unwrap().get(&id).copied()
     }
 
     /// The other side of the link `on` (`current_link`, the one its proof came on) proved who
@@ -488,19 +444,12 @@ impl ChatLinks {
         let links = self.links.lock().unwrap();
         match links.get(&id).filter(|l| Arc::ptr_eq(&l.alive, &on.0) && l.alive.load(Ordering::SeqCst)) {
             Some(l) => {
-                l.proofed.store(true, Ordering::SeqCst);
                 if !l.proven.swap(true, Ordering::SeqCst) {
                     eprintln!("chat: {id} proved itself on its link; media may go");
                 }
             }
             None => eprintln!("chat: {id}'s proof came on a link that is gone; its media waits for the next"),
         }
-    }
-
-    /// What the members left in the room are: the others' modes go (one that left while we
-    /// were away from the server, its id someone else's next: round 11 of the review).
-    pub fn keep_modes(&self, here: &[PeerId]) {
-        self.modes.lock().unwrap().retain(|id, _| here.contains(id));
     }
 
     /// Someone is in between on the link with `id` (its proof names other certificates): it is
@@ -531,159 +480,154 @@ impl ChatLinks {
         }
     }
 
-    /// The outbox for the link's messages with `id`: "m/" for the one connection, else "t/".
+    /// The outbox for the link's messages with `id`.
     fn out(&self, id: PeerId) -> Arc<dyn Outbox> {
-        let tag = if self.unified(id) { "m/" } else { "t/" };
-        Arc::new(Prefixed { inner: (self.out)(id), tag })
+        Arc::new(Prefixed((self.out)(id)))
     }
 
-    /// Whether the link with `id` is the one connection.
-    /// Whether `id`'s version is known (old or new), so `peer` says for good whether there is
-    /// a one connection with them.
-    pub fn settled(&self, id: PeerId) -> bool {
-        matches!(self.kinds.lock().unwrap().get(&id), Some(Kind::Legacy | Kind::Unified))
-    }
-
-    fn unified(&self, id: PeerId) -> bool {
-        !crate::link::off() && matches!(self.kinds.lock().unwrap().get(&id), Some(Kind::Unified))
-    }
-
-    /// Tells `id` our version ("m/v"); `again`: only if not told in the last `DECIDE_AFTER`.
-    fn tell_version(&self, id: PeerId, again: bool) {
+    /// Tells `id` our version ("m/v"), unless told in the last `every`.
+    fn tell_version(&self, id: PeerId, every: Duration) {
         {
             let mut told = self.told.lock().unwrap();
-            if again && told.get(&id).is_some_and(|t| t.elapsed() < crate::link::DECIDE_AFTER) {
+            if told.get(&id).is_some_and(|t| t.elapsed() < every) {
                 return;
             }
             told.insert(id, Instant::now());
         }
-        Prefixed { inner: (self.out)(id), tag: "m/" }.send("v", crate::link::version());
+        self.out(id).send("v", crate::link::VERSION);
     }
 
     /// Tells `id` we have chat (they connect with us; see the module's comment). To a member
-    /// whose version is not known yet: our version first, the rest once theirs is known.
+    /// whose version is not known yet: our version; the rest once theirs is known.
     pub fn hello(&self, id: PeerId) {
         if id == self.me || self.stopped.load(Ordering::SeqCst) {
             return;
         }
-        if crate::link::off() {
+        let known = matches!(self.kinds.lock().unwrap().entry(id).or_insert_with(Kind::asked), Kind::Known);
+        if known {
             self.out(id).send("hi", "");
-            return;
-        }
-        let ask = {
-            let mut kinds = self.kinds.lock().unwrap();
-            match kinds.get_mut(&id) {
-                Some(Kind::Unknown { hello, .. }) => {
-                    *hello = true;
-                    false
-                }
-                Some(_) => false,
-                None => {
-                    kinds.insert(id, Kind::Unknown { since: Instant::now(), queued: vec![], hello: true });
-                    true
-                }
-            }
-        };
-        if ask {
-            self.tell_version(id, false);
-        } else if !matches!(self.kinds.lock().unwrap().get(&id), Some(Kind::Unknown { .. })) {
-            self.out(id).send("hi", "");
+        } else {
+            self.tell_version(id, TELL_AGAIN);
         }
     }
 
     /// `id` is gone from the room: its link closes and what we knew of it goes.
     pub fn gone(&self, id: PeerId) {
-        // What it said goes too, on every way out (a reconnect's list without it kept a 0.4
-        // one's mode for whoever the server gave the id to next: round 10 of the review).
-        self.forget_mode(id);
         self.remove(id);
-        // Again: a frame meanwhile (its link stopping) may have said one.
-        self.forget_mode(id);
         self.kinds.lock().unwrap().remove(&id);
         self.told.lock().unwrap().remove(&id);
         self.peers.lock().unwrap().remove(&id);
     }
 
-    /// The media of the one connection with `id`: None for a member without it (an older
-    /// version, or not known yet). Kept while they are in the room, across the connection
-    /// being made anew.
+    /// Whoever is not in `here` is gone (left while we were away from the server).
+    pub fn keep(&self, here: &[PeerId]) {
+        let mut gone: Vec<PeerId> = self.kinds.lock().unwrap().keys().copied().collect();
+        gone.extend(self.links.lock().unwrap().keys());
+        gone.retain(|id| !here.contains(id));
+        gone.sort_unstable();
+        gone.dedup();
+        for id in gone {
+            self.gone(id);
+        }
+    }
+
+    /// The media of the link with `id`: None for a member not known to run 0.5 or later. Kept
+    /// while they are in the room, across the link being made anew.
     pub fn peer(&self, id: PeerId) -> Option<Arc<crate::link::Peer>> {
-        if !self.unified(id) {
-            return None;
-        }
-        Some(self.peers.lock().unwrap().entry(id).or_default().clone())
+        let known = matches!(self.kinds.lock().unwrap().get(&id), Some(Kind::Known));
+        known.then(|| self.media_peer(id))
     }
 
-    /// Members whose version did not come in time: the old link with them, and their "t/"
-    /// messages that waited.
-    fn decide_late(&self) {
-        // Tests only (the O5 gate's spoil): an older version is never taken as one.
-        if std::env::var_os("STREAMER_DEBUG_NO_LEGACY").is_some() {
+    fn media_peer(&self, id: PeerId) -> Arc<crate::link::Peer> {
+        let p = self.peers.lock().unwrap().entry(id).or_default().clone();
+        let puncher = self.puncher.clone();
+        let _ = p.probing.set(Box::new(move || puncher.probing(id, "chat")));
+        p
+    }
+
+    /// `id` runs a version before 0.5 (its version, or its chat's hello, says so): no link with
+    /// it, one made before that was known goes.
+    pub fn too_old(&self, id: PeerId) {
+        if matches!(self.kinds.lock().unwrap().insert(id, Kind::Old), Some(Kind::Old)) {
             return;
         }
-        let late: Vec<(PeerId, Vec<(String, String)>, bool)> = {
-            let mut kinds = self.kinds.lock().unwrap();
-            let ids: Vec<PeerId> = kinds.iter().filter(|(_, k)| matches!(k, Kind::Unknown { since, .. } if since.elapsed() >= crate::link::DECIDE_AFTER)).map(|(id, _)| *id).collect();
-            ids.into_iter()
-                .filter_map(|id| match kinds.insert(id, Kind::Legacy) {
-                    Some(Kind::Unknown { queued, hello, .. }) => Some((id, queued, hello)),
-                    _ => None,
-                })
-                .collect()
-        };
-        for (id, queued, hello) in late {
-            eprintln!("chat: {id} did not tell its version in {} s: an older version, the old chat link", crate::link::DECIDE_AFTER.as_secs());
-            // Says nothing of its media: only its chat hello does (a server could keep a 0.5
-            // one's version back: round 7 of the review, the user's call). Tests only:
-            // STREAMER_DEBUG_OLD_BY_SIGNALING: taken for a 0.4 one (tools have no chat).
-            if old_by_signaling() {
-                self.seen(id, false);
+        eprintln!("chat: {id} runs a version before 0.5: no link with it");
+        // Not on this thread: it may be the link's own, which closing it waits for.
+        let me = self.me_weak.get().cloned().unwrap_or_default();
+        std::thread::spawn(move || {
+            if let Some(c) = me.upgrade() {
+                c.remove(id);
             }
-            if hello {
-                self.out(id).send("hi", "");
-            }
-            for (kind, payload) in queued {
-                self.handle(id, &kind, &payload);
-            }
+        });
+    }
+
+    /// `id` runs a version before 0.5 (surely: `Age::Old`).
+    pub fn is_old(&self, id: PeerId) -> bool {
+        self.kinds.lock().unwrap().get(&id).and_then(|k| k.age()) == Some(Age::Old)
+    }
+
+    /// Members we have no link with because of their version (or who never told it).
+    pub fn outdated(&self) -> Vec<(PeerId, Age)> {
+        let mut v: Vec<_> = self.kinds.lock().unwrap().iter().filter_map(|(id, k)| Some((*id, k.age()?))).collect();
+        v.sort_by_key(|(id, _)| *id);
+        v
+    }
+
+    /// Our version again to those who have not told theirs.
+    fn tell_unknown(&self) {
+        let ids: Vec<PeerId> = self.kinds.lock().unwrap().iter().filter(|(_, k)| matches!(k, Kind::Unknown { .. })).map(|(id, _)| *id).collect();
+        for id in ids {
+            self.tell_version(id, TELL_EVERY);
         }
     }
 
-    /// One "m/" message from `from`: its version ("v"), or the one connection's own (the same
-    /// kinds as "t/").
-    pub fn on_unified_message(&self, from: PeerId, kind: &str, payload: &str) {
-        if self.stopped.load(Ordering::SeqCst) || from == self.me || crate::link::off() {
+    /// A "t/" message from `from`: 0.3's, or a 0.5 one's that our version has not reached (it
+    /// took us for 0.3): told it again.
+    pub fn on_old_message(&self, from: PeerId) {
+        if self.stopped.load(Ordering::SeqCst) || from == self.me {
             return;
         }
-        let was = {
-            let mut kinds = self.kinds.lock().unwrap();
-            let was = match kinds.get(&from) {
-                Some(Kind::Unified) => 2,
-                Some(Kind::Legacy) => 1,
-                _ => 0,
-            };
-            kinds.insert(from, Kind::Unified);
-            was
-        };
-        // Its version: 2 or more (0.5) makes it strict. A lower one loosens nothing: only its
-        // chat hello can (a server could say 1 in a 0.5 one's name: round 7 of the review, the
-        // user's call). Tests only: STREAMER_DEBUG_OLD_BY_SIGNALING: 1 lets its media go (tools).
-        if kind == "v" {
+        if let Kind::Unknown { old_chat, .. } = self.kinds.lock().unwrap().entry(from).or_insert_with(Kind::asked) {
+            old_chat.get_or_insert_with(Instant::now);
+        }
+        self.tell_version(from, TELL_AGAIN);
+    }
+
+    /// One "m/" message from `from`: its version ("v"), or the link's own.
+    pub fn on_message(&self, from: PeerId, kind: &str, payload: &str) {
+        if self.stopped.load(Ordering::SeqCst) || from == self.me {
+            return;
+        }
+        let old = kind == "v" && {
             let digits: String = payload.trim().chars().take_while(|c| c.is_ascii_digit()).take(9).collect();
-            let v: u32 = digits.parse().unwrap_or(0);
-            if v >= 2 {
-                self.seen(from, true);
-            } else if old_by_signaling() {
-                self.seen(from, false);
-            }
+            digits.parse::<u32>().unwrap_or(0) < 2
+        };
+        // Also one taken for a newer one: 0.4's "hi" may come before its version (two threads of
+        // it send them).
+        if old {
+            self.too_old(from);
+            self.tell_version(from, TELL_AGAIN);
+            return;
         }
-        if was != 2 {
-            eprintln!("chat: {from} has the one connection (version {})", if kind == "v" { payload } else { "?" });
-            if was == 1 {
-                // Taken for an older version before (its answer came late): the old link goes.
-                self.remove(from);
+        let new = {
+            let mut kinds = self.kinds.lock().unwrap();
+            let k = kinds.entry(from).or_insert_with(Kind::asked);
+            match k {
+                Kind::Known => false,
+                // Its version said it is old: nothing more of it is taken (a newer "v" is: it
+                // came back updated under the same id).
+                Kind::Old if kind != "v" => return,
+                // A 0.5 one's "v" may be lost with a server's break: its other messages say as much.
+                _ => {
+                    *k = Kind::Known;
+                    true
+                }
             }
+        };
+        if new {
+            eprintln!("chat: {from} has the one connection (version {})", if kind == "v" { payload } else { "?" });
             if !self.told.lock().unwrap().contains_key(&from) {
-                self.tell_version(from, false);
+                self.tell_version(from, TELL_AGAIN);
             }
             self.out(from).send("hi", "");
         }
@@ -728,7 +672,7 @@ impl ChatLinks {
 
     /// Keepalives out; links that went quiet are taken as broken.
     fn tick(&self) {
-        self.decide_late();
+        self.tell_unknown();
         static KILLED: AtomicBool = AtomicBool::new(false);
         if kill_at().is_some_and(|k| epoch().elapsed() >= k) && !KILLED.swap(true, Ordering::SeqCst) {
             eprintln!("chat: (test) every link stops dead now");
@@ -804,42 +748,7 @@ impl ChatLinks {
         }
     }
 
-    /// One "t/" message from `from` (the old link): handled now for an older version, kept
-    /// until its version is known, dropped for one with the one connection (which is told our
-    /// version again: it took us for an older one).
-    pub fn on_message(&self, from: PeerId, kind: &str, payload: &str) {
-        if self.stopped.load(Ordering::SeqCst) || from == self.me {
-            return;
-        }
-        if crate::link::off() {
-            self.handle(from, kind, payload);
-            return;
-        }
-        let (now, ask, unified) = {
-            let mut kinds = self.kinds.lock().unwrap();
-            match kinds.get_mut(&from) {
-                Some(Kind::Legacy) => (true, false, false),
-                Some(Kind::Unified) => (false, false, true),
-                Some(Kind::Unknown { queued, .. }) => {
-                    queued.push((kind.to_string(), payload.to_string()));
-                    (false, false, false)
-                }
-                None => {
-                    kinds.insert(from, Kind::Unknown { since: Instant::now(), queued: vec![(kind.to_string(), payload.to_string())], hello: false });
-                    (false, true, false)
-                }
-            }
-        };
-        if now {
-            self.handle(from, kind, payload);
-        } else if ask {
-            self.tell_version(from, false);
-        } else if unified {
-            self.tell_version(from, true);
-        }
-    }
-
-    /// One message of the link with `from` ("t/" or "m/" taken off).
+    /// One message of the link with `from` ("m/" taken off).
     fn handle(&self, from: PeerId, kind: &str, payload: &str) {
         if self.stopped.load(Ordering::SeqCst) {
             return;
@@ -894,44 +803,28 @@ impl ChatLinks {
                 }
                 let Some((w, hole, media)) = self.links.lock().unwrap().get(&from).map(|l| (l.webrtc.clone(), l.hole, l.media.clone())) else { return };
                 let Ok(sdp) = gst_sdp::SDPMessage::parse_buffer(payload.as_bytes()) else { return };
-                if let Some(media) = media {
-                    // The one connection: each transceiver of the offer gets its way in before
-                    // the answer (`link::Media::answer`), off this thread (it waits on webrtcbin).
-                    let out = self.out(from);
-                    std::thread::spawn(move || {
-                        let p = gst::Promise::new();
-                        w.emit_by_name::<()>("set-remote-description", &[&WebRTCSessionDescription::new(WebRTCSDPType::Offer, sdp), &p]);
-                        let _ = p.wait();
-                        crate::ice::add_pinned(&w, hole);
-                        if let Err(e) = media.answer(&w) {
-                            eprintln!("chat: the one connection with {from}: {e}");
-                        }
-                        let p = gst::Promise::new();
-                        w.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &p]);
-                        let _ = p.wait();
-                        let Some(answer) = p.get_reply().and_then(|r| r.get::<WebRTCSessionDescription>("answer").ok()) else {
-                            eprintln!("chat: the one connection with {from}: no answer made");
-                            return;
-                        };
-                        w.emit_by_name::<()>("set-local-description", &[&answer, &None::<gst::Promise>]);
-                        let text = answer.sdp().as_text().unwrap_or_default();
-                        eprintln!("link: answer to {from}: {}", crate::link::mlines(&text));
-                        out.send("answer", &crate::ice::sdp_out(text));
-                    });
-                    return;
-                }
-                w.emit_by_name::<()>("set-remote-description", &[&WebRTCSessionDescription::new(WebRTCSDPType::Offer, sdp), &None::<gst::Promise>]);
-                crate::ice::add_pinned(&w, hole);
-                let (w2, out) = (w.clone(), self.out(from));
-                let promise = gst::Promise::with_change_func(move |reply| {
-                    let Ok(Some(reply)) = reply else { return };
-                    let Ok(answer) = reply.get::<WebRTCSessionDescription>("answer") else { return };
-                    w2.emit_by_name::<()>("set-local-description", &[&answer, &None::<gst::Promise>]);
+                // Each transceiver of the offer gets its way in before the answer (`link::Media::answer`), off this thread (it waits on webrtcbin).
+                let out = self.out(from);
+                std::thread::spawn(move || {
+                    let p = gst::Promise::new();
+                    w.emit_by_name::<()>("set-remote-description", &[&WebRTCSessionDescription::new(WebRTCSDPType::Offer, sdp), &p]);
+                    let _ = p.wait();
+                    crate::ice::add_pinned(&w, hole);
+                    if let Err(e) = media.answer(&w) {
+                        eprintln!("chat: the one connection with {from}: {e}");
+                    }
+                    let p = gst::Promise::new();
+                    w.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &p]);
+                    let _ = p.wait();
+                    let Some(answer) = p.get_reply().and_then(|r| r.get::<WebRTCSessionDescription>("answer").ok()) else {
+                        eprintln!("chat: the one connection with {from}: no answer made");
+                        return;
+                    };
+                    w.emit_by_name::<()>("set-local-description", &[&answer, &None::<gst::Promise>]);
                     let text = answer.sdp().as_text().unwrap_or_default();
                     eprintln!("link: answer to {from}: {}", crate::link::mlines(&text));
                     out.send("answer", &crate::ice::sdp_out(text));
                 });
-                w.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &promise]);
             }
             "answer" => {
                 let Some((w, hole)) = self.links.lock().unwrap().get(&from).map(|l| (l.webrtc.clone(), l.hole)) else { return };
@@ -981,20 +874,7 @@ impl ChatLinks {
 
     /// Makes the link with `id` out of the `links` lock (marked in `making` meanwhile: a second
     /// `add` for them waits for this one and makes none), then puts it in.
-    /// STREAMER_DEBUG_CHAT_ADD_UNDER_LOCK: made under the lock, as before (the spoiled variant).
     fn add(&self, id: PeerId) -> Result<(), String> {
-        if std::env::var_os("STREAMER_DEBUG_CHAT_ADD_UNDER_LOCK").is_some() {
-            let mut links = self.links.lock().unwrap();
-            if self.stopped.load(Ordering::SeqCst) || links.contains_key(&id) {
-                return Ok(());
-            }
-            let (link, early) = self.build(id)?;
-            let w = link.webrtc.clone();
-            links.insert(id, link);
-            drop(links);
-            self.made_now(id, w, early);
-            return Ok(());
-        }
         {
             let links = self.links.lock().unwrap();
             if self.stopped.load(Ordering::SeqCst) || links.contains_key(&id) {
@@ -1042,7 +922,7 @@ impl ChatLinks {
     /// The link `w` with `id` was put in: the early punch of the pair's first link (`build`).
     fn made_now(&self, id: PeerId, w: gst::Element, early: bool) {
         let offerer = self.me < id;
-        eprintln!("chat: connecting with {id} ({}{})", if offerer { "offering" } else { "answering" }, if self.unified(id) { ", the one connection" } else { "" });
+        eprintln!("chat: connecting with {id} ({}, the one connection)", if offerer { "offering" } else { "answering" });
         if early {
             let me = self.me_weak.get().cloned().unwrap_or_default();
             std::thread::spawn(move || {
@@ -1057,8 +937,7 @@ impl ChatLinks {
     /// whether the pair's first link punches early.
     fn build(&self, id: PeerId) -> Result<(Link, bool), String> {
         let offerer = self.me < id;
-        let unified = self.unified(id);
-        let pipeline = gst::Pipeline::with_name(&format!("{}-{id}", if unified { "link" } else { "chat" }));
+        let pipeline = gst::Pipeline::with_name(&format!("link-{id}"));
         let webrtc = gst::ElementFactory::make("webrtcbin").build().map_err(|e| format!("webrtcbin: {e}"))?;
         crate::netsim::dark_all(&webrtc);
         webrtc.set_property_from_str("bundle-policy", "max-bundle");
@@ -1084,27 +963,21 @@ impl ChatLinks {
                 }
             });
         }
-        // The one connection: every media transceiver now, fed later (`crate::link`).
-        let media = if unified {
-            let m = crate::link::Media::new(&pipeline, &webrtc)?;
-            if offerer {
-                m.offer(&webrtc)?;
-            }
-            let peer = self.peers.lock().unwrap().entry(id).or_default().clone();
-            peer.receive(&pipeline, &webrtc, id);
-            crate::fec::watch_video_fec(&webrtc);
-            crate::diag::watch_jitterbuffers(&webrtc, format!("link {id}"));
-            // Tests only: STREAMER_DEBUG_VOICE_SEND_LOSS=<pct>: that share of the voice we send
-            // is lost (its payload types only: plain, RED, ULPFEC).
-            if let Some(pct) = std::env::var("STREAMER_DEBUG_VOICE_SEND_LOSS").ok().and_then(|v| v.parse::<f64>().ok()) {
-                crate::netsim::drop_sent_of(&webrtc, pct, Some(&[111, 97, 99]));
-            }
-            Some((m, peer))
-        } else {
-            None
-        };
-        let (media, peer) = media.unzip();
-        let relay = if unified { crate::netsim::link_relay_new() } else { None };
+        // Every media transceiver now, fed later (`crate::link`).
+        let media = crate::link::Media::new(&pipeline, &webrtc)?;
+        if offerer {
+            media.offer(&webrtc)?;
+        }
+        let peer = self.media_peer(id);
+        peer.receive(&pipeline, &webrtc, id);
+        crate::fec::watch_video_fec(&webrtc);
+        crate::diag::watch_jitterbuffers(&webrtc, format!("link {id}"));
+        // Tests only: STREAMER_DEBUG_VOICE_SEND_LOSS=<pct>: that share of the voice we send
+        // is lost (its payload types only: plain, RED, ULPFEC).
+        if let Some(pct) = std::env::var("STREAMER_DEBUG_VOICE_SEND_LOSS").ok().and_then(|v| v.parse::<f64>().ok()) {
+            crate::netsim::drop_sent_of(&webrtc, pct, &[111, 97, 99]);
+        }
+        let relay = crate::netsim::link_relay_new();
         if relay.is_some() {
             eprintln!("chat: test: the link with {id} goes through the test relay");
         }
@@ -1122,8 +995,7 @@ impl ChatLinks {
             handled: Arc::default(),
             was_open: Arc::default(),
             bind,
-            proven: Arc::new(AtomicBool::new(!self.need_proof.load(Ordering::SeqCst) || self.modes.lock().unwrap().get(&id) == Some(&false))),
-            proofed: AtomicBool::new(false),
+            proven: Arc::new(AtomicBool::new(!self.need_proof.load(Ordering::SeqCst))),
             alive: Arc::new(AtomicBool::new(true)),
             relay: relay.clone(),
         };
@@ -1152,8 +1024,7 @@ impl ChatLinks {
             let (me, this, was_open) = (self.me_weak.get().cloned().unwrap_or_default(), webrtc.downgrade(), link.was_open.clone());
             let full = std::env::var("STREAMER_DEBUG_ICE_TIMEOUT_SECS").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs).unwrap_or(OPEN_WITHIN);
             // A direct try with a member whose last link needed a hole: short (it fails anyway).
-            // Not with a TURN server: a relayed path may take longer than that to open.
-            let hole_pair = ice.pinned.is_none() && ice.turn.is_none() && hole_first() && self.needs_hole.lock().unwrap().contains(&id);
+            let hole_pair = ice.pinned.is_none() && hole_first() && self.needs_hole.lock().unwrap().contains(&id);
             let wait = if hole_pair { full.min(HOLE_PAIR_DIRECT_WITHIN) } else { full };
             if hole_pair {
                 eprintln!("chat: the last link with {id} needed a punched hole; this direct try gets {} s", wait.as_secs());
@@ -1178,9 +1049,7 @@ impl ChatLinks {
         }
         crate::drain_bus(&pipeline, "chat");
         pipeline.set_state(gst::State::Playing).map_err(|e| format!("chat link: {e}"))?;
-        if let (Some(p), Some(m)) = (&peer, &link.media) {
-            p.attach(&webrtc, m, link.hole.is_some(), link.proven.clone());
-        }
+        peer.attach(&webrtc, &link.media, link.hole.is_some(), link.proven.clone());
         if offerer {
             for label in ["chat", "files"] {
                 if let Some(ch) = webrtc.emit_by_name::<Option<WebRTCDataChannel>>("create-data-channel", &[&label, &None::<gst::Structure>]) {
@@ -1194,21 +1063,16 @@ impl ChatLinks {
                 w.emit_by_name::<()>("set-local-description", &[&offer, &None::<gst::Promise>]);
                 let text = offer.sdp().as_text().unwrap_or_default();
                 eprintln!("link: offer to {id}: {}", crate::link::mlines(&text));
-                if std::env::var_os("STREAMER_DEBUG_LINK_SDP").is_some() {
-                    for l in text.lines().filter(|l| l.starts_with("m=") || l.starts_with("a=rtpmap") || l.starts_with("a=fmtp")) {
-                        eprintln!("link sdp: {l}");
-                    }
-                }
                 out.send("offer", &crate::ice::sdp_out(text));
             });
             webrtc.emit_by_name::<()>("create-offer", &[&None::<gst::Structure>, &promise]);
         }
-        // The pair's first link in this run, the one connection: the NAT kinds are told at once
+        // The pair's first link in this run: the NAT kinds are told at once
         // (`Puncher::punch_early`, about a second) and a hole is punched beside the direct try
         // only when one side keeps ports and the other changes them; other pairs keep the
         // direct try alone. Such a pair waited 20 s for its direct try at every start
         // (2026-12-04/05).
-        let early = unified && link.hole.is_none() && early_on() && !self.last_up.lock().unwrap().contains_key(&id) && !self.needs_hole.lock().unwrap().contains(&id);
+        let early = link.hole.is_none() && early_on() && !self.last_up.lock().unwrap().contains_key(&id) && !self.needs_hole.lock().unwrap().contains(&id);
         Ok((link, early))
     }
 
@@ -1233,7 +1097,7 @@ impl ChatLinks {
         self.needs_hole.lock().unwrap().insert(id);
         if offerer {
             // Their hole is ready, or they said they got none (their failure's punch info): no
-            // longer than 8 s, as the voice's and the stream's early punch.
+            // longer than 8 s.
             let t = Instant::now();
             let ready = loop {
                 if puncher.wait_done(id, "chat", started, Duration::from_millis(200)) {
@@ -1297,12 +1161,26 @@ impl ChatLinks {
         let Some(me) = self.me_weak.get().cloned() else { return };
         std::thread::spawn(move || {
             let Some(c) = me.upgrade() else { return };
-            let found = c.links.lock().unwrap().get(&id).filter(|l| l.webrtc == w).map(|l| (l.handled.clone(), l.offerer, l.hole.is_some()));
-            let Some((handled, offerer, on_hole)) = found else { return };
+            let found = c.links.lock().unwrap().get(&id).filter(|l| l.webrtc == w).map(|l| (l.handled.clone(), l.offerer, l.hole.is_some(), l.was_open.clone()));
+            let Some((handled, offerer, on_hole, was_open)) = found else { return };
             if handled.swap(true, Ordering::SeqCst) || no_reconnect() {
                 return;
             }
-            let current = |c: &ChatLinks| c.links.lock().unwrap().get(&id).is_some_and(|l| l.webrtc == w);
+            // A link not open in its time that opened while this waited or punched is kept, and a
+            // later break of it handled anew: it was torn down here, or, with `handled` left
+            // set, never found broken again.
+            let never_open = !was_open.load(Ordering::SeqCst);
+            let opened = {
+                let handled = handled.clone();
+                move || {
+                    let o = never_open && was_open.load(Ordering::SeqCst);
+                    if o && handled.swap(false, Ordering::SeqCst) {
+                        eprintln!("chat: the link with {id} opened after all; kept");
+                    }
+                    o
+                }
+            };
+            let current = |c: &ChatLinks| c.links.lock().unwrap().get(&id).is_some_and(|l| l.webrtc == w) && !opened();
             // A link that never opened: waits longer each time in a row.
             let tries = {
                 let mut t = c.tries.lock().unwrap();
@@ -1312,8 +1190,7 @@ impl ChatLinks {
             };
             // A link that was open lately (a call or a stream may be on it) is tried again at once,
             // each try bounded by OPEN_WITHIN: with the waits meant for links that never opened,
-            // the pair came back up to ~45 s after its network did (O4 break gate), while 0.3.1's
-            // stream came back at once.
+            // the pair came back up to ~45 s after its network did (O4 break gate).
             let recent = c.recently_up(id);
             let wait = if recent { Duration::ZERO } else { retry_wait(tries) };
             if !wait.is_zero() {
@@ -1343,18 +1220,17 @@ impl ChatLinks {
             let punch = (!was_up || anew) && std::env::var_os("STREAMER_DEBUG_PUNCH_OFF").is_none();
             if punch && c.hole_only(id) {
                 drop(c);
-                if !Self::punch_until_through(&me, id, &w, offerer) {
+                if !Self::punch_until_through(&me, id, &w, offerer, never_open, &opened) {
                     return;
                 }
             } else if punch {
                 // One chat punch a minute in the whole process (see CHAT_PUNCHED).
                 // The one-a-minute rule is for background links; one lately open punches now
                 // (and counts as the minute's punch).
+                drop(c);
                 if recent {
                     *CHAT_PUNCHED.lock().unwrap() = Some(Instant::now());
-                    drop(c);
-                } else if std::env::var_os("STREAMER_DEBUG_CHAT_PUNCH_ANY").is_none() {
-                    drop(c);
+                } else {
                     loop {
                         let w = chat_punch_wait(Instant::now(), &mut CHAT_PUNCHED.lock().unwrap(), CHAT_PUNCH_EVERY);
                         if w.is_zero() {
@@ -1367,8 +1243,6 @@ impl ChatLinks {
                             return;
                         }
                     }
-                } else {
-                    drop(c);
                 }
                 let Some(c) = me.upgrade() else { return };
                 let puncher = c.puncher.clone();
@@ -1399,7 +1273,11 @@ impl ChatLinks {
                 return;
             }
             if offerer {
-                c.reconnect(id);
+                if !never_open {
+                    c.reconnect(id);
+                } else if !c.reconnect_unopened(id, &w) {
+                    opened();
+                }
             } else {
                 // Ours broke and theirs may not have noticed: ask them, and listen for their
                 // new offer. Asked again if nothing comes (their "again" rule: once per 3 s).
@@ -1428,10 +1306,9 @@ impl ChatLinks {
                 }
                 // Nothing came of it in 30 s (their signaling down, say): the link may be found
                 // dead or stuck again and asked anew, not left as it is for good (it carries the
-                // voice and the stream now; review 2026-12-03). The one connection only: the
-                // old link with an older version asks once, as in 0.3.1 (review round 3).
+                // voice and the stream now; review 2026-12-03).
                 if let Some(c) = me.upgrade() {
-                    if current(&c) && c.unified(id) {
+                    if current(&c) {
                         handled.store(false, Ordering::SeqCst);
                     }
                 }
@@ -1440,9 +1317,9 @@ impl ChatLinks {
     }
 
     /// Whether the pair with `id` comes up through a hole only (its last open link did): its
-    /// tries are punches. The one connection only (an older version's link as before).
+    /// tries are punches.
     fn hole_only(&self, id: PeerId) -> bool {
-        !crate::punch::old_retry() && hole_first() && std::env::var_os("STREAMER_DEBUG_PUNCH_OFF").is_none() && self.unified(id) && self.needs_hole.lock().unwrap().contains(&id)
+        !crate::punch::old_retry() && hole_first() && std::env::var_os("STREAMER_DEBUG_PUNCH_OFF").is_none() && self.needs_hole.lock().unwrap().contains(&id)
     }
 
     /// The failed link `w` with `id`, of a pair that needs a hole: punches until both sides have
@@ -1451,8 +1328,8 @@ impl ChatLinks {
     /// punching for (2026-12-23: 25 direct tries in 3 minutes, no punch). True: a direct try is
     /// due after all (no hole can be made between the two any more, or the offering side had no
     /// answer UNANSWERED_MAX times). False: a new link is made or on its way, or this is over.
-    fn punch_until_through(me: &Weak<Self>, id: PeerId, w: &gst::Element, offerer: bool) -> bool {
-        let on = || me.upgrade().filter(|c| !c.stopped.load(Ordering::SeqCst) && c.links.lock().unwrap().get(&id).is_some_and(|l| &l.webrtc == w));
+    fn punch_until_through(me: &Weak<Self>, id: PeerId, w: &gst::Element, offerer: bool, never_open: bool, opened: &dyn Fn() -> bool) -> bool {
+        let on = || me.upgrade().filter(|c| !c.stopped.load(Ordering::SeqCst) && c.links.lock().unwrap().get(&id).is_some_and(|l| &l.webrtc == w) && !opened());
         let step = Duration::from_millis(300);
         let mut unanswered = 0;
         let mut told = Duration::ZERO;
@@ -1506,7 +1383,11 @@ impl ChatLinks {
                         // Only on both holes: a link on ours alone fails.
                         if puncher.wait_done(id, "chat", started, Duration::from_secs(8)) {
                             if let Some(c) = on() {
-                                c.reconnect(id);
+                                if !never_open {
+                                    c.reconnect(id);
+                                } else if !c.reconnect_unopened(id, w) {
+                                    opened();
+                                }
                             }
                             return false;
                         }
@@ -1546,13 +1427,9 @@ impl ChatLinks {
     }
 
     /// Whether the link with `id` was open within RECENT_UP (STREAMER_DEBUG_LINK_RETRY_BACKOFF:
-    /// never, the old waits; the spoiled variant). Only the one connection: the old link with
-    /// an older version carries chat alone (its voice and stream have their own connections),
-    /// so it keeps 0.3.1's waits, no try after try for 300 s (user's decision 2026-12-03).
-    /// STREAMER_DEBUG_LINK_RETRY_LEGACY_FAST: the old link too (the spoiled variant, tests).
+    /// never, the old waits; the spoiled variant).
     fn recently_up(&self, id: PeerId) -> bool {
         std::env::var_os("STREAMER_DEBUG_LINK_RETRY_BACKOFF").is_none()
-            && (self.unified(id) || std::env::var_os("STREAMER_DEBUG_LINK_RETRY_LEGACY_FAST").is_some())
             && self.last_up.lock().unwrap().get(&id).is_some_and(|t| t.elapsed() < RECENT_UP)
     }
 
@@ -1763,6 +1640,88 @@ impl Hooks {
 mod tests {
     use super::*;
 
+    /// A member's messages to it, kept.
+    struct Kept(Arc<Mutex<Vec<(String, String)>>>);
+
+    impl Outbox for Kept {
+        fn send(&self, kind: &str, payload: &str) {
+            self.0.lock().unwrap().push((kind.into(), payload.into()));
+        }
+    }
+
+    /// Members from before 0.5: 0.4 says a lower version, 0.3 only uses its old messages. No link
+    /// with either, whatever else they send; one that comes back updated gets one.
+    #[test]
+    fn versions_before_0_5_get_no_link() {
+        let sent: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let s = sent.clone();
+        let c = ChatLinks::new(1, IceConfig::default(), Puncher::new(Arc::new(|_, _, _| {})), move |_| Arc::new(Kept(s.clone())));
+        let take = || std::mem::take(&mut *sent.lock().unwrap());
+        c.hello(4);
+        assert_eq!(take(), [("m/v".to_string(), crate::link::VERSION.to_string())]);
+        assert!(c.outdated().is_empty() && c.peer(4).is_none());
+        c.on_message(4, "v", "1");
+        assert_eq!(c.outdated(), [(4, Age::Old)]);
+        take();
+        c.on_message(4, "hi", "");
+        c.on_message(4, "offer", "v=0");
+        assert!(take().is_empty() && c.states().is_empty() && c.peer(4).is_none() && c.is_old(4));
+        c.on_message(4, "v", "2");
+        assert!(c.outdated().is_empty() && c.peer(4).is_some());
+        assert_eq!(take(), [("m/hi".to_string(), String::new())]);
+        // 0.3: its version never comes, its "t/" messages do.
+        c.on_old_message(3);
+        assert_eq!(take(), [("m/v".to_string(), crate::link::VERSION.to_string())]);
+        assert!(!c.is_old(3), "a 0.5 one may have sent it before our version came");
+        c.kinds.lock().unwrap().insert(3, Kind::Unknown { since: Instant::now(), old_chat: Some(Instant::now() - OLD_CHAT_AFTER) });
+        // One that says nothing at all.
+        c.kinds.lock().unwrap().insert(5, Kind::Unknown { since: Instant::now() - SILENT_AFTER, old_chat: None });
+        assert_eq!(c.outdated(), [(3, Age::Old), (5, Age::Silent)]);
+        // Gone while we were away from the server: nothing kept for whoever gets the id next.
+        c.keep(&[1, 4]);
+        assert!(c.outdated().is_empty() && c.peer(4).is_some());
+        c.stop();
+    }
+
+    /// 0.4's "hi" before its version: the link made on it goes once the version comes.
+    #[test]
+    fn a_version_that_comes_late_still_counts() {
+        gst::init().unwrap();
+        let c = ChatLinks::new(1, IceConfig::default(), Puncher::new(Arc::new(|_, _, _| {})), |_| Arc::new(Kept(Arc::default())));
+        c.on_message(4, "hi", "");
+        assert!(c.links.lock().unwrap().contains_key(&4));
+        c.on_message(4, "v", "1");
+        assert!(c.is_old(4) && c.peer(4).is_none());
+        let t = Instant::now();
+        while c.links.lock().unwrap().contains_key(&4) && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(c.links.lock().unwrap().is_empty(), "its link is gone");
+        c.on_message(4, "hi", "");
+        assert!(c.links.lock().unwrap().is_empty(), "and none is made");
+        c.stop();
+    }
+
+    /// A link not open in its time that opens while the next try is waited for is kept, and a
+    /// later break of it is handled (`handled` is not left set).
+    #[test]
+    fn a_link_that_opens_late_is_kept() {
+        gst::init().unwrap();
+        let c = ChatLinks::new(1, IceConfig::default(), Puncher::new(Arc::new(|_, _, _| {})), |_| Arc::new(Kept(Arc::default())));
+        c.connect(4);
+        let (w, handled, was_open) = c.links.lock().unwrap().get(&4).map(|l| (l.webrtc.clone(), l.handled.clone(), l.was_open.clone())).expect("a link");
+        // The second in a row: the next try is 15 s away.
+        c.tries.lock().unwrap().insert(4, 1);
+        c.failed(4, w.clone(), false);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(handled.load(Ordering::SeqCst));
+        was_open.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(!handled.load(Ordering::SeqCst), "a later break is handled anew");
+        assert!(c.links.lock().unwrap().get(&4).is_some_and(|l| l.webrtc == w), "the same link");
+        c.stop();
+    }
+
     /// One chat punch a minute: the second asks to wait out the rest of the minute; after it,
     /// it may go.
     #[test]
@@ -1782,12 +1741,6 @@ mod tests {
         let w: Vec<u64> = (1..=9).map(|n| retry_wait(n).as_secs()).collect();
         assert_eq!(w, vec![0, 15, 30, 60, 120, 240, 300, 300, 300]);
     }
-}
-
-/// Tests only: a member's signaling (version 1, or none) says it is a 0.4 one, as in round 6
-/// (tools such as host.exe have no chat to say so).
-fn old_by_signaling() -> bool {
-    std::env::var_os("STREAMER_DEBUG_OLD_BY_SIGNALING").is_some()
 }
 
 /// Which link a chat frame being handled came on (`current_link`).

@@ -65,6 +65,47 @@ impl Shell {
         Some(col.into_any_element())
     }
 
+    /// The members here who run a version before 0.5 (true) or never said theirs (false), when
+    /// the bar about them was not closed: their ids and their names in one line.
+    pub fn old_versions(&self) -> Vec<(bool, Vec<u64>, String)> {
+        let mut out = vec![];
+        for sure in [true, false] {
+            let them: Vec<_> = self.snap.peers.iter().filter(|p| !p.me && p.outdated == Some(sure) && !self.old_hidden.contains(&p.id)).collect();
+            if !them.is_empty() {
+                out.push((sure, them.iter().map(|p| p.id).collect(), them.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")));
+            }
+        }
+        out
+    }
+
+    /// The bar at the top about them: no chat, voice or stream with them until they update.
+    pub fn old_version_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let them = self.old_versions();
+        if them.is_empty() {
+            return None;
+        }
+        let mut col = div().flex_none().flex().flex_col();
+        for (sure, ids, names) in them {
+            let text = if sure { tf("version.old", &[("names", &names)]) } else { tf("version.silent", &[("names", &names)]) };
+            col = col.child(
+                row()
+                    .id(("version-old", sure as usize))
+                    .px_4()
+                    .py_2()
+                    .gap_3()
+                    .bg(rgb(0x4a3d27))
+                    .border_b_1()
+                    .border_color(rgb(color::line()))
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD).child(text)).child(div().text_xs().text_color(rgb(color::muted())).child(t("version.old_hint"))))
+                    .child(Button::new(("version-hide", sure as usize)).cursor_pointer().small().label(t("version.hide")).on_click(cx.listener(move |s, _, _, cx| {
+                        s.old_hidden.extend(ids.iter().copied());
+                        cx.notify();
+                    }))),
+            );
+        }
+        Some(col.into_any_element())
+    }
+
     /// The bar at the top while an invite waits (ours or theirs), or one is being made.
     pub fn dm_direct_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let v = core::dm_direct::view();

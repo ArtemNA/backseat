@@ -28,7 +28,7 @@ pub fn sync() {
     let on = wanted();
     let Ok(exe) = std::env::current_exe() else { return };
     let installed = exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("backseat.exe"));
-    if !installed || backseat_core::testing() || std::env::var_os("STREAMER_DEBUG_AUTOSTART_DRY").is_some() {
+    if !installed || backseat_core::testing() {
         eprintln!("autostart: {} (not written: {})", if on { command(&exe) } else { "off".into() }, if installed { "test run" } else { "not the installed app" });
         return;
     }

@@ -73,9 +73,9 @@ pub fn set(id: &str) {
     CURRENT.store(i, Ordering::Relaxed);
 }
 
-/// The theme saved in the settings, at start. STREAMER_APP_THEME: that one (tests, pictures).
+/// The theme saved in the settings, at start.
 pub fn init() {
-    let id = std::env::var("STREAMER_APP_THEME").ok().or_else(|| crate::settings().get("theme").and_then(|v| v.as_str()).map(String::from)).unwrap_or_default();
+    let id = crate::settings().get("theme").and_then(|v| v.as_str()).map(String::from).unwrap_or_default();
     set(&id);
 }
 

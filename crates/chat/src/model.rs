@@ -44,11 +44,7 @@ impl Embed {
 /// A web address (http or https): a preview's link is opened with the system's handler, and
 /// any other scheme (file:, \server\share, search-ms:, a program's own) could open or run
 /// something else with a click (round 1 of the 0.5 review).
-/// STREAMER_DEBUG_EMBED_ANY: any (the spoiled variant).
 pub fn web_url(u: &str) -> bool {
-    if std::env::var_os("STREAMER_DEBUG_EMBED_ANY").is_some() {
-        return true;
-    }
     let l = u.trim_start().to_ascii_lowercase();
     // No backslash (browsers read it as "/": the host shown would not be the one opened) and no
     // direction marks.
@@ -58,7 +54,7 @@ pub fn web_url(u: &str) -> bool {
 /// A preview's picture (base64) is a PNG or a JPEG, as `Embed::thumb` says: an animated GIF or
 /// WebP of thousands of frames fits in 40 KB and fills the memory when drawn (round 1).
 pub fn thumb_kind_ok(b64: &str) -> bool {
-    std::env::var_os("STREAMER_DEBUG_EMBED_ANY").is_some() || b64.starts_with("iVBORw0KGgo") || b64.starts_with("/9j/")
+    b64.starts_with("iVBORw0KGgo") || b64.starts_with("/9j/")
 }
 
 /// A file attached to a message: only where to get it. The bytes stay with its owner (and
@@ -247,10 +243,21 @@ impl Identity {
     /// beside it (`pq_path`) too, made the first time it is missing (a key from before 0.5).
     pub fn load_or_create(path: &std::path::Path) -> std::io::Result<Self> {
         let mut id = None;
-        if let Ok(s) = std::fs::read_to_string(path) {
-            if let Some(b) = unhex(s.trim()).and_then(|b| <[u8; 32]>::try_from(b).ok()) {
-                id = Some(Self::from_key(SigningKey::from_bytes(&b)));
-            }
+        // One that is there but cannot be read (locked by another program) is an error, and one
+        // that is no key (damaged) is put aside: a new one was written over either, and who we
+        // are to everyone was gone with it.
+        match std::fs::read(path) {
+            Ok(b) => match std::str::from_utf8(&b).ok().and_then(|s| unhex(s.trim())).and_then(|b| <[u8; 32]>::try_from(b).ok()) {
+                Some(b) => id = Some(Self::from_key(SigningKey::from_bytes(&b))),
+                None if b.is_empty() => {}
+                None => {
+                    let aside = path.with_extension("key.damaged");
+                    eprintln!("chat: {} is no key; kept as {}, a new one is made", path.display(), aside.display());
+                    std::fs::rename(path, aside)?;
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         let id = match id {
             Some(id) => id,
@@ -399,7 +406,6 @@ mod tests {
     /// it is a PNG or JPEG (round 1 of the 0.5 review: a link to \server\share or search-ms:
     /// was opened with the system's handler on a click; an animated picture filled the memory).
     /// The message itself still holds (a 0.4 member's with a WebP preview, round 2).
-    /// Spoiled (STREAMER_DEBUG_EMBED_ANY): any.
     #[test]
     fn previews_web_only() {
         let me = Identity::generate();
@@ -411,6 +417,24 @@ mod tests {
         assert!(thumb_kind_ok("/9j/4AAQ") && thumb_kind_ok("iVBORw0KGgoAAA"));
         assert!(!thumb_kind_ok("R0lGODlh") && !thumb_kind_ok("UklGRg"), "GIF, WebP");
         assert!(me.write_with("room:r", "A", 1, "x", None, vec![e("https://a.b/", Some("UklGRg"))]).verify().is_ok(), "a 0.4 message with a WebP preview holds");
+    }
+
+    /// A damaged key file is kept aside, never written over; one that cannot be read is an error.
+    #[test]
+    fn a_key_that_cannot_be_read_is_kept() {
+        let dir = std::env::temp_dir().join(format!("chat-key-{}", random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("chat.key");
+        std::fs::write(&p, "not a key").unwrap();
+        let a = Identity::load_or_create(&p).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("chat.key.damaged")).unwrap(), "not a key");
+        assert_eq!(Identity::load_or_create(&p).unwrap().public(), a.public());
+        // A folder in its place stands for a file that cannot be read.
+        let d = dir.join("locked").join("chat.key");
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(Identity::load_or_create(&d).is_err());
+        assert!(d.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The ML-DSA key is made beside the key file once and read back the same; its binding holds

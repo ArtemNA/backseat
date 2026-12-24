@@ -119,7 +119,7 @@ impl Window {
     }
 
     /// Hides embedded video while the app shows something over it (a dialog): the
-    /// webview cannot draw above a child window.
+    /// UI cannot draw above a child window.
     pub fn set_hidden(&self, hidden: bool) {
         self.update(|st| st.hidden = hidden);
     }
@@ -172,13 +172,13 @@ impl Window {
     /// Shows or hides the diagnostic overlay (F3 in the window does the same). One state for
     /// all video windows: every open window follows, and the next one opens with it.
     pub fn set_overlay(&self, on: bool) {
-        set_overlay_all(self.hwnd, on);
+        set_overlay_all(on);
     }
 
     /// Shows or hides the badge (F3 in the window does the same); like the overlay, one
     /// state for all video windows.
     pub fn set_badge(&self, on: bool) {
-        set_badge_all(self.hwnd, on);
+        set_badge_all(on);
     }
 
     /// The badge's line ("1080p60 · 12.4 Mbit/s · AV1", parts joined by `badge_separator`)
@@ -375,22 +375,12 @@ unsafe fn controls_cursor(hwnd: HWND) -> bool {
     }
 }
 
-/// A fullscreen switch: the next size is taken at once, not after the 120 ms that wait out a
-/// border being dragged (a switch took 156 ms median, 120 of them waiting).
-/// STREAMER_DEBUG_FS_WAIT keeps the wait: the spoiled variant.
 /// The diagnostic overlay is one state for all video windows (`set_overlay_all`).
 static OVERLAY: AtomicBool = AtomicBool::new(false);
 
 /// Turns the overlay on or off in every video window, and for the ones opened later.
-/// STREAMER_DEBUG_OVERLAY_PER_WINDOW: every window keeps its own (the old way, for the gate).
-fn set_overlay_all(hwnd: isize, on: bool) {
+fn set_overlay_all(on: bool) {
     let mut all = WINDOWS.lock().unwrap();
-    if std::env::var_os("STREAMER_DEBUG_OVERLAY_PER_WINDOW").is_some() {
-        if let Some(st) = all.get_mut(&hwnd) {
-            st.overlay = on;
-        }
-        return;
-    }
     OVERLAY.store(on, Ordering::Relaxed);
     for st in all.values_mut() {
         st.overlay = on;
@@ -400,14 +390,8 @@ fn set_overlay_all(hwnd: isize, on: bool) {
 /// The badge, one state for all video windows, on by default.
 static BADGE: AtomicBool = AtomicBool::new(true);
 
-fn set_badge_all(hwnd: isize, on: bool) {
+fn set_badge_all(on: bool) {
     let mut all = WINDOWS.lock().unwrap();
-    if std::env::var_os("STREAMER_DEBUG_OVERLAY_PER_WINDOW").is_some() {
-        if let Some(st) = all.get_mut(&hwnd) {
-            st.badge = on;
-        }
-        return;
-    }
     BADGE.store(on, Ordering::Relaxed);
     for st in all.values_mut() {
         st.badge = on;
@@ -419,35 +403,9 @@ pub fn badge_separator() -> &'static str {
     crate::badge::SEP
 }
 
+/// A fullscreen switch: the next size is taken at once, not after the 120 ms that wait out a
+/// border being dragged (a switch took 156 ms median, 120 of them waiting).
 static FIT_NOW: AtomicBool = AtomicBool::new(false);
-
-/// STREAMER_DEBUG_CONTROLS_TIMING also times a fullscreen switch: from the request to the
-/// first frame shown at the window's new size.
-static FS_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-
-/// STREAMER_DEBUG_CONTROLS_TIMING: when the last input to the controls came, to report how
-/// long it took to show (`shown_input`).
-static INPUT_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-
-fn controls_timing() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("STREAMER_DEBUG_CONTROLS_TIMING").is_some())
-}
-
-fn mark_input() {
-    if controls_timing() {
-        INPUT_AT.lock().unwrap().get_or_insert_with(std::time::Instant::now);
-    }
-}
-
-/// A frame with a changed panel was just presented: how long since the input.
-fn shown_input() {
-    if controls_timing() {
-        if let Some(t) = INPUT_AT.lock().unwrap().take() {
-            eprintln!("controls: input to screen {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
-        }
-    }
-}
 
 /// Mouse input for the controls. True when it was theirs.
 unsafe fn controls_mouse(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> bool {
@@ -481,12 +439,11 @@ unsafe fn controls_mouse(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> bool {
         // Taken before the button-up clears it: cleared first, the button-up never saw a drag
         // and never let the mouse go, so every click anywhere kept coming here (the app and
         // other windows could not be clicked after moving the volume bar).
-        // STREAMER_DEBUG_KEEP_CAPTURE: the old order, the spoiled variant for the gate.
         let was = st.dragging;
         if msg == WM_LBUTTONUP {
             st.dragging = false;
         }
-        let dragging = if std::env::var_os("STREAMER_DEBUG_KEEP_CAPTURE").is_some() { st.dragging } else { was };
+        let dragging = was;
         (st.audio.clone(), showing, dragging)
     };
     // Fullscreen, the wheel over the picture zooms (to the point under the cursor). It sets the
@@ -524,7 +481,6 @@ unsafe fn controls_mouse(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> bool {
     let Some(audio) = audio else { return false };
     match msg {
         WM_MOUSEWHEEL => {
-            mark_input();
             let notches = ((w.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
             let (_, v) = audio(None, None);
             audio(Some(false), Some(v + notches * 0.05));
@@ -722,26 +678,16 @@ unsafe fn apply_place(hwnd: HWND) {
         return;
     }
     let parent_hwnd = HWND(parent as *mut c_void);
-    // Really a child of the main window: GetParent also gives the owner of a popup (the
-    // fullscreen video is owned by the main window), which then stayed a popup at the slot's
-    // client coordinates taken as screen ones. STREAMER_DEBUG_IS_CHILD_BY_PARENT: as before
-    // (the spoiled variant).
-    let is_child = if std::env::var_os("STREAMER_DEBUG_IS_CHILD_BY_PARENT").is_some() {
-        GetParent(hwnd).map(|p| p == parent_hwnd).unwrap_or(false)
-    } else {
-        GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD.0 as i32 != 0 && GetAncestor(hwnd, GA_PARENT) == parent_hwnd
-    };
-    if std::env::var_os("STREAMER_DEBUG_PLACE").is_some() {
-        eprintln!("place: popped {popped} hidden {hidden} child {is_child} slot {:?}", slot.map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top)));
-    }
+    // Really a child of the main window: GetParent also gives the owner of a popup (the fullscreen
+    // video is owned by the main window), which then stayed a popup at the slot's client
+    // coordinates taken as screen ones.
+    let is_child = GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD.0 as i32 != 0 && GetAncestor(hwnd, GA_PARENT) == parent_hwnd;
     if !popped {
         if !is_child {
             // Hidden first, as a top-level window still: a window of its own (popped out) had a
-            // taskbar button, which a style changed under it left behind. Shown again below,
-            // as a child. STREAMER_DEBUG_FS_SHOWN_UNOWNED: not hidden, as before.
-            if std::env::var_os("STREAMER_DEBUG_FS_SHOWN_UNOWNED").is_none() {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            }
+            // taskbar button, which a style changed under it left behind. Shown again below, as a
+            // child.
+            let _ = ShowWindow(hwnd, SW_HIDE);
             // No owner left over from fullscreen (then the style turns it into a child).
             SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
             SetWindowLongW(hwnd, GWL_STYLE, (WS_CHILD | WS_CLIPSIBLINGS).0 as i32);
@@ -752,8 +698,7 @@ unsafe fn apply_place(hwnd: HWND) {
             Some(r) if !hidden && r.right > r.left && r.bottom > r.top => {
                 let _ = SetWindowPos(
                     hwnd,
-                    // STREAMER_DEBUG_PLACE_NO_UNDER: always on top (the spoiled variant).
-                    Some(if under && std::env::var_os("STREAMER_DEBUG_PLACE_NO_UNDER").is_none() { HWND_BOTTOM } else { HWND_TOP }),
+                    Some(if under { HWND_BOTTOM } else { HWND_TOP }),
                     r.left,
                     r.top,
                     r.right - r.left,
@@ -1196,9 +1141,6 @@ unsafe fn fullscreen_old(hwnd: HWND, mode: usize) {
 /// of fullscreen several times while watching).
 unsafe fn fullscreen(hwnd: HWND, mode: usize) {
     FIT_NOW.store(true, Ordering::SeqCst);
-    if controls_timing() {
-        *FS_AT.lock().unwrap() = Some(std::time::Instant::now());
-    }
     if std::env::var_os("STREAMER_DEBUG_FS_OLD").is_some() {
         return fullscreen_old(hwnd, mode);
     }
@@ -1228,25 +1170,18 @@ unsafe fn fullscreen(hwnd: HWND, mode: usize) {
         // The monitor it is on now, before leaving the main window: taken out, its position
         // relative to the main window turns into one on the primary monitor, and the video
         // went fullscreen there instead of where the app was (any other monitor).
-        // STREAMER_DEBUG_FS_MONITOR_AFTER: asked afterwards, the spoiled variant for the gate.
-        let monitor_after = std::env::var_os("STREAMER_DEBUG_FS_MONITOR_AFTER").is_some();
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if !monitor_after {
-            let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
-        }
+        let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
         // From inside the main window: become a window of its own first, borderless at once.
         // (Through a framed window on the way, its title bar and frame showed for a moment.)
         if embedded {
             // Hidden while it turns into a window of its own and gets its owner: shown unowned
             // for a moment, Windows gave it a taskbar button that the owner set after did not
             // take away (the user saw a second window named after the streamer, 2026-12-08). It
-            // shows below, owned. STREAMER_DEBUG_FS_SHOWN_UNOWNED: shown first, as before.
-            let shown_first = std::env::var_os("STREAMER_DEBUG_FS_SHOWN_UNOWNED").is_some();
-            if !shown_first {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            }
-            let visible = if shown_first { WS_VISIBLE } else { WINDOW_STYLE(0) };
-            let style = if std::env::var_os("STREAMER_DEBUG_FS_FRAMED").is_some() { WS_OVERLAPPEDWINDOW | visible } else { WS_POPUP | visible };
+            // shows below, owned.
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let visible = WINDOW_STYLE(0);
+            let style = WS_POPUP | visible;
             SetWindowLongW(hwnd, GWL_STYLE, style.0 as i32);
             let _ = SetParent(hwnd, None);
             // Still part of the app, not a window of its own: owned by the main window, it
@@ -1259,9 +1194,6 @@ unsafe fn fullscreen(hwnd: HWND, mode: usize) {
         let mut place = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
         let _ = GetWindowPlacement(hwnd, &mut place);
         let style = GetWindowLongW(hwnd, GWL_STYLE);
-        if monitor_after {
-            let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
-        }
         let mut r = mi.rcMonitor;
         // Tests only: STREAMER_DEBUG_FS_SIZE=<w>x<h> "fullscreen" of that size at the monitor's
         // corner (a smaller monitor than the test machine's: the zoom gate's frames larger
@@ -1378,11 +1310,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESUL
             }
             WM_END => {
                 let map = WINDOWS.lock().unwrap();
-                // STREAMER_DEBUG_SHARED_CLOSE: one window closing marks every window closed,
-                // as the single process-wide flag did; the spoiled variant for the gate.
-                if std::env::var_os("STREAMER_DEBUG_SHARED_CLOSE").is_some() {
-                    map.values().for_each(|st| st.closed.store(true, Ordering::SeqCst));
-                } else if let Some(st) = map.get(&(hwnd.0 as isize)) {
+                if let Some(st) = map.get(&(hwnd.0 as isize)) {
                     st.closed.store(true, Ordering::SeqCst);
                 }
                 drop(map);
@@ -1458,9 +1386,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESUL
                 let (badge, overlay) = map.get(&(hwnd.0 as isize)).map(|st| (st.badge, st.overlay)).unwrap_or_default();
                 drop(map);
                 if shift {
-                    set_overlay_all(hwnd.0 as isize, !overlay);
+                    set_overlay_all(!overlay);
                 } else {
-                    set_badge_all(hwnd.0 as isize, !badge);
+                    set_badge_all(!badge);
                 }
                 LRESULT(0)
             }
@@ -1663,8 +1591,7 @@ unsafe fn run(
         hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
         // The app's icon (resource 1 of backseat.exe, which runs the video process too) for a
         // popped-out window's title bar, the taskbar and Alt-Tab; none in the test programs.
-        // STREAMER_DEBUG_NO_WINDOW_ICON: none (the spoiled variant).
-        hIcon: if std::env::var_os("STREAMER_DEBUG_NO_WINDOW_ICON").is_some() { Default::default() } else { LoadIconW(Some(instance.into()), windows::core::PCWSTR(1 as *const u16)).unwrap_or_default() },
+        hIcon: LoadIconW(Some(instance.into()), windows::core::PCWSTR(1 as *const u16)).unwrap_or_default(),
         // Black until the first frame; the default was white, which looked like a fault.
         hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(windows::Win32::Graphics::Gdi::GetStockObject(windows::Win32::Graphics::Gdi::BLACK_BRUSH).0),
         ..Default::default()
@@ -1776,10 +1703,8 @@ unsafe fn run(
     let mut fit: Option<gst::Element> = None;
     // Frames come at the window's client size, with black borders where the aspect ratios
     // differ. Stretching the stream's own frame to the window distorted 16:9 on a 21:9
-    // monitor. A new size waits until it holds for a moment, so dragging the border does
-    // not renegotiate on every pixel. STREAMER_DEBUG_NO_FIT keeps the stretch: the spoiled
-    // variant.
-    let no_fit = std::env::var_os("STREAMER_DEBUG_NO_FIT").is_some();
+    // monitor. A new size waits until it holds for a moment, so dragging the border does not
+    // renegotiate on every pixel.
     let mut applied = (0u32, 0u32);
     let mut zoomed_fit = false;
     let mut pending = ((0u32, 0u32), std::time::Instant::now());
@@ -1794,22 +1719,17 @@ unsafe fn run(
     // The notice as last drawn: one changed with no frame coming is drawn over the last frame
     // (else a notice cleared while the stream stood still stayed on its last picture).
     let mut drawn_notice: Option<(String, u32)> = None;
-    // Before the first frame: the loader, redrawn every 90 ms. STREAMER_DEBUG_NO_LOADER: a
-    // black window instead, as before.
+    // Before the first frame: the loader, redrawn every 90 ms.
     let mut first_frame = false;
     let mut loader_ui: Option<crate::loader::Loader> = None;
     let loader_started = std::time::Instant::now();
     let mut loader_at = loader_started;
-    let no_loader = std::env::var_os("STREAMER_DEBUG_NO_LOADER").is_some();
     // The last frame: the controls are drawn again on it without a new frame, and a resized
     // window gets it at once, scaled (`crate::scaler`). Its size, and the shared texture's.
     let mut last: Option<ID3D11Texture2D> = None;
     let mut last_size = (0u32, 0u32);
     let mut shared_size = (0u32, 0u32);
     let mut scaler: Option<crate::scaler::Scaler> = None;
-    // STREAMER_DEBUG_RESIZE_STRETCH: the swapchain keeps the frame's size and stretches it
-    // until fitted frames come (the old way, for the gate).
-    let stretch = std::env::var_os("STREAMER_DEBUG_RESIZE_STRETCH").is_some();
     let mut msg = MSG::default();
     let mut stall = Stall::default();
     // Tests only: STREAMER_DEBUG_VP_WINDOW_HANG_AFTER=N hangs this thread (window and drawing)
@@ -1836,7 +1756,7 @@ unsafe fn run(
             fit = Some(f);
             applied = (0, 0);
         }
-        if let (Some(f), false) = (&fit, no_fit) {
+        if let Some(f) = &fit {
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
             let client = ((rc.right - rc.left).max(0) as u32, (rc.bottom - rc.top).max(0) as u32);
@@ -1847,7 +1767,7 @@ unsafe fn run(
             let zoom_switch = full.is_some() != zoomed_fit;
             zoomed_fit = full.is_some();
             if want.0 > 0 && want.1 > 0 && want != applied {
-                let now = std::env::var_os("STREAMER_DEBUG_FS_WAIT").is_none() && (FIT_NOW.swap(false, Ordering::SeqCst) || zoom_switch);
+                let now = FIT_NOW.swap(false, Ordering::SeqCst) || zoom_switch;
                 if want != pending.0 && !now {
                     pending = (want, std::time::Instant::now());
                 } else if now || applied == (0, 0) || pending.1.elapsed() > std::time::Duration::from_millis(120) {
@@ -1864,7 +1784,7 @@ unsafe fn run(
                 }
             }
         }
-        if !first_frame && !no_loader && (loader_at == loader_started || loader_at.elapsed() >= std::time::Duration::from_millis(90)) {
+        if !first_frame && (loader_at == loader_started || loader_at.elapsed() >= std::time::Duration::from_millis(90)) {
             loader_at = std::time::Instant::now();
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
@@ -1910,20 +1830,18 @@ unsafe fn run(
         };
         // Latest frame wins: the appsink holds one buffer and drops older ones. While the
         // controls show, a short wait: the loop also takes the mouse and redraws them.
-        // STREAMER_DEBUG_CONTROLS_WITH_FRAMES: the old way (20 ms, drawn only with a frame).
-        let old_way = std::env::var_os("STREAMER_DEBUG_CONTROLS_WITH_FRAMES").is_some();
         let active = controls_of(hwnd).is_some() || drawn_look.is_some();
-        let wait = if active && !old_way { 4 } else { 20 };
+        let wait = if active { 4 } else { 20 };
         let Some(sample) = appsink.try_pull_sample(gst::ClockTime::from_mseconds(wait)) else {
             // No new frame, but the controls changed (a click, the volume, hiding): the last
             // frame again with them. Drawn only with frames, they lagged a frame or more (30
             // fps: p90 33 ms, max 59) and stood still while the stream did.
             let look = controls_of(hwnd);
             let client = client_size(hwnd);
-            let resized = !stretch && !no_fit && first_frame && client.0 > 0 && client.1 > 0 && client != size;
+            let resized = first_frame && client.0 > 0 && client.1 > 0 && client != size;
             let note = notice_of(hwnd);
             let chat = chat_of(hwnd);
-            if (!old_way && look != drawn_look) || resized || note != drawn_notice || chat != drawn_chat {
+            if (look != drawn_look) || resized || note != drawn_notice || chat != drawn_chat {
                 if let (Some(sc), Some(prev)) = (&swapchain, &last) {
                     if resized {
                         if let Err(e) = sc.ResizeBuffers(0, client.0, client.1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(swap_flags as i32)) {
@@ -1967,9 +1885,6 @@ unsafe fn run(
                         }
                         drop(back);
                         if sc.Present(0, present_flags) != DXGI_ERROR_WAS_STILL_DRAWING {
-                            if look.is_some() {
-                                shown_input();
-                            }
                             drawn_look = look;
                             drawn_notice = note;
                             if drawn_chat.len() != chat.len() {
@@ -1985,17 +1900,6 @@ unsafe fn run(
         let (Some(buffer), Some(frame)) = (sample.buffer(), frame_size(&sample)) else { continue };
         stats.pulled.fetch_add(1, Ordering::Relaxed);
         let shown_pts = buffer.pts().map(|p| p.nseconds());
-        // Tests only: STREAMER_DEBUG_FIRST_FRAME_AFTER_MS holds the picture back that long, as a
-        // slow network would (to see what shows before the first frame).
-        {
-            static HOLD: std::sync::OnceLock<Option<(std::time::Instant, u64)>> = std::sync::OnceLock::new();
-            if let Some((t0, ms)) = *HOLD.get_or_init(|| std::env::var("STREAMER_DEBUG_FIRST_FRAME_AFTER_MS").ok().and_then(|v| v.parse().ok()).map(|ms| (std::time::Instant::now(), ms))) {
-                if t0.elapsed() < std::time::Duration::from_millis(ms) {
-                    continue;
-                }
-            }
-        }
-
         // The loader is done: its Direct2D context still refers to the swapchain's buffers,
         // and ResizeBuffers fails while anything does (the video stayed black).
         if !first_frame {
@@ -2007,7 +1911,7 @@ unsafe fn run(
         // fitted frames not here yet) are scaled into it. Without fitting (or the old way),
         // the frame's size, stretched by the swapchain.
         let client = client_size(hwnd);
-        let target = if first_frame && !stretch && !no_fit && fit.is_some() && client.0 > 0 && client.1 > 0 { client } else { frame };
+        let target = if first_frame && fit.is_some() && client.0 > 0 && client.1 > 0 { client } else { frame };
         if shared.is_none() || shared_size != frame {
             gst_d3d11_device_lock(gst_device);
             shared = Some(Shared::new(&device, &pdevice, frame));
@@ -2173,13 +2077,6 @@ unsafe fn run(
 
         let presenting = std::time::Instant::now();
         let hr = sc.Present(0, present_flags);
-        if hr != DXGI_ERROR_WAS_STILL_DRAWING && controls_timing() {
-            if frame == client_size(hwnd) {
-                if let Some(t) = FS_AT.lock().unwrap().take() {
-                    eprintln!("fullscreen: switch to a fitted frame {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
-                }
-            }
-        }
         if hr != DXGI_ERROR_WAS_STILL_DRAWING {
             drawn_notice = frame_notice;
             if drawn_chat.len() != frame_chat.len() {
@@ -2188,9 +2085,6 @@ unsafe fn run(
             drawn_chat = frame_chat;
         }
         if hr != DXGI_ERROR_WAS_STILL_DRAWING && frame_look != drawn_look {
-            if frame_look.is_some() {
-                shown_input();
-            }
             drawn_look = frame_look;
         }
         if !slow_in_lock && slow_ms > 0 {

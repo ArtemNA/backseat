@@ -2,6 +2,31 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.6.0
+
+**Only 0.5 and later talk to each other now.** Versions before 0.5 no longer connect with this one: no chat, voice or stream with them. When a friend in your room still has one, a bar at the top says who, so you can ask them to update (in their app: Settings, Updates). Your own rooms, chat history, keys and settings stay as they are, whatever version you update from.
+
+**A new look.** The app is calmer and closer to what you know from Discord.
+
+- Menus and tooltips now open in windows of their own, so none of them hides under a video.
+- One bar over a stream: quality and bitrate in one list, sound, stats on the picture, fullscreen, and the rest under "...".
+- The sound and fullscreen buttons over the picture show only in fullscreen or a separate window, and only with the mouse near the bottom.
+- A click on a person opens their card; the room's name opens the room's menu.
+- The first page asks one thing: do you have an invite, or do you want a room of your own.
+- Settings have a list of sections on the left; "Start streaming" shows its quality in one line.
+- The chat has dates between days and a small toolbar on a message. When the server does not answer, one plain card says so.
+
+**Fixed**
+
+- A connection with a friend that took long to open was sometimes closed right after it opened, or a later break of it went unnoticed.
+- A stream could stop for everyone when a viewer left just as their quality changed.
+- Turning the sound off just as someone joined voice did not always silence them.
+- "Go offline" while the room was still opening brought it back; settings changed at the same moment as a room was left could be lost.
+- After a failed update the bar kept saying "Downloading"; pressing the button twice no longer installs twice.
+- A direct connection that failed to start no longer blocks the next one.
+- A chat key file that cannot be read is never replaced by a new one; a damaged one is kept beside it.
+- On a new installation with several rooms, one of them could be left without chat until a restart.
+
 ## 0.5.4
 
 **Back together sooner after a break.** Some pairs of friends can only reach each other through a hole punched in both routers' protection. When the network between them lost packets for a few minutes, the app tried twice, then waited 3 minutes and meanwhile made only direct tries, which cannot work for such a pair. Now it keeps punching, with short pauses (10 seconds at first, a minute at most), joins in when the friend's app starts first, and does so even when only one side noticed the break. It works best when both have 0.5.4.

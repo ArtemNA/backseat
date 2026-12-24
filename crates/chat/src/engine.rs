@@ -40,12 +40,12 @@ const RESYNC_MS: i64 = 5 * 60_000;
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "k", rename_all = "lowercase")]
 enum Frame {
-    /// `pq`: the post-quantum layer's part (`seal::PqHello`; none from 0.4 and macOS).
-    /// `v`: the link proof the sender signs (0 from 0.4: `LINK_CONTEXT`; 2 from 0.5 on every
-    /// platform: `link_v2`, over both keys and the sender's `pq` part).
+    /// `pq`: the post-quantum layer's part (`seal::PqHello`; none from macOS).
+    /// `v`: the link proof the sender signs: 2 (`link_v2`, over both keys and the sender's `pq`
+    /// part). A lower one is from before 0.5 and is not taken.
     Hello { key: String, name: String, nonce: String, #[serde(default)] v: u8, #[serde(default, skip_serializing_if = "Option::is_none")] pq: Option<serde_json::Value> },
-    /// `pq`: the layer's part (`seal::PqProof`), when both hellos had one. `v`: 2 when `sig` is
-    /// `link_v2` (the other's hello said 2), else 0.
+    /// `pq`: the layer's part (`seal::PqProof`), when both hellos had one. `v`: 2, `sig` is
+    /// `link_v2`.
     Proof { sig: String, #[serde(default)] v: u8, #[serde(default, skip_serializing_if = "Option::is_none")] pq: Option<serde_json::Value> },
     /// Sealed only: the sender has the link's keys (0.5, both with the layer). The link counts
     /// as proven only once it came: a handshake that held on one side only leaves no half-sealed
@@ -129,9 +129,7 @@ pub enum Event {
     /// A member proved who they are. `trusted`: their key is the one known for their name in
     /// this room (or the first seen); false: the name was seen with another key before, so
     /// their media waits for the user's "Trust" (`Engine::trust`; round 6 of the review).
-    /// `old`: its hello said 0.4 with a key never seen with 0.5: its media may go without proofs
-    /// (only once proven here, and trusted: round 8 of the review).
-    Peer { peer: PeerId, key: String, name: String, trusted: bool, old: bool },
+    Peer { peer: PeerId, key: String, name: String, trusted: bool },
     PeerGone { peer: PeerId },
     /// A file's state here changed (a download's progress, done, failed).
     File { file_id: String, state: FileState },
@@ -141,14 +139,11 @@ pub enum Event {
     /// Ed25519 key (a new install, a lost key file): kept in place of the old one (the user's
     /// call 2026-12-10, "accept and show"); the UI says so.
     KeyChanged { key: String, name: String },
-    /// A 0.5 member's proof on link `peer` does not hold for this link (it names other DTLS
+    /// A member's proof on link `peer` does not hold for this link (it names other DTLS
     /// certificates, or is not theirs): someone is in between (round 4 of the review).
     InBetween { peer: PeerId, key: String, name: String },
-    /// The member on link `peer` said hello as a 0.5 member (or one seen with a 0.5 link
-    /// before): its media goes only over the link it proves itself on (round 5 of the review,
-    /// the user's call). Sent only with `strict` true: a 0.4 one is told by `Peer::old` once it
-    /// proved itself and its name holds (a hello alone loosened it: round 8).
-    Seen { peer: PeerId, strict: bool },
+    /// A member's hello is one of a version before 0.5: not taken.
+    TooOld { peer: PeerId },
     /// A member (proven `key`) sent a direct connection's step (`Frame::Direct`).
     Direct { peer: PeerId, key: String, name: String, what: String, id: String, text: String },
 }
@@ -174,10 +169,6 @@ struct Peer {
     /// Their proof held and the link's keys are set; waiting for their `Frame::Ready` (since).
     pending: bool,
     pending_since: i64,
-    /// The link proof their hello said they sign (`Frame::Hello::v`).
-    their_v: u8,
-    /// Their hello said 0.4 with a key never seen with 0.5.
-    old: bool,
     /// `pq_digest` of our hello's and their hello's layer parts ("" for none).
     my_digest: String,
     their_digest: String,
@@ -223,10 +214,8 @@ pub struct Engine {
     /// reads go through `store`).
     reader: Option<crate::store::Reader>,
     readers: Mutex<Vec<Box<dyn ChatStore>>>,
-    /// Tests only: STREAMER_DEBUG_CHAT_WRITE_UNDER_LOCK: store writes are done under `inner`
-    /// and reads go through `store` (the spoiled variant: a slow write holds everything up).
-    write_under_lock: bool,
-    /// Tests only: STREAMER_DEBUG_CHAT_WRITE_SLOW_MS=<n>: each store write takes n ms longer.
+    /// Each store write takes that much longer (a slow disk).
+    #[cfg(test)]
     write_slow: Option<std::time::Duration>,
     pub(crate) send: Send,
     pub(crate) events: Events,
@@ -246,10 +235,9 @@ pub struct Engine {
     binding: std::sync::OnceLock<Box<dyn Fn(PeerId) -> Option<String> + std::marker::Send + Sync>>,
 }
 
-const LINK_CONTEXT: &str = "backseat-chat-link-v1\n";
 const LINK_CONTEXT_V2: &str = "backseat-chat-link-v2\n";
 
-/// What a 0.5 member signs to prove its key on a link: the other's nonce, both keys (so a
+/// What a member signs to prove its key on a link: the other's nonce, both keys (so a
 /// proof made for one member cannot be passed on to another: round 1 of the 0.5 review, a
 /// member relaying a third one's proof) and its own hello's layer part (so it cannot be cut).
 /// `bind`: the link's own (`Engine::set_binding`: both DTLS fingerprints), so that one passed on
@@ -306,9 +294,7 @@ impl Engine {
         now: impl Fn() -> i64 + std::marker::Send + Sync + 'static,
     ) -> Self {
         let my_key = me.public();
-        let write_under_lock = std::env::var_os("STREAMER_DEBUG_CHAT_WRITE_UNDER_LOCK").is_some();
-        let write_slow = std::env::var("STREAMER_DEBUG_CHAT_WRITE_SLOW_MS").ok().and_then(|v| v.parse::<u64>().ok()).map(std::time::Duration::from_millis);
-        let reader = if write_under_lock { None } else { store.reader() };
+        let reader = store.reader();
         let e = Self {
             me,
             my_key,
@@ -318,8 +304,8 @@ impl Engine {
             store: Mutex::new(store),
             reader,
             readers: Mutex::default(),
-            write_under_lock,
-            write_slow,
+            #[cfg(test)]
+            write_slow: None,
             send: Box::new(send),
             events: Arc::new(events),
             files: Default::default(),
@@ -349,11 +335,8 @@ impl Engine {
         let _ = self.binding.set(Box::new(f));
     }
 
-    /// The link's binding now ("" with none). STREAMER_DEBUG_NO_LINK_BINDING: "" (spoiled).
+    /// The link's binding now ("" with none).
     fn binding_of(&self, peer: PeerId) -> String {
-        if std::env::var_os("STREAMER_DEBUG_NO_LINK_BINDING").is_some() {
-            return String::new();
-        }
         self.binding.get().and_then(|f| f(peer)).unwrap_or_default()
     }
 
@@ -377,9 +360,10 @@ impl Engine {
         f(&**self.store.lock().unwrap())
     }
 
-    /// Writes to the store (never under `inner`, unless the test switch says so).
+    /// Writes to the store (never under `inner`).
     pub(crate) fn write<R>(&self, f: impl FnOnce(&mut dyn ChatStore) -> R) -> R {
         let mut s = self.store.lock().unwrap();
+        #[cfg(test)]
         if let Some(d) = self.write_slow {
             std::thread::sleep(d);
         }
@@ -426,10 +410,6 @@ impl Engine {
         &self.room
     }
 
-    pub fn set_name(&self, name: &str) {
-        *self.name.lock().unwrap() = name.into();
-    }
-
     /// The members who proved who they are: (peer, key, name).
     pub fn peers(&self) -> Vec<(PeerId, String, String)> {
         let i = self.inner.lock().unwrap();
@@ -462,11 +442,7 @@ impl Engine {
     /// Removes messages older than 30 days (at the start and once a day from `tick`).
     pub fn prune(&self) {
         let now = (self.now)();
-        let mut i = self.inner.lock().unwrap();
-        i.last_prune = now;
-        if !self.write_under_lock {
-            drop(i);
-        }
+        self.inner.lock().unwrap().last_prune = now;
         match self.write(|s| s.prune(now - KEEP_DAYS * DAY_MS)) {
             Ok(0) => {}
             Ok(n) => eprintln!("chat: {n} messages older than {KEEP_DAYS} days removed"),
@@ -573,8 +549,6 @@ impl Engine {
                 proven: false,
                 pending: false,
                 pending_since: 0,
-                their_v: 0,
-                old: false,
                 my_digest,
                 their_digest: String::new(),
                 asked: HashSet::new(),
@@ -602,9 +576,6 @@ impl Engine {
     /// Our hello's post-quantum part, with the one-time keys it is for (None: no ML-DSA key).
     #[cfg(pq)]
     fn pq_hello(&self) -> Option<(std::sync::Arc<crate::pq::Ephemeral>, crate::seal::PqHello)> {
-        if std::env::var_os("STREAMER_DEBUG_CHAT_NO_PQ").is_some() {
-            return None;
-        }
         let (id, bind) = (self.me.pq_public()?, self.me.pq_binding()?);
         let eph = crate::pq::Ephemeral::generate().map_err(|e| eprintln!("chat: no post-quantum keys: {e}")).ok()?;
         let (x, kem) = eph.publics().ok()?;
@@ -681,22 +652,20 @@ impl Engine {
         // trusted until the user says so (a store error counts as not trusted). The name as
         // compared (`name_key`): "Bob" with a zero-width space, in other case or with a
         // Cyrillic "о" is the same name (round 7 of the review); an empty one is never trusted.
-        // STREAMER_DEBUG_NAME_KEY_ANY: always trusted, as before (the spoiled variant).
         let name = crate::files::name_key(&p.name);
-        let trusted = std::env::var_os("STREAMER_DEBUG_NAME_KEY_ANY").is_some()
-            || (!name.is_empty()
-                && match self.read(|s| s.name_keys(&self.room, &name)) {
-                    Ok(keys) if keys.is_empty() => {
-                        writes.push(Write::NameKey(name.clone(), key.clone()));
-                        true
-                    }
-                    Ok(keys) => keys.contains(&key),
-                    Err(_) => false,
-                });
+        let trusted = !name.is_empty()
+            && match self.read(|s| s.name_keys(&self.room, &name)) {
+                Ok(keys) if keys.is_empty() => {
+                    writes.push(Write::NameKey(name.clone(), key.clone()));
+                    true
+                }
+                Ok(keys) => keys.contains(&key),
+                Err(_) => false,
+            };
         if !trusted {
             eprintln!("chat: {peer} proved a key that is not the one known for its name here; its media waits for the user");
         }
-        events.push(Event::Peer { peer, key: key.clone(), name: p.name.clone(), trusted, old: p.old });
+        events.push(Event::Peer { peer, key: key.clone(), name: p.name.clone(), trusted });
         later.push(Later::PeerBack(key.clone()));
         self.haves(peer, &key, now, false, out);
     }
@@ -769,24 +738,14 @@ impl Engine {
             return Err(SendError::TooBig);
         }
         let to = |i: &Inner| -> Vec<PeerId> { i.peers.iter().filter(|(_, p)| p.proven && (other.is_none() || self.leak_dm || p.key == other)).map(|(id, _)| *id).collect() };
-        let to: Vec<PeerId> = if self.write_under_lock {
-            let i = self.inner.lock().unwrap();
-            let to = to(&i);
-            if to.is_empty() {
-                return Err(SendError::NobodyOnline);
-            }
-            self.write(|s| s.add(&msg)).map_err(SendError::Store)?;
-            to
-        } else {
-            // Kept before it goes out (an ack finds it), out of the lock; who gets it is taken
-            // after that: one proven meanwhile either is among them or its catch-up (`haves`,
-            // read after its proof) already has it.
-            if to(&self.inner.lock().unwrap()).is_empty() {
-                return Err(SendError::NobodyOnline);
-            }
-            self.write(|s| s.add(&msg)).map_err(SendError::Store)?;
-            to(&self.inner.lock().unwrap())
-        };
+        // Kept before it goes out (an ack finds it), out of the lock; who gets it is taken
+        // after that: one proven meanwhile either is among them or its catch-up (`haves`,
+        // read after its proof) already has it.
+        if to(&self.inner.lock().unwrap()).is_empty() {
+            return Err(SendError::NobodyOnline);
+        }
+        self.write(|s| s.add(&msg)).map_err(SendError::Store)?;
+        let to = to(&self.inner.lock().unwrap());
         self.flush(to.into_iter().map(|p| (p, f.clone())).collect(), vec![Event::Message { msg: msg.clone(), live: true }]);
         Ok(msg)
     }
@@ -826,11 +785,14 @@ impl Engine {
         let (mut out, mut events, mut later, mut writes) = (vec![], vec![], vec![], vec![]);
         {
             let mut i = self.inner.lock().unwrap();
+            // A link starts with a hello. Anything else from someone unknown is of a link closed
+            // while it was on its way here: taken, it left a peer behind, and the next link then
+            // sent no hello of ours (`ensure_peer`), so they never knew us.
+            if !matches!(f, Frame::Hello { .. }) && !i.peers.contains_key(&peer) {
+                return;
+            }
             self.ensure_peer(&mut i, peer, &mut out);
             self.handle(&mut i, peer, f, sealed, &bind, now, &mut out, &mut events, &mut later, &mut writes);
-            if self.write_under_lock {
-                self.apply(std::mem::take(&mut writes), &mut events);
-            }
         }
         // Out of the lock, but before the frames and events go out, as it was under it: an ack
         // goes once the message is kept, the UI is told of what it can read already, and this
@@ -855,23 +817,20 @@ impl Engine {
             if key.len() != 64 || nonce.len() > 64 || key == self.my_key {
                 return;
             }
+            if v < 2 {
+                eprintln!("chat: {peer} said hello as a version before 0.5; not taken");
+                events.push(Event::TooOld { peer });
+                return;
+            }
             // One hello a link: a second one (never sent by us) would make our nonce and
             // one-time keys serve twice and drop the link's keys under frames still sealed.
-            // STREAMER_DEBUG_CHAT_HELLO_AGAIN: taken again, as before (the spoiled variant).
-            if p.key.is_some() && std::env::var_os("STREAMER_DEBUG_CHAT_HELLO_AGAIN").is_none() {
+            if p.key.is_some() {
                 eprintln!("chat: {peer} said hello again on the same link; ignored");
                 return;
             }
             #[cfg(pq)]
             self.seal.clear(peer);
-            p.their_v = v;
             p.their_digest = pq_digest(pq.as_ref());
-            // A store that cannot be read counts as strict (round 6 of the review).
-            let strict = v >= 2 || self.read(|s| s.pinned_pq(&key)).map_or(true, |k| k.is_some());
-            p.old = !strict;
-            if strict || std::env::var_os("STREAMER_DEBUG_CHAT_OLD_AT_HELLO").is_some() {
-                events.push(Event::Seen { peer, strict });
-            }
             #[cfg(pq)]
             let proof_pq = self.pq_on_hello(p, &key, &nonce, pq);
             #[cfg(not(pq))]
@@ -880,33 +839,20 @@ impl Engine {
                 None
             };
             // Not over a link whose certificates are not checked (its proof would name nothing).
-            if v >= 2 && bind.is_empty() && self.binding.get().is_some() && std::env::var_os("STREAMER_DEBUG_CHAT_V1_ALWAYS").is_none() {
+            if bind.is_empty() && self.binding.get().is_some() {
                 eprintln!("chat: {peer} said hello before its link's certificates were checked; no proof sent");
                 // Its one hello on this link was this one (a second is not taken: round 6).
                 p.key = Some(key);
                 p.name = crate::files::shown_name(&name);
                 return;
             }
-            // A 0.5 member gets the proof that names both of us (`link_v2`), a 0.4 one the old.
-            // STREAMER_DEBUG_CHAT_V1_ALWAYS: the old proof both ways, as before (the spoiled variant).
-            let old = std::env::var_os("STREAMER_DEBUG_CHAT_V1_ALWAYS").is_some();
-            let (sig, v) = if v >= 2 && !old {
-                {
-                // Tests only: STREAMER_DEBUG_CHAT_PROOF_BAD: our proof names another link (as one
-                // passed on by someone in between): the other side must not take it.
-                let bind = if std::env::var_os("STREAMER_DEBUG_CHAT_PROOF_BAD").is_some() { "elsewhere" } else { bind };
-                (self.me.sign(link_v2(&nonce, &self.my_key, &key, &p.my_digest, bind).as_bytes()), 2)
-            }
-            } else {
-                (self.me.sign(format!("{LINK_CONTEXT}{nonce}
-{}", self.my_key).as_bytes()), 0)
-            };
+            let sig = self.me.sign(link_v2(&nonce, &self.my_key, &key, &p.my_digest, bind).as_bytes());
             p.key = Some(key);
             // Shown without invisible or direction characters (round 7 of the review).
             p.name = crate::files::shown_name(&name);
             p.proven = false;
             p.pending = false;
-            out.push((peer, frame(&Frame::Proof { sig, v, pq: proof_pq })));
+            out.push((peer, frame(&Frame::Proof { sig, v: 2, pq: proof_pq })));
             return;
         }
         if let Frame::Proof { sig, v, pq } = &f {
@@ -914,48 +860,31 @@ impl Engine {
             if p.proven || p.pending {
                 return;
             }
-            // What we know of them: nothing (never seen with a 0.5 link), an empty key (seen with
-            // one, no layer: macOS) or their ML-DSA key (seen with the layer).
+            // What we know of them: nothing (never seen), an empty key (seen
+            // with no layer: macOS) or their ML-DSA key (seen with the layer).
             let pinned = self.read(|s| s.pinned_pq(&key)).ok().flatten();
-            let old = std::env::var_os("STREAMER_DEBUG_CHAT_V1_ALWAYS").is_some();
             // No binding here (the link's certificates not checked): no proof can hold, and it
             // says nothing of anyone in between (round 5 of the review).
-            if p.their_v >= 2 && !old && bind.is_empty() && self.binding.get().is_some() {
+            if bind.is_empty() && self.binding.get().is_some() {
                 eprintln!("chat: {peer}'s proof came before its link's certificates were checked; not taken");
                 return;
             }
-            let good = if p.their_v >= 2 && !old {
-                *v >= 2 && verify_sig(&key, link_v2(&p.nonce, &key, &self.my_key, &p.their_digest, bind).as_bytes(), sig)
-            } else if pinned.is_some() && !old {
-                // Seen with a 0.5 link before: an old one now is someone cutting it down (a
-                // relayed proof, the user's call 2026-12-10).
-                eprintln!("chat: {peer} came with an old link proof, after a newer one was seen for that key; not taken");
-                return;
-            } else if std::env::var_os("STREAMER_DEBUG_CHAT_NO_V1").is_some() {
-                // Tests only: 0.4's proof not taken at all (the spoiled variant of chat-compat-gate).
-                false
-            } else {
-                verify_sig(&key, format!("{LINK_CONTEXT}{}
-{key}", p.nonce).as_bytes(), sig)
-            };
-            if !good {
+            if *v < 2 || !verify_sig(&key, link_v2(&p.nonce, &key, &self.my_key, &p.their_digest, bind).as_bytes(), sig) {
                 eprintln!("chat: {peer} did not prove its key; ignored");
-                // A 0.5 member's (v2) proof that does not hold here: someone in between.
-                if p.their_v >= 2 && !old {
-                    events.push(Event::InBetween { peer, key: key.clone(), name: p.name.clone() });
-                }
+                // One that does not hold here: someone in between.
+                events.push(Event::InBetween { peer, key: key.clone(), name: p.name.clone() });
                 return;
             }
             let pinned_layer = pinned.as_ref().filter(|k| !k.is_empty());
             let they_have = !p.their_digest.is_empty();
-            if pinned_layer.is_some() && !they_have && !old {
+            if pinned_layer.is_some() && !they_have {
                 eprintln!("chat: {peer} came without the post-quantum layer it had before; not taken");
                 return;
             }
             // Theirs is kept, ours is not here now (a key that did not load): not without it
             // either (round 2 of the 0.5 review: a link in between would read it then).
             #[cfg(pq)]
-            if pinned_layer.is_some() && p.pq.mine.is_none() && !old {
+            if pinned_layer.is_some() && p.pq.mine.is_none() {
                 eprintln!("chat: {peer} has the post-quantum layer and ours is off; not taken");
                 return;
             }
@@ -970,8 +899,8 @@ impl Engine {
                 return;
             }
             let _ = pq;
-            // Seen with a 0.5 link (no layer between us): kept, so an old proof is not taken later.
-            if p.their_v >= 2 && pinned.is_none() {
+            // Seen, with no layer between us.
+            if pinned.is_none() {
                 writes.push(Write::Pin(key.clone(), vec![]));
             }
             self.proven_now(peer, p, now, out, events, later, writes);
@@ -1093,6 +1022,23 @@ mod tests {
     use std::sync::atomic::{AtomicI64, Ordering};
     use std::sync::Arc;
 
+    /// A frame of a link that closed while the frame was on its way leaves no peer behind: the
+    /// next link says hello.
+    #[test]
+    fn a_late_frame_of_a_closed_link_is_dropped() {
+        let sent: Arc<Mutex<Vec<String>>> = Arc::default();
+        let s2 = sent.clone();
+        let e = Engine::new(Identity::generate(), "A", room_conv("r"), Box::new(SqliteStore::memory().unwrap()), move |_, t| s2.lock().unwrap().push(t.to_string()), |_| {});
+        let hellos = || sent.lock().unwrap().iter().filter(|t| t.contains("\"k\":\"hello\"")).count();
+        e.link_open(2);
+        assert_eq!(hellos(), 1);
+        e.link_closed(2);
+        e.on_frame(2, &frame(&Frame::Get { ids: vec![] }));
+        assert_eq!(hellos(), 1, "nobody is there to say hello to");
+        e.link_open(2);
+        assert_eq!(hellos(), 2, "the new link says hello");
+    }
+
     /// Engines on an in-memory network: frames queue up and are delivered by `pump`.
     struct Net {
         queue: Arc<Mutex<VecDeque<(PeerId, PeerId, String)>>>,
@@ -1157,10 +1103,10 @@ mod tests {
     }
 
     /// Two members with the layer: after the handshake the link is sealed both ways and what goes
-    /// on the wire shows no text; a member without it (0.4) still talks, unsealed.
+    /// on the wire shows no text; a member without it (macOS) still talks, unsealed.
     #[cfg(pq)]
     #[test]
-    fn pq_link_sealed_and_old_members_still_talk() {
+    fn pq_link_sealed_and_members_without_it_still_talk() {
         let mut n = Net::new();
         let (a, b, c) = (pq_id(), pq_id(), Identity::generate());
         n.add(1, "A", "r", SqliteStore::memory().unwrap(), a);
@@ -1232,10 +1178,8 @@ mod tests {
     }
 
     /// A member M linked to A and to V passes V's proof on to A (round 1 of the 0.5 review: the
-    /// old proof named only its signer, so A took M for V and gave it A's private chat with V).
-    /// With a 0.5 link the proof names both sides: not taken. And once A has seen V with a 0.5
-    /// link, an old-style proof for V is not taken either (cut down by M). Spoiled
-    /// (STREAMER_DEBUG_CHAT_V1_ALWAYS): the cut-down one is taken.
+    /// proof of 0.4 named only its signer, so A took M for V and gave it A's private chat with V).
+    /// The proof names both sides: not taken, nor is a hello cut down to 0.4's by M.
     #[test]
     fn relayed_proof_not_taken() {
         let mut n = Net::new();
@@ -1243,7 +1187,7 @@ mod tests {
         let mk = m.public();
         n.add(1, "A", "r", SqliteStore::memory().unwrap(), a);
         n.add(2, "V", "r", SqliteStore::memory().unwrap(), v);
-        // A sees V once on a real link (0.5: kept as seen with a newer link).
+        // A sees V once on a real link.
         n.link(1, 2);
         assert_eq!(n.engines[&1].peers().len(), 1);
         n.unlink(1, 2);
@@ -1281,7 +1225,6 @@ mod tests {
         // Both ways (round 2 of the review): M names A's key to V and V's to A, passing each
         // one's hello and proof on whole. Each proof names its own link (both DTLS
         // fingerprints): the one V made for M's link to V does not hold on M's link to A.
-        // Spoiled (STREAMER_DEBUG_NO_LINK_BINDING): M is taken for V.
         n.engines[&1].link_closed(9);
         n.engines[&2].link_closed(9);
         n.queue.lock().unwrap().clear();
@@ -1302,9 +1245,9 @@ mod tests {
     }
 
     /// The first key that proves itself as a name in a room is kept for it: the same name with
-    /// another key later (someone else, or a server in between handing out its own) is not
-    /// trusted (`Event::Peer { trusted: false }`: its media waits for the user), the first one
-    /// again is. Round 6 of the 0.5 review. Spoiled (STREAMER_DEBUG_NAME_KEY_ANY): trusted.
+    /// another key later (someone else, or a server in between handing out its own) is not trusted
+    /// (`Event::Peer { trusted: false }`: its media waits for the user), the first one again is.
+    /// Round 6 of the 0.5 review.
     #[test]
     fn a_name_keeps_its_key() {
         let mut n = Net::new();
@@ -1352,19 +1295,18 @@ mod tests {
         assert_eq!(as_name(&mut n, "B", &id1), Some(true), "the first key still");
     }
 
-    /// A hello that says 0.4 loosens nothing by itself: only a proof that holds, from a key
-    /// trusted for its name, makes the member a 0.4 one (round 8 of the review: a server sent
-    /// such a hello in a known friend's name and never its proof). Spoiled:
-    /// STREAMER_DEBUG_CHAT_OLD_AT_HELLO.
+    /// A hello from before 0.5 gets nothing: no proof of ours, no member, whatever it signs.
     #[test]
-    fn an_old_hello_alone_loosens_nothing() {
+    fn a_hello_from_before_0_5_is_not_taken() {
         let mut n = Net::new();
         n.add(1, "A", "r", SqliteStore::memory().unwrap(), Identity::generate());
         n.engines[&1].link_open(9);
+        n.queue.lock().unwrap().clear();
         let key = Identity::generate().public();
         n.engines[&1].on_frame(9, &frame(&Frame::Hello { key, name: "B".into(), nonce: "00".repeat(16), v: 0, pq: None }));
-        let ev = n.events[&1].lock().unwrap().clone();
-        assert!(!ev.iter().any(|e| matches!(e, Event::Seen { strict: false, .. }) || matches!(e, Event::Peer { old: true, .. })), "loosened at hello: {ev:?}");
+        n.engines[&1].on_frame(9, &frame(&Frame::Proof { sig: "00".into(), v: 0, pq: None }));
+        assert!(n.queue.lock().unwrap().is_empty() && n.engines[&1].peers().is_empty());
+        assert!(matches!(n.events[&1].lock().unwrap()[..], [Event::TooOld { peer: 9 }]), "the links are told");
     }
 
     #[test]
@@ -1491,8 +1433,8 @@ mod tests {
         n.add(2, "B", "r", SqliteStore::memory().unwrap(), b);
         n.links.insert((1, 2));
         // Someone says they are A (A's key) but cannot sign for it.
-        n.engines[&2].on_frame(1, &frame(&Frame::Hello { key: ka, name: "A".into(), nonce: "n".into(), v: 0, pq: None }));
-        n.engines[&2].on_frame(1, &frame(&Frame::Proof { sig: Identity::generate().sign(b"whatever"), v: 0, pq: None }));
+        n.engines[&2].on_frame(1, &frame(&Frame::Hello { key: ka, name: "A".into(), nonce: "n".into(), v: 2, pq: None }));
+        n.engines[&2].on_frame(1, &frame(&Frame::Proof { sig: Identity::generate().sign(b"whatever"), v: 2, pq: None }));
         let now = n.clock.load(Ordering::SeqCst);
         n.engines[&2].on_frame(1, &frame(&Frame::Msg { m: a.write(&room_conv("r"), "A", now, "x", None, vec![]), live: true }));
         assert!(n.engines[&2].peers().is_empty());
@@ -1520,9 +1462,8 @@ mod tests {
 
     /// While a link's thread keeps a message (a store write slowed to 600 ms, as a slow disk's
     /// fsync), the UI's reads (peers, history, chats) wait for nothing; the message is kept and
-    /// told once, then read back. `under_lock`: the old way (STREAMER_DEBUG_CHAT_WRITE_UNDER_LOCK):
-    /// every read waits for the write. Returns the slowest of the reads.
-    fn reads_during_a_slow_write(under_lock: bool) -> Duration {
+    /// told once, then read back. Returns the slowest of the reads.
+    fn reads_during_a_slow_write() -> Duration {
         let mut n = Net::new();
         let (a, b, _) = ids();
         let path = std::env::temp_dir().join(format!("chat-slow-{}.db", random_hex(4)));
@@ -1532,10 +1473,6 @@ mod tests {
         {
             let e = Arc::get_mut(n.engines.get_mut(&2).unwrap()).unwrap();
             e.write_slow = Some(Duration::from_millis(600));
-            if under_lock {
-                e.write_under_lock = true;
-                e.reader = None;
-            }
         }
         let room = room_conv("r");
         n.engines[&1].send(&room, "slow", None).unwrap();
@@ -1576,10 +1513,8 @@ mod tests {
 
     #[test]
     fn reads_do_not_wait_for_a_store_write() {
-        let fixed = reads_during_a_slow_write(false);
-        let old = reads_during_a_slow_write(true);
-        eprintln!("slowest read during a 600 ms write: {} ms (the old way: {} ms)", fixed.as_millis(), old.as_millis());
+        let fixed = reads_during_a_slow_write();
+        eprintln!("slowest read during a 600 ms write: {} ms", fixed.as_millis());
         assert!(fixed < Duration::from_millis(150), "{fixed:?}");
-        assert!(old >= Duration::from_millis(300), "{old:?}");
     }
 }

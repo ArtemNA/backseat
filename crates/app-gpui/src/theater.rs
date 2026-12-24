@@ -66,7 +66,7 @@ impl Shell {
             }
             return;
         }
-        if backseat_core::chats::enabled() && self.snap.direct.is_none() && private {
+        if self.snap.direct.is_none() && private {
             // The private chat's messages go at once (they are not the room's to show over
             // the picture until the room's come).
             self.chat.msgs.clear();
@@ -188,7 +188,7 @@ impl Shell {
         // Under the picture: the message box (what is written shows over the picture for a
         // while) and "Chat history", which leaves theater for the room with its history open.
         // STREAMER_DEBUG_THEATER_NO_BOX: none, as before (the spoiled variant).
-        let chat_room = backseat_core::chats::enabled() && std::env::var_os("STREAMER_DEBUG_THEATER_NO_BOX").is_none();
+        let chat_room = std::env::var_os("STREAMER_DEBUG_THEATER_NO_BOX").is_none();
         let bottom = chat_room.then(|| {
             let unread = backseat_core::chats::chat_unread_rooms().get(&self.snap.room).copied().unwrap_or(0);
             div()

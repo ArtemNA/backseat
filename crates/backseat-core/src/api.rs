@@ -42,7 +42,8 @@ pub struct Request {
 }
 
 impl Request {
-    pub fn path_is(&self, p: &[&str]) -> bool {
+    #[cfg(test)]
+    fn path_is(&self, p: &[&str]) -> bool {
         self.path.len() == p.len() && self.path.iter().zip(p).all(|(a, b)| b.is_empty() || a == b)
     }
     /// A field of the body by name (`"muted"`) or JSON pointer (`"/source/id"`); missing and
