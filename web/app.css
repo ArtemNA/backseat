@@ -48,7 +48,9 @@ a { color: var(--link); }
 a.button { display: block; margin-bottom: 24px; padding: 13px; border-radius: 12px; background: var(--accent); color: #fff; font-weight: 600; text-decoration: none; }
 a.button:hover { background: var(--accent-hover); }
 .code { width: 180px; border-radius: 12px; }
-#page video { width: 100%; margin-bottom: 16px; border-radius: 12px; }
+#page video { display: block; width: 100%; max-height: 55dvh; margin-bottom: 16px; border-radius: 12px; object-fit: cover; }
+#page.camera > :not(#body) { display: none; }
+#page.camera p { margin-bottom: 16px; }
 
 #language { margin-top: 40px; padding: 4px; border: 0; background: var(--main); color: var(--muted); font: 15px system-ui, sans-serif; cursor: pointer; }
 

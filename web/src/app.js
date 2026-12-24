@@ -18,6 +18,7 @@ import { Loudness } from './loudness.js';
 import { StreamLog } from './streamlog.js';
 import { STRINGS, textsFor } from './strings.js';
 import { Flow } from './watch.js';
+import { backSwipe } from './swipe.js';
 import { ownTaps } from './touch.js';
 import { noZoom, seen as inSightOf } from './zoom.js';
 
@@ -1248,6 +1249,23 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   noZoom();
   root.append(news, guard, ...pc ? [pc.rail, pc.side, main] : [list, main, bar, tabs], stage, h('div', { class: 'layer' }, banner, toasts));
   ownTaps(root, stage, { signal });
+  if (!computer) {
+    const sign = h('div', { class: 'swipe', 'aria-hidden': 'true' }, icon('back'));
+    root.append(sign);
+    backSwipe(root, {
+      signal,
+      // The one of what lies on top; the main screens have none, and the whole screen of a stream has its own way out.
+      button: () => full || writing ? null : ([...root.querySelectorAll('dialog[open]')].at(-1) ?? screen).querySelector('.top > button:first-child'),
+      show: (far, enough) => {
+        // Over an open window too.
+        const under = [...root.querySelectorAll('dialog[open]')].at(-1) ?? root;
+        if (sign.parentNode !== under) under.append(sign);
+        sign.classList.toggle('drawn', far !== null);
+        sign.classList.toggle('enough', enough === true);
+        sign.style.setProperty('--far', `${Math.min(far ?? 0, 96)}px`);
+      },
+    });
+  }
   app.setHold(settings.hold);
   let asked = false;
   const update = () => {
@@ -1387,7 +1405,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     if (was && !typing && (writing || aside)) document.activeElement.blur();
     placeStage();
   };
-  for (const type of ['resize', 'scroll']) globalThis.visualViewport?.addEventListener(type, fitScreen);
+  // Not once these screens are gone: the page of the camera scrolls by itself.
+  for (const type of ['resize', 'scroll']) globalThis.visualViewport?.addEventListener(type, fitScreen, { signal });
   if (globalThis.visualViewport) fitScreen();
   // An iPhone that is turned says sizes on the way, and not always the last ones: looked at again.
   upright.addEventListener('change', () => { for (const ms of [100, 400, 1000]) setTimeout(fitScreen, ms); }, { signal });
