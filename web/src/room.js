@@ -3,13 +3,15 @@
 
 const ALIVE_MS = 1000;
 const RETRY_MS = [500, 1000, 2000, 5000, 10000];
+/** A connection that lasted so long was a good one: the next tries are quick again. */
+const GOOD_MS = 30_000;
 
 /**
  * Events (`detail`): `welcome` {id, peers, title, resumed, relay}, `peer` (joined or changed),
  * `relay` {rules, login} (crates/protocol, `relay`), `left` (an id), `signal` {from, kind, payload}, `error` (text), `down` (ms until the next try).
  */
 export class Room extends EventTarget {
-  #url; #join; #pass; #ws; #alive; #retry; #resume = null; #tries = 0; #closed = false;
+  #url; #join; #pass; #ws; #alive; #retry; #resume = null; #tries = 0; #since = null; #closed = false; #away = false;
 
   /** This member's id; null before the first `welcome`. */
   id = null;
@@ -47,6 +49,27 @@ export class Room extends EventTarget {
     this.#ws?.close();
   }
 
+  /** Leaves, as the page is left; `again` when it is come back to. */
+  pause() {
+    if (this.#closed || this.#away) return;
+    this.#away = true;
+    clearTimeout(this.#retry);
+    this.send({ type: 'leave' });
+    this.#resume = null;
+    // Safari says that it is closed only once the page is back: too late for us.
+    const ws = this.#ws;
+    this.#ws = null;
+    ws?.close();
+    this.#lost();
+  }
+
+  /** Back in, as someone new. */
+  again() {
+    if (this.#closed || !this.#away) return;
+    this.#away = false;
+    this.#later();
+  }
+
   #emit(type, detail) {
     this.dispatchEvent(new CustomEvent(type, { detail }));
   }
@@ -59,12 +82,23 @@ export class Room extends EventTarget {
     };
     ws.onmessage = event => this.#take(event.data);
     ws.onclose = () => {
-      clearInterval(this.#alive);
-      if (this.#closed) return;
-      const wait = RETRY_MS[Math.min(this.#tries++, RETRY_MS.length - 1)];
-      this.#emit('down', wait);
-      this.#retry = setTimeout(() => this.#connect(), wait);
+      if (ws !== this.#ws) return;
+      this.#lost();
+      if (!this.#closed && !this.#away) this.#later();
     };
+  }
+
+  #lost() {
+    clearInterval(this.#alive);
+    if (this.#since !== null && Date.now() - this.#since >= GOOD_MS) this.#tries = 0;
+    this.#since = null;
+  }
+
+  #later() {
+    const wait = RETRY_MS[Math.min(this.#tries++, RETRY_MS.length - 1)];
+    this.#emit('down', wait);
+    clearTimeout(this.#retry);
+    this.#retry = setTimeout(() => this.#connect(), wait);
   }
 
   #take(text) {
@@ -74,7 +108,7 @@ export class Room extends EventTarget {
       const resumed = m.id === this.id;
       const gone = [...this.peers.keys()].filter(id => !resumed || !m.peers.some(p => p.id === id));
       this.id = m.id;
-      this.#tries = 0;
+      this.#since = Date.now();
       this.#resume = m.token ? { id: m.id, token: m.token } : null;
       this.peers = new Map(m.peers.filter(p => p.id !== m.id).map(p => [p.id, p]));
       for (const id of gone) this.#emit('left', id);

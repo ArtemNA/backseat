@@ -70,7 +70,7 @@ export function wanted({ quality, mobile }, onMobile) {
  * Shows `app` (a `Backseat`) in `root`. `updates`: the `Update`, or null. `engine`: the loaded pkg/chat_web.js; `settings`: as
  * `DEFAULTS`; `lang`; `signIn()`: leaves the app for the camera.
  */
-export function showApp(root, app, { engine, settings, lang, updates, signIn }) {
+export function showApp(root, app, { engine, settings, lang, updates, signIn, signal }) {
   const text = STRINGS[lang].ui;
   const clock = new Intl.DateTimeFormat(lang, { hour: '2-digit', minute: '2-digit' });
   const day = new Intl.DateTimeFormat(lang, { weekday: 'short', day: 'numeric', month: 'long' });
@@ -106,14 +106,16 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
   const step = ({ screen, place, conv }) => ({ screen, room: place && { server: place.saved.server, room: place.saved.room }, conv });
   const trail = () => history.state?.trail ?? [{ screen: 'home' }];
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-  /** Until the browser is there, `trail` is of where we were: nothing else goes meanwhile. */
-  let going = false;
+  /** The way we are going back to; until the browser is there `trail` is of where we were, and nothing else goes. */
+  let going = null;
   /** The way to what is shown, whatever the browser has gone to meanwhile. */
   let here = trail();
   const goBack = n => {
     if (going) return;
-    going = true;
+    const to = going = trail().slice(0, -n);
     history.go(-n);
+    // The browser had nowhere to go, or went elsewhere: the screen goes all the same.
+    setTimeout(() => { if (going === to) arrive(); }, 1000);
   };
   /** To a screen on the way here: back to it. `over`: in place of all but the list. */
   const go = (to, over = false) => {
@@ -126,14 +128,25 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
     show(to);
   };
   const back = () => trail().length > 1 ? goBack(1) : show({ screen: 'home' });
+  const arrive = () => {
+    history.replaceState({ trail: going }, '');
+    going = null;
+    open();
+  };
+  /** The browser has gone to another of our steps. */
   const restore = () => {
+    if (going) return arrive();
+    // Forward, by a swipe: to what was closed. We stay, and that step is this screen from now on.
+    if (trail().length > here.length) return history.replaceState({ trail: here }, '');
     const over = [...root.querySelectorAll('dialog[open]')].at(-1);
-    if (!going && (over || full)) {
+    if (over || full) {
       // "Back" closes what lies over the screen first, and never the stream.
       history.pushState({ trail: here }, '');
       return over ? over.close() : setFull(false);
     }
-    going = false;
+    open();
+  };
+  const open = () => {
     const { screen, room, conv } = trail().at(-1);
     const place = room && app.places.find(p => p.saved.server === room.server && p.saved.room === room.room);
     show(room && !place ? { screen: 'home' } : { screen, place, conv });
@@ -189,6 +202,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
   /** The stream's sound when it is not the video's: `apart` (`heal`), or an iPhone has to play it quieter. */
   const alone = new Audio();
   let apart = false;
+  /** The phone would not play `alone` outside a tap: tried again in the next one. */
+  let refused = false;
   let streamLog = null, shownFrames = 0, rung = 0, dark = 0, before = { decoded: 0, shown: 0, at: 0 };
   const countFrames = () => video.requestVideoFrameCallback?.(() => { shownFrames++; countFrames(); });
   countFrames();
@@ -196,11 +211,16 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
   let seen = [];
   const playStream = () => {
     const loud = settings.streamLoud / 100, beside = apart || (!loudness.own && loud < 1);
-    video.muted = !streamSound || beside;
+    video.muted = !streamSound || !loud || beside;
     if (loudness.own) video.volume = loud;
-    alone.muted = !streamSound;
+    alone.muted = !streamSound || !loud;
     loudness.set(alone, beside ? seen.filter(t => t.kind === 'audio') : [], loud);
-    if (alone.srcObject) alone.play().catch(() => {});
+    if (alone.srcObject) {
+      alone.play().then(() => { refused = false; }, error => {
+        streamLog?.say(`sound: ${error.name}`);
+        refused = error.name === 'NotAllowedError';
+      });
+    }
     video.play().then(() => streamLog?.say('play: done'), error => {
       streamLog?.say(`play: ${error.name}${video.muted ? ', muted' : ''}`);
       if (error.name !== 'NotAllowedError' || video.muted) return;
@@ -220,7 +240,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
       voices.set(id, { track, sound: new Audio() });
     }
     for (const { track, sound } of voices.values()) {
-      sound.muted = !app.sound;
+      sound.muted = !app.sound || !settings.voiceLoud;
       loudness.set(sound, [track], settings.voiceLoud / 100);
     }
   };
@@ -264,7 +284,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
     const report = await place.links.stats(watch.streamer);
     if (!report || !streamLog || app.watching?.watch !== watch) return;
     const stats = [...report.values()];
-    streamLog.look({ stats, sdp: place.links.descriptions(watch.streamer), video, track: seen.find(t => t.kind === 'video'), sound: seen.find(t => t.kind === 'audio'), presented: shownFrames });
+    streamLog.look({ heard: [`stream ${loudness.said(alone)}`, ...[...voices.values()].map(v => `voice ${loudness.said(v.sound)}`)], stats, sdp: place.links.descriptions(watch.streamer), video, track: seen.find(t => t.kind === 'video'), sound: seen.find(t => t.kind === 'audio'), presented: shownFrames });
     heal(stats.find(s => s.type === 'inbound-rtp' && s.kind === 'video')?.framesDecoded ?? 0);
   }, 1000);
 
@@ -289,6 +309,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
   const joinVoice = place => takeOver(() => enterVoice(place));
   const enterVoice = async place => {
     if (joining) return;
+    if (settings.voiceLoud < 100) loudness.ready();
     joining = true;
     try { app.joinVoice(place, await microphone()); } catch (error) {
       console.warn('voice:', error);
@@ -299,6 +320,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
   const startWatching = (place, streamer) => {
     streamSound = controls = true;
     streamLog = new StreamLog();
+    if (settings.streamLoud < 100) loudness.ready(alone);
     [rung, dark, before] = [0, 0, { decoded: 0, shown: shownFrames, at: 0 }];
     app.watch(place, streamer, wanted(settings, navigator.connection?.type === 'cellular'));
     corner = null;
@@ -851,7 +873,10 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
     level('vol', text.stream, 'streamLoud', () => app.watching !== null, { is: () => !streamSound, set: off => { streamSound = !off; playStream(); update(); } }, [text.streamSoundOff, text.streamSoundOn]),
     level('head', text.voice, 'voiceLoud', () => app.speaking !== null, { is: () => !app.sound, set: off => app.setSound(!off) }, [text.turnSoundOff, text.turnSoundOn]),
   ];
-  const openSound = () => openSheet(text.volume, null, ...levels(), h('p', { class: 'sub' }, text.volumeHint));
+  const openSound = () => {
+    loudness.ready(alone);
+    openSheet(text.volume, null, ...levels(), h('p', { class: 'sub' }, text.volumeHint));
+  };
 
   const setHold = hold => {
     setSettings({ hold });
@@ -865,6 +890,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
   };
 
   const openVoice = () => {
+    loudness.ready(alone);
     const place = app.speaking;
     const close = act => () => { box.close(); act(); };
     // Who talks changes all the time: only the words then, or a tap on the button beside is lost.
@@ -1038,7 +1064,6 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
       group(text.look, choose(text.theme, text.themes, settings.theme, theme => { document.documentElement.dataset.theme = theme; setSettings({ theme }); }),
         choose(STRINGS[lang].language, Object.fromEntries(Object.entries(STRINGS).map(([code, { name }]) => [code, name])), lang, async language => { await kept.set({ language }); location.reload(); }),
         fetched > 0 && act(text.kept, size(fetched), () => ask(text.forget(size(fetched)), () => files.forget().catch(() => toast(text.notKept))))),
-      h('a', { class: 'quiet', href: 'check.html' }, STRINGS[lang].check),
       h('p', { class: 'quiet' }, text.build(VERSION, BUILD)),
     ]);
     const node = h('section', { class: 'room' }, h('header', { class: 'home' }, h('h1', { class: 'brand' }, text.settings)), all);
@@ -1127,12 +1152,27 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
     await kept.set({ open: null });
     goTag(tag);
   };
-  document.addEventListener('visibilitychange', front);
-  navigator.serviceWorker?.addEventListener('message', front);
-  addEventListener('popstate', restore);
+  document.addEventListener('visibilitychange', front, { signal });
+  document.addEventListener('click', () => {
+    loudness.wake();
+    if (refused && app.watching) playStream();
+  }, { capture: true, signal });
+  navigator.serviceWorker?.addEventListener('message', front, { signal });
+  addEventListener('popstate', restore, { signal });
   // The others see at once that this page is over, not when the server misses it.
-  addEventListener('pagehide', () => app.quit());
-  addEventListener('pageshow', e => { if (e.persisted) location.reload(); });
+  let left = false;
+  addEventListener('pagehide', () => { left = true; app.quit(); }, { signal });
+  // The browser kept the page as it was and shows it again. Not a reload: with another document
+  // beside it in the history an iPhone went round and round.
+  const comeBack = ({ type }) => {
+    // Safari's page is still "hidden" as it says that it shows it.
+    if (!left || (document.hidden && type !== 'pageshow')) return;
+    left = false;
+    app.again();
+    if (!same(trail(), here)) restore();
+    update();
+  };
+  for (const [target, type] of [[globalThis, 'pageshow'], [document, 'visibilitychange'], [globalThis, 'focus']]) target.addEventListener(type, comeBack, { signal });
   // The keyboard takes its part of the page (an iPhone tells it only so).
   let tallest = 0, widest = 0;
   const fitScreen = () => {
@@ -1158,6 +1198,6 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn }) 
     if (mine) app.setPush(mine);
     update();
   }).catch(() => {});
-  restore();
+  open();
   front();
 }

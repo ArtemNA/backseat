@@ -4,6 +4,7 @@ import { pickLanguage, way } from './install.js';
 import * as kept from './kept.js';
 import { scan } from './qr.js';
 import { keepProfile, readCode, signIn } from './signin.js';
+import { startWait } from './starts.js';
 import { STRINGS } from './strings.js';
 import { Update } from './update.js';
 
@@ -105,12 +106,17 @@ async function showApp(said) {
     quiet(text.signInHow),
     button(text.fromFile, takeFile, { className: 'link' }),
     ...profile ? [button(text.cancel, () => location.reload(), { className: 'link' })] : [],
-    element('a', text.check, { href: 'check.html' }),
   );
 }
 
 async function openRooms() {
   let engine, app;
+  const wait = startWait();
+  if (wait) {
+    console.warn(`rooms: started too often, waiting ${wait} ms`);
+    show(quiet(text.waits));
+    await new Promise(done => setTimeout(done, wait));
+  }
   try {
     engine = await loadEngine();
     app = await Backseat.start(engine);
@@ -123,7 +129,9 @@ async function openRooms() {
   document.body.append(root);
   // Not asked again: the browser may drop what is kept of a page it takes for a passing one.
   navigator.storage?.persist?.().catch(() => {});
-  showRooms(root, app, { engine, settings, lang, updates: update, signIn: async () => {
+  const shown = new AbortController();
+  showRooms(root, app, { signal: shown.signal, engine, settings, lang, updates: update, signIn: async () => {
+    shown.abort();
     await app.stop();
     root.remove();
     document.body.classList.remove('in');
@@ -151,6 +159,8 @@ async function showCamera() {
   const stop = new AbortController();
   const [video, says] = [document.createElement('video'), quiet(text.signInHow)];
   show(video, says, button(text.cancel, () => stop.abort()));
+  // The phone's own "back" is "cancel" here.
+  addEventListener('popstate', () => stop.abort(), { once: true });
   let why = 'camera';
   try {
     const engine = await loadEngine();

@@ -1,6 +1,8 @@
 // A new build of the app while this one runs. The worker (sw.js) downloads it whole and waits;
 // here is when it takes over, which is a reload of the page.
 
+import { mayReload } from './starts.js';
+
 const CHECK_MS = 30 * 60_000;
 /** Checks on coming back to the app are not closer than this. */
 const AGAIN_MS = 60_000;
@@ -17,16 +19,16 @@ export class Update extends EventTarget {
   ready = false;
   /** Why it is not now: 'voice', 'watching', 'file', 'text' or another word; null when it can. */
   busy = () => null;
-  #workers; #locks; #reload; #page; #now;
+  #workers; #locks; #reload; #page; #now; #may;
   #registration = null;
   #lock = LOCK + crypto.randomUUID();
   #release = null;
   #checked; #started; #hiddenAt = null;
   #had; #over = false; #asked = false;
 
-  constructor({ workers = navigator.serviceWorker, locks = navigator.locks, reload = () => location.reload(), page = document, now = () => Date.now() } = {}) {
+  constructor({ workers = navigator.serviceWorker, locks = navigator.locks, reload = () => location.reload(), page = document, now = () => Date.now(), may = mayReload } = {}) {
     super();
-    [this.#workers, this.#locks, this.#reload, this.#page, this.#now] = [workers, locks, reload, page, now];
+    [this.#workers, this.#locks, this.#reload, this.#page, this.#now, this.#may] = [workers, locks, reload, page, now, may];
     this.#started = this.#checked = now();
     this.#had = Boolean(workers.controller);
   }
@@ -114,6 +116,8 @@ export class Update extends EventTarget {
   }
 
   #go() {
+    // By itself no more than once a minute; then it is only offered.
+    if (!this.#asked && !this.#may()) return this.#say();
     this.#release?.();
     this.#reload();
   }

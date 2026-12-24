@@ -23,6 +23,7 @@ What is here:
 - `src/room.js`: a place in a room on the signaling server, taken back after a break.
 - `src/links.js`: the one connection with each member, as `crates/media` makes it.
 - `src/loudness.js`: voice and the stream each as loud as set, on an iPhone too.
+- `src/starts.js`: how often the page may start and reload by itself.
 - `src/zoom.js`: no zoom, as in an app.
 - `src/idle.js`: who stepped away, and whether this person did.
 - `src/relay.js`: the server's relay (TURN) and who goes over it, by the rules of `crates/media/src/chat/relay.rs`.
