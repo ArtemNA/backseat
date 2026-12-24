@@ -5,6 +5,8 @@ const LOOK_MS = 2000;
 /** How many looks in a row with packets and no picture mean that there will be none. */
 const DARK_LOOKS = 3;
 const DARK_PACKETS = 50;
+/** How many looks in a row with no picture on an open link before the stream is asked for anew: twice as many each time, for a streamer slow to start. */
+const QUIET_LOOKS = 3;
 
 /** What of `all` (an RTCStatsReport's values) is about the picture. */
 export function picture(all) {
@@ -57,7 +59,7 @@ export function notShown(codec, formats) {
  * be kept for the next links), `end` (the streamer stopped or left).
  */
 export class Watch extends EventTarget {
-  #room; #links; #quality; #asked; #timer; #stop = new AbortController(); #last = null; #dark = 0;
+  #room; #links; #quality; #asked; #timer; #stop = new AbortController(); #last = null; #dark = 0; #quiet = 0; #patience = QUIET_LOOKS;
 
   /** The stream's height and frames a second, as shown now; null before the first picture. */
   now = null;
@@ -106,7 +108,7 @@ export class Watch extends EventTarget {
 
   #ask() {
     this.#last = null;
-    this.#dark = 0;
+    this.#dark = this.#quiet = 0;
     this.#asked = this.#quality();
     this.#room.send({ type: 'unsubscribe', streamer: this.streamer });
     this.#subscribe();
@@ -123,9 +125,9 @@ export class Watch extends EventTarget {
     const [last, seen] = [this.#last, { ...picture([...stats.values()]), at: Date.now() }];
     this.#last = seen;
     // Out of sight a phone may decode nothing: that says nothing of the format.
-    if (globalThis.document?.hidden) this.#dark = 0;
+    if (globalThis.document?.hidden) this.#dark = this.#quiet = 0;
     else if (seen.frames) {
-      this.#dark = 0;
+      this.#dark = this.#quiet = 0;
       if (last) this.now = { height: seen.height, fps: Math.max(0, Math.round((seen.frames - last.frames) * 1000 / (seen.at - last.at))) };
     } else if (seen.packets > DARK_PACKETS && ++this.#dark >= DARK_LOOKS) {
       const names = notShown(seen.codec, this.#links.formats(this.streamer));
@@ -135,6 +137,10 @@ export class Watch extends EventTarget {
         // The link is made anew without them; its `open` asks again.
         this.#links.refuse(this.streamer, names);
       }
+    } else if (this.#links.up(this.streamer) && ++this.#quiet >= this.#patience) {
+      // The request, or the one whole picture it starts with, was lost: nothing else brings it.
+      this.#patience *= 2;
+      this.#ask();
     }
     this.dispatchEvent(new Event('look'));
   }
