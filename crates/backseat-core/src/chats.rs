@@ -102,12 +102,24 @@ pub(crate) fn dir() -> Option<std::path::PathBuf> {
 }
 
 fn identity() -> Option<&'static Identity> {
-    static ID: OnceLock<Option<Identity>> = OnceLock::new();
-    ID.get_or_init(|| {
+    static ID: OnceLock<Identity> = OnceLock::new();
+    static TURN: Mutex<()> = Mutex::new(());
+    once_made(&ID, &TURN, || {
         let p = dir()?.join("chat.key");
         Identity::load_or_create(&p).inspect_err(|e| eprintln!("chat: no key: {e}")).ok()
     })
-    .as_ref()
+}
+
+/// What `cell` keeps, made by `make` (one at a time) until it is there: a failure is not kept.
+/// A key file locked for a moment at the start left the whole run without chat and voice.
+fn once_made<T>(cell: &'static OnceLock<T>, turn: &Mutex<()>, make: impl FnOnce() -> Option<T>) -> Option<&'static T> {
+    if cell.get().is_none() {
+        let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
+        if cell.get().is_none() {
+            let _ = cell.set(make()?);
+        }
+    }
+    cell.get()
 }
 
 /// This install's chat key (hex), if there is one.
@@ -115,17 +127,41 @@ pub fn my_key() -> Option<String> {
     identity().map(|i| i.public())
 }
 
-/// Starts the chat of a room session (its links and an engine on them), as `name`.
+/// Starts the chat of a room session (its links and an engine on them), as `name`. Without its
+/// files (another program holds them) it is tried again for as long as the room is there: no
+/// chat means no voice and no streams either.
 pub fn attach(s: &Arc<Session>, name: &str) {
-    let (Some(id), Some(dir)) = (identity(), dir()) else { return };
+    if start(s, name) || dir().is_none() {
+        return;
+    }
+    eprintln!("chat: its files cannot be had now; trying again");
+    let (s, name) = (Arc::downgrade(s), name.to_string());
+    std::thread::spawn(move || {
+        for n in 1u64.. {
+            std::thread::sleep(std::time::Duration::from_millis((250 * n).min(5000)));
+            let Some(s) = s.upgrade() else { return };
+            if s.left() {
+                return;
+            }
+            if start(&s, &name) {
+                eprintln!("chat: started at try {}", n + 1);
+                return;
+            }
+        }
+    });
+}
+
+/// False: the key or the store cannot be had now.
+fn start(s: &Arc<Session>, name: &str) -> bool {
+    let (Some(id), Some(dir)) = (identity(), dir()) else { return false };
     let store = match chat::SqliteStore::open(&dir.join("chat.db")) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("chat: cannot open the store: {e}");
-            return;
+            return false;
         }
     };
-    let Some(links) = s.start_chat(media::config::IceConfig::default()) else { return };
+    let Some(links) = s.start_chat(media::config::IceConfig::default()) else { return true };
     let room = s.room.clone();
     // A direct connection has no room: its chat is the private one with the other person
     // (kept by both keys, so it is there again with the same person next time). Its own
@@ -254,6 +290,7 @@ pub fn attach(s: &Arc<Session>, name: &str) {
     drop(old);
     start_ticker();
     GEN.fetch_add(1, Ordering::SeqCst);
+    true
 }
 
 /// A room's links as what carries file pieces.
@@ -988,6 +1025,21 @@ pub fn chat_force(room: &str, file_id: &str) {
 
 pub fn chat_upload_limited(room: &str, file_id: &str) -> bool {
     engine(room).is_some_and(|(e, _)| e.upload_limited(file_id))
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use std::sync::{Mutex, OnceLock};
+
+    /// A key that could not be read is asked for again; one read is kept.
+    #[test]
+    fn a_failed_read_is_not_kept() {
+        static KEY: OnceLock<u32> = OnceLock::new();
+        let turn = Mutex::new(());
+        assert_eq!(super::once_made(&KEY, &turn, || None), None);
+        assert_eq!(super::once_made(&KEY, &turn, || Some(1)), Some(&1));
+        assert_eq!(super::once_made(&KEY, &turn, || Some(2)), Some(&1));
+    }
 }
 
 #[cfg(test)]

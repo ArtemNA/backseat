@@ -26,6 +26,7 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 - A direct connection that failed to start no longer blocks the next one.
 - A chat key file that cannot be read is never replaced by a new one; a damaged one is kept beside it.
 - On a new installation with several rooms, one of them could be left without chat until a restart.
+- When another program (an antivirus, say) held the chat's files as the app started, the room had no chat, voice or streams until a restart. Now it starts them once the files are free.
 
 ## 0.5.4
 

@@ -230,6 +230,17 @@ pub enum Age {
     Silent,
 }
 
+/// Why a link is made anew (`ChatLinks::failed`).
+#[derive(Clone, Copy, PartialEq)]
+enum Why {
+    /// It did not open in its time (kept if it opens after all).
+    NotOpen,
+    /// It was open and broke.
+    Broke,
+    /// Someone is in between: made anew though it is open, with the waits of one that failed.
+    InBetween,
+}
+
 /// A member that uses 0.3's messages and has not told its version by then runs 0.3.
 const OLD_CHAT_AFTER: Duration = Duration::from_secs(5);
 /// A member that told nothing by then is `Age::Silent`.
@@ -354,7 +365,7 @@ impl ChatLinks {
             });
             if let Some((w, open)) = found {
                 eprintln!("chat: {id} started punching; joining in{}", if open { " (our link on a hole went quiet too)" } else { "" });
-                c.failed(id, w, open);
+                c.failed(id, w, if open { Why::Broke } else { Why::NotOpen });
             }
         });
         let weak = Arc::downgrade(&c);
@@ -460,7 +471,7 @@ impl ChatLinks {
             // As a failed try (longer waits each time), not as a link that was up (at once):
             // someone in between who stays would have it made anew again and again (round 5).
             eprintln!("chat: someone is in between on the link with {id}; it is made anew");
-            self.failed(id, w, false);
+            self.failed(id, w, Why::InBetween);
         }
     }
 
@@ -555,7 +566,8 @@ impl ChatLinks {
         // Not on this thread: it may be the link's own, which closing it waits for.
         let me = self.me_weak.get().cloned().unwrap_or_default();
         std::thread::spawn(move || {
-            if let Some(c) = me.upgrade() {
+            // Still old: come back updated under the same id meanwhile, its link is a new one.
+            if let Some(c) = me.upgrade().filter(|c| c.is_old(id)) {
                 c.remove(id);
             }
         });
@@ -725,7 +737,7 @@ impl ChatLinks {
         }
         for (id, w) in stuck {
             eprintln!("chat: media to {id} went in but nothing left for {} s (the data channels go on); the link is made anew", STUCK_AFTER.as_secs());
-            self.failed(id, w, true);
+            self.failed(id, w, Why::Broke);
         }
         // A link that opened starts the count of failed tries over (it was reset only when a
         // link broke after being up: one that came back later waited up to 5 minutes, review
@@ -744,7 +756,7 @@ impl ChatLinks {
         }
         for (id, w) in dead {
             eprintln!("chat: nothing heard from {id} for {} s; the link is broken", DEAD_AFTER.as_secs());
-            self.failed(id, w, true);
+            self.failed(id, w, Why::Broke);
         }
     }
 
@@ -775,7 +787,7 @@ impl ChatLinks {
                             // it cut off the punch the other side had started, 2026-12-23).
                             let l = self.links.lock().unwrap().get(&from).map(|l| (l.webrtc.clone(), l.was_open.load(Ordering::SeqCst)));
                             match l {
-                                Some((w, was_up)) if self.hole_only(from) => self.failed(from, w, was_up),
+                                Some((w, was_up)) if self.hole_only(from) => self.failed(from, w, if was_up { Why::Broke } else { Why::NotOpen }),
                                 _ => self.reconnect(from),
                             }
                         }
@@ -959,7 +971,7 @@ impl ChatLinks {
             let good = move |a: String, b: String| *keep.lock().unwrap() = Some(if a <= b { format!("{a}|{b}") } else { format!("{b}|{a}") });
             crate::ice::check_dtls(&webrtc, format!("link {id}"), good, move || {
                 if let (Some(c), Some(w)) = (me.upgrade(), this.upgrade()) {
-                    c.failed(id, w, true);
+                    c.failed(id, w, Why::Broke);
                 }
             });
         }
@@ -1033,7 +1045,7 @@ impl ChatLinks {
                 std::thread::sleep(wait);
                 if let (false, Some(c), Some(w)) = (was_open.load(Ordering::SeqCst), me.upgrade(), this.upgrade()) {
                     eprintln!("chat: the link with {id} did not open in {} s", wait.as_secs());
-                    c.failed(id, w, false);
+                    c.failed(id, w, Why::NotOpen);
                 }
             });
         }
@@ -1154,10 +1166,11 @@ impl ChatLinks {
         true
     }
 
-    /// The link `w` with `id` failed: never came up (`was_up` false: a hole is punched first
+    /// The link `w` with `id` failed: never came up (`Why::NotOpen`: a hole is punched first
     /// when the NATs need it) or broke. The offering side makes it anew; the other asks it
     /// to ("again"). Once per link; nothing for a link replaced meanwhile.
-    fn failed(&self, id: PeerId, w: gst::Element, was_up: bool) {
+    fn failed(&self, id: PeerId, w: gst::Element, why: Why) {
+        let (was_up, never_open) = (why == Why::Broke, why == Why::NotOpen);
         let Some(me) = self.me_weak.get().cloned() else { return };
         std::thread::spawn(move || {
             let Some(c) = me.upgrade() else { return };
@@ -1169,7 +1182,6 @@ impl ChatLinks {
             // A link not open in its time that opened while this waited or punched is kept, and a
             // later break of it handled anew: it was torn down here, or, with `handled` left
             // set, never found broken again.
-            let never_open = !was_open.load(Ordering::SeqCst);
             let opened = {
                 let handled = handled.clone();
                 move || {
@@ -1180,6 +1192,10 @@ impl ChatLinks {
                     o
                 }
             };
+            // Opened between the look that found it closed and this one.
+            if opened() {
+                return;
+            }
             let current = |c: &ChatLinks| c.links.lock().unwrap().get(&id).is_some_and(|l| l.webrtc == w) && !opened();
             // A link that never opened: waits longer each time in a row.
             let tries = {
@@ -1712,13 +1728,19 @@ mod tests {
         let (w, handled, was_open) = c.links.lock().unwrap().get(&4).map(|l| (l.webrtc.clone(), l.handled.clone(), l.was_open.clone())).expect("a link");
         // The second in a row: the next try is 15 s away.
         c.tries.lock().unwrap().insert(4, 1);
-        c.failed(4, w.clone(), false);
+        c.failed(4, w.clone(), Why::NotOpen);
         std::thread::sleep(Duration::from_millis(300));
         assert!(handled.load(Ordering::SeqCst));
         was_open.store(true, Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(1200));
         assert!(!handled.load(Ordering::SeqCst), "a later break is handled anew");
         assert!(c.links.lock().unwrap().get(&4).is_some_and(|l| l.webrtc == w), "the same link");
+        // Open already when the failure is looked at (the timer saw it closed just before).
+        c.tries.lock().unwrap().clear();
+        c.failed(4, w.clone(), Why::NotOpen);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!handled.load(Ordering::SeqCst));
+        assert!(c.links.lock().unwrap().get(&4).is_some_and(|l| l.webrtc == w), "still the same link");
         c.stop();
     }
 

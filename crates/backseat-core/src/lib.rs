@@ -2164,6 +2164,7 @@ fn watch_events(app: &Arc<App>, s: &Arc<Session>, events: std::sync::mpsc::Recei
                     // This room and its place, together under the open room's lock and only if
                     // it is still the open one: another opened meanwhile (a kept one opens at
                     // once) is not taken, nor its place (it was rejoined as a second copy).
+                    let mut gen = 0;
                     let (s, k) = {
                         let mut open = a.session.lock().unwrap();
                         if open.as_ref().is_some_and(|o| mine.upgrade().is_some_and(|m| Arc::ptr_eq(o, &m))) {
@@ -2178,6 +2179,9 @@ fn watch_events(app: &Arc<App>, s: &Arc<Session>, events: std::sync::mpsc::Recei
                                 if let Some(k) = &k {
                                     a.rejoining.store(true, std::sync::atomic::Ordering::SeqCst);
                                     *a.rejoin_key.lock().unwrap() = Some(k.clone());
+                                    // From here on, not after the slow teardown: an older rejoin
+                                    // whose stop was just cleared went on into its room.
+                                    gen = a.rejoin_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                                 }
                             }
                             (s, k)
@@ -2224,7 +2228,7 @@ fn watch_events(app: &Arc<App>, s: &Arc<Session>, events: std::sync::mpsc::Recei
                     }
                     if let Some(k) = k {
                         if again && ours {
-                            rejoin(&a, k);
+                            rejoin(&a, k, gen);
                         }
                     }
                     break;
@@ -2246,14 +2250,18 @@ fn keep_again(app: &Arc<App>, key: &str) {
 /// Joins the room of `key` (`resume_key`) again after the server lost our place: every 2 s
 /// for a minute, then every 5 s for as long as what we did there may come back
 /// (`come_back::OUTAGE`), unless another room is opened meanwhile. Gives up with "lost".
-fn rejoin(app: &Arc<App>, key: String) {
+/// `gen`: its number (`App::rejoin_gen`), taken with the lost room, as `rejoining` and
+/// `rejoin_key` were set.
+fn rejoin(app: &Arc<App>, key: String, gen: u64) {
     let mut parts = key.splitn(3, '|');
     let (Some(server), Some(room), Some(name)) = (parts.next(), parts.next(), parts.next()) else { return };
     let (server, room, name) = (server.to_string(), room.to_string(), name.to_string());
     let a = app.clone();
-    a.rejoining.store(true, std::sync::atomic::Ordering::SeqCst);
-    *a.rejoin_key.lock().unwrap() = Some(key.clone());
-    let gen = a.rejoin_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    // Set again (an older one that just ended cleared them), unless a newer one has them.
+    if a.rejoin_gen.load(std::sync::atomic::Ordering::SeqCst) == gen {
+        a.rejoining.store(true, std::sync::atomic::Ordering::SeqCst);
+        *a.rejoin_key.lock().unwrap() = Some(key.clone());
+    }
     std::thread::spawn(move || {
         struct Clear(Arc<App>, u64);
         impl Drop for Clear {

@@ -203,6 +203,8 @@ pub struct Session {
     voice_join: Mutex<()>,
     /// Punches holes to members whose direct connection failed (`crate::chat`).
     pub puncher: Arc<crate::punch::Puncher>,
+    /// This session is over (`leave`, `close_keeping_place`): no links are started any more.
+    left: AtomicBool,
     /// Ourselves, for work started where only `&self` is at hand.
     me: std::sync::OnceLock<std::sync::Weak<Session>>,
     /// The chat links with the other members, once started (`start_chat`).
@@ -263,6 +265,7 @@ impl Session {
         let s = Arc::new(Self {
             host_ops,
             puncher,
+            left: AtomicBool::new(false),
             id: client.id,
             room: room.into(),
             title: client.title.clone(),
@@ -377,10 +380,16 @@ impl Session {
 
     /// Closes the room's connection with no Leave (see `ServerClient::close_keeping_place`).
     pub fn close_keeping_place(&self) {
+        self.left.store(true, Ordering::SeqCst);
         if let Some(c) = self.chat() {
             c.stop();
         }
         self.client.close_keeping_place();
+    }
+
+    /// Whether this session is over.
+    pub fn left(&self) -> bool {
+        self.left.load(Ordering::SeqCst)
     }
 
     /// Watching, streaming or in voice here.
@@ -681,6 +690,7 @@ impl Session {
 
     /// Leaves the room: ends watches and our stream.
     pub fn leave(&self) {
+        self.left.store(true, Ordering::SeqCst);
         let ids: Vec<PeerId> = self.state.lock().unwrap().watches.keys().copied().collect();
         for id in ids {
             self.end_watch(id, "left the room", true);
@@ -731,6 +741,16 @@ impl Session {
             });
             for id in self.peers().iter().map(|p| p.id) {
                 chat.hello(id);
+            }
+            // Voice joined before the links (they started late: the chat's files were locked).
+            if let Some(v) = self.voice() {
+                for id in self.voice_members() {
+                    self.voice_connect(&v, id);
+                }
+            }
+            // Left while they were made: `leave` found none to stop.
+            if self.left() {
+                chat.stop();
             }
         }
         Some(chat.clone())

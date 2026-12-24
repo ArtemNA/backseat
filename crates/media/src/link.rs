@@ -428,9 +428,11 @@ impl Peer {
         };
         if r.is_ok() {
             let now = ms();
-            if now.saturating_sub(self.pushed.swap(now, Ordering::Relaxed)) >= 1000 {
+            // The start first: `stuck` between the two would see media going in since long ago.
+            if now.saturating_sub(self.pushed.load(Ordering::Acquire)) >= 1000 {
                 self.pushing_since.store(now, Ordering::Relaxed);
             }
+            self.pushed.store(now, Ordering::Release);
         }
         // The first packet of each route, and each failure while it goes on, said once.
         if !self.sent[i].swap(true, Ordering::Relaxed) || (r.is_err() && !self.failed[i].swap(true, Ordering::Relaxed)) {
@@ -548,7 +550,7 @@ impl Peer {
             return false;
         }
         let now = ms();
-        let pushed = self.pushed.load(Ordering::Relaxed);
+        let pushed = self.pushed.load(Ordering::Acquire);
         let Some(out) = self.rtp_out.lock().unwrap().as_ref().map(|o| o.load(Ordering::Relaxed)) else { return false };
         // As long as media has gone in: at a start after a pause the last one out is old while
         // the first packet is still on its way, and a good link was made anew.
