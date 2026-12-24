@@ -296,33 +296,82 @@ pub(crate) fn leave() {
     all.into_values().filter_map(|m| m.session).for_each(|s| s.leave());
 }
 
+/// What a member signed to say who they are (`chat::Engine::sign_member`), and the name shown for it.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct Signed {
+    pub id: u64,
+    pub name: String,
+    pub sig: String,
+}
+
 /// Who has proven their key in a room, by the member's id: (name, key). A link that broke says
 /// nothing of the key any more, while the server keeps a lost member's place for 20 s (a phone
 /// whose app was closed): it is the same person until they have left, or go by another name.
 #[derive(Default)]
-struct Known(HashMap<u64, (String, String)>);
+struct Known {
+    proven: HashMap<u64, (String, String)>,
+    /// Those checked of the ones who only signed, and whose key it is, when it is a known one.
+    signed: HashMap<u64, (Signed, Option<String>)>,
+    /// The keys proven when the signatures were last looked at: with a new one, those that were
+    /// of nobody known are checked again.
+    with: std::collections::BTreeSet<String>,
+}
 
 impl Known {
-    /// The members now and who of them is proven now; gives everyone's key known.
-    fn now(&mut self, members: &[(u64, String)], proven: HashMap<u64, String>) -> HashMap<u64, String> {
-        self.0.retain(|id, (name, _)| members.iter().any(|(i, n)| i == id && n == name));
+    /// The members now, who of them is proven now and what they signed; gives what is to be
+    /// checked (`checked`).
+    fn look(&mut self, members: &[(u64, String)], proven: HashMap<u64, String>, sigs: &HashMap<u64, String>) -> Vec<Signed> {
+        let here = |id: &u64, name: &String| members.iter().any(|(i, n)| i == id && n == name);
+        self.proven.retain(|id, (name, _)| here(id, name));
         for (id, key) in proven {
             if let Some((_, name)) = members.iter().find(|(i, _)| *i == id) {
-                self.0.insert(id, (name.clone(), key));
+                self.proven.insert(id, (name.clone(), key));
             }
         }
-        self.0.iter().map(|(id, (_, key))| (*id, key.clone())).collect()
+        let with = self.proven.values().map(|(_, key)| key.clone()).collect();
+        let new_key = self.with != with;
+        self.with = with;
+        self.signed.retain(|id, (s, key)| here(id, &s.name) && sigs.get(id) == Some(&s.sig) && (key.is_some() || !new_key));
+        members
+            .iter()
+            .filter(|(id, _)| !self.proven.contains_key(id) && !self.signed.contains_key(id))
+            .filter_map(|(id, name)| Some(Signed { id: *id, name: name.clone(), sig: sigs.get(id)?.clone() }))
+            .collect()
+    }
+
+    fn checked(&mut self, of: Vec<(Signed, Option<String>)>) {
+        self.signed.extend(of.into_iter().map(|(s, key)| (s.id, (s, key))));
+    }
+
+    /// Everyone's key known: what a link proved goes before what was signed.
+    fn keys(&self) -> HashMap<u64, String> {
+        let signed = self.signed.iter().filter_map(|(id, (_, key))| Some((*id, key.clone()?)));
+        signed.chain(self.proven.iter().map(|(id, (_, key))| (*id, key.clone()))).collect()
     }
 }
 
 /// By room.
 static KNOWN: Mutex<std::collections::BTreeMap<String, Known>> = Mutex::new(std::collections::BTreeMap::new());
 
-/// The key of each member of the session's room who has proven it.
+/// The key of each member of the session's room who has proven it, or signed with one we know:
+/// for what is shown only, it lets nobody in.
 pub(crate) fn keys(s: &Session) -> HashMap<u64, String> {
     let members: Vec<_> = s.peers().into_iter().map(|p| (p.id, p.name)).collect();
     let proven = chats::keys_in(&s.room);
-    KNOWN.lock().unwrap().entry(s.room.clone()).or_default().now(&members, proven)
+    let mut sigs = s.signed_peers();
+    chats::held_in(&s.room).iter().for_each(|id| drop(sigs.remove(id)));
+    let said = KNOWN.lock().unwrap().entry(s.room.clone()).or_default().look(&members, proven, &sigs);
+    // The engine is asked outside the lock.
+    let checked = if said.is_empty() { None } else { chats::signed_in(&s.room, s.id, said) };
+    let mut all = KNOWN.lock().unwrap();
+    let known = all.entry(s.room.clone()).or_default();
+    known.checked(checked.unwrap_or_default());
+    known.keys()
+}
+
+/// The key of a member of `room` who is not another device of ours (`keys`).
+pub fn person(room: &str, id: u64) -> Option<String> {
+    KNOWN.lock().unwrap().get(room)?.keys().remove(&id).filter(|k| chats::my_key().as_ref() != Some(k))
 }
 
 /// Keeps `keys` of every room we are in, the ones in the background too.
@@ -401,19 +450,57 @@ mod tests {
         assert_eq!(rooms_in(&keys, "ws://a/ws"), ["ONE", "TWO"]);
     }
 
+    fn of(m: &[(u64, &str)]) -> Vec<(u64, String)> {
+        m.iter().map(|(i, n)| (*i, n.to_string())).collect()
+    }
+
+    fn key(i: u64, k: &str) -> HashMap<u64, String> {
+        HashMap::from([(i, k.to_string())])
+    }
+
     #[test]
     fn a_key_is_known_until_the_member_leaves() {
         let mut known = Known::default();
-        let of = |m: &[(u64, &str)]| m.iter().map(|(i, n)| (*i, n.to_string())).collect::<Vec<_>>();
-        let key = |i: u64, k: &str| HashMap::from([(i, k.to_string())]);
-        assert!(known.now(&of(&[(1, "Ann"), (2, "Ann")]), HashMap::new()).is_empty(), "the name proves nothing");
-        assert_eq!(known.now(&of(&[(1, "Ann"), (2, "Ann")]), key(2, "ann")), key(2, "ann"));
-        assert_eq!(known.now(&of(&[(1, "Ann"), (2, "Ann")]), HashMap::new()), key(2, "ann"), "the link broke, the place is kept");
-        assert_eq!(known.now(&of(&[(1, "Ann"), (2, "Ann")]), key(2, "eve")), key(2, "eve"), "what is proven now goes first");
-        assert!(known.now(&of(&[(1, "Ann"), (2, "Bob")]), HashMap::new()).is_empty(), "another name");
-        known.now(&of(&[(2, "Bob")]), key(2, "bob"));
-        assert!(known.now(&of(&[(1, "Ann")]), HashMap::new()).is_empty(), "gone");
-        assert!(known.now(&of(&[(1, "Ann"), (2, "Bob")]), HashMap::new()).is_empty(), "and come anew");
+        let mut now = |m: &[(u64, &str)], proven| {
+            assert!(known.look(&of(m), proven, &HashMap::new()).is_empty(), "nothing signed");
+            known.keys()
+        };
+        assert!(now(&[(1, "Ann"), (2, "Ann")], HashMap::new()).is_empty(), "the name proves nothing");
+        assert_eq!(now(&[(1, "Ann"), (2, "Ann")], key(2, "ann")), key(2, "ann"));
+        assert_eq!(now(&[(1, "Ann"), (2, "Ann")], HashMap::new()), key(2, "ann"), "the link broke, the place is kept");
+        assert_eq!(now(&[(1, "Ann"), (2, "Ann")], key(2, "eve")), key(2, "eve"), "what is proven now goes first");
+        assert!(now(&[(1, "Ann"), (2, "Bob")], HashMap::new()).is_empty(), "another name");
+        now(&[(2, "Bob")], key(2, "bob"));
+        assert!(now(&[(1, "Ann")], HashMap::new()).is_empty(), "gone");
+        assert!(now(&[(1, "Ann"), (2, "Bob")], HashMap::new()).is_empty(), "and come anew");
+    }
+
+    #[test]
+    fn who_signed_is_known_before_any_link() {
+        let mut known = Known::default();
+        let (both, sigs) = (of(&[(1, "Ann"), (2, "Ann")]), HashMap::from([(1, "s1".to_string()), (2, "s2".to_string())]));
+        let say = |s: Vec<Signed>, who: Option<&str>| s.into_iter().map(|s| (s, who.map(String::from))).collect::<Vec<_>>();
+        let said = known.look(&both, HashMap::new(), &sigs);
+        assert_eq!(said.len(), 2);
+        // Nobody known yet: not asked again and again, only with a new key.
+        known.checked(say(said, None));
+        assert!(known.keys().is_empty() && known.look(&both, HashMap::new(), &sigs).is_empty());
+        let said = known.look(&both, key(1, "ann"), &sigs);
+        assert_eq!(said.iter().map(|s| s.id).collect::<Vec<_>>(), [2], "who is proven is not asked of");
+        known.checked(say(said, Some("ann")));
+        assert_eq!(known.keys(), HashMap::from([(1, "ann".to_string()), (2, "ann".to_string())]));
+        assert_eq!(doubles(&[(1, false, true), (2, false, true)], &known.keys()), [2], "one row");
+        // A link says more than a signature.
+        known.look(&both, key(2, "eve"), &sigs);
+        assert_eq!(known.keys()[&2], "eve");
+        // Another signature, another name or none (held for the user): not theirs any more.
+        let mut known = Known::default();
+        let said = known.look(&both, HashMap::new(), &sigs);
+        known.checked(say(said, Some("ann")));
+        assert_eq!(known.look(&of(&[(1, "Bob"), (2, "Ann")]), HashMap::new(), &sigs).len(), 1, "to be checked under that name");
+        assert_eq!(known.keys(), key(2, "ann"));
+        known.look(&of(&[(1, "Bob"), (2, "Ann")]), HashMap::new(), &key(1, "s1"));
+        assert!(known.keys().is_empty());
     }
 
     #[test]

@@ -3,6 +3,7 @@
 // list stays beside the room, and a watched stream beside the room's chat (app.css).
 
 import { face, h, icon, iconButton, initials, linked, part } from './dom.js';
+import { persons } from './backseat.js';
 import { awaySince, Still } from './idle.js';
 import { isIos } from './install.js';
 import { inviteLink, newCode, readInvite } from './invite.js';
@@ -1004,9 +1005,9 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     // Who wrote here, by the keys in the history: a room's member with no link yet has shown no key, and
     // the same name is no proof of being the same person.
     const wrote = [...new Set(app.history(place.conv, { limit: 500 }).map(m => m.author))].filter(key => key !== app.me);
-    const people = part('div', { class: 'scroll' }, () => app.members(place), members => [
+    const people = part('div', { class: 'scroll' }, () => persons(app.members(place)), members => [
       h('div', { class: 'member' }, h('div', { class: 'line' }, face(app.myName, app.me, 44), h('div', { class: 'titles' }, h('strong', {}, app.myName), h('div', { class: 'sub' }, text.thisIsYou)))),
-      ...members.map(m => h('div', { class: 'member' }, h('div', { class: 'line' }, h('span', { class: `who${m.away !== null ? ' away' : ''}` }, face(m.name, m.key, 44)), h('div', { class: 'titles' }, h('strong', {}, m.name), h('div', { class: 'sub' }, m.streaming ? text.live(m.name) : m.speaking ? text.speaking : m.away !== null ? text.away(m.away) : m.key || m.old ? text.online : text.connecting, m.relayed && overServer())),
+      ...members.map(m => h('div', { class: 'member' }, h('div', { class: 'line' }, h('span', { class: `who${m.away !== null ? ' away' : ''}` }, face(m.name, m.key, 44)), h('div', { class: 'titles' }, h('strong', {}, m.name), h('div', { class: 'sub' }, m.streaming ? text.live(m.name) : m.speaking ? text.speaking : m.away !== null ? text.away(m.away) : m.trusted !== null || m.old ? text.online : text.connecting, m.relayed && overServer())),
         m.key && m.trusted && m.key !== app.me && iconButton('chat', text.write(m.name), () => goPrivate(app.privateWith(m.key)))), warned(m, place))),
       members.some(m => m.relayed) && h('p', { class: 'quiet' }, text.relayed),
       !members.length && h('p', { class: 'quiet' }, text.nobody),

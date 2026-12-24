@@ -37,6 +37,11 @@ const GAME: &str = "g/";
 /// "idle <seconds>": I am away from the computer, for that long already (0.5.1); "idle" with
 /// nothing: here again. Older versions ignore it.
 const IDLE: &str = "i/";
+/// "member <signature>": which of the people known there the sender is, before any link
+/// (`chat::Engine::sign_member`). Older versions ignore it.
+const MEMBER: &str = "k/";
+/// The longest signature taken: 64 bytes in base64.
+const MEMBER_MAX: usize = 88;
 /// The longest time away that is believed.
 const IDLE_MAX_SECS: u64 = 30 * 24 * 3600;
 /// The longest game name taken from another member, in characters.
@@ -132,6 +137,10 @@ struct State {
     idle: Option<Instant>,
     /// Since when the others said they are away from theirs.
     idle_peers: HashMap<PeerId, Instant>,
+    /// Signs who we are for a member (`sign_members`).
+    signer: Option<Arc<dyn Fn(PeerId) -> Option<String> + Send + Sync>>,
+    /// What the others signed to us, not checked here.
+    signed_peers: HashMap<PeerId, String>,
 }
 
 /// Work for our stream that may take seconds (a viewer's branch made or torn down, the first
@@ -946,6 +955,31 @@ impl Session {
         self.state.lock().unwrap().game_peers.clone()
     }
 
+    /// Tells the others who we are, whoever joins later too: `sign(to)` gives the signature.
+    pub fn sign_members(&self, sign: impl Fn(PeerId) -> Option<String> + Send + Sync + 'static) {
+        let others = {
+            let mut st = self.state.lock().unwrap();
+            st.signer = Some(Arc::new(sign));
+            st.peers.iter().map(|p| p.id).filter(|id| *id != self.id).collect::<Vec<_>>()
+        };
+        for id in others {
+            self.tell_member(id);
+        }
+    }
+
+    fn tell_member(&self, id: PeerId) {
+        // Signed outside the lock.
+        let signer = self.state.lock().unwrap().signer.clone();
+        if let Some(sig) = signer.and_then(|sign| sign(id)) {
+            self.client.to_peer(id).send(&format!("{MEMBER}member"), &sig);
+        }
+    }
+
+    /// What the others signed to say who they are, to be checked (`chat::Engine::signed_member`).
+    pub fn signed_peers(&self) -> HashMap<PeerId, String> {
+        self.state.lock().unwrap().signed_peers.clone()
+    }
+
     /// Members who have another room open.
     pub fn away_peers(&self) -> std::collections::HashSet<PeerId> {
         self.state.lock().unwrap().away_peers.clone()
@@ -1195,6 +1229,7 @@ impl Session {
                 if self.state.lock().unwrap().idle.is_some() {
                     self.tell_idle(id);
                 }
+                self.tell_member(id);
             }
             ServerMsg::PeerUpdated { peer } => {
                 let stopped = !peer.streaming;
@@ -1221,6 +1256,7 @@ impl Session {
                 self.state.lock().unwrap().direct_peers.remove(&id);
                 self.state.lock().unwrap().game_peers.remove(&id);
                 self.state.lock().unwrap().idle_peers.remove(&id);
+                self.state.lock().unwrap().signed_peers.remove(&id);
             }
             ServerMsg::SubscribeRequest { viewer, quality } => self.host_op(HostOp::Subscribe { viewer, quality, wait: None }),
             ServerMsg::UnsubscribeRequest { viewer } => self.host_op(HostOp::Drop { viewer }),
@@ -1282,6 +1318,15 @@ impl Session {
                     if let Some(peers) = peers {
                         let _ = self.events.send(Event::Peers(peers));
                     }
+                } else if kind.strip_prefix(MEMBER) == Some("member") {
+                    let peers = {
+                        let mut st = self.state.lock().unwrap();
+                        let changed = payload.len() <= MEMBER_MAX && st.signed_peers.insert(from, payload.clone()).as_ref() != Some(&payload);
+                        changed.then(|| st.peers.clone())
+                    };
+                    if let Some(peers) = peers {
+                        let _ = self.events.send(Event::Peers(peers));
+                    }
                 } else if let Some(k) = kind.strip_prefix(TO_VIEWER) {
                     let w = self.state.lock().unwrap().watches.get(&from).cloned();
                     if let Some(w) = w {
@@ -1336,6 +1381,7 @@ impl Session {
                         st.direct_peers.remove(&id);
                         st.game_peers.remove(&id);
                         st.idle_peers.remove(&id);
+                        st.signed_peers.remove(&id);
                     }
                     self.end_watch(id, "the streamer left", false);
                     self.host_op(HostOp::Drop { viewer: id });
@@ -1359,12 +1405,14 @@ impl Session {
                     st.direct_peers.retain(|id| peers.iter().any(|p| p.id == *id));
                     st.game_peers.retain(|id, _| peers.iter().any(|p| p.id == *id));
                     st.idle_peers.retain(|id, _| peers.iter().any(|p| p.id == *id));
+                    st.signed_peers.retain(|id, _| peers.iter().any(|p| p.id == *id));
                 }
                 for id in peers.iter().map(|p| p.id).filter(|id| *id != self.id) {
                     self.tell_away(id);
                     self.tell_in_direct(id);
                     self.tell_game(id);
                     self.tell_idle(id);
+                    self.tell_member(id);
                 }
                 // Chat: links with who left meanwhile go; the others hear "hi" again (a link
                 // that broke meanwhile is made anew by its keepalive).

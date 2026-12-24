@@ -65,6 +65,19 @@ test('two members prove who they are, seal the link and talk', { skip }, async t
   assert.equal(ann.events.at(-1)[0], 'gone');
 });
 
+test('a second device is known by its signature before any link', { skip }, async t => {
+  const profiles = [newProfile(engine), newProfile(engine)], [cat, bob] = pair(t, { profiles, names: ['cat', 'bob'] });
+  // Cat's phone is member 7, and Bob is 2: no link between them.
+  const phone = new RoomChat(engine, { profile: profiles[0], name: 'cat', room: 'R', links: new PairedLinks() });
+  t.after(() => phone.stop());
+  const sig = phone.signMember(7, 2), key = engine.publicKey(profiles[0].key, profiles[0].pq);
+  assert.equal(bob.chat.signedMember(7, 2, 'cat', sig), undefined, 'a key not known yet');
+  await settle();
+  assert.equal(bob.chat.signedMember(7, 2, 'cat', sig), key);
+  assert.equal(cat.chat.signedMember(7, 1, 'x', phone.signMember(7, 1)), key, 'our own');
+  for (const wrong of [[8, 2, 'cat', sig], [7, 3, 'cat', sig], [7, 2, 'cat', ''], [7, 2, 'cat', bob.chat.signMember(7, 2)]]) assert.notEqual(bob.chat.signedMember(...wrong), key);
+});
+
 test('a member under another name than the room shows waits to be trusted', { skip }, async t => {
   let shown = null;
   const [ann, bob] = pair(t, { shows: () => shown, names: ['ann2', 'tim'] });

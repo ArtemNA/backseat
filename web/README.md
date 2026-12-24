@@ -26,6 +26,7 @@ What is here:
 - `src/starts.js`: how often the page may start and reload by itself.
 - `src/zoom.js`: no zoom, as in an app.
 - `src/idle.js`: who stepped away, and whether this person did.
+- `src/signed.js`: who a member is before any link with them, by what they signed.
 - `src/relay.js`: the server's relay (TURN) and who goes over it, by the rules of `crates/media/src/chat/relay.rs`.
 - `src/sdp.js`: what has to be rewritten between a browser's SDP and the app's.
 - `src/chat.js` and `pkg/` (made by `build.sh` from `crates/chat-web`): the chat, the app's own engine
