@@ -21,8 +21,8 @@ function setup(t, stats = []) {
   room.peers = new Map([[7, { id: 7, streaming: true }]]);
   room.send = m => sent.push(m);
   room.signal = (to, kind, payload) => sent.push([to, kind, payload]);
-  Object.assign(links, { stats: async () => new Map(stats.map((s, i) => [i, s])), formats: () => ['H264', 'H265'], refuse: (peer, names) => refused.push([peer, names]) });
-  const watch = new Watch(room, links, 7, '720p30 2000');
+  Object.assign(links, { quality: '720p30 2000', up: () => true, stats: async () => new Map(stats.map((s, i) => [i, s])), formats: () => ['H264', 'H265'], refuse: (peer, names) => refused.push([peer, names]) });
+  const watch = new Watch(room, links, 7, () => links.quality);
   t.after(() => watch.stop());
   const tick = async () => { t.mock.timers.tick(2000); await new Promise(setImmediate); };
   return { room, links, sent, refused, watch, tick };
@@ -32,7 +32,10 @@ const ask = [{ type: 'unsubscribe', streamer: 7 }, { type: 'subscribe', streamer
 test('asks again on a new link, in the quality chosen last', t => {
   const { links, sent, watch } = setup(t);
   assert.deepEqual(sent.splice(0), ask);
-  watch.setQuality('1080p60 8000');
+  watch.fit();
+  assert.deepEqual(sent, [], 'asked for already');
+  links.quality = '1080p60 8000';
+  watch.fit();
   assert.deepEqual(sent.splice(0), [[7, 'v/quality', '1080p60 8000']]);
   links.dispatchEvent(new CustomEvent('open', { detail: { peer: 8 } }));
   assert.deepEqual(sent, [], 'another member');
@@ -41,8 +44,26 @@ test('asks again on a new link, in the quality chosen last', t => {
   sent.length = 0;
   links.dispatchEvent(new CustomEvent('open', { detail: { peer: 7, moved: true } }));
   assert.deepEqual(sent, [], 'the stream moves by itself');
-  watch.setQuality(null);
+  links.quality = null;
+  watch.fit();
   assert.equal('quality' in sent.at(-1), false, 'the streamer\u2019s own');
+});
+
+test('moved to the relay or off it: the quality that is right there', t => {
+  const { links, sent } = setup(t);
+  const path = peer => links.dispatchEvent(new CustomEvent('path', { detail: { peer } }));
+  sent.length = 0;
+  path(7);
+  assert.deepEqual(sent, [], 'the same');
+  links.quality = '720p60 4000';
+  path(8);
+  assert.deepEqual(sent, [], 'another member');
+  links.up = () => false;
+  path(7);
+  assert.deepEqual(sent, [], 'its link is being made: `open` asks');
+  links.up = () => true;
+  path(7);
+  assert.deepEqual(sent, [[7, 'v/quality', '720p60 4000']]);
 });
 
 test('ends when the streamer stops, and not when they only changed', t => {

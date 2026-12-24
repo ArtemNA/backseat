@@ -16,6 +16,42 @@ export function awaySince({ hiddenAt, touchedAt, speaking, watching, now }) {
   return now - touchedAt >= (watching ? AFTER_WATCHING_MS : AFTER_MS) ? touchedAt : null;
 }
 
+/** How long the question whether someone still watches waits for an answer. */
+const ANSWER_MS = 60_000;
+
+/** Whether someone still watches a stream that uses the server's traffic (`Relay.small`). */
+export class Still {
+  #since = null; #asked = null;
+
+  /**
+   * To be asked every few seconds. `small`: its rules, null: no such stream now. 'ask': whether
+   * someone is there; 'here': someone is, the question goes; 'idle' (nobody answered) and
+   * 'hidden' (too long out of sight): it stops; null: nothing to do.
+   */
+  look({ small, touchedAt, hiddenAt, now }) {
+    if (!small) {
+      const asked = this.#asked !== null;
+      this.#since = this.#asked = null;
+      return asked ? 'here' : null;
+    }
+    this.#since ??= now;
+    if (small.hidden && hiddenAt !== null && now - Math.max(hiddenAt, this.#since) >= small.hidden) return this.#over('hidden');
+    if (this.#asked !== null) {
+      if (touchedAt < this.#asked) return now - this.#asked >= ANSWER_MS ? this.#over('idle') : null;
+      this.#asked = null;
+      return 'here';
+    }
+    if (!small.idle || now - Math.max(touchedAt, this.#since) < small.idle) return null;
+    this.#asked = now;
+    return 'ask';
+  }
+
+  #over(why) {
+    this.#since = this.#asked = null;
+    return why;
+  }
+}
+
 /** One room's. `change`: a member left or came back. */
 export class Idle extends EventTarget {
   #room; #since = null;

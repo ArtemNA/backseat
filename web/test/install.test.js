@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { pickLanguage, way } from '../src/install.js';
+import { isPhone } from '../src/install.js';
 import { STRINGS } from '../src/strings.js';
 
 const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1';
@@ -36,4 +37,9 @@ test('the language is the first known one of the user\u2019s', () => {
 test('every language has every text', () => {
   const shape = strings => Object.entries(strings).map(([k, v]) => [k, Array.isArray(v) ? v.length : typeof v]);
   for (const [lang, strings] of Object.entries(STRINGS)) assert.deepEqual(shape(strings), shape(STRINGS.en), lang);
+});
+
+test('what is a phone or a tablet', () => {
+  const [iphone, ipad, mac, windows, linux] = ['iPhone; CPU iPhone OS 26_4', 'Macintosh; Intel Mac OS X 10_15_7', 'Macintosh; Intel Mac OS X 10_15_7', 'Windows NT 10.0', 'X11; Linux x86_64'].map(s => `Mozilla/5.0 (${s})`);
+  assert.deepEqual([[iphone, 5], [ipad, 5], ['Mozilla/5.0 (Linux; Android 16)', 5], [linux, 5], [mac, 0], [windows, 10], [linux, 0], ['node', undefined]].map(([ua, touchPoints]) => isPhone({ ua, touchPoints })), [true, true, true, true, false, false, false, false]);
 });

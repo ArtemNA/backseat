@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { iceServers, Relay } from '../src/relay.js';
 import { Links } from '../src/links.js';
 
-const ALLOW = { chat: true, voice: true, stream: false, max_file: 50 };
+const ALLOW = { chat: true, voice: true, stream: false, max_file: 50, phone_kbit: 0 };
 const LOGIN = { urls: ['turn:t.example:3478?transport=udp'], username: 'u', credential: 'c' };
 const rules = more => ({ order: 'direct_first', retry_secs: 600, retry_max_secs: 3600, allow: ALLOW, level: 'normal', ...more });
 const MINUTE = 60_000;
@@ -23,6 +23,21 @@ test('one address for each way, none a browser refuses', () => {
   const urls = ['turn:t.example:53?transport=udp', 'turn:t.example:3478?transport=udp', 'turn:t.example:80?transport=udp', 'turn:t.example:3478?transport=tcp', 'turns:t.example:443?transport=tcp', 'stun:t.example:3478', 'turn:evil/x@y'];
   assert.deepEqual(iceServers({ ...LOGIN, urls }), [{ urls: [urls[1], urls[3], urls[4]], username: 'u', credential: 'c' }]);
   assert.deepEqual(iceServers({ ...LOGIN, urls: ['stun:t.example'] }), []);
+});
+
+test('a small stream over the relay is for phones only', () => {
+  const [phone, pc] = [new Relay(() => {}, true), new Relay(() => {})];
+  const told = more => [phone, pc].forEach(r => r.told(rules(more)));
+  told({ allow: { ...ALLOW, phone_kbit: 4000 }, phone_idle_secs: 1800, phone_hidden_secs: 0, used_pct: 33 });
+  assert.deepEqual(phone.small, { kbit: 4000, idle: 30 * MINUTE, hidden: 0, used: 33 });
+  assert.deepEqual([phone.limits.stream, pc.limits.stream, pc.small], [true, false, null]);
+  told({ allow: { phone_kbit: 4000 } });
+  assert.deepEqual(phone.small, { kbit: 4000, idle: 60 * MINUTE, hidden: MINUTE, used: null });
+  // The month is nearly over, or the server is one from before it.
+  told({});
+  assert.deepEqual([phone.limits.stream, phone.small], [false, null]);
+  told({ allow: { ...ALLOW, stream: true } });
+  assert.deepEqual([phone.limits.stream, phone.small], [true, null], 'everyone may, with no limit');
 });
 
 test('which links go over the relay', async t => {

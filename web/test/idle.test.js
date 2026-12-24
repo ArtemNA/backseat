@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Idle, awaySince } from '../src/idle.js';
+import { Idle, Still, awaySince } from '../src/idle.js';
 
 const MIN = 60_000;
 
@@ -12,6 +12,25 @@ test('when a person is away', () => {
   assert.equal(awaySince({ ...at, now: 30 * MIN, watching: true }), 0);
   assert.equal(awaySince({ ...at, now: 5, hiddenAt: 3 }), 3, 'at once behind a locked screen');
   assert.equal(awaySince({ ...at, now: 60 * MIN, hiddenAt: 3, speaking: true }), null);
+});
+
+test('a stream over the server stops when nobody watches', () => {
+  const small = { idle: 60 * MIN, hidden: MIN };
+  const look = (still, more) => still.look({ small, touchedAt: 0, hiddenAt: null, now: 0, ...more });
+  let still = new Still();
+  const at = (min, more) => look(still, { now: min * MIN, ...more });
+  assert.deepEqual([at(0), at(59.9), at(60), at(60.5), at(61), at(61.1, { small: null })], [null, null, 'ask', null, 'idle', null]);
+  still = new Still();
+  assert.deepEqual([at(0), at(60), at(60.5, { touchedAt: 60.4 * MIN }), at(120, { touchedAt: 60.4 * MIN }), at(120.4, { touchedAt: 60.4 * MIN })], [null, 'ask', 'here', null, 'ask']);
+  // Off the server, or not watched any more: the question goes, and an hour is an hour again.
+  assert.deepEqual([at(120.5, { small: null }), at(200, { small: null }), at(201), at(260.9), at(261)], ['here', null, null, null, 'ask']);
+  // Out of sight for a minute; also when the page itself stood still meanwhile.
+  still = new Still();
+  assert.deepEqual([at(5), at(6, { hiddenAt: 5.5 * MIN }), at(6.5, { hiddenAt: 5.5 * MIN })], [null, null, 'hidden']);
+  // The server's owner wants none of it.
+  still = new Still();
+  const free = { small: { idle: 0, hidden: 0 } };
+  assert.deepEqual([at(0, free), at(9999, { ...free, hiddenAt: 0 })], [null, null]);
 });
 
 function setup() {
