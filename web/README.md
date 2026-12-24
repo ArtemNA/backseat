@@ -14,8 +14,8 @@ What is here:
   in WebAssembly, its history kept by the browser (`src/kept.js`).
 - `src/profile.js`: the app's profile file, in and out.
 - `src/qr.js`: a QR code through the camera.
-- `check.html`: tries a phone's microphone behind a locked screen, its camera, and a room; gives
-  a report to copy. Not a part of the app.
+- `check.html`: tries a phone's microphone behind a locked screen, its camera, a room and
+  notifications (`check-sw.js`); gives a report to copy. Not a part of the app.
 - `sw.js`, `manifest.webmanifest`, `icons`: what a browser needs to install it.
 
 What is not: the rooms' screens, files in the chat, signing in with the app's profile, voice and

@@ -197,6 +197,59 @@ on('say', 'submit', e => {
   $('text').value = '';
 });
 
+// 4. Notifications: one of the page's own, and the address for one sent from outside. That
+// address and its key are made for this check alone and go with "forget".
+report('сповіщення:', window.Notification?.permission ?? 'немає', '; push:', 'PushManager' in window, '; число на значку:', 'setAppBadge' in navigator);
+
+const ownScope = './check/';
+
+/** What the worker noted, also while this page slept, once each. */
+async function notes() {
+  const log = await caches.open('check');
+  for (const key of await log.keys()) {
+    const kept = await log.match(key);
+    if (await log.delete(key)) report('сповіщення:', await kept.text());
+  }
+}
+navigator.serviceWorker?.addEventListener('message', () => notes());
+document.addEventListener('visibilitychange', () => { if (!document.hidden) notes(); });
+if ('caches' in window) notes();
+
+/** The check's own worker, running. The permission is asked first: iOS wants it in the tap. */
+async function worker() {
+  if (!window.Notification) throw new Error('немає сповіщень (на iPhone вони є лише у встановленому застосунку)');
+  const allowed = await Notification.requestPermission();
+  report('дозвіл:', allowed);
+  if (allowed !== 'granted') throw new Error('сповіщення не дозволено');
+  const own = await navigator.serviceWorker.register('check-sw.js', { scope: ownScope });
+  const starting = own.installing ?? own.waiting;
+  if (!own.active) await new Promise(done => starting.addEventListener('statechange', () => own.active && done()));
+  return own;
+}
+
+on('notify', 'click', async () => {
+  const own = await worker();
+  own.active.postMessage({ after: 10000 });
+  report('сповіщення за 10 с');
+});
+
+on('address', 'click', async () => {
+  const own = await worker();
+  await (await own.pushManager.getSubscription())?.unsubscribe();
+  const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign']);
+  const applicationServerKey = await crypto.subtle.exportKey('raw', pair.publicKey);
+  const to = await own.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey });
+  report('адреса:', JSON.stringify({ to, key: await crypto.subtle.exportKey('jwk', pair.privateKey) }));
+});
+
+on('forget', 'click', async () => {
+  const own = await navigator.serviceWorker.getRegistration(ownScope);
+  await (await own?.pushManager.getSubscription())?.unsubscribe();
+  await own?.unregister();
+  await navigator.clearAppBadge?.();
+  report('адресу прибрано');
+});
+
 on('copy', 'click', async () => {
   await navigator.clipboard.writeText($('report').textContent);
   $('copy').textContent = 'Скопійовано';
