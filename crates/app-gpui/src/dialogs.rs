@@ -1784,10 +1784,19 @@ impl Shell {
                 }))))
                 .child(crate::ui::hr().mx_0())
                 .child(crate::ui::cap(tu("set.g_start")))
-                .child(toggle("set-autostart", t("set.autostart"), Some(t("set.autostart_hint")), crate::autostart::wanted(), cx, |_, v, _| {
+                .child(toggle("set-autostart", t("set.autostart"), None, crate::autostart::wanted(), cx, |_, v, _| {
                     set_setting("autostart", serde_json::Value::Bool(v));
                     crate::autostart::sync();
                 }))
+                // Part of the one above, so indented under it and gone with it.
+                .when(crate::autostart::wanted(), |d| {
+                    d.child(
+                        toggle("set-autostart-window", t("set.autostart_window"), Some(t("set.autostart_window_hint")), crate::autostart::opens_window(), cx, |_, v, _| {
+                            set_setting("autostart_window", serde_json::Value::Bool(v));
+                        })
+                        .ml(px(16.)),
+                    )
+                })
                 .child(toggle("set-tray", t("set.tray"), None, tray, cx, |s, v, _| s.set_tray(v)))
                 .child(crate::ui::hr().mx_0())
                 .child(crate::ui::cap(tu("set.g_seen")))
