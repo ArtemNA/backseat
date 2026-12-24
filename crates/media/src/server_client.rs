@@ -358,7 +358,7 @@ impl ServerClient {
                 let Some((s, w)) = resumed else { return };
                 eprintln!("signaling: reconnected, still peer {id}");
                 ws = s;
-                let welcome = ServerMsg::Welcome { id, room: String::new(), peers: w.peers, title: w.title, token: w.token };
+                let welcome = ServerMsg::Welcome { id, room: String::new(), peers: w.peers, title: w.title, token: w.token, relay: None };
                 if in_tx.send(welcome).is_err() {
                     return;
                 }

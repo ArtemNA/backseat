@@ -177,6 +177,7 @@ fn msg_kind(m: &ServerMsg) -> String {
         ServerMsg::SubscribeRequest { .. } => "subscribe".into(),
         ServerMsg::UnsubscribeRequest { .. } => "unsubscribe".into(),
         ServerMsg::Welcome { .. } => "welcome".into(),
+        ServerMsg::Relay { .. } => "relay".into(),
         ServerMsg::Error { .. } => "error".into(),
     }
 }
@@ -1211,6 +1212,8 @@ impl Session {
                     }
                 }
             }
+            // Only an answer to `ClientMsg::Relay`, which this app does not ask yet.
+            ServerMsg::Relay { .. } => {}
             ServerMsg::Error { message } => {
                 let _ = self.events.send(Event::Error(message));
             }

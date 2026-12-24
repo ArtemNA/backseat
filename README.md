@@ -230,6 +230,41 @@ cargo run --release -p server --bin maketemp -- --hours 24 --title "Friday games
 It prints a link like `https://YOUR-SERVICE-ADDRESS/t/XXXX-XXXX-XXXX-XXXX-XXXX` that opens
 like any invite. The server keeps no list: the end time and a signature are in the code.
 
+### A relay for people who cannot connect directly (optional)
+
+*The server part only: no released app uses it yet.*
+
+Some networks let no direct connection through. The server can then hand out short-lived
+logins to a TURN server, which passes on the (encrypted) data of such a pair. It is off until
+you set `STREAMER_TURN`:
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `STREAMER_TURN` | `cloudflare`, `fixed` (any TURN server with one login) or `off` | `off` |
+| `STREAMER_TURN_KEY_ID`, `STREAMER_TURN_KEY_TOKEN` | Cloudflare: the TURN key | |
+| `STREAMER_TURN_URLS`, `STREAMER_TURN_USERNAME`, `STREAMER_TURN_CREDENTIAL` | `fixed`: addresses like `turn:HOST:3478?transport=udp` (comma-separated) and the login | |
+| `STREAMER_TURN_ROOMS` | who may use it: room codes, `signed` (rooms made with your secret), or `all` | nobody |
+| `STREAMER_TURN_WHEN` | `fallback` (only when nothing direct works) or `always` | `fallback` |
+| `STREAMER_TURN_ALLOW` | what may go through: `chat`, `voice`, `stream`, or `none` | `chat,voice` |
+| `STREAMER_TURN_FILE_MB` | the largest file, in MB; 0: no files | `50` |
+| `STREAMER_TURN_LOGIN_HOURS` | how long a login lasts, 1-48 | `12` |
+
+With Cloudflare the server can also watch the month's traffic:
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `STREAMER_TURN_BUDGET_GB` | the month's limit in GB; 0: none | `0` |
+| `STREAMER_TURN_ACCOUNT_ID`, `STREAMER_TURN_ANALYTICS_TOKEN` | to read the used traffic: a token with the *Account Analytics* permission | |
+| `STREAMER_TURN_METER_MINUTES` | how often it is read | `10` |
+| `STREAMER_TURN_RESET_DAY` | the day of the month the count starts over (UTC), 1-28 | `1` |
+| `STREAMER_TURN_WARN_PCT` | from here people are warned; 0: never | `80` |
+| `STREAMER_TURN_LIMIT_PCT` | from here only the two below go through; 0: never | `90` |
+| `STREAMER_TURN_LIMITED_ALLOW`, `STREAMER_TURN_LIMITED_FILE_MB` | like the two above | `chat,voice`, `0` |
+| `STREAMER_TURN_OFF_PCT` | from here the relay is off until the count starts over; 0: never | `100` |
+
+The apps keep to these rules; the server cannot see what goes through the relay. The count
+comes from Cloudflare and may lag, so set the limit a little below what you want to pay for.
+
 ### On your own computer or server
 
 With [Rust](https://rustup.rs) installed:
