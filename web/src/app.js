@@ -6,10 +6,12 @@ import { face, h, icon, iconButton, initials, linked, part } from './dom.js';
 import { awaySince } from './idle.js';
 import { isIos } from './install.js';
 import { inviteLink, newCode, readInvite } from './invite.js';
+import { BUILD, VERSION } from './build.js';
 import * as kept from './kept.js';
 import { writeProfile } from './profile.js';
 import { clipType, isAuto, isPicture, pictureType, small } from './picture.js';
 import { ALL, subscribe, subscription, unsubscribe } from './push.js';
+import { StreamLog } from './streamlog.js';
 import { STRINGS } from './strings.js';
 
 const PAGE = 50;
@@ -53,10 +55,10 @@ export function wanted({ quality, mobile }, onMobile) {
 }
 
 /**
- * Shows `app` (a `Backseat`) in `root`. `engine`: the loaded pkg/chat_web.js; `settings`: as
+ * Shows `app` (a `Backseat`) in `root`. `updates`: the `Update`, or null. `engine`: the loaded pkg/chat_web.js; `settings`: as
  * `DEFAULTS`; `lang`; `signIn()`: leaves the app for the camera.
  */
-export function showApp(root, app, { engine, settings, lang, signIn }) {
+export function showApp(root, app, { engine, settings, lang, updates, signIn }) {
   const text = STRINGS[lang].ui;
   const clock = new Intl.DateTimeFormat(lang, { hour: '2-digit', minute: '2-digit' });
   const day = new Intl.DateTimeFormat(lang, { weekday: 'short', day: 'numeric', month: 'long' });
@@ -152,14 +154,23 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
     for (const { sound } of voices.values()) sound.play().catch(() => {});
     if (video.srcObject) playStream();
   };
+  /** The stream's sound when it is not the video's (`heal`). */
+  const alone = new Audio();
+  let streamLog = null, shownFrames = 0, rung = 0, dark = 0, before = { decoded: 0, shown: 0, at: 0 };
+  const countFrames = () => video.requestVideoFrameCallback?.(() => { shownFrames++; countFrames(); });
+  countFrames();
+  for (const type of ['loadedmetadata', 'playing', 'pause', 'waiting', 'stalled', 'suspend', 'emptied', 'resize', 'error']) video.addEventListener(type, () => streamLog?.say(`video: ${type}`));
   const playStream = () => {
     video.muted = !streamSound;
-    video.play().catch(error => {
+    alone.muted = !streamSound;
+    if (alone.srcObject) alone.play().catch(() => {});
+    video.play().then(() => streamLog?.say('play: done'), error => {
+      streamLog?.say(`play: ${error.name}${video.muted ? ', muted' : ''}`);
       if (error.name !== 'NotAllowedError' || video.muted) return;
       // The phone wants a tap for sound: the picture goes without it until one.
       streamSound = false;
       video.muted = true;
-      video.play().catch(() => {});
+      video.play().catch(error => streamLog?.say(`play muted: ${error.name}`));
       update();
     });
   };
@@ -182,9 +193,43 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
     const tracks = watch ? ['video', 'sound'].map(what => place.links.track(watch.streamer, what)).filter(Boolean) : [];
     if (tracks.length === seen.length && tracks.every((t, i) => t === seen[i])) return;
     seen = tracks;
+    streamLog?.say(`tracks: ${tracks.map(t => `${t.kind}${t.muted ? ' muted' : ''}`).join(', ') || 'none'}`);
+    alone.srcObject = null;
+    rung = 0;
     video.srcObject = tracks.length ? new MediaStream(tracks) : null;
     if (tracks.length) playStream();
   };
+  /**
+   * An iPhone may decode a stream and show nothing of it: the element was given tracks with nothing
+   * in them yet, or its `play` was broken off. Then: played again, given the tracks anew, given the
+   * picture alone (the sound in an element of its own).
+   */
+  const LADDER = ['play again', 'the tracks anew', 'the picture alone'];
+  const heal = decoded => {
+    const now = { decoded, shown: shownFrames, at: video.currentTime };
+    const shows = video.videoWidth > 0 && !video.paused && (video.requestVideoFrameCallback ? now.shown > before.shown : now.at > before.at);
+    dark = decoded > before.decoded && !shows && !document.hidden ? dark + 1 : 0;
+    before = now;
+    if (dark < 2 || rung >= LADDER.length) return;
+    dark = 0;
+    streamLog.say(`not shown: ${LADDER[rung]}`);
+    if (rung === 1) video.srcObject = new MediaStream(seen);
+    if (rung === 2) {
+      video.srcObject = new MediaStream(seen.filter(t => t.kind === 'video'));
+      alone.srcObject = new MediaStream(seen.filter(t => t.kind === 'audio'));
+    }
+    rung++;
+    playStream();
+  };
+  setInterval(async () => {
+    const { place, watch } = app.watching ?? {};
+    if (!watch) { streamLog = null; return; }
+    const report = await place.links.stats(watch.streamer);
+    if (!report || !streamLog || app.watching?.watch !== watch) return;
+    const stats = [...report.values()];
+    streamLog.look({ stats, sdp: place.links.descriptions(watch.streamer), video, track: seen.find(t => t.kind === 'video'), sound: seen.find(t => t.kind === 'audio'), presented: shownFrames });
+    heal(stats.find(s => s.type === 'inbound-rtp' && s.kind === 'video')?.framesDecoded ?? 0);
+  }, 1000);
 
   let awake = null, wanting = false;
   const keepAwake = async () => {
@@ -214,9 +259,12 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
   };
   const watch = (place, streamer) => {
     streamSound = true;
+    streamLog = new StreamLog();
+    [rung, dark, before] = [0, 0, { decoded: 0, shown: shownFrames, at: 0 }];
     app.watch(place, streamer, wanted(settings, navigator.connection?.type === 'cellular'));
     if (at.screen !== 'room' || at.place !== place) goRoom(place);
-    // In the tap, or the phone gives no sound.
+    // In the tap, or the phone gives no sound; and with the element on the screen already.
+    screen.update();
     see();
   };
   const setFull = on => {
@@ -265,6 +313,21 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
     h('button', { type: 'button', class: 'now', onclick: () => go({ screen: 'voice', place: app.speaking }) }, h('strong', {}, text.speaking), h('span', {}, `${now.label}, ${text.people(now.n)}`)),
     micButton(''), iconButton('out', text.leaveVoice, () => app.leaveVoice(), 'red'),
   ]);
+
+  // ---- A new build of the app
+
+  let attaching = false;
+  const typed = () => [...drafts.values()].some(said => said.trim()) || [...picked.values()].some(some => some.length)
+    || [...root.querySelectorAll('textarea, input:not([type=file], [type=checkbox])')].some(field => field.value.trim());
+  /** What an update would break off (update.js). */
+  const doing = () => app.speaking || joining ? 'voice' : app.watching ? 'watching' : app.files.moving ? 'file'
+    : typed() || attaching ? 'text' : root.querySelector('dialog[open]') ? 'dialog' : null;
+  if (updates) updates.busy = doing;
+  const news = part('div', { class: 'news', role: 'status' }, () => updates?.ready && { why: doing() }, now => now && [
+    h('div', { class: 'space' }, h('strong', {}, text.update), text.updateBreaks[now.why] && h('div', { class: 'sub' }, text.updateBreaks[now.why])),
+    h('button', { type: 'button', class: 'main', onclick: () => updates.now() }, text.updateNow),
+  ]);
+  updates?.addEventListener('change', () => news.update());
 
   // ---- A chat: messages and the field
 
@@ -423,7 +486,7 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
       attached.update();
     };
     const attached = part('div', { class: 'attached' }, () => ({ reading, some: (picked.get(conv) ?? []).map(f => ({ name: plainName(f.name), size: f.size })) }), ({ reading, some }) => reading !== null ? h('span', { class: 'sub' }, text.reading(reading)) : some.map(({ name, size: bytes }, i) => h('div', { class: 'file' }, icon('file'), h('div', { class: 'space' }, h('div', { class: 'filename' }, name), h('div', { class: 'sub' }, size(bytes))), iconButton('close', text.detach(name), () => { picked.set(conv, picked.get(conv).toSpliced(i, 1)); attached.update(); }))));
-    const picker = h('input', { type: 'file', multiple: true, hidden: true, onchange: () => { attach([...picker.files]); picker.value = ''; } });
+    const picker = h('input', { type: 'file', multiple: true, hidden: true, onclick: () => { attaching = true; }, oncancel: () => { attaching = false; }, onchange: () => { attaching = false; attach([...picker.files]); picker.value = ''; } });
     field.addEventListener('paste', e => { if (e.clipboardData.files.length) { e.preventDefault(); attach([...e.clipboardData.files]); } });
     // The finger on "send" does not take the keyboard away.
     const sending = iconButton('send', text.send, send, 'send');
@@ -452,12 +515,13 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
         full ? iconButton('small', text.notFull, () => setFull(false), 'dark') : iconButton('back', text.stopWatching, () => app.unwatch(), 'dark'),
         full && h('strong', {}, by), h('span', { class: 'space' }), now && h('span', { class: 'pill' }, `${now.height}p \u00b7 ${text.fps(now.fps)}`)]),
       part('div', { class: 'over' }, () => full && over ? app.history(place.conv, { limit: OVER }).filter(m => Date.now() - m.ts < OVER_MS) : [], lines => lines.map(m => h('span', {}, h('strong', {}, `${app.name(m.author)}: `), m.text || text.file))),
-      part('div', { class: 'controls down' }, () => ({ full, sound: streamSound, voice: app.speaking !== null, mic: app.mic }), ({ sound, voice }) => [
-        full && iconButton('chat', text.overlay, () => { over = !over; update(); }, 'dark'), full && voice && micButton('dark'),
+      part('div', { class: 'controls down' }, () => ({ full, over, sound: streamSound, voice: app.speaking !== null, mic: app.mic }), ({ sound, voice }) => [
+        full && iconButton(over ? 'chat' : 'chatoff', over ? text.overlayOff : text.overlay, () => { over = !over; update(); }, 'dark'), full && voice && micButton('dark'),
         iconButton(sound ? 'vol' : 'voloff', sound ? text.streamSoundOff : text.streamSoundOn, () => { streamSound = !streamSound; playStream(); update(); }, 'dark'),
         !full && iconButton('full', text.full, () => setFull(true), 'dark')]),
       part('div', { class: 'streamer' }, () => ({ by: streamer()?.name ?? '', key: place.known.get(watched()?.streamer)?.key ?? null, quality: settings.quality }), ({ by, key, quality }) => [
         face(by, key, 36), h('div', { class: 'titles' }, h('strong', {}, by), h('div', { class: 'sub' }, place.label)),
+        iconButton('copy', text.streamData, () => { if (streamLog) copy(streamLog.text(`${VERSION} ${BUILD}`)); }),
         select(text.quality, qualities(), quality, to => { setSettings({ quality: to }); watched()?.setQuality(wanted(settings, navigator.connection?.type === 'cellular')); })]),
     ];
     const stage = h('div', { class: 'stage' }, h('div', { class: 'picture' }, video, shown.slice(0, -1)), shown.at(-1));
@@ -514,11 +578,16 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
 
   const peopleScreen = () => {
     const { place } = at;
+    // Who wrote here, by the keys in the history: a room's member with no link yet has shown no key, and
+    // the same name is no proof of being the same person.
+    const wrote = [...new Set(app.history(place.conv, { limit: 500 }).map(m => m.author))].filter(key => key !== app.me);
     const people = part('div', { class: 'scroll' }, () => app.members(place), members => [
+      h('div', { class: 'member' }, h('div', { class: 'line' }, face(app.myName, app.me, 44), h('div', { class: 'titles' }, h('strong', {}, app.myName), h('div', { class: 'sub' }, text.thisIsYou)))),
       ...members.map(m => h('div', { class: 'member' }, h('div', { class: 'line' }, h('span', { class: `who${m.away !== null ? ' away' : ''}` }, face(m.name, m.key, 44)), h('div', { class: 'titles' }, h('strong', {}, m.name), h('div', { class: 'sub' }, m.streaming ? text.live(m.name) : m.speaking ? text.speaking : m.away !== null ? text.away(m.away) : m.key || m.old ? text.online : text.connecting, m.relayed && overServer())),
         m.key && m.trusted && m.key !== app.me && iconButton('chat', text.write(m.name), () => goPrivate(app.privateWith(m.key)))), warned(m, place))),
       members.some(m => m.relayed) && h('p', { class: 'quiet' }, text.relayed),
       !members.length && h('p', { class: 'quiet' }, text.nobody),
+      ...(gone => gone.length ? [h('h2', {}, text.wroteHere), ...gone.map(key => h('div', { class: 'member' }, h('div', { class: 'line' }, face(app.name(key), key, 44), h('div', { class: 'titles' }, h('strong', {}, app.name(key))), iconButton('chat', text.write(app.name(key)), () => goPrivate(app.privateWith(key))))))] : [])(wrote.filter(key => !members.some(m => m.key === key))),
       h('button', { type: 'button', class: 'main', onclick: () => invite(place) }, text.invite),
       h('button', { type: 'button', class: 'plain red', onclick: () => ask(text.removeSure(place.label), () => app.remove(place)) }, text.remove),
     ]);
@@ -622,6 +691,7 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
         choose(STRINGS[lang].language, Object.fromEntries(Object.entries(STRINGS).map(([code, { name }]) => [code, name])), lang, async language => { await kept.set({ language }); location.reload(); }),
         fetched > 0 && act(text.kept, size(fetched), () => ask(text.forget(size(fetched)), () => files.forget().catch(() => toast(text.notKept))))),
       h('a', { class: 'quiet', href: 'check.html' }, STRINGS[lang].check),
+      h('p', { class: 'quiet' }, text.build(VERSION, BUILD)),
     ]);
     const node = h('section', { class: 'room' }, top(text.settings, app.myName), all);
     node.update = () => all.update();
@@ -638,7 +708,7 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
   // ---- Drawing
 
   const main = h('main', { class: 'screen' });
-  root.append(list, main, bar, toasts);
+  root.append(news, list, main, bar, toasts);
   let asked = false;
   const update = () => {
     if (asked) return;
@@ -652,6 +722,7 @@ export function showApp(root, app, { engine, settings, lang, signIn }) {
       keepAwake();
       rows.update();
       bar.update();
+      news.update();
       root.classList.toggle('speaking', app.speaking !== null);
       screen?.update();
     });

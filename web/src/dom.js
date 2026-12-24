@@ -14,6 +14,7 @@ const PATHS = {
   people: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0113 0M16 5a3.5 3.5 0 010 6.500M18 14.500a6 6 0 013.5 5.5"/>',
   invite: '<circle cx="10" cy="8" r="3.5"/><path d="M3 20a7 7 0 0113-3.500M19 8v6M16 11h6"/>',
   chat: '<path d="M4 5h16v11H9l-5 4z"/>',
+  chatoff: '<path d="M8 5h12v11h-1M15 16H9l-5 4V5M3 3l18 18"/>',
   file: '<path d="M6 3h8l4 4v14H6zM14 3v4h4"/>',
   clip: '<path d="M20 11l-8.5 8.5a5 5 0 01-7-7L13 4a3.3 3.3 0 014.7 4.7l-8.5 8.5a1.7 1.7 0 01-2.4-2.4L14.5 7"/>',
   down: '<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>',
@@ -23,6 +24,7 @@ const PATHS = {
   headoff: '<path d="M4 14v-2a8 8 0 0116 0v2"/><rect x="3" y="14" width="4" height="6" rx="1.5"/><rect x="17" y="14" width="4" height="6" rx="1.5"/><path d="M3 3l18 18"/>',
   voloff: '<path d="M4 10v4h4l5 4V6L8 10zM17 10l4 4M21 10l-4 4"/>',
   server: '<rect x="3" y="3" width="18" height="7.500" rx="2"/><rect x="3" y="13.500" width="18" height="7.500" rx="2"/><path d="M7 6.750h.01M7 17.250h.01"/>',
+  copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 00-2-2H6a2 2 0 00-2 2v8a2 2 0 002 2h2"/>',
   close: '<path d="M6 6l12 12M18 6L6 18"/>',
   reply: '<path d="M9 7l-5 5 5 5M4 12h9a6 6 0 016 6"/>',
 };
