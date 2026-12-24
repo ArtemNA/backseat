@@ -3,7 +3,7 @@
 // the people at the right; settings in a window over them. What the buttons do, the stream's
 // element and the chat's log are app.js's own, given here as `ui`.
 
-import { persons } from './backseat.js';
+import { byOwner, persons } from './backseat.js';
 import { face as drawFace, h, icon, iconButton, initials, linked, nameColour, part } from './dom.js';
 import { readInvite } from './invite.js';
 import * as kept from './kept.js';
@@ -163,7 +163,7 @@ export function desktop(root, app, ui) {
   ]);
 
   const folkShown = here => watching(here) && !only ? folkBeside && !open.history : open.folk;
-  const folkColumn = here => part('div', { class: 'column folk' }, () => !looking && folkShown(here) && { all: persons(app.members(here).filter(m => !m.mine)), me: app.myName }, now => now && [
+  const folkColumn = here => part('div', { class: 'column folk' }, () => !looking && folkShown(here) && { all: persons(byOwner(app.members(here), app.myName).others), me: app.myName }, now => now && [
     caption(own.online(app.headcount(here))),
     h('div', { class: 'side-scroll' },
       h('div', { class: 'person' }, face(now.me, app.me, 32), h('span', { class: 'two' }, h('span', { class: 'name' }, own.you(now.me)))),
