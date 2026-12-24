@@ -131,10 +131,13 @@ test('back at the server with the same place: asked for once more, as the word m
 
 test('no picture on an open link: asked for anew, less and less often', async t => {
   const stats = [], { links, sent, tick } = setup(t, stats);
-  const asks = async looks => { sent.length = 0; for (let i = 0; i < looks; i++) await tick(); return sent.filter(m => m.type === 'subscribe').length; };
-  assert.deepEqual([await asks(2), await asks(1), await asks(5), await asks(1)], [0, 1, 0, 1]);
+  const asks = async looks => { sent.length = 0; for (let i = 0; i < looks; i++) await tick(); return sent.map(m => m.type).join(' '); };
+  // The word alone ends nothing that a slow streamer has begun.
+  assert.deepEqual([await asks(1), await asks(1), await asks(5)], ['', 'subscribe', '']);
+  assert.equal(await asks(1), 'unsubscribe subscribe');
+  assert.deepEqual([await asks(15), await asks(1)], ['subscribe', 'unsubscribe subscribe']);
   links.up = () => false;
-  assert.equal(await asks(20), 0, 'its link is being made: `open` asks');
+  assert.equal(await asks(20), '', 'its link is being made: `open` asks');
 });
 
 test('a picture that came is not asked for anew', async t => {
