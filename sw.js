@@ -34,9 +34,9 @@ async function told(data) {
   const chosen = await store.get('language').catch(() => null);
   const text = STRINGS[pickLanguage([chosen, ...navigator.languages], Object.keys(STRINGS))].push;
   try {
-    const [mine, people = {}, rooms = {}] = await Promise.all(['push', 'people', 'rooms'].map(store.get));
+    const [mine, people = {}, rooms = {}, settings] = await Promise.all(['push', 'people', 'rooms', 'settings'].map(store.get));
     const got = await read(data.arrayBuffer(), mine.master, Object.keys(people));
-    const all = shown(got, { name: people[got.from], roomName: rooms[got.room], text });
+    const all = shown(got, { name: people[got.from], roomName: rooms[got.room], text, open: settings?.lockText });
     await store.change('waiting', (old = []) => [...old, ...messages(got)].slice(-WAITING));
     if (all.length) return all;
   } catch { /* not read: said so below */ }
@@ -57,7 +57,11 @@ self.addEventListener('notificationclick', event => {
   event.notification.close();
   event.waitUntil((async () => {
     const pages = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    // Where the page goes, open or not (src/app.js).
+    await store.set({ open: event.notification.tag }).catch(() => {});
     const page = pages.find(p => new URL(p.url).pathname === new URL(self.registration.scope).pathname);
-    await (page ? page.focus() : self.clients.openWindow('./'));
+    if (!page) return self.clients.openWindow('./');
+    await page.focus();
+    page.postMessage('open');
   })());
 });
