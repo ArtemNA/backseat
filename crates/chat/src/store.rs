@@ -77,6 +77,11 @@ pub trait ChatStore: Send {
         let _ = (scope, name);
         Ok(vec![])
     }
+    /// `name_keys` of every room (a direct connection's own room is none).
+    fn name_keys_anywhere(&self, name: &str) -> Result<Vec<String>, String> {
+        let _ = name;
+        Ok(vec![])
+    }
     /// Keeps `key` as one for `name` in `scope` (the first seen, or one the user trusted).
     fn add_name_key(&mut self, scope: &str, name: &str, key: &str) -> Result<(), String> {
         let _ = (scope, name, key);
@@ -303,6 +308,12 @@ impl ChatStore for SqliteStore {
     fn name_keys(&self, scope: &str, name: &str) -> Result<Vec<String>, String> {
         let mut q = self.db.prepare_cached("SELECT key FROM known_names WHERE scope = ?1 AND name = ?2").map_err(|e| e.to_string())?;
         let rows = q.query_map(rusqlite::params![scope, name], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    fn name_keys_anywhere(&self, name: &str) -> Result<Vec<String>, String> {
+        let mut q = self.db.prepare_cached("SELECT DISTINCT key FROM known_names WHERE name = ?1 AND substr(scope, 1, length(?2)) <> ?2").map_err(|e| e.to_string())?;
+        let rows = q.query_map(rusqlite::params![name, crate::engine::DIRECT_ROOM], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 

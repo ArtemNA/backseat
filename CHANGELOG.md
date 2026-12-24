@@ -6,6 +6,8 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **Chat and files wait for your *Trust* too.** Someone who comes under a name you know, but with another security key, or whose name is not the one the room shows, now gets nothing from you until you press *Trust*: no room history, no new messages, no files. Before, only their voice and stream waited. Once you trust them (and they you, if they are asked too), both of you catch up on what was missed. Each person decides for their own app: the room's chat still passes through those in the room who trust them, or who have not updated.
 
+**Nobody passes for someone you know.** A new message is taken only under the name its sender proved. One in the room's history whose name you know in that room with another security key, or that is your own, shows the start of its author's key next to the name (*Bob · 1a2b3c4d*). That can also be your friend from before a reinstall, so nothing is hidden.
+
 ## 0.6.0-beta.1
 
 **Only 0.5 and later talk to each other now.** Versions before 0.5 no longer connect with this one: no chat, voice or stream with them. When a friend in your room still has one, a bar at the top says who, so you can ask them to update (in their app: Settings, Updates). Your own rooms, chat history, keys and settings stay as they are, whatever version you update from.

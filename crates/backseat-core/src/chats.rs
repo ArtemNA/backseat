@@ -502,6 +502,8 @@ pub fn trust_held(room: &str, peer: u64, key: &str) {
         // kept for it: trusted for now only (else a click made anyone that name: round 8).
         if h.shown.is_none() {
             e.trust(&h.name, &h.key);
+            let name = e.person_name(&h.name, &h.key);
+            state().lock().unwrap().names.insert(h.key.clone(), name);
         }
     }
     let_in(&h);
@@ -529,6 +531,13 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
         Event::File { file_id, state: chat::FileState::Done { path } } => Some((file_id.clone(), chat::files::assess(&path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), path))),
         _ => None,
     };
+    // The name to show for someone (looked up before the chat's lock: it reads the store). The
+    // one a member online proved stays: one on an old message of theirs does not replace it.
+    let named = engine.upgrade().and_then(|en| match &e {
+        Event::Message { msg, live } => (*live || !en.peers().iter().any(|(_, k, _)| *k == msg.author)).then(|| en.person_name(&msg.name, &msg.author)),
+        Event::Peer { key, name, .. } | Event::Direct { key, name, .. } => Some(en.person_name(name, key)),
+        _ => None,
+    });
     let mut st = state().lock().unwrap();
     if let Some((id, a)) = assessed {
         st.assessed.insert(id, a);
@@ -549,7 +558,9 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
             for id in auto {
                 auto_download(engine.clone(), id, msg.author.clone());
             }
-            st.names.insert(msg.author.clone(), msg.name.clone());
+            if let Some(n) = named {
+                st.names.insert(msg.author.clone(), n);
+            }
             // A private chat is one, whichever room it came through (it lives on "Home").
             let dm = msg.conv.starts_with("dm:");
             let here = st.viewing.as_ref().is_some_and(|(r, c)| *c == msg.conv && (dm || r == room));
@@ -586,12 +597,12 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
                     st.direct_pair = Some(pair);
                 }
             }
-            st.names.insert(key, name);
+            st.names.insert(key, named.unwrap_or(name));
         }
         Event::Upload { file_id, peer, sent, size } => {
             st.uploads.entry(file_id).or_default().insert(peer, (sent, size));
         }
-        Event::Direct { key, name, what, id, text, .. } => direct_step = Some((key, name, what, id, text)),
+        Event::Direct { key, name, what, id, text, .. } => direct_step = Some((key, named.unwrap_or(name), what, id, text)),
         // The links know (`attach`), the UI reads it there.
         Event::TooOld { .. } => {}
         Event::InBetween { key, name, .. } => {
@@ -819,7 +830,8 @@ pub fn chat_messages_before(room: &str, conv: &str, before: Option<i64>, limit: 
         .into_iter()
         .map(|m| {
             let mine = m.author == me;
-            MsgView { delivered: if mine { e.delivered(&m.id) } else { 0 }, id: m.id, mine, author: m.author, name: m.name, ts: m.ts, text: m.text, embeds: m.embeds, files: m.files }
+            let name = e.name_shown(&m);
+            MsgView { delivered: if mine { e.delivered(&m.id) } else { 0 }, id: m.id, mine, author: m.author, name, ts: m.ts, text: m.text, embeds: m.embeds, files: m.files }
         })
         .collect()
 }
@@ -901,7 +913,7 @@ fn name_from_history(e: &Engine, convs: &[String], me: &str) {
     for (c, other) in missing {
         // The newest of theirs among the last 200 (a long one-sided run can leave none: then
         // the key, as before, until they write or come).
-        let name = e.history(&c, None, 200).into_iter().rev().find(|m| m.author == other && !m.name.is_empty()).map(|m| m.name);
+        let name = e.history(&c, None, 200).into_iter().rev().find(|m| m.author == other && !m.name.is_empty()).map(|m| e.person_name(&m.name, &m.author));
         if let Some(n) = name {
             state().lock().unwrap().names.entry(other).or_insert(n);
         }
@@ -918,6 +930,7 @@ pub fn chat_dms() -> Vec<DmItem> {
     for (r, e, alive) in &engines {
         if *alive {
             for (_, k, n) in e.peers() {
+                let n = e.person_name(&n, &k);
                 online.entry(k).or_insert((r.clone(), n));
             }
         }
@@ -971,7 +984,8 @@ pub fn chat_search(mut q: chat::Search, limit: usize) -> Vec<Found> {
         .into_iter()
         .map(|m| {
             let mine = m.author == me;
-            Found { conv: m.conv.clone(), msg: MsgView { delivered: if mine { e.delivered(&m.id) } else { 0 }, id: m.id, mine, author: m.author, name: m.name, ts: m.ts, text: m.text, embeds: m.embeds, files: m.files } }
+            let name = e.name_shown(&m);
+            Found { conv: m.conv.clone(), msg: MsgView { delivered: if mine { e.delivered(&m.id) } else { 0 }, id: m.id, mine, author: m.author, name, ts: m.ts, text: m.text, embeds: m.embeds, files: m.files } }
         })
         .collect()
 }

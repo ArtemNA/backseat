@@ -34,6 +34,16 @@ const GET_PER_FRAME: usize = 200;
 /// 5 minutes apart, review 2026-12-02). Let go of at each resync (ids never answered).
 const MAX_ASKED: usize = 50_000;
 
+/// Whether a name ends as one marked by `Engine::name_shown` (" · 1a2b3c4d", with any such
+/// sign): someone may write another's key start into their own name.
+fn looks_marked(name: &str) -> bool {
+    let end: Vec<char> = name.chars().rev().take(11).collect();
+    end.len() == 11 && end[..8].iter().all(char::is_ascii_hexdigit) && end[8] == ' ' && !end[9].is_alphanumeric() && end[10] == ' '
+}
+
+/// How a direct connection's own room chat begins (`room_conv` of "direct-<random>"): one that
+/// is no room anyone shares, its names known for that connection only.
+pub const DIRECT_ROOM: &str = "room:direct-";
 /// Everyone's "have" is asked again this often (a message sent while a link was not up).
 const RESYNC_MS: i64 = 5 * 60_000;
 
@@ -335,6 +345,47 @@ impl Engine {
     pub fn trust(&self, name: &str, key: &str) {
         if let Err(e) = self.write(|s| s.add_name_key(&self.room, &crate::files::name_key(name), key)) {
             eprintln!("chat: cannot keep a name's key: {e}");
+        }
+    }
+
+    /// The name `m` is shown under. Its author wrote it there, and one with a changed app could
+    /// write anyone's: one that is ours, or known with other keys only (an old key of the same
+    /// person, before a reinstall, or someone else under their name), has the start of its
+    /// author's key after it.
+    pub fn name_shown(&self, m: &Message) -> String {
+        // By the names known in the message's own room, whichever room's engine shows it (a
+        // search finds them all). A private chat has none, nor has a direct connection.
+        if m.conv.starts_with("room:") && !m.conv.starts_with(DIRECT_ROOM) {
+            self.name_for(&m.name, &m.author, |s, name| s.name_keys(&m.conv, name))
+        } else {
+            self.person_name(&m.name, &m.author)
+        }
+    }
+
+    /// `name_shown` outside any room (private chats): by the names known in all of them,
+    /// whichever engine is asked. (Ours is this engine's: it may differ by room.)
+    pub fn person_name(&self, name: &str, key: &str) -> String {
+        self.name_for(name, key, |s, name| s.name_keys_anywhere(name))
+    }
+
+    fn name_for(&self, name: &str, key: &str, known: impl FnOnce(&dyn ChatStore, &str) -> Result<Vec<String>, String>) -> String {
+        // Without invisible or direction characters.
+        let shown = crate::files::shown_name(name);
+        if key == self.my_key {
+            return shown;
+        }
+        let said = crate::files::name_key(&shown);
+        // Ours is marked on anyone else, also on one let in under it.
+        let ours = said == crate::files::name_key(&self.my_name());
+        // (A store error marks it.)
+        if !said.is_empty() && !ours && !looks_marked(&shown) && self.read(|s| known(s, &said)).is_ok_and(|k| k.is_empty() || k.iter().any(|k| k == key)) {
+            return shown;
+        }
+        let start: String = key.chars().take(8).collect();
+        if shown.is_empty() {
+            start
+        } else {
+            format!("{shown} · {start}")
         }
     }
 
@@ -989,6 +1040,12 @@ impl Engine {
                     eprintln!("chat: a message from {peer} refused: {e}");
                     return;
                 }
+                // Shown under that name: only the one its sender proved. (A synced one may be older
+                // than a name's change; how it is shown: `name_shown`.)
+                if live && crate::files::name_key(&m.name) != crate::files::name_key(&p.name) {
+                    eprintln!("chat: a message from {peer} refused: not the name it proved");
+                    return;
+                }
                 if live {
                     out.push((peer, frame(&Frame::Ack { id: m.id.clone() })));
                 }
@@ -1564,6 +1621,80 @@ mod tests {
         n.engines[&2].on_frame(1, &frame(&Frame::Msg { m: old, live: true }));
         assert!(n.texts(2, &room).is_empty());
         assert!(n.engines[&2].history(&room_conv("q"), None, 10).is_empty());
+    }
+
+    /// Nobody writes under another's name: a live message carries the name its sender proved; a
+    /// synced one under a name known here with another key (or ours) shows its author's key,
+    /// until the user trusts it. No message is lost for it.
+    #[test]
+    fn a_message_under_anothers_name_is_not_shown_as_theirs() {
+        let room = room_conv("r");
+        let mut n = Net::new();
+        let (a, b, zed) = ids();
+        let (a_key, zed_key) = (a.public(), zed.public());
+        let start = &zed_key[..8];
+        let now = n.clock.load(Ordering::SeqCst);
+        // What C has kept.
+        let mut kept = SqliteStore::memory().unwrap();
+        for (i, m) in [
+            zed.write(&room, "\u{0412}", now, "as B", None, vec![]),
+            zed.write(&room, "a", now, "as us", None, vec![]),
+            zed.write(&room, "\u{200b}", now, "as nobody", None, vec![]),
+            zed.write(&room, "\u{202e}Zed before", now, "renamed", None, vec![]),
+            b.write(&room, "B", now, "B itself", None, vec![]),
+            a.write(&room, "B", now, "ours, once B", None, vec![]),
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(kept.add(m).unwrap(), "{i}");
+        }
+        let dm = zed.write(&dm_conv(&a_key, &zed_key), "B", now, "private", None, vec![]);
+        let live = |name: &str, text: &str| frame(&Frame::Msg { m: zed.write(&room, name, now, text, None, vec![]), live: true });
+        let frames = [live("B", "live as B"), live("Nobody", "live as nobody"), live("ZED", "live as Zed")];
+        n.add(1, "A", "r", SqliteStore::memory().unwrap(), a);
+        n.add(2, "B", "r", SqliteStore::memory().unwrap(), b);
+        n.add(3, "C", "r", kept, Identity::generate());
+        n.add(4, "Zed", "r", SqliteStore::memory().unwrap(), zed);
+        n.link(1, 2);
+        n.link(1, 4);
+        for f in &frames {
+            n.engines[&1].on_frame(4, f);
+        }
+        assert_eq!(n.texts(1, &room), ["live as Zed"]);
+        n.link(1, 3);
+        let e = &n.engines[&1];
+        let shown: HashMap<String, String> = e.history(&room, None, 100).iter().map(|m| (m.text.clone(), e.name_shown(m))).collect();
+        let want = [
+            ("live as Zed", "ZED".to_string()),
+            ("as B", format!("\u{0412} · {start}")),
+            ("as us", format!("a · {start}")),
+            ("as nobody", start.to_string()),
+            ("renamed", "Zed before".to_string()),
+            ("B itself", "B".to_string()),
+            ("ours, once B", "B".to_string()),
+        ];
+        assert_eq!(shown, want.map(|(t, n)| (t.to_string(), n)).into());
+        // The names of the message's own room, whichever engine shows it.
+        let other = Engine::new(Identity::generate(), "D", room_conv("q"), Box::new(SqliteStore::memory().unwrap()), |_, _| {}, |_| {});
+        other.write(|s| s.add_name_key(&room, "b", "another")).unwrap();
+        let m = e.history(&room, None, 100).into_iter().find(|m| m.text == "B itself").unwrap();
+        assert_ne!(other.name_shown(&m), "B");
+        // A private chat: the same through any engine, also one of a room where nobody is known.
+        assert_eq!(e.name_shown(&dm), format!("B · {start}"));
+        assert_eq!(other.name_shown(&dm), format!("B · {start}"));
+        // Someone else's key start written into a name does not pass for the mark.
+        assert_eq!(e.person_name("B · 1a2b3c4d", &zed_key), format!("B · 1a2b3c4d · {start}"));
+        assert_eq!(e.person_name("Zed 1a2b3c4d", &zed_key), "Zed 1a2b3c4d");
+        let direct = room_conv("direct-1");
+        e.write(|s| s.add_name_key(&direct, "b", &zed_key)).unwrap();
+        assert_eq!(e.name_shown(&dm), format!("B · {start}"), "a direct connection's names say nothing");
+        // Trusted: it is theirs too.
+        e.trust("B", &zed_key);
+        assert_eq!(e.name_shown(&dm), "B");
+        // Ours is not, also for one let in under it.
+        e.trust("A", &zed_key);
+        assert_eq!(e.person_name("A", &zed_key), format!("A · {start}"));
     }
 
     #[test]
