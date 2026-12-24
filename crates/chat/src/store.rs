@@ -209,7 +209,17 @@ impl SqliteStore {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|x| x.to_string())?;
         }
-        let mut s = Self::with(Connection::open(path).map_err(e)?)?;
+        let mut db = Connection::open(path).map_err(e)?;
+        // Held by another program for a moment, SQLite opens it for reading only: nothing was kept
+        // or shown until the next start. Asked again; a file that is really read-only stays so.
+        for _ in 0..8 {
+            if !db.is_readonly("main").map_err(e)? {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            db = Connection::open(path).map_err(e)?;
+        }
+        let mut s = Self::with(db)?;
         s.path = Some(path.to_path_buf());
         Ok(s)
     }
