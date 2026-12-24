@@ -560,13 +560,13 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     if (fresh && auto) inSight.observe(card);
     return card;
   };
-  const message = (m, conv, answer, { said, sent }) => h('article', { class: 'message' }, face(app.name(m.author), m.author, 36), h('div', { class: 'body' },
+  const message = (m, conv, answer, { said, sent, cancel }) => h('article', { class: 'message' }, face(app.name(m.author), m.author, 36), h('div', { class: 'body' },
     h('div', { class: 'by' }, h('strong', {}, m.author === app.me ? app.myName : app.name(m.author)), h('time', { datetime: new Date(m.ts).toISOString() }, clock.format(m.ts))),
     m.reply_to && h('div', { class: 'answered' }, said ? lastLine(said) : '\u2026'),
     m.text && h('div', { class: 'text', onclick: e => { if (!e.target.closest('a') && !getSelection().toString()) menu(m, conv, answer); } }, linked(m.text)),
     ...(m.files ?? []).map(f => fileCard(f, conv, m.author, app.isNew(m))),
     ...(m.embeds ?? []).filter(e => /^https?:\/\//i.test(e.url) && URL.canParse(e.url)).map(e => h('a', { class: 'file', href: e.url, target: '_blank', rel: 'noopener noreferrer' }, thumb(e.thumb), h('div', {}, h('div', { class: 'sub' }, e.site), h('div', { class: 'filename' }, e.title)))),
-    sent && h('div', { class: 'sub' }, text.sent[sent])));
+    sent && h('div', { class: 'sub' }, text.sent[sent], cancel && h('button', { type: 'button', class: 'undo', onclick: () => app.cancel(m.id) }, text.cancel))));
 
   /** A chat's messages and the field to write in: [log, composer]. */
   const chat = (conv, to) => {
@@ -574,14 +574,14 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     const answer = m => { reply = m; answering.update(); field.focus(); };
     const log = h('div', { class: 'log', role: 'log', tabindex: 0 }, part('div', { class: 'messages' }, () => {
       const all = app.history(conv, { limit });
-      return { all, people: [...new Set(all.map(m => m.author))].map(k => app.name(k)), sent: sentStates(all, app) };
-    }, ({ all, sent }) => {
+      return { all, people: [...new Set(all.map(m => m.author))].map(k => app.name(k)), sent: sentStates(all, app), cancel: all.filter(m => m.author === app.me && app.canCancel(m.id)).map(m => m.id) };
+    }, ({ all, sent, cancel }) => {
       let today = null;
       if (!all.length) return h('p', { class: 'quiet' }, text.empty);
       return all.flatMap(m => {
         const date = day.format(m.ts), next = date !== today;
         today = date;
-        return [next && h('h2', { class: 'day' }, date), message(m, conv, answer, { said: all.find(x => x.id === m.reply_to), sent: sent[m.id] })];
+        return [next && h('h2', { class: 'day' }, date), message(m, conv, answer, { said: all.find(x => x.id === m.reply_to), sent: sent[m.id], cancel: cancel.includes(m.id) })];
       });
     }));
     log.update = () => {

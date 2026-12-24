@@ -30,6 +30,8 @@ pub struct MsgMenu {
     author: String,
     mine: bool,
     text: String,
+    /// Ours, to be taken back while nobody has it: its id.
+    cancel: Option<String>,
 }
 
 pub struct ChatPanel {
@@ -315,7 +317,7 @@ impl Shell {
         if key != p.shown_key {
             // A chat opened: how much in it is unread, before it counts as seen below.
             // STREAMER_DEBUG_NO_NEW_LINE: not read (the spoiled variant: it opens at the end).
-            p.opened_unread = if std::env::var_os("STREAMER_DEBUG_NO_NEW_LINE").is_none() { chats::chat_unread_of(&p.room, &p.current()) } else { 0 };
+            p.opened_unread = if std::env::var_os("STREAMER_DEBUG_NO_NEW_LINE").is_none() { chats::chat_unread_of(&p.current()) } else { 0 };
             p.shown_key = key.clone();
             p.stick = true;
             p.new_from = None;
@@ -695,6 +697,9 @@ impl Shell {
         if !m.mine && self.chat.conv.is_none() && self.chat.peers.iter().any(|(_, k, _)| *k == m.author) {
             items.push(("dm", t("chat.menu_dm")));
         }
+        if m.cancel.is_some() {
+            items.push(("cancel", t("chat.cancel_message")));
+        }
         items
     }
 
@@ -739,8 +744,19 @@ impl Shell {
                     self.open_conv(Some(c), window, cx);
                 }
             }
+            "cancel" => {
+                if let Some(id) = m.cancel {
+                    self.cancel_message(id, cx);
+                }
+            }
             _ => {}
         }
+        cx.notify();
+    }
+
+    /// Takes back a message nobody has yet. Too late: it is read again as it is, delivered.
+    fn cancel_message(&mut self, id: String, cx: &mut Context<Self>) {
+        cx.background_executor().spawn(async move { chats::chat_take_back(&id) }).detach();
         cx.notify();
     }
 
@@ -755,6 +771,7 @@ impl Shell {
                 "reply" => "icons/reply.svg",
                 "dm" => "icons/message-square.svg",
                 "copy_link" => "icons/link.svg",
+                "cancel" => "icons/close.svg",
                 _ => "icons/copy.svg",
             };
             // It acts on the message box, in the main window.
@@ -1093,7 +1110,7 @@ impl Shell {
             body = body.child(self.file_card(m, f, cx));
         }
         // (Copying is on code blocks only: a whole message's copy button was clutter.)
-        let menu = MsgMenu { at: point(px(0.), px(0.)), selected: String::new(), link: None, name: m.name.clone(), author: m.author.clone(), mine: m.mine, text: m.text.clone() };
+        let menu = MsgMenu { at: point(px(0.), px(0.)), selected: String::new(), link: None, name: m.name.clone(), author: m.author.clone(), mine: m.mine, text: m.text.clone(), cancel: m.can_cancel.then(|| m.id.clone()) };
         // Ours: not with anyone yet (always said), or with how many (the last one only).
         let status = match (m.mine, m.delivered) {
             (false, _) => None,
@@ -1160,7 +1177,19 @@ impl Shell {
                     .flex_col()
                     .when(head, |d| d.child(div().flex().items_baseline().gap_2().child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(m.name.clone())).child(div().text_xs().text_color(rgb(color::muted())).child(when(m.ts)))))
                     .child(body)
-                    .children(status.map(|(text, icon, c)| div().pt_0p5().flex().items_center().gap_1().text_xs().text_color(rgb(c)).child(Icon::default().path(icon).xsmall()).child(text))),
+                    .children(status.map(|(text, icon, c)| div().pt_0p5().flex().items_center().gap_1().text_xs().text_color(rgb(c)).child(Icon::default().path(icon).xsmall()).child(text).when(m.can_cancel, |d| {
+                        let id = m.id.clone();
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("cancel-{id}")))
+                                .ml_1()
+                                .cursor_pointer()
+                                .text_color(rgb(color::link()))
+                                .hover(|s| s.underline())
+                                .child(t("chat.cancel"))
+                                .on_click(cx.listener(move |s, _, _, cx| s.cancel_message(id.clone(), cx))),
+                        )
+                    }))),
             )
             .child(tools)
             .into_any_element()

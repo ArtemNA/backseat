@@ -108,8 +108,8 @@ export class Backseat extends EventTarget {
   /** The room we are in voice in, and the stream we watch: {place, watch}; null: none. */
   speaking = null;
   watching = null;
-  /** Chat to the number of messages not seen. */
-  unread;
+  /** Chat to the number of messages not read here or on another device of ours (`#recount`). */
+  unread = {};
   /** The chats' files (`Files`). */
   files;
   /** The chat in front of the person; null: none. */
@@ -119,11 +119,10 @@ export class Backseat extends EventTarget {
   #fresh = new Set();
 
   /** What `start` read from the browser. */
-  constructor({ engine, profile, saved, push, without, names, unread, ids = {} }) {
+  constructor({ engine, profile, saved, push, without, names, ids = {} }) {
     super();
     this.#ids = ids;
     [this.#engine, this.#profile, this.#push, this.#without, this.#names] = [engine, profile, push, without, names];
-    this.unread = unread;
     this.files = new Files({ store: filestore, sha: () => new engine.Sha(), carriers: () => this.#carriers() });
     this.files.addEventListener('change', () => this.#changed());
     this.files.addEventListener('not-kept', e => this.dispatchEvent(new CustomEvent('not-kept', { detail: e.detail })));
@@ -141,12 +140,19 @@ export class Backseat extends EventTarget {
       // It did not open once only: it is good, and stays.
       if (damaged) await kept.set({ damaged: false });
     }
-    const app = new Backseat({ engine, profile, saved: saved.filter(r => /^wss?:\/\//.test(r.server) && URL.canParse(r.server)), push, without, names: { ...names }, unread: { ...unread }, ids });
+    const app = new Backseat({ engine, profile, saved: saved.filter(r => /^wss?:\/\//.test(r.server) && URL.canParse(r.server)), push, without, names: { ...names }, ids });
     // Who wrote what is kept, for those no link was made with here.
     app.#names = { ...app.places[0]?.chat.authors(), ...app.#names };
     app.#devices = await devicesRoom(profile);
     app.#meet();
     app.#keep(app.files.start());
+    const chat = app.places[0]?.chat;
+    if (chat && Object.keys(unread).length) {
+      // Counted by the page itself once: the engine does it now.
+      for (const [conv, n] of Object.entries(unread)) chat.unreadLast(conv, n);
+      if (await chat.save()) app.#keep(kept.set({ unread: {} }));
+    }
+    app.#recount();
     return app;
   }
 
@@ -168,7 +174,7 @@ export class Backseat extends EventTarget {
   async remove(place) {
     if (this.speaking === place) this.leaveVoice();
     if (this.watching?.place === place) this.unwatch();
-    if (this.unread[place.conv]) this.#count(place.conv, 0);
+    this.#read(place.conv);
     this.places = this.places.filter(p => p !== place);
     delete this.#ids[`${place.saved.server}|${place.saved.room}`];
     await this.#keepRooms();
@@ -269,12 +275,18 @@ export class Backseat extends EventTarget {
       if (message.author === this.me) for (const p of this.places) p.chat.passOn(message.conv);
       else {
         this.#names[message.author] ??= chat.personName(message.name, message.author);
-        if (message.conv !== this.viewing || document.hidden) this.#count(message.conv, (this.unread[message.conv] ?? 0) + 1);
+        if (message.conv === this.viewing && !document.hidden) this.#read(message.conv);
+        else this.#recount();
       }
       this.dispatchEvent(new CustomEvent('message', { detail: e.detail }));
       this.#changed();
     });
     chat.addEventListener('delivered', () => this.#changed());
+    chat.addEventListener('read', () => this.#recount());
+    chat.addEventListener('cancelled', ({ detail: { id } }) => {
+      for (const other of this.#chats()) other.tellCancelled(id);
+      this.#changed();
+    });
     chat.addEventListener('key-changed', () => this.#changed());
     chat.addEventListener('busy', e => {
       if (!yields(this.#busy, e.detail.since, e.detail.now)) return;
@@ -389,11 +401,21 @@ export class Backseat extends EventTarget {
   search(text) { return this.places[0]?.chat.search(text) ?? []; }
   delivered(id) { return this.places[0]?.chat.delivered(id) ?? 0; }
   onOurDevice(id) { return this.places[0]?.chat.onOurDevice(id) ?? false; }
+  canCancel(id) { return this.places[0]?.chat.canCancel(id) ?? false; }
+  /** Takes back our message, which nobody else has yet, here and on our other devices; false: too late. */
+  cancel(id) {
+    const done = this.places[0]?.chat.cancel(id) ?? false;
+    if (!done) this.#changed();
+    return done;
+  }
   /** Whether a message came while we are here: its pictures come by themselves. */
   isNew(message) { return this.#fresh.has(message.id) || message.ts >= this.#since; }
 
   /** The chats by which a file may be had: our other devices are in any, its owner in those the engine knows. */
-  #carriers() { return [...this.#meetings.values(), ...this.places].map(p => p.chat); }
+  #carriers() { return this.#chats(); }
+
+  /** Every room's and our devices'. */
+  #chats() { return [...this.#meetings.values(), ...this.places].map(p => p.chat); }
 
   /** Sends a message, now or once someone it is for is here; throws as `RoomChat.send`, but never 'nobody'. */
   send(conv, text, replyTo) { this.#send(conv, (chat, later) => chat.send(conv, text, replyTo, later)); }
@@ -430,13 +452,20 @@ export class Backseat extends EventTarget {
   /** The person has this chat in front of them now; null: none. */
   view(conv) {
     this.viewing = conv;
-    if (conv && this.unread[conv] && !document.hidden) this.#count(conv, 0);
+    if (conv && this.unread[conv] && !document.hidden) this.#read(conv);
   }
 
-  #count(conv, n) {
-    if (n) this.unread[conv] = n;
-    else delete this.unread[conv];
-    this.#keep(kept.set({ unread: { ...this.unread } }));
+  /** A chat is read: our other devices hear of it, in whichever room each is. */
+  #read(conv) {
+    const ids = this.places[0]?.chat.readChat(conv) ?? [];
+    if (ids.length) for (const chat of this.#chats()) chat.tellRead(ids);
+    this.#recount();
+  }
+
+  /** Of the chats that can be opened here: another room's would stay for good. */
+  #recount() {
+    const all = Object.entries(this.places[0]?.chat.unread() ?? {});
+    this.unread = Object.fromEntries(all.filter(([conv]) => privateKeys(conv) || this.places.some(p => p.conv === conv)));
     this.#changed();
   }
 

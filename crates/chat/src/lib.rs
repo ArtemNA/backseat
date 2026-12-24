@@ -36,7 +36,7 @@ pub(crate) mod time {
     pub use web_time::{Instant, SystemTime, UNIX_EPOCH};
 }
 
-pub use engine::{Engine, Event, SendError};
+pub use engine::{CancelError, Engine, Event, SendError};
 pub use files::{DataLink, FileState};
 pub use model::{dm_conv, dm_keys, pair_id, room_conv, Embed, FileRef, Identity, Message, MAX_FILES};
 pub use store::{ChatStore, DaySum, LocalFile, Search, SqliteStore, HAS_CODE, HAS_FILE, HAS_IMAGE, HAS_LINK};

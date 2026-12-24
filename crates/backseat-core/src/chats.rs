@@ -30,7 +30,9 @@ static SOUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 static LAST_DING: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
 pub fn set_focused(on: bool) {
-    FOCUSED.store(on, Ordering::Relaxed);
+    if !FOCUSED.swap(on, Ordering::Relaxed) && on {
+        read_viewed();
+    }
 }
 
 pub fn set_sounds(on: bool) {
@@ -46,8 +48,8 @@ struct RoomChat {
 struct State {
     /// By room code.
     rooms: HashMap<String, RoomChat>,
-    /// Unread messages by (room, chat).
-    unread: HashMap<(String, String), u32>,
+    /// Unread messages by chat, as the store has them (`recount`).
+    unread: HashMap<String, u32>,
     /// The chat on screen (its new messages are read at once).
     viewing: Option<(String, String)>,
     /// The last name seen for each key.
@@ -312,6 +314,8 @@ fn start(s: &Arc<Session>, name: &str) -> bool {
         s.sign_members(move |to| signer.upgrade().map(|e| e.sign_member(me, to)));
     }
     start_ticker();
+    // What was not read before the start is not read still.
+    recount();
     GEN.fetch_add(1, Ordering::SeqCst);
     true
 }
@@ -400,6 +404,8 @@ fn start_ticker() {
             std::thread::sleep(std::time::Duration::from_secs(5));
             crate::dm_direct::prune();
             recheck_unlisted();
+            // Come while the chat was on screen with nobody there: read once they are back.
+            read_viewed();
             let here = crate::idle::at_hand();
             // Taken out first: in the `for` itself the lock would be held through the loop.
             let new = std::mem::take(&mut *NEW_IN.lock().unwrap());
@@ -613,6 +619,11 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
         _ => Some(engine.clone()),
     };
     let mut direct_step = None;
+    let mut count_again = matches!(e, Event::Read);
+    // Told in every room: our other devices may be in one that this engine is not of.
+    if let Event::Cancelled { id } = &e {
+        engines().iter().for_each(|x| x.tell_cancelled(id));
+    }
     // Whether files from its author may come by themselves here (0.5: only once allowed, for
     // the person or the room; a "no" anywhere stops them). Looked up before the chat's lock:
     // a direct connection's room is its pair, read under that same lock.
@@ -659,11 +670,8 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
             }
             // A private chat is one, whichever room it came through (it lives on "Home").
             let dm = msg.conv.starts_with("dm:");
-            let here = st.viewing.as_ref().is_some_and(|(r, c)| *c == msg.conv && (dm || r == room));
-            if msg.author != my && !here {
-                let key = (if dm { String::new() } else { room.to_string() }, msg.conv.clone());
-                *st.unread.entry(key).or_default() += 1;
-            }
+            let here = st.viewing.as_ref().is_some_and(|(_, c)| *c == msg.conv);
+            count_again = msg.author != my;
             // A sound for a new message from someone else, unless it shows in front of us now.
             // (Not for ones caught up on after being away.)
             let seen_now = here && FOCUSED.load(Ordering::Relaxed);
@@ -711,9 +719,13 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
             eprintln!("chat: the security key of a member changed ({})", crate::api::loggable(&name));
             st.key_changed.insert(key);
         }
-        Event::Delivered { .. } | Event::PeerGone { .. } | Event::File { .. } | Event::Busy { .. } => {}
+        Event::Delivered { .. } | Event::PeerGone { .. } | Event::File { .. } | Event::Busy { .. } | Event::Read | Event::Cancelled { .. } => {}
     }
     drop(st);
+    if count_again {
+        recount();
+        read_viewed();
+    }
     // A direct connection's step from a private chat: handled out of the chat's lock.
     if let Some((key, name, what, id, text)) = direct_step {
         crate::dm_direct::on_step(room, &key, &name, &what, &id, &text);
@@ -884,6 +896,14 @@ pub struct MsgView {
     pub files: Vec<chat::FileRef>,
     /// For our own messages: how many have it.
     pub delivered: usize,
+    /// Ours, and nobody has it yet: it can be taken back (`chat_take_back`).
+    pub can_cancel: bool,
+}
+
+fn msg_view(e: &Engine, m: chat::Message) -> MsgView {
+    let mine = m.author == e.my_key();
+    let delivered = if mine { e.delivered(&m.id) } else { 0 };
+    MsgView { name: e.name_shown(&m), delivered, can_cancel: mine && delivered == 0 && e.can_cancel(&m.id), id: m.id, mine, author: m.author, ts: m.ts, text: m.text, embeds: m.embeds, files: m.files }
 }
 
 /// A room's chats: its own first, then private ones (with history or with someone online
@@ -895,8 +915,7 @@ pub fn chat_convs(room: &str) -> Vec<ChatConv> {
     let history = e.history_convs();
     name_from_history(&e, &history, &me);
     let st = state().lock().unwrap();
-    // A private chat's are kept under no room (`""`): the same in every room it shows in.
-    let unread = |c: &str| st.unread.get(&(if c.starts_with("dm:") { String::new() } else { room.to_string() }, c.to_string())).copied().unwrap_or(0);
+    let unread = |c: &str| st.unread_in(c);
     let room_conv = e.room().to_string();
     // A direct connection: only the private chat with the other person (and those before).
     let direct = room_conv.starts_with("room:direct-");
@@ -930,61 +949,115 @@ pub fn chat_messages(room: &str, conv: &str, limit: usize) -> Vec<MsgView> {
 /// A chat's messages before `before` (ms; None: up to now), the last `limit`, oldest first.
 pub fn chat_messages_before(room: &str, conv: &str, before: Option<i64>, limit: usize) -> Vec<MsgView> {
     let Some((e, _)) = engine(room) else { return vec![] };
-    let me = e.my_key().to_string();
-    e.history(conv, before, limit)
-        .into_iter()
-        .map(|m| {
-            let mine = m.author == me;
-            let name = e.name_shown(&m);
-            MsgView { delivered: if mine { e.delivered(&m.id) } else { 0 }, id: m.id, mine, author: m.author, name, ts: m.ts, text: m.text, embeds: m.embeds, files: m.files }
-        })
-        .collect()
+    e.history(conv, before, limit).into_iter().map(|m| msg_view(&e, m)).collect()
 }
 
-/// A chat's unread count to 0 (read elsewhere: the local API). A room's chat by its room code.
-pub fn chat_mark_read(room: &str, conv: &str) {
-    let key = (if conv.starts_with("dm:") { String::new() } else { room.to_string() }, conv.to_string());
-    if state().lock().unwrap().unread.remove(&key).is_some() {
+/// Takes back our message `id`, which nobody has yet: here and on our other devices. False: it
+/// is too late. (Then, and when someone turns out to have it, it stays: `Engine::cancel`.)
+pub fn chat_take_back(id: &str) -> bool {
+    let done = engines().first().is_some_and(|e| e.cancel(id).inspect_err(|e| eprintln!("chat: a message is not taken back: {e:?}")).is_ok());
+    bump();
+    done
+}
+
+/// A chat was read (here, or through the local API): also for our other devices, in whichever
+/// room each is.
+pub fn chat_mark_read(conv: &str) {
+    let all = engines();
+    let Some(e) = all.first() else { return };
+    let ids = e.read_chat(conv);
+    if !ids.is_empty() {
+        all.iter().for_each(|e| e.tell_read(&ids));
+        recount();
+    }
+}
+
+/// The unread messages by chat, looked up anew. (The store is one: any engine reads it.)
+fn recount() {
+    // One at a time: a count looked up before another is not put in place after it.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(e) = engines().first().cloned() else { return };
+    let now: HashMap<String, u32> = e.unread().into_iter().collect();
+    let mut st = state().lock().unwrap();
+    if st.unread != now {
+        st.unread = now;
         GEN.fetch_add(1, Ordering::SeqCst);
     }
 }
 
-/// The chat on screen (None: none); its unread count goes to 0.
-pub fn chat_viewing(v: Option<(String, String)>) {
-    let mut st = state().lock().unwrap();
-    if let Some((r, c)) = &v {
-        // A private chat's unread is kept under no room (`on_event`).
-        let key = (if c.starts_with("dm:") { String::new() } else { r.clone() }, c.clone());
-        if st.unread.remove(&key).is_some() {
-            GEN.fetch_add(1, Ordering::SeqCst);
+/// The chat on screen is read when the person is there to see it.
+fn read_viewed() {
+    if FOCUSED.load(Ordering::Relaxed) {
+        let conv = state().lock().unwrap().viewing_unread();
+        // Asked only then: what it takes is not for every draw.
+        if let Some(conv) = conv.filter(|_| crate::idle::at_hand()) {
+            read_soon(vec![conv]);
         }
     }
-    st.viewing = v;
 }
 
-/// Unread messages in one chat (`conv` of `room`; a private chat's are under no room):
-/// a short look at the counts, no store read (`chat_dms` reads the whole history).
-pub fn chat_unread_of(room: &str, conv: &str) -> u32 {
-    let key = (if conv.starts_with("dm:") { String::new() } else { room.to_string() }, conv.to_string());
-    state().lock().unwrap().unread.get(&key).copied().unwrap_or(0)
+/// Off the caller's thread, which may draw the window: the store is written to.
+fn read_soon(convs: Vec<String>) {
+    std::thread::spawn(move || convs.iter().for_each(|c| chat_mark_read(c)));
+}
+
+impl State {
+    /// How many messages of `conv` count as unread: of the chat on screen none.
+    fn unread_in(&self, conv: &str) -> u32 {
+        if self.viewing.as_ref().is_some_and(|(_, c)| c == conv) {
+            return 0;
+        }
+        self.unread.get(conv).copied().unwrap_or(0)
+    }
+
+    /// The chat on screen, when some of it is not read.
+    fn viewing_unread(&self) -> Option<String> {
+        self.viewing.as_ref().map(|(_, c)| c).filter(|c| self.unread.contains_key(*c)).cloned()
+    }
+
+    /// Puts another chat on screen; gives those read by that: going from one chat to another
+    /// is the person's own doing, so both were in front of them.
+    fn view(&mut self, v: Option<(String, String)>) -> Vec<String> {
+        if self.viewing == v {
+            return vec![];
+        }
+        let left = self.viewing_unread();
+        let moved = self.viewing.is_some() && v.is_some();
+        self.viewing = v;
+        left.into_iter().chain(self.viewing_unread()).filter(|_| moved).collect()
+    }
+}
+
+/// The chat on screen (None: none). It counts as read here at once; for our other devices, and
+/// after a restart, once the person is there to see it. Called at every draw.
+pub fn chat_viewing(v: Option<(String, String)>) {
+    let read = state().lock().unwrap().view(v);
+    if read.is_empty() {
+        read_viewed();
+    } else {
+        GEN.fetch_add(1, Ordering::SeqCst);
+        read_soon(read);
+    }
+}
+
+/// Unread messages in one chat: a short look at the counts, no store read (`chat_dms` reads the
+/// whole history).
+pub fn chat_unread_of(conv: &str) -> u32 {
+    state().lock().unwrap().unread_in(conv)
 }
 
 /// Unread messages by room code (its own chat; private chats are counted on "Home",
-/// `chat_unread_dms`).
+/// `chat_unread_dms`), of the rooms that can be opened here.
 pub fn chat_unread_rooms() -> HashMap<String, u32> {
     let st = state().lock().unwrap();
-    let mut out = HashMap::new();
-    for ((r, _), n) in &st.unread {
-        if !r.is_empty() {
-            *out.entry(r.clone()).or_default() += n;
-        }
-    }
-    out
+    st.rooms.keys().map(|r| (r.clone(), st.unread_in(&chat::room_conv(r)))).filter(|(_, n)| *n > 0).collect()
 }
 
 /// Unread private messages, all together.
 pub fn chat_unread_dms() -> u32 {
-    state().lock().unwrap().unread.iter().filter(|((r, _), _)| r.is_empty()).map(|(_, n)| n).sum()
+    let st = state().lock().unwrap();
+    st.unread.keys().filter(|c| c.starts_with("dm:")).map(|c| st.unread_in(c)).sum()
 }
 
 /// A private chat for "Home": with whom, unread, and the room it can go through now (one
@@ -1063,7 +1136,7 @@ pub fn chat_dms() -> Vec<DmItem> {
         let other = if a == me { b } else { a }.to_string();
         listed.insert(other.clone());
         let on = online.get(&other);
-        out.push(DmItem { unread: st.unread.get(&(String::new(), c.clone())).copied().unwrap_or(0), name: st.names.get(&other).cloned().or_else(|| on.map(|o| o.1.clone())).unwrap_or_else(|| other.chars().take(8).collect::<String>()), via: on.map(|o| o.0.clone()), phone: phones.remove(&c), conv: c, key: other, history: true });
+        out.push(DmItem { unread: st.unread_in(&c), name: st.names.get(&other).cloned().or_else(|| on.map(|o| o.1.clone())).unwrap_or_else(|| other.chars().take(8).collect::<String>()), via: on.map(|o| o.0.clone()), phone: phones.remove(&c), conv: c, key: other, history: true });
     }
     let mut extra: Vec<DmItem> = online.iter().filter(|(k, _)| !listed.contains(*k)).map(|(k, (r, n))| DmItem { conv: chat::dm_conv(&me, k), key: k.clone(), name: n.clone(), unread: 0, via: Some(r.clone()), phone: None, history: false }).collect();
     extra.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1095,15 +1168,7 @@ pub fn chat_search(mut q: chat::Search, limit: usize) -> Vec<Found> {
         all.dedup();
         q.convs = all;
     }
-    let me = e.my_key().to_string();
-    e.search(&q, limit)
-        .into_iter()
-        .map(|m| {
-            let mine = m.author == me;
-            let name = e.name_shown(&m);
-            Found { conv: m.conv.clone(), msg: MsgView { delivered: if mine { e.delivered(&m.id) } else { 0 }, id: m.id, mine, author: m.author, name, ts: m.ts, text: m.text, embeds: m.embeds, files: m.files } }
-        })
-        .collect()
+    e.search(&q, limit).into_iter().map(|m| Found { conv: m.conv.clone(), msg: msg_view(&e, m) }).collect()
 }
 
 pub fn chat_any_room() -> Option<String> {
@@ -1239,6 +1304,26 @@ pub fn chat_upload_limited(room: &str, file_id: &str) -> bool {
 /// Whether a waiting download waits for a direct connection (too big for the relay).
 pub fn chat_needs_direct(room: &str, file_id: &str) -> bool {
     engine(room).is_some_and(|(e, _)| e.needs_direct(file_id))
+}
+
+#[cfg(test)]
+mod unread_tests {
+    use super::State;
+
+    #[test]
+    fn a_chat_on_screen_has_nothing_unread_and_is_read_when_left() {
+        let mut st = State { unread: [("dm:a:b".to_string(), 2), ("room:R".to_string(), 1)].into(), ..Default::default() };
+        let at = |c: &str| Some(("R".to_string(), c.to_string()));
+        assert_eq!((st.unread_in("dm:a:b"), st.unread_in("room:R"), st.unread_in("room:Q")), (2, 1, 0));
+        // The window opened by itself with this chat: maybe nobody is there.
+        assert!(st.view(at("room:R")).is_empty());
+        assert_eq!((st.unread_in("room:R"), st.viewing_unread().as_deref()), (0, Some("room:R")));
+        assert!(st.view(at("room:R")).is_empty(), "drawn again");
+        // To another one: someone does that.
+        assert_eq!(st.view(at("dm:a:b")), ["room:R", "dm:a:b"]);
+        assert!(st.view(None).is_empty());
+        assert_eq!(st.unread_in("dm:a:b"), 2, "until it is read in the store");
+    }
 }
 
 #[cfg(test)]

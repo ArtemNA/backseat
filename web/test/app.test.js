@@ -165,6 +165,24 @@ test('a stream closed while the server was away does not come on', () => {
   assert.deepEqual(sent, [{ type: 'unsubscribe', streamer: 1 }]);
 });
 
+test('what is read or taken back here is told in every room', t => {
+  globalThis.document = { hidden: false };
+  t.after(() => { delete globalThis.document; });
+  const [dm, gone] = [`dm:${'a'.repeat(64)}:${ME}`, 'room:GONE'], store = { [dm]: ['1', '2'], 'room:B': ['3'], [gone]: ['4'] };
+  const chat = room => ({ room, told: [], unread: () => Object.fromEntries(Object.entries(store).map(([c, ids]) => [c, ids.length])), tellRead(ids) { this.told.push(ids); },
+    readChat(conv) { const ids = store[conv] ?? []; delete store[conv]; return ids; }, cancel: id => id === '9' });
+  const [one, two] = ['room:A', 'room:B'].map(conv => Object.assign(place({}), { conv, chat: chat(conv) })), a = app(one, two);
+  a.unread = { [dm]: 2 };
+  document.hidden = true;
+  a.view(dm);
+  assert.deepEqual([store[dm], one.chat.told], [['1', '2'], []], 'nobody sees it');
+  document.hidden = false;
+  a.view(dm);
+  assert.deepEqual([one.chat.told, two.chat.told], [[['1', '2']], [['1', '2']]]);
+  assert.deepEqual(a.unread, { 'room:B': 1 }, 'a room that cannot be opened here has no count');
+  assert.deepEqual([a.cancel('9'), a.cancel('8')], [true, false]);
+});
+
 test('the places this phone had before it was closed are its own', t => {
   const [real, sockets] = [globalThis.WebSocket, []];
   globalThis.WebSocket = class { static OPEN = 1; readyState = 1; sent = []; constructor() { sockets.push(this); } send(text) { this.sent.push(JSON.parse(text)); } close() {} };

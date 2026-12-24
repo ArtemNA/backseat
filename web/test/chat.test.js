@@ -65,6 +65,30 @@ test('two members prove who they are, seal the link and talk', { skip }, async t
   assert.equal(ann.events.at(-1)[0], 'gone');
 });
 
+test('two devices of one person: taken back on both, read on both', { skip }, async t => {
+  const mine = newProfile(engine), [pc, phone] = pair(t, { profiles: [mine, mine], names: ['ann', 'ann'] }), room = pc.chat.room;
+  const heard = [];
+  for (const type of ['cancelled', 'read']) phone.chat.addEventListener(type, e => heard.push([type, e.detail.id]));
+  await settle();
+  const id = pc.chat.send(room, 'oops', undefined, true), has = at => at.chat.history(room).some(m => m.id === id);
+  await settle();
+  assert.deepEqual([has(pc), has(phone), phone.chat.canCancel(id)], [true, true, true], 'our other device is nobody else');
+  assert.equal(pc.chat.cancel(id), true);
+  pc.chat.tellCancelled(id);
+  await settle();
+  assert.deepEqual([has(pc), has(phone), pc.chat.cancel(id)], [false, false, false]);
+  assert.deepEqual(heard.filter(([type]) => type === 'cancelled'), [['cancelled', id]]);
+  // Someone else's, on both; read on the one.
+  const [bob] = pair(t, { profiles: [newProfile(engine), mine], names: ['bert', 'ann'] });
+  await settle();
+  bob.chat.send(room, 'hi');
+  await settle();
+  assert.equal(phone.chat.unread()[room] > 0, true);
+  const ids = phone.chat.readChat(room);
+  assert.equal(ids.length > 0, true);
+  assert.deepEqual([phone.chat.readChat(room), phone.chat.unread()[room]], [[], undefined]);
+});
+
 test('a second device is known by its signature before any link', { skip }, async t => {
   const profiles = [newProfile(engine), newProfile(engine)], [cat, bob] = pair(t, { profiles, names: ['cat', 'bob'] });
   // Cat's phone is member 7, and Bob is 2: no link between them.

@@ -189,6 +189,11 @@ enum What {
     Event { event: &'static str, name: String, ts: i64 },
 }
 
+/// The messages of `what`.
+fn ids(what: &[What]) -> impl Iterator<Item = String> + '_ {
+    what.iter().filter_map(|w| if let What::Message(m) = w { Some(m.id.clone()) } else { None })
+}
+
 /// A message in a notification: whole (`m`, kept by the phone when it opens) or, when it does not
 /// fit, only what is shown of it.
 fn item(w: &What, whole: bool) -> serde_json::Value {
@@ -297,6 +302,12 @@ impl Queue {
         let Some(s) = self.0.get_mut(&(k.key.clone(), k.device.clone())).filter(|s| s.sent_to != k.to.endpoint) else { return false };
         s.to = k.to.clone();
         true
+    }
+
+    /// The messages with the service now.
+    fn sending(&self, key: &str, device: &str) -> Vec<String> {
+        let s = self.0.get(&(key.to_string(), device.to_string()));
+        s.into_iter().flat_map(|s| ids(&s.sending)).collect()
     }
 
     fn done(&mut self, key: &str, device: &str, o: Outcome, now: i64) {
@@ -457,14 +468,18 @@ impl Engine {
     /// What came of a notification.
     pub fn pushed(&self, key: &str, device: &str, o: Outcome) {
         let kept = if o == Outcome::Gone { self.read(|s| s.push_addresses(self.room(), Some(key))).unwrap_or_default() } else { vec![] };
-        let gone = {
+        let (gone, sent) = {
             let queue = &mut self.push.state.lock().unwrap().queue;
             let gone = queue.0.get(&(key.to_string(), device.to_string())).filter(|_| o == Outcome::Gone).map(|s| s.sent_to.clone());
             // Only the old address is gone.
             let o = if kept.iter().any(|k| k.device == device && queue.moved(k)) { Outcome::Later(Some(0)) } else { o };
+            let sent = if o == Outcome::Sent { queue.sending(key, device) } else { vec![] };
             queue.done(key, device, o, self.now_ms());
-            gone
+            (gone, sent)
         };
+        for id in sent {
+            self.told(&id);
+        }
         if let Some(gone) = gone {
             if let Err(e) = self.write(|s| s.drop_endpoint(key, &gone)) {
                 eprintln!("chat: cannot drop a phone's address: {e}");
@@ -496,6 +511,16 @@ impl Engine {
 
     fn push_out(&self, now: i64) {
         let Some(send) = self.push.send.get() else { return };
+        let waiting: Vec<String> = self.push.state.lock().unwrap().queue.0.values().flat_map(|s| ids(&s.waiting)).collect();
+        // What was taken back meanwhile goes to nobody.
+        if !waiting.is_empty() {
+            let gone = self.read(|s| s.cancelled(&waiting)).unwrap_or_default();
+            if !gone.is_empty() {
+                for s in self.push.state.lock().unwrap().queue.0.values_mut() {
+                    s.waiting.retain(|w| !matches!(w, What::Message(m) if gone.contains(&m.id)));
+                }
+            }
+        }
         let due = self.push.state.lock().unwrap().queue.due(self.room(), now);
         due.into_iter().for_each(send);
     }
@@ -508,7 +533,7 @@ impl Engine {
         if !ours || m.author != from || m.ts < now - KEEP_DAYS * DAY_MS || m.ts > now + crate::engine::AHEAD_MS || m.verify().is_err() {
             return false;
         }
-        match self.write(|s| s.add(&m)) {
+        match self.write(|s| s.add_new(&m, true)) {
             Ok(new) => {
                 if new {
                     (self.events)(crate::Event::Message { msg: m, live: false });
@@ -689,6 +714,40 @@ mod tests {
         ann.pushed(&bob, DEVICE, Outcome::of(410, None));
         assert_eq!(ann.send(&room_conv("r"), "5", None), Err(SendError::NobodyOnline));
         assert_eq!(rooms(), [0; 3]);
+    }
+
+    #[test]
+    fn what_was_taken_back_goes_to_no_phone_and_what_went_is_not_taken_back() {
+        let (mut net, jobs, _) = ann_and_bobs_phone(&[ROOM]);
+        net.unlink(1, 2);
+        let (ann, bob) = (net.engines[&1].clone(), net.engines[&2].my_key().to_string());
+        let clock = net.clock.clone();
+        let send = |t: &str| {
+            // Each its own time: they are listed by it.
+            clock.fetch_add(1, Ordering::SeqCst);
+            ann.send(&room_conv("r"), t, None).unwrap().id
+        };
+        let (one, two, _) = (send("one"), send("two"), send("three"));
+        assert!(ann.can_cancel(&one), "with the service, nobody knows yet");
+        ann.pushed(&bob, DEVICE, Outcome::Sent);
+        assert_eq!((ann.can_cancel(&one), ann.cancel(&one)), (false, Err(crate::CancelError::Reached)));
+        ann.cancel(&two).unwrap();
+        later(&net, GATHER_MS);
+        assert_eq!(texts(&read(&jobs.lock().unwrap()[1], ann.my_key())), ["three"]);
+        // Taken back while it is with the service: not taken there, it does not go again; taken, it is here again.
+        let four = send("four");
+        ann.pushed(&bob, DEVICE, Outcome::Sent);
+        later(&net, GATHER_MS);
+        ann.cancel(&four).unwrap();
+        ann.pushed(&bob, DEVICE, Outcome::Later(None));
+        later(&net, RETRY_MAX_MS);
+        assert_eq!(jobs.lock().unwrap().len(), 3);
+        let five = send("five");
+        assert_eq!(jobs.lock().unwrap().len(), 4);
+        ann.cancel(&five).unwrap();
+        ann.pushed(&bob, DEVICE, Outcome::Sent);
+        assert_eq!(net.texts(1, &room_conv("r")), ["one", "three", "five"]);
+        assert!(!ann.can_cancel(&five));
     }
 
     #[test]
