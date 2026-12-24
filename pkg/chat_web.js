@@ -536,6 +536,55 @@ export class Chat {
         }
     }
     /**
+     * Our signature that we are the member `id` of this room, for the member `to`.
+     * @param {number} id
+     * @param {number} to
+     * @returns {string}
+     */
+    signMember(id, to) {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.chat_signMember(this.__wbg_ptr, id, to);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * Whose such a signature is (`chat::Engine::signed_member`), from the member `id` shown as
+     * `name`, for us as `to`; none: nobody's we know. For what is shown only.
+     * @param {number} id
+     * @param {number} to
+     * @param {string} name
+     * @param {string} sig
+     * @returns {string | undefined}
+     */
+    signedMember(id, to, name, sig) {
+        const val3 = +id;
+        const val4 = +to;
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(sig, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.chat_signedMember(this.__wbg_ptr, val3, val4, ptr0, len0, ptr1, len1);
+        let v5;
+        if (ret[0] !== 0) {
+            v5 = getStringFromWasm0(ret[0], ret[1]);
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v5;
+    }
+    /**
      * We want no more of a transfer.
      * @param {number} peer
      * @param {string} xfer
