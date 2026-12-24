@@ -1171,6 +1171,7 @@ impl Shell {
         let mut text = String::new();
         let mut hl: Vec<(std::ops::Range<usize>, HighlightStyle)> = vec![];
         let mut clicks: Vec<(std::ops::Range<usize>, Option<String>, usize)> = vec![];
+        let mut hidden: Vec<std::ops::Range<usize>> = vec![];
         for (si, s) in spans.iter().enumerate() {
             let start = text.len();
             text.push_str(&s.text);
@@ -1196,6 +1197,7 @@ impl Shell {
                 h.underline = Some(UnderlineStyle { thickness: px(1.), color: Some(hsla(color::link())), wavy: false });
             }
             if st.spoiler && !shown {
+                hidden.push(r.clone());
                 h.background_color = Some(hsla(0x1a1b1e));
                 h.color = Some(hsla(0x1a1b1e));
                 h.underline = None;
@@ -1229,7 +1231,7 @@ impl Shell {
                 }
             })).into_any_element();
         }
-        div().min_w_0().text_color(rgb(color::text())).child(crate::seltext::ChatText::new(SharedString::from(format!("t-{id}-{bi}")), text, hl, tint(color::accent(), 0.35)).order(order).links(links).on_click(ranges, move |i, _, cx| {
+        div().min_w_0().text_color(rgb(color::text())).child(crate::seltext::ChatText::new(SharedString::from(format!("t-{id}-{bi}")), text, hl, tint(color::accent(), 0.35)).order(order).links(links).hidden(hidden, t("chat.spoiler_copied")).on_click(ranges, move |i, _, cx| {
             let (_, link, key) = clicks[i].clone();
             match link {
                 Some(u) => open_link(&u, cx),

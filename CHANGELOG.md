@@ -13,6 +13,10 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 - A room removed from the list no longer comes back when two are removed while one of them is connecting.
 - After a start with the chat's files locked by another program, a room joined again keeps its chat and voice.
 - "My connection" no longer shows "-0.0 Mbit/s".
+- "Start streaming" now checks the video encoder again. If the chosen format no longer works (the graphics card or its driver changed), the stream starts in another one, and if none works, the app says so.
+- "Showing 25 of 60 fps" over a stream now appears only when the window itself does not keep up, not when the network delivers the frames in bunches.
+- A hidden spoiler in text you select in the chat is copied as "[spoiler]".
+- The click that brings Backseat back in front from a game no longer closes the open settings or the "Start streaming" dialog.
 
 **Backseat on a Mac or Linux, in the browser.** The [web page](https://artemna.github.io/backseat/) now opens there at once and looks like the Windows app: voice, chat with files, watching streams and notifications, with a new profile made on the spot or the one from your PC. It can be installed as an app, but does not have to be. A profile made in a browser is only there, so the page offers to save its file.
 

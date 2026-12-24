@@ -66,6 +66,29 @@ pub struct ChatText {
     /// The link of each clickable range (None: a spoiler), told to the message's right-click
     /// menu (`take_right_link`).
     links: Vec<Option<String>>,
+    /// What is hidden (spoilers not opened): copied as `mark`.
+    hidden: Vec<Range<usize>>,
+    mark: SharedString,
+}
+
+/// The selected `ranges` of `text` as copied: `mark` for each hidden part they touch (parts
+/// side by side, as a spoiler with a bold word in it, are one).
+fn copied(text: &str, ranges: &[Range<usize>], hidden: &[Range<usize>], mark: &str) -> String {
+    let mut out = String::new();
+    for r in ranges {
+        let mut at = r.start;
+        let mut last = None;
+        for h in hidden.iter().filter(|h| h.start < r.end && h.end > r.start) {
+            if last != Some(h.start) {
+                out.push_str(&text[at..h.start.max(at)]);
+                out.push_str(mark);
+            }
+            at = h.end.min(r.end);
+            last = Some(h.end);
+        }
+        out.push_str(&text[at..r.end]);
+    }
+    out
 }
 
 thread_local! {
@@ -94,6 +117,8 @@ fn slop() -> Pixels {
 pub struct Kept {
     handle: TextSelectionHandle,
     press: Rc<std::cell::Cell<Option<(Option<usize>, Point<Pixels>)>>>,
+    /// What is selected of it, as last painted, as it is copied.
+    copy: Rc<std::cell::RefCell<String>>,
     /// The window drawn anew when this paragraph's part of the selection changes. Without it
     /// the highlight followed a drag only when something else redrew the window: 0.2-0.3 s
     /// late, or only at the release (2026-12-04).
@@ -103,7 +128,7 @@ pub struct Kept {
 impl ChatText {
     pub fn new(id: impl Into<ElementId>, text: impl Into<SharedString>, highlights: Vec<(Range<usize>, HighlightStyle)>, color: Hsla) -> Self {
         let text = text.into();
-        Self { id: id.into(), styled: StyledText::new(text.clone()).with_highlights(highlights), text, clicks: vec![], on_click: None, color, order: 0, links: vec![] }
+        Self { id: id.into(), styled: StyledText::new(text.clone()).with_highlights(highlights), text, clicks: vec![], on_click: None, color, order: 0, links: vec![], hidden: vec![], mark: SharedString::default() }
     }
 
     /// Its place among the window's selectable texts (a selection from one to another takes
@@ -120,6 +145,13 @@ impl ChatText {
     /// The link of each range given to `on_click` (None: not a link).
     pub fn links(mut self, links: Vec<Option<String>>) -> Self {
         self.links = links;
+        self
+    }
+
+    /// The hidden parts (in order), and what is copied in their place.
+    pub fn hidden(mut self, ranges: Vec<Range<usize>>, mark: SharedString) -> Self {
+        self.hidden = ranges;
+        self.mark = mark;
         self
     }
 
@@ -182,7 +214,10 @@ impl Element for ChatText {
             let kept = kept.unwrap_or_else(|| {
                 let handle = TextSelectionHandle::new(self.text.clone(), cx);
                 let refresh = (!no_refresh).then(|| Rc::new(handle.refresh_window_on_change(window, cx)));
-                Kept { handle, press: Rc::default(), _refresh: refresh }
+                let copy: Rc<std::cell::RefCell<String>> = Rc::default();
+                let c = copy.clone();
+                handle.copy_with(move |_| c.borrow().clone(), cx);
+                Kept { handle, press: Rc::default(), copy, _refresh: refresh }
             });
             (kept.clone(), kept)
         });
@@ -203,6 +238,7 @@ impl Element for ChatText {
         let handle = &kept.handle;
         let layout = self.styled.layout().clone();
         let projection = handle.update_runs(&[TextSelectionRun::new(self.text.clone(), layout.clone(), bounds)], cx);
+        *kept.copy.borrow_mut() = copied(&self.text, &projection.ranges().iter().flatten().cloned().collect::<Vec<_>>(), &self.hidden, &self.mark);
         if recording() {
             let ranges: Vec<Range<usize>> = projection.ranges().iter().flatten().cloned().collect();
             PAINTED.with(|p| {
@@ -312,4 +348,27 @@ pub fn focus_after_drag(area: Bounds<Pixels>, focus: FocusHandle, pressed: Rc<st
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::copied;
+
+    #[test]
+    fn a_hidden_spoiler_is_not_copied() {
+        let text = "the end: he dies, sorry";
+        let all = 0..text.len();
+        assert_eq!(copied(text, &[all.clone()], &[9..16], "[spoiler]"), "the end: [spoiler], sorry");
+        // Part of it, from inside, and only it.
+        assert_eq!(copied(text, &[4..12], &[9..16], "[spoiler]"), "end: [spoiler]");
+        assert_eq!(copied(text, &[12..18], &[9..16], "[spoiler]"), "[spoiler], ");
+        assert_eq!(copied(text, &[10..12], &[9..16], "[spoiler]"), "[spoiler]");
+        // A bold word in it: still one; two apart: two.
+        assert_eq!(copied(text, &[all.clone()], &[9..12, 12..16], "[spoiler]"), "the end: [spoiler], sorry");
+        assert_eq!(copied(text, &[all.clone()], &[0..3, 9..16], "[x]"), "[x] end: [x], sorry");
+        // Nothing hidden, or not selected.
+        assert_eq!(copied(text, &[all], &[], "[spoiler]"), text);
+        assert_eq!(copied(text, &[0..9], &[9..16], "[spoiler]"), "the end: ");
+        assert_eq!(copied(text, &[], &[9..16], "[spoiler]"), "");
+    }
 }
