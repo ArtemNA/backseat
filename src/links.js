@@ -19,6 +19,8 @@ const OPEN_MS = 20000;
  * nobody can be watched or heard. A link over the relay that does not open is not waited for either.
  */
 const DIRECT_MS = 8000, RELAYED_MS = 10000;
+/** The same with a member who looks for a direct way beside the relay too: the pair comes back to it. */
+const HEAD_START_MS = 2000;
 /** A link not open by then may need the relay: a login is asked for. */
 const LOGIN_MS = 3000;
 /** A link just made is not made anew because the other side asks: both saw the last one break. */
@@ -30,6 +32,8 @@ const sleep = ms => new Promise(done => setTimeout(done, ms));
 const HIGH = 256 * 1024;
 /** How long a trial has to open, stays up before it is taken, and is kept by who answers it. */
 const TRIAL_OPEN_MS = 20000, SETTLE_MS = 10000, TRIAL_MS = 60000;
+/** What an app says of itself in "x-can"; a page says "1". */
+const APP = 'punch';
 /** On the trial's chat channel, before any chat frame: both take the trial. */
 const GO = 'x-go';
 /** How long the new link has for its proof, and the old one is kept after our voice left it. */
@@ -49,7 +53,7 @@ const TRACKS = ['voice', 'video', 'sound'];
  * phone or a tablet, which the relay may take a small stream for: the others are told so.
  */
 export class Links extends EventTarget {
-  #room; #config; #without; #links = new Map(); #trials = new Map(); #old = new Map(); #known = new Set(); #tries = new Map(); #relay; #mic = null; #hears = null; #timer; #version;
+  #room; #config; #without; #links = new Map(); #trials = new Map(); #old = new Map(); #known = new Set(); #can = new Map(); #asked = new Map(); #tries = new Map(); #relay; #mic = null; #hears = null; #timer; #version;
 
   constructor(room, { iceServers = [], without = [], phone = false } = {}) {
     super();
@@ -66,7 +70,7 @@ export class Links extends EventTarget {
     });
     room.addEventListener('relay', e => this.#told(e.detail.rules, e.detail.login));
     room.addEventListener('peer', e => this.#greet(e.detail.id));
-    room.addEventListener('left', e => { this.#known.delete(e.detail); this.#tries.delete(e.detail); this.#close(e.detail); this.#relay.gone(e.detail); });
+    room.addEventListener('left', e => { this.#known.delete(e.detail); this.#can.delete(e.detail); this.#tries.delete(e.detail); this.#close(e.detail); this.#relay.gone(e.detail); });
     room.addEventListener('signal', e => {
       const { from, kind, payload } = e.detail;
       if (kind.startsWith('m/')) this.#take(from, kind.slice(2), payload);
@@ -387,16 +391,18 @@ export class Links extends EventTarget {
       link.chat.send(KEEPALIVE);
     }
     for (const [peer, link] of [...this.#links]) {
-      if (link.heard ? now - link.heard >= DEAD_MS : this.#overdue(link, now - link.made)) this.#failed(peer, link);
-      else if (link.offers && this.#onRelayNow(peer) && this.#relay.due(peer)) this.#tryDirect(peer);
+      if (link.heard ? now - link.heard >= DEAD_MS : this.#overdue(peer, link, now - link.made)) this.#failed(peer, link);
+      else if ((link.offers ? this.#can.has(peer) : this.#can.get(peer) === APP) && this.#onRelayNow(peer) && this.#relay.due(peer, link.offers)) this.#tryDirect(peer, link.offers);
     }
+    for (const [peer, at] of [...this.#asked]) if (now - at >= TRIAL_OPEN_MS) this.#notCome(peer);
     for (const [peer, trial] of [...this.#trials]) this.#lookAt(peer, trial, now);
   }
 
-  /** Whether a link that is not open `ms` after it was made is given up. */
-  #overdue(link, ms) {
+  /** Whether a link with `peer` that is not open `ms` after it was made is given up. */
+  #overdue(peer, link, ms) {
     if (link.relayed) return ms >= RELAYED_MS;
-    return ms >= OPEN_MS || (ms >= LOGIN_MS && this.#relay.here && ms >= DIRECT_MS);
+    const [login, direct] = this.#can.has(peer) && !this.#relay.failed(peer) ? [0, HEAD_START_MS] : [LOGIN_MS, DIRECT_MS];
+    return ms >= OPEN_MS || (ms >= login && this.#relay.here && ms >= direct);
   }
 
   /** The link with `peer` did not come up, or broke: made anew, by another way if need be. */
@@ -420,7 +426,9 @@ export class Links extends EventTarget {
     // Opened after all.
     if (!wasUp && link.wasUp) return;
     if (over) this.#goVia(peer, true);
-    this.#anew(peer, link);
+    // The app makes its link anew at once for this; asked for one ("again") it may say its own is too new.
+    if (over && !wasUp && this.#can.get(peer) === APP) this.#remake(peer);
+    else this.#anew(peer, link);
     this.#emit('path', { peer });
   }
 
@@ -486,32 +494,50 @@ export class Links extends EventTarget {
     return Boolean(link?.relayed && !link.failing && link.chat?.readyState === 'open');
   }
 
-  /** The offering side's try for a direct link beside the relay's. */
-  #tryDirect(peer) {
+  /**
+   * A try for a direct link beside the relay's. The offering side makes it (`offers`); an app that
+   * offers starts by itself only much later, and makes one at once for an empty offer of ours: it
+   * then sends its own.
+   */
+  #tryDirect(peer, offers) {
+    if (!offers) {
+      this.#asked.set(peer, Date.now());
+      return this.#say(peer, 'x-offer', '');
+    }
     this.#say(peer, 'x-try');
     const trial = this.#build(peer, this.#trials, 'x-');
+    trial.judged = true;
     this.#step(peer, trial, () => this.#offer(peer, trial));
+  }
+
+  /** The link asked for did not come. */
+  #notCome(peer) {
+    if (this.#asked.delete(peer)) this.#relay.tried(peer, false);
   }
 
   /** `payload` of a trial's message ("x-" taken off). */
   #takeTrial(peer, kind, payload) {
+    if (kind === 'can') return this.#can.set(peer, payload);
     const trial = this.#trials.get(peer);
     if (kind === 'try' || kind === 'offer') {
       if (!this.#onRelayNow(peer)) return this.#say(peer, 'x-end');
-      if (kind === 'try') return;
+      if (kind === 'try' || !payload) return;
+      const ours = this.#asked.delete(peer);
       this.#dropTrial(peer);
       const made = this.#build(peer, this.#trials, 'x-');
+      made.judged = ours;
       this.#step(peer, made, () => this.#describe(peer, made, kind, payload));
     } else if (!trial) {
-      // Given up here already.
+      // Given up here already, or not made there.
+      if (kind === 'end') this.#notCome(peer);
     } else if (kind === 'answer') this.#step(peer, trial, () => this.#describe(peer, trial, kind, payload));
     else if (kind === 'ice') this.#candidate(peer, trial, payload);
     else if (kind === 'end') this.#dropTrial(peer);
   }
 
   #lookAt(peer, trial, now) {
-    // The one who answers lets go of one that was not taken by then.
-    if (!trial.offers) return now - trial.made >= TRIAL_MS && this.#dropTrial(peer);
+    // Who did not start it lets go of one that was not taken by then.
+    if (!trial.judged) return now - trial.made >= TRIAL_MS && this.#dropTrial(peer);
     if (!this.#onRelayNow(peer)) return this.#giveUp(peer);
     const good = trial.chat?.readyState === 'open' && now - trial.heard < KEEPALIVE_MS * 2;
     if (good) {
@@ -526,6 +552,7 @@ export class Links extends EventTarget {
   }
 
   #dropTrial(peer) {
+    this.#notCome(peer);
     const trial = this.#trials.get(peer);
     if (!trial) return;
     this.#trials.delete(peer);
