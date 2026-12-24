@@ -46,10 +46,13 @@ const LOW = 350;
 const NAME_MAX = 32, TITLE_MAX = 48;
 const OWN = 'own', AUTO = 'auto', BEST = '1080p60 8000', LIGHT = '720p30 2000';
 const QUALITIES = { [OWN]: null, [BEST]: '1080p60', '720p60 4000': '720p60', [LIGHT]: '720p30' };
+/** The bitrates to choose from: some of those the app has ready (`KBIT_PRESETS`, crates/media/src/config.rs). */
+const KBITS = [2000, 4000, 8000, 12000, 20000];
+const BIGGEST = '1440p60';
 /** How often a stream that uses the server's traffic is looked after. */
 const STILL_MS = 5000;
 export const THEMES = ['dusk', 'slate', 'graphite', 'mocha', 'discord'];
-export const DEFAULTS = { showAway: true, suppress: true, quality: AUTO, mobile: LIGHT, overServer: null, lockText: true, theme: 'dusk', hold: false, voiceLoud: 100, streamLoud: 100, pictures: {} };
+export const DEFAULTS = { showAway: true, suppress: true, quality: AUTO, kbit: null, mobile: LIGHT, overServer: null, lockText: true, theme: 'dusk', hold: false, voiceLoud: 100, streamLoud: 100, pictures: {} };
 
 const FILES_MAX = 10;
 /**
@@ -81,20 +84,29 @@ export function sentStates(all, app) {
 
 const mobileKnown = () => navigator.connection?.type !== undefined;
 
-/** The qualities a stream over the server may have, the best first; at least one. `kbit`: its limit. */
+const [sizeOf, kbitOf] = [q => q.split(' ')[0], q => Number(q.split(' ')[1])];
+
+/** What a stream over the server may have, `kbit` at most: {sizes: the best first (each as in QUALITIES), kbits}; at least one of each. */
 export function smallOnes(kbit) {
-  const fit = Object.keys(QUALITIES).filter(q => q !== OWN && Number(q.split(' ')[1]) <= kbit);
-  return fit.length ? fit : [`720p30 ${kbit}`];
+  const sizes = Object.keys(QUALITIES).filter(q => q !== OWN && kbitOf(q) <= kbit), kbits = KBITS.filter(k => k <= kbit);
+  return { sizes: sizes.length ? sizes : [`720p30 ${kbit}`], kbits: kbits.length ? kbits : [kbit] };
 }
 
-/** What to ask of a streamer; null: their own quality. `small`: over the server, by its rules (`Relay.small`). */
-export function wanted({ quality, mobile, overServer }, onMobile, small = null) {
+/**
+ * What to ask of a streamer; null: their own quality. `kbit`: the bitrate chosen; null: the size's
+ * own. `small`: over the server, by its rules (`Relay.small`).
+ */
+export function wanted({ quality, kbit = null, mobile, overServer }, onMobile, small = null) {
   if (small) {
-    const may = smallOnes(small.kbit);
-    return may.includes(overServer) ? overServer : may[0];
+    const { sizes, kbits } = smallOnes(small.kbit);
+    return overServer && sizes.some(q => sizeOf(q) === sizeOf(overServer)) && kbits.includes(kbitOf(overServer)) ? overServer : sizes[0];
   }
-  const one = quality === AUTO ? onMobile ? mobile : BEST : quality;
-  return one === OWN ? null : one;
+  const sparing = quality === AUTO && onMobile, one = quality === AUTO ? onMobile ? mobile : BEST : quality;
+  if (kbit === null) return one === OWN ? null : one;
+  // The streamer never sends more than their own: the biggest size there is stands for theirs.
+  if (one === OWN) return `${BIGGEST} ${kbit}`;
+  // What was chosen for mobile data is not made heavier by a choice for any network.
+  return `${sizeOf(one)} ${sparing ? Math.min(kbit, kbitOf(one)) : kbit}`;
 }
 
 /**
@@ -1026,15 +1038,32 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   const tenth = new Intl.NumberFormat(lang, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
   const flowText = now => [`${now.width}\u00d7${now.height}`, text.fps(now.fps), text.mbit(tenth.format(now.kbit / 1000)), now.codec, text.losses(tenth.format(now.lost)), now.relayed ? text.byServer : text.straight].filter(Boolean).join(' \u00b7 ');
   const openQuality = () => {
-    // Over the server a choice of its own: the one for a direct connection stays as it is.
-    const small = smallNow(), key = small ? 'overServer' : 'quality', now = small ? wanted(settings, false, small) : settings.quality;
-    const all = small ? smallOnes(small.kbit).map(q => [q, `${QUALITIES[q] ?? '720p30'} \u00b7 ${text.mbit(Number(q.split(' ')[1]) / 1000)}`]) : Object.entries(qualities());
     numbers = part('p', { class: 'numbers' }, () => flowing, now => now ? flowText(now) : text.measuring);
-    const box = openSheet(text.quality, null, numbers, small && h('p', { class: 'quiet' }, text.smallStream(small.kbit / 1000), small.used !== null && ` ${text.used(small.used)}`), h('div', { class: 'choice' }, all.map(([quality, said]) => h('button', { type: 'button', class: 'set', 'aria-pressed': String(quality === now), onclick: () => {
-      setSettings({ [key]: quality });
-      watched()?.fit();
-      box.close();
-    } }, h('span', { class: 'space' }, said), quality === now && h('span', { class: 'dot' })))),
+    // Over the server a choice of its own: the one for a direct connection stays as it is.
+    const choice = part('div', { class: 'choice' }, () => {
+      const small = smallNow();
+      if (!small) return { sizes: Object.entries(qualities()), size: settings.quality, kbits: [null, ...KBITS], kbit: settings.kbit };
+      const { sizes, kbits } = smallOnes(small.kbit), now = wanted(settings, false, small);
+      return { small, sizes: sizes.map(q => [q, sizeOf(q)]), size: sizes.find(q => sizeOf(q) === sizeOf(now)), kbits, kbit: kbitOf(now) };
+    }, ({ small, sizes, size, kbits, kbit }) => {
+      const set = (q, k) => {
+        setSettings(small ? { overServer: `${sizeOf(q)} ${k}` } : { quality: q, kbit: k });
+        watched()?.fit();
+        choice.update();
+      };
+      return [
+        small && h('p', { class: 'quiet' }, text.smallStream(small.kbit / 1000), small.used !== null && ` ${text.used(small.used)}`),
+        h('div', { class: 'caption' }, text.size),
+        ...sizes.map(([q, said]) => h('button', { type: 'button', class: 'set', 'aria-pressed': String(q === size), onclick: () => set(q, kbit) }, h('span', { class: 'space' }, said), q === size && h('span', { class: 'dot' }))),
+        h('div', { class: 'caption' }, text.bitrate),
+        h('div', { class: 'kbits' }, kbits.map(k => h('button', { type: 'button', 'aria-pressed': String(k === kbit), onclick: () => set(size, k) }, k === null ? text.auto : String(k / 1000)))),
+        !small && h('p', { class: 'quiet' }, text.notMore),
+      ];
+    });
+    // The connection may move to the server or off it while this is open.
+    const { update } = numbers;
+    numbers.update = () => { update(); choice.update(); };
+    const box = openSheet(text.quality, null, numbers, choice,
     h('button', { type: 'button', class: 'set data', onclick: () => { if (streamLog) copy(streamLog.text(`${VERSION} ${BUILD}`)); box.close(); } }, h('span', { class: 'space' }, text.streamData), icon('copy', 20)));
     return box;
   };

@@ -124,6 +124,12 @@ body.in #page { display: none; }
 #app .three button { flex: 1; gap: 6px; padding: 0 4px; font-size: 14px; }
 #app .three .bad { border-color: transparent; color: #1a0c0f; }
 #app .inside .set { padding: 4px 8px; }
+.choice { display: flex; flex-direction: column; }
+.choice .caption { margin-top: 8px; padding: 0 8px; color: var(--muted); font-size: 13px; }
+.kbits { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px; }
+#app .kbits button { min-width: 44px; min-height: 40px; padding: 0 12px; border-radius: 10px; background: var(--strong); color: var(--bright); font-weight: 600; font-size: 15px; text-align: center; }
+#app .kbits [aria-pressed=true] { background: var(--accent); color: var(--on-accent); }
+#app .choice p.quiet { padding: 4px 8px; font-size: 13px; }
 .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
 .beside { display: none; }
 .typing.speaking .beside { display: block; }

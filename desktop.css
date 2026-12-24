@@ -217,8 +217,10 @@
 #app.pc .at .set { min-height: 30px; padding: 0 8px; border-radius: 6px; font-size: 14px; }
 #app.pc .at .set:hover { background: var(--hover); }
 .pc .at .choice .set::before { content: ''; box-sizing: border-box; width: 16px; height: 16px; flex: none; border: 2px solid var(--muted); border-radius: 50%; }
-.pc .at .choice [aria-pressed=true]::before { border: 5px solid var(--accent); }
+.pc .at .choice .set[aria-pressed=true]::before { border: 5px solid var(--accent); }
 .pc .at .dot { display: none; }
+#app.pc .at .kbits { gap: 4px; padding: 4px 8px; }
+#app.pc .at .kbits button { min-width: 32px; min-height: 28px; padding: 0 8px; border-radius: 6px; font-size: 13px; }
 .pc .sheet:not(.at) .head { padding: 0; border: 0; }
 .pc .sheet:not(.at) .head h2 { font-size: 16px; }
 #app.pc .sheet .level input { width: 100%; }
