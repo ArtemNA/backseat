@@ -14,6 +14,13 @@ const KEEPALIVE = 'ka';
 const KEEPALIVE_MS = 2000;
 const DEAD_MS = 6000;
 const OPEN_MS = 20000;
+/**
+ * The same with the relay at hand: what works directly is open in a second or two, and all this time
+ * nobody can be watched or heard. A link over the relay that does not open is not waited for either.
+ */
+const DIRECT_MS = 8000, RELAYED_MS = 10000;
+/** A link not open by then may need the relay: a login is asked for. */
+const LOGIN_MS = 3000;
 /** A link just made is not made anew because the other side asks: both saw the last one break. */
 const AGAIN_MS = 3000;
 /** How long before the next try after `tries` in a row that did not open, as the app waits: each one costs the other side a whole new connection. */
@@ -380,10 +387,16 @@ export class Links extends EventTarget {
       link.chat.send(KEEPALIVE);
     }
     for (const [peer, link] of [...this.#links]) {
-      if (link.heard ? now - link.heard >= DEAD_MS : now - link.made >= OPEN_MS) this.#failed(peer, link);
+      if (link.heard ? now - link.heard >= DEAD_MS : this.#overdue(link, now - link.made)) this.#failed(peer, link);
       else if (link.offers && this.#onRelayNow(peer) && this.#relay.due(peer)) this.#tryDirect(peer);
     }
     for (const [peer, trial] of [...this.#trials]) this.#lookAt(peer, trial, now);
+  }
+
+  /** Whether a link that is not open `ms` after it was made is given up. */
+  #overdue(link, ms) {
+    if (link.relayed) return ms >= RELAYED_MS;
+    return ms >= OPEN_MS || (ms >= LOGIN_MS && this.#relay.here && ms >= DIRECT_MS);
   }
 
   /** The link with `peer` did not come up, or broke: made anew, by another way if need be. */
