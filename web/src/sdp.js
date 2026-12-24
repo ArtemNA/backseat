@@ -62,13 +62,21 @@ function fixOpus(sdp) {
 /** What the app sent (an offer or an answer), as a browser takes it. */
 export const fromApp = sdp => fixOpus(dropFec(sdp));
 
+/** The app's formats that `sdp` has for the stream's picture. */
+export const videoFormats = sdp => {
+  const video = parts(sdp).find(part => part.startsWith('m=video ')) ?? '';
+  return Object.keys(VIDEO).filter(name => new RegExp(`^a=rtpmap:\\d+ ${name}/`, 'im').test(video));
+};
+
 /**
  * A browser's offer with the app's payload numbers in place of its own: the app takes voice as
  * 111 whatever the offer says, so with others nothing it sends is heard here.
- * `codecs`: what this browser decodes of `VIDEO`, best first. (H265 has not been tried against
- * the app: it needs a browser with a hardware decoder.)
+ * Of `VIDEO` it keeps what this browser named, H265 with the browser's own fmtp. (H265 has not
+ * been tried against the app: it needs a browser with a hardware decoder.)
  */
-export function toApp(offer, codecs = ['H264', 'AV1']) {
+export function toApp(offer, codecs = Object.keys(VIDEO).filter(name => videoFormats(offer).includes(name))) {
+  const h265 = offer.match(/^a=rtpmap:(\d+) H265\/90000/m)?.[1];
+  const itsOwn = h265 && offer.match(new RegExp(`^a=fmtp:${h265} (.*?)\\r?$`, 'm'))?.[1];
   const sound = pt => ({
     pts: [pt],
     lines: [`a=rtpmap:${pt} opus/48000/2`, `a=rtcp-fb:${pt} transport-cc`, `a=fmtp:${pt} minptime=10;useinbandfec=1;stereo=1`],
@@ -76,7 +84,7 @@ export function toApp(offer, codecs = ['H264', 'AV1']) {
   const video = {
     pts: [...codecs.map(c => VIDEO[c].pt), ...codecs.map(c => VIDEO[c].rtx)],
     lines: codecs.flatMap(name => {
-      const { pt, rtx, fmtp } = VIDEO[name];
+      const { pt, rtx, fmtp = name === 'H265' ? itsOwn : undefined } = VIDEO[name];
       return [
         `a=rtpmap:${pt} ${name}/90000`,
         ...['nack', 'nack pli', 'ccm fir', 'transport-cc'].map(fb => `a=rtcp-fb:${pt} ${fb}`),

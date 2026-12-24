@@ -273,15 +273,24 @@ on('join', 'click', async () => {
       const picture = async () => {
         const all = [...(await links.stats(streamer.id))?.values() ?? []];
         const video = all.find(s => s.type === 'inbound-rtp' && s.kind === 'video');
-        return { frames: video?.framesDecoded ?? 0, freezes: video?.freezeCount ?? 0, lost: video?.packetsLost ?? 0, size: `${video?.frameWidth ?? 0}x${video?.frameHeight ?? 0}`, codec: all.find(s => s.id === video?.codecId)?.mimeType?.slice(6) ?? '?' };
+        const road = all.find(s => s.type === 'candidate-pair' && s.nominated && s.bytesReceived) ?? all.find(s => s.type === 'transport');
+        return { bytes: road?.bytesReceived ?? 0, packets: video?.packetsReceived ?? 0, frames: video?.framesDecoded ?? 0, came: video?.framesReceived ?? 0, freezes: video?.freezeCount ?? 0, lost: video?.packetsLost ?? 0, size: `${video?.frameWidth ?? 0}x${video?.frameHeight ?? 0}`, codec: all.find(s => s.id === video?.codecId)?.mimeType?.slice(6) ?? '?', by: video?.decoderImplementation ?? '?' };
       };
+      const formats = links.formats(streamer.id);
+      report('стрім: спільні формати:', formats.join(' ') || 'немає');
       await pause(5000);
       const from = await picture();
       await pause(15000);
       const to = await picture();
       const rate = (to.frames - from.frames) / 15;
-      report(`стрім: ${to.codec} ${to.size}, кадрів ${to.frames}, втрачено ${to.lost}, завмирань ${to.freezes}`);
-      result('Стрім', rate > 20, rate > 0 ? `${to.codec} ${to.size}, ${rate.toFixed(0)} кадрів/с, завмирань: ${to.freezes - from.freezes}` : 'картинки немає');
+      const [track] = $('stream').srcObject?.getVideoTracks() ?? [];
+      report(`стрім: ${to.codec} ${to.size}, декодер ${to.by}, пакетів ${to.packets}, кадрів прийшло ${to.came}, показано ${to.frames}, втрачено ${to.lost}, завмирань ${to.freezes}`);
+      report(`стрім: усього даних за 15 с ${((to.bytes - from.bytes) / 1000).toFixed(0)} КБ, доріжка ${track ? `${track.readyState}${track.muted ? ', мовчить' : ''}` : 'немає'}, відео ${$('stream').paused ? 'стоїть' : 'грає'} ${$('stream').videoWidth}x${$('stream').videoHeight}`);
+      // Much came over the connection and none of it as a picture: a format not in `formats`.
+      const foreign = !to.packets && to.bytes - from.bytes > 500_000;
+      result('Стрім', rate > 20, rate > 0 ? `${to.codec} ${to.size}, ${rate.toFixed(0)} кадрів/с, завмирань: ${to.freezes - from.freezes}`
+        : foreign ? `іде у форматі, якого цей телефон не показує. У вікні стріму на ПК вибери ${formats[0] === 'H264' ? 'H.264' : formats.join(', ')}`
+        : to.packets ? `${to.codec} приходить, але не показується` : 'нічого не приходить');
       room.send({ type: 'unsubscribe', streamer: streamer.id });
     }
   } catch (error) {

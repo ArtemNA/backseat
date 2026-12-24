@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { binding, dropFec, fingerprint, fromApp, toApp } from '../src/sdp.js';
+import { binding, dropFec, fingerprint, fromApp, toApp, videoFormats } from '../src/sdp.js';
 import { APP_OFFER } from './app-offer.sdp.js';
 
 const mlines = sdp => sdp.split('\r\n').filter(l => l.startsWith('m='));
@@ -9,7 +9,7 @@ const mlines = sdp => sdp.split('\r\n').filter(l => l.startsWith('m='));
 const BROWSER_OFFER = [
   'v=0', 'o=- 1 2 IN IP4 127.0.0.1', 's=-', 't=0 0', 'a=group:BUNDLE 0 1 2 3',
   'm=audio 9 UDP/TLS/RTP/SAVPF 111 63 9', 'a=mid:0', 'a=sendrecv', 'a=rtpmap:111 opus/48000/2', 'a=rtcp-fb:111 transport-cc', 'a=fmtp:111 minptime=10;useinbandfec=1', 'a=rtpmap:63 red/48000/2', 'a=fmtp:63 111/111', 'a=rtpmap:9 G722/8000',
-  'm=video 9 UDP/TLS/RTP/SAVPF 96 97 45 46', 'a=mid:1', 'a=sendrecv', 'a=rtpmap:96 VP8/90000', 'a=rtpmap:97 rtx/90000', 'a=fmtp:97 apt=96', 'a=rtpmap:45 AV1/90000', 'a=rtpmap:46 rtx/90000', 'a=fmtp:46 apt=45', 'a=ssrc:5 cname:x',
+  'm=video 9 UDP/TLS/RTP/SAVPF 96 97 45 46 39 49', 'a=mid:1', 'a=sendrecv', 'a=rtpmap:96 VP8/90000', 'a=rtpmap:97 rtx/90000', 'a=fmtp:97 apt=96', 'a=rtpmap:45 AV1/90000', 'a=rtpmap:46 rtx/90000', 'a=fmtp:46 apt=45', 'a=rtpmap:39 H264/90000', 'a=fmtp:39 profile-level-id=640c1f', 'a=rtpmap:49 H265/90000', 'a=fmtp:49 level-id=93;profile-id=1;tier-flag=0;tx-mode=SRST', 'a=ssrc:5 cname:x',
   'm=audio 9 UDP/TLS/RTP/SAVPF 111', 'a=mid:2', 'a=sendrecv', 'a=rtpmap:111 opus/48000/2',
   'm=application 9 UDP/DTLS/SCTP webrtc-datachannel', 'a=mid:3', 'a=sctp-port:5000', '',
 ].join('\r\n');
@@ -42,15 +42,23 @@ test("a browser's offer carries the app's numbers and nothing else", () => {
   const sdp = toApp(BROWSER_OFFER);
   assert.deepEqual(mlines(sdp), [
     'm=audio 9 UDP/TLS/RTP/SAVPF 111',
-    'm=video 9 UDP/TLS/RTP/SAVPF 96 100 103 113',
+    'm=video 9 UDP/TLS/RTP/SAVPF 96 98 100 103 107 113',
     'm=audio 9 UDP/TLS/RTP/SAVPF 110',
     'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
   ]);
-  assert.doesNotMatch(sdp, /VP8|G722|red\/|:45 |:46 /);
+  assert.doesNotMatch(sdp, /VP8|G722|red\/|:45 |:46 |:39 |:49 |640c1f/);
   assert.match(sdp, /a=rtpmap:96 H264\/90000\r\n/);
+  assert.match(sdp, /a=fmtp:98 level-id=93;profile-id=1;tier-flag=0;tx-mode=SRST\r\n/, 'H265 as the browser has it');
   assert.match(sdp, /a=fmtp:113 apt=100\r\n/);
   for (const kept of ['a=mid:0', 'a=mid:1', 'a=ssrc:5 cname:x', 'a=sctp-port:5000']) assert.ok(sdp.includes(`${kept}\r\n`), kept);
   assert.ok(sdp.endsWith('\r\n') && !sdp.includes('\r\n\r\n'));
+});
+
+test('a format the browser did not name is not offered', () => {
+  // An iPhone 13 names no AV1: offered all the same, the app would send what shows nothing.
+  const offer = BROWSER_OFFER.replace('a=rtpmap:45 AV1/90000\r\n', '');
+  assert.deepEqual(videoFormats(offer), ['H264', 'H265']);
+  assert.equal(mlines(toApp(offer))[1], 'm=video 9 UDP/TLS/RTP/SAVPF 96 98 103 107');
 });
 
 test('an offer with other m-lines is refused', () => {
