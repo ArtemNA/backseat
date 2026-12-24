@@ -216,7 +216,8 @@ What a phone cannot do:
 - **Speak from a locked iPhone.** Once it is locked you hear the others, but they do not hear
   you until you unlock it. The app keeps the screen on while you are in voice.
 - **Save a big file on an iPhone.** Up to 150 MB; a larger video can only be played in the app.
-- **Set the volume** of a person or a stream: only on and off.
+- **Set the volume of one person.** All the voices have one volume and the stream has another
+  (tap *In voice* at the bottom, where *Hold to talk* is too).
 
 ## Requirements
 
