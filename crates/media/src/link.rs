@@ -464,6 +464,11 @@ impl Peer {
         *self.relay.lock().unwrap() = allow;
     }
 
+    /// The most kbit/s of our stream that may go now; None: any (`Allow::phone_kbit`).
+    pub fn stream_most(&self) -> Option<u32> {
+        self.relay().map(|a| a.phone_kbit).filter(|k| *k > 0)
+    }
+
     /// Whether `route`'s media may go now: a relay takes what the server allows on it.
     pub fn allows(&self, route: Route) -> bool {
         self.relay().is_none_or(|a| match route {

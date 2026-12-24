@@ -105,6 +105,11 @@ impl Quality {
         };
         Self { width, height, fps: self.fps.min(ceiling.fps), kbit }
     }
+
+    /// At most `most` kbit/s (a relay's limit); None: as it is.
+    pub fn within(self, most: Option<u32>) -> Self {
+        Self { kbit: most.map_or(self.kbit, |m| self.kbit.min(m)), ..self }
+    }
 }
 
 impl std::fmt::Display for Quality {
@@ -135,6 +140,8 @@ mod tests {
         let odd = Quality { kbit: 10000, ..ceiling };
         assert_eq!(Quality::parse_request("1080p60 9000", odd).unwrap().clamp_to(odd).kbit, 8000);
         assert!(Quality::parse_request("900p60", ceiling).is_err());
+        // Over a relay at most its limit, also the host's own quality.
+        assert_eq!((ceiling.within(Some(4000)).kbit, ask("720p30 2000").within(Some(4000)).kbit, ceiling.within(None)), (4000, 2000, ceiling));
     }
 }
 

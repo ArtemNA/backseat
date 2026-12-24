@@ -145,6 +145,8 @@ enum HostOp {
     Drop { viewer: PeerId },
     /// After a reconnect: our viewers no longer in the room go.
     DropGone { here: Vec<PeerId> },
+    /// The way to the viewer changed, and what may go over it (`Host::refit_viewer`).
+    Refit { viewer: PeerId },
     /// A viewer's message to us ("v/" taken off).
     Signal { from: PeerId, kind: String, payload: String },
 }
@@ -769,13 +771,13 @@ impl Session {
         if new {
             let client = self.client.clone();
             chat.use_relay(self.client.relay.clone(), move || client.send(ClientMsg::Relay));
-            // Streams going when their pair's connection moves to a relay that takes none.
+            // Streams going when their pair's connection moves to a relay that takes none, or less.
             let me = self.me.get().cloned();
             chat.on_path(move |id, limits| {
+                let Some(s) = me.as_ref().and_then(|w| w.upgrade()) else { return };
                 if limits.is_none_or(|a| a.stream) {
-                    return;
-                }
-                if let Some(s) = me.as_ref().and_then(|w| w.upgrade()) {
+                    s.host_op(HostOp::Refit { viewer: id });
+                } else {
                     s.end_watch(id, RELAY_NO_STREAM, true);
                     s.host_op(HostOp::Drop { viewer: id });
                 }
@@ -1404,6 +1406,11 @@ impl Session {
         match op {
             HostOp::Subscribe { viewer, quality, wait } => self.add_viewer(viewer, quality, wait),
             HostOp::Drop { viewer } => self.drop_viewer(viewer),
+            HostOp::Refit { viewer } => {
+                if let Some(h) = self.host() {
+                    h.refit_viewer(viewer);
+                }
+            }
             HostOp::DropGone { here } => {
                 let gone: Vec<PeerId> = self.state.lock().unwrap().viewers.keys().filter(|id| !here.contains(id)).copied().collect();
                 if !gone.is_empty() {
@@ -1494,6 +1501,7 @@ impl Session {
             eprintln!("host: {viewer}: {RELAY_NO_STREAM}");
             return;
         }
+        let quality = want.map(|w| host.quality_for(Some(w), &peer));
         match host.add_viewer(viewer, want, peer) {
             Ok(()) => {
                 // Checked and kept in one step: our stream may have ended (or another
@@ -1512,7 +1520,7 @@ impl Session {
                     return;
                 }
                 out.send(VIA, crate::link::VERSION);
-                let _ = self.events.send(Event::ViewerJoined { viewer, quality: want.map(|w| w.clamp_to(host.ceiling())) });
+                let _ = self.events.send(Event::ViewerJoined { viewer, quality });
             }
             Err(e) if host.refusal_quiet() => eprintln!("session: viewer {viewer} not added: {e}"),
             Err(e) => {
