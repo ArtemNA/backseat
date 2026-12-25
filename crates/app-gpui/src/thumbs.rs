@@ -3,11 +3,16 @@
 //! pictures took half a gigabyte. Here each is made smaller off the UI thread, right after it
 //! is read, and those scrolled away longest ago are let go past `KEEP_BYTES` (read again when
 //! they are back on screen). The one opened big (`render_lightbox`) is read by itself.
+//!
+//! An animation moves here, not in GPUI's `img`: that one asks for a new frame of the whole
+//! window at every refresh of the screen, 144 times a second for a GIF of 10. Here the window is
+//! drawn again only when the next picture of it is due, and only while it is drawn at all.
 
 use gpui_kit::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// The box a picture is shown in, in the chat (logical pixels).
 pub const BOX: (f32, f32) = (320., 240.);
@@ -17,9 +22,16 @@ const KEEP_LAST: usize = 24;
 
 type Loaded = Result<Arc<RenderImage>, ImageCacheError>;
 
+/// One picture of an animation (or the only one), and how long it is shown.
+type Frame = (Arc<RenderImage>, Duration);
+
 struct Entry {
     /// None while it is read.
-    image: Option<Loaded>,
+    image: Option<Result<Vec<Frame>, ImageCacheError>>,
+    /// Which of its frames is shown.
+    at: usize,
+    /// Waits for the next one: only asked for by a draw.
+    turn: Option<Task<()>>,
     bytes: usize,
     /// The screen's scale it was made for.
     scale: f32,
@@ -34,12 +46,18 @@ pub struct Thumbs {
     entries: HashMap<Resource, Entry>,
     clock: u64,
     /// The one opened big, whole, while it is open.
-    big: Option<(PathBuf, Entity<RetainAllImageCache>)>,
+    big: Option<(PathBuf, Entity<Thumbs>)>,
+    /// Kept whole: this is the cache of the one opened big.
+    whole: bool,
 }
 
 impl Thumbs {
     pub fn new(cx: &mut App) -> Entity<Self> {
-        let e = cx.new(|cx| Thumbs { me: cx.weak_entity(), entries: HashMap::new(), clock: 0, big: None });
+        Self::make(false, cx)
+    }
+
+    fn make(whole: bool, cx: &mut App) -> Entity<Self> {
+        let e = cx.new(|cx| Thumbs { me: cx.weak_entity(), entries: HashMap::new(), clock: 0, big: None, whole });
         cx.observe_release(&e, |s, cx| {
             for (_, e) in s.entries.drain() {
                 forget(e, cx);
@@ -50,11 +68,11 @@ impl Thumbs {
     }
 
     /// Where the picture opened big is kept whole; the one opened before it is let go.
-    pub fn big(&mut self, path: &Path, cx: &mut App) -> Entity<RetainAllImageCache> {
+    pub fn big(&mut self, path: &Path, cx: &mut App) -> Entity<Thumbs> {
         match &self.big {
             Some((p, c)) if p == path => c.clone(),
             _ => {
-                let c = RetainAllImageCache::new(cx);
+                let c = Self::make(true, cx);
                 self.big = Some((path.to_path_buf(), c.clone()));
                 c
             }
@@ -72,7 +90,8 @@ impl Thumbs {
 
     fn start(&self, source: &Resource, scale: f32, cx: &mut App) -> Task<()> {
         let read = ImageAssetLoader::load(source.clone(), cx);
-        let read = cx.background_executor().spawn(async move { read.await.map(|i| shrink(i, (BOX.0 * scale, BOX.1 * scale))) });
+        let whole = self.whole;
+        let read = cx.background_executor().spawn(async move { read.await.map(|i| frames(if whole { i } else { shrink(i, (BOX.0 * scale, BOX.1 * scale)) })) });
         let (me, source) = (self.me.clone(), source.clone());
         cx.spawn(async move |cx| {
             let image = read.await;
@@ -81,12 +100,27 @@ impl Thumbs {
             }
             let _ = me.update(cx, |s, cx| {
                 let Some(e) = s.entries.get_mut(&source) else { return };
-                e.bytes = image.as_ref().map_or(0, |i| size_of_image(i));
+                e.bytes = image.as_ref().map_or(0, |f| f.iter().map(|(i, _)| size_of_image(i)).sum());
                 e.image = Some(image);
                 for v in e.views.drain(..) {
                     App::notify(cx, v);
                 }
                 s.trim(cx);
+            });
+        })
+    }
+
+    /// After its time the next picture of the animation. The draw that follows asks for the one
+    /// after it; scrolled away, there is no draw of it, and it stands.
+    fn turn(&self, source: &Resource, after: Duration, view: EntityId, cx: &mut App) -> Task<()> {
+        let (me, source) = (self.me.clone(), source.clone());
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(after).await;
+            let _ = me.update(cx, |s, cx| {
+                let Some(e) = s.entries.get_mut(&source) else { return };
+                e.at += 1;
+                e.turn = None;
+                App::notify(cx, view);
             });
         })
     }
@@ -119,29 +153,64 @@ impl ImageCache for Thumbs {
         }
         if !self.entries.contains_key(source) {
             let _task = self.start(source, scale, cx);
-            self.entries.insert(source.clone(), Entry { image: None, bytes: 0, scale, used: now, views: vec![], _task });
+            self.entries.insert(source.clone(), Entry { image: None, at: 0, turn: None, bytes: 0, scale, used: now, views: vec![], _task });
         }
+        let view = window.current_view();
         let e = self.entries.get_mut(source)?;
         e.used = now;
-        if e.image.is_none() {
-            let v = window.current_view();
-            if !e.views.contains(&v) {
-                e.views.push(v);
+        let frames = match &e.image {
+            None => {
+                if !e.views.contains(&view) {
+                    e.views.push(view);
+                }
+                return None;
             }
+            Some(Err(why)) => return Some(Err(why.clone())),
+            Some(Ok(f)) => f,
+        };
+        let (image, lasts) = frames.get(e.at % frames.len().max(1))?.clone();
+        // It stands while the user is in another window (a game), as in GPUI.
+        if frames.len() > 1 && e.turn.is_none() && moves(window) && !cx.reduce_motion() {
+            let turn = self.turn(source, lasts, view, cx);
+            self.entries.get_mut(source)?.turn = Some(turn);
         }
-        e.image.clone()
+        Some(Ok(image))
     }
 }
 
 /// Out of the graphics memory too.
 fn forget(e: Entry, cx: &mut App) {
-    if let Some(Ok(i)) = e.image {
+    for (i, _) in e.image.and_then(|i| i.ok()).unwrap_or_default() {
         cx.drop_image(i, None);
     }
 }
 
 fn size_of_image(i: &RenderImage) -> usize {
     (0..i.frame_count()).filter_map(|n| i.as_bytes(n)).map(|b| b.len()).sum()
+}
+
+/// An animation taken apart, each picture with its time. As browsers do, one of no time to
+/// speak of gets a tenth of a second.
+fn frames(i: Arc<RenderImage>) -> Vec<Frame> {
+    if i.frame_count() < 2 {
+        return vec![(i, Duration::ZERO)];
+    }
+    (0..i.frame_count())
+        .filter_map(|n| {
+            let size = i.size(n);
+            let one = image::RgbaImage::from_raw(size.width.0 as u32, size.height.0 as u32, i.as_bytes(n)?.to_vec())?;
+            let lasts = Duration::from(i.delay(n));
+            let lasts = if lasts < Duration::from_millis(20) { Duration::from_millis(100) } else { lasts };
+            Some((Arc::new(RenderImage::new(vec![image::Frame::new(one)])), lasts))
+        })
+        .collect()
+}
+
+/// Tests only: STREAMER_DEBUG_GIF_STILL: animations stand, the old way (the spoiled variant);
+/// STREAMER_DEBUG_GIF_UNFOCUSED: they move in a window not in use too (on the gates' hidden
+/// desktop none is).
+fn moves(window: &Window) -> bool {
+    std::env::var_os("STREAMER_DEBUG_GIF_STILL").is_none() && (window.is_window_active() || std::env::var_os("STREAMER_DEBUG_GIF_UNFOCUSED").is_some())
 }
 
 /// STREAMER_DEBUG_BIG_THUMBS: pictures kept whole and all of them, the old way (the spoiled variant).

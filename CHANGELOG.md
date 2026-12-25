@@ -46,6 +46,8 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **Pictures in the chat take far less memory.** A photo was kept unpacked at its full size to be shown small. It is now made as small as it is shown, and pictures scrolled far away are let go and read again when you come back to them. Click one and it opens whole, as before.
 
+**GIFs in the chat move.** They stood still at their first picture. They move while they are on screen and Backseat is the window you are in.
+
 **Newer libraries.** GStreamer 1.28.10 instead of 1.28.9, with the fix of an error of its own: a connection closed in the middle of a transfer could leave a thread behind that used a whole processor core and more and more memory. OpenSSL, which encrypts the connections, is now 3.5.10 instead of 3.5.0, with the security fixes of the versions between.
 
 **The app's file no longer names folders of the PC it was built on.**
