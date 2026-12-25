@@ -18,6 +18,21 @@ pub const INVITE_SECS: u64 = 120;
 /// How long making an invite or an answer text may take (gathering the connection's ways).
 const MAKE: Duration = Duration::from_secs(8);
 
+/// How long the other side of an invite may be gone from the room's chat before the invite goes
+/// too: a link made again takes a moment.
+const AWAY: Duration = Duration::from_secs(15);
+
+// Why a step did not go, for the UI to say in the person's language.
+pub const ALREADY: &str = "already in a direct connection";
+pub const WAITING: &str = "an invite is waiting already";
+pub const BUSY: &str = "busy";
+pub const NO_CHAT: &str = "no chat in this room";
+pub const OFFLINE: &str = "offline";
+pub const GONE: &str = "the invite is gone";
+pub const EXPIRING: &str = "the invite is about to expire; ask them to send it again";
+pub const TAKEN_BACK: &str = "they took the invite back";
+pub const LEFT: &str = "left meanwhile";
+
 struct Outgoing {
     id: String,
     room: String,
@@ -26,6 +41,8 @@ struct Outgoing {
     my_name: String,
     control: Arc<media::direct::Control>,
     since: Instant,
+    /// Since when they are gone from the room's chat (`gone`).
+    away: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -36,6 +53,8 @@ struct Incoming {
     name: String,
     text: String,
     since: Instant,
+    /// As in `Outgoing`.
+    away: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -44,12 +63,15 @@ struct State {
     inc: Vec<Incoming>,
     /// An invite or an answer being made (seconds): one at a time.
     making: bool,
-    /// What happened last, for the UI: "declined", "expired", "failed:<why>"; taken when read.
+    /// What happened last, for the UI: "declined", "expired", "left", "failed:<why>"; taken when read.
     news: Option<(String, String)>,
-    /// The invite we accepted last (id, their key, our connection for it): their "cancel" for
-    /// it before the connection is up closes that connection (they did not go on); its
-    /// session then ends as any lost one does, the room coming back. Only ever that one.
+    /// The invite accepted last, theirs by us or ours by them (id, their key, our connection for
+    /// it): their "cancel" for it before the connection is up closes that connection (they did
+    /// not go on); its session then ends as any lost one does, the room coming back. Only ever
+    /// that one.
     accepted: Option<(String, String, Arc<media::direct::Control>)>,
+    /// The connection their "cancel" closed: the news says why, so its end is not said again.
+    told: Weak<media::direct::Control>,
 }
 
 /// What the UI shows.
@@ -97,6 +119,26 @@ pub(crate) fn forget_accepted() {
     st().lock().unwrap().accepted = None;
 }
 
+/// `control` did not go on: no longer the accepted one, if it was.
+pub(crate) fn forget(control: &Arc<media::direct::Control>) {
+    st().lock().unwrap().accepted.take_if(|(_, _, c)| Arc::ptr_eq(c, control));
+}
+
+/// Whether the person knows already why `control` ended (their "cancel" closed it).
+pub(crate) fn told(control: &Arc<media::direct::Control>) -> bool {
+    std::ptr::eq(st().lock().unwrap().told.as_ptr(), Arc::as_ptr(control))
+}
+
+/// Whether the other side of an invite has been gone from the room's chat for `AWAY`: `here` is
+/// whether they are there `now`, `away` since when they are not.
+fn gone(away: &mut Option<Instant>, here: bool, now: Instant) -> bool {
+    if here {
+        *away = None;
+        return false;
+    }
+    now.duration_since(*away.get_or_insert(now)) >= AWAY
+}
+
 /// What the UI shows now (old invites left out). Cheap: only reads.
 pub fn view() -> View {
     let s = st().lock().unwrap();
@@ -108,20 +150,43 @@ pub fn view() -> View {
     }
 }
 
-/// Old invites go: ours is taken back (the other side's card goes), theirs dropped. Run now
-/// and then off the UI thread (the chat's ticker).
+/// Old invites go, and those whose other side is gone from the room (`gone`): ours is taken back
+/// (the other side's card goes), theirs dropped. Run now and then off the UI thread (the chat's
+/// ticker).
 pub(crate) fn prune() {
-    let out = {
-        let mut s = st().lock().unwrap();
-        s.inc.retain(|i| !expired(i.since));
-        let o = s.out.take_if(|o| expired(o.since));
-        if let Some(o) = &o {
-            s.news = Some(("expired".into(), o.name.clone()));
-        }
-        o
+    // Who is there, asked out of the lock.
+    let sides: Vec<(String, String)> = {
+        let s = st().lock().unwrap();
+        s.out.iter().map(|o| (o.room.clone(), o.key.clone())).chain(s.inc.iter().map(|i| (i.room.clone(), i.key.clone()))).collect()
     };
-    if let Some(o) = out {
-        eprintln!("direct: our invite to {} expired", crate::api::loggable(&o.name));
+    if sides.is_empty() {
+        return;
+    }
+    let there: Vec<_> = sides.into_iter().filter(|(room, key)| crate::chats::chat_peers(room).iter().any(|(_, k, _)| k == key)).collect();
+    let here = |room: &str, key: &str| there.iter().any(|(r, k)| r == room && k == key);
+    let now = Instant::now();
+    let (out, dropped) = {
+        let mut s = st().lock().unwrap();
+        let had = s.inc.len();
+        s.inc.retain_mut(|i| !expired(i.since) && !gone(&mut i.away, here(&i.room, &i.key), now));
+        let dropped = s.inc.len() < had;
+        let mut what = "expired";
+        let o = s.out.take_if(|o| {
+            expired(o.since) || {
+                what = "left";
+                gone(&mut o.away, here(&o.room, &o.key), now)
+            }
+        });
+        if let Some(o) = &o {
+            s.news = Some((what.into(), o.name.clone()));
+        }
+        (o.map(|o| (o, what)), dropped)
+    };
+    if dropped {
+        changed();
+    }
+    if let Some((o, what)) = out {
+        eprintln!("direct: our invite to {} {}", crate::api::loggable(&o.name), if what == "left" { "went: they are gone" } else { "expired" });
         crate::chats::send_direct(&o.room, &o.key, "cancel", &o.id, "");
         close_later(o.control);
         changed();
@@ -139,7 +204,7 @@ impl Making {
     fn take() -> Result<Self, String> {
         let mut s = st().lock().unwrap();
         if s.making {
-            return Err("busy".into());
+            return Err(BUSY.into());
         }
         s.making = true;
         changed();
@@ -158,13 +223,13 @@ impl Drop for Making {
 pub fn invite(room: &str, key: &str) -> Result<(), String> {
     let app = app().ok_or("no app")?;
     if app.direct.lock().unwrap().is_some() {
-        return Err("already in a direct connection".into());
+        return Err(ALREADY.into());
     }
     if st().lock().unwrap().out.is_some() {
-        return Err("an invite is waiting already".into());
+        return Err(WAITING.into());
     }
     let _making = Making::take()?;
-    let my_name = crate::chats::my_name_in(room).ok_or("no chat in this room")?;
+    let my_name = crate::chats::my_name_in(room).ok_or(NO_CHAT)?;
     let name = crate::chats::name_of(key).unwrap_or_else(|| key.chars().take(8).collect());
     let control = media::direct::Control::new(&IceConfig::default())?;
     let text = match control.invite(&my_name, MAKE) {
@@ -177,7 +242,7 @@ pub fn invite(room: &str, key: &str) -> Result<(), String> {
     let id = chat::model::random_id();
     if !crate::chats::send_direct(room, key, "invite", &id, &text) {
         close_later(control);
-        return Err("offline".into());
+        return Err(OFFLINE.into());
     }
     eprintln!("direct: invited {} from a private chat", crate::api::loggable(&name));
     // Their invite may have come while ours was being made (seconds): crossed, as in
@@ -195,12 +260,12 @@ pub fn invite(room: &str, key: &str) -> Result<(), String> {
         match theirs {
             Some(p) if mine.as_str() < key => {
                 let i = s.inc.remove(p);
-                s.out = Some(Outgoing { id, room: room.into(), key: key.into(), name, my_name, control, since: Instant::now() });
+                s.out = Some(Outgoing { id, room: room.into(), key: key.into(), name, my_name, control, since: Instant::now(), away: None });
                 (Some(i), None)
             }
             Some(_) => (None, Some((id, control))),
             None => {
-                s.out = Some(Outgoing { id, room: room.into(), key: key.into(), name, my_name, control, since: Instant::now() });
+                s.out = Some(Outgoing { id, room: room.into(), key: key.into(), name, my_name, control, since: Instant::now(), away: None });
                 (None, None)
             }
         }
@@ -250,18 +315,18 @@ pub fn accept(id: &str) -> Result<(), String> {
     // One direct connection at a time (a card left from before, accepted later, tore the one
     // running down and lost the room, review 2026-12-07).
     if app.direct.lock().unwrap().is_some() {
-        return Err("already in a direct connection".into());
+        return Err(ALREADY.into());
     }
     let i = {
         let mut s = st().lock().unwrap();
         s.inc.retain(|i| !expired(i.since));
-        s.inc.iter().find(|i| i.id == id).cloned().ok_or("the invite is gone")?
+        s.inc.iter().find(|i| i.id == id).cloned().ok_or(GONE)?
     };
     if i.since.elapsed() + Duration::from_secs(ACCEPT_MARGIN_SECS) > Duration::from_secs(INVITE_SECS) {
-        return Err("the invite is about to expire; ask them to send it again".into());
+        return Err(EXPIRING.into());
     }
     let _making = Making::take()?;
-    let my_name = crate::chats::my_name_in(&i.room).ok_or("no chat in this room")?;
+    let my_name = crate::chats::my_name_in(&i.room).ok_or(NO_CHAT)?;
     let control = media::direct::Control::new(&IceConfig::default())?;
     let (answer, other) = match control.answer(&i.text, &my_name, MAKE) {
         Ok(x) => x,
@@ -280,7 +345,7 @@ pub fn accept(id: &str) -> Result<(), String> {
         if !s.inc.iter().any(|x| x.id == i.id) {
             drop(s);
             close_later(control);
-            return Err("they took the invite back".into());
+            return Err(TAKEN_BACK.into());
         }
         s.accepted = Some((i.id.clone(), i.key.clone(), control.clone()));
         s.out.take()
@@ -295,12 +360,12 @@ pub fn accept(id: &str) -> Result<(), String> {
     if app.direct.lock().unwrap().is_some() {
         st().lock().unwrap().accepted = None;
         close_later(control);
-        return Err("already in a direct connection".into());
+        return Err(ALREADY.into());
     }
     if !crate::chats::send_direct(&i.room, &i.key, "answer", &i.id, &answer) {
         st().lock().unwrap().accepted = None;
         close_later(control);
-        return Err("offline".into());
+        return Err(OFFLINE.into());
     }
     // The other cards go: one direct connection.
     let rest = std::mem::take(&mut st().lock().unwrap().inc);
@@ -313,7 +378,16 @@ pub fn accept(id: &str) -> Result<(), String> {
     // Named as their chat proved them (the invite text's own name is theirs to choose: a
     // member could have come as anyone there, round 9 of the review).
     let _ = other;
-    crate::go_direct(&app, control, &my_name, &i.name, false).inspect_err(|_| forget_accepted())
+    let r = crate::go_direct(&app, control.clone(), &my_name, &i.name, false);
+    let Err(e) = r else { return Ok(()) };
+    forget(&control);
+    // They took it back: said already.
+    if told(&control) {
+        return Ok(());
+    }
+    // They are told, not left waiting for a connection.
+    crate::chats::send_direct(&i.room, &i.key, "cancel", &i.id, if e == ALREADY { "busy" } else { "failed" });
+    Err(e)
 }
 
 /// A step from a member (`chats` hands it over, out of its lock).
@@ -357,7 +431,7 @@ pub(crate) fn on_step(room: &str, key: &str, name: &str, what: &str, id: &str, t
                 return;
             }
             s.inc.retain(|i| i.key != key);
-            s.inc.push(Incoming { id: id.into(), room: room.into(), key: key.into(), name: name.into(), text: text.into(), since: Instant::now() });
+            s.inc.push(Incoming { id: id.into(), room: room.into(), key: key.into(), name: name.into(), text: text.into(), since: Instant::now(), away: None });
             drop(s);
             if let Some(o) = dropped {
                 crate::chats::send_direct(&o.room, &o.key, "cancel", &o.id, "");
@@ -374,17 +448,20 @@ pub(crate) fn on_step(room: &str, key: &str, name: &str, what: &str, id: &str, t
                 if !s.out.as_ref().is_some_and(|o| o.id == id && o.key == key && !expired(o.since)) {
                     return;
                 }
-                s.out.take().unwrap()
+                let o = s.out.take().unwrap();
+                // Their "cancel" (it did not start there) may come back at once.
+                s.accepted = Some((o.id.clone(), o.key.clone(), o.control.clone()));
+                o
             };
             let Some(app) = app() else { return };
             let text = text.to_string();
             // Connecting takes a moment: not on the chat link's thread.
             std::thread::spawn(move || {
                 let r = o.control.accept(&text).and_then(|_| crate::go_direct(&app, o.control.clone(), &o.my_name, &o.name, true));
+                let stopped = told(&o.control);
                 // Not going on: they are told, not left waiting for a connection (review round 3).
-                if r.is_err() {
-                    let why = if r.as_ref().err().is_some_and(|e| e.contains("already in a direct connection")) { "busy" } else { "failed" };
-                    crate::chats::send_direct(&o.room, &o.key, "cancel", &o.id, why);
+                if let (Err(e), false) = (&r, stopped) {
+                    crate::chats::send_direct(&o.room, &o.key, "cancel", &o.id, if e == ALREADY { "busy" } else { "failed" });
                 }
                 match r {
                     Ok(()) => {
@@ -397,8 +474,11 @@ pub(crate) fn on_step(room: &str, key: &str, name: &str, what: &str, id: &str, t
                     }
                     Err(e) => {
                         eprintln!("direct: {} accepted, but: {e}", crate::api::loggable(&o.name));
+                        forget(&o.control);
                         close_later(o.control.clone());
-                        st().lock().unwrap().news = Some((format!("failed:{e}"), o.name.clone()));
+                        if !stopped {
+                            st().lock().unwrap().news = Some((format!("failed:{e}"), o.name.clone()));
+                        }
                     }
                 }
                 changed();
@@ -426,7 +506,7 @@ pub(crate) fn on_step(room: &str, key: &str, name: &str, what: &str, id: &str, t
                 s.inc.retain(|i| !(i.id == id && i.key == key));
                 s.accepted.as_ref().filter(|(a, k, _)| a == id && k == key).map(|(_, _, c)| c.clone())
             };
-            // The one we accepted, taken back before it connected: that connection closes
+            // The one accepted, taken back before it connected: that connection closes
             // (not left waiting, review round 3). Its session ends as a lost one does, the
             // room coming back; one not made yet fails to start and comes back the same way
             // (`go_direct`). Nothing else is touched (review round 4: a leave from here raced
@@ -437,11 +517,35 @@ pub(crate) fn on_step(room: &str, key: &str, name: &str, what: &str, id: &str, t
             // STREAMER_DEBUG_NO_CANCEL_CLOSE: not closed (the spoiled variant).
             if let Some(c) = ours.filter(|c| !c.was_open()).filter(|_| std::env::var_os("STREAMER_DEBUG_NO_CANCEL_CLOSE").is_none()) {
                 eprintln!("direct: ours closes");
-                st().lock().unwrap().news = Some((match text { "busy" => "busy", "failed" => "their_failed", _ => "taken_back" }.into(), name.to_string()));
+                {
+                    let mut s = st().lock().unwrap();
+                    s.told = Arc::downgrade(&c);
+                    s.news = Some((match text { "busy" => "busy", "failed" => "their_failed", _ => "taken_back" }.into(), name.to_string()));
+                }
                 close_later(c);
             }
         }
         _ => return,
     }
     changed();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An invite goes once its other side has been away `AWAY`, not for a link made again.
+    #[test]
+    fn an_invite_goes_with_its_other_side() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut away = None;
+        assert!(!gone(&mut away, true, at(0)));
+        assert!(!gone(&mut away, false, at(5)));
+        assert!(!gone(&mut away, false, at(15)));
+        assert!(!gone(&mut away, true, at(18)), "back in time");
+        assert!(!gone(&mut away, false, at(25)), "counted anew");
+        assert!(!gone(&mut away, false, at(39)));
+        assert!(gone(&mut away, false, at(40)));
+    }
 }

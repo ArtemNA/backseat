@@ -62,6 +62,11 @@ pub trait ChatStore: Send {
     }
     /// Where a file is on this computer (ours, shared; or downloaded here). Not synced.
     fn set_local(&mut self, f: &LocalFile) -> Result<(), String>;
+    /// Forgets where a file is (the file itself stays).
+    fn drop_local(&mut self, file_id: &str) -> Result<(), String>;
+    /// Tests only: how many files `set_local` keeps.
+    #[cfg(test)]
+    fn locals(&self) -> Result<usize, String>;
     fn local(&self, file_id: &str) -> Result<Option<LocalFile>, String>;
     /// The messages that match `q`, newest first, at most `limit`.
     fn search(&self, q: &Search, limit: usize) -> Result<Vec<Message>, String>;
@@ -712,6 +717,16 @@ impl ChatStore for SqliteStore {
 
     fn set_local(&mut self, f: &LocalFile) -> Result<(), String> {
         self.db.execute("INSERT OR REPLACE INTO local_files (file_id, path, conv, size, mine) VALUES (?1, ?2, ?3, ?4, ?5)", params![f.file_id, f.path.to_string_lossy(), f.conv, f.size as i64, f.mine]).map_err(e)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn locals(&self) -> Result<usize, String> {
+        self.db.query_row("SELECT COUNT(*) FROM local_files", [], |r| r.get::<_, i64>(0)).map(|n| n as usize).map_err(e)
+    }
+
+    fn drop_local(&mut self, file_id: &str) -> Result<(), String> {
+        self.db.execute("DELETE FROM local_files WHERE file_id = ?1", params![file_id]).map_err(e)?;
         Ok(())
     }
 

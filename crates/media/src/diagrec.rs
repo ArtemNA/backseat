@@ -215,18 +215,50 @@ fn loopback(pid: Option<u32>) -> Result<Capture, String> {
     Ok(cap)
 }
 
+/// `x` without its 50, 100 and 150 Hz: a hum there swings in step with the 10 ms fold, and the
+/// places where it always crosses zero looked like holes. Taken out 200 ms at a time (the
+/// mains are never at 50 Hz exactly).
+fn no_hum(x: &[i16]) -> Vec<f64> {
+    // Whole turns of 50 Hz in each part but the end's.
+    const TURN: usize = RATE as usize / 50;
+    let mut out: Vec<f64> = x.iter().map(|&s| s as f64).collect();
+    for part in out.chunks_mut(TURN * 10) {
+        let whole = part.len() / TURN * TURN;
+        if whole == 0 {
+            continue;
+        }
+        for hz in [50.0, 100.0, 150.0] {
+            let w = 2.0 * std::f64::consts::PI * hz / RATE as f64;
+            let (mut re, mut im) = (0.0, 0.0);
+            for (i, s) in part[..whole].iter().enumerate() {
+                let (sin, cos) = (w * i as f64).sin_cos();
+                re += s * cos;
+                im += s * sin;
+            }
+            let k = 2.0 / whole as f64;
+            for (i, s) in part.iter_mut().enumerate() {
+                let (sin, cos) = (w * i as f64).sin_cos();
+                *s -= k * (re * cos + im * sin);
+            }
+        }
+    }
+    out
+}
+
 /// The 10 ms fold of `x` (mono 48 kHz): the loud 480-sample blocks (over -38 dBFS) averaged by
 /// position; the deepest stretch under -10 dB of the median, its depth and where. A crackle of
-/// near silence every 10 ms shows as one stretch some 90 samples long, 20 dB deep.
+/// near silence every 10 ms shows as one stretch some 90 samples long, 20 dB deep. Without the
+/// hum of the mains (`no_hum`).
 pub fn fold(x: &[i16]) -> String {
     const B: usize = 480;
+    let clean = no_hum(x);
     let mut acc = vec![0f64; B];
     let mut n = 0usize;
-    for blk in x.chunks_exact(B) {
+    for (blk, clean) in x.chunks_exact(B).zip(clean.chunks_exact(B)) {
         let ms: f64 = blk.iter().map(|&s| (s as f64 / 32768.0).powi(2)).sum::<f64>() / B as f64;
         if 10.0 * ms.max(1e-12).log10() > -38.0 {
-            for (a, &s) in acc.iter_mut().zip(blk) {
-                *a += (s as f64 / 32768.0).powi(2);
+            for (a, &s) in acc.iter_mut().zip(clean) {
+                *a += (s / 32768.0).powi(2);
             }
             n += 1;
         }
@@ -238,6 +270,10 @@ pub fn fold(x: &[i16]) -> String {
     let mut sorted = env.clone();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let med = sorted[B / 2].max(1e-12);
+    // Under -60 dBFS: nothing heard but the hum.
+    if med < 0.001 {
+        return format!("no 10 ms holes (nothing but a hum, {n} blocks)");
+    }
     let db: Vec<f64> = env.iter().map(|e| 20.0 * (e / med).max(1e-6).log10()).collect();
     // The longest run under -10 dB (wrapping around the block's end).
     let (mut best, mut best_at, mut run, mut at) = (0usize, 0usize, 0usize, 0usize);
@@ -371,6 +407,20 @@ mod tests {
         }
         let f = fold(&holed);
         assert!(f.starts_with("HOLES: 94 samples") && f.contains("at 92"), "{f}");
+    }
+
+    /// A hum of the mains is no holes, alone or under other sound, and does not hide real ones.
+    #[test]
+    fn a_hum_is_no_holes() {
+        for hz in [50.0, 49.97, 100.0, 150.0] {
+            let hum: Vec<i16> = (0..48_000 * 5).map(|i| ((i as f64 * 2.0 * std::f64::consts::PI * hz / 48_000.0 + 0.4).sin() * 8000.0) as i16).collect();
+            assert!(fold(&hum).starts_with("no 10 ms holes"), "{hz} Hz: {}", fold(&hum));
+            let voice: Vec<i16> = tone(hum.len()).iter().map(|s| s / 8).collect();
+            let both: Vec<i16> = hum.iter().zip(&voice).map(|(a, b)| a + b).collect();
+            assert!(fold(&both).starts_with("no 10 ms holes"), "{hz} Hz and a tone: {}", fold(&both));
+            let holed: Vec<i16> = hum.iter().zip(&voice).enumerate().map(|(i, (a, b))| if (92..=185).contains(&(i % 480)) { *a } else { a + b }).collect();
+            assert!(fold(&holed).starts_with("HOLES: "), "{hz} Hz over holes: {}", fold(&holed));
+        }
     }
 
     /// Clean sound: no dropouts; 40 zeroed samples here and there in loud sound: each counted.

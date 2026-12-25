@@ -1452,7 +1452,7 @@ impl Shell {
                         Ok(Some((path, info))) if import => st.profile_pending = Some((path, info)),
                         Ok(Some((path, _))) => st.profile_status = tf("set.profile_exported", &[("path", &path.display())]).to_string(),
                         Ok(None) => {}
-                        Err(e) => st.profile_status = tf("set.profile_failed", &[("e", &e)]).to_string(),
+                        Err(e) => st.profile_status = profile_failed(&e),
                     }
                 }
                 cx.notify();
@@ -1494,7 +1494,7 @@ impl Shell {
                     Err(e) => {
                         if let Some(st) = s.dialogs.settings.as_mut() {
                             st.profile_busy = false;
-                            st.profile_status = tf("set.profile_failed", &[("e", &e)]).to_string();
+                            st.profile_status = profile_failed(&e);
                         }
                     }
                 }
@@ -2425,4 +2425,17 @@ static BETAS: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
 
 fn betas_setting() -> bool {
     *BETAS.lock().unwrap().get_or_insert_with(core::update_betas)
+}
+
+/// Why a profile was not moved, in the person's language.
+fn profile_failed(e: &str) -> String {
+    use core::profile as p;
+    let why = match e {
+        p::NOT_A_PROFILE => t("set.profile_not_one"),
+        p::NEWER => t("set.profile_newer"),
+        p::DAMAGED => t("set.profile_damaged"),
+        p::TOO_BIG => t("set.profile_too_big"),
+        e => e.to_string().into(),
+    };
+    tf("set.profile_failed", &[("e", &why)]).to_string()
 }
