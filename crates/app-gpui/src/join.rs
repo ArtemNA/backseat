@@ -4,7 +4,7 @@
 use crate::i18n::{t, tf, tu};
 use crate::{color, settings, set_setting, Room, Shell};
 use backseat_core as core;
-use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{Icon, IndexPath, Sizable as _};
@@ -750,7 +750,7 @@ impl Shell {
             .gap_3()
             .child(small(t("direct.about")))
             .child(
-                ButtonGroup::new("role")
+                crate::ui::choices("role")
                     .child(crate::ui::choice("r-invite", t("direct.role_invite"), role == Role::Invite).on_click(cx.listener(|s, _, w, cx| s.set_role(Role::Invite, w, cx))))
                     .child(crate::ui::choice("r-answer", t("direct.role_answer"), role == Role::Answer).on_click(cx.listener(|s, _, w, cx| s.set_role(Role::Answer, w, cx)))),
             );

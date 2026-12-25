@@ -209,6 +209,8 @@ struct Shell {
     search: search_ui::SearchPanel,
     /// The bar of the open player.
     player_seek: Option<seek::Seek>,
+    /// Who had the keyboard when it opened.
+    player_from: Option<FocusHandle>,
 }
 
 /// One value of the state file.
@@ -270,7 +272,7 @@ impl Shell {
         let join = join::Join::new(window, cx);
         let chat = chat_ui::ChatPanel::new(window, cx);
         let search = search_ui::SearchPanel::new(window, cx);
-        let mut shell = Shell { core, watch_menu: None, notice_hold: Default::default(), snap, rooms, current: None, joining: false, asked: None, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, error_again: None, failed: None, copied: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, old_hidden: Default::default(), delay_offer: false, voice_menu: None, link_menu: None, dialog_win: None, dialog_win_busy: false, main_win: Some(window.window_handle()), link_at: None, my_link: Default::default(), game_menu: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), over_seen: Default::default(), search, player_seek: None };
+        let mut shell = Shell { core, watch_menu: None, notice_hold: Default::default(), snap, rooms, current: None, joining: false, asked: None, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, error_again: None, failed: None, copied: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, old_hidden: Default::default(), delay_offer: false, voice_menu: None, link_menu: None, dialog_win: None, dialog_win_busy: false, main_win: Some(window.window_handle()), link_at: None, my_link: Default::default(), game_menu: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), over_seen: Default::default(), search, player_seek: None, player_from: None };
         voice_ui::apply_settings(&shell.core);
         delay_ui::apply();
         // Before any room opens: what the app did when it went down moments ago comes back.
@@ -1280,20 +1282,12 @@ impl Shell {
     /// Across the top of the window: an update being downloaded (with a moving bar, as the
     /// download has no progress to show), or a newer version to install.
     fn update_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        use gpui_kit::base::{Progress, ProgressIndicator};
         use gpui_kit::component::button::Button;
+        use gpui_kit::component::progress::Progress;
         let bar = || div().flex_none().flex().items_center().gap_3().px_4().h(px(36.)).text_color(rgb(color::bright()));
         if let Some(v) = &self.installing {
             let text = tf("update.installing", &[("v", v)]);
-            let track = Progress::new("update-bar").indeterminate(true).accessibility_label(text.clone()).absolute().left_0().right_0().bottom_0().h(px(3.)).bg(rgb(0x2b4f9e)).overflow_hidden().child(
-                ProgressIndicator::new()
-                    .absolute()
-                    .top_0()
-                    .h_full()
-                    .w(relative(0.3))
-                    .bg(rgb(0xffffff))
-                    .with_animation("update-progress", Animation::new(Duration::from_millis(1400)).repeat(), |d, t| d.left(relative(t * 1.3 - 0.3))),
-            );
+            let track = Progress::new("update-bar").loading(true).accessibility_label(text.clone()).xsmall().color(rgb(0xffffff)).absolute().bottom_0();
             return Some(bar().relative().bg(rgb(color::accent())).child(text).child(track).into_any_element());
         }
         let u = self.update.clone().filter(|_| !self.update_hidden)?;

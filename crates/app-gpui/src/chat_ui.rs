@@ -8,6 +8,8 @@ use crate::{color, settings, Shell};
 use backseat_core::chats::{self, ChatConv, MsgView};
 use chat::markup::{self, Block, Span};
 use chat::FileState;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -1299,20 +1301,13 @@ impl Shell {
                     .pt_1()
                     .child(div().flex_1().text_xs().text_color(rgb(color::quiet())).child(if lang.is_empty() { t("chat.code").to_string() } else { lang.to_string() }))
                     .child(
-                        div()
-                            .id(SharedString::from(format!("copy-{key}")))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
+                        Button::new(SharedString::from(format!("copy-{key}")))
+                            .ghost()
+                            .xsmall()
                             .cursor_pointer()
-                            .text_xs()
-                            .text_color(rgb(if copied { color::green() } else { color::muted() }))
-                            .hover(|s| s.bg(rgb(color::side())).text_color(rgb(color::bright())))
-                            .child(Icon::default().path(if copied { "icons/check.svg" } else { "icons/copy.svg" }).xsmall())
-                            .child(t(if copied { "chat.copied" } else { "chat.copy" }))
+                            .when(copied, |b| b.text_color(rgb(color::green())))
+                            .icon(Icon::default().path(if copied { "icons/check.svg" } else { "icons/copy.svg" }))
+                            .label(t(if copied { "chat.copied" } else { "chat.copy" }))
                             .on_click(cx.listener(move |s, _, _, cx| s.copy(key.clone(), code_s.clone(), cx))),
                     ),
             )
@@ -1334,22 +1329,15 @@ impl Shell {
         let id = f.file_id.clone();
         let btn = |label: SharedString, what: &'static str, primary: bool| {
             let id = id.clone();
-            div()
-                .id(SharedString::from(format!("file-{what}-{id}")))
-                .flex_none()
-                .px_2()
-                .py_0p5()
-                .rounded_md()
+            Button::new(SharedString::from(format!("file-{what}-{id}")))
+                .xsmall()
                 .cursor_pointer()
-                .text_xs()
-                .when(primary, |d| d.bg(rgb(color::accent())).text_color(rgb(color::bright())))
-                .when(!primary, |d| d.bg(rgb(color::select())).text_color(rgb(color::text())))
-                .hover(|s| s.opacity(0.85))
-                .child(label)
+                .when(primary, |b| b.primary())
+                .label(label)
                 .on_click(cx.listener(move |s, _, _, cx| s.file_do(id.clone(), what, cx)))
         };
-        let bar = |done: u64, size: u64| div().h(px(4.)).w_full().rounded_full().bg(rgb(color::code())).child(div().h(px(4.)).rounded_full().bg(rgb(color::accent())).w(relative((done as f32 / size.max(1) as f32).min(1.0))));
-        let (line, actions, progress): (String, Vec<Stateful<Div>>, Option<Div>) = match &state {
+        let bar = |done: u64, size: u64| Progress::new(SharedString::from(format!("file-bar-{id}"))).xsmall().value(done as f32 / size.max(1) as f32 * 100.);
+        let (line, actions, progress): (String, Vec<Button>, Option<Progress>) = match &state {
             FileState::Done { .. } if m.mine => {
                 let ups = chats::chat_uploads(&self.chat.room, &f.file_id);
                 let mut line = if ups.is_empty() { t("chat.shared").to_string() } else { ups.iter().map(|(n, s, z)| if s >= z { tf("chat.got_it", &[("name", n)]).to_string() } else { tf("chat.uploading", &[("name", n), ("pct", &(s * 100 / (*z).max(1)))]).to_string() }).collect::<Vec<_>>().join(", ") };

@@ -2,7 +2,7 @@
 //! dot, a small heading, a thin line.
 
 use crate::color;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -92,6 +92,12 @@ pub fn radio(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool)
 /// the search would go nowhere.)
 pub fn choice(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Button {
     Button::new(id).small().cursor_pointer().label(label).selected(on).toggled(on).when(on, |b| b.primary())
+}
+
+/// `choice`s side by side; those that do not fit (a long translation, a narrow window) take
+/// another line, else they are cut off.
+pub fn choices(id: &'static str) -> ButtonGroup {
+    ButtonGroup::new(id).flex_wrap()
 }
 
 /// `b` in the physical pixels of the window's client area (where a video window goes).

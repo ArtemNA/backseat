@@ -309,7 +309,7 @@ impl Shell {
                 .gap_2()
                 .child(div().flex_1())
                 .child(small_text(t("stage.arrange")))
-                .child(gpui_kit::component::button::ButtonGroup::new("arrange").child(opt(0, "stage.auto")).child(opt(1, "stage.row")).child(opt(2, "stage.big")).child(opt(3, "stage.grid")))
+                .child(crate::ui::choices("arrange").child(opt(0, "stage.auto")).child(opt(1, "stage.row")).child(opt(2, "stage.big")).child(opt(3, "stage.grid")))
         });
         // Watching (stream-first): the streams to the middle's edges, as theater.
         let ye = self.stream_first();
@@ -510,7 +510,7 @@ impl Shell {
                     )
                     .child(tile(t("live.viewers"), l.viewers.len().to_string()))
                     .child(tile(t("live.encoding"), format!("{fps} fps")).child(small_text(tf("live.layers", &[("n", &active.len()), ("list", &if active.is_empty() { "—".to_string() } else { active.iter().map(|x| short_quality(&x.quality)).collect::<Vec<_>>().join(", ") })]))))
-                    .child(tile(t("live.upload"), up).relative().on_prepaint(move |b, _, _| edge.set((f32::from(b.right()), edge.get().1))).child(div().h_2().rounded(px(4.)).bg(rgb(color::rail())).child(div().h_2().rounded(px(4.)).w(relative((l.upload_mbit / cap).min(1.0) as f32)).bg(rgb(if wont_fit { 0xf0b232 } else { 0x2f9e6e }))))),
+                    .child(tile(t("live.upload"), up).relative().on_prepaint(move |b, _, _| edge.set((f32::from(b.right()), edge.get().1))).child(gpui_kit::component::progress::Progress::new("live-upload").value((l.upload_mbit / cap * 100.) as f32).color(rgb(if wont_fit { 0xf0b232 } else { 0x2f9e6e })))),
             )
             .when(wont_fit, |d| d.child(div().p_3().rounded_md().bg(rgb(0x3a3220)).text_color(rgb(0xf0d48a)).child(tf("up.next_wont_fit", &[("used", &num(l.upload_mbit)), ("add", &num(l.ceiling_mbit)), ("limit", &num(limit))]))))
             .child(if l.viewers.is_empty() {

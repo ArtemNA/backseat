@@ -66,15 +66,21 @@ impl Rows {
     /// still there keeping its row, so what is on screen stays in place. All are measured again:
     /// what is in them may have changed too.
     pub fn change(&mut self, old: &[&str], new: &[&str]) {
+        let now = |i: usize| old.get(i).and_then(|o| new.iter().position(|n| n == o));
+        let top = self.list.logical_scroll_top();
         if self.list.item_count() != old.len() {
             self.list.reset(new.len());
         } else {
             for (gone, come) in changes(old, new) {
                 self.list.splice(gone, come);
             }
+            // What is read, in the stretch that differs (one message put in above it and one
+            // below): the list went to the start of that stretch.
+            if let Some(ix) = now(top.item_ix).filter(|ix| *ix != self.list.logical_scroll_top().item_ix) {
+                self.list.scroll_to(ListOffset { item_ix: ix, ..top });
+            }
         }
         self.measure(0..new.len());
-        let now = |i: usize| old.get(i).and_then(|o| new.iter().position(|n| n == o));
         for h in [&self.held, &self.pressed] {
             h.set(h.get().and_then(|(a, b)| Some((now(a)?, now(b)?))));
         }

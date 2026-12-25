@@ -79,7 +79,16 @@ impl Shell {
 
     /// The player over the window, while one is open.
     pub fn player_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let v = core::player::view()?;
+        let Some(v) = core::player::view() else {
+            // Its bar and buttons may have had the keyboard: back to who had it before.
+            if let Some(f) = self.player_from.take() {
+                f.focus(window, cx);
+            }
+            return None;
+        };
+        if self.player_seek.is_none() && self.player_from.is_none() {
+            self.player_from = window.focused(cx);
+        }
         let (pos, dur) = (v.pos_ms, v.dur_ms);
         let seek = self.player_seek.get_or_insert_with(|| Seek::new(cx, |ms| core::player::control("seek", ms as f64)));
         let (bar, pos) = seek.draw(pos, dur, window, cx);

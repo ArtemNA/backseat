@@ -889,7 +889,7 @@ impl Shell {
         });
         let audio_row = {
             let opts: Vec<(Audio, SharedString)> = [(Audio::System, t("golive.audio_system")), (Audio::App, t("golive.audio_app")), (Audio::None, t("golive.audio_none"))].into_iter().filter(|(a, _)| *a != Audio::App || !screen).collect();
-            ButtonGroup::new("audio").children(opts.into_iter().map(|(a, label)| {
+            ui::choices("audio").children(opts.into_iter().map(|(a, label)| {
                 // While live, sound stays on or off as it started; which sound may change.
                 let locked = g.editing && (g.live_audio_none != (a == Audio::None));
                 ui::choice(SharedString::from(format!("audio-{}", a.key())), label, g.audio == a).disabled(locked).on_click(cx.listener(move |s, _, _, cx| {
@@ -901,7 +901,7 @@ impl Shell {
                 }))
             }))
         };
-        let res_row = ButtonGroup::new("res").children(["720", "1080", "1440"].into_iter().map(|r| {
+        let res_row = ui::choices("res").children(["720", "1080", "1440"].into_iter().map(|r| {
             ui::choice(SharedString::from(format!("res-{r}")), format!("{r}p"), g.res == r).on_click(cx.listener(move |s, _, _, cx| {
                 if let Some(g) = s.dialogs.golive.as_mut() {
                     g.res = r;
@@ -911,7 +911,7 @@ impl Shell {
                 cx.notify();
             }))
         }));
-        let fps_row = ButtonGroup::new("fps").children(["30", "60"].into_iter().map(|f| {
+        let fps_row = ui::choices("fps").children(["30", "60"].into_iter().map(|f| {
             ui::choice(SharedString::from(format!("fps-{f}")), f, g.fps == f).on_click(cx.listener(move |s, _, _, cx| {
                 if let Some(g) = s.dialogs.golive.as_mut() {
                     g.fps = f;
@@ -919,7 +919,7 @@ impl Shell {
                 cx.notify();
             }))
         }));
-        let kbit_row = ButtonGroup::new("kbit").children(PRESETS.into_iter().map(|k| {
+        let kbit_row = ui::choices("kbit").children(PRESETS.into_iter().map(|k| {
             ui::choice(SharedString::from(format!("kbit-{k}")), mbit(k), g.kbit == k).on_click(cx.listener(move |s, _, _, cx| {
                 if let Some(g) = s.dialogs.golive.as_mut() {
                     g.kbit = k;
@@ -927,7 +927,7 @@ impl Shell {
                 cx.notify();
             }))
         }));
-        let codec_row = ButtonGroup::new("codec").children(codecs.iter().cloned().map(|c| {
+        let codec_row = ui::choices("codec").children(codecs.iter().cloned().map(|c| {
             let label = match c.as_str() {
                 "av1" => "AV1",
                 "h265" => "H.265",
@@ -1007,7 +1007,7 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap_4()
-                        .child(ButtonGroup::new("tabs").child(ui::choice("tab-screen", t("golive.screen"), screen).on_click(cx.listener(|s, _, _, cx| s.golive_tab(true, cx)))).child(ui::choice("tab-window", t("golive.window"), !screen).on_click(cx.listener(|s, _, _, cx| s.golive_tab(false, cx)))))
+                        .child(ui::choices("tabs").child(ui::choice("tab-screen", t("golive.screen"), screen).on_click(cx.listener(|s, _, _, cx| s.golive_tab(true, cx)))).child(ui::choice("tab-window", t("golive.window"), !screen).on_click(cx.listener(|s, _, _, cx| s.golive_tab(false, cx)))))
                         .map(|d| match layout {
                             Some(l) => d.child(l),
                             None => d.child(div().flex().flex_wrap().gap_2p5().children(sources)),
