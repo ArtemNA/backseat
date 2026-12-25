@@ -117,7 +117,8 @@ Copy-Item "$root\LICENSE", "$root\ADDITIONAL-PERMISSION.md", "$root\THIRD-PARTY.
 New-Item -ItemType Directory "$Out\licenses\DeepFilterNet" -Force | Out-Null
 Copy-Item "$root\crates\deep_filter\LICENSE*" "$Out\licenses\DeepFilterNet\"
 # Every crate compiled into backseat.exe for Windows, with its license.
-$crates = cargo tree -p app-gpui --target x86_64-pc-windows-msvc -e normal --prefix none --format '{p}  {l}' 2>$null |
+# Without colors (the CI asks cargo for them): they would stay in the names.
+$crates = cargo tree --color never -p app-gpui --target x86_64-pc-windows-msvc -e normal --prefix none --format '{p}  {l}' 2>$null |
   ForEach-Object { $_ -replace ' \(.*?\)', '' -replace ' \(\*\)$', '' } | Sort-Object -Unique
 if (-not $crates) { throw 'cargo tree gave no crate list' }
 @('Rust crates in backseat.exe (name version  license)', '') + $crates | Set-Content "$Out\licenses\rust-crates.txt"
