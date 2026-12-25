@@ -145,6 +145,9 @@ export class Relay {
     return ready ? iceServers(this.#login) : this.#via.has(peer) ? [] : null;
   }
 
+  /** The relay's `iceServers`, for a link that also looks for a direct way; none: no login. */
+  async servers() { return await this.ready() ? iceServers(this.#login) : []; }
+
   /**
    * A link with `peer` broke that had been up, `relayed`: over the relay or not. True: the next
    * one goes over it at once: that one was on it, or a direct one found beside it lately (it held for less than the first wait).
