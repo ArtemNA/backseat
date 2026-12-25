@@ -144,13 +144,10 @@ fn set_left(app: &App, key: &str, left: bool) {
         }
     }
     // The list as it is once ours is the turn to write: of two at once the last has both.
-    let saved = state_update(|st| {
+    state_update(|st| {
         let keys = app.left_rooms.lock().unwrap().iter().cloned().map(serde_json::Value::String).collect();
         st.insert("leftRooms".into(), serde_json::Value::Array(keys));
     });
-    if let Err(e) = saved {
-        eprintln!("state: {e}");
-    }
 }
 
 /// Takes `key` for a join (one per place at a time); false when one runs.
@@ -1723,47 +1720,53 @@ pub fn state_file() -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Backseat").join("state.json"))
 }
 
-/// Changes the state file: read, changed by `f` and written as one step. The UI and the rooms'
-/// threads both change it: read and written apart, the later write dropped the other's change.
-pub fn state_update(f: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) -> Result<(), String> {
+/// Changes the state: what `state_load` gives has the change at once, the file gets it from the
+/// settings queue (`state_written` waits for that). As one step: the UI and the rooms' threads
+/// both change it, and read and changed apart, the later one dropped the other's change.
+pub fn state_update(f: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) {
     static TURN: Mutex<()> = Mutex::new(());
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-    let mut m = state_load();
-    f(&mut m);
-    state_save(&serde_json::Value::Object(m).to_string())
-}
-
-/// Writes the state file whole: a temporary file first, then a rename over the old one.
-/// `json` must be a JSON object; it is written as given, so keys keep their order.
-fn state_save(json: &str) -> Result<(), String> {
-    let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
-    if !value.is_object() {
-        return Err("the state is not a JSON object".into());
-    }
-    let Some(path) = state_file() else { return Ok(()) };
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    // One writer at a time (the UI and room threads both save): the cache and the file end
-    // the same.
-    static ONE: Mutex<()> = Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    // What is read back from now on (the file is ours alone).
-    if let serde_json::Value::Object(m) = &value {
+    let mut map = state_load();
+    f(&mut map);
+    let Some(path) = state_file() else { return };
+    {
         let mut cache = STATE_CACHE.lock().unwrap();
         // There but not read (`state_read`): what it holds is not ours to write over.
         let unread = cache.as_ref().is_some_and(|c| c.path == path && c.unread);
-        *cache = Some(StateCache { path: path.clone(), map: m.clone(), unread });
+        *cache = Some(StateCache { path: path.clone(), map: map.clone(), unread });
         if unread {
-            return Ok(());
+            return;
         }
     }
-    std::fs::write(&tmp, json.as_bytes()).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| {
-        eprintln!("state: save failed: {e}");
-        e.to_string()
-    })
+    // Asked while it is our turn, so the last one asked has every change. A slider changes a
+    // setting many times a second: only the latest state is written.
+    queue::latest(queue::Group::Settings, "state", move || {
+        if let Err(e) = state_write(&path, &map) {
+            eprintln!("state: save failed: {e}");
+        }
+    });
+}
+
+/// Waits (at most 3 s) until every change of the state is in its file: before the app ends.
+pub fn state_written() {
+    if queue::settle(queue::Group::Settings, std::time::Duration::from_secs(3)).is_err() {
+        eprintln!("state: the last changes are not in the file yet");
+    }
+}
+
+/// Writes the state file whole: a temporary file first, then a rename over the old one. On the
+/// disk before the rename: with the power gone in between, the new name had an empty file.
+fn state_write(path: &std::path::Path, map: &serde_json::Map<String, serde_json::Value>) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(&serde_json::to_vec(map)?)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)
 }
 
 /// The state file's object, or an empty one when there is none or it cannot be read (then the
@@ -1786,7 +1789,7 @@ pub fn state_load() -> serde_json::Map<String, serde_json::Value> {
     map
 }
 
-/// The state, as `state_load` last read or `state_save` saved it, with its file.
+/// The state, as `state_load` last read or `state_update` changed it, with its file.
 struct StateCache {
     path: std::path::PathBuf,
     map: serde_json::Map<String, serde_json::Value>,
@@ -2576,6 +2579,7 @@ pub fn leave_everything(app: &App, wait: std::time::Duration) {
     }
     leave_for_good(app, wait);
     wait_all_left(wait + std::time::Duration::from_secs(4));
+    state_written();
 }
 
 /// `is_open_session`, for a lost connection: a room taken out of the background a moment ago
@@ -3811,8 +3815,8 @@ mod state_tests {
     fn set(k: &str) {
         super::state_update(|m| {
             m.insert(k.into(), true.into());
-        })
-        .unwrap();
+        });
+        super::state_written();
     }
 
     #[cfg(windows)]
@@ -3890,15 +3894,14 @@ mod state_tests {
     /// left): nothing of either is lost.
     #[test]
     fn changes_at_once_are_all_kept() {
-        let _place = Place::new("at-once");
+        let place = Place::new("at-once");
         let threads: Vec<_> = (0..4)
             .map(|t| {
                 std::thread::spawn(move || {
                     for i in 0..25 {
                         super::state_update(|m| {
                             m.insert(format!("{t}-{i}"), true.into());
-                        })
-                        .unwrap();
+                        });
                     }
                 })
             })
@@ -3906,8 +3909,38 @@ mod state_tests {
         for t in threads {
             t.join().unwrap();
         }
-        let m = super::state_load();
+        super::state_written();
+        let m: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&std::fs::read(place.file()).unwrap()).unwrap();
+        assert_eq!(m, super::state_load());
         let lost: Vec<String> = (0..4).flat_map(|t| (0..25).map(move |i| format!("{t}-{i}"))).filter(|k| !m.contains_key(k)).collect();
         assert!(lost.is_empty(), "lost: {lost:?}");
+    }
+
+    /// A slow disk: who changes a setting does not wait for it, and sees the change at once.
+    /// Of many changes meanwhile only the last state is written.
+    #[test]
+    fn a_change_does_not_wait_for_the_disk() {
+        use crate::queue::{add, waiting, Group};
+        let place = Place::new("slow");
+        set("old");
+        let (disk, slow) = std::sync::mpsc::channel::<()>();
+        let (began, begun) = std::sync::mpsc::channel();
+        add(Group::Settings, move || {
+            let _ = began.send(());
+            let _ = slow.recv();
+        });
+        begun.recv().unwrap();
+        for i in 0..50 {
+            super::state_update(|m| {
+                m.insert("threshold".into(), i.into());
+            });
+        }
+        assert_eq!(super::state_load()["threshold"], 49);
+        assert_eq!(std::fs::read_to_string(place.file()).unwrap(), r#"{"old":true}"#);
+        assert_eq!(waiting(&Group::Settings), 1);
+        drop(disk);
+        super::state_written();
+        assert_eq!(std::fs::read_to_string(place.file()).unwrap(), r#"{"old":true,"threshold":49}"#);
+        assert!(!place.0.join("state.json.tmp").exists());
     }
 }

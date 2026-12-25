@@ -234,7 +234,7 @@ pub(crate) fn settings() -> serde_json::Map<String, serde_json::Value> {
 }
 
 pub(crate) fn set_setting(key: &str, value: serde_json::Value) {
-    let saved = core::state_update(|state| {
+    core::state_update(|state| {
         let mut s = match state.remove("settings") {
             Some(serde_json::Value::Object(m)) => m,
             _ => Default::default(),
@@ -242,9 +242,6 @@ pub(crate) fn set_setting(key: &str, value: serde_json::Value) {
         s.insert(key.into(), value);
         state.insert("settings".into(), serde_json::Value::Object(s));
     });
-    if let Err(e) = saved {
-        eprintln!("state: {e}");
-    }
 }
 
 /// Shows the game we play to the others in `room` or not (`core::games::shared_in`).
@@ -270,7 +267,7 @@ impl Shell {
         rooms.retain(|r| !copies(r, &all));
         if rooms.len() != before {
             eprintln!("rooms: {} copies with no server dropped", before - rooms.len());
-            let _ = core::state_update(|st| {
+            core::state_update(|st| {
                 st.insert("rooms".into(), serde_json::Value::Array(rooms.iter().map(Room::to_json).collect()));
             });
         }
@@ -854,7 +851,7 @@ impl Shell {
             self.current.take_if(|c| c.same(r));
         }
         core::leave_background(&self.core, &r.room);
-        let _ = core::state_update(|state| {
+        core::state_update(|state| {
             state.insert("rooms".into(), serde_json::Value::Array(self.rooms.iter().map(Room::to_json).collect()));
         });
         self.keep_rooms();
@@ -879,7 +876,7 @@ impl Shell {
         for x in self.rooms.iter_mut().filter(|x| x.same(r)) {
             *x = next.clone();
         }
-        let _ = core::state_update(|state| {
+        core::state_update(|state| {
             state.insert("rooms".into(), serde_json::Value::Array(self.rooms.iter().map(Room::to_json).collect()));
         });
         // Joining again after a lost connection counts too: that rejoin is under the old name.
@@ -998,13 +995,10 @@ impl Shell {
             Some(x) => *x = r.clone(),
             None => self.rooms.push(r.clone()),
         }
-        let saved = core::state_update(|state| {
+        core::state_update(|state| {
             state.insert("rooms".into(), serde_json::Value::Array(self.rooms.iter().map(Room::to_json).collect()));
             state.insert("lastRoom".into(), r.to_json());
         });
-        if let Err(e) = saved {
-            eprintln!("state: {e}");
-        }
         self.keep_rooms();
     }
 
@@ -1927,4 +1921,6 @@ fn main() {
         })
         .detach();
     });
+    // What changed after the rooms were left (`leave_everything` waits for the rest).
+    core::state_written();
 }

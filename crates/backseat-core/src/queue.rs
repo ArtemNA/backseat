@@ -18,6 +18,8 @@ pub enum Group {
     Voice,
     /// Our stream.
     Stream,
+    /// The file with the settings and rooms (`state_update`).
+    Settings,
 }
 
 /// Why an action asked with `wait` gave no answer.
@@ -102,9 +104,11 @@ pub fn settle(group: Group, limit: Duration) -> Result<(), Refused> {
 
 fn put<R: Send + 'static>(group: Group, kind: Option<&'static str>, f: impl FnOnce() -> R + Send + 'static) -> (u64, Receiver<R>) {
     let (tx, rx) = channel();
+    // STREAMER_DEBUG_IN_ORDER_SLOW_MS=<ms>: each action takes that much longer (tests), but not
+    // the settings', which every test's end would wait for.
+    let may_be_slow = group != Group::Settings;
     let job: Job = Box::new(move || {
-        // STREAMER_DEBUG_IN_ORDER_SLOW_MS=<ms>: each action takes that much longer (tests).
-        if let Some(ms) = std::env::var("STREAMER_DEBUG_IN_ORDER_SLOW_MS").ok().and_then(|v| v.parse().ok()) {
+        if let Some(ms) = std::env::var("STREAMER_DEBUG_IN_ORDER_SLOW_MS").ok().filter(|_| may_be_slow).and_then(|v| v.parse().ok()) {
             std::thread::sleep(Duration::from_millis(ms));
         }
         let _ = tx.send(f());
@@ -152,6 +156,12 @@ fn run(group: &Group) {
         }
     }
     INSIDE.set(was);
+}
+
+/// How many actions wait in `group`, the running one not counted.
+#[cfg(test)]
+pub(crate) fn waiting(group: &Group) -> usize {
+    queues(|q| q.waiting.get(group).map_or(0, |w| w.len()))
 }
 
 #[cfg(test)]

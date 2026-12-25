@@ -213,10 +213,10 @@ pub fn keep(h: HWND, last: bool) {
     let Some(k) = keeper.as_mut() else { return };
     let Some(now) = read(h) else { return };
     if let Some(p) = k.look(monitors(), now, last) {
-        let saved = core::state_update(|s| {
+        core::state_update(|s| {
             s.insert("window".into(), p.to_json());
         });
-        eprintln!("window: place saved {:?}{}", p.rect, saved.err().map(|e| format!(" failed: {e}")).unwrap_or_default());
+        eprintln!("window: place saved {:?}", p.rect);
     }
 }
 

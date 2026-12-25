@@ -433,7 +433,7 @@ impl Shell {
                     Ok(()) => {
                         s.current = Some(r.clone());
                         s.remember(&r);
-                        let _ = core::state_update(|state| {
+                        core::state_update(|state| {
                             state.insert("join".into(), r.to_json());
                         });
                         s.join.open = false;
