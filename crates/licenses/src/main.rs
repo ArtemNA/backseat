@@ -170,41 +170,50 @@ fn look(dir: &Path, found: &mut Vec<PathBuf>) {
 mod tests {
     use super::*;
 
-    fn a_crate(name: &str, license: &str, files: &[(&str, &str)]) -> Crate {
-        let dir = std::env::temp_dir().join(format!("licenses-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    /// A folder that goes away with the test, also with a failed one.
+    struct Folder(PathBuf);
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// `texts_of` a crate made of `files`.
+    fn texts(name: &str, license: &str, files: &[(&str, &str)]) -> Result<Vec<String>, String> {
+        let dir = Folder(std::env::temp_dir().join(format!("licenses-{}-{name}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
         for (file, text) in files {
-            let path = dir.join(file);
+            let path = dir.0.join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         }
-        Crate { name: name.into(), license: license.into(), authors: vec!["Ann".into()], repository: String::new(), dir }
+        texts_of(&Crate { name: name.into(), license: license.into(), authors: vec!["Ann".into()], repository: String::new(), dir: dir.0.clone() })
     }
 
     #[test]
     fn mit_where_there_is_the_choice() {
         let files = [("LICENSE-MIT", "mit"), ("LICENSE-APACHE", "apache")];
-        assert_eq!(texts_of(&a_crate("choice", "MIT OR Apache-2.0", &files)).unwrap(), ["mit"]);
-        assert_eq!(texts_of(&a_crate("slash", "Apache-2.0/MIT", &files)).unwrap(), ["mit"]);
-        assert_eq!(texts_of(&a_crate("both", "MIT AND Apache-2.0", &files)).unwrap(), ["apache", "mit"]);
+        assert_eq!(texts("choice", "MIT OR Apache-2.0", &files).unwrap(), ["mit"]);
+        assert_eq!(texts("slash", "Apache-2.0/MIT", &files).unwrap(), ["mit"]);
+        assert_eq!(texts("both", "MIT AND Apache-2.0", &files).unwrap(), ["apache", "mit"]);
     }
 
     #[test]
     fn deeper_texts_count_and_tests_do_not() {
         let files = [("LICENSE", "own"), ("third/COPYING", "theirs"), ("tests/LICENSE", "font"), ("icons/copyright.svg", "an icon")];
-        assert_eq!(texts_of(&a_crate("deep", "Apache-2.0", &files)).unwrap(), ["own", "theirs"]);
+        assert_eq!(texts("deep", "Apache-2.0", &files).unwrap(), ["own", "theirs"]);
         let files = [("LICENSES/MIT.txt", "mit"), ("LICENSES/Apache-2.0.txt", "apache"), ("third/COPYING", "theirs")];
-        assert_eq!(texts_of(&a_crate("deep-choice", "MIT OR Apache-2.0", &files)).unwrap(), ["mit", "theirs"]);
+        assert_eq!(texts("deep-choice", "MIT OR Apache-2.0", &files).unwrap(), ["mit", "theirs"]);
         // Only somebody else's text is not the crate's.
-        assert!(texts_of(&a_crate("deep-only", "MPL-2.0", &[("third/COPYING", "theirs")])).is_err());
+        assert!(texts("deep-only", "MPL-2.0", &[("third/COPYING", "theirs")]).is_err());
     }
 
     #[test]
     fn a_crate_without_a_text() {
-        assert!(texts_of(&a_crate("bare", "MIT OR Apache-2.0", &[])).unwrap()[0].contains("Copyright (c) Ann"));
-        let apache = &texts_of(&a_crate("apache", "Apache-2.0", &[])).unwrap()[0];
+        assert!(texts("bare", "MIT OR Apache-2.0", &[]).unwrap()[0].contains("Copyright (c) Ann"));
+        let apache = &texts("apache", "Apache-2.0", &[]).unwrap()[0];
         assert!(apache.starts_with("Copyright Ann\n") && apache.contains("9. Accepting Warranty") && !apache.contains("Hendrik"), "{apache}");
-        assert!(texts_of(&a_crate("unknown", "MPL-2.0", &[])).unwrap_err().contains("unknown (MPL-2.0) has no license text"));
+        assert!(texts("unknown", "MPL-2.0", &[]).unwrap_err().contains("unknown (MPL-2.0) has no license text"));
     }
 }
