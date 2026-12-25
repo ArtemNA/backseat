@@ -1,6 +1,6 @@
 // This device's own stream in a room: who watches it, what each of them gets, and how it goes on
 // over lost connections (crates/media/src/session.rs and host.rs, the streamer's side). Where the
-// picture comes from is not known here (camera.js); the links send it (links.js). A browser
+// picture comes from is not known here (camera.js, screen.js); the links send it (links.js). A browser
 // encodes for each viewer apart, so there are few of them.
 
 /** Viewers at once: on direct links, and over the server's relay. */
@@ -34,7 +34,7 @@ export function clampTo(want, most) {
 
 /** `change`: it started or stopped, or who watches changed. */
 export class Stream extends EventTarget {
-  #room; #links; #times; #lets; #hears; #viewers = new Map(); #most = null; #video = null; #sound = null; #card = null; #began = 0;
+  #room; #links; #times; #lets; #hears; #viewers = new Map(); #most = null; #video = null; #sound = null; #forAll = false; #card = null; #began = 0;
 
   /**
    * `lets(id)`: whether a member is let in (`RoomChat`): nobody else gets anything. `hears(id)`:
@@ -93,8 +93,16 @@ export class Stream extends EventTarget {
 
   /** Another picture in its place (the other camera), another sound (null: none), another quality at most. */
   setVideo(track) { if (this.on) { this.#video = track; this.relet(); } }
-  setSound(track) { if (this.#sound !== track) { this.#sound = track; this.relet(); } }
+  /** `forAll`: it is not the microphone, so also for those who hear that in voice. */
+  setSound(track, forAll = false) {
+    if (this.#sound === track && this.#forAll === forAll) return;
+    [this.#sound, this.#forAll] = [track, forAll];
+    this.relet();
+  }
   setQuality(quality) { this.#most = quality; this.relet(); }
+
+  /** The picture has another size now: each viewer's is made from it anew. */
+  resized() { for (const [id, { gets }] of this.#viewers) if (gets) this.#links.send(id, gets); }
 
   /** Sends `card`, a picture that says so, in the picture's place and no sound; null: goes on. */
   pause(card) {
@@ -108,11 +116,11 @@ export class Stream extends EventTarget {
     if (!this.on) return;
     let direct = 0, relayed = 0;
     for (const [id, viewer] of this.#viewers) {
-      const limits = this.#links.limits(id), most = limits ? this.#overRelay(id) : this.#most;
+      const limits = this.#links.outward(id), most = limits ? this.#overRelay(limits) : this.#most;
       let state = null;
       if (this.#lets(id) && this.#links.up(id)) state = limits && !limits.stream ? 'relay' : (limits ? relayed++ < MOST_RELAYED : direct++ < MOST_DIRECT) ? 'live' : 'many';
       const gets = state === 'live' ? {
-        video: this.#card ?? this.#video, sound: !this.#card && this.#hears(id) ? this.#sound : null,
+        video: this.#card ?? this.#video, sound: !this.#card && (this.#forAll || this.#hears(id)) ? this.#sound : null,
         ...clampTo(parseQuality(viewer.asked, most), most), held: Boolean(viewer.held),
       } : null;
       if (!same(gets, viewer.gets)) this.#links.send(id, gets);
@@ -124,8 +132,8 @@ export class Stream extends EventTarget {
     this.#changed();
   }
 
-  #overRelay(id) {
-    const kbit = Math.min(this.#most.kbit, RELAYED.kbit, this.#links.small(id)?.kbit ?? Infinity);
+  #overRelay(limits) {
+    const kbit = Math.min(this.#most.kbit, RELAYED.kbit, limits.kbit);
     return { height: Math.min(this.#most.height, RELAYED.height), fps: Math.min(this.#most.fps, RELAYED.fps), kbit };
   }
 

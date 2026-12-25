@@ -22,7 +22,7 @@ function setup(t, ids = [2, 3, 4, 5, 6]) {
   const room = Object.assign(new EventTarget(), { peers: new Map(ids.map(id => [id, { id }])), sent: [], said: [], send(m) { this.sent.push(m); }, signal(...all) { this.said.push(all); } });
   const relay = new Map(), down = new Set(), out = new Set(), voice = new Set(), gets = new Map(), given = [];
   const links = Object.assign(new EventTarget(), {
-    limits: id => relay.has(id) ? { stream: relay.get(id) !== null } : null, small: id => relay.get(id) ?? null, up: id => !down.has(id), texts: [],
+    outward: id => relay.has(id) ? { stream: relay.get(id) !== null, kbit: relay.get(id)?.kbit ?? Infinity } : null, up: id => !down.has(id), texts: [],
     send(id, what) { given.push(id); if (what) gets.set(id, what); else gets.delete(id); }, sendText(...all) { this.texts.push(all); },
   });
   const stream = new Stream(room, links, new Times(room), { lets: id => !out.has(id), hears: id => !voice.has(id) });
@@ -167,4 +167,24 @@ test('the viewers\u2019 clocks, how long it goes on, and the server after a brea
   stream.stop();
   emit('welcome', { resumed: true });
   assert.equal(room.sent.length, 2, 'nothing once it is over');
+});
+
+test('a screen has its own sound, for those too who hear the microphone in voice', t => {
+  const { stream, ask, gets, voice } = setup(t);
+  voice.add(2);
+  stream.start({ video: 'screen' }, MOST);
+  stream.setSound('game', true);
+  ask(2);
+  assert.equal(gets.get(2).sound, 'game');
+  stream.setSound('mic');
+  assert.equal(gets.get(2).sound, null);
+});
+
+test('a window of another size is sent anew to those who get it', t => {
+  const { stream, ask, given } = setup(t);
+  stream.start({ video: 'window' }, MOST);
+  for (const id of [2, 3, 4, 5]) ask(id);
+  given.length = 0;
+  stream.resized();
+  assert.deepEqual(given, [2, 3, 4], 'not to the one who waits');
 });

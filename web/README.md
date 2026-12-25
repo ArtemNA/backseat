@@ -31,6 +31,8 @@ What is here:
   why nothing comes (`s/state`); the app knows no such word and waits.
 - `src/camera.js`: the phone's camera for it, front or back, and the picture sent while it is paused.
   A phone takes the camera from a page out of sight, so the stream is paused then.
+- `src/screen.js`: a Mac's or Linux's screen, window or tab for it. The whole system's sound is taken only
+  where the browser leaves the page's own out of it (`restrictOwnAudio`): the room would hear itself.
 - `src/invite.js`: invites, as the app reads and makes them, and one the page is opened with (`#join=` and the
   invite's link, from the button on the server's page); it waits up to an hour for a profile.
 - `src/room.js`: a place in a room on the signaling server, taken back after a break.
@@ -65,7 +67,7 @@ What is here:
   notifications (`check-sw.js`); gives a report to copy. Not a part of the app.
 - `sw.js`, `manifest.webmanifest`, `icons`: what a browser needs to install it.
 
-What is not: the volume of one person, streaming the screen (a phone's browser gives no page its screen; a Mac's or Linux's is to come).
+What is not: the volume of one person, streaming a phone's screen (its browser gives it to no page).
 
 No packages from npm; the chat's engine is built with `./build.sh` (what it needs is said there).
 Tests, with Node 22 or newer (the engine's are left out when it is not built):

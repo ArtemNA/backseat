@@ -51,7 +51,7 @@ class Place {
   constructor(saved, { engine, profile, push, without }) {
     this.saved = saved;
     this.room = new Room(saved.server, { room: saved.room, name: saved.name, title: saved.title, pass: saved.pass });
-    this.links = new Links(this.room, { iceServers: ICE, without, phone: isPhone(here()) });
+    this.links = new Links(this.room, { iceServers: ICE, without, phone: isPhone(here()), streams: true });
     this.idle = new Idle(this.room);
     this.times = new Times(this.room);
     this.voice = new Voice(this.room, this.links, id => this.known.get(id)?.trusted === true, this.times);
@@ -129,7 +129,7 @@ export const persons = members => {
 
 /** Events: `change` (anything shown), `message` {message, live}, `moved` (voice or watching went on on another device), `no-stream` (none comes over the relay), `asked` (`Watch`), `relay-level` (`Links`), `not-kept`. */
 export class Backseat extends EventTarget {
-  #engine; #profile; #push; #without; #names; #others = new Map(); #meetings = new Map(); #devices; #ids; #busy = null; #away = null; #here = !globalThis.document?.hidden; #sound = true; #mic = true; #hold = false; #talks = false; #track = null; #heard = true;
+  #engine; #profile; #push; #without; #names; #others = new Map(); #meetings = new Map(); #devices; #ids; #busy = null; #away = null; #here = !globalThis.document?.hidden; #sound = true; #mic = true; #hold = false; #talks = false; #track = null; #heard = true; #picked;
 
   places = [];
   /** The room we are in voice in, and the stream we watch: {place, watch}; null: none. */
@@ -550,7 +550,7 @@ export class Backseat extends EventTarget {
     this.speaking = null;
     place.voice.leave();
     // Our stream goes on with it.
-    if (!this.live || !this.#heard) this.#take(null);
+    if (!this.live || !this.#heard || this.#picked !== undefined) this.#take(null);
     this.#state();
   }
 
@@ -572,7 +572,7 @@ export class Backseat extends EventTarget {
 
   #letIn() {
     if (this.#track) this.#track.enabled = !this.speaking || (this.mic && (!this.#hold || this.#talks));
-    this.live?.stream.setSound(this.#heard ? this.#track : null);
+    this.live?.stream.setSound(this.#heard ? this.#ownSound : null, this.#picked !== undefined);
   }
 
   setMic(on) {
@@ -596,13 +596,19 @@ export class Backseat extends EventTarget {
 
   // ---- Our own stream
 
-  /** Whether our stream has the microphone's sound. */
-  get streamHeard() { return this.#heard && this.#track !== null; }
+  /** Whether our stream has a sound: the microphone's, or its own (a screen's). */
+  get streamHeard() { return this.#heard && this.#ownSound !== null; }
 
-  /** Streams `video` to `place`, with the microphone `mic` (null: that of voice, or none); `quality`: the best anyone gets. */
-  startStream(place, { video, mic = null, heard = true }, quality) {
+  get #ownSound() { return this.#picked === undefined ? this.#track : this.#picked; }
+
+  /**
+   * Streams `video` to `place`, with the microphone `mic` (null: that of voice, or none); `sound`: what is shown has
+   * one of its own, or null when that has none (undefined: the microphone's); `quality`: the best anyone gets.
+   */
+  startStream(place, { video, mic = null, sound, heard = true }, quality) {
     this.endStream();
     this.#heard = heard;
+    this.#picked = sound;
     if (mic) this.#take(mic);
     this.live = place;
     place.stream.start({ video }, quality);
@@ -615,6 +621,14 @@ export class Backseat extends EventTarget {
     this.live = null;
     place.stream.stop();
     if (!this.speaking) this.#take(null);
+    this.#state();
+  }
+
+  /** Something else is shown now: its `video` and its `sound` (null: none). */
+  setShown({ video, sound }) {
+    if (!this.live) return;
+    this.#picked = sound;
+    this.live.stream.setVideo(video);
     this.#state();
   }
 

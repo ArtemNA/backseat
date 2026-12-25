@@ -10,6 +10,8 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **Stream the phone's camera.** In a room on the phone press the camera at the top: look, choose the front or the back camera, the sound and the best quality, then *Go live*. Friends watch it as any stream, in the Windows app from 0.5.4 on and in the browser. Up to 3 people watch at once over direct connections, and one over the server's relay, where it allows streams for phones, in 720p at up to 4 Mbit/s. With the screen locked or the app in the background the stream is paused, and those who watch see that.
 
+**Stream from a Mac or Linux.** In the browser, *Start streaming* over your name shows a screen, a window or a tab, up to 1080p at 60 fps and 20 Mbit/s. You see it before the others do, and can pick another while live. Its sound goes along where the browser gives it without the room's own voices in it: in Chrome that of a tab, and on a Mac of the whole system. Viewers and the relay as with the phone's camera.
+
 **The interface on the official GPUI.** The Windows app now draws with GPUI as its authors publish it, and its switches, choices, buttons, fields and progress bars are the library's own instead of ours. They look a little different, and text on a button in the *Graphite* and *Mocha* themes is dark and easier to read. A chat with a hundred pictures takes about half the memory it took.
 
 **The app from the keyboard.** *Tab* and *Shift+Tab* go through the rooms, the chats, the voice and stream controls, the menus, the settings and the player, *Enter* or *Space* presses, and a frame shows where you are.

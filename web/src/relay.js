@@ -55,6 +55,15 @@ export class Relay {
     return kbit ? { kbit, idle: (rules.phone_idle_secs ?? 3600) * 1000, hidden: (rules.phone_hidden_secs ?? 60) * 1000, used: rules.used_pct ?? null } : null;
   }
 
+  /**
+   * What our own stream to a member on the relay may be, from any device: {stream: whether it may go
+   * at all, kbit: at most}. As small as one to a phone where the server does not let every stream through.
+   */
+  get outward() {
+    const { stream, phone_kbit: kbit } = this.allow ?? NONE;
+    return { stream: stream || kbit > 0, kbit: kbit || Infinity };
+  }
+
   get #turnFirst() { return this.#rules?.order === 'turn_first'; }
 
   /** Off because the month's traffic ran out, not by the server's ordinary rules. */
