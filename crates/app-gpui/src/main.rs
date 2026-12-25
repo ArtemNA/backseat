@@ -1060,9 +1060,9 @@ impl Shell {
                 .justify_center()
                 .rounded(px(if home { 16. } else { 24. }))
                 .bg(rgb(if home { color::accent() } else { color::main() }))
-                .text_color(rgb(color::bright()))
+                .text_color(rgb(if home { color::on_accent() } else { color::bright() }))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(color::accent())).rounded(px(16.)))
+                .hover(|s| s.bg(rgb(color::accent())).text_color(rgb(color::on_accent())).rounded(px(16.)))
                 .child(gpui_kit::component::Icon::default().path("icons/message-square.svg").size_6())
                 .when(dm_unread > 0, |d| d.child(div().absolute().right(px(-4.)).bottom(px(-4.)).min_w(px(18.)).h(px(18.)).px_1().rounded_full().border_2().border_color(rgb(color::rail())).bg(rgb(color::live())).flex().items_center().justify_center().text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child(dm_unread.min(99).to_string())))
                 .tooltip(tip::tip(t("lay.home")))
@@ -1287,8 +1287,8 @@ impl Shell {
         let bar = || div().flex_none().flex().items_center().gap_3().px_4().h(px(36.)).text_color(rgb(color::bright()));
         if let Some(v) = &self.installing {
             let text = tf("update.installing", &[("v", v)]);
-            let track = Progress::new("update-bar").loading(true).accessibility_label(text.clone()).xsmall().color(rgb(0xffffff)).absolute().bottom_0();
-            return Some(bar().relative().bg(rgb(color::accent())).child(text).child(track).into_any_element());
+            let track = Progress::new("update-bar").loading(true).accessibility_label(text.clone()).xsmall().color(rgb(color::on_accent())).absolute().bottom_0();
+            return Some(bar().relative().bg(rgb(color::accent())).text_color(rgb(color::on_accent())).child(text).child(track).into_any_element());
         }
         let u = self.update.clone().filter(|_| !self.update_hidden)?;
         Some(

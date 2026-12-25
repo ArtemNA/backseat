@@ -48,7 +48,7 @@ impl Shell {
                                             .rounded_sm()
                                             .cursor_pointer()
                                             .bg(rgb(color::accent()))
-                                            .text_color(rgb(color::bright()))
+                                            .text_color(rgb(color::on_accent()))
                                             .hover(|s| s.opacity(0.85))
                                             .child(t("game.mark"))
                                             .on_click(cx.listener(|s, _, _, cx| s.mark_game(cx))),
