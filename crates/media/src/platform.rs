@@ -50,22 +50,45 @@ pub fn encoder_candidates(codec: Codec) -> Vec<(String, EncoderKind)> {
     ]
 }
 
-/// Which encoders really encode here (`encoder_works`), by element name.
-static WORKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, bool>>> = std::sync::LazyLock::new(Default::default);
+/// Which encoders really encode here (`encoder_works`), by element name, and when they were tried.
+static WORKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (bool, std::time::Instant)>>> = std::sync::LazyLock::new(Default::default);
 
 /// Whether this encoder really encodes here: a few frames of a small test picture through
 /// it, once per run (cached), and again as a stream starts (`codec_now`). The element existing
 /// is not enough: on an AMD laptop with a 2021 driver amfh265enc is there but fails to start
 /// ("Failed to set bit depth").
 pub fn encoder_works(name: &str, kind: EncoderKind, codec: Codec) -> bool {
-    if let Some(&ok) = WORKS.lock().unwrap().get(name) {
+    if let Some(&(ok, _)) = WORKS.lock().unwrap().get(name) {
         return ok;
     }
     let ok = try_encoder(name, kind, codec).unwrap_or(false);
     if !ok && gst::ElementFactory::find(name).is_some() {
         eprintln!("encoder {name} is installed but does not work here; not offered");
     }
-    WORKS.lock().unwrap().insert(name.to_string(), ok);
+    WORKS.lock().unwrap().insert(name.to_string(), (ok, std::time::Instant::now()));
+    ok
+}
+
+/// One that failed is tried again for the list of codecs after so long: it may have been only
+/// busy, and was gone from the list until the app was started again.
+const TRY_AGAIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn to_try_again(tried: Option<(bool, std::time::Instant)>, now: std::time::Instant) -> bool {
+    tried.is_some_and(|(ok, at)| !ok && now.saturating_duration_since(at) >= TRY_AGAIN)
+}
+
+/// Whether an encoder known not to work does now. Not for `encoder_works`: a viewer is added on
+/// the thread that serves them all, which must not wait for a try each time.
+fn works_again(name: &str, kind: EncoderKind, codec: Codec) -> bool {
+    let tried = WORKS.lock().unwrap().get(name).copied();
+    if !to_try_again(tried, std::time::Instant::now()) {
+        return false;
+    }
+    let ok = try_encoder(name, kind, codec).unwrap_or(false);
+    if ok {
+        eprintln!("encoder {name} works again");
+    }
+    WORKS.lock().unwrap().insert(name.to_string(), (ok, std::time::Instant::now()));
     ok
 }
 
@@ -92,14 +115,19 @@ fn try_encoder(name: &str, kind: EncoderKind, codec: Codec) -> Option<bool> {
 }
 
 /// Tests only: STREAMER_DEBUG_ENCODERS_GONE="av1,h265;8": from 8 s after the first look, the
-/// encoders whose names hold one of these fail, as after the graphics card was changed.
+/// encoders whose names hold one of these fail, as after the graphics card was changed; with a
+/// third part ("h265;8;20") only until then, as when it was only busy.
 fn debug_gone(name: &str) -> bool {
-    static GONE: std::sync::LazyLock<Option<(Vec<String>, std::time::Instant)>> = std::sync::LazyLock::new(|| {
+    use std::time::{Duration, Instant};
+    static GONE: std::sync::LazyLock<Option<(Vec<String>, std::ops::Range<Duration>, Instant)>> = std::sync::LazyLock::new(|| {
         let v = std::env::var("STREAMER_DEBUG_ENCODERS_GONE").ok()?;
-        let (names, s) = v.split_once(';')?;
-        Some((names.split(',').map(String::from).collect(), std::time::Instant::now() + std::time::Duration::from_secs(s.parse().ok()?)))
+        let mut parts = v.split(';');
+        let names = parts.next()?.split(',').map(String::from).collect();
+        let from = Duration::from_secs(parts.next()?.parse().ok()?);
+        let to = parts.next().and_then(|s| s.parse().ok()).map_or(Duration::MAX, Duration::from_secs);
+        Some((names, from..to, Instant::now()))
     });
-    GONE.as_ref().is_some_and(|(names, at)| std::time::Instant::now() >= *at && names.iter().any(|n| name.contains(n.as_str())))
+    GONE.as_ref().is_some_and(|(names, when, start)| when.contains(&start.elapsed()) && names.iter().any(|n| name.contains(n.as_str())))
 }
 
 /// The codec to start a stream in: `want` if an encoder for it works now, else another that
@@ -121,7 +149,7 @@ pub fn codec_now(want: Codec) -> Option<Codec> {
                 // Another card or driver: what was known of the others may be wrong too.
                 let mut works = WORKS.lock().unwrap();
                 works.clear();
-                works.insert(name, now);
+                works.insert(name, (now, std::time::Instant::now()));
             }
             now
         })
@@ -139,11 +167,12 @@ pub fn working_encoder(codec: Codec) -> Option<(String, EncoderKind)> {
     encoder_candidates(codec).into_iter().find(|(name, kind)| encoder_works(name, *kind, codec))
 }
 
-/// Codecs this machine can stream: those with a hardware encoder that works.
+/// Codecs this machine can stream: those with a hardware encoder that works. Blocks while one
+/// that failed is tried again.
 pub fn encodable_codecs() -> Vec<Codec> {
     [Codec::Av1, Codec::H265, Codec::H264]
         .into_iter()
-        .filter(|c| working_encoder(*c).is_some())
+        .filter(|c| working_encoder(*c).is_some() || encoder_candidates(*c).into_iter().any(|(name, kind)| works_again(&name, kind, *c)))
         .collect()
 }
 
@@ -1001,5 +1030,20 @@ mod idle_tests {
         let (input, locked, pad) = (super::since_input(), super::screen_locked(), super::gamepad_in_use());
         println!("input {input:?} ago, locked {locked}, gamepad {pad}, asked in {:?}", at.elapsed());
         assert!(!locked);
+    }
+}
+
+#[cfg(test)]
+mod encoder_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_failed_encoder_is_tried_again_and_not_at_once() {
+        let at = std::time::Instant::now();
+        let later = at + TRY_AGAIN;
+        assert!(to_try_again(Some((false, at)), later));
+        assert!(!to_try_again(Some((false, at)), at + TRY_AGAIN / 2));
+        assert!(!to_try_again(Some((true, at)), later));
+        assert!(!to_try_again(None, later));
     }
 }
