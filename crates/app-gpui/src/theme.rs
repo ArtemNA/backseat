@@ -119,6 +119,8 @@ pub fn apply(cx: &mut App) {
     t.tokens.switch = h(p.strong).into();
     t.tokens.switch_thumb = h(p.bright).into();
     t.tokens.progress_bar = h(p.accent).into();
+    t.tokens.slider_bar = h(p.accent).into();
+    t.tokens.slider_thumb = h(p.bright).into();
     // Scrollbars stay visible, so a long chat or page shows it scrolls. Through the setter:
     // the field alone (Theme::global_mut) did not reach the scrollbars' own settings, so they
     // showed only under the pointer. STREAMER_DEBUG_SCROLLBAR_FIELD: the field alone.

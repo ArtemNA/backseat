@@ -1297,14 +1297,7 @@ impl Shell {
                 .child(div().flex_1().min_w_0().truncate().child(tf("set.available", &[("v", &u.latest)])))
                 .child(Button::new("update-install").cursor_pointer().small().label(t("set.install")).on_click(cx.listener(|s, _, _, cx| s.install_update_now(cx))))
                 .child(
-                    div()
-                        .id("update-hide")
-                        .cursor_pointer()
-                        .px_1()
-                        .text_color(rgb(0xd7f5df))
-                        .hover(|d| d.text_color(rgb(0xffffff)))
-                        .child("✕")
-                        .tooltip(crate::tip::tip(t("update.later")))
+                    icon_button("update-hide", "icons/x.svg", t("update.later"))
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.update_hidden = true;
                             cx.notify();

@@ -76,7 +76,7 @@ impl Rows {
             }
             // What is read, in the stretch that differs (one message put in above it and one
             // below): the list went to the start of that stretch.
-            if let Some(ix) = now(top.item_ix).filter(|ix| *ix != self.list.logical_scroll_top().item_ix) {
+            if let Some(ix) = now(top.item_ix) {
                 self.list.scroll_to(ListOffset { item_ix: ix, ..top });
             }
         }

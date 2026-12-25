@@ -62,6 +62,8 @@ fn item_colour(id: impl Into<ElementId>, icon: &'static str, label: impl Into<Sh
     let danger = text == DANGER_TEXT;
     div()
         .id(id)
+        .tab_index(0)
+        .focus_visible(|s| s.bg(rgb(color::hover())))
         .flex_none()
         .min_h(px(34.))
         .px_2()

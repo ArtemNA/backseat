@@ -1336,7 +1336,8 @@ impl Shell {
                 .label(label)
                 .on_click(cx.listener(move |s, _, _, cx| s.file_do(id.clone(), what, cx)))
         };
-        let bar = |done: u64, size: u64| Progress::new(SharedString::from(format!("file-bar-{id}"))).xsmall().value(done as f32 / size.max(1) as f32 * 100.);
+        // (Whole percents: each change of the value is animated, the window drawn at full rate.)
+        let bar = |done: u64, size: u64| Progress::new(SharedString::from(format!("file-bar-{id}"))).xsmall().value((done as f32 / size.max(1) as f32 * 100.).floor());
         let (line, actions, progress): (String, Vec<Button>, Option<Progress>) = match &state {
             FileState::Done { .. } if m.mine => {
                 let ups = chats::chat_uploads(&self.chat.room, &f.file_id);

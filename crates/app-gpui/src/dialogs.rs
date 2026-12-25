@@ -1764,6 +1764,8 @@ impl Shell {
             let on = tab == which;
             div()
                 .id(id)
+                .tab_index(0)
+                .focus_visible(|s| s.bg(rgb(color::hover())))
                 .h(px(36.))
                 .flex_none()
                 .px(px(10.))
