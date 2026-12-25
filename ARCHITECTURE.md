@@ -79,8 +79,10 @@ pictures and attachments.
 - **A failed action stops nobody else.** After an error or a panic the queue goes on, and the
   screen shows what is really so.
 
-*Today:* `core::in_order` is a single queue for voice settings, the microphone test,
-leaving voice and ending a stream, so a slow call there holds up the others.
+*Today:* the queues are in `core::queue`: `add` for every action in order, `latest` for only the
+latest of a kind, `wait` for a caller that needs the answer. The app's actions still go through
+`core::in_order`, a single queue for voice settings, the microphone test, leaving voice and ending
+a stream, so a slow call there holds up the others.
 
 ### A failure stays small
 
