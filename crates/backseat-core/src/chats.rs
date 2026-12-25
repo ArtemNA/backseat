@@ -1232,8 +1232,16 @@ pub fn chat_send(room: &str, conv: &str, text: &str, previews: bool) -> Result<(
     if !alive {
         return Err("offline".into());
     }
-    let embeds = if previews { chat::markup::links(text).into_iter().take(chat::model::MAX_EMBEDS).filter_map(|u| crate::preview::fetch(&u)).collect() } else { vec![] };
+    let embeds = if previews { chat::markup::links(text).into_iter().take(chat::model::MAX_EMBEDS).filter_map(|u| preview_of(&u)).collect() } else { vec![] };
     e.send_with(conv, text, None, embeds).map(|_| ()).map_err(|e| format!("{e:?}"))
+}
+
+/// A link's preview; a page that breaks our reading of it has none, the message goes all the same.
+fn preview_of(url: &str) -> Option<chat::Embed> {
+    std::panic::catch_unwind(|| crate::preview::fetch(url)).unwrap_or_else(|_| {
+        eprintln!("chat: reading a link for its preview broke; sent without it");
+        None
+    })
 }
 
 /// Shares files in a room's chat `conv` (with `text`, which may be empty). Blocks while they

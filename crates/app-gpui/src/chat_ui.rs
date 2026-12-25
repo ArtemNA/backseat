@@ -3,7 +3,9 @@
 //! bold, italic, struck, spoilers, quotes, links), link previews, files, and the box to write
 //! in (Enter sends, Shift+Enter a new line).
 
+use crate::background::caught;
 use crate::i18n::{t, tf};
+use crate::unsent::Unsent;
 use crate::{color, settings, Shell};
 use backseat_core::chats::{self, ChatConv, MsgView};
 use chat::markup::{self, Block, Span};
@@ -90,6 +92,8 @@ pub struct ChatPanel {
     copied: Option<(String, Instant)>,
     pub sending: bool,
     pub error: Option<String>,
+    /// Not sent, until its chat is on screen (`give_back_unsent`).
+    unsent: crate::unsent::List,
     /// Scroll to the end at the next draw (a new message, a chat opened).
     stick: bool,
     /// Tests: the last line written.
@@ -158,7 +162,7 @@ impl ChatPanel {
             }
         });
         let open = settings().get("chat.open").and_then(|v| v.as_bool()).unwrap_or(true);
-        ChatPanel { open, room: String::new(), conv: None, input, rows: crate::rows::Rows::new(), code_scroll: Default::default(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), images_gone: vec![], copied: None, sending: false, error: None, stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), foreign: HashSet::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, history_closed: false, reading: false, asked_seen: 0, need_full: true, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], pending_sizes: Default::default(), lightbox: None, img_cache: None, dims: Default::default(), dims_wait: Default::default(), parsed: Default::default(), _sub }
+        ChatPanel { open, room: String::new(), conv: None, input, rows: crate::rows::Rows::new(), code_scroll: Default::default(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), images_gone: vec![], copied: None, sending: false, error: None, unsent: Default::default(), stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), foreign: HashSet::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, history_closed: false, reading: false, asked_seen: 0, need_full: true, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], pending_sizes: Default::default(), lightbox: None, img_cache: None, dims: Default::default(), dims_wait: Default::default(), parsed: Default::default(), _sub }
     }
 
     /// The chat on screen.
@@ -345,6 +349,8 @@ impl Shell {
             p.shown_key = key.clone();
             p.stick = true;
             p.new_from = None;
+            // Said about the chat left.
+            p.error = None;
             p.pending.clear();
             p.need_full = true;
         }
@@ -489,18 +495,15 @@ impl Shell {
         let previews = settings().get("chat.previews").and_then(|v| v.as_bool()).unwrap_or(true);
         let send_text = text.clone();
         let (room_was, conv_was) = (room.clone(), conv.clone());
-        let task = cx.background_executor().spawn(async move { chats::chat_send(&room, &conv, &send_text, previews) });
-        cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
+        let task = cx.background_executor().spawn(async move { caught("sending", async { chats::chat_send(&room, &conv, &send_text, previews) }).await.and_then(|r| r) });
+        cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let r = task.await;
-            let _ = this.update_in(cx, |s, window, cx| {
+            let _ = this.update(cx, |s, cx| {
                 s.chat.sending = false;
                 if let Err(e) = r {
                     eprintln!("chat: not sent: {e}");
-                    s.chat.error = Some(if e.contains("NobodyOnline") || e == "offline" { s.nobody_text(&conv_was, &room_was) } else if e.contains("TooBig") { t("chat.too_big").to_string() } else { tf("chat.failed", &[("e", &e)]).to_string() });
-                    // The text comes back to the box, unless something new was typed.
-                    if s.chat.input.read(cx).value().is_empty() {
-                        s.chat.input.update(cx, |i, cx| i.set_value(text.clone(), window, cx));
-                    }
+                    let error = if e.contains("NobodyOnline") || e == "offline" { s.nobody_text(&conv_was, &room_was) } else if e.contains("TooBig") { t("chat.too_big").to_string() } else { tf("chat.failed", &[("e", &e)]).to_string() };
+                    s.chat.unsent.add(Unsent { conv: conv_was, text, files: vec![], error });
                 }
                 s.chat.seen = u64::MAX;
                 cx.notify();
@@ -508,6 +511,25 @@ impl Shell {
         })
         .detach();
         cx.notify();
+    }
+
+    /// What was not sent comes back to the chat it was for, once that is on screen: its text
+    /// to the box, unless something new was typed there, and its files. Called each draw.
+    pub fn give_back_unsent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let free = !self.chat.sending && self.chat.input.read(cx).value().is_empty();
+        let conv = self.chat.current();
+        let back = self.chat.unsent.take(&conv, free);
+        if back.error.is_some() {
+            self.chat.error = back.error;
+        }
+        if let Some(text) = back.text {
+            self.chat.input.update(cx, |i, cx| i.set_value(text, window, cx));
+        }
+        for p in back.files {
+            if !self.chat.pending.contains(&p) {
+                self.chat.pending.push(p);
+            }
+        }
     }
 
     /// Shares files (the paperclip, or dropped on the chat), with what is in the box as their
@@ -536,24 +558,14 @@ impl Shell {
         });
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let r = task.await;
-            let _ = this.update_in(cx, |s, window, cx| {
+            let _ = this.update(cx, |s, cx| {
                 s.chat.preparing = s.chat.preparing.saturating_sub(n);
                 if let Err((e, back_text, back_paths)) = r {
                     eprintln!("chat: files not shared: {e}");
-                    s.chat.error = Some(if e.contains("NobodyOnline") || e == "offline" { s.nobody_text(&back_conv, &back_room) } else { tf("chat.failed", &[("e", &e)]).to_string() });
+                    let error = if e.contains("NobodyOnline") || e == "offline" { s.nobody_text(&back_conv, &back_room) } else { tf("chat.failed", &[("e", &e)]).to_string() };
                     // Not sent: the text and the files come back, as for a message without
-                    // files (they were lost, review 2026-12-02); only to the chat they were for,
-                    // and not over something new typed there meanwhile.
-                    if s.chat.current() == back_conv && s.chat.via() == back_room {
-                        if s.chat.input.read(cx).value().is_empty() && !back_text.is_empty() {
-                            s.chat.input.update(cx, |i, cx| i.set_value(back_text.clone(), window, cx));
-                        }
-                        for p in back_paths {
-                            if !s.chat.pending.contains(&p) {
-                                s.chat.pending.push(p);
-                            }
-                        }
-                    }
+                    // files (they were lost, review 2026-12-02).
+                    s.chat.unsent.add(Unsent { conv: back_conv, text: back_text, files: back_paths, error });
                 }
                 s.chat.seen = u64::MAX;
                 cx.notify();
@@ -1646,7 +1658,7 @@ impl Shell {
                         .rounded_md()
                         .overflow_hidden()
                         .cursor_pointer()
-                        .child(img(img_src).w_full().aspect_ratio(ratio).object_fit(ObjectFit::Contain))
+                        .child(img(move |window: &mut Window, cx: &mut App| window.use_asset::<crate::thumbs::Preview>(&img_src, cx)).w_full().aspect_ratio(ratio).object_fit(ObjectFit::Contain))
                         .when(youtube, |d| d.child(div().absolute().inset_0().flex().items_center().justify_center().child(div().size_12().rounded_full().bg(rgba(0x000000aa)).flex().items_center().justify_center().text_color(rgb(color::bright())).child(Icon::default().path("icons/play.svg")))))
                         .on_click(move |_, _, cx| open_web(&u2, cx)),
                 )
@@ -1658,7 +1670,7 @@ impl Shell {
     pub fn chat_images(&mut self, cx: &mut App) {
         use base64::Engine as _;
         for i in self.chat.images_gone.drain(..) {
-            i.remove_asset(cx);
+            cx.remove_asset::<crate::thumbs::Preview>(&i);
         }
         for m in &self.chat.msgs {
             for (ei, e) in m.embeds.iter().enumerate() {
@@ -2014,6 +2026,8 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                     }
                 }
                 "room" => s.open_conv(None, window, cx),
+                // What the message box holds, and the error over it.
+                "box" => eprintln!("test: chat box {:?} private {} error {:?}", s.chat.input.read(cx).value().to_string(), s.chat.conv.is_some(), s.chat.error),
                 // An error said in the room (as a failed action says one).
                 "error" => {
                     s.problem(arg.clone(), None);

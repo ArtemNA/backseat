@@ -91,7 +91,9 @@ leaving voice and ending a stream, so a slow call there holds up the others.
 - **Every network call has a time limit**, and every background thread something that ends it.
 - **Errors are seen**: on the screen when the person can do something about it, in the log always.
 
-*Today:* partly so. New background work follows this from the start.
+*Today:* partly so. Pictures from others, link previews and sending go through
+`background::caught`, which makes a panic an error; most other background work does not yet. New
+background work follows this from the start.
 
 ### Saved files survive a bad moment
 
@@ -100,8 +102,7 @@ that is there but cannot be read (locked, damaged) is never written over with de
 read again, or a copy is put aside first. A field it does not know is skipped, a missing one has a
 default.
 
-*Today:* files are written whole, and the chat's key and the file rights are never written over
-unread. The settings and rooms (`state.json`) do not have that second guard yet.
+*Today:* so for the chat's key, the file rights, and the settings and rooms (`state.json`).
 
 ### One place for the app's file paths
 
