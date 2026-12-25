@@ -3,7 +3,7 @@
 
 use crate::i18n::{t, tf, tu};
 use crate::ui::Keyed as _;
-use crate::{color, settings, set_setting, Room, Shell};
+use crate::{background, color, settings, set_setting, Room, Shell};
 use backseat_core as core;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -424,7 +424,7 @@ impl Shell {
         self.join.busy = true;
         let core = self.core.clone();
         let room = r.clone();
-        let task = cx.background_executor().spawn(async move { core::connect(&core, &room.server, &room.room, &room.name, room.title.as_deref()) });
+        let task = background::run(cx, "joining", move || core::connect(&core, &room.server, &room.room, &room.name, room.title.as_deref()));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
@@ -460,10 +460,10 @@ impl Shell {
         self.join.error = None;
         self.join.step.making = true;
         let core = self.core.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = background::run(cx, "the invite", move || {
             let text = core::direct_invite(&core, &name)?;
             let code = short_code_for(&text);
-            Ok::<_, String>((text, code))
+            Ok((text, code))
         });
         cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
             let result = task.await;
@@ -491,7 +491,7 @@ impl Shell {
         self.join.error = None;
         self.join.step.making = true;
         let core = self.core.clone();
-        let task = cx.background_executor().spawn(async move { core::direct_accept(&core, &pasted_text(&pasted)?) });
+        let task = background::run(cx, "connecting", move || core::direct_accept(&core, &pasted_text(&pasted)?));
         cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
             let result = task.await;
             let _ = this.update_in(cx, |s, _, cx| {
@@ -522,10 +522,10 @@ impl Shell {
         self.join.error = None;
         self.join.step.making = true;
         let core = self.core.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = background::run(cx, "the answer", move || {
             let text = core::direct_answer(&core, &pasted_text(&pasted)?, &name)?;
             let code = short_code_for(&text);
-            Ok::<_, String>((text, code))
+            Ok((text, code))
         });
         cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
             let result = task.await;

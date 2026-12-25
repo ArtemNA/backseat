@@ -595,7 +595,7 @@ impl Shell {
         self.remember(&r);
         let core = self.core.clone();
         let (r_room, wanted) = (r.room.clone(), r.clone());
-        let task = cx.background_executor().spawn(async move { core::connect(&core, &r.server, &r.room, &r.name, r.title.as_deref()) });
+        let task = background::run(cx, "joining", move || core::connect(&core, &r.server, &r.room, &r.name, r.title.as_deref()));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let mut result = task.await;
             let _ = this.update(cx, |s, cx| {
@@ -1231,7 +1231,7 @@ impl Shell {
     /// Opening the microphone may take a moment: off the UI thread.
     pub(crate) fn join_voice_then(&mut self, cx: &mut Context<Self>, done: Option<api::Done>) {
         let core = self.core.clone();
-        let task = cx.background_executor().spawn(async move { core::join_voice(&core) });
+        let task = background::run(cx, "joining voice", move || core::join_voice(&core));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
@@ -1319,7 +1319,7 @@ impl Shell {
         }
         self.installing = self.update.as_ref().map(|u| u.latest.clone());
         let core = self.core.clone();
-        let task = cx.background_executor().spawn(async move { core::install_update(&core) });
+        let task = background::run(cx, "the update", move || core::install_update(&core));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let r = task.await;
             let _ = this.update(cx, |s, cx| {

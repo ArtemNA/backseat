@@ -5,7 +5,7 @@
 use crate::room::PRESETS;
 use crate::i18n::{num, t, tf, tu, LANGS};
 use crate::ui::Keyed as _;
-use crate::{color, set_setting, settings, state_value, ui, Shell};
+use crate::{background, color, set_setting, settings, state_value, ui, Shell};
 use backseat_core::{self as core, GoLive, Sources};
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -489,12 +489,13 @@ impl Shell {
             eprintln!("test: change dialog shows {} {:?} {}p{} {} {} {}", if g.screen { "monitor" } else { "window" }, g.pick, g.res, g.fps, g.kbit, g.codec, g.audio.key());
         }
         if self.dialogs.golive.as_ref().is_some_and(|g| g.codecs.is_none()) {
-            let task = cx.background_executor().spawn(async move { core::codecs() });
+            let task = background::start(cx, "the video formats", core::codecs);
             cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
                 let codecs = task.await;
                 let _ = this.update(cx, |s, cx| {
                     if let Some(g) = s.dialogs.golive.as_mut() {
-                        g.codecs = Some(codecs);
+                        // Not found out (it panicked): asked again at the next opening.
+                        g.codecs = codecs.ok();
                     }
                     s.golive_fixups();
                     cx.notify();
@@ -620,11 +621,11 @@ impl Shell {
         if let Some(g) = self.dialogs.golive.as_mut() {
             g.thumbs_busy[screen as usize] = true;
         }
-        let task = cx.background_executor().spawn(async move {
+        let task = background::start(cx, "pictures of the windows", move || {
             core::thumbnails(if screen { "monitor" } else { "window" }, ids).into_iter().map(|t| (t.id, t.image.as_deref().and_then(decode_data_url), t.icon.as_deref().and_then(decode_data_url))).collect::<Vec<_>>()
         });
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
-            let shots = task.await;
+            let shots = task.await.unwrap_or_default();
             let _ = this.update(cx, |s, cx| {
                 if let Some(g) = s.dialogs.golive.as_mut() {
                     g.thumbs_busy[screen as usize] = false;
@@ -662,10 +663,10 @@ impl Shell {
             g.opened
         });
         let known = self.dialogs.golive.as_ref().is_some_and(|g| g.codecs.is_some());
-        let codecs = (!known).then(|| cx.background_executor().spawn(async move { core::codecs() }));
+        let codecs = (!known).then(|| background::start(cx, "the video formats", core::codecs));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let codecs = match codecs {
-                Some(t) => Some(t.await),
+                Some(t) => t.await.ok(),
                 None => None,
             };
             let _ = this.update(cx, |s, cx| {
@@ -706,7 +707,7 @@ impl Shell {
         let core = self.core.clone();
         // STREAMER_DEBUG_NO_CHANGE: Apply sends nothing (the spoiled variant for the gate).
         let no_change = std::env::var_os("STREAMER_DEBUG_NO_CHANGE").is_some();
-        let task = cx.background_executor().spawn(async move {
+        let task = background::run(cx, "the stream", move || {
             if editing && no_change {
                 Ok(())
             } else if editing {
@@ -1259,9 +1260,9 @@ impl Shell {
             std::thread::spawn(move || {
                 let _ = tx.send(core::sounding_programs());
             });
-            let task = cx.background_executor().spawn(async move { rx.recv().unwrap_or_default() });
+            let task = background::start(cx, "programs with sound", move || rx.recv().unwrap_or_default());
             cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
-                let list = task.await;
+                let list = task.await.unwrap_or_default();
                 let _ = this.update(cx, |s, cx| {
                     if let Some(st) = s.dialogs.settings.as_mut() {
                         st.sounding = list;
@@ -1435,7 +1436,7 @@ impl Shell {
             };
             let _ = tx.send(r);
         });
-        let task = cx.background_executor().spawn(async move { rx.recv().unwrap_or(Ok(None)) });
+        let task = background::run(cx, "the profile", move || rx.recv().unwrap_or(Ok(None)));
         cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
             let r = task.await;
             let _ = this.update_in(cx, |s, _, cx| {
@@ -1470,9 +1471,9 @@ impl Shell {
         st.profile_busy = true;
         // Seconds for a big history: said, not a panel that just went.
         st.profile_status = t("set.profile_importing").to_string();
-        let task = cx.background_executor().spawn(async move {
+        let task = background::run(cx, "the import", move || {
             // A half-made import leaves nothing behind (`import` takes its own files away).
-            core::profile::import(&path)?;
+            background::guarded("the import", || core::profile::import(&path)).inspect_err(|_| core::profile::unstage()).and_then(|r| r)?;
             core::profile::restart().inspect_err(|_| core::profile::unstage())
         });
         let app = self.core.clone();
@@ -1515,7 +1516,7 @@ impl Shell {
                     .flex()
                     .gap_2()
                     .child(Button::new("set-logs").cursor_pointer().label(t("set.open_logs")).on_click(cx.listener(|_, _, _, cx| {
-                        let task = cx.background_executor().spawn(async { core::open_logs() });
+                        let task = background::run(cx, "the logs", core::open_logs);
                         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
                             if let Err(e) = task.await {
                                 let _ = this.update(cx, |s, cx| {
@@ -1576,9 +1577,9 @@ impl Shell {
         self.open_conv(Some(conv), window, cx);
         let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Backseat").join("reports");
         let out = dir.join(format!("backseat-logs-{}.tar.gz", chat::now_ms()));
-        let task = cx.background_executor().spawn({
+        let task = background::run(cx, "packing the logs", {
             let out = out.clone();
-            async move { media::logfile::bundle(&out) }
+            move || media::logfile::bundle(&out).map_err(|e| e.to_string())
         });
         cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
             let r = task.await;
@@ -1588,7 +1589,7 @@ impl Shell {
                     s.share_files(vec![out], window, cx);
                 }
                 Err(e) => {
-                    s.chat.error = Some(e.to_string());
+                    s.chat.error = Some(e);
                     cx.notify();
                 }
             });
@@ -1623,7 +1624,7 @@ impl Shell {
             s.status = t("set.checking").to_string();
         }
         let core = self.core.clone();
-        let task = cx.background_executor().spawn(async move { core::check_update(&core) });
+        let task = background::run(cx, "looking for an update", move || core::check_update(&core));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let r = task.await;
             let _ = this.update(cx, |s, cx| {
@@ -1655,7 +1656,7 @@ impl Shell {
             self.installing = s.update.as_ref().map(|u| u.latest.clone());
         }
         let core = self.core.clone();
-        let task = cx.background_executor().spawn(async move { core::install_update(&core) });
+        let task = background::run(cx, "the update", move || core::install_update(&core));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let r = task.await;
             let _ = this.update(cx, |s, cx| {

@@ -2,7 +2,7 @@
 //! profile (`core::add_phone`), the question before it goes, and how far it is.
 
 use crate::i18n::{t, tf};
-use crate::{color, Shell};
+use crate::{background, color, Shell};
 use backseat_core::{
     self as core,
     add_phone::{Adding, Step, GOOD_FOR},
@@ -158,10 +158,10 @@ impl Shell {
         st.phone = Some(Phone::Starting(began));
         let history = st.profile_history;
         let app = self.core.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = background::run(cx, "adding a phone", move || {
             let adding = core::add_phone::start(&app, history)?;
             let dots = Dots::of(&adding.text)?;
-            Ok::<_, String>((adding, dots))
+            Ok((adding, dots))
         });
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let made = task.await;
