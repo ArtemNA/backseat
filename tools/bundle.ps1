@@ -3,6 +3,9 @@
 # Every DLL import of every shipped binary must resolve inside the folder or to a DLL that
 # ships with Windows itself; otherwise the script fails and names what is missing.
 #
+# OpenSSL is not GStreamer's own (3.5.0, without the fixes since) but a newer 3.5 of the same
+# ABI, which tools\build-openssl.ps1 builds once into .toolchain.
+#
 #   tools\bundle.ps1 [-Out dist\backseat] [-NoBuild] [-Server wss://host/ws] [-Gst <dir>]
 # -Server fixes the signaling server: the app then has no server field.
 # -Gst is the GStreamer root; by default .toolchain\gstreamer, else the folder in
@@ -23,6 +26,10 @@ if (-not $Gst) {
   if (-not $Gst) { throw 'GStreamer not found: pass -Gst or set GSTREAMER_1_0_ROOT_MSVC_X86_64' }
 }
 $Gst = (Resolve-Path $Gst).Path
+
+# Built the first time (minutes), then only checked.
+$ssl = & "$PSScriptRoot\build-openssl.ps1" | Select-Object -Last 1
+$sslDlls = 'libcrypto-3-x64.dll', 'libssl-3-x64.dll'
 
 # Plugins the app uses on Windows (element names in crates/media, mapped to plugins).
 $plugins = @(
@@ -87,7 +94,10 @@ while ($todo.Count) {
     if ($seen[$k]) { continue }
     $seen[$k] = $true
     if ($k -eq $Drop.ToLower()) { $missing += "$d (needed by $(Split-Path $f -Leaf))"; continue }
-    if (Test-Path "$Gst\bin\$d") {
+    if ($k -in $sslDlls) {
+      Copy-Item "$ssl\$d" "$Out\"
+      $todo.Enqueue("$Out\$d")
+    } elseif (Test-Path "$Gst\bin\$d") {
       Copy-Item "$Gst\bin\$d" "$Out\"
       $todo.Enqueue("$Out\$d")
     } elseif ($k -match $vcRuntime) {
