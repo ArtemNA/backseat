@@ -178,15 +178,6 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// Beside the saved places. Test runs start several apps: only with a file of their own
-/// (STREAMER_APP_TEST_COME_BACK).
-fn file() -> Option<std::path::PathBuf> {
-    if super::testing() {
-        return std::env::var_os("STREAMER_APP_TEST_COME_BACK").map(Into::into);
-    }
-    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Backseat").join("comeback.json"))
-}
-
 /// Whether what was saved is still to be brought back at `now`.
 fn fresh(s: &Saved, now: u64) -> bool {
     // A clock set back meanwhile: not known how long ago, so not.
@@ -201,7 +192,7 @@ pub fn start(app: &Arc<App>) {
     if off() {
         return;
     }
-    if let Some(path) = file() {
+    if let Some(path) = media::paths::come_back() {
         let saved = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Saved>(&t).ok());
         let _ = std::fs::remove_file(&path);
         if let Some(s) = saved {
@@ -468,7 +459,7 @@ fn window_pid(req: &GoLive) -> Option<u32> {
 
 /// Saves what we do for a next start, when it changed or the last time is old.
 fn write(st: &mut State, prefs: (bool, bool), force: bool) {
-    let Some(path) = file() else { return };
+    let Some(path) = media::paths::come_back() else { return };
     let doing = Doing { place: st.place.clone(), voice: st.voice.is_some(), mic_off: prefs.0, sound_off: prefs.1, watches: st.watches.iter().map(|w| w.what.who.clone()).collect() };
     if !doing.voice && doing.watches.is_empty() {
         if st.written.take().is_some() {
@@ -570,7 +561,7 @@ pub(crate) fn quit(app: &App) {
     let mut st = app.come_back.state.lock().unwrap();
     if app.come_back.updating.load(Ordering::SeqCst) {
         write(&mut st, prefs, true);
-    } else if let Some(path) = file() {
+    } else if let Some(path) = media::paths::come_back() {
         let _ = std::fs::remove_file(path);
         st.written = None;
     }

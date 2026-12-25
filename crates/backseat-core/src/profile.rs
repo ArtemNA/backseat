@@ -61,7 +61,7 @@ pub struct Info {
 }
 
 fn chat_dir() -> Result<PathBuf, String> {
-    crate::chats::dir().ok_or_else(|| "no folder for the chat".to_string())
+    media::paths::chat().ok_or_else(|| "no folder for the chat".to_string())
 }
 
 /// This install's profile for a phone, with the saved rooms: what `export` writes, in memory.
@@ -219,7 +219,7 @@ fn stage(dir: &Path, f: File, db: Option<Vec<u8>>) -> Result<Info, String> {
 /// (the old key and store kept as "*.before-import"). Waits up to 10 s for the app before to
 /// let go of its store. Says what it did, if anything.
 pub fn apply_staged() -> Option<Result<(), String>> {
-    let dir = crate::chats::dir()?;
+    let dir = media::paths::chat()?;
     let key_new = dir.join("chat.key.import");
     if !key_new.exists() {
         return None;
@@ -333,7 +333,7 @@ fn prune_backups(dir: &Path, keep: usize) {
 /// An import made ready but not taken (the restart failed): its files go, the current
 /// profile stays.
 pub fn unstage() {
-    let Some(dir) = crate::chats::dir() else { return };
+    let Some(dir) = media::paths::chat() else { return };
     for x in ["chat.key.import", "chat.db.import", "chat.db.import-none", "chat.key.pq.import", "chat.key.pq.import-none"] {
         let _ = std::fs::remove_file(dir.join(x));
     }

@@ -3,7 +3,7 @@
 //! others never fetch from the site). The UI reads it through the `chat_*` functions and
 //! redraws when `chat_gen` changes. Where: %LOCALAPPDATA%\Backseat\chat.db and chat.key (this
 //! install's key), or the folder in STREAMER_CHAT_DIR (tests: each app its own); a test run without
-//! it uses its state file's folder (`state_file`), never the real one.
+//! it uses its state file's folder (`media::paths::chat`), never the real one.
 
 use chat::{Embed, Engine, Event, Identity};
 use media::session::Session;
@@ -99,19 +99,11 @@ fn state() -> &'static Mutex<State> {
     S.get_or_init(Default::default)
 }
 
-pub(crate) fn dir() -> Option<std::path::PathBuf> {
-    if let Some(d) = std::env::var_os("STREAMER_CHAT_DIR") {
-        return Some(d.into());
-    }
-    // As the state file: a test run keeps its chat (and its key) next to its own state.
-    crate::state_file()?.parent().map(|p| p.to_path_buf())
-}
-
 fn identity() -> Option<&'static Identity> {
     static ID: OnceLock<Identity> = OnceLock::new();
     static TURN: Mutex<()> = Mutex::new(());
     once_made(&ID, &TURN, || {
-        let p = dir()?.join("chat.key");
+        let p = media::paths::chat()?.join("chat.key");
         chat::ui_thread::disk("the chat's key");
         Identity::load_or_create(&p).inspect_err(|e| say_new(format!("chat: no key: {e}"))).ok()
     })
@@ -156,7 +148,7 @@ pub fn my_key() -> Option<String> {
 /// files (another program holds them) it is tried again for as long as the room is there: no
 /// chat means no voice and no streams either.
 pub fn attach(s: &Arc<Session>, name: &str) {
-    if start(s, name, std::time::Duration::ZERO) || dir().is_none() {
+    if start(s, name, std::time::Duration::ZERO) || media::paths::chat().is_none() {
         return;
     }
     eprintln!("chat: its files cannot be had now; trying again");
@@ -180,7 +172,7 @@ pub fn attach(s: &Arc<Session>, name: &str) {
 
 /// False: the key or the store cannot be had now.
 fn start(s: &Arc<Session>, name: &str, slow: std::time::Duration) -> bool {
-    let (Some(id), Some(dir)) = (identity(), dir()) else { return false };
+    let (Some(id), Some(dir)) = (identity(), media::paths::chat()) else { return false };
     let store = match chat::SqliteStore::open(&dir.join("chat.db")) {
         Ok(s) => s,
         Err(e) => {
@@ -370,11 +362,9 @@ impl chat::DataLink for FileLink {
     }
 }
 
-/// Where a room's downloads go: Downloads\Backseat\<room> (STREAMER_CHAT_DOWNLOADS instead of
-/// Downloads\Backseat: tests).
+/// Where a room's downloads go: a folder of its own under `paths::downloads`.
 pub fn downloads(room: &str) -> std::path::PathBuf {
-    let base = std::env::var_os("STREAMER_CHAT_DOWNLOADS").map(std::path::PathBuf::from).or_else(|| media::platform::downloads_dir().map(|d| d.join("Backseat"))).or_else(|| dir().map(|d| d.join("Downloads"))).unwrap_or_else(|| ".".into());
-    base.join(chat::files::safe_name(room))
+    media::paths::downloads().join(chat::files::safe_name(room))
 }
 
 /// Chats with something new, for our other devices (`tell_devices`, with the next tick).
@@ -402,7 +392,7 @@ pub(crate) fn our_devices(room: &str) -> Vec<u64> {
 
 /// The room where the devices with our key meet.
 pub(crate) fn devices_room() -> Option<String> {
-    let key = std::fs::read_to_string(dir()?.join("chat.key")).ok()?;
+    let key = std::fs::read_to_string(media::paths::chat()?.join("chat.key")).ok()?;
     Some(chat::handover::devices_room(&key))
 }
 
