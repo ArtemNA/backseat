@@ -503,8 +503,9 @@ invite links that open the app (with a QR code for a phone when the server is be
 ## Build from source
 
 You need Rust (stable, MSVC), Visual Studio 2022 or its Build Tools with the C++
-workload, GStreamer 1.28.9 (the official MSVC x86_64 installer from
-<https://gstreamer.freedesktop.org/download/>, runtime and development files) and NSIS 3.
+workload, GStreamer 1.28.10 (the official MSVC x86_64 installer from
+<https://gstreamer.freedesktop.org/download/>, runtime and development files), NSIS 3, and
+[Strawberry Perl](https://strawberryperl.com) and [NASM](https://www.nasm.us) for OpenSSL.
 
 ```powershell
 $env:GSTREAMER_1_0_ROOT_MSVC_X86_64 = 'C:\path\to\gstreamer\1.0\msvc_x86_64\'
@@ -513,7 +514,8 @@ $env:GSTREAMER_1_0_ROOT_MSVC_X86_64 = 'C:\path\to\gstreamer\1.0\msvc_x86_64\'
 ```
 
 `bundle.ps1` copies the GStreamer libraries and plugins the app uses, the Visual C++
-runtime and the license texts, and fails if any DLL import does not resolve.
+runtime and the license texts, and fails if any DLL import does not resolve. The first
+time it also builds OpenSSL from source (`tools\build-openssl.ps1`, about 10 minutes).
 A build can have one server built in, with no server field in the app: pass
 `-Server wss://HOST/ws` to `tools\installer.ps1`.
 

@@ -42,6 +42,10 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **A video format no longer goes missing after one failure.** When the graphics card's encoder failed once, for example because it was busy, its format was gone from the *Start streaming* window until Backseat was started again. It is now tried again when the window opens.
 
+**Newer libraries.** GStreamer 1.28.10 instead of 1.28.9, with the fix of an error of its own: a connection closed in the middle of a transfer could leave a thread behind that used a whole processor core and more and more memory. OpenSSL, which encrypts the connections, is now 3.5.10 instead of 3.5.0, with the security fixes of the versions between.
+
+**The app's file no longer names folders of the PC it was built on.**
+
 ## 0.6.0-beta.3
 
 **A phone connects and shows a stream sooner.** Where only the server's relay gets through, the page now goes over it after 2 seconds instead of 8 and looks for a direct way beside it at once: the pair moves there when there is one. With a friend's app older than 0.6.0-beta.2 it takes as long as before. The sign over a stream that is starting leaves with the first picture, and a slow start is not begun again. A tap on the stream no longer presses what is behind it.
