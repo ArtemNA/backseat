@@ -368,7 +368,7 @@ impl Server {
             }
             ClientMsg::Subscribe { streamer, quality } => {
                 if streamer == id || !rooms.same_room(id, streamer) {
-                    return Some(format!("no peer {streamer} in this room"));
+                    return Some(protocol::no_peer(streamer));
                 }
                 if !rooms.peers[&streamer].info.streaming {
                     return Some(format!("peer {streamer} is not streaming"));
@@ -389,7 +389,7 @@ impl Server {
                     return Some("payload too large".into());
                 }
                 if !rooms.same_room(id, to) {
-                    return Some(format!("no peer {to} in this room"));
+                    return Some(protocol::no_peer(to));
                 }
                 rooms.send(to, ServerMsg::Signal { from: id, kind, payload });
                 None
