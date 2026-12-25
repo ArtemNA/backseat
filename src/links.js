@@ -1,6 +1,6 @@
 // The one connection with each member (crates/media/src/chat.rs and link.rs), a browser's side:
-// voice, a stream's picture and sound, and the chat's and files' data channels. This side never
-// sends a stream. What the chat's frames say is not looked at here.
+// voice, a stream's picture and sound, and the chat's and files' data channels. What the chat's
+// frames say, and who gets our stream and in what quality (stream.js), is not looked at here.
 //
 // Over the server's relay (TURN) when nothing direct works, and back from it by a second, direct
 // link made beside the relay's (the trial): the app's own way (crates/media/src/chat/relay.rs),
@@ -43,6 +43,8 @@ const PROOF_MS = 15000, OLD_LINK_MS = 2500;
 
 /** The m-lines, in the app's order. */
 const TRACKS = ['voice', 'video', 'sound'];
+/** What our stream is encoded in, the first that the other side takes: H.264 any app and phone shows, and phones encode it in hardware. */
+const FORMATS = ['H264', 'H265', 'AV1'];
 
 /**
  * Events (`detail` has the member's `peer` id): `track` {peer, what, track} (`what`: 'voice',
@@ -57,7 +59,7 @@ const TRACKS = ['voice', 'video', 'sound'];
  * a direct one if both do. Nobody is told which, so not where the relay limits what may go through.
  */
 export class Links extends EventTarget {
-  #room; #config; #both; #without; #links = new Map(); #trials = new Map(); #old = new Map(); #known = new Set(); #can = new Map(); #asked = new Map(); #tries = new Map(); #relay; #mic = null; #hears = null; #timer; #version;
+  #room; #config; #both; #without; #links = new Map(); #trials = new Map(); #old = new Map(); #known = new Set(); #can = new Map(); #asked = new Map(); #tries = new Map(); #relay; #mic = null; #hears = null; #streams = new Map(); #timer; #version;
 
   constructor(room, { iceServers = [], without = [], phone = false, both = false } = {}) {
     super();
@@ -90,9 +92,32 @@ export class Links extends EventTarget {
     this.#feed();
   }
 
-  /** Each link has the microphone, or not. */
+  /** Our stream to `peer` from now on: {video, sound (or null), height, fps, kbit, held: no picture for now}; null: none. */
+  send(peer, stream) {
+    if (stream) this.#streams.set(peer, stream);
+    else this.#streams.delete(peer);
+    for (const link of [this.#links.get(peer), this.#old.get(peer)?.link]) if (link) this.#sendOn(peer, link);
+  }
+
+  /** Each link has the microphone and the stream, or not. */
   #feed() {
-    for (const [peer, link] of [...this.#links, ...[...this.#old].map(([peer, { link }]) => [peer, link])]) link.voice?.replaceTrack(this.#micFor(peer, link));
+    for (const [peer, link] of [...this.#links, ...[...this.#old].map(([peer, { link }]) => [peer, link])]) {
+      link.voice?.replaceTrack(this.#micFor(peer, link));
+      this.#sendOn(peer, link);
+    }
+  }
+
+  /** Gives `link` what of our stream it is to have. One after another: each step waits for the browser. */
+  #sendOn(peer, link) {
+    if (!link.sending && !this.#streams.has(peer)) return;
+    link.sending = (link.sending ?? Promise.resolve()).then(async () => {
+      const [, video, sound] = link.pc.getTransceivers().map(t => t.sender);
+      if (!sound || link.pc.signalingState !== 'stable') return;
+      // Of two links while the pair moves only one has it, as with the voice.
+      const now = link.proven ? this.#streams.get(peer) : null;
+      if (now) await setEncoding(video, now);
+      await Promise.all([video.replaceTrack(now?.video ?? null), sound.replaceTrack(now?.sound ?? null)]);
+    }).catch(error => { if (link.pc.signalingState !== 'closed') console.warn(`stream to ${peer}:`, error); });
   }
 
   /** Of two links while the pair moves only one has it: the app plays what comes on both. */
@@ -360,9 +385,10 @@ export class Links extends EventTarget {
     if (type === 'answer' && pc.signalingState !== 'have-local-offer') return;
     await pc.setRemoteDescription({ type, sdp: drop(fromApp(sdp), this.#without) });
     if (type === 'answer') return;
-    const [voice] = pc.getTransceivers();
-    voice.direction = 'sendrecv';
-    link.voice = voice.sender;
+    const media = pc.getTransceivers();
+    // The stream's too: it may be ours later, with no word more about the link.
+    for (const one of media.slice(0, TRACKS.length)) one.direction = 'sendrecv';
+    link.voice = media[0].sender;
     await link.voice.replaceTrack(this.#micFor(peer, link));
     await pc.setLocalDescription(await pc.createAnswer());
     this.#say(peer, `${link.x}answer`, pc.localDescription.sdp);
@@ -611,3 +637,26 @@ export class Links extends EventTarget {
     this.#emit('path', { peer });
   }
 }
+
+/** Has `sender` encode as `stream` says: its format, size, frames and bitrate. */
+async function setEncoding(sender, { video, height, fps, kbit, held }) {
+  const said = sender.getParameters(), [encoding] = said.encodings ?? [];
+  if (!encoding) return;
+  const { width: w = 0, height: h = 0 } = video.getSettings();
+  // The size is that of the shorter side: a phone held upright sends an upright picture.
+  Object.assign(encoding, { active: !held, maxBitrate: kbit * 1000, maxFramerate: fps, scaleResolutionDownBy: Math.max(1, Math.min(w, h) / height) });
+  const codec = FORMATS.map(name => said.codecs?.find(c => c.mimeType.toLowerCase() === `video/${name.toLowerCase()}`)).find(Boolean);
+  try { await sender.setParameters(codec ? withCodec(said, codec) : said); } catch (error) {
+    if (!codec) throw error;
+    // A browser that knows no choice of it: then the first format both sides named.
+    const plain = sender.getParameters();
+    delete encoding.codec;
+    Object.assign(plain.encodings[0], encoding);
+    await sender.setParameters(plain);
+  }
+}
+
+const withCodec = (said, codec) => {
+  said.encodings[0].codec = codec;
+  return said;
+};

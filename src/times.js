@@ -13,16 +13,17 @@ const secs = (at, now) => Math.max(0, Math.floor((now - at) / 1000));
 
 /** `change`: a time was told. */
 export class Times extends EventTarget {
-  #room; #mine = null; #anyone = null; #voice = new Map(); #live = new Map();
+  #room; #mine = null; #stream = null; #anyone = null; #voice = new Map(); #live = new Map(); #told = new Set();
 
   constructor(room) {
     super();
     this.#room = room;
     room.addEventListener('signal', ({ detail: { from, kind, payload } }) => { if (kind.startsWith(KIND)) this.#take(from, kind.slice(KIND.length), payload); });
-    room.addEventListener('left', e => this.#live.delete(e.detail));
+    room.addEventListener('left', e => { this.#live.delete(e.detail); this.#told.delete(e.detail); });
     room.addEventListener('peer', ({ detail: { id, streaming } }) => {
       if (!streaming) this.#live.delete(id);
       else if (!this.#live.has(id)) this.#live.set(id, Date.now());
+      this.#tellLive(id);
     });
     room.addEventListener('welcome', ({ detail: { resumed } = {} }) => {
       for (const { id, streaming } of room.peers.values()) {
@@ -30,6 +31,9 @@ export class Times extends EventTarget {
         // One that streamed before we came says since when; one that began in a break, now or so.
         else if (!this.#live.has(id)) this.#live.set(id, resumed ? Date.now() : UNKNOWN);
       }
+      // As someone new here, or not: whoever came in the break has not heard it.
+      this.#told.clear();
+      for (const id of room.peers.keys()) this.#tellLive(id);
     });
   }
 
@@ -37,6 +41,8 @@ export class Times extends EventTarget {
   voice(id) { return known(this.#voice.get(id)); }
   live(id) { return known(this.#live.get(id)); }
   get mine() { return this.#mine; }
+  /** The same of our own stream. */
+  get stream() { return this.#stream; }
   get anyone() { return known(this.#anyone); }
 
   /** We are in voice, since `began` when it only moved here. */
@@ -48,6 +54,20 @@ export class Times extends EventTarget {
   left() {
     this.#mine = null;
     this.#look();
+  }
+
+  /** We stream since `at` (ms); null: no more. */
+  streams(at) {
+    this.#stream = at;
+    this.#told.clear();
+    for (const id of this.#room.peers.keys()) this.#tellLive(id);
+  }
+
+  /** Once to each: who was here as it began knows it too, but may have missed the server's word. */
+  #tellLive(id) {
+    if (this.#stream === null || this.#told.has(id)) return;
+    this.#told.add(id);
+    this.#room.signal(id, `${KIND}live`, String(secs(this.#stream, Date.now())));
   }
 
   /** `id` is in voice; `fresh`: joined just now. */
