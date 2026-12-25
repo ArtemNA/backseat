@@ -120,7 +120,7 @@ export const persons = members => {
 
 /** Events: `change` (anything shown), `message` {message, live}, `moved` (voice or watching went on on another device), `no-stream` (none comes over the relay), `asked` (`Watch`), `relay-level` (`Links`), `not-kept`. */
 export class Backseat extends EventTarget {
-  #engine; #profile; #push; #without; #names; #others = new Map(); #meetings = new Map(); #devices; #ids; #busy = null; #away = null; #sound = true; #mic = true; #hold = false; #talks = false; #track = null;
+  #engine; #profile; #push; #without; #names; #others = new Map(); #meetings = new Map(); #devices; #ids; #busy = null; #away = null; #here = !globalThis.document?.hidden; #sound = true; #mic = true; #hold = false; #talks = false; #track = null;
 
   places = [];
   /** The room we are in voice in, and the stream we watch: {place, watch}; null: none. */
@@ -130,7 +130,7 @@ export class Backseat extends EventTarget {
   unread = {};
   /** The chats' files (`Files`). */
   files;
-  /** The chat in front of the person; null: none. */
+  /** The chat on the screen; null: none. */
   viewing = null;
   /** What was written since then is new here, not history. */
   #since = Date.now();
@@ -293,7 +293,7 @@ export class Backseat extends EventTarget {
       if (message.author === this.me) for (const p of this.places) p.chat.passOn(message.conv);
       else {
         this.#names[message.author] ??= chat.personName(message.name, message.author);
-        if (message.conv === this.viewing && !document.hidden) this.#read(message.conv);
+        if (message.conv === this.viewing && this.#here) this.#read(message.conv);
         else this.#recount();
       }
       this.dispatchEvent(new CustomEvent('message', { detail: e.detail }));
@@ -314,6 +314,7 @@ export class Backseat extends EventTarget {
     });
     chat.addEventListener('not-kept', e => this.dispatchEvent(new CustomEvent('not-kept', { detail: e.detail })));
     chat.setBusy(this.#busy);
+    chat.setHere(this.#here);
   }
 
   /** Our devices meet in a room of their own on each server, whichever rooms each is in. */
@@ -397,6 +398,14 @@ export class Backseat extends EventTarget {
     return all.length && all.every(m => m !== null) ? Math.min(...all) : null;
   }
 
+  /** Whether the person has the page in front of them (`atHand`): else nothing is read here, and their phone is told. */
+  setHere(here) {
+    if (here === this.#here) return;
+    this.#here = here;
+    for (const chat of this.#chats()) chat.setHere(here);
+    this.view(this.viewing);
+  }
+
   // ---- Chats
 
   /** The private chat with the person who has `key`. */
@@ -467,10 +476,10 @@ export class Backseat extends EventTarget {
     return later(places[0]);
   }
 
-  /** The person has this chat in front of them now; null: none. */
+  /** This chat is on the screen now; null: none. */
   view(conv) {
     this.viewing = conv;
-    if (conv && this.unread[conv] && !document.hidden) this.#read(conv);
+    if (conv && this.unread[conv] && this.#here) this.#read(conv);
   }
 
   /** A chat is read: our other devices hear of it, in whichever room each is. */
