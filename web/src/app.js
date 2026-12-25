@@ -31,6 +31,8 @@ const TALKING = 0.01;
 const TAIL_MS = 200;
 /** The small stream: its width at most, its place from the edges, how long it goes to them (rooms.css). */
 const MINI = 188, GAP = 10, MOVE_MS = 260;
+/** As long as the page takes to its place once the finger lets it go (`.settles`, rooms.css). */
+const SETTLE_MS = 200;
 const BANNER_MS = 9000;
 /** So much less to see is a keyboard, not a browser's bar. */
 const KEYBOARD = 120;
@@ -127,6 +129,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   const ios = isIos({ ua: navigator.userAgent, touchPoints: navigator.maxTouchPoints });
   /** Where we are: {screen, place, conv}. */
   let at = { screen: 'home' };
+  /** The page while a finger moves it back, and until it is still. */
+  let slide = null;
   let screen = null, full = false, lines = true, controls = true, streamSound = true, push = null;
   /** The button to talk is held: nothing is drawn over it, or the phone would not tell when it is let go. */
   let holding = false;
@@ -134,9 +138,13 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
 
   // ---- Going between screens; the phone's own "back" goes too.
 
+  /** The screens on the way here as they were left, each with where it was scrolled to: a swipe back shows the last. */
+  const passed = [];
   const show = to => {
     if (!SCREENS[to.screen]) to = { screen: 'home' };
+    if (screen && trail().length > here.length) passed[here.length - 1] = { node: screen, scrolled: [...screen.querySelectorAll('*')].filter(e => e.scrollTop).map(e => [e, e.scrollTop]) };
     here = trail();
+    passed.length = Math.min(passed.length, here.length - 1);
     sheet?.close();
     full = to.screen === 'room' && (full || (fullAgain && to.place === app.watching?.place));
     fullAgain = false;
@@ -150,6 +158,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     screen = SCREENS[at.screen]();
     main.replaceChildren(screen);
     update();
+    // After the stream has its new place: it goes there from where the finger left it.
+    queueMicrotask(() => slide?.over());
   };
   // The browser keeps the way here from the list, `trail`, with each step. On an iPhone all in one:
   // it has no "back" button, and with steps to go between it turns the page itself at a swipe
@@ -1280,20 +1290,54 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   root.append(news, guard, ...pc ? [pc.rail, pc.side, main] : [list, main, bar, tabs], stage, h('div', { class: 'layer' }, banner, toasts));
   ownTaps(root, stage, { signal });
   if (!computer) {
-    const sign = h('div', { class: 'swipe', 'aria-hidden': 'true' }, icon('back'));
-    root.append(sign);
+    /** The page goes with the finger, over what "back" leads to; `box`: an open window goes instead. */
+    const begin = () => {
+      const box = [...root.querySelectorAll('dialog[open]')].at(-1), moved = box ?? root, of = screen;
+      const last = !box && here.length > 1 && here.at(-2).screen !== 'home' ? passed[here.length - 2] : null;
+      const under = last && h('div', { class: 'under', inert: true, 'aria-hidden': 'true' }, last.node);
+      if (under) { main.after(under); for (const [e, y] of last.scrolled) e.scrollTop = y; }
+      moved.classList.add('slides');
+      if (!box && !under) root.classList.add('bares');
+      let timer = 0;
+      const to = far => { moved.style.setProperty('--far', `${far}px`); moved.style.setProperty('--gone', Math.min(1, far / innerWidth)); };
+      const over = () => {
+        clearTimeout(timer);
+        slide = null;
+        under?.remove();
+        moved.classList.remove('slides', 'settles');
+        root.classList.remove('bares');
+        for (const name of ['--far', '--gone']) moved.style.removeProperty(name);
+      };
+      return {
+        settles: false, over,
+        // Another screen came meanwhile: that one stays.
+        stale: () => of !== screen || (box && !box.open),
+        to,
+        settle(press) {
+          this.settles = true;
+          moved.classList.add('settles');
+          to(press ? innerWidth : 0);
+          timer = setTimeout(() => {
+            this.settles = false;
+            if (!press || this.stale()) return over();
+            press();
+            // The way back may take the browser a moment (`goBack`); a window is closed at once.
+            if (slide === this) box ? over() : timer = setTimeout(over, 1200);
+          }, matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : SETTLE_MS);
+        },
+      };
+    };
     backSwipe(root, {
       signal,
       // The one of what lies on top; the main screens have none, and the whole screen of a stream has its own way out.
-      button: () => full || writing ? null : ([...root.querySelectorAll('dialog[open]')].at(-1) ?? screen).querySelector('.top > button:first-child'),
-      show: (far, enough) => {
-        // Over an open window too.
-        const under = [...root.querySelectorAll('dialog[open]')].at(-1) ?? root;
-        if (sign.parentNode !== under) under.append(sign);
-        sign.classList.toggle('drawn', far !== null);
-        sign.classList.toggle('enough', enough === true);
-        sign.style.setProperty('--far', `${Math.min(far ?? 0, 96)}px`);
+      button: () => {
+        if (full || writing || slide?.settles) return null;
+        const found = ([...root.querySelectorAll('dialog[open]')].at(-1) ?? screen).querySelector('.top > button:first-child');
+        // On a tablet a room has none: the list is there. (While something is written it is only out of sight.)
+        return found && (found.getClientRects().length || root.classList.contains('typing')) ? found : null;
       },
+      show: far => { slide ??= begin(); if (!slide.stale()) slide.to(far); },
+      end: press => { if (slide?.stale()) slide.over(); else slide?.settle(press); },
     });
   }
   app.setHold(settings.hold);

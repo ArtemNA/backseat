@@ -17,7 +17,8 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 **A new profile on a phone.** Without Backseat on a PC, a phone can now start with a profile of its own. The QR code stays the first choice, and the app asks before it makes a second person of you.
 
 - On a phone, the list of members shows one row for each person, and closing and opening the page quickly no longer lists you several times.
-- On a phone, a swipe from the left edge does what the *back* button at the top left does, the same on an iPhone and on Android. The main screens have no such button, and a swipe does nothing there.
+- On a phone, a swipe from the left edge does what the *back* button at the top left does, the same on an iPhone and on Android. The page goes with the finger, over the one it leads to. The main screens have no such button, and a swipe does nothing there.
+- On an iPhone, letters no longer grow in parts of the page after the phone has been on its side.
 - On a phone and in the browser, a stream's bitrate can be chosen apart from its size: 2 to 20 Mbit/s directly, never more than the streamer's own, and 2 or 4 Mbit/s through the relay. Works with streamers on older versions.
 - On a phone, the page that scans the QR code no longer jumps to its top, and *Cancel* is always in sight.
 - On a phone, your PC is in your own row of that list (*You · in voice on your other device*), also while it is still being connected, and a friend who is in the room is no longer listed again under *Others who wrote here*. Works with friends and PCs on older versions.
