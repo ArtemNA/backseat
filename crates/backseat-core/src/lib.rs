@@ -3419,8 +3419,10 @@ pub fn start(on_message: impl Fn(&Arc<App>, String) + Send + Sync + 'static) -> 
             on_message(&a, msg);
         });
     }
-    // Try the encoders once in the background, so the go-live dialog has the answer ready.
+    // Try the encoders once in the background, so the go-live dialog has the answer ready;
+    // what links are made of first, as the encoders hold its loading up.
     std::thread::spawn(|| {
+        media::load_link_plugins();
         let _ = media::platform::encodable_codecs();
     });
     app.sampler.start();

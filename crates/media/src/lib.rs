@@ -59,6 +59,17 @@ pub fn init() {
     gst::init().expect("GStreamer init failed");
 }
 
+/// Loads the plugins a link with a member is made of. Loaded by the first link instead, they
+/// waited up to 400 ms while the encoders were tried (Windows seems to load one DLL at a time),
+/// and the room's messages waited with them. Blocks: call it off the threads that must answer.
+pub fn load_link_plugins() {
+    for name in ["coreelements", "app", "webrtc", "rtpmanager", "rtp", "nice", "dtls", "srtp", "sctp"] {
+        if let Err(e) = gst::Plugin::load_by_name(name) {
+            eprintln!("plugin {name}: {e}");
+        }
+    }
+}
+
 /// An installed copy carries its own plugins in `gstreamer-1.0` next to the executable
 /// (the libraries themselves sit next to it, so Windows finds them first). Point
 /// GStreamer at that folder only, so a GStreamer installed elsewhere on the machine is
