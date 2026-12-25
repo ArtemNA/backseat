@@ -13,3 +13,5 @@ other terms. So a change is taken only if you:
   use, change, sublicense and release it under any other license, commercial ones included.
 
 You keep the copyright in what you wrote. Please say that you agree to this in your pull request.
+
+Before you change the code, read the [architecture and code rules](ARCHITECTURE.md).
