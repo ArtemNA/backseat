@@ -2091,6 +2091,9 @@ impl Shell {
                         .when(st.update.is_some(), |d| d.child(Button::new("set-install").cursor_pointer().primary().label(t("set.install")).on_click(cx.listener(|s, _, _, cx| s.install_update(cx))))),
                 )
                 .child(small(st.status.clone()))
+                .child(crate::ui::hr().mx_0())
+                .child(small(t("set.license")))
+                .child(div().flex().child(Button::new("set-source").cursor_pointer().ghost().label(t("set.source")).on_click(cx.listener(|_, _, _, cx| cx.open_url(core::update::SOURCE_PAGE)))))
                 .into_any_element(),
         };
         div()

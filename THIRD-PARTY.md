@@ -11,8 +11,10 @@ Their license texts are in the `licenses` folder of the installation.
 The GStreamer libraries and plugins are licensed under the GNU Lesser General Public
 License, version 2.1 or later (the texts in `licenses/gstreamer-1.0`,
 `licenses/gst-plugins-base-1.0`, `licenses/gst-plugins-bad-1.0`; the plugins from
-gst-plugins-good — `rtp`, `rtpmanager`, `autodetect` — are under the same license). GLib, GObject, GIO, GModule and proxy-libintl are under the LGPL as
-well, libnice under LGPL 2.1 or MPL 1.1.
+gst-plugins-good, for which GStreamer's build has no folder, are under the same license).
+Two of the plugins, `gstdtls.dll` and `gstsctp.dll`, are under a BSD license. GLib,
+GObject, GIO, GModule and proxy-libintl are under the LGPL as well, libnice under LGPL 2.1 or
+MPL 1.1.
 
 - Version: GStreamer 1.28.10, the official MSVC x86_64 build from
   <https://gstreamer.freedesktop.org/download/>.
@@ -25,9 +27,8 @@ well, libnice under LGPL 2.1 or MPL 1.1.
 
 ## GStreamer Rust plugins
 
-The plugins `gstrsrtp.dll` (RTP for AV1) and `gstdav1d.dll` (AV1 decoding with dav1d) come
-from gst-plugins-rs, whose plugins are under the MIT, Apache 2.0 or LGPL 2.1-or-later
-license (texts in `licenses/gst-plugins-rs`). They are used unmodified, from the same
+The plugins `gstrsrtp.dll` (RTP for AV1, under the MPL 2.0) and `gstdav1d.dll` (AV1 decoding
+with dav1d, under the MIT license) come from gst-plugins-rs (texts in `licenses/gst-plugins-rs`). They are used unmodified, from the same
 GStreamer 1.28.10 build; source: <https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs>.
 
 ## Voice noise suppression
@@ -50,15 +51,27 @@ DeepFilterNet3 model are built into `backseat.exe` (`crates/deep_filter` in this
 | zlib | `z-1.dll` | zlib |
 | usrsctp (inside `gstsctp-1.0-0.dll`) | | BSD 3-clause |
 | dav1d (AV1 decoding on the CPU) | `dav1d.dll` | BSD 2-clause |
+| FLAC | `flac-8.dll` | BSD 3-clause |
+| Ogg | `ogg-0.dll` | BSD 3-clause |
+| Vorbis | `vorbis-0.dll`, `vorbisenc-2.dll` | BSD 3-clause |
+| libvpx (VP8 and VP9; inside `gstvpx.dll`) | | BSD 3-clause |
+| mpg123 (MP3), unmodified; source: <https://www.mpg123.de> | `libmpg123-1.dll` | LGPL 2.1 |
+| bzip2 | `bz2.dll` | bzip2 (BSD-like) |
 | WebRTC audio processing (voice chat: echo cancelling, noise suppression; inside `gstwebrtcdsp.dll`) | | BSD 3-clause |
 | Microsoft Visual C++ runtime | `vcruntime140.dll`, `vcruntime140_1.dll`, `msvcp140.dll` | Microsoft Visual Studio redistributable |
 
 ## Rust crates
 
 `backseat.exe` is built from Rust crates published on crates.io, under MIT, Apache 2.0,
-BSD, zlib, ISC, Unicode, Unlicense and MPL 2.0 licenses (the MPL 2.0 crates are used
-unmodified; their source is on crates.io). The full list with each crate's license is in
-`licenses/rust-crates.txt`.
+BSD, zlib, ISC, Unicode, Unlicense, CC0, Boost, CDLA-Permissive 2.0 and MPL 2.0 licenses (the
+MPL 2.0 crates are used unmodified; their source is on crates.io). The full list with each crate's
+license is in `licenses/rust-crates.txt`, the license texts in `licenses/rust-crates-licenses.txt`.
+
+## The web page
+
+The page (`web` in this repository) has no JavaScript of others. Its chat engine is built from Rust
+crates (`crates/chat-web`); *Licenses* in its settings shows their license texts, which
+`web/build.sh` collects.
 
 ## User interface
 

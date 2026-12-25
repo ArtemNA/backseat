@@ -12,7 +12,7 @@ const SHIPPED = ['app.css', 'check-sw.js', 'check.css', 'check.html', 'desktop.c
 
 const [to] = process.argv.slice(2);
 if (!to || !existsSync(join(to, '.nojekyll'))) throw new Error('to which folder? (it has a .nojekyll)');
-if (!existsSync(join(here, 'pkg', 'chat_web_bg.wasm'))) throw new Error('run build.sh first');
+if (!['chat_web_bg.wasm', 'licenses.txt'].every(name => existsSync(join(here, 'pkg', name)))) throw new Error('run build.sh first');
 
 const line = (name, file) => existsSync(file) ? readFileSync(file, 'utf8').match(new RegExp(`^const ${name} = (.*);$`, 'm'))?.[1] : undefined;
 const last = Number(line('BUILD', join(to, 'sw.js')) ?? 0);
