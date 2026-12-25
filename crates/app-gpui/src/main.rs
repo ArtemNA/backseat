@@ -1640,7 +1640,7 @@ impl AssetSource for AppAssets {
     }
 }
 
-/// GPUI (gpui-pre-windows 0.3.12, `handle_size_msg`) does not resize its drawing surface on the
+/// GPUI (gpui_platform_windows 0.3.0, `handle_size_msg`) does not resize its drawing surface on the
 /// first WM_SIZE after the window was minimized (it counts on a call that is not there): a window
 /// that came back at another size, moved by Windows to another monitor meanwhile (the user's
 /// monitor turned off, 2026-12-06), drew only its old size, the rest see-through, until dragged.
@@ -1829,7 +1829,7 @@ fn main() {
         // STREAMER_APP_TEST_SIZE "WxH": the window's size (tests of narrow windows).
         let (w, h) = std::env::var("STREAMER_APP_TEST_SIZE").ok().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)))).unwrap_or((1280., 800.));
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(size(px(w), px(h)), cx)),
+            window_bounds: Some(WindowBounds::centered(None, size(px(w), px(h)), cx)),
             titlebar: Some(TitlebarOptions { title: Some("Backseat".into()), ..Default::default() }),
             show: !hidden,
             focus: !hidden,
@@ -1887,19 +1887,26 @@ fn main() {
             }
             shell
         });
-        if let Err(e) = opened {
-            eprintln!("window: {e}");
-            cx.quit();
-            return;
-        }
-        match tray::start(core.clone()) {
-            Ok(()) => eprintln!("tray: ready"),
-            Err(e) => eprintln!("tray: {e}"),
-        }
-        if hidden {
-            eprintln!("window: started with Windows, hidden in the tray");
-        } else {
-            cx.activate(true);
-        }
+        let core = core.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let opened = opened.await;
+            cx.update(|cx| {
+                if let Err(e) = opened {
+                    eprintln!("window: {e}");
+                    cx.quit();
+                    return;
+                }
+                match tray::start(core) {
+                    Ok(()) => eprintln!("tray: ready"),
+                    Err(e) => eprintln!("tray: {e}"),
+                }
+                if hidden {
+                    eprintln!("window: started with Windows, hidden in the tray");
+                } else {
+                    cx.activate(true);
+                }
+            });
+        })
+        .detach();
     });
 }

@@ -195,52 +195,23 @@ impl Shell {
         let me = cx.entity().downgrade();
         cx.defer(move |cx| {
             if let Some(old) = old {
-                let _ = old.handle.update(cx, |_, window, _| window.remove_window());
-                // GPUI counts us to the window that drew us last. When that was this one (the
-                // main window is in the tray, not drawn), we are now in none: every `update_in`
-                // failed and the app's loops (rooms, voice, the local API) ended for good.
-                // `defer_in` counts us to the main window again.
-                // STREAMER_DEBUG_CLOSED_WINDOW_KEPT: not done, as before (the spoiled variant).
-                let main = me.upgrade().and_then(|s| s.read(cx).main_win).filter(|_| std::env::var_os("STREAMER_DEBUG_CLOSED_WINDOW_KEPT").is_none());
-                if let Some(main) = main {
-                    let _ = main.update(cx, |_, window, cx| me.update(cx, |_, cx| cx.defer_in(window, |_, _, _| {})));
-                }
+                remove(&me, old.handle, cx);
             }
             // As it is now (closed or changed meanwhile: that one, or none).
-            let want = me.upgrade().and_then(|s| s.read(cx).window_wants());
-            let new = want.and_then(|kind| open(me.clone(), kind, cx));
-            if want.is_some() && new.is_none() {
-                FALLBACK.store(true, Ordering::SeqCst);
-                // Drawn in the main window now: its fields and lists made for that window.
-                let main = me.upgrade().and_then(|s| s.read(cx).main_win);
-                if let Some(main) = main {
-                    let _ = main.update(cx, |_, window, cx| {
-                        let _ = me.update(cx, |s, cx| s.rebuild_dialog_in(window, cx));
-                    });
-                }
-            }
-            // Its fields and lists made again in it (they were made with the main window).
-            if let Some(d) = &new {
-                let _ = d.handle.update(cx, |_, window, cx| {
-                    let _ = me.update(cx, |s, cx| s.rebuild_dialog_in(window, cx));
+            let Some(kind) = me.upgrade().and_then(|s| s.read(cx).window_wants()) else {
+                let _ = me.update(cx, |s, cx| {
+                    s.dialog_win_busy = false;
+                    cx.notify();
                 });
-            }
-            let _ = me.update(cx, |s, cx| {
-                s.dialog_win = new;
-                s.dialog_win_busy = false;
-                cx.notify();
-            });
-            // Shown in place once GPUI is not busy (its size change must reach the window).
-            let show = DIALOG_HWND.load(Ordering::SeqCst);
-            if show != 0 {
-                // Only if it is still the dialog's window then (closed meanwhile: hidden).
-                cx.spawn(async move |_| {
-                    if DIALOG_HWND.load(Ordering::SeqCst) == show {
-                        place(show, true);
-                    }
-                })
-                .detach();
-            }
+                return;
+            };
+            // GPUI opens it a turn later. `dialog_win_busy` stays on until then: no second one.
+            let opening = open(me.clone(), kind, cx);
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                let new = opening.await;
+                cx.update(|cx| opened(me, kind, new, cx));
+            })
+            .detach();
         });
     }
 
@@ -343,7 +314,71 @@ impl Shell {
     }
 }
 
-fn open(shell: WeakEntity<Shell>, kind: Shows, cx: &mut App) -> Option<DialogWin> {
+/// Removes a window of ours (`handle`) and counts the Shell to the main window again.
+fn remove(me: &WeakEntity<Shell>, handle: AnyWindowHandle, cx: &mut App) {
+    let _ = handle.update(cx, |_, window, _| window.remove_window());
+    // GPUI counts us to the window that drew us last. When that was this one (the
+    // main window is in the tray, not drawn), we are now in none: every `update_in`
+    // failed and the app's loops (rooms, voice, the local API) ended for good.
+    // `defer_in` counts us to the main window again.
+    // STREAMER_DEBUG_CLOSED_WINDOW_KEPT: not done, as before (the spoiled variant).
+    let main = me.upgrade().and_then(|s| s.read(cx).main_win).filter(|_| std::env::var_os("STREAMER_DEBUG_CLOSED_WINDOW_KEPT").is_none());
+    if let Some(main) = main {
+        let _ = main.update(cx, |_, window, cx| me.update(cx, |_, cx| cx.defer_in(window, |_, _, _| {})));
+    }
+}
+
+/// The window asked for in `sync_dialog_window` is open (None: it could not be made).
+fn opened(me: WeakEntity<Shell>, kind: Shows, new: Option<DialogWin>, cx: &mut App) {
+    // Closed, or another one asked for, while it was opening: it goes unseen, and the next draw
+    // opens the one wanted now.
+    let wanted = me.upgrade().is_some_and(|s| s.read(cx).window_wants() == Some(kind));
+    if !wanted {
+        if let Some(d) = new {
+            remove(&me, d.handle, cx);
+        }
+        let _ = me.update(cx, |s, cx| {
+            s.dialog_win_busy = false;
+            cx.notify();
+        });
+        return;
+    }
+    if let Some(d) = &new {
+        own(d.hwnd);
+        ACTIVATE.store(false, Ordering::SeqCst);
+        DIALOG_HWND.store(d.hwnd, Ordering::SeqCst);
+        crate::tip::clear();
+        eprintln!("dialog: {kind:?} in its own window");
+    } else {
+        FALLBACK.store(true, Ordering::SeqCst);
+    }
+    // Its fields and lists made again in it (they were made with the main window), or in the
+    // main window, where it is drawn now.
+    let drawn_in = new.as_ref().map(|d| d.handle).or_else(|| me.upgrade().and_then(|s| s.read(cx).main_win));
+    if let Some(w) = drawn_in {
+        let _ = w.update(cx, |_, window, cx| {
+            let _ = me.update(cx, |s, cx| s.rebuild_dialog_in(window, cx));
+        });
+    }
+    let _ = me.update(cx, |s, cx| {
+        s.dialog_win = new;
+        s.dialog_win_busy = false;
+        cx.notify();
+    });
+    // Shown in place once GPUI is not busy (its size change must reach the window).
+    let show = DIALOG_HWND.load(Ordering::SeqCst);
+    if show != 0 {
+        // Only if it is still the dialog's window then (closed meanwhile: hidden).
+        cx.spawn(async move |_| {
+            if DIALOG_HWND.load(Ordering::SeqCst) == show {
+                place(show, true);
+            }
+        })
+        .detach();
+    }
+}
+
+fn open(shell: WeakEntity<Shell>, kind: Shows, cx: &mut App) -> Task<Option<DialogWin>> {
     // Its size at once: the main window's client area, in GPUI's logical pixels.
     let (x, y, w, h, scale) = main_client();
     let options = WindowOptions {
@@ -360,12 +395,7 @@ fn open(shell: WeakEntity<Shell>, kind: Shows, cx: &mut App) -> Option<DialogWin
         window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(x as f32 / scale), px(y as f32 / scale)), size: size(px(w.max(1) as f32 / scale), px(h.max(1) as f32 / scale)) })),
         ..Default::default()
     };
-    let mut hwnd = 0isize;
-    let opened = gpui_kit::open_window(options, cx, |window, cx| {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        if let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) {
-            hwnd = h.hwnd.get();
-        }
+    let opening = gpui_kit::open_window(options, cx, move |window, cx| {
         // See-through: the plugins' surface colour (the theme's background) is set over by the
         // Root's own style, applied after them.
         let s = shell.clone();
@@ -386,25 +416,27 @@ fn open(shell: WeakEntity<Shell>, kind: Shows, cx: &mut App) -> Option<DialogWin
             DialogView { shell: s, kind, _sub: sub, focus: cx.focus_handle(), drawn: (0, 0) }
         })
     });
-    match opened {
-        Ok((handle, _)) => {
-            let _ = handle.update(cx, |_, window, cx| {
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let made = opening.await.and_then(|(handle, _)| {
+            let hwnd = handle.update(cx, |_, window, cx| {
                 gpui_kit::base::Root::update(window, cx, |r, _, cx| {
                     r.style().background = Some(gpui_kit::hsla(0., 0., 0., 0.).into());
                     cx.notify();
                 });
-            });
-            own(hwnd);
-            ACTIVATE.store(false, Ordering::SeqCst);
-            DIALOG_HWND.store(hwnd, Ordering::SeqCst);
-            crate::tip::clear();
-            eprintln!("dialog: {kind:?} in its own window");
-            Some(DialogWin { handle, kind, hwnd })
-        }
-        Err(e) => {
-            eprintln!("dialog: no window of its own ({e}); in the main window");
-            None
-        }
+                hwnd_of(window)
+            })?;
+            Ok(DialogWin { handle, kind, hwnd })
+        });
+        made.inspect_err(|e| eprintln!("dialog: no window of its own ({e}); in the main window")).ok()
+    })
+}
+
+/// The Win32 window of a GPUI one (0: none).
+fn hwnd_of(window: &Window) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+        _ => 0,
     }
 }
 

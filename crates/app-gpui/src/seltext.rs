@@ -187,13 +187,6 @@ impl ChatText {
     }
 }
 
-impl IntoElement for ChatText {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for ChatText {
     type RequestLayoutState = Kept;
     type PrepaintState = Hitbox;
