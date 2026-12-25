@@ -36,7 +36,7 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 - With people in the room whose connection is still being made, the chat says so instead of *Nobody it is for is online*.
 - A file with a very long name keeps its ending, so a picture still comes as a picture.
 - Importing a profile made by a newer Backseat says that this one needs an update, and a history too big for a profile file is said at the export, not on the new PC.
-- The rooms and settings are no longer lost when their file cannot be read at the start: one another program holds for a moment is read again, one that stays closed is left as it is, and a damaged one is kept aside as `state.json.damaged`.
+- The rooms and settings are no longer lost when their file cannot be read at the start: one another program holds for a moment is read again, one that stays closed is left as it is, and a damaged one is kept aside as `state.json.damaged`, beside the app's other files.
 - A message or a file that could not be sent comes back to the chat it was written in, also when another chat was opened meanwhile.
 - A picture or a link's preview that cannot be unpacked no longer closes the app: only that picture is missing.
 - The 30-second sound recording for a bug report no longer takes the hum of the mains for a crackle.
