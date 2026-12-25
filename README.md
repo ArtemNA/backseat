@@ -220,9 +220,15 @@ a [relay](#a-relay-for-people-who-cannot-connect-directly-optional), the phone u
 settings: only when nothing direct works or at once, for what the server allows, and back to a direct
 connection once there is one: they look for it at least every ten minutes, or every hour if it keeps breaking. The app then shows *over the server* beside the person.
 
+**Stream the camera.** In a room press the camera at the top, look, choose the front or the back one, the
+sound and the best quality, then *Go live*. Up to 3 people watch at once over direct connections, and one
+over a relay that takes [small streams](#a-relay-for-people-who-cannot-connect-directly-optional). With the screen locked or the app in the background the stream is
+paused.
+
 What a phone cannot do:
 
-- **Stream.** It only watches. Which formats it shows depends on the phone; one that shows no
+- **Stream its screen.** The browser does not give it to a page.
+- **Show every format.** That depends on the phone; one that shows no
   H.265 or AV1 gets another from a streamer with a version that can send it.
 - **Speak from a locked iPhone.** Once it is locked you hear the others, but they do not hear
   you until you unlock it. The app keeps the screen on while you are in voice.
@@ -234,7 +240,13 @@ What a phone cannot do:
 
 There is no app for them, but the same page works in their browser:
 **<https://artemna.github.io/backseat/>**, *Open in the browser*. It looks like the Windows app and has
-voice, chat with files, watching streams and notifications. It does not stream.
+voice, chat with files, streams and notifications.
+
+- **Stream a screen, a window or a tab:** *Start streaming*, over your name. The browser asks what to
+  show; you look at it, choose the best quality, up to 1080p at 60 fps and 20 Mbit/s, and start. Up to 3
+  people watch at once over direct connections, and one over a relay.
+- **Its sound** goes along where the browser gives it without the room's own voices in it: in Chrome that
+  of a tab, and on a Mac (macOS 14.2 or later) of the whole system. Safari and Firefox give none.
 
 - **Got an invite link?** *Open in the browser* on its page brings the invite along.
 - **New here?** *Create a new profile*, then your name and an invite link from a friend.
@@ -247,8 +259,8 @@ voice, chat with files, watching streams and notifications. It does not stream.
   one Safari puts in the Dock starts empty: open your profile file in it.
 
 A browser gets through fewer routers than the Windows app. When someone cannot be reached
-directly, a [relay](#a-relay-for-people-who-cannot-connect-directly-optional) on the server helps, for
-all but streams.
+directly, a [relay](#a-relay-for-people-who-cannot-connect-directly-optional) on the server helps; a
+stream you watch goes over it only if the server allows all streams.
 
 ## Requirements
 
@@ -405,9 +417,10 @@ set `STREAMER_TURN_ORDER=turn-first`: then all that is allowed goes through it, 
 even where a direct connection would work. Such a pair does not look for a direct connection, so
 nobody there can watch a stream unless `STREAMER_TURN_ALLOW` has `stream` too.
 
-**Streams to phones only.** A stream uses far more traffic than voice: at 4000 kbit/s about 2 GB an
+**Small streams, for phones and from browsers.** A stream uses far more traffic than voice: at 4000 kbit/s about 2 GB an
 hour for each viewer. So `STREAMER_TURN_ALLOW` leaves streams out, but the server can let phones and
-tablets have a small one, while between two computers no stream goes over the relay:
+tablets have a small one, and a browser send one, from a phone's camera or a Mac's or Linux's screen (at
+most 720p, to one person at a time). Between two Windows PCs no stream goes over the relay then:
 
 | Variable | Meaning | Default |
 |---|---|---|

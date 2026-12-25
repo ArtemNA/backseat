@@ -320,3 +320,22 @@ body.pc #language { align-self: flex-start; min-width: 150px; margin-top: 20px; 
   .pc .watch-bar input, .pc .said-by .sub { display: none; }
   .pc .settings nav { width: 150px; }
 }
+
+/* Our own stream: started over our name, and picked and looked at in a window. */
+.pc .go-live:not(:empty) { padding: 8px; background: var(--bar); border-bottom: 1px solid var(--line); }
+#app.pc .go-live .main { width: 100%; height: 36px; display: flex; align-items: center; justify-content: center; gap: 8px; }
+.pc .onair { border-top: 0; border-bottom: 1px solid var(--line); padding: 4px 8px; }
+#app.pc .onair .now { min-height: 36px; padding: 0 8px; border-radius: 6px; line-height: 16px; }
+#app.pc .onair .now:hover { background: var(--hover); }
+#app.pc .onair .ib { width: 32px; height: 32px; border-radius: 6px; }
+#app.pc .viewer.camera { width: 820px; max-width: 94%; height: 640px; max-height: 92%; margin: auto; padding: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 12px; background: var(--main); color: var(--text); }
+#app.pc .viewer.camera::backdrop { background: #000000b0; }
+.pc .camera .own { margin: 0 16px; border-radius: 8px; overflow: hidden; background: #000; }
+.pc .camera .notes { font-size: 13px; color: var(--muted); }
+.pc .camera .acts { padding: 12px 16px 16px; }
+#app.pc .camera :is(.ib.dark, .pill) { height: 36px; min-height: 36px; border-radius: 6px; background: var(--input); color: var(--bright); }
+#app.pc .camera .pill { padding: 0 12px; display: flex; align-items: center; gap: 8px; font-size: 14px; }
+#app.pc .camera .main { flex: none; margin-left: auto; height: 36px; padding: 0 20px; border-radius: 6px; }
+#app.pc .camera .top { padding: 12px 12px 12px 16px; }
+#app.pc .camera .top .ib { width: 32px; height: 32px; border-radius: 6px; color: var(--muted); }
+#app.pc .camera .top .ib:hover { background: var(--hover); color: var(--bright); }

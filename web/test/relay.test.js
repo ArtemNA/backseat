@@ -40,6 +40,17 @@ test('a small stream over the relay is for phones only', () => {
   assert.deepEqual([phone.limits.stream, phone.small], [true, null], 'everyone may, with no limit');
 });
 
+test('a stream from a computer over the relay is as small as one to a phone', () => {
+  const pc = new Relay(() => {});
+  assert.deepEqual(pc.outward, { stream: false, kbit: Infinity }, 'no relay');
+  pc.told(rules({ allow: { ...ALLOW, phone_kbit: 4000 } }));
+  assert.deepEqual([pc.outward, pc.limits.stream], [{ stream: true, kbit: 4000 }, false], 'it still watches none');
+  pc.told(rules({}));
+  assert.equal(pc.outward.stream, false, '70% of the month is used');
+  pc.told(rules({ allow: { ...ALLOW, stream: true } }));
+  assert.deepEqual(pc.outward, { stream: true, kbit: Infinity });
+});
+
 test('which links go over the relay', async t => {
   const after = clock(t);
   let asked = 0;
