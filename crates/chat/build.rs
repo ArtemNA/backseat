@@ -1,4 +1,5 @@
-//! Links libcrypto (OpenSSL 3.5+, shipped with GStreamer) for the post-quantum layer
+//! Links libcrypto (OpenSSL 3.5+; the import library is GStreamer's, the shipped DLL is of
+//! tools/build-openssl.ps1, a newer 3.5 of the same ABI) for the post-quantum layer
 //! (`pq`, Windows only): its lib folder from PKG_CONFIG_PATH (where libcrypto.pc is, as the
 //! GStreamer crates find theirs), else GSTREAMER_1_0_ROOT_MSVC_X86_64\lib (the CI's install).
 //! In a browser (wasm32) the layer is made of Rust crates (`pq_web`): nothing to link.

@@ -18,9 +18,9 @@ concurrency:
 env:
   # Keep GST_VERSION and GST_SHA256 the same in gstreamer-cache.yml, which keeps the
   # installer in a cache this workflow can restore on a tag.
-  GST_VERSION: 1.28.9
-  # SHA-256 of gstreamer-1.0-msvc-x86_64-1.28.9.exe (the .sha256sum published next to it).
-  GST_SHA256: ce4008705e8c6fe92803535b82fb3d6551e183f438e6ef26682ac4d0aca61076
+  GST_VERSION: 1.28.10
+  # SHA-256 of gstreamer-1.0-msvc-x86_64-1.28.10.exe (the .sha256sum published next to it).
+  GST_SHA256: 7c43ad886d746267f818e84aeaddafca1f7d41099a35ef0762b7bef181d3df11
   GST_DIR: C:\gstreamer\1.0\msvc_x86_64
   CARGO_TERM_COLOR: always
 
@@ -32,7 +32,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Version
         id: version
@@ -52,7 +52,7 @@ jobs:
 
       - name: Cache GStreamer installer
         id: gst-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: C:\gst-download
           key: gstreamer-msvc-x86_64-${{ env.GST_VERSION }}
@@ -91,6 +91,14 @@ jobs:
             if ($LASTEXITCODE) { throw 'choco install nsis failed' }
           }
 
+      # For tools/build-openssl.ps1; its Perl is on the image.
+      - name: Install NASM
+        run: |
+          if (-not (Get-Command nasm.exe -ErrorAction SilentlyContinue) -and -not (Test-Path "$env:ProgramFiles\NASM\nasm.exe")) {
+            choco install nasm -y --no-progress
+            if ($LASTEXITCODE) { throw 'choco install nasm failed' }
+          }
+
       - uses: Swatinem/rust-cache@v2
 
       - name: Build the installer
@@ -111,7 +119,7 @@ jobs:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: ./tools/sign-release.ps1 dist\SHA256SUMS.txt
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: backseat-setup-${{ steps.version.outputs.version }}
           path: |

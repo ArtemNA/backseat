@@ -20,3 +20,5 @@ media = { path = "crates/media" }
 # and a minidump then read as file and line, not only a function.
 [profile.release]
 debug = "line-tables-only"
+# No paths of the PC that built it (C:\Users\<name>\.cargo\...) in the exe.
+trim-paths = "object"

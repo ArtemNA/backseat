@@ -42,6 +42,19 @@ fn watchdog_on() -> bool {
 }
 /// A link is not made again sooner than this after it was made (two "again"s crossing).
 const AGAIN_AFTER: Duration = Duration::from_secs(3);
+/// A link being made when a server's break took some of its messages is made anew this long after
+/// the server is back (`settle`), and not before it is OPENS_IN old: one that has all of them
+/// opens meanwhile.
+const SETTLE_AFTER: Duration = Duration::from_secs(1);
+const OPENS_IN: Duration = Duration::from_millis(2500);
+/// Two that greet each other say "hi" within a round trip; one this long after our link was made
+/// comes from a member back on the server (a client takes 0.7 s at least for that).
+const HI_AGAIN: Duration = Duration::from_millis(600);
+/// STREAMER_DEBUG_LINK_NO_SETTLE: what a break of the server took is not made up for: such a link
+/// waits out its OPEN_WITHIN (the spoiled variant).
+fn settle_on() -> bool {
+    std::env::var_os("STREAMER_DEBUG_LINK_NO_SETTLE").is_none()
+}
 /// A link whose chat channel is not open by then failed.
 const OPEN_WITHIN: Duration = Duration::from_secs(20);
 /// A link open this lately is tried again without waits when it breaks (`failed`).
@@ -334,6 +347,8 @@ pub struct ChatLinks {
     /// punched at once (no direct try first), and a new link's direct try gets
     /// HOLE_PAIR_DIRECT_WITHIN.
     needs_hole: Mutex<std::collections::HashSet<PeerId>>,
+    /// Members `settle` looks after now.
+    settling: Mutex<std::collections::HashSet<PeerId>>,
     /// Members whose link `add` is making now, out of the `links` lock (a webrtcbin made,
     /// set to Playing, its offer asked for): sending, the keepalives and the other members'
     /// links wait for none of it. What needs that member's link (its messages, `remove`, a
@@ -373,7 +388,7 @@ fn no_reconnect() -> bool {
 impl ChatLinks {
     pub fn new(me: PeerId, ice: IceConfig, puncher: Arc<Puncher>, out: impl Fn(PeerId) -> Arc<dyn Outbox> + Send + Sync + 'static) -> Arc<Self> {
         let _ = epoch();
-        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), kinds: Mutex::default(), told: Mutex::default(), peers: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), on_data: Arc::default(), on_clock: Arc::default(), stopped: AtomicBool::new(false), need_proof: AtomicBool::new(false), me_weak: Default::default(), tries: Mutex::default(), last_up: Mutex::default(), down: Mutex::default(), remaking: Mutex::default(), needs_hole: Mutex::default(), making: Mutex::default(), made: std::sync::Condvar::new(), relay: Mutex::default(), trials: Mutex::default(), trial_holes: Mutex::default() });
+        let c = Arc::new(Self { me, ice, out: Box::new(out), puncher, links: Mutex::default(), kinds: Mutex::default(), told: Mutex::default(), peers: Mutex::default(), pinned: Mutex::default(), on_text: Arc::default(), on_link: Arc::default(), on_data: Arc::default(), on_clock: Arc::default(), stopped: AtomicBool::new(false), need_proof: AtomicBool::new(false), me_weak: Default::default(), tries: Mutex::default(), last_up: Mutex::default(), down: Mutex::default(), remaking: Mutex::default(), needs_hole: Mutex::default(), settling: Mutex::default(), making: Mutex::default(), made: std::sync::Condvar::new(), relay: Mutex::default(), trials: Mutex::default(), trial_holes: Mutex::default() });
         let _ = c.me_weak.set(Arc::downgrade(&c));
         // The other side started punching for our link (its failure came first): join in. Also
         // for an open link on a punched hole that went quiet (its break, seen there first: it
@@ -530,16 +545,17 @@ impl ChatLinks {
         Arc::new(Prefixed((self.out)(id)))
     }
 
-    /// Tells `id` our version ("m/v"), unless told in the last `every`.
-    fn tell_version(&self, id: PeerId, every: Duration) {
+    /// Tells `id` our version ("m/v"), unless told in the last `every` (false).
+    fn tell_version(&self, id: PeerId, every: Duration) -> bool {
         {
             let mut told = self.told.lock().unwrap();
             if told.get(&id).is_some_and(|t| t.elapsed() < every) {
-                return;
+                return false;
             }
             told.insert(id, Instant::now());
         }
         self.out(id).send("v", crate::link::VERSION);
+        true
     }
 
     /// Tells `id` we have chat (they connect with us; see the module's comment). To a member
@@ -576,6 +592,111 @@ impl ChatLinks {
         for id in gone {
             self.gone(id);
         }
+    }
+
+    /// We are back on the server, under the same id: whoever is not in `here` is gone, the others
+    /// are greeted anew, and what the break took is made up for.
+    pub fn back(&self, here: &[PeerId]) {
+        self.keep(here);
+        if settle_on() {
+            // One told just before the break may be lost with it.
+            self.told.lock().unwrap().clear();
+        }
+        for id in here.iter().copied().filter(|id| *id != self.me) {
+            self.hello(id);
+            if settle_on() {
+                self.hi_unknown(id);
+                self.settle(id);
+            }
+        }
+    }
+
+    /// "hi" beside our version told again, to a member whose own we do not know: 0.6.0-beta.1 that
+    /// knows us (its answer was lost, or we are back in our old place) says nothing to a version,
+    /// and there was no link until one of the two joined anew.
+    fn hi_unknown(&self, id: PeerId) {
+        if matches!(self.kinds.lock().unwrap().get(&id), Some(Kind::Unknown { .. })) {
+            self.out(id).send("hi", "");
+        }
+    }
+
+    /// A break of the server, ours or theirs, may have taken the offer, the answer or a "hi" of the
+    /// link with `id` being made; neither side sends one again, and both waited out OPEN_WITHIN
+    /// (then a punch, where the NATs need one). Unless the link opens or is made anew by itself,
+    /// the offering side makes it anew; the other asks it to, as after a break. On its own thread.
+    fn settle(&self, id: PeerId) {
+        if !settle_on() || self.stopped.load(Ordering::SeqCst) || !self.settling.lock().unwrap().insert(id) {
+            return;
+        }
+        let me = self.me_weak.get().cloned().unwrap_or_default();
+        let first = self.links.lock().unwrap().get(&id).map(|l| l.webrtc.clone());
+        std::thread::spawn(move || {
+            let from = Instant::now();
+            let mut asked = None::<Instant>;
+            while from.elapsed() < OPEN_WITHIN {
+                std::thread::sleep(Duration::from_millis(200));
+                let Some(c) = me.upgrade() else { return };
+                if !c.settle_step(id, first.as_ref(), from, &mut asked) {
+                    break;
+                }
+            }
+            if let Some(c) = me.upgrade() {
+                c.settling.lock().unwrap().remove(&id);
+            }
+        });
+    }
+
+    /// One look of `settle`, which began at `from` with the link `first`; false: nothing more to do.
+    fn settle_step(&self, id: PeerId, first: Option<&gst::Element>, from: Instant, asked: &mut Option<Instant>) -> bool {
+        if self.stopped.load(Ordering::SeqCst) {
+            return false;
+        }
+        match self.kinds.lock().unwrap().get(&id) {
+            Some(Kind::Known) => {}
+            Some(Kind::Unknown { .. }) => return true,
+            Some(Kind::Old) | None => return false,
+        }
+        let made = {
+            let links = self.links.lock().unwrap();
+            match (links.get(&id), first) {
+                (None, None) => from,
+                // Open, or its failure is being handled (`failed`).
+                (Some(l), Some(w)) if &l.webrtc == w => {
+                    if l.was_open.load(Ordering::SeqCst) || l.handled.load(Ordering::SeqCst) {
+                        return false;
+                    }
+                    l.made
+                }
+                // Made since: its messages came after the break.
+                (Some(_), _) => return false,
+                // Taken out: another one is on its way.
+                (None, Some(_)) => return true,
+            }
+        };
+        // A punch for it runs and may bring it a hole.
+        if self.puncher.busy(id, "chat") || self.making.lock().unwrap().contains(&id) || self.remaking.lock().unwrap().contains(&id) {
+            return true;
+        }
+        if self.me < id {
+            if from.elapsed() < SETTLE_AFTER || (first.is_some() && made.elapsed() < OPENS_IN) {
+                return true;
+            }
+            eprintln!("chat: the link with {id} was being made as the server's connection broke");
+            match first {
+                Some(w) => {
+                    self.reconnect_unopened(id, w);
+                }
+                None => self.reconnect(id),
+            }
+            return false;
+        }
+        // Heard only once the other side's link is that old too.
+        let every = AGAIN_AFTER + Duration::from_millis(300);
+        if made.elapsed() >= every && asked.is_none_or(|t| t.elapsed() >= every) {
+            *asked = Some(Instant::now());
+            self.out(id).send("hi", "again");
+        }
+        true
     }
 
     /// The media of the link with `id`: None for a member not known to run 0.5 or later. Kept
@@ -625,7 +746,9 @@ impl ChatLinks {
     fn tell_unknown(&self) {
         let ids: Vec<PeerId> = self.kinds.lock().unwrap().iter().filter(|(_, k)| matches!(k, Kind::Unknown { .. })).map(|(id, _)| *id).collect();
         for id in ids {
-            self.tell_version(id, TELL_EVERY);
+            if self.tell_version(id, TELL_EVERY) && settle_on() {
+                self.hi_unknown(id);
+            }
         }
     }
 
@@ -861,6 +984,9 @@ impl ChatLinks {
                         self.out(from).send("hi", "");
                         self.connect(from);
                     }
+                    // Said anew: they are back on the server, and what we sent for a link still
+                    // being made may be lost.
+                    "" if age.is_some_and(|a| a >= HI_AGAIN) => self.settle(from),
                     _ => {}
                 }
             }
@@ -1913,6 +2039,110 @@ mod tests {
         assert!(c.links.lock().unwrap().is_empty(), "its link is gone");
         c.on_message(4, "hi", "");
         assert!(c.links.lock().unwrap().is_empty(), "and none is made");
+        c.stop();
+    }
+
+    /// Two members' links, each with the messages of the other but those `lost` takes.
+    fn pair(lost: impl Fn(PeerId, &str) -> bool + Send + Sync + 'static) -> [Arc<ChatLinks>; 2] {
+        gst::init().unwrap();
+        struct To(Arc<Mutex<std::sync::mpsc::Sender<(PeerId, String, String)>>>, PeerId);
+        impl Outbox for To {
+            fn send(&self, kind: &str, payload: &str) {
+                let _ = self.0.lock().unwrap().send((self.1, kind.into(), payload.into()));
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Arc::new(Mutex::new(tx));
+        let make = |me: PeerId| {
+            let (t, p) = (tx.clone(), tx.clone());
+            let puncher = Puncher::new(Arc::new(move |_, kind: &str, payload: &str| To(p.clone(), me).send(&format!("p/{kind}"), payload)));
+            ChatLinks::new(me, IceConfig { stun: None, ..Default::default() }, puncher, move |_| Arc::new(To(t.clone(), me)))
+        };
+        let both = [make(1), make(2)];
+        let to: Vec<Weak<ChatLinks>> = both.iter().map(Arc::downgrade).collect();
+        std::thread::spawn(move || {
+            while let Ok((from, kind, payload)) = rx.recv() {
+                if lost(from, &kind) {
+                    continue;
+                }
+                let Some(c) = to[if from == 1 { 1 } else { 0 }].upgrade() else { return };
+                match kind.split_once('/') {
+                    Some(("m", k)) => c.on_message(from, k, &payload),
+                    Some((_, k)) => c.puncher.on_message(from, k, &payload),
+                    None => {}
+                }
+            }
+        });
+        both
+    }
+
+    fn opens_within(both: &[Arc<ChatLinks>; 2], wait: Duration) -> bool {
+        let t = Instant::now();
+        loop {
+            if both.iter().all(|c| c.states().iter().any(|(_, s)| *s == LinkState::Open)) {
+                return true;
+            }
+            if t.elapsed() >= wait {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// A break of the server takes what is sent for a link being made. Whoever's break it was,
+    /// the link is up soon after it, not when its 20 s are over.
+    #[test]
+    fn a_link_being_made_in_a_break_is_made_anew() {
+        for (who, what) in [(0, "m/answer"), (0, "m/offer"), (1, "m/offer"), (1, "m/hi")] {
+            let broken = Arc::new(AtomicBool::new(true));
+            let b = broken.clone();
+            let both = pair(move |_, kind| b.load(Ordering::SeqCst) && kind == what);
+            both[1].hello(1);
+            std::thread::sleep(Duration::from_millis(900));
+            assert!(!opens_within(&both, Duration::ZERO), "{what} is lost");
+            broken.store(false, Ordering::SeqCst);
+            both[who].back(&[1, 2]);
+            assert!(opens_within(&both, Duration::from_secs(12)), "{what} lost in the break of {}", who + 1);
+            both.iter().for_each(|c| c.stop());
+        }
+    }
+
+    /// A break that takes nothing leaves the link alone, open or not yet.
+    #[test]
+    fn a_break_leaves_a_whole_link_alone() {
+        let both = pair(|_, _| false);
+        both[1].hello(1);
+        let link = || both[0].links.lock().unwrap().get(&2).map(|l| l.webrtc.clone());
+        let t = Instant::now();
+        while link().is_none() && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let first = link().expect("a link");
+        both.iter().for_each(|c| c.back(&[1, 2]));
+        assert!(opens_within(&both, Duration::from_secs(10)));
+        both.iter().for_each(|c| c.back(&[1, 2]));
+        std::thread::sleep(Duration::from_secs(5));
+        assert!(link() == Some(first) && opens_within(&both, Duration::ZERO), "the same link");
+        both.iter().for_each(|c| c.stop());
+    }
+
+    /// A member that knows us from before and whose version we do not know: 0.6.0-beta.1 is silent
+    /// to a version then, so "hi" goes with it, and at once after a break.
+    #[test]
+    fn one_silent_to_our_version_hears_hi() {
+        let sent: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let s = sent.clone();
+        let c = ChatLinks::new(1, IceConfig::default(), Puncher::new(Arc::new(|_, _, _| {})), move |_| Arc::new(Kept(s.clone())));
+        let take = || std::mem::take(&mut *sent.lock().unwrap());
+        let v = ("m/v".to_string(), crate::link::VERSION.to_string());
+        let hi = ("m/hi".to_string(), String::new());
+        c.hello(4);
+        assert_eq!(take(), [v.clone()], "its answer is waited for first");
+        c.back(&[1, 4]);
+        assert_eq!(take(), [v.clone(), hi.clone()]);
+        c.told.lock().unwrap().insert(4, Instant::now() - TELL_EVERY);
+        c.tell_unknown();
+        assert_eq!(take(), [v, hi]);
         c.stop();
     }
 

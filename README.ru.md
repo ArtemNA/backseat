@@ -488,8 +488,9 @@ cargo run --release -p server -- 0.0.0.0:7800
 ## Сборка из кода
 
 Нужны Rust (stable, MSVC), Visual Studio 2022 или её Build Tools с набором для C++,
-GStreamer 1.28.9 (официальный установщик MSVC x86_64 с
-<https://gstreamer.freedesktop.org/download/>, runtime и файлы для разработки) и NSIS 3.
+GStreamer 1.28.10 (официальный установщик MSVC x86_64 с
+<https://gstreamer.freedesktop.org/download/>, runtime и файлы для разработки), NSIS 3, а также
+[Strawberry Perl](https://strawberryperl.com) и [NASM](https://www.nasm.us) для OpenSSL.
 
 ```powershell
 $env:GSTREAMER_1_0_ROOT_MSVC_X86_64 = 'C:\path\to\gstreamer\1.0\msvc_x86_64\'
@@ -499,6 +500,7 @@ $env:GSTREAMER_1_0_ROOT_MSVC_X86_64 = 'C:\path\to\gstreamer\1.0\msvc_x86_64\'
 
 `bundle.ps1` копирует библиотеки и плагины GStreamer, которые использует приложение,
 среду Visual C++ и тексты лицензий, и останавливается, если какой-то импорт DLL не найден.
+В первый раз он ещё и собирает OpenSSL из кода (`tools\build-openssl.ps1`, около 10 минут).
 Сборку можно
 сделать со встроенным сервером, без поля сервера в приложении: передай
 `-Server wss://HOST/ws` в `tools\installer.ps1`.
