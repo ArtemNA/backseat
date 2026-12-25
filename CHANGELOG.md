@@ -24,6 +24,8 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **A direct connection through a home router no longer stands still now and then.** After the way between two routers was found, voice and chat could still wait about 20 seconds and then go another way, when some other program on the PC used the same port number. More likely with many programs running.
 
+**Coming back to a room, the connection comes back too.** Chat, voice and stream with a friend could stay away for 10 to 20 seconds when someone's connection to the server broke for a moment just as one of the two came back to the room, and with a friend on 0.6.0-beta.1 until one of the two joined again. It is now back within a few seconds, also with friends on 0.5.4 and 0.6.0-beta.1. (That a room taken off the list and added again had no connection at all was fixed in 0.6.0-beta.2.) Between some home routers it can still take up to half a minute.
+
 **Messages of a room no longer wait as the app starts.** When someone was met right after the start, the room's messages could stand for up to half a second while the app loaded what a connection needs. It now loads that beforehand.
 
 **A new license.** Backseat is now under the GNU AGPL v3 instead of MIT: it stays free and open, and whoever shares a changed version or runs one for others gives them its code too. Versions up to 0.6.0-beta.3 stay under MIT.
