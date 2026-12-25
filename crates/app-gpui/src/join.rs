@@ -874,15 +874,15 @@ pub fn test_direct(window: &mut Window, cx: &mut Context<Shell>) {
             } else {
                 text.clone()
             };
-            let _ = std::fs::write(file("invite.txt"), &send);
+            let _ = std::fs::write(file("invite.txt"), &send); // disk: a test's own
             report(format!("direct invite {} chars", send.len()));
-            let Some(answer) = until!(60000, |_, _| std::fs::read_to_string(file("answer.txt")).ok()) else { return };
+            let Some(answer) = until!(60000, |_, _| std::fs::read_to_string(file("answer.txt")).ok()) else { return }; // disk: a test's own
             let _ = this.update_in(cx, |s, window, cx| {
                 s.join.incoming.update(cx, |i, cx| i.set_value(answer.clone(), window, cx));
                 s.accept_answer(window, cx);
             });
         } else {
-            let Some(invite) = until!(60000, |_, _| std::fs::read_to_string(file("invite.txt")).ok()) else { return };
+            let Some(invite) = until!(60000, |_, _| std::fs::read_to_string(file("invite.txt")).ok()) else { return }; // disk: a test's own
             let _ = this.update_in(cx, |s, window, cx| {
                 s.join.incoming.update(cx, |i, cx| i.set_value(invite.clone(), window, cx));
                 s.make_answer(window, cx);
@@ -898,7 +898,7 @@ pub fn test_direct(window: &mut Window, cx: &mut Context<Shell>) {
             } else {
                 text.clone()
             };
-            let _ = std::fs::write(file("answer.txt"), &send);
+            let _ = std::fs::write(file("answer.txt"), &send); // disk: a test's own
             report(format!("direct answer {} chars", send.len()));
         }
         let _ = until!(30000, |s: &mut Shell, _| (s.snap.direct == Some("connected")).then_some(()));

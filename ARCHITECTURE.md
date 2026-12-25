@@ -53,7 +53,9 @@ the work in the background, and the answer comes back to the UI when it is ready
   our own window). From another thread it waits for the UI thread, which may want that lock.
 
 *Today:* slower calls already run in the background (`core::queue`, GPUI's background
-executor). In `app-gpui`, files are read and written in `disk`, called from the background only.
+executor). In `app-gpui`, files are read and written in `disk`, called from the background only;
+a test refuses them anywhere else. What goes to the disk says so (`chat::ui_thread::disk`), and
+on the window's thread that puts "ui: disk work on the window's thread" in the log.
 
 ### Drawing only draws
 

@@ -1774,6 +1774,7 @@ pub fn state_written() {
 /// disk before the rename: with the power gone in between, the new name had an empty file.
 fn state_write(path: &std::path::Path, map: &serde_json::Map<String, serde_json::Value>) -> std::io::Result<()> {
     use std::io::Write;
+    chat::ui_thread::disk("writing the settings");
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -1820,6 +1821,7 @@ static STATE_CACHE: Mutex<Option<StateCache>> = Mutex::new(None);
 /// does not read (another program holds it), or it is damaged and no copy could be put aside.
 fn state_read(path: &std::path::Path) -> (serde_json::Map<String, serde_json::Value>, bool) {
     use std::io::ErrorKind::NotFound;
+    chat::ui_thread::disk("reading the settings");
     let mut read = std::fs::read(path);
     // A few tries: an antivirus may hold it a moment at the start.
     for _ in 0..3 {
@@ -1861,6 +1863,7 @@ fn state_read(path: &std::path::Path) -> (serde_json::Map<String, serde_json::Va
 
 /// Opens the log folder in Explorer, for sending logs with a bug report.
 pub fn open_logs() -> Result<(), String> {
+    chat::ui_thread::disk("the log folder");
     let dir = media::logfile::dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::process::Command::new("explorer").arg(&dir).spawn().map_err(|e| e.to_string())?;
