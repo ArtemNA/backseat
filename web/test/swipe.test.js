@@ -8,7 +8,7 @@ function page(t, { back = true, selecting = false } = {}) {
   const root = new EventTarget(), shown = [];
   let pressed = 0;
   const own = { back };
-  backSwipe(root, { button: () => own.back ? { click: () => pressed++ } : null, show: (far, enough) => shown.push(far === null ? null : enough), now: () => Date.now(), selecting: () => selecting });
+  backSwipe(root, { button: () => own.back ? { click: () => pressed++ } : null, show: far => shown.push(far), end: press => { shown.push(press !== null); press?.(); }, now: () => Date.now(), selecting: () => selecting });
   const say = (type, points, on = '') => {
     const e = Object.assign(new Event(type, { cancelable: true }), { touches: points.map(([clientX, clientY]) => ({ clientX, clientY })) });
     Object.defineProperty(e, 'target', { value: { closest: what => what.split(', ').includes(on) ? {} : null } });
@@ -28,7 +28,7 @@ function page(t, { back = true, selecting = false } = {}) {
 test('from the left edge: as the button', t => {
   const { swipe, shown } = page(t);
   assert.equal(swipe([[5, 300], [40, 305], [100, 310]]), 1);
-  assert.deepEqual(shown, [false, true, null]);
+  assert.deepEqual(shown, [35, 95, true]);
   assert.equal(swipe([[5, 300], [40, 305], [50, 305]]), 1, 'let go too soon');
   assert.equal(swipe([[5, 300], [100, 305], [30, 305]]), 1, 'brought back');
   assert.equal(swipe([[5, 300], [25, 305], [45, 305]], { ms: 100 }), 2, 'a flick');
