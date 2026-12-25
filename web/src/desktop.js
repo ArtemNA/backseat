@@ -241,7 +241,8 @@ export function desktop(root, app, ui) {
   const addScreen = () => {
     const server = app.places[0]?.saved.server ?? null, first = !app.places.length;
     const name = h('input', { value: app.myName, required: true, maxlength: ui.nameMax, autocomplete: 'nickname', placeholder: own.nameHint });
-    const code = h('input', { autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', required: true });
+    const code = h('input', { autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', required: true, value: at().invite ?? '' });
+    const to = ui.invitedTo(code);
     const title = h('input', { maxlength: ui.titleMax, autocomplete: 'off', required: true });
     const field = (said, input) => h('label', { class: 'field-of' }, h('span', { class: 'caption' }, said), input);
     const steps = h('div', { class: 'steps' });
@@ -252,15 +253,17 @@ export function desktop(root, app, ui) {
     };
     const said = () => name.reportValidity();
     const enter = () => {
+      if (!said()) return;
       const read = readInvite(code.value);
       if (!read) return ui.toast(text.badCode);
       if (!read.server && !server) return ui.toast(text.noServer);
       ui.enter({ ...read, server: read.server ?? server }, name.value.trim());
     };
     const ends = go => h('div', { class: 'ends' }, h('button', { type: 'button', class: 'plain', onclick: start }, text.back), h('button', { class: 'main' }, go));
-    const start = () => steps.replaceChildren(way('chat', own.invited, own.invitedHow, () => said() && form(enter, field(text.code, code), ends(own.enter))),
+    const invited = () => form(enter, field(text.code, code), to, ends(own.enter));
+    const start = () => steps.replaceChildren(way('chat', own.invited, own.invitedHow, () => said() && invited()),
       ...server ? [way('plus', own.make, own.makeHow, () => said() && form(() => ui.make(server, title.value.trim(), name.value.trim()), field(text.roomName, title), ends(own.create)))] : []);
-    start();
+    if (at().invite) invited(); else start();
     const node = h('section', { class: 'join' }, h('div', { class: 'card-of' }, h('h1', {}, 'Backseat'), h('p', { class: 'about' }, own.about), field(text.name, name), steps,
       h('footer', {}, !first && h('button', { type: 'button', class: 'plain', onclick: ui.back }, text.cancel), h('span', { class: 'space' }), h('button', { type: 'button', class: 'plain', onclick: () => openSettings() }, icon('cog', 16), text.settings))));
     node.update = () => {};
