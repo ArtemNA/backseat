@@ -158,7 +158,9 @@ pub fn shown(path: &Path, cache: Option<Entity<Thumbs>>, size: Option<(f32, f32)
     };
     canvas(
         move |at, window, cx| {
-            if !window.content_mask().bounds.dilate(NEAR).intersects(&at) {
+            // (Of a box below the list the mask is an empty one at that box.)
+            let screen = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
+            if ![window.content_mask().bounds, screen].iter().all(|b| b.dilate(NEAR).intersects(&at)) {
                 return None;
             }
             let mut picture = picture.w(at.size.width).h(at.size.height).into_any_element();
