@@ -18,7 +18,8 @@ it is being changed anyway, not in one big rewrite.
 - **What another person's app sends is checked** before it is used: its size, its form, and who it
   is from. Limits live beside the types they protect (`MAX_...`).
 - **Nothing is downloaded unasked.** A file comes by itself only when the user has allowed its
-  author, the room or the server, and then only a picture of up to 5 MB.
+  author or the room, and then only a picture of up to 5 MB. A "no" to any of them, or to the
+  server, wins.
 - **No secrets in logs**: no passwords, tokens, keys or message texts. Logins in addresses are
   masked by `media::logfile::redact`.
 - **Nothing hides under a video.** A video is a window of its own above everything drawn in the
