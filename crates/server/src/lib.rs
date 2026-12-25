@@ -545,7 +545,9 @@ impl Server {
 
 /// The page behind an invite link (`/j/K7Q2-9XMB-4TQ1`). Messengers make https links
 /// clickable but not `backseat://` ones, so the link comes here and the page hands the
-/// code to the app. Self-contained: no scripts or styles from anywhere else.
+/// code to the app: on Windows by itself, on Android, a Mac and Linux to the web app by its
+/// button. No link opens the installed web app on an iPhone: there the invite is copied. On a
+/// computer a QR code of the same link is for the phone beside it. Self-contained: no scripts or styles from anywhere else.
 /// A room's invite (`/j/CODE`, optionally `?title=...`: the room's name, carried on to the
 /// app as a temporary room's is, for a room nobody is in yet to show its name).
 async fn invite_page(
@@ -569,19 +571,49 @@ async fn invite_page(
         Some(t) => format!("{clean}?title={}", percent_encode(t)),
         None => clean.clone(),
     };
-    let href = with_server(href, &headers);
-    page(&href, &clean, None, title.as_deref())
+    page(&headers, 'j', &href, &clean, None, title.as_deref())
+}
+
+/// The web app, for a phone, a Mac or Linux. What follows the `#` stays in the browser: its
+/// host does not see the invite.
+const WEB_APP: &str = "https://artemna.github.io/backseat/#join=";
+
+/// This server's address as the person who asks sees it: whether it is https, and the host. A
+/// proxy in front says the outside scheme (X-Forwarded-Proto) and host.
+fn own_address(headers: &axum::http::HeaderMap) -> Option<(bool, String)> {
+    let get = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).map(|v| v.split(',').next().unwrap_or(v).trim().to_string());
+    let host = get("x-forwarded-host").or_else(|| get("host")).filter(|h| !h.is_empty() && !h.contains(['/', ' ', '"', '<', '>']))?;
+    Some((get("x-forwarded-proto").as_deref() == Some("https"), host))
 }
 
 /// The app's link with this server's own address in it (`...?server=wss://host/ws`), so the
-/// room opens on this server whatever server the app has in its settings. From the request:
-/// a proxy in front says the outside scheme (X-Forwarded-Proto) and host.
-fn with_server(href: String, headers: &axum::http::HeaderMap) -> String {
-    let get = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).map(|v| v.split(',').next().unwrap_or(v).trim().to_string());
-    let Some(host) = get("x-forwarded-host").or_else(|| get("host")).filter(|h| !h.is_empty() && !h.contains(['/', ' ', '"', '<', '>'])) else { return href };
-    let ws = if get("x-forwarded-proto").as_deref() == Some("https") { "wss" } else { "ws" };
+/// room opens on this server whatever server the app has in its settings.
+fn with_server(href: &str, own: Option<&(bool, String)>) -> String {
+    let Some((https, host)) = own else { return href.into() };
+    let ws = if *https { "wss" } else { "ws" };
     let sep = if href.contains('?') { '&' } else { '?' };
     format!("{href}{sep}server={}", percent_encode(&format!("{ws}://{host}/ws")))
+}
+
+/// A QR code as an SVG picture; empty when `text` is too long for one.
+fn qr_svg(text: &str) -> String {
+    /// The light edge a reader needs, in dots.
+    const EDGE: usize = 4;
+    let Ok(code) = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::M) else { return String::new() };
+    let wide = code.width();
+    let mut dots = String::new();
+    for (y, row) in code.to_colors().chunks(wide).enumerate() {
+        let mut x = 0;
+        // A run of dark dots is one shape: no seams between them.
+        for run in row.chunk_by(|a, b| a == b) {
+            if run[0] == qrcode::Color::Dark {
+                dots += &format!("M{} {}h{n}v1h-{n}z", x + EDGE, y + EDGE, n = run.len());
+            }
+            x += run.len();
+        }
+    }
+    let side = wide + 2 * EDGE;
+    format!(r##"<svg viewBox="0 0 {side} {side}" shape-rendering="crispEdges" role="img" aria-label="QR"><path fill="#fff" d="M0 0h{side}v{side}H0z"/><path d="{dots}"/></svg>"##)
 }
 
 /// A temporary room's invite (`/t/CODE?title=...`): the same page with its end time, or a
@@ -602,8 +634,7 @@ async fn temp_invite_page(
         Some(t) => format!("{clean}?title={}", percent_encode(t)),
         None => clean.clone(),
     };
-    let href = with_server(href, &headers);
-    page(&href, &clean, Some(ends), title.as_deref())
+    page(&headers, 't', &href, &clean, Some(ends), title.as_deref())
 }
 
 /// Upper case letters and digits only, with the look-alike letters Crockford base32 reads
@@ -620,14 +651,20 @@ fn clean_code(code: &str) -> String {
         .collect()
 }
 
-fn page(href: &str, code: &str, ends: Option<u64>, title: Option<&str>) -> axum::response::Response {
+/// `kind`: 'j' or 't', as in the page's own address; `href`: the code, with its title if it has one.
+fn page(headers: &axum::http::HeaderMap, kind: char, href: &str, code: &str, ends: Option<u64>, title: Option<&str>) -> axum::response::Response {
     use axum::response::IntoResponse;
     let shown = code.as_bytes().chunks(4).map(|x| String::from_utf8_lossy(x).into_owned()).collect::<Vec<_>>().join("-");
     let ended = ends.is_some_and(|e| protocol::temp::now() >= e);
+    let own = own_address(headers);
+    // The web app is an https page, which may not ask a server without it: no way there then.
+    let link = own.as_ref().filter(|(https, _)| *https && !ended).map(|(_, host)| format!("https://{host}/{kind}/{shown}{}", href.strip_prefix(code).unwrap_or_default()));
     let html = INVITE_PAGE
+        .replace("{WEB}", &link.as_ref().map(|l| format!("{WEB_APP}{}", percent_encode(l))).unwrap_or_default())
+        .replace("{QR}", &link.as_deref().map(qr_svg).unwrap_or_default())
         .replace("{ENDS}", &ends.unwrap_or(0).to_string())
         .replace("{ENDED}", if ended { "1" } else { "0" })
-        .replace("{HREF}", href)
+        .replace("{HREF}", &with_server(href, own.as_ref()))
         .replace("{SHOWN}", &shown)
         // Last: a title is the one value that could hold a placeholder's text.
         .replace("{TITLE}", &html_escape(title.unwrap_or("Backseat")));
@@ -672,8 +709,11 @@ code{display:inline-block;margin-top:6px;padding:6px 10px;border-radius:6px;back
 .link{display:flex;gap:6px;margin-top:8px}
 .link input{flex:1;min-width:0;padding:8px 10px;border:0;border-radius:6px;background:#1e1f22;color:#f2f3f5;font:13px ui-monospace,Consolas,monospace}
 .link button{padding:8px 12px;border:0;border-radius:6px;background:#4e5058;color:#fff;font-weight:600;cursor:pointer}
+#qr svg{display:block;width:216px;max-width:100%;margin:18px auto 8px;border-radius:8px}
 small{display:block;margin-top:12px;color:#949ba4}
 p{margin:6px 0;color:#b5bac1}
+a{color:#8fa8ff}
+[hidden]{display:none!important}
 </style></head>
 <body><main>
 <h1 id="h">{TITLE}</h1>
@@ -682,21 +722,35 @@ p{margin:6px 0;color:#b5bac1}
 <a class="btn" id="open" href="backseat://join/{HREF}">Open in Backseat</a>
 <p id="manual">No app or nothing happens? In Backseat press “+”, choose “I have an invite” and paste this link:</p>
 <div class="link" id="linkrow"><input id="link" readonly><button id="copy" type="button">Copy</button></div>
+<p id="get" hidden><a id="getlink" href="{WEB}"></a></p>
+<div id="qr" hidden>{QR}<p id="qrnote"></p></div>
 <small id="codeline"><span id="codenote">The code alone works only if your app already uses this server:</span> <code id="code">{SHOWN}</code></small>
 </main>
 <script>
 var ENDS={ENDS},ENDED={ENDED};
-var L={en:["You are invited to a room.","Open in Backseat","No app or nothing happens? In Backseat press “+”, choose “I have an invite” and paste this link:","A temporary room, open until ","This temporary room has ended.","Copy","Copied","The code alone works only if your app already uses this server:"],
-uk:["Вас запрошують у кімнату.","Відкрити в Backseat","Немає застосунку або нічого не сталося? У Backseat натисніть «+», виберіть «Маю запрошення» і вставте це посилання:","Тимчасова кімната, відкрита до ","Ця тимчасова кімната завершилася.","Копіювати","Скопійовано","Сам код підійде, лише якщо ваш застосунок уже на цьому сервері:"],
-ru:["Вас приглашают в комнату.","Открыть в Backseat","Нет приложения или ничего не произошло? В Backseat нажмите «+», выберите «Есть приглашение» и вставьте эту ссылку:","Временная комната, открыта до ","Эта временная комната завершилась.","Копировать","Скопировано","Сам код подойдёт, только если ваше приложение уже на этом сервере:"]};
+var L={en:["You are invited to a room.","Open in Backseat","No app or nothing happens? In Backseat press “+”, choose “I have an invite” and paste this link:","A temporary room, open until ","This temporary room has ended.","Copy","Copied","The code alone works only if your app already uses this server:",
+"On a phone: in Backseat press “+”, “Scan a QR code”.","Open in the browser","Backseat did not open? Copy this link and paste it there: press “+”, then “Invite link or code”.","Copy this link, open Backseat from the Home Screen, press “+” and paste it into “Invite link or code”.","No Backseat on this device yet?","Backseat on Windows: press “+”, choose “I have an invite” and paste this link:"],
+uk:["Вас запрошують у кімнату.","Відкрити в Backseat","Немає застосунку або нічого не сталося? У Backseat натисніть «+», виберіть «Маю запрошення» і вставте це посилання:","Тимчасова кімната, відкрита до ","Ця тимчасова кімната завершилася.","Копіювати","Скопійовано","Сам код підійде, лише якщо ваш застосунок уже на цьому сервері:",
+"На телефоні: у Backseat натисніть «+», «Сканувати QR-код».","Відкрити в браузері","Backseat не відкрився? Скопіюйте це посилання і вставте там: «+», поле «Посилання або код запрошення».","Скопіюйте це посилання, відкрийте Backseat з початкового екрана, натисніть «+» і вставте його в поле «Посилання або код запрошення».","Ще немає Backseat на цьому пристрої?","Backseat на Windows: натисніть «+», виберіть «Маю запрошення» і вставте це посилання:"],
+ru:["Вас приглашают в комнату.","Открыть в Backseat","Нет приложения или ничего не произошло? В Backseat нажмите «+», выберите «Есть приглашение» и вставьте эту ссылку:","Временная комната, открыта до ","Эта временная комната завершилась.","Копировать","Скопировано","Сам код подойдёт, только если ваше приложение уже на этом сервере:",
+"На телефоне: в Backseat нажмите «+», «Сканировать QR-код».","Открыть в браузере","Backseat не открылся? Скопируйте эту ссылку и вставьте там: «+», поле «Ссылка или код приглашения».","Скопируйте эту ссылку, откройте Backseat с экрана «Домой», нажмите «+» и вставьте её в поле «Ссылка или код приглашения».","Ещё нет Backseat на этом устройстве?","Backseat на Windows: нажмите «+», выберите «Есть приглашение» и вставьте эту ссылку:"]};
 var lang=(navigator.language||"").slice(0,2),l=L[lang]||L.en,$=function(i){return document.getElementById(i)};
 $("lead").textContent=l[0];$("open").textContent=l[1];$("manual").textContent=l[2];$("copy").textContent=l[5];$("codenote").textContent=l[7];
 // The page's own address: it names this server, so an app set to another (or none) still finds the room.
 $("link").value=location.href;
 $("copy").onclick=function(){var t=$("link");t.select();var ok=function(){$("copy").textContent=l[6]};if(navigator.clipboard){navigator.clipboard.writeText(t.value).then(ok,function(){document.execCommand("copy");ok()})}else{document.execCommand("copy");ok()}};
 if(ENDS){$("until").textContent=l[3]+new Date(ENDS*1000).toLocaleString(navigator.language||undefined,{dateStyle:"medium",timeStyle:"short"});}
-if(ENDED){$("lead").textContent=l[4];["until","open","manual","linkrow","codeline"].forEach(function(i){$(i).style.display="none"});}
-else setTimeout(function(){location.href="backseat://join/{HREF}"},300);
+// An iPad says it is a Mac; a Mac has no touch screen.
+var ua=navigator.userAgent,web="{WEB}",win=/Windows/.test(ua),android=/Android/.test(ua),ios=/iPhone|iPad|iPod/.test(ua)||(/Macintosh/.test(ua)&&navigator.maxTouchPoints>1);
+$("qrnote").textContent=l[8];$("getlink").textContent=l[12];
+$("qr").hidden=!web||android||ios;
+if(!win){
+  $("open").href=web;$("open").hidden=!web||ios;$("open").textContent=android?l[1]:l[9];
+  $("manual").textContent=!web?l[2]:ios?l[11]:android?l[10]:l[13];
+  $("get").hidden=!web||!ios;
+}
+if(ENDED){$("lead").textContent=l[4];["until","open","manual","linkrow","codeline","qr","get"].forEach(function(i){$(i).hidden=true});}
+else if(win)setTimeout(function(){location.href="backseat://join/{HREF}"},300);
 </script>
 </body></html>
 "#;

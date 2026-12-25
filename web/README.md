@@ -25,7 +25,8 @@ What is here:
   not read, voice in one room, one watched stream, and giving way to the person's other device.
 - `src/voice.js`, `src/watch.js`: who is in voice, and watching a stream (another format when the one
   that comes does not show).
-- `src/invite.js`: invites, as the app reads and makes them.
+- `src/invite.js`: invites, as the app reads and makes them, and one the page is opened with (`#join=` and the
+  invite's link, from the button on the server's page); it waits up to an hour for a profile.
 - `src/room.js`: a place in a room on the signaling server, taken back after a break.
 - `src/links.js`: the one connection with each member, as `crates/media` makes it.
 - `src/loudness.js`: voice and the stream each as loud as set, on an iPhone too.
@@ -51,7 +52,7 @@ What is here:
   the next build whole, beside the one it runs, and takes it at the start or after a minute away;
   in voice, watching, sending a file or with text not sent it only says that there is one.
 - `src/profile.js`: the app's profile file, in and out.
-- `src/qr.js`: a QR code through the camera.
+- `src/qr.js`: a QR code through the camera: a PC's profile or a room's invite.
 - `check.html`: tries a phone's microphone behind a locked screen, its camera, a room and
   notifications (`check-sw.js`); gives a report to copy. Not a part of the app.
 - `sw.js`, `manifest.webmanifest`, `icons`: what a browser needs to install it.

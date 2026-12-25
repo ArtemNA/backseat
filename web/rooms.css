@@ -330,3 +330,8 @@ form label { display: flex; flex-direction: column; gap: 6px; font-size: 15px; }
   .watching .strip { grid-area: 3 / 1; }
   .watching .chat { grid-area: 1 / 2 / 4 / 3; border-left: 1px solid var(--line); }
 }
+
+/* The camera for an invite's QR code. */
+#app .scan { background: var(--side); }
+#app .scan > video { object-fit: cover; }
+#app .scan > p { margin: 0; padding: 16px 16px calc(24px + env(safe-area-inset-bottom)); text-align: center; }

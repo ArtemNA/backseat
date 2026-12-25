@@ -1,4 +1,7 @@
-// A room's code and its invite, as the app reads and makes them (crates/app-gpui/src/join.rs).
+// A room's code and its invite, as the app reads and makes them (crates/app-gpui/src/join.rs), and
+// an invite the page was opened with.
+
+import * as kept from './kept.js';
 
 const ABC = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 const LENGTH = 12;
@@ -25,7 +28,7 @@ export function readInvite(text) {
   const url = new URL(text.trim());
   const [said, title] = [url.searchParams.get('server'), url.searchParams.get('title')?.trim() || null];
   const own = /^https?:$/.test(url.protocol) ? `${url.protocol.replace('http', 'ws')}//${url.host}/ws` : null;
-  const server = said === null ? own : /^wss?:\/\//.test(said) ? said : null;
+  const server = said === null ? own : /^wss?:\/\//.test(said) && URL.canParse(said) ? said : null;
   return { room, server, title };
 }
 
@@ -35,4 +38,53 @@ export function inviteLink({ server, room, title }) {
   const code = room.match(/.{1,4}/g).join('-');
   const page = `${protocol.replace('ws', 'http')}//${host}`;
   return isTemporary(room) ? `${page}/t/${code}${title ? `?title=${encodeURIComponent(title)}` : ''}` : `${page}/j/${code}`;
+}
+
+/** What an invite's page opens us with (its `WEB_APP`, crates/server): the invite's link, after the `#`. */
+const JOIN = '#join=';
+/** An invite that waited longer (for a profile, or for the app to be installed) is forgotten. */
+const WAITS_MS = 60 * 60_000;
+/** So soon after the page has begun the browser only repeats what it was opened with, also after a reload. */
+const REPEATS_MS = 3000;
+
+/** The invite in the page's address, else null. */
+export function invited(address) {
+  const { hash } = new URL(address);
+  try {
+    const text = decodeURIComponent(hash.slice(JOIN.length));
+    return hash.startsWith(JOIN) && readInvite(text)?.server ? text : null;
+  } catch { return null; }
+}
+
+/** Keeps the invite `text` until the rooms are open. */
+export const keepInvite = (text, now = Date.now(), store = kept) => store.set({ invite: { text, at: now } });
+
+/** The invite that waits, once. */
+export async function takeInvite(now = Date.now(), store = kept) {
+  const waits = await store.get('invite');
+  if (waits) await store.set({ invite: null });
+  return waits && now - waits.at < WAITS_MS ? waits.text : null;
+}
+
+/**
+ * Keeps the invites this page is opened with: now, by its address, and later, when it is open already
+ * (the browser gives a link to the installed app that runs). `came()` is called after a later one.
+ */
+export async function takeInvites(came, win = globalThis, store = kept) {
+  const { location, history, launchQueue, performance } = win;
+  const keep = async address => {
+    const text = invited(address);
+    // Not in the address any more: a reload, or a copy of it, is no invite.
+    if (location.hash.startsWith(JOIN)) history.replaceState(history.state, '', location.pathname + location.search);
+    if (text) await keepInvite(text, Date.now(), store).catch(error => console.warn('invite:', error));
+    return text !== null;
+  };
+  win.addEventListener('hashchange', async () => { if (await keep(location.href)) came(); });
+  let first = true;
+  launchQueue?.setConsumer(async ({ targetURL }) => {
+    const repeats = first && performance.now() < REPEATS_MS;
+    first = false;
+    if (targetURL && !repeats && await keep(targetURL)) came();
+  });
+  await keep(location.href);
 }
