@@ -124,7 +124,6 @@ struct Inner {
     session: Option<Weak<Session>>,
     watches: Vec<WatchStats>,
     live: Option<LiveStats>,
-    live_since: Option<Instant>,
     /// Per watch: frames decoded and presented at the last sample.
     last: HashMap<u64, (u64, u64, Instant)>,
     /// Per watch: frames taken by the video loop, dropped with the queue full, dropped while
@@ -563,7 +562,6 @@ fn sample(inner: &Mutex<Inner>) {
             i.upload_max = 0.0;
             i.minute = Some(now);
         }
-        let since = *i.live_since.get_or_insert(now);
         drop(i);
         if std::env::var_os("STREAMER_APP_DEBUG_STATS").is_some() {
             eprintln!(
@@ -581,12 +579,11 @@ fn sample(inner: &Mutex<Inner>) {
             viewers,
             layers,
             upload_mbit,
-            since_secs: now.duration_since(since).as_secs(),
+            since_secs: s.live_since(s.id).map_or(0, crate::secs_since),
         }
     });
     let mut i = inner.lock().unwrap();
     if live.is_none() {
-        i.live_since = None;
         i.minute = None;
         i.rtt.clear();
         i.upload_max = 0.0;
