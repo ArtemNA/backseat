@@ -130,8 +130,8 @@ export class Links extends EventTarget {
   /** What may go to and from `peer`, {chat, voice, stream, max_file}; null: anything, it is not on the relay. */
   limits(peer) { return this.#links.get(peer)?.relayed ? this.#relay.limits : null; }
 
-  /** What our stream to `peer` may be (`Relay.outward`); null: anything, they are not on the relay. */
-  outward(peer) { return this.#links.get(peer)?.relayed ? this.#relay.outward : null; }
+  /** What our stream to `peer` may be (`Relay.outward`); null: anything, it does not go over the relay (as it still does while the pair moves). */
+  outward(peer) { return this.moving(peer) || this.#links.get(peer)?.relayed ? this.#relay.outward : null; }
 
   /** The rules of a small stream from `peer` (`Relay.small`); null: it is not on the relay, or there are none. */
   small(peer) { return this.#links.get(peer)?.relayed ? this.#relay.small : null; }

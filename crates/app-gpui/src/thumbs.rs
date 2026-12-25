@@ -9,6 +9,7 @@
 //! drawn again only when the next picture of it is due, and only while it is drawn at all.
 
 use crate::background::caught;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashMap;
 use std::future::Future;
@@ -152,6 +153,41 @@ impl Thumbs {
             forget(e, cx);
         }
     }
+}
+
+/// How far off the screen a picture is read already.
+const NEAR: Pixels = px(200.);
+
+/// A picture of the chat in its box `size`, asked for only once it is drawn on the screen or
+/// `NEAR` it. The list measures every row, again with each message and at every step of a file's
+/// way, and GPUI's `img` reads its picture as it is measured: past `KEEP_BYTES` all those let go
+/// were read and let go again each time.
+/// STREAMER_DEBUG_PICTURES_ALL: read when measured, the old way (the spoiled variant).
+pub fn shown(path: &Path, cache: Option<Entity<Thumbs>>, size: Option<(f32, f32)>) -> AnyElement {
+    let picture = img(path.to_path_buf()).when_some(cache, |i, c| i.image_cache(&c)).object_fit(ObjectFit::Contain);
+    let Some((w, h)) = size.filter(|_| std::env::var_os("STREAMER_DEBUG_PICTURES_ALL").is_none()) else {
+        return picture.max_w(px(BOX.0)).max_h(px(BOX.1)).when_some(size, |i, (w, h)| i.w(px(w)).h(px(h))).into_any_element();
+    };
+    canvas(
+        move |at, window, cx| {
+            // (Of a box below the list the mask is an empty one at that box.)
+            let screen = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
+            if ![window.content_mask().bounds, screen].iter().all(|b| b.dilate(NEAR).intersects(&at)) {
+                return None;
+            }
+            let mut picture = picture.w(at.size.width).h(at.size.height).into_any_element();
+            picture.prepaint_as_root(at.origin, at.size.into(), window, cx);
+            Some(picture)
+        },
+        |_, picture, window, cx| {
+            if let Some(mut picture) = picture {
+                picture.paint(window, cx);
+            }
+        },
+    )
+    .w(px(w))
+    .h(px(h))
+    .into_any_element()
 }
 
 impl ImageCache for Thumbs {

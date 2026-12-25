@@ -46,6 +46,9 @@ test('each viewer gets what they asked for, and another when they ask again', t 
   assert.ok(room.said.some(([to, kind, said]) => to === 2 && kind === 's/via' && said === '2'), '0.5.4 waits for it');
   says(2, 'v/quality', '1080p60 4000');
   assert.deepEqual([gets.get(2).height, gets.get(2).kbit, gets.get(3).kbit], [1080, 4000, 8000], 'only theirs changes');
+  says(2, 'v/quality', '2160p120 50000');
+  assert.deepEqual([gets.get(2).height, gets.get(2).kbit], [1080, 8000], 'the most there is');
+  says(2, 'v/quality', '1080p60 4000');
   says(2, 'v/quality', 'nonsense');
   assert.equal(gets.get(2).kbit, 4000);
   stream.setQuality({ height: 720, fps: 30, kbit: 2000 });
@@ -57,18 +60,54 @@ test('each viewer gets what they asked for, and another when they ask again', t 
 });
 
 test('three on direct links; the next one waits for a place and is told so', t => {
-  const { stream, ask, gets, states, told, emit } = setup(t);
+  const { stream, ask, gets, states, told, says, emit } = setup(t);
   stream.start({ video: 'camera' }, MOST);
   for (const id of [2, 3, 4, 5]) ask(id);
   assert.deepEqual(states(), { 2: 'live', 3: 'live', 4: 'live', 5: 'many' });
   assert.equal(gets.has(5), false);
   assert.deepEqual(told(5), ['many']);
+  says(5, 'v/quality', '720p30 2000');
+  assert.deepEqual([states()[5], told(5)], ['many', ['many', 'many']], 'who asks may have missed it');
   emit('left', 3);
-  assert.deepEqual([gets.has(5), told(5)], [true, ['many', 'live']]);
+  assert.deepEqual([gets.has(5), told(5)], [true, ['many', 'many', 'live']]);
+});
+
+test('who watches keeps their place when another one\u2019s link breaks', t => {
+  const { stream, ask, states, down, relay, link } = setup(t);
+  stream.start({ video: 'camera' }, MOST);
+  for (const id of [2, 3, 4, 5]) ask(id);
+  down.add(2);
+  link('closed', { peer: 2 });
+  assert.deepEqual(states(), { 2: null, 3: 'live', 4: 'live', 5: 'live' });
+  down.delete(2);
+  link('open', { peer: 2 });
+  assert.deepEqual(states(), { 2: 'many', 3: 'live', 4: 'live', 5: 'live' }, 'the one who came meanwhile stays');
+  relay.set(5, {});
+  link('path', { peer: 5 });
+  assert.deepEqual(states(), { 2: 'live', 3: 'live', 4: 'live', 5: 'live' });
+  relay.set(2, {});
+  link('path', { peer: 2 });
+  assert.deepEqual(states(), { 2: 'many', 3: 'live', 4: 'live', 5: 'live' }, 'the relay has its viewer');
+});
+
+test('those who watch are told again once the server is back', t => {
+  const { stream, ask, emit, room, told } = setup(t);
+  stream.start({ video: 'camera' }, MOST);
+  ask(2);
+  stream.pause('card');
+  assert.deepEqual(told(2), ['live', 'paused']);
+  // The page was asleep: this word is lost.
+  const signal = room.signal;
+  room.signal = () => false;
+  stream.pause(null);
+  room.signal = signal;
+  assert.deepEqual(told(2), ['live', 'paused']);
+  emit('welcome', { resumed: true });
+  assert.deepEqual(told(2), ['live', 'paused', 'live']);
 });
 
 test('over the relay one viewer, small, and nobody once it takes no streams', t => {
-  const { stream, relay, ask, gets, states, link, told } = setup(t);
+  const { stream, relay, ask, gets, states, link, told, emit } = setup(t);
   for (const id of [2, 3]) relay.set(id, { kbit: 4000 });
   stream.start({ video: 'camera' }, MOST);
   for (const id of [2, 3, 4, 5, 6]) ask(id, '1080p60 8000');
@@ -83,7 +122,9 @@ test('over the relay one viewer, small, and nobody once it takes no streams', t 
   assert.deepEqual([gets.has(2), states()[2], told(2).at(-1), gets.has(4)], [false, 'relay', 'relay', true]);
   relay.delete(2);
   link('path', { peer: 2 });
-  assert.equal(states()[2], 'live', 'a direct way was found, and it is among the first three');
+  assert.equal(states()[2], 'many', 'a direct way was found, but three watch already');
+  emit('left', 6);
+  assert.deepEqual(states(), { 2: 'live', 3: 'relay', 4: 'live', 5: 'live' });
 });
 
 test('nothing goes to who is not proven, nor over a link that is not open', t => {
@@ -162,8 +203,11 @@ test('the viewers\u2019 clocks, how long it goes on, and the server after a brea
   emit('peer', { id: 9, streaming: false });
   assert.deepEqual(live(9), ['90'], 'once to who comes');
   room.sent.length = 0;
+  const order = [], { send, signal } = room;
+  Object.assign(room, { send(m) { order.push(m.type); send.call(room, m); }, signal(...all) { if (all[1] === 'e/live') order.push(all[1]); signal.apply(room, all); } });
   emit('welcome', { resumed: false });
   assert.deepEqual(room.sent, [{ type: 'set_streaming', streaming: true }]);
+  assert.equal(order.at(-1), 'e/live', 'for how long, once they know that it streams');
   stream.stop();
   emit('welcome', { resumed: true });
   assert.equal(room.sent.length, 2, 'nothing once it is over');

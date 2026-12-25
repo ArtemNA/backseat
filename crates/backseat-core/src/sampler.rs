@@ -313,8 +313,8 @@ fn window_status(name: &str) -> String {
 /// Why the streamer sends no picture now.
 fn held_text(held: Held) -> &'static str {
     match (held, UI_LANG.lock().unwrap().as_str()) {
-        (Held::Many, "uk") => "У цього стріму вже найбільше глядачів, скільки можна. Ви побачите його, коли хтось вийде.",
-        (Held::Many, "ru") => "У этого стрима уже столько зрителей, сколько можно. Вы увидите его, когда кто-то выйдет.",
+        (Held::Many, "uk") => "У цього стріму вже найбільше глядачів, скільки можна. Побачиш його, коли хтось вийде.",
+        (Held::Many, "ru") => "У этого стрима уже столько зрителей, сколько можно. Увидишь его, когда кто-то выйдет.",
         (Held::Many, _) => "This stream has as many viewers as it can. You will see it when someone leaves.",
         (Held::Relay, "uk") => "Ви з'єднані через сервер, а він зараз стрімів не пропускає.",
         (Held::Relay, "ru") => "Вы соединены через сервер, а он сейчас стримов не пропускает.",

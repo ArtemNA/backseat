@@ -1822,10 +1822,14 @@ fn state_read(path: &std::path::Path) -> (serde_json::Map<String, serde_json::Va
         Ok(_) => "not an object".to_string(),
         Err(e) => e.to_string(),
     };
-    let aside = path.with_extension("json.damaged");
+    // An earlier copy may be the one with the rooms: another file goes beside it, the same is kept once.
+    let aside = (1..)
+        .map(|n| path.with_extension(if n == 1 { "json.damaged".into() } else { format!("json.damaged{n}") }))
+        .find(|p| !p.exists() || std::fs::read(p).is_ok_and(|b| b == bytes))
+        .expect("endless");
     match std::fs::copy(path, &aside) {
         Ok(_) => {
-            eprintln!("state: the file is damaged ({why}); a copy is kept as state.json.damaged, starting empty");
+            eprintln!("state: the file is damaged ({why}); a copy is kept as {}, starting empty", aside.file_name().unwrap_or_default().to_string_lossy());
             (Default::default(), false)
         }
         Err(e) => {
@@ -3853,6 +3857,24 @@ mod state_tests {
             assert_eq!(std::fs::read(place.0.join("state.json.damaged")).unwrap(), bad);
             assert_eq!(std::fs::read_to_string(place.file()).unwrap(), r#"{"new":true}"#);
         }
+    }
+
+    #[test]
+    fn a_second_damage_does_not_take_the_first_copy() {
+        let place = Place::new("damaged-twice");
+        for bad in [&ROOMS[..30], ""] {
+            std::fs::write(place.file(), bad).unwrap();
+            // Two starts, the first of which wrote nothing.
+            for _ in 0..2 {
+                *super::STATE_CACHE.lock().unwrap() = None;
+                super::state_load();
+            }
+            set("new");
+        }
+        let kept = |name| std::fs::read_to_string(place.0.join(name)).ok();
+        assert_eq!(kept("state.json.damaged").as_deref(), Some(&ROOMS[..30]));
+        assert_eq!(kept("state.json.damaged2").as_deref(), Some(""));
+        assert_eq!(kept("state.json.damaged3"), None);
     }
 
     #[test]

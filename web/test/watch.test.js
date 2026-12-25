@@ -159,3 +159,29 @@ test('a streamer who says there is nothing for now is not asked again and again'
   for (let i = 0; i < 2; i++) await tick();
   assert.deepEqual(sent, ask.slice(1), 'now it should come');
 });
+
+test('what a page that streams said before a break is not believed after it', t => {
+  const { room, links, watch, sent } = setup(t);
+  room.dispatchEvent(new CustomEvent('signal', { detail: { from: 7, kind: 's/state', payload: 'paused' } }));
+  assert.equal(watch.told, 'paused');
+  sent.length = 0;
+  room.dispatchEvent(new CustomEvent('welcome', { detail: { resumed: true } }));
+  assert.equal(watch.told, null);
+  assert.deepEqual(sent.at(-1).slice(0, 2), [7, 'v/quality'], 'it is asked to say it again');
+  // Still a page, before it has: the place is not given up.
+  sent.length = 0;
+  links.quality = null;
+  watch.fit();
+  assert.deepEqual(sent, [[7, 'v/quality', '2160p120 50000']]);
+});
+
+test('the streamer\u2019s own quality is asked of a page without giving up the place', t => {
+  const { room, links, watch, sent } = setup(t);
+  room.dispatchEvent(new CustomEvent('signal', { detail: { from: 7, kind: 's/state', payload: 'live' } }));
+  sent.length = 0;
+  links.quality = null;
+  watch.fit();
+  assert.deepEqual(sent, [[7, 'v/quality', '2160p120 50000']]);
+  watch.fit();
+  assert.equal(sent.length, 1);
+});

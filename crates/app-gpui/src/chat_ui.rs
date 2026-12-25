@@ -1503,7 +1503,7 @@ impl Shell {
                         // was 320x240 whatever the shape, a wide picture letterboxed in it, and
                         // the corner overlay hung over the empty band above it (2026-12-04).
                         .when_some(self.picture_box(&p), |d, (w, h)| d.w(px(w)).h(px(h)))
-                        .child(img(p.clone()).when_some(self.chat.img_cache.as_ref(), |i, (_, c)| i.image_cache(c)).max_w(px(320.)).max_h(px(240.)).when_some(self.picture_box(&p), |i, (w, h)| i.w(px(w)).h(px(h))).object_fit(ObjectFit::Contain))
+                        .child(crate::thumbs::shown(&p, self.chat.img_cache.as_ref().map(|(_, c)| c.clone()), self.picture_box(&p)))
                         .children(overlay)
                         .on_click(cx.listener(move |s, _, _, cx| {
                             // Bigger, over the window.

@@ -549,6 +549,8 @@ export class Backseat extends EventTarget {
     if (!place) return;
     this.speaking = null;
     place.voice.leave();
+    // Muted, or heard only while a button is held: it does not come on in our stream by itself.
+    if (this.#picked === undefined && (!this.mic || this.#hold)) this.#heard = false;
     // Our stream goes on with it.
     if (!this.live || !this.#heard || this.#picked !== undefined) this.#take(null);
     this.#state();

@@ -55,7 +55,15 @@ export class Stream extends EventTarget {
     room.addEventListener('left', e => this.#gone(e.detail));
     room.addEventListener('signal', ({ detail: { from, kind, payload } }) => { if (kind.startsWith('v/')) this.#take(from, kind.slice(2), payload); });
     // In again, maybe as someone new: the server knows nothing of a stream then.
-    room.addEventListener('welcome', () => { if (this.on) room.send({ type: 'set_streaming', streaming: true }); });
+    room.addEventListener('welcome', () => {
+      if (!this.on) return;
+      room.send({ type: 'set_streaming', streaming: true });
+      // Said before that word, it was not taken from someone who does not stream.
+      this.#times.streams(this.#times.stream);
+      // What was told while it was away may be lost.
+      for (const viewer of this.#viewers.values()) viewer.said = null;
+      this.relet();
+    });
     links.addEventListener('text', ({ detail: { peer, text } }) => {
       if (this.on && typeof text === 'string' && text.startsWith(PING) && this.#viewers.has(peer)) links.sendText(peer, `${PONG}${text.slice(PING.length)} ${this.#running()}`);
     });
@@ -115,8 +123,11 @@ export class Stream extends EventTarget {
   relet() {
     if (!this.on) return;
     let direct = 0, relayed = 0;
-    for (const [id, viewer] of this.#viewers) {
-      const limits = this.#links.outward(id), most = limits ? this.#overRelay(limits) : this.#most;
+    const all = [...this.#viewers].map(([id, viewer]) => ({ id, viewer, limits: this.#links.outward(id) }));
+    // Who gets it already first: another one's link breaking or moving takes nobody's place.
+    const stays = ({ viewer, limits }) => viewer.state === 'live' && viewer.relayed === (limits !== null);
+    for (const { id, viewer, limits } of [...all.filter(stays), ...all.filter(one => !stays(one))]) {
+      const most = limits ? this.#overRelay(limits) : this.#most;
       let state = null;
       if (this.#lets(id) && this.#links.up(id)) state = limits && !limits.stream ? 'relay' : (limits ? relayed++ < MOST_RELAYED : direct++ < MOST_DIRECT) ? 'live' : 'many';
       const gets = state === 'live' ? {
@@ -124,10 +135,10 @@ export class Stream extends EventTarget {
         ...clampTo(parseQuality(viewer.asked, most), most), held: Boolean(viewer.held),
       } : null;
       if (!same(gets, viewer.gets)) this.#links.send(id, gets);
-      // Told to a page, which shows it; an app takes no notice.
+      // Told to a page, which shows it; the app shows why nothing comes.
       const says = state === 'live' && this.#card ? 'paused' : state;
       if (says && says !== viewer.said) this.#room.signal(id, 's/state', says);
-      Object.assign(viewer, { gets, state, said: says });
+      Object.assign(viewer, { gets, state, relayed: limits !== null, said: says });
     }
     this.#changed();
   }
@@ -144,6 +155,8 @@ export class Stream extends EventTarget {
     else if (kind === 'quality') {
       if (!parseQuality(payload, this.#most)) return;
       viewer.asked = payload;
+      // Asked by one who was away too, who may have missed what was said.
+      viewer.said = null;
       this.relet();
     } else if (kind === 'catchup' && Number(payload) > 0) {
       clearTimeout(viewer.held);
