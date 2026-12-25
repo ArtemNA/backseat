@@ -192,7 +192,7 @@ function takeFile() {
 
 async function showCamera() {
   if (update) update.busy = () => 'signing in';
-  const stop = new AbortController();
+  const stop = new AbortController(), linked = new AbortController();
   const [video, says] = [document.createElement('video'), quiet(text.signInHow)];
   show(video, says, button(text.cancel, () => stop.abort()));
   // Nothing else on the page: "cancel" is in sight.
@@ -204,13 +204,16 @@ async function showCamera() {
   try {
     const engine = await loadEngine();
     const take = read => readCode(read) !== null || void (says.textContent = text.notOurs);
-    const read = await scan(video, engine, { signal: stop.signal, take });
+    const read = await scan(video, engine, { signal: stop.signal, hold: linked.signal, take });
     page.classList.remove('camera');
     if (read === null) return await kept.get('profile') ? location.reload() : showApp();
     why = 'broken';
-    says.textContent = '\u2026';
+    says.textContent = text.reaching;
     show(says);
-    const progress = part => { says.textContent = part === null ? text.say : text.taking(Math.floor(part * 100)); };
+    const progress = part => {
+      linked.abort();
+      says.textContent = part === null ? text.say : text.taking(Math.floor(part * 100));
+    };
     // The PC may answer only while this page runs.
     const awake = await navigator.wakeLock?.request('screen').catch(() => null);
     try {
@@ -225,6 +228,8 @@ async function showCamera() {
     console.warn('sign in:', error);
     page.classList.remove('camera');
     showApp(text.failed[error.message] ?? text.failed[why]);
+  } finally {
+    linked.abort();
   }
 }
 

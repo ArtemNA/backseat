@@ -464,6 +464,10 @@ An older one still lets a phone into rooms with a profile file. What the newer o
   of their own (`handover-...`, `devices-...`): the newer server lets in who already has the code
   of a room that opens there, and the phone that comes to them; an older one refuses. A stranger
   opens nothing by it. On a server that opens any room, these work on an older one too.
+- **"Add a phone" over the relay.** The phone looks for a direct way to the PC and for one over the
+  server's [relay](#a-relay-for-people-who-cannot-connect-directly-optional) at once, and the profile
+  (sealed with the code's key) goes over the one that works. The relay is there if the PC has a room
+  that may use it. The logins for that end after 10 minutes. The devices' room never uses the relay.
 
 The page needs a server with HTTPS (`wss://`).
 

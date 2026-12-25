@@ -30,9 +30,10 @@ export const STRINGS = {
     signInHow: 'On your PC open Backseat: Settings, Profile, \u201cAdd a phone\u201d. Then point the camera at the code.',
     cancel: 'Cancel',
     notOurs: 'This is another code. The right one is in Backseat on your PC: Settings, Profile, \u201cAdd a phone\u201d.',
+    reaching: 'Connecting to your PC\u2026',
     say: 'Now say yes on your PC.',
     taking: part => `Taking your profile: ${part}%`,
-    failed: { kept: 'The phone keeps nothing for this page. Leave private browsing and try again.', damaged: 'What this phone keeps does not open. Sign in again.', camera: 'No camera, or it is not allowed. Allow it in the phone\u2019s settings and try again.', 'no-server': 'The server does not answer. Check the internet and try again.', refused: 'The PC did not give the profile, or the code is too old. Make a new code.', file: 'This is not a Backseat profile file, or it is damaged.', broken: 'The connection broke. Make a new code and try again.' },
+    failed: { kept: 'The phone keeps nothing for this page. Leave private browsing and try again.', damaged: 'What this phone keeps does not open. Sign in again.', camera: 'No camera, or it is not allowed. Allow it in the phone\u2019s settings and try again.', 'no-server': 'The server does not answer. Check the internet and try again.', 'no-link': 'The phone could not reach the PC. Connect both to the same Wi-Fi (not a guest one), turn off any VPN, and make a new code.', refused: 'The PC did not give the profile, or the code is too old. Make a new code.', file: 'This is not a Backseat profile file, or it is damaged.', broken: 'The connection broke. Make a new code and try again.' },
     ui: {
       guard: { title: 'Your profile is only on this phone', why: 'If you remove the app, your key and chats are gone.', safari: '', save: 'Save the file', later: 'Later' },
       rooms: 'Rooms', privates: 'Private', search: 'Search', add: 'Add a room', settings: 'Settings', back: 'Back', close: 'Close', cancel: 'Cancel',
@@ -73,7 +74,7 @@ export const STRINGS = {
     computer: {
       createHow: 'If you are new to Backseat', fromFileHow: 'The one you saved on your PC or in another browser', signInWhere: 'Backseat on your PC shows it: Settings, Profile, \u201cAdd a phone\u201d',
       signInHow: 'On your PC open Backseat: Settings, Profile, \u201cAdd a phone\u201d. Then show the code to this computer\u2019s camera.',
-      failed: { damaged: 'What this browser keeps does not open. Bring your profile again.', camera: 'No camera, or it is not allowed. Allow it in the browser and try again, or use a profile file.', kept: 'The browser does not let Backseat keep a profile. A private window does not; open a usual one.' },
+      failed: { damaged: 'What this browser keeps does not open. Bring your profile again.', camera: 'No camera, or it is not allowed. Allow it in the browser and try again, or use a profile file.', kept: 'The browser does not let Backseat keep a profile. A private window does not; open a usual one.', 'no-link': 'This browser could not reach the PC. Connect both to the same network, turn off any VPN, and make a new code.' },
       ui: {
         noMic: 'No microphone, or it is not allowed. Allow it in the browser\u2019s settings for this page.', awake: 'The screen stays on while you are in voice.', volumeHint: 'The computer\u2019s volume changes everything at once.',
         noPlay: 'This browser cannot play it. Save it instead.', fileFailed: { space: 'not enough room in this browser' }, kept: 'Files in this browser',
@@ -122,9 +123,10 @@ export const STRINGS = {
     signInHow: 'На ПК у Backseat відкрий «Налаштування», «Профіль», «Додати телефон». Потім наведи камеру на код.',
     cancel: 'Скасувати',
     notOurs: 'Це інший код. Потрібний у Backseat на ПК: «Налаштування», «Профіль», «Додати телефон».',
+    reaching: 'З\u2019єднуємось із ПК\u2026',
     say: 'Тепер підтвердь на ПК.',
     taking: part => `Отримуємо профіль: ${part}%`,
-    failed: { kept: 'Телефон не дає сторінці зберегти профіль. Вийди з приватного режиму й спробуй ще раз.', damaged: 'Те, що зберігає цей телефон, не відкривається. Увійди ще раз.', camera: 'Камери немає або її не дозволено. Дозволь її в налаштуваннях телефона й спробуй ще раз.', 'no-server': 'Сервер не відповідає. Перевір інтернет і спробуй ще раз.', refused: 'ПК не передав профіль, або код застарів. Зроби новий код.', file: 'Це не файл профілю Backseat, або він пошкоджений.', broken: 'З\u2019єднання обірвалось. Зроби новий код і спробуй ще раз.' },
+    failed: { kept: 'Телефон не дає сторінці зберегти профіль. Вийди з приватного режиму й спробуй ще раз.', damaged: 'Те, що зберігає цей телефон, не відкривається. Увійди ще раз.', camera: 'Камери немає або її не дозволено. Дозволь її в налаштуваннях телефона й спробуй ще раз.', 'no-server': 'Сервер не відповідає. Перевір інтернет і спробуй ще раз.', 'no-link': 'Телефон не зміг з\u2019єднатися з ПК. Підключи обидва до одного Wi-Fi (не гостьового), вимкни VPN і зроби новий код.', refused: 'ПК не передав профіль, або код застарів. Зроби новий код.', file: 'Це не файл профілю Backseat, або він пошкоджений.', broken: 'З\u2019єднання обірвалось. Зроби новий код і спробуй ще раз.' },
     ui: {
       guard: { title: 'Твій профіль є лише на цьому телефоні', why: 'Якщо видалити застосунок, ключ і чати зникнуть.', safari: '', save: 'Зберегти файл', later: 'Пізніше' },
       rooms: 'Кімнати', privates: 'Особисті', search: 'Пошук', add: 'Додати кімнату', settings: 'Налаштування', back: 'Назад', close: 'Закрити', cancel: 'Скасувати',
@@ -164,7 +166,7 @@ export const STRINGS = {
     computer: {
       createHow: 'Якщо ти в Backseat уперше', fromFileHow: 'Той, що збережено на ПК чи в іншому браузері', signInWhere: 'Його покаже Backseat на ПК: «Налаштування», «Профіль», «Додати телефон»',
       signInHow: 'На ПК у Backseat відкрий «Налаштування», «Профіль», «Додати телефон». Потім покажи код камері цього комп\u2019ютера.',
-      failed: { damaged: 'Те, що зберігає цей браузер, не відкривається. Перенеси профіль ще раз.', camera: 'Камери немає або її не дозволено. Дозволь її в браузері й спробуй ще раз або візьми файл профілю.', kept: 'Браузер не дає Backseat зберегти профіль. Так буває в приватному вікні: відкрий звичайне.' },
+      failed: { damaged: 'Те, що зберігає цей браузер, не відкривається. Перенеси профіль ще раз.', camera: 'Камери немає або її не дозволено. Дозволь її в браузері й спробуй ще раз або візьми файл профілю.', kept: 'Браузер не дає Backseat зберегти профіль. Так буває в приватному вікні: відкрий звичайне.', 'no-link': 'Браузер не зміг з\u2019єднатися з ПК. Підключи обидва до однієї мережі, вимкни VPN і зроби новий код.' },
       ui: {
         noMic: 'Мікрофона немає або його не дозволено. Дозволь його для цієї сторінки в налаштуваннях браузера.', awake: 'Екран не гасне, поки ти в голосі.', volumeHint: 'Гучність комп\u2019ютера змінює все разом.',
         noPlay: 'Цей браузер не може його показати. Збережи його.', fileFailed: { space: 'у браузері бракує місця' }, kept: 'Файли в цьому браузері',
@@ -213,9 +215,10 @@ export const STRINGS = {
     signInHow: 'На ПК в Backseat открой «Настройки», «Профиль», «Добавить телефон». Потом наведи камеру на код.',
     cancel: 'Отмена',
     notOurs: 'Это другой код. Нужный в Backseat на ПК: «Настройки», «Профиль», «Добавить телефон».',
+    reaching: 'Соединяемся с ПК\u2026',
     say: 'Теперь подтверди на ПК.',
     taking: part => `Получаем профиль: ${part}%`,
-    failed: { kept: 'Телефон не даёт странице сохранить профиль. Выйди из приватного режима и попробуй ещё раз.', damaged: 'То, что хранит этот телефон, не открывается. Войди ещё раз.', camera: 'Камеры нет, или она не разрешена. Разреши её в настройках телефона и попробуй ещё раз.', 'no-server': 'Сервер не отвечает. Проверь интернет и попробуй ещё раз.', refused: 'ПК не передал профиль, или код устарел. Сделай новый код.', file: 'Это не файл профиля Backseat, или он повреждён.', broken: 'Соединение оборвалось. Сделай новый код и попробуй ещё раз.' },
+    failed: { kept: 'Телефон не даёт странице сохранить профиль. Выйди из приватного режима и попробуй ещё раз.', damaged: 'То, что хранит этот телефон, не открывается. Войди ещё раз.', camera: 'Камеры нет, или она не разрешена. Разреши её в настройках телефона и попробуй ещё раз.', 'no-server': 'Сервер не отвечает. Проверь интернет и попробуй ещё раз.', 'no-link': 'Телефон не смог соединиться с ПК. Подключи оба к одному Wi-Fi (не гостевому), выключи VPN и сделай новый код.', refused: 'ПК не передал профиль, или код устарел. Сделай новый код.', file: 'Это не файл профиля Backseat, или он повреждён.', broken: 'Соединение оборвалось. Сделай новый код и попробуй ещё раз.' },
     ui: {
       guard: { title: 'Твой профиль есть только на этом телефоне', why: 'Если удалить приложение, ключ и чаты исчезнут.', safari: '', save: 'Сохранить файл', later: 'Позже' },
       rooms: 'Комнаты', privates: 'Личные', search: 'Поиск', add: 'Добавить комнату', settings: 'Настройки', back: 'Назад', close: 'Закрыть', cancel: 'Отмена',
@@ -255,7 +258,7 @@ export const STRINGS = {
     computer: {
       createHow: 'Если ты в Backseat впервые', fromFileHow: 'Тот, что сохранён на ПК или в другом браузере', signInWhere: 'Его покажет Backseat на ПК: «Настройки», «Профиль», «Добавить телефон»',
       signInHow: 'На ПК в Backseat открой «Настройки», «Профиль», «Добавить телефон». Затем покажи код камере этого компьютера.',
-      failed: { damaged: 'То, что хранит этот браузер, не открывается. Перенеси профиль ещё раз.', camera: 'Камеры нет или она не разрешена. Разреши её в браузере и попробуй ещё раз или возьми файл профиля.', kept: 'Браузер не даёт Backseat сохранить профиль. Так бывает в приватном окне: открой обычное.' },
+      failed: { damaged: 'То, что хранит этот браузер, не открывается. Перенеси профиль ещё раз.', camera: 'Камеры нет или она не разрешена. Разреши её в браузере и попробуй ещё раз или возьми файл профиля.', kept: 'Браузер не даёт Backseat сохранить профиль. Так бывает в приватном окне: открой обычное.', 'no-link': 'Браузер не смог соединиться с ПК. Подключи оба к одной сети, выключи VPN и сделай новый код.' },
       ui: {
         noMic: 'Микрофона нет или он не разрешён. Разреши его для этой страницы в настройках браузера.', awake: 'Экран не гаснет, пока ты в голосе.', volumeHint: 'Громкость компьютера меняет всё сразу.',
         noPlay: 'Этот браузер не может его показать. Сохрани его.', fileFailed: { space: 'в браузере не хватает места' }, kept: 'Файлы в этом браузере',
