@@ -20,6 +20,10 @@ pub enum Group {
     Stream,
     /// The file with the settings and rooms (`state_update`).
     Settings,
+    /// What we send to one chat ("room:..." or "dm:...", `chat::model`).
+    Chat(String),
+    /// Whose files come by themselves (`file_rights`).
+    FileRights,
     /// A test's own.
     #[cfg(test)]
     Test(&'static str),

@@ -275,7 +275,7 @@ impl Shell {
     /// kept (the spoiled variant of `person-menu-gate`).
     pub(crate) fn person_files(&mut self, scope: core::file_rights::Scope, right: Option<core::file_rights::Right>, name: String, cx: &mut Context<Self>) {
         if std::env::var_os("STREAMER_DEBUG_PERSON_FILES_NOOP").is_none() {
-            cx.background_executor().spawn(async move { core::file_rights::set(&scope, right, &name) }).detach();
+            core::file_rights::change(scope, right, name);
         }
         cx.notify();
     }

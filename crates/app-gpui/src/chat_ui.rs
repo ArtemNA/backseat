@@ -679,7 +679,7 @@ impl Shell {
                 None => backseat_core::file_rights::room_scope(&room).map(|s| (backseat_core::file_rights::Scope::Room(s), label)),
             };
             if let Some((scope, name)) = scope {
-                backseat_core::file_rights::set(&scope, Some(backseat_core::file_rights::Right::Allow), &name);
+                let _ = backseat_core::file_rights::change(scope, Some(backseat_core::file_rights::Right::Allow), name).recv();
             }
             if let Err(e) = chats::chat_download(&room, &file_id) {
                 eprintln!("chat: not downloaded: {e}");
@@ -2127,13 +2127,13 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                 }
                 "deny" | "server" | "allowroom" => match s.current.clone() {
                     Some(r) => {
-                        use backseat_core::file_rights::{room_scope_of, set, Right, Scope};
+                        use backseat_core::file_rights::{change, room_scope_of, Right, Scope};
                         let (scope, right) = match action.as_str() {
                             "server" => (Scope::Server(backseat_core::built_in().map(String::from).unwrap_or(r.server.clone())), Right::Deny),
                             "deny" => (Scope::Room(room_scope_of(&r.server, &r.room)), Right::Deny),
                             _ => (Scope::Room(room_scope_of(&r.server, &r.room)), Right::Allow),
                         };
-                        set(&scope, Some(right), &r.label());
+                        change(scope, Some(right), r.label());
                     }
                     None => eprintln!("test: chat no room open"),
                 },

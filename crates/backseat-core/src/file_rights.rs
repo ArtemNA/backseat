@@ -123,8 +123,13 @@ fn save(f: &File) {
     }
 }
 
+/// `set` off this thread, after those asked before: two quick clicks end as the last one.
+pub fn change(scope: Scope, right: Option<Right>, name: String) -> std::sync::mpsc::Receiver<()> {
+    crate::queue::add(crate::queue::Group::FileRights, move || set(&scope, right, &name))
+}
+
 /// Sets (or with None, takes away) a right; `name` is shown with it in the list.
-pub fn set(scope: &Scope, right: Option<Right>, name: &str) {
+fn set(scope: &Scope, right: Option<Right>, name: &str) {
     let mut f = store().lock().unwrap();
     let k = scope.key();
     match right {

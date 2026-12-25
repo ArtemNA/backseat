@@ -80,11 +80,12 @@ pictures and attachments.
   screen shows what is really so.
 
 *Today:* the queues are in `core::queue`: `add` for every action in order, `latest` for only the
-latest of a kind, `wait` for a caller that needs the answer. The voice, our stream and the
-settings file have theirs, inside the calls that change them (`core::leave_voice`, `go_live`,
-`state_update`), so a caller cannot go around them. What comes back by itself after a lost
-connection (`come_back`) and the rejoin after a microphone change still run beside the voice's
-queue and check for themselves that they are still wanted. The chat has no queue yet.
+latest of a kind, `wait` for a caller that needs the answer. The voice, our stream, the settings
+file, the file rights and what we send to each chat have theirs, inside the calls that change
+them (`core::leave_voice`, `go_live`, `state_update`, `chat_send`), so a caller cannot go around
+them. What comes back by itself after a lost connection (`come_back`) and the rejoin after a
+microphone change still run beside the voice's queue, and check for themselves that they are
+still wanted.
 
 ### A failure stays small
 

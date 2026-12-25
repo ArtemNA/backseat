@@ -1318,8 +1318,7 @@ impl Shell {
                 .child(div().flex_1().min_w_0().truncate().text_color(rgb(color::bright())).child(what))
                 .child(div().flex_none().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(if deny { 0xff8a8f } else { 0x7ad18f })).child(t(if deny { "set.files_deny" } else { "set.files_allow" })))
                 .child(Button::new(("file-right-remove", i)).cursor_pointer().small().ghost().label(t("set.files_remove")).on_click(cx.listener(move |_, _, _, cx| {
-                    let scope = scope.clone();
-                    cx.background_executor().spawn(async move { core::file_rights::set(&scope, None, "") }).detach();
+                    core::file_rights::change(scope.clone(), None, String::new());
                     cx.notify();
                 })))
         });
@@ -1333,9 +1332,8 @@ impl Shell {
             .child({
                 let server = Scope::Server(core::built_in().map(String::from).unwrap_or_else(|| self.current.as_ref().map(|r| r.server.clone()).unwrap_or_else(|| self.join.server.read(cx).value().trim().to_string())));
                 let never = core::file_rights::get(&server) == Some(Right::Deny);
-                toggle("set-files-never", t("set.files_never"), Some(t("set.files_never_hint")), never, cx, move |_, v, cx| {
-                    let server = server.clone();
-                    cx.background_executor().spawn(async move { core::file_rights::set(&server, v.then_some(Right::Deny), "") }).detach();
+                toggle("set-files-never", t("set.files_never"), Some(t("set.files_never_hint")), never, cx, move |_, v, _| {
+                    core::file_rights::change(server.clone(), v.then_some(Right::Deny), String::new());
                 })
             })
             .child(crate::ui::cap(tu("set.files_rights")).pt_2())
