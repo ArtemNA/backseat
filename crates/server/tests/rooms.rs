@@ -131,7 +131,7 @@ async fn rooms_are_isolated() {
     let (mut b, peers) = Client::join(&url, "two", "b").await;
     assert!(peers.is_empty());
     b.send(ClientMsg::Signal { to: a.id, kind: "offer".into(), payload: "x".into() }).await;
-    assert!(matches!(b.next().await, ServerMsg::Error { .. }));
+    assert!(matches!(b.next().await, ServerMsg::Error { message } if protocol::is_no_peer(&message) == Some(a.id)));
     // a got no message (server pings are not messages), checked over a short wait.
     let deadline = Instant::now() + Duration::from_millis(500);
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {

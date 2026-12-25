@@ -15,6 +15,7 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 - On a phone and in the browser, a stream's bitrate can be chosen apart from its size: 2 to 20 Mbit/s directly, never more than the streamer's own, and 2 or 4 Mbit/s through the relay. Works with streamers on older versions.
 - On a phone, the page that scans the QR code no longer jumps to its top, and *Cancel* is always in sight.
 - On a phone, your PC is in your own row of that list (*You · in voice on your other device*), also while it is still being connected, and a friend who is in the room is no longer listed again under *Others who wrote here*. Works with friends and PCs on older versions.
+- When a phone or a friend leaves the room, the app no longer shows the error "no peer … in this room".
 - The tooltip of a button no longer stays over the video, or over full screen after a click on "Fullscreen (F11)".
 - After the network held a stream back for about 0.6 s, the picture could stand for up to 0.68 s; now it is about half a second again.
 - A room removed from the list no longer comes back when two are removed while one of them is connecting.
