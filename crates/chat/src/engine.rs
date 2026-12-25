@@ -1525,11 +1525,7 @@ impl Engine {
                         }
                     }
                 }
-                if key != self.my_key && !missing.is_empty() {
-                    // Another device of ours may have had them, and read them.
-                    let ours: Vec<PeerId> = i.peers.iter().filter(|(_, p)| p.admitted && p.key.as_ref() == Some(&self.my_key)).map(|(id, _)| *id).collect();
-                    out.extend(ours.into_iter().map(|p| (p, frame(&Frame::Unread { ids: missing.clone() }))));
-                }
+                let ours: Vec<PeerId> = i.peers.iter().filter(|(_, p)| p.admitted && key != self.my_key && p.key.as_ref() == Some(&self.my_key)).map(|(id, _)| *id).collect();
                 let p = i.peers.get_mut(&peer).expect("ensured");
                 // Bounded: a member could send "ids" frames without end, each adding up to a
                 // thousand made-up ids here (review 2026-12-02).
@@ -1537,6 +1533,12 @@ impl Engine {
                 // cleared here, or what was asked and is on its way was refused as unasked.
                 if p.asked.len() >= MAX_ASKED {
                     return;
+                }
+                // Another device of ours may have had them, and read them. (Only what is new, and
+                // within the bound: a member's made-up ids are not passed on without end.)
+                let new: Vec<String> = missing.iter().filter(|id| !p.asked.contains(*id)).cloned().collect();
+                if !new.is_empty() {
+                    out.extend(ours.into_iter().map(|p| (p, frame(&Frame::Unread { ids: new.clone() }))));
                 }
                 for chunk in missing.chunks(GET_PER_FRAME) {
                     p.asked.extend(chunk.iter().cloned());
@@ -1845,6 +1847,28 @@ pub(crate) mod tests {
         n.pump();
         assert_eq!(n.log.lock().unwrap().len(), from + 4, "nothing is answered");
         assert_eq!((n.texts(1, &room).len(), pc.unread(), pc.delivered(&m.id)), (2, vec![(room, 1)], 1));
+    }
+
+    #[test]
+    fn made_up_ids_are_asked_of_our_other_device_once() {
+        let mut n = ann_twice(Identity::generate());
+        let (pc, bob) = (n.engines[&1].clone(), n.engines[&2].clone());
+        n.link(1, 2);
+        n.link(1, 3);
+        let from = n.log.lock().unwrap().len();
+        let ids = vec!["a".repeat(32), "b".repeat(32)];
+        let day = n.clock.load(Ordering::SeqCst).div_euclid(DAY_MS);
+        for _ in 0..5 {
+            bob.send_frame(1, &frame(&Frame::Ids { conv: room_conv("r"), day, ids: ids.clone() }));
+            n.pump();
+        }
+        let asked = |n: &Net| n.log.lock().unwrap()[from..].iter().filter(|l| format!("{l:?}").contains("unread")).count();
+        assert_eq!(asked(&n), 1);
+        // At the bound of what is asked of him: not at all.
+        pc.inner.lock().unwrap().peers.get_mut(&2).unwrap().asked.extend((0..MAX_ASKED).map(|i| format!("{i:032}")));
+        bob.send_frame(1, &frame(&Frame::Ids { conv: room_conv("r"), day, ids: vec!["c".repeat(32)] }));
+        n.pump();
+        assert_eq!(asked(&n), 1);
     }
 
     #[test]

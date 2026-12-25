@@ -996,8 +996,9 @@ pub fn chat_mark_read(conv: &str) {
     let ids = e.read_chat(conv);
     if !ids.is_empty() {
         all.iter().for_each(|e| e.tell_read(&ids));
-        recount();
     }
+    // Also with none: a message counted may have been pruned since.
+    recount();
 }
 
 /// The unread messages by chat, looked up anew. (The store is one: any engine reads it.)
@@ -1020,7 +1021,14 @@ fn read_viewed() {
         let conv = state().lock().unwrap().viewing_unread();
         // Asked only then: what it takes is not for every draw.
         if let Some(conv) = conv.filter(|_| crate::idle::at_hand()) {
-            read_soon(vec![conv]);
+            // One at a time (a slow or full disk): asked again by the next draw, or the ticker.
+            static READING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !READING.swap(true, Ordering::SeqCst) {
+                std::thread::spawn(move || {
+                    chat_mark_read(&conv);
+                    READING.store(false, Ordering::SeqCst);
+                });
+            }
         }
     }
 }

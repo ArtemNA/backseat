@@ -192,13 +192,13 @@ export class Backseat extends EventTarget {
   async remove(place) {
     if (this.speaking === place) this.leaveVoice();
     if (this.watching?.place === place) this.unwatch();
-    this.#read(place.conv);
     this.places = this.places.filter(p => p !== place);
     delete this.#ids[`${place.saved.server}|${place.saved.room}`];
     await this.#keepRooms();
     await place.stop();
     this.#meet();
-    this.#changed();
+    // Not read by this: our other device may still have the room, and its count.
+    this.#recount();
   }
 
   #keepRooms() { return this.#keep(kept.set({ saved: this.places.map(p => p.saved) })); }

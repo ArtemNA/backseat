@@ -635,7 +635,9 @@ impl ChatStore for SqliteStore {
     }
 
     fn cancel(&mut self, id: &str, me: &str) -> Result<Cancel, String> {
-        let tx = self.db.transaction().map_err(e)?;
+        // Immediate, as it reads first: while another room's engine writes, one that only turns
+        // into a writer fails at once, without the wait of `busy_timeout`.
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(e)?;
         let json: Option<String> = tx.query_row("SELECT json FROM messages WHERE id = ?1", params![id], |r| r.get(0)).optional().map_err(e)?;
         let Some(m) = json.clone().and_then(parse) else {
             tx.execute("INSERT OR IGNORE INTO cancelled (id, ts) VALUES (?1, ?2)", params![id, crate::now_ms()]).map_err(e)?;
@@ -854,6 +856,28 @@ mod tests {
         for ext in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{ext}", p.display()));
         }
+    }
+
+    #[test]
+    fn a_cancel_waits_for_another_rooms_write() {
+        let dir = std::env::temp_dir().join(format!("chat-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("chat.db");
+        let me = Identity::generate();
+        let m = me.write("r", "A", 1, "late", None, vec![]);
+        let mut st = SqliteStore::open(&p).unwrap();
+        st.add(&m).unwrap();
+        let other = SqliteStore::open(&p).unwrap();
+        other.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            other.db.execute_batch("COMMIT").unwrap();
+        });
+        assert!(matches!(st.cancel(&m.id, &m.author), Ok(Cancel::Done)));
+        t.join().unwrap();
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn file(name: &str, mime: &str) -> crate::FileRef {
