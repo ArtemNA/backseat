@@ -124,6 +124,19 @@ impl ServerMsg {
     }
 }
 
+/// Error text for a message to a member who is not in the room (any more).
+pub fn no_peer(id: PeerId) -> String {
+    format!("{NO_PEER}{id}{IN_ROOM}")
+}
+
+/// Whom the error text `message` says is not in the room; None: it says something else.
+pub fn is_no_peer(message: &str) -> Option<PeerId> {
+    message.strip_prefix(NO_PEER)?.strip_suffix(IN_ROOM)?.parse().ok()
+}
+
+const NO_PEER: &str = "no peer ";
+const IN_ROOM: &str = " in this room";
+
 pub fn parse_client(s: &str) -> Result<ClientMsg, String> {
     serde_json::from_str(s).map_err(|e| e.to_string())
 }
@@ -409,6 +422,16 @@ mod tests {
         assert_eq!(kind("devices-GT7GSGEHZY96"), Some(Kind::Devices));
         for other in ["GT7GSGEHZY96", "devices-", "devices-gt7gsgehzy96", "devices-GT7GSGEHZY9", "devices-GT7GSGEHZY966", "handover-devices-GT7G", "Devices-GT7GSGEHZY96"] {
             assert_eq!(kind(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn who_is_not_in_the_room_is_read_from_the_error() {
+        // The text of the servers that run: it may not change.
+        assert_eq!(no_peer(42), "no peer 42 in this room");
+        assert_eq!(is_no_peer(&no_peer(42)), Some(42));
+        for other in ["no peer  in this room", "no peer x in this room", "no peer 42", "peer 42 is not streaming", relay::NOT_HERE, temp::ENDED, ""] {
+            assert_eq!(is_no_peer(other), None, "{other}");
         }
     }
 

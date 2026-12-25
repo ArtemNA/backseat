@@ -1340,9 +1340,18 @@ impl Session {
             }
             // Taken before the queue (`run`).
             ServerMsg::Relay { .. } => {}
-            ServerMsg::Error { message } => {
-                let _ = self.events.send(Event::Error(message));
-            }
+            ServerMsg::Error { message } => match protocol::is_no_peer(&message) {
+                // Something of ours was still on its way to someone who just left (a link being
+                // made anew to a phone whose app was closed, mostly): no news for the person. A
+                // stream of theirs asked for in that moment ends as it does when they leave.
+                Some(id) => {
+                    eprintln!("session: {message}");
+                    self.end_watch(id, "the streamer left", false);
+                }
+                None => {
+                    let _ = self.events.send(Event::Error(message));
+                }
+            },
             // The connection broke and we took our place back (see ServerClient): the room
             // may have changed meanwhile, and messages about it were lost.
             ServerMsg::Welcome { peers: others, relay, .. } => {
@@ -1626,5 +1635,31 @@ fn shown_name(name: &str, id: PeerId) -> String {
         format!("#{id}")
     } else {
         n
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Our phone leaves while a link to it is still being made: the server's answer to the last
+    /// of it is not shown, and what is really wrong is.
+    #[test]
+    fn a_message_to_who_just_left_is_no_error_to_show() {
+        let phone = PeerInfo { id: 2, name: "Ann".into(), streaming: false };
+        let (client, _out) = ServerClient::local(1, vec![phone]);
+        let (server, rx) = mpsc::channel();
+        let (_s, events) = Session::run(client, rx, "room", "Ann", false).unwrap();
+        server.send(ServerMsg::PeerLeft { id: 2 }).unwrap();
+        for message in [protocol::no_peer(2), "payload too large".into()] {
+            server.send(ServerMsg::Error { message }).unwrap();
+        }
+        let mut errors = vec![];
+        while errors.last().is_none_or(|e| e != "payload too large") {
+            if let Event::Error(e) = events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                errors.push(e);
+            }
+        }
+        assert_eq!(errors, ["payload too large"]);
     }
 }
