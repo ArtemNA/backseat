@@ -14,6 +14,8 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **Backseat on a Mac or Linux, in the browser.** The [web page](https://artemna.github.io/backseat/) now opens there at once and looks like the Windows app: voice, chat with files, watching streams and notifications, with a new profile made on the spot or the one from your PC. It can be installed as an app, but does not have to be. A profile made in a browser is only there, so the page offers to save its file.
 
+**Invites for phones, Macs and Linux.** The page of an invite link now has a QR code with the same link: on a phone press *+*, *Scan a QR code*. Opened on Android, a Mac or Linux, the page's button brings the invite into the web app, also while you still make a profile there. On an iPhone, where no link can open an installed web app, the page says how to copy it over. The QR code and the button need the server's new version, behind HTTPS.
+
 **A new profile on a phone.** Without Backseat on a PC, a phone can now start with a profile of its own. The QR code stays the first choice, and the app asks before it makes a second person of you.
 
 - On a phone, the list of members shows one row for each person, and closing and opening the page quickly no longer lists you several times.

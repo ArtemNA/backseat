@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { inviteLink, newCode, readInvite } from '../src/invite.js';
+import { invited, inviteLink, keepInvite, newCode, readInvite, takeInvite, takeInvites } from '../src/invite.js';
 
 // The cases of the app's own tests (crates/app-gpui/src/join.rs, crates/protocol).
 const TEMPORARY = '0H4N1NFBKRKKRY8Z3HVT';
@@ -26,4 +26,60 @@ test('the link leads back to the room', () => {
     assert.deepEqual(readInvite(link), { room, server: 'wss://example.com/ws', title: page === '/t/' ? title : null });
   }
   assert.ok(readInvite(newCode()));
+});
+
+/** As kept.js, with nothing behind it. */
+const values = {}, store = { get: async name => values[name], set: async some => { Object.assign(values, some); } };
+const take = () => takeInvite(Date.now(), store);
+
+/** The page's window, opened at `address`. */
+function opened(address, { launches = true } = {}) {
+  const win = new EventTarget();
+  win.location = new URL(address);
+  win.now = 0;
+  win.performance = { now: () => win.now };
+  win.history = { state: { trail: [] }, replaceState: (state, _, to) => { win.state = state; win.location.href = new URL(to, win.location); } };
+  if (launches) win.launchQueue = { setConsumer: act => { win.launch = targetURL => act({ targetURL }); } };
+  return win;
+}
+
+const LINK = 'https://example.com/j/TWTG-M4VC-THR7?title=%D0%86%D0%B3%D1%80%D0%B8%20%26%20%D1%87%D0%B0%D0%B9';
+// As the invite's page writes it (crates/server/tests/temp.rs).
+const PAGE = 'https://artemna.github.io/backseat/', JOIN = `${PAGE}#join=${encodeURIComponent(LINK)}`;
+
+test('an invite in the page\u2019s address', () => {
+  assert.equal(invited(JOIN), LINK);
+  assert.equal(readInvite(invited(JOIN)).title, 'Ігри & чай');
+  for (const other of [PAGE, `${PAGE}#join=`, `${PAGE}#join=%`, `${PAGE}#join=TWTGM4VCTHR7`, `${PAGE}#${encodeURIComponent(LINK)}`, `${PAGE}#join=${encodeURIComponent(`${LINK}&server=wss://%`)}`]) assert.equal(invited(other), null, other);
+});
+
+test('an invite the page is opened with is kept once, and not for ever', async () => {
+  let came = 0;
+  const win = opened(JOIN);
+  await takeInvites(() => came++, win, store);
+  assert.deepEqual([win.location.href, win.state], [PAGE, { trail: [] }], 'the address says it no more');
+  assert.equal(await take(), LINK);
+  assert.equal(await take(), null);
+  // The browser tells the installed app what it was opened with too, and again after a reload.
+  await win.launch(JOIN);
+  assert.deepEqual([came, await take()], [0, null]);
+  // A link while the app runs.
+  win.now = 60_000;
+  await win.launch(JOIN);
+  assert.deepEqual([came, await take()], [1, LINK]);
+  await win.launch(PAGE);
+  assert.deepEqual([came, await take()], [1, null], 'only opened again');
+  await keepInvite(LINK, 0, store);
+  assert.equal(await takeInvite(2 * 3600_000, store), null, 'too old');
+});
+
+test('an invite that comes into an open tab', async () => {
+  let came;
+  const said = new Promise(done => { came = done; }), win = opened(PAGE, { launches: false });
+  await takeInvites(came, win, store);
+  assert.equal(await take(), null);
+  win.location.href = JOIN;
+  win.dispatchEvent(new Event('hashchange'));
+  await said;
+  assert.deepEqual([win.location.href, await take()], [PAGE, LINK]);
 });

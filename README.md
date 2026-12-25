@@ -200,6 +200,10 @@ can open (*Use a profile file*). That file holds your secret key: delete it afte
 a friend. That profile is only on the phone: save its file when the app offers to. If you do have
 Backseat on a PC, use the QR code: a new profile is another person to your friends.
 
+**Join a room by its invite.** On the phone press *+*, *Scan a QR code*, and point it at the code on
+the invite's page, open on a computer. A link you got on the phone itself: on Android its button
+opens Backseat with the invite; on an iPhone no link can open the app, so copy it on that page and paste it after *+*.
+
 **One profile, two devices.** The others see one person. Chat works on both, and they give
 each other what one of them missed when both are online. What you read on one is read on the
 other, and a message nobody has yet can be cancelled on either (both on 0.6.0-beta.3 or later). Voice and watching are on one at a
@@ -232,6 +236,7 @@ There is no app for them, but the same page works in their browser:
 **<https://artemna.github.io/backseat/>**, *Open in the browser*. It looks like the Windows app and has
 voice, chat with files, watching streams and notifications. It does not stream.
 
+- **Got an invite link?** *Open in the browser* on its page brings the invite along.
 - **New here?** *Create a new profile*, then your name and an invite link from a friend.
 - **Backseat on another device already?** *Use a profile file* (on the PC: *Settings → Profile*),
   or show the QR code of *Add a phone* to the computer's camera. You stay the same person.
@@ -476,7 +481,7 @@ platforms that set `PORT` are supported as well (the server then listens on
 `0.0.0.0:$PORT`).
 
 What the server offers: `/ws` for the apps, `/live` as a health check, `/j/CODE` for
-invite links that open the app, and `/push` for notifications from the web app.
+invite links that open the app (with a QR code for a phone when the server is behind HTTPS), and `/push` for notifications from the web app.
 
 ## Build from source
 
