@@ -4,7 +4,7 @@
 //! have a file, the frames, the pieces and their sealing.
 
 use crate::engine::{frame_ferr, frame_fget, frame_frate, frame_fstop, Engine, PeerId, SendError};
-use crate::files::{mime_of, new_xfer, piece, DataLink, CLASH, HEADER, NOT_THERE};
+use crate::files::{mime_of, new_xfer, piece, short_name, DataLink, CLASH, HEADER, NOT_THERE};
 use crate::model::{random_hex, FileRef, Message, MAX_FILES};
 
 /// What a member's link says of files, for the page.
@@ -80,7 +80,7 @@ impl Engine {
         }
         let refs = files
             .into_iter()
-            .map(|f| FileRef { file_id: random_hex(16), sha256: f.sha256, mime: mime_of(&f.name).into(), name: f.name.chars().take(200).collect(), size: f.size, owner: self.my_key().into(), thumb: None })
+            .map(|f| FileRef { file_id: random_hex(16), sha256: f.sha256, mime: mime_of(&f.name).into(), name: short_name(&f.name), size: f.size, owner: self.my_key().into(), thumb: None })
             .collect();
         self.send_full(conv, text, reply_to, vec![], refs, later)
     }

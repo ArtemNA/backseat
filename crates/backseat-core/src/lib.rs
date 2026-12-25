@@ -66,8 +66,10 @@ pub struct App {
     /// The rejoin after a settings change: its number (a newer one takes over) and whether
     /// the voice was left meanwhile (it must not come back).
     rejoin: Mutex<(u64, bool)>,
-    /// The room whose voice a settings change is rejoining, while it does.
-    voice_rejoining: Mutex<Option<Arc<Session>>>,
+    /// The room whose voice a settings change is rejoining, while it does, and that rejoin's
+    /// number (`rejoin`): an earlier one that ends later leaves the mark. Taken before
+    /// `voice_joining`, both before `background`.
+    voice_rejoining: Mutex<Option<(u64, Arc<Session>)>>,
     /// Rooms whose voice the user is joining (the microphone opening): busy meanwhile, as a
     /// room with a voice (switched away from, it stays in the background, not closed).
     voice_joining: Mutex<Vec<Arc<Session>>>,
@@ -743,12 +745,15 @@ fn rebuild_key(mic: &Option<String>, dsp: &media::voice::DspConfig) -> (Option<S
 }
 
 /// A room in the background kept only for what it did (its voice, its stream) and not saved:
-/// closed keeping its place, as `leave_voice` does.
+/// closed keeping its place, as `leave_voice` does. Not while its voice is being joined, or
+/// joined again: whoever does that closes it at its end.
 fn close_if_idle(app: &App, s: &Arc<Session>) {
-    if s.busy() {
-        return;
-    }
     let idle = {
+        let rejoining = app.voice_rejoining.lock().unwrap();
+        let joining = app.voice_joining.lock().unwrap();
+        if s.busy() || rejoining.as_ref().is_some_and(|(_, r)| Arc::ptr_eq(r, s)) || joining.iter().any(|j| Arc::ptr_eq(j, s)) {
+            return;
+        }
         let mut bg = app.background.lock().unwrap();
         bg.iter().position(|(k, b)| Arc::ptr_eq(b, s) && !is_kept(app, k)).map(|i| bg.remove(i))
     };
@@ -756,6 +761,21 @@ fn close_if_idle(app: &App, s: &Arc<Session>) {
         eprintln!("rooms: {} closed after its voice went, place kept", b.room);
         leave_off_thread(Some(&k.clone()), move || b.close_keeping_place());
     }
+}
+
+/// The rejoin number `n` of the voice in `s` is over, whichever way: the room no longer counts as
+/// busy for it, and one kept in the background only for it closes. Nothing while a newer rejoin
+/// of the same room runs: it closed the room under that one, and the voice was lost.
+fn rejoin_over(app: &App, n: u64, s: &Arc<Session>) {
+    {
+        let mut r = app.voice_rejoining.lock().unwrap();
+        match &*r {
+            Some((m, x)) if Arc::ptr_eq(x, s) && *m != n => return,
+            Some((_, x)) if Arc::ptr_eq(x, s) => *r = None,
+            _ => {}
+        }
+    }
+    close_if_idle(app, s);
 }
 
 /// Whether a session other than `s` (the open one or one in the background) has a voice.
@@ -1062,13 +1082,14 @@ pub fn set_voice_settings(app: &Arc<App>, new: VoiceSettings) {
         // The voice joins again where it was, also in a room kept in the background.
         if let Some(s) = voice_session(app) {
             let began = s.voice_began();
-            s.leave_voice();
             let my = {
                 let mut r = app.rejoin.lock().unwrap();
                 *r = (r.0 + 1, false);
                 r.0
             };
-            *app.voice_rejoining.lock().unwrap() = Some(s.clone());
+            // Marked before the voice goes: a room switched away from in between was closed.
+            *app.voice_rejoining.lock().unwrap() = Some((my, s.clone()));
+            s.leave_voice();
             let a = app.clone();
             // Whether this rejoin may go on: not taken over by a newer one, the voice not left
             // meanwhile, its room still ours (a room switched away from while it rejoined is
@@ -1082,23 +1103,10 @@ pub fn set_voice_settings(app: &Arc<App>, new: VoiceSettings) {
                 // Done (whichever way): the room no longer counts as busy for it.
                 // A room kept in the background only for this rejoin and left without a voice
                 // closes keeping its place, as leave_voice does: it stayed online for good.
-                struct Done(Arc<App>, Arc<Session>);
+                struct Done(Arc<App>, u64, Arc<Session>);
                 impl Drop for Done {
                     fn drop(&mut self) {
-                        {
-                            let mut r = self.0.voice_rejoining.lock().unwrap();
-                            if r.as_ref().is_some_and(|x| Arc::ptr_eq(x, &self.1)) {
-                                *r = None;
-                            }
-                        }
-                        let idle = {
-                            let mut bg = self.0.background.lock().unwrap();
-                            bg.iter().position(|(k, b)| Arc::ptr_eq(b, &self.1) && !b.busy() && !is_kept(&self.0, k)).map(|i| bg.remove(i))
-                        };
-                        if let Some((k, b)) = idle {
-                            eprintln!("rooms: {} closed after its voice did not come back, place kept", b.room);
-                            leave_off_thread(Some(&k.clone()), move || b.close_keeping_place());
-                        }
+                        rejoin_over(&self.0, self.1, &self.2);
                     }
                 }
                 // After a join that should not have happened: the voice is left when this rejoin
@@ -1122,7 +1130,7 @@ pub fn set_voice_settings(app: &Arc<App>, new: VoiceSettings) {
                     }
                     true
                 };
-                let _done = Done(a.clone(), s.clone());
+                let _done = Done(a.clone(), my, s.clone());
                 if !still(&a, &s).0 {
                     eprintln!("voice: rejoin dropped (left, taken over or room closed)");
                     return;
@@ -1486,7 +1494,7 @@ fn install_direct(app: &Arc<App>, control: Arc<media::direct::Control>, name: &s
         if open.is_some() || !is_direct(app, &c) {
             drop(open);
             std::thread::spawn(move || s.leave());
-            return Err("left meanwhile".into());
+            return Err(dm_direct::LEFT.into());
         }
         *open = Some(s.clone());
     }
@@ -1507,8 +1515,11 @@ fn install_direct(app: &Arc<App>, control: Arc<media::direct::Control>, name: &s
                 Event::Lost if !is_open_session(&a, &mine) => break,
                 Event::Lost => {
                     // The other person left or the connection broke: stop cleanly.
-                    // Never connected: no direct way, and no hole through the NATs either.
-                    a.notify(if c.punch_failed() && !c.was_open() { "direct_punch_failed" } else { "direct_ended" }.into());
+                    // Never connected: no direct way, and no hole through the NATs either. (Why
+                    // it did not go on may be said already, with their name.)
+                    if !dm_direct::told(&c) {
+                        a.notify(if c.punch_failed() && !c.was_open() { "direct_punch_failed" } else { "direct_ended" }.into());
+                    }
                     leave_for_good(&a, std::time::Duration::from_millis(100));
                     direct_come_back(&a);
                     break;
@@ -1554,7 +1565,7 @@ pub(crate) fn go_direct(app: &Arc<App>, control: Arc<media::direct::Control>, na
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     if app.direct.lock().unwrap().is_some() {
         std::thread::spawn(move || control.close());
-        return Err("already in a direct connection".into());
+        return Err(dm_direct::ALREADY.into());
     }
     // STREAMER_DEBUG_DIRECT_LEAVES_ROOM: the room is left, as the pasted-text way does (the
     // spoiled variant).
@@ -1574,7 +1585,7 @@ pub(crate) fn go_direct(app: &Arc<App>, control: Arc<media::direct::Control>, na
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
     // STREAMER_DEBUG_DIRECT_INSTALL_FAILS: the session is not made (tests of this path).
-    let made = if std::env::var_os("STREAMER_DEBUG_DIRECT_INSTALL_FAILS").is_some() { Err("test: no session".to_string()) } else { install_direct(app, control, name, other, inviter) };
+    let made = if std::env::var_os("STREAMER_DEBUG_DIRECT_INSTALL_FAILS").is_some() { Err("test: no session".to_string()) } else { install_direct(app, control.clone(), name, other, inviter) };
     // STREAMER_DEBUG_DIRECT_FAIL_KEEPS: nothing cleaned up, as at first (the spoiled variant).
     if let (Err(e), true) = (&made, std::env::var_os("STREAMER_DEBUG_DIRECT_FAIL_KEEPS").is_some()) {
         return Err(e.clone());
@@ -1585,7 +1596,7 @@ pub(crate) fn go_direct(app: &Arc<App>, control: Arc<media::direct::Control>, na
         if let Some((c, _)) = app.direct.lock().unwrap().take() {
             std::thread::spawn(move || c.close());
         }
-        dm_direct::forget_accepted();
+        dm_direct::forget(&control);
         direct_come_back(app);
         return Err(e);
     }
@@ -2438,16 +2449,19 @@ fn step_away(app: &App) {
     let (Some(s), Some(key)) = (s, key) else { return };
     // A room whose voice is rejoining after a settings change has no voice for that moment:
     // it is still busy (closed, the voice was lost without a word).
-    let rejoining = app.voice_rejoining.lock().unwrap().as_ref().is_some_and(|r| Arc::ptr_eq(r, &s));
+    // Both marks are held until it is in the background: a rejoin or a join that ended in between
+    // did not find it there to close, and it stayed online with nothing to do.
+    let rejoining = app.voice_rejoining.lock().unwrap();
+    let joining = app.voice_joining.lock().unwrap();
     // Or its voice is being joined by the user right now (no voice yet).
-    let rejoining = rejoining || app.voice_joining.lock().unwrap().iter().any(|j| Arc::ptr_eq(j, &s));
-    if s.busy() || rejoining || is_kept(app, &key) {
+    let coming = rejoining.as_ref().is_some_and(|(_, r)| Arc::ptr_eq(r, &s)) || joining.iter().any(|j| Arc::ptr_eq(j, &s));
+    if s.busy() || coming || is_kept(app, &key) {
         eprintln!("rooms: {} stays connected in the background", s.room);
         app.background.lock().unwrap().push((key, s.clone()));
-        drop(open);
+        drop((joining, rejoining, open));
         set_videos_hidden(&s, true);
     } else {
-        drop(open);
+        drop((joining, rejoining, open));
         eprintln!("rooms: {} closed, place kept", s.room);
         leave_off_thread(Some(&key), move || s.close_keeping_place());
     }
@@ -3452,6 +3466,39 @@ mod switch_tests {
 #[cfg(test)]
 mod voice_room_tests {
     use std::time::Duration;
+
+    /// STREAMER_TEST_SERVER: a room in the background without a voice for a moment. The end of an
+    /// earlier rejoin, or of a failed join, does not close it while a newer rejoin or another
+    /// join runs there; the end of that one does.
+    #[test]
+    fn a_room_whose_voice_is_coming_is_not_closed() {
+        let Ok(url) = std::env::var("STREAMER_TEST_SERVER") else { return };
+        media::init();
+        let app = std::sync::Arc::new(super::App::default());
+        let put = |room: &str| {
+            super::connect(&app, &url, room, "Tester", None).expect("join");
+            let s = app.session.lock().unwrap().take().expect("session");
+            let key = app.joined.lock().unwrap().take().expect("place");
+            app.background.lock().unwrap().push((key, s.clone()));
+            s
+        };
+        let there = |s: &std::sync::Arc<super::Session>| app.background.lock().unwrap().iter().any(|(_, b)| std::sync::Arc::ptr_eq(b, s));
+        let a = put("vroom-n1");
+        *app.voice_rejoining.lock().unwrap() = Some((2, a.clone()));
+        super::rejoin_over(&app, 1, &a);
+        assert!(there(&a), "closed under the newer rejoin");
+        assert!(app.voice_rejoining.lock().unwrap().is_some(), "the newer rejoin's mark went");
+        super::rejoin_over(&app, 2, &a);
+        assert!(!there(&a), "stayed online with nothing to do");
+        let b = put("vroom-n2");
+        app.voice_joining.lock().unwrap().push(b.clone());
+        super::close_if_idle(&app, &b);
+        assert!(there(&b), "closed while its voice was being joined");
+        app.voice_joining.lock().unwrap().clear();
+        super::close_if_idle(&app, &b);
+        assert!(!there(&b));
+        super::leave_everything(&app, Duration::from_millis(300));
+    }
 
     /// One voice at a time in this process, as in the app: two at once (the test harness
     /// runs tests in parallel) share the echo probe and the sound output and crashed.

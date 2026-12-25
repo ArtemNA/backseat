@@ -18,6 +18,19 @@ const FORMAT: &str = "backseat-profile";
 /// Biggest profile file read (a chat store can grow; this is far past any real one).
 const MAX_FILE: u64 = 2 << 30;
 
+// What the UI says in the person's language.
+pub const NOT_A_PROFILE: &str = "not a profile";
+pub const NEWER: &str = "a profile from a newer Backseat: update it first";
+pub const DAMAGED: &str = "the profile is damaged";
+pub const TOO_BIG: &str = "the chat history is too big for a profile";
+
+/// What every version of the file has, whatever else it holds.
+#[derive(Deserialize)]
+struct Head {
+    format: String,
+    version: u32,
+}
+
 #[derive(Serialize, Deserialize)]
 struct File {
     format: String,
@@ -86,8 +99,16 @@ fn pack(history: bool) -> Result<(File, Info), String> {
 
 /// Writes this install's profile to `to`.
 pub fn export(to: &Path, history: bool) -> Result<Info, String> {
+    export_up_to(to, history, MAX_FILE)
+}
+
+fn export_up_to(to: &Path, history: bool, max: u64) -> Result<Info, String> {
     let (f, info) = pack(history)?;
     let text = serde_json::to_vec(&f).map_err(|e| e.to_string())?;
+    // `read` would refuse it: said now, not on the new PC.
+    if text.len() as u64 > max {
+        return Err(TOO_BIG.into());
+    }
     // Whole or nothing: a half-written profile is never left under the name asked for.
     // Next to it under its own name plus ".part" (not its extension swapped: "x.part" may be
     // someone's file).
@@ -113,22 +134,24 @@ pub fn export(to: &Path, history: bool) -> Result<Info, String> {
 fn read(from: &Path) -> Result<(File, Option<Vec<u8>>), String> {
     let len = std::fs::metadata(from).map_err(|e| e.to_string())?.len();
     if len > MAX_FILE {
-        return Err("not a profile (too big)".into());
+        return Err(NOT_A_PROFILE.into());
     }
     let text = std::fs::read(from).map_err(|e| e.to_string())?;
-    let f: File = serde_json::from_slice(&text).map_err(|_| "not a profile".to_string())?;
-    if f.format != FORMAT {
-        return Err("not a profile".into());
+    // The version first: a newer file may be laid out another way.
+    let head: Head = serde_json::from_slice(&text).map_err(|_| NOT_A_PROFILE)?;
+    if head.format != FORMAT {
+        return Err(NOT_A_PROFILE.into());
     }
-    if f.version != 1 {
-        return Err("a profile from a newer Backseat: update it first".into());
+    if head.version != 1 {
+        return Err(NEWER.into());
     }
-    let id = chat::Identity::from_secret_hex(&f.key).ok_or("the key in the profile is damaged")?;
+    let f: File = serde_json::from_slice(&text).map_err(|_| DAMAGED)?;
+    let id = chat::Identity::from_secret_hex(&f.key).ok_or(DAMAGED)?;
     if id.public() != f.public {
-        return Err("the key in the profile is damaged".into());
+        return Err(DAMAGED.into());
     }
     let db = match &f.db {
-        Some(b) => Some(base64::engine::general_purpose::STANDARD.decode(b).map_err(|_| "the history in the profile is damaged".to_string())?),
+        Some(b) => Some(base64::engine::general_purpose::STANDARD.decode(b).map_err(|_| DAMAGED)?),
         None => None,
     };
     Ok((f, db))
@@ -164,7 +187,7 @@ fn stage(dir: &Path, f: File, db: Option<Vec<u8>>) -> Result<Info, String> {
     let _ = std::fs::remove_file(&pq_new);
     if let (Some(pq), Some(_)) = (&f.pq, &key) {
         if !chat::Identity::pq_key_ok(pq) {
-            return Err("the post-quantum key in the profile is damaged".into());
+            return Err(DAMAGED.into());
         }
         std::fs::write(&pq_new, pq).map_err(|e| e.to_string())?;
     }
@@ -175,7 +198,8 @@ fn stage(dir: &Path, f: File, db: Option<Vec<u8>>) -> Result<Info, String> {
             std::fs::write(&db_path, bytes).map_err(|e| e.to_string())?;
             if let Err(e) = chat::store::check_db(&db_path) {
                 let _ = std::fs::remove_file(&db_path);
-                return Err(format!("the history in the profile is damaged ({e})"));
+                eprintln!("profile: its history is damaged: {e}");
+                return Err(DAMAGED.into());
             }
             bytes.len() as u64
         }
@@ -376,13 +400,19 @@ mod tests {
         chat::store::check_db(&b.join("chat.db")).unwrap();
         assert!(std::fs::read_dir(&b).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with("chat.key.before-import-")));
         assert!(apply_staged().is_none());
-        // Not a profile, and a damaged one, are refused.
+        // One that could not be taken back in is not written.
+        assert_eq!(export_up_to(&base.join("big"), true, 1000).unwrap_err(), TOO_BIG);
+        assert!(!base.join("big").exists());
+        // Not a profile, and a damaged one, are refused; a newer one says so, however it is
+        // laid out.
         std::fs::write(base.join("x"), b"{}").unwrap();
-        assert!(check(&base.join("x")).is_err());
+        assert_eq!(check(&base.join("x")).unwrap_err(), NOT_A_PROFILE);
+        std::fs::write(base.join("z"), br#"{"format":"backseat-profile","version":2,"keys":[]}"#).unwrap();
+        assert_eq!(check(&base.join("z")).unwrap_err(), NEWER);
         let mut f: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         f["public"] = serde_json::Value::String("00".repeat(32));
         std::fs::write(base.join("y"), f.to_string()).unwrap();
-        assert!(check(&base.join("y")).is_err());
+        assert_eq!(check(&base.join("y")).unwrap_err(), DAMAGED);
         std::env::remove_var("STREAMER_CHAT_DIR");
         let _ = std::fs::remove_dir_all(base);
     }
