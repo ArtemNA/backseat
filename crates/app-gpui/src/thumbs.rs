@@ -163,9 +163,28 @@ fn shrink(i: Arc<RenderImage>, max: (f32, f32)) -> Arc<RenderImage> {
     for n in 0..i.frame_count() {
         let size = i.size(n);
         let Some(view) = i.as_bytes(n).and_then(|b| image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(size.width.0 as u32, size.height.0 as u32, b)) else { return i };
-        frames.push(image::Frame::from_parts(image::imageops::resize(&view, tw, th, image::imageops::FilterType::Triangle), 0, 0, i.delay(n)));
+        frames.push(image::Frame::from_parts(smaller(&view, tw, th), 0, 0, i.delay(n)));
     }
     Arc::new(RenderImage::new(frames))
+}
+
+/// Where it is see-through, each pixel's colour counts by how much of it is seen: the colour of
+/// what is not seen (black, mostly) darkened thin lines on nothing.
+fn smaller(i: &image::ImageBuffer<image::Rgba<u8>, &[u8]>, w: u32, h: u32) -> image::RgbaImage {
+    use image::imageops::{resize, FilterType::Triangle};
+    if i.pixels().all(|p| p.0[3] == 255) {
+        return resize(i, w, h, Triangle);
+    }
+    let seen = image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_fn(i.width(), i.height(), |x, y| {
+        let [b, g, r, a] = i.get_pixel(x, y).0.map(u16::from);
+        image::Rgba([b * a, g * a, r * a, a * 255])
+    });
+    let seen = resize(&seen, w, h, Triangle);
+    image::RgbaImage::from_fn(w, h, |x, y| {
+        let [b, g, r, a] = seen.get_pixel(x, y).0.map(u32::from);
+        let c = |v: u32| if a == 0 { 0 } else { ((v * 255 + a / 2) / a).min(255) as u8 };
+        image::Rgba([c(b), c(g), c(r), ((a + 127) / 255) as u8])
+    })
 }
 
 #[cfg(test)]
@@ -198,5 +217,17 @@ mod tests {
         assert_eq!(i.frame_count(), 3);
         assert_eq!(i.as_bytes(2).unwrap()[2], 32);
         assert_eq!(i.delay(2).numer_denom_ms(), (42, 1));
+    }
+
+    #[test]
+    fn a_thin_line_on_nothing_keeps_its_colour() {
+        // Every fourth column white, the rest see-through black.
+        let p = image::RgbaImage::from_fn(1280, 960, |x, _| if x % 4 == 0 { image::Rgba([255, 200, 100, 255]) } else { image::Rgba([0, 0, 0, 0]) });
+        let i = shrink(Arc::new(RenderImage::new(vec![image::Frame::new(p)])), BOX);
+        let px: Vec<&[u8]> = i.as_bytes(0).unwrap().chunks(4).collect();
+        assert!(px.iter().any(|p| p[3] > 40 && p[3] < 90), "the line is seen, faintly");
+        for p in px.iter().filter(|p| p[3] > 0) {
+            assert!(p[0] >= 253 && p[1].abs_diff(200) <= 2 && p[2].abs_diff(100) <= 2, "{p:?}");
+        }
     }
 }
