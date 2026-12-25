@@ -31,6 +31,8 @@ body.in #page { display: none; }
 .icon, .icon svg { display: flex; flex: none; }
 .space { flex: 1; min-width: 0; }
 .sub { font-size: 13px; color: var(--muted); }
+.time { flex: none; font-size: 12px; font-weight: 400; color: var(--muted); }
+.total { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
 /* By the words under a message; the finger has more room than it looks. */
 #app .undo { margin: -10px 0 -10px 2px; padding: 10px 8px; font-size: 13px; color: var(--link, currentColor); text-decoration: underline; }
 .quiet { font-size: 15px; color: var(--muted); }
@@ -163,6 +165,7 @@ body.in #page { display: none; }
 .relayed { display: inline-flex; align-items: center; gap: 4px; margin-left: 8px; vertical-align: bottom; }
 #app .stream { min-height: 56px; padding: 6px 8px 6px 10px; display: flex; align-items: center; gap: 12px; border-radius: 12px; background: var(--select); }
 .stream .live { flex: 1; font-weight: 600; color: var(--bright); }
+.stream .time { display: block; }
 .stream .sub { display: block; font-size: 14px; font-weight: 400; }
 .stream .spin { margin-right: 8px; flex: none; }
 .voices { display: flex; align-items: center; gap: 4px; font-size: 15px; }

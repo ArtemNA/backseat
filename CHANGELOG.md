@@ -2,6 +2,10 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.6.0-beta.4
+
+**How long in voice, how long live.** Beside everyone in voice you now see for how long they have been there, beside *Voice* for how long there has been someone at all, and under a stream for how long it goes on: in the Windows app, on the phone and in the browser. The time goes on over a lost connection, a restart or update of the app that brings the voice back, and a move from the PC to the phone; it starts again after leaving voice or ending the stream. For someone on an older version it shows only when they began while you were there. The server needs no update. The app's API has the times too.
+
 ## 0.6.0-beta.3
 
 **A phone connects and shows a stream sooner.** Where only the server's relay gets through, the page now goes over it after 2 seconds instead of 8 and looks for a direct way beside it at once: the pair moves there when there is one. With a friend's app older than 0.6.0-beta.2 it takes as long as before. The sign over a stream that is starting leaves with the first picture, and a slow start is not begun again. A tap on the stream no longer presses what is behind it.

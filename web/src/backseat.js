@@ -5,6 +5,7 @@ import { RoomChat } from './chat.js';
 import { Files } from './files.js';
 import * as filestore from './filestore.js';
 import { Idle } from './idle.js';
+import { Times } from './times.js';
 import * as kept from './kept.js';
 import { here, isPhone } from './install.js';
 import { Links } from './links.js';
@@ -51,7 +52,8 @@ class Place {
     this.room = new Room(saved.server, { room: saved.room, name: saved.name, title: saved.title, pass: saved.pass });
     this.links = new Links(this.room, { iceServers: ICE, without, phone: isPhone(here()) });
     this.idle = new Idle(this.room);
-    this.voice = new Voice(this.room, this.links, id => this.known.get(id)?.trusted === true);
+    this.times = new Times(this.room);
+    this.voice = new Voice(this.room, this.links, id => this.known.get(id)?.trusted === true, this.times);
     this.chat = new RoomChat(engine, { profile, name: saved.name, room: saved.room, links: this.links, title: saved.title ?? saved.room, push, sender: sender(saved.server, this.room), shows: id => this.room.peers.get(id)?.name ?? null });
     this.room.addEventListener('peer', () => this.chat.relist());
     this.signed = new Signed(this.room, this.chat);
@@ -241,7 +243,7 @@ export class Backseat extends EventTarget {
     links.addEventListener('relay-level', e => this.dispatchEvent(new CustomEvent('relay-level', { detail: e.detail })));
     voice.addEventListener('change', () => this.#changed());
     place.idle.set(this.#away);
-    place.idle.addEventListener('change', () => this.#changed());
+    for (const one of [place.idle, place.times]) one.addEventListener('change', () => this.#changed());
     place.signed.addEventListener('change', () => this.#changed());
     chat.addEventListener('peer', e => {
       const { peer, key, name, trusted } = e.detail;
@@ -499,7 +501,9 @@ export class Backseat extends EventTarget {
     if (!place.voice.members.size) place.chat.firstInVoice();
     this.speaking = place;
     place.voice.setState(this.mic, this.sound);
-    place.voice.join(track);
+    // Moved here from another device of ours, which leaves once we are in: the same person goes on.
+    const since = [...place.ours].filter(id => place.voice.members.has(id)).map(id => place.times.voice(id)).filter(at => at !== null);
+    place.voice.join(track, since.length ? Math.min(...since) : null);
     this.#state();
   }
 

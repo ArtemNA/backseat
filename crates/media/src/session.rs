@@ -12,6 +12,7 @@ use crate::host::Host;
 use crate::server_client::ServerClient;
 use crate::signal::Outbox;
 use crate::viewer::Viewer;
+use crate::since::{self, Began, Times};
 use crate::voice::{Voice, VoiceConfig};
 use protocol::{ClientMsg, PeerId, PeerInfo, Resume, ServerMsg};
 use std::collections::HashMap;
@@ -40,6 +41,9 @@ const IDLE: &str = "i/";
 /// "member <signature>": which of the people known there the sender is, before any link
 /// (`chat::Engine::sign_member`). Older versions ignore it.
 const MEMBER: &str = "k/";
+/// "voice <seconds> <seconds>": I am in voice for so long, and someone is; "live <seconds>": I
+/// stream for so long (`crate::since`). Older versions ignore both.
+const SINCE: &str = "e/";
 /// The longest signature taken: 64 bytes in base64.
 const MEMBER_MAX: usize = 88;
 /// The longest time away that is believed.
@@ -141,6 +145,8 @@ struct State {
     signer: Option<Arc<dyn Fn(PeerId) -> Option<String> + Send + Sync>>,
     /// What the others signed to us, not checked here.
     signed_peers: HashMap<PeerId, String>,
+    /// Since when who is in voice or streams.
+    times: Times,
 }
 
 /// Work for our stream that may take seconds (a viewer's branch made or torn down, the first
@@ -482,6 +488,11 @@ impl Session {
     /// A capture that fails for good (its window closed) ends the stream as Stop does, and
     /// `Event::LiveEnded` says why; the viewers would otherwise keep its last frame.
     pub fn start_streaming(self: &Arc<Self>, cfg: HostConfig) -> Result<Arc<Host>, String> {
+        self.start_streaming_since(cfg, None)
+    }
+
+    /// `start_streaming` of a stream that was only interrupted: it goes on since `began`.
+    pub fn start_streaming_since(self: &Arc<Self>, cfg: HostConfig, began: Option<since::Ms>) -> Result<Arc<Host>, String> {
         let host = Arc::new(Host::new(cfg)?);
         {
             let mut st = self.state.lock().unwrap();
@@ -489,8 +500,12 @@ impl Session {
                 return Err("already streaming".into());
             }
             st.host = Some(host.clone());
+            st.times.stream(Some(began.unwrap_or_else(since::now)));
         }
         self.client.send(ClientMsg::SetStreaming { streaming: true });
+        for id in self.others() {
+            self.tell_live(id);
+        }
         self.set_streaming_flag(true);
         let (s, h) = (Arc::downgrade(self), Arc::downgrade(&host));
         let spawned = std::thread::Builder::new().name("host-tend".into()).spawn(move || loop {
@@ -529,6 +544,7 @@ impl Session {
             let mut st = self.state.lock().unwrap();
             st.viewers.clear();
             st.waiting.clear();
+            st.times.stream(None);
             st.host.take()
         };
         self.client.send(ClientMsg::SetStreaming { streaming: false });
@@ -975,6 +991,48 @@ impl Session {
         }
     }
 
+    fn others(&self) -> Vec<PeerId> {
+        self.state.lock().unwrap().peers.iter().map(|p| p.id).filter(|id| *id != self.id).collect()
+    }
+
+    fn tell_live(&self, id: PeerId) {
+        let said = self.state.lock().unwrap().times.say_stream(since::now());
+        if let Some(said) = said {
+            self.client.to_peer(id).send(&format!("{SINCE}live"), &said);
+        }
+    }
+
+    /// Tells `id` that we are in voice, and for how long.
+    fn tell_voice(&self, id: PeerId, how: &str) {
+        self.voice_link(id).send("hi", how);
+        let said = self.state.lock().unwrap().times.say_voice(since::now());
+        if let Some(said) = said {
+            self.client.to_peer(id).send(&format!("{SINCE}voice"), &said);
+        }
+    }
+
+    /// Since when we are in voice here, to go on from there (`join_voice_since`).
+    pub fn voice_began(&self) -> Option<Began> {
+        self.state.lock().unwrap().times.began()
+    }
+
+    /// Since when `id` is in voice, we too; None: not in it, or not known.
+    pub fn voice_since(&self, id: PeerId) -> Option<since::Ms> {
+        let st = self.state.lock().unwrap();
+        if id == self.id { st.times.began().map(|b| b.mine) } else { st.times.voice_of(id) }
+    }
+
+    /// Since when there is someone in voice.
+    pub fn room_voice_since(&self) -> Option<since::Ms> {
+        self.state.lock().unwrap().times.room()
+    }
+
+    /// Since when `id` streams, we too.
+    pub fn live_since(&self, id: PeerId) -> Option<since::Ms> {
+        let st = self.state.lock().unwrap();
+        if id == self.id { st.times.my_stream() } else { st.times.stream_of(id) }
+    }
+
     /// What the others signed to say who they are, to be checked (`chat::Engine::signed_member`).
     pub fn signed_peers(&self) -> HashMap<PeerId, String> {
         self.state.lock().unwrap().signed_peers.clone()
@@ -987,6 +1045,11 @@ impl Session {
 
     /// Joins the room's voice chat: everyone else in it connects with us.
     pub fn join_voice(&self, cfg: VoiceConfig) -> Result<Arc<Voice>, String> {
+        self.join_voice_since(cfg, None)
+    }
+
+    /// `join_voice` after a voice that was only interrupted: it goes on since `began`.
+    pub fn join_voice_since(&self, cfg: VoiceConfig, began: Option<Began>) -> Result<Arc<Voice>, String> {
         let _one = self.voice_join.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(v) = self.voice() {
             return Ok(v);
@@ -999,10 +1062,11 @@ impl Session {
         let (others, members) = {
             let mut st = self.state.lock().unwrap();
             st.voice = Some(voice.clone());
+            st.times.joined(began, since::now());
             (st.peers.iter().map(|p| p.id).filter(|id| *id != self.id).collect::<Vec<_>>(), st.voice_members.clone())
         };
         for id in others {
-            self.voice_link(id).send("hi", crate::voice::JOIN);
+            self.tell_voice(id, crate::voice::JOIN);
         }
         // Those already known to be in voice (see `voice_connect`).
         for id in members {
@@ -1012,8 +1076,13 @@ impl Session {
     }
 
     pub fn leave_voice(&self) {
-        let Some(v) = self.state.lock().unwrap().voice.take() else { return };
-        for id in self.peers().iter().map(|p| p.id).filter(|id| *id != self.id) {
+        let v = {
+            let mut st = self.state.lock().unwrap();
+            let Some(v) = st.voice.take() else { return };
+            st.times.left();
+            v
+        };
+        for id in self.others() {
             self.voice_link(id).send("bye", "");
         }
         v.stop();
@@ -1138,6 +1207,7 @@ impl Session {
             "hi" => {
                 let (new, voice) = {
                     let mut st = self.state.lock().unwrap();
+                    st.times.entered(from, payload == crate::voice::JOIN, since::now());
                     (st.voice_members.insert(from), st.voice.clone())
                 };
                 if new {
@@ -1157,7 +1227,7 @@ impl Session {
                     }
                     if !v.has(from) {
                         // Our answer first, so it reaches them before our "via" does.
-                        self.voice_link(from).send("hi", "");
+                        self.tell_voice(from, "");
                         self.voice_connect(&v, from);
                     }
                     self.send_voice_state(from);
@@ -1195,6 +1265,7 @@ impl Session {
         let (was, voice) = {
             let mut st = self.state.lock().unwrap();
             st.voice_states.remove(&id);
+            st.times.gone(id);
             (st.voice_members.remove(&id), st.voice.clone())
         };
         if let Some(v) = voice {
@@ -1212,8 +1283,9 @@ impl Session {
                 self.update_peer(peer);
                 // Newcomers learn who is in voice from those in it.
                 if self.voice().is_some() {
-                    self.voice_link(id).send("hi", "");
+                    self.tell_voice(id, "");
                 }
+                self.tell_live(id);
                 if let Some(c) = self.chat() {
                     c.hello(id);
                 }
@@ -1257,6 +1329,7 @@ impl Session {
                 self.state.lock().unwrap().game_peers.remove(&id);
                 self.state.lock().unwrap().idle_peers.remove(&id);
                 self.state.lock().unwrap().signed_peers.remove(&id);
+                self.state.lock().unwrap().times.streams(id, false, true, since::now());
             }
             ServerMsg::SubscribeRequest { viewer, quality } => self.host_op(HostOp::Subscribe { viewer, quality, wait: None }),
             ServerMsg::UnsubscribeRequest { viewer } => self.host_op(HostOp::Drop { viewer }),
@@ -1327,6 +1400,13 @@ impl Session {
                     if let Some(peers) = peers {
                         let _ = self.events.send(Event::Peers(peers));
                     }
+                } else if kind.strip_prefix(SINCE) == Some("voice") {
+                    self.state.lock().unwrap().times.told_voice(from, &payload, since::now());
+                } else if kind.strip_prefix(SINCE) == Some("live") {
+                    let mut st = self.state.lock().unwrap();
+                    if st.peers.iter().any(|p| p.id == from && p.streaming) {
+                        st.times.told_stream(from, &payload, since::now());
+                    }
                 } else if let Some(k) = kind.strip_prefix(TO_VIEWER) {
                     let w = self.state.lock().unwrap().watches.get(&from).cloned();
                     if let Some(w) = w {
@@ -1378,7 +1458,11 @@ impl Session {
                     peers.extend(me);
                     let live = |id: &PeerId| peers.iter().any(|p| p.id == *id && p.streaming);
                     let gone_watches: Vec<PeerId> = st.watches.keys().filter(|id| !live(id)).copied().collect();
-                    st.peers = peers.clone();
+                    let was = std::mem::replace(&mut st.peers, peers.clone());
+                    for p in was.iter().chain(&peers).filter(|p| p.id != self.id) {
+                        let of = |all: &[PeerInfo]| all.iter().any(|x| x.id == p.id && x.name == p.name && x.streaming);
+                        st.times.streams(p.id, of(&peers), of(&was), since::now());
+                    }
                     (peers, gone_watches, renamed)
                 };
                 eprintln!("session: back on the server; {} watches gone meanwhile", gone_watches.len());
@@ -1422,6 +1506,7 @@ impl Session {
                     self.tell_game(id);
                     self.tell_idle(id);
                     self.tell_member(id);
+                    self.tell_live(id);
                 }
                 // Chat: links with who left meanwhile go; the others hear "hi" again (a link
                 // that broke meanwhile is made anew by its keepalive).
@@ -1442,7 +1527,7 @@ impl Session {
                         self.voice_gone(id);
                     }
                     for id in here.into_iter().filter(|id| *id != self.id) {
-                        self.voice_link(id).send("hi", "");
+                        self.tell_voice(id, "");
                     }
                 }
             }
@@ -1456,6 +1541,8 @@ impl Session {
         peer.name = shown_name(&peer.name, peer.id);
         let peers = {
             let mut st = self.state.lock().unwrap();
+            let was = st.peers.iter().any(|p| p.id == peer.id && p.streaming);
+            st.times.streams(peer.id, peer.streaming, was, since::now());
             match st.peers.iter_mut().find(|p| p.id == peer.id) {
                 Some(p) => {
                     if p.name != peer.name {
@@ -1661,5 +1748,37 @@ mod tests {
             }
         }
         assert_eq!(errors, ["payload too large"]);
+    }
+
+    /// A friend on this version and one on 0.5.4, both in voice and one streaming before we came.
+    #[test]
+    fn times_are_taken_from_who_tells_them() {
+        let peer = |id, streaming| PeerInfo { id, name: format!("P{id}"), streaming };
+        let (client, _out) = ServerClient::local(1, vec![peer(2, true), peer(3, true)]);
+        let (server, rx) = mpsc::channel();
+        let (s, _events) = Session::run(client, rx, "room", "Ann", false).unwrap();
+        let say = |from, kind: &str, payload: &str| server.send(ServerMsg::Signal { from, kind: kind.into(), payload: payload.into() }).unwrap();
+        say(3, "c/hi", "");
+        say(2, "c/hi", "");
+        say(2, "e/voice", "600 7500");
+        say(2, "e/live", "300");
+        say(3, "c/state", "1 0");
+        let wait = Instant::now();
+        while s.voice_states().is_empty() {
+            assert!(wait.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mins = |at: Option<since::Ms>| at.map(|at| (since::now() - at) / 60_000);
+        assert_eq!((mins(s.voice_since(2)), mins(s.voice_since(3)), mins(s.room_voice_since())), (Some(10), None, Some(125)));
+        assert_eq!((mins(s.live_since(2)), mins(s.live_since(3))), (Some(5), None));
+        server.send(ServerMsg::PeerUpdated { peer: peer(3, false) }).unwrap();
+        server.send(ServerMsg::PeerUpdated { peer: peer(3, true) }).unwrap();
+        server.send(ServerMsg::PeerLeft { id: 2 }).unwrap();
+        let wait = Instant::now();
+        while s.peers().len() > 2 || s.live_since(2).is_some() {
+            assert!(wait.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!((mins(s.live_since(3)), s.voice_since(2)), (Some(0), None), "its stream began while we were here");
     }
 }

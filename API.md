@@ -150,14 +150,15 @@ No token needed. Use it to check that the address is right.
     "server": "wss://example.com/ws",
     "direct": null,
     "reconnecting": false,
+    "voice_secs": 6120,
     "me": 12,
     "members": [
       { "id": 12, "name": "Alex", "me": true, "streaming": true, "watching": false,
         "in_voice": true, "speaking": false, "mic_muted": false, "deafened": false,
-        "volume": null },
+        "voice_secs": 2700, "live_secs": 754, "volume": null },
       { "id": 15, "name": "Maria", "me": false, "streaming": false, "watching": false,
         "in_voice": true, "speaking": true, "mic_muted": false, "deafened": false,
-        "volume": 100 }
+        "voice_secs": 6120, "live_secs": null, "volume": 100 }
     ]
   },
   "background_rooms": [],
@@ -186,12 +187,14 @@ No token needed. Use it to check that the address is right.
 | `room.server` | The signaling server, `null` if unknown. |
 | `room.direct` | `"connected"` or `"waiting"` for a direct connection (beta, no server), else `null`. |
 | `room.me` | Your own member id. |
+| `room.voice_secs` | For how many seconds there has been someone in the room's voice (0.6), `null` when nobody is or it is not known. |
 | `room.members[]` | Everyone in the room, you included (`me: true`). Someone here with a PC and a phone (not released yet) is one member: the device that speaks, streams or is watched, else the one they are at; its `id` changes when that moves to the other device. Two only while both do something. |
 | `members[].streaming` | They are live; you can watch them. |
 | `members[].watching` | You are watching them. |
 | `members[].game` | The game they play (0.4), `null` when none or when they do not share it in this room. For you: only while it is shared here. |
 | `members[].away` | Connected here with another room open (the app shows *In another room*). |
 | `members[].in_voice`, `speaking`, `mic_muted`, `deafened` | Voice chat state. `speaking` is true while their sound is above the speaking threshold. |
+| `members[].voice_secs`, `live_secs` | For how many seconds they have been in voice and streaming (0.6), as they say themselves; `null` when they are not. Also `null` when it is not known: someone with a version before 0.6.0-beta.4 who began before you came. |
 | `members[].voice_link` | Our voice connection with them, while we are both in voice (else null): `connecting`, `punching` (no direct connection, a hole is being punched in the NAT), `punched` (connected through that hole), `relayed` (over the server's TURN relay: nothing direct worked, or the server puts the relay first) or `direct`. While `relayed`, streams go between you only if the server's owner allowed them on the relay (by default not). |
 | `members[].volume` | How loud they are for you, percent (100: as they speak); `null` for you, for those not in voice, and for everyone while your voice is in another room. |
 | `game` | The game you play (0.4; the bar above your name in the app), `null` when none: `name`, and `shared`: shown to the open room's members (see `/game/share`). |

@@ -698,6 +698,7 @@ fn status(core: &Arc<Core>) -> Value {
             "server": cur.map(|c| c.server.clone()),
             "direct": s.direct,
             "reconnecting": s.reconnecting,
+            "voice_secs": s.voice_secs,
             "me": s.me,
             "members": s.peers.iter().map(|p| {
                 let in_voice = v.members.contains(&p.id);
@@ -712,6 +713,9 @@ fn status(core: &Arc<Core>) -> Value {
                     // Away from the computer for this many seconds, null while here.
                     "idle": p.idle,
                     "in_voice": in_voice,
+                    // For how long; null: not, or not known since when.
+                    "voice_secs": p.voice_secs,
+                    "live_secs": p.live_secs,
                     "speaking": v.speaking.contains(&p.id),
                     "mic_muted": in_voice && if p.me { v.mic_muted || v.deafened } else { v.muted.contains(&p.id) },
                     "deafened": in_voice && if p.me { v.deafened } else { v.deaf.contains(&p.id) },
