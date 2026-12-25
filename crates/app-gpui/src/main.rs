@@ -714,8 +714,7 @@ impl Shell {
             let (scope, name) = (scope.clone(), r.label());
             ui::radio(id, t(key), right == want).when(server_deny, |d| d.opacity(0.5)).on_click(cx.listener(move |this, _, _, cx| {
                 this.room_menu = None;
-                let (scope, name) = (scope.clone(), name.clone());
-                cx.background_executor().spawn(async move { file_rights::set(&scope, want, &name) }).detach();
+                file_rights::change(scope.clone(), want, name.clone());
                 cx.notify();
             }))
         };

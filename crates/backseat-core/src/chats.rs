@@ -1228,6 +1228,18 @@ pub fn chat_any_room() -> Option<String> {
 /// Sends `text` to a room's chat `conv`. Blocks a moment when the text has a link and
 /// `previews` is on (its preview is fetched first, up to a few seconds).
 pub fn chat_send(room: &str, conv: &str, text: &str, previews: bool) -> Result<(), String> {
+    let (room, to, text) = (room.to_string(), conv.to_string(), text.to_string());
+    in_turn(conv, move || chat_send_now(&room, &to, &text, previews))
+}
+
+/// Runs `f` after all we sent to chat `conv` before, and waits for its answer, however long:
+/// nothing asked to be sent is dropped. A message gets its time when it goes, after its
+/// links' previews are fetched or its files hashed: one asked later went before it.
+fn in_turn(conv: &str, f: impl FnOnce() -> Result<(), String> + Send + 'static) -> Result<(), String> {
+    crate::queue::add(crate::queue::Group::Chat(conv.into()), f).recv().unwrap_or_else(|_| Err("internal error".into()))
+}
+
+fn chat_send_now(room: &str, conv: &str, text: &str, previews: bool) -> Result<(), String> {
     let (e, alive) = engine(room).ok_or("no chat in this room")?;
     if !alive {
         return Err("offline".into());
@@ -1247,6 +1259,11 @@ fn preview_of(url: &str) -> Option<chat::Embed> {
 /// Shares files in a room's chat `conv` (with `text`, which may be empty). Blocks while they
 /// are hashed (a second or so a gigabyte).
 pub fn chat_share(room: &str, conv: &str, text: &str, paths: &[std::path::PathBuf]) -> Result<(), String> {
+    let (room, to, text, paths) = (room.to_string(), conv.to_string(), text.to_string(), paths.to_vec());
+    in_turn(conv, move || chat_share_now(&room, &to, &text, &paths))
+}
+
+fn chat_share_now(room: &str, conv: &str, text: &str, paths: &[std::path::PathBuf]) -> Result<(), String> {
     let (e, alive) = engine(room).ok_or("no chat in this room")?;
     if !alive {
         return Err("offline".into());
@@ -1477,6 +1494,30 @@ mod caps_tests {
         assert_eq!(file_caps(Some(8.0), true, true, 40.0, true), (0, 0), "full speed set");
     }
 }
+#[cfg(test)]
+mod order_tests {
+    use crate::queue::{add, Group};
+    use std::time::Duration;
+
+    /// While something slow is being sent to a chat, what is sent there next waits for it; other
+    /// chats do not.
+    #[test]
+    fn a_chat_keeps_the_order_and_holds_up_no_other() {
+        let (go, slow) = std::sync::mpsc::channel::<()>();
+        add(Group::Chat("room:order-a".into()), move || slow.recv());
+        let send = |conv: &'static str| std::thread::spawn(move || super::chat_send("no-such-room", conv, "hi", false));
+        let share = std::thread::spawn(|| super::chat_share("no-such-room", "room:order-a", "", &[]));
+        let text = send("room:order-a");
+        let no_room = Err("no chat in this room".to_string());
+        assert_eq!(send("room:order-b").join().unwrap(), no_room);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!share.is_finished() && !text.is_finished());
+        drop(go);
+        assert_eq!(share.join().unwrap(), no_room);
+        assert_eq!(text.join().unwrap(), no_room);
+    }
+}
+
 #[cfg(test)]
 mod auto_tests {
     use super::auto_picture;
