@@ -302,11 +302,9 @@ impl Shell {
         self.dialogs.open.is_some()
     }
 
-    /// "Hear yourself" on or off. Opens the microphone and the noise filter: off the UI
-    /// thread (`core::in_order`); a failure shows under the button.
+    /// "Hear yourself" on or off; a failure shows under the button.
     pub fn set_mic_test(&mut self, on: bool, cx: &mut Context<Self>) {
-        let c = self.core.clone();
-        let rx = core::in_order(move || core::set_mic_test(&c, on));
+        let rx = core::set_mic_test(&self.core, on);
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let ex = cx.background_executor().clone();
             let r = ex.spawn(async move { rx.recv() }).await.unwrap_or(Ok(()));
@@ -328,9 +326,8 @@ impl Shell {
         if let Some(st) = self.dialogs.settings.take() {
             self.dialogs.last_update = st.update;
         }
-        // The microphone test lives only while the settings are open (stopped off the UI thread).
-        let c = self.core.clone();
-        let _ = core::in_order(move || core::stop_mic_test(&c));
+        // The microphone test lives only while the settings are open.
+        core::set_mic_test(&self.core, false);
         cx.notify();
     }
 
@@ -736,7 +733,7 @@ impl Shell {
                         }
                         Err(e) => {
                             g.error = match e.as_str() {
-                                core::SETTLE_BUSY => Some(t("notice.last_action_busy").to_string()),
+                                core::QUEUE_BUSY => Some(t("notice.last_action_busy").to_string()),
                                 // The dialog says so itself, for as long as it is so.
                                 core::NOBODY_TO_STREAM => None,
                                 core::NO_ENCODER => Some(t("golive.no_encoder").to_string()),
@@ -2342,9 +2339,7 @@ pub fn test_dialogs(window: &mut Window, cx: &mut Context<Shell>) {
                 s.open_settings(tab, window, cx);
                 // "voicetest": the microphone test on (a tone with STREAMER_APP_TEST_VOICE).
                 if test {
-                    if let Err(e) = core::set_mic_test(&s.core, true) {
-                        eprintln!("test: mic test failed: {e}");
-                    }
+                    s.set_mic_test(true, cx);
                 }
             });
             if test {

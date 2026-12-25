@@ -20,6 +20,9 @@ pub enum Group {
     Stream,
     /// The file with the settings and rooms (`state_update`).
     Settings,
+    /// A test's own.
+    #[cfg(test)]
+    Test(&'static str),
 }
 
 /// Why an action asked with `wait` gave no answer.
@@ -166,17 +169,12 @@ pub(crate) fn waiting(group: &Group) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::Group::Test;
     use super::*;
     use std::sync::mpsc::Sender;
-    use std::sync::{Arc, MutexGuard};
+    use std::sync::Arc;
 
     const LONG: Duration = Duration::from_secs(20);
-
-    /// One test at a time: they share the groups.
-    fn alone() -> MutexGuard<'static, ()> {
-        static ONE: Mutex<()> = Mutex::new(());
-        ONE.lock().unwrap_or_else(|e| e.into_inner())
-    }
 
     /// An action that runs until the returned sender is used or dropped; running once this returns.
     fn hold(group: Group) -> Sender<()> {
@@ -202,59 +200,54 @@ mod tests {
 
     #[test]
     fn every_action_runs_in_the_order_asked() {
-        let _one = alone();
         let log = Log::default();
         for i in 0..200 {
-            add(Group::Voice, note(&log, i.to_string()));
+            add(Test("order"), note(&log, i.to_string()));
         }
-        settle(Group::Voice, LONG).unwrap();
+        settle(Test("order"), LONG).unwrap();
         assert_eq!(noted(&log), (0..200).map(|i| i.to_string()).collect::<Vec<_>>());
     }
 
     #[test]
     fn a_slow_action_holds_up_only_its_own_queue() {
-        let _one = alone();
-        let _held = hold(Group::Voice);
-        let voice = add(Group::Voice, || ());
-        assert_eq!(add(Group::Stream, || 7).recv_timeout(LONG), Ok(7));
+        let _held = hold(Test("slow"));
+        let voice = add(Test("slow"), || ());
+        assert_eq!(add(Test("another than slow"), || 7).recv_timeout(LONG), Ok(7));
         assert!(voice.try_recv().is_err(), "it waits for the one before it");
     }
 
     #[test]
     fn the_latest_replaces_only_its_own_kind() {
-        let _one = alone();
         let log = Log::default();
-        let held = hold(Group::Voice);
-        add(Group::Voice, note(&log, "join"));
-        let old = latest(Group::Voice, "settings", note(&log, "settings 1"));
-        latest(Group::Voice, "test", note(&log, "test on"));
-        latest(Group::Voice, "settings", note(&log, "settings 2"));
-        latest(Group::Voice, "settings", note(&log, "settings 3"));
+        let held = hold(Test("latest"));
+        add(Test("latest"), note(&log, "join"));
+        let old = latest(Test("latest"), "settings", note(&log, "settings 1"));
+        latest(Test("latest"), "test", note(&log, "test on"));
+        latest(Test("latest"), "settings", note(&log, "settings 2"));
+        latest(Test("latest"), "settings", note(&log, "settings 3"));
         assert!(old.recv_timeout(LONG).is_err(), "told that it will not run");
         drop(held);
-        settle(Group::Voice, LONG).unwrap();
+        settle(Test("latest"), LONG).unwrap();
         assert_eq!(noted(&log), ["join", "test on", "settings 3"]);
     }
 
     #[test]
     fn one_that_waited_too_long_does_not_run_later() {
-        let _one = alone();
         let log = Log::default();
-        let held = hold(Group::Stream);
-        assert_eq!(wait(Group::Stream, Duration::from_millis(50), note(&log, "late")), Err(Refused::Busy));
-        assert_eq!(settle(Group::Stream, Duration::from_millis(50)), Err(Refused::Busy));
+        let held = hold(Test("late"));
+        assert_eq!(wait(Test("late"), Duration::from_millis(50), note(&log, "late")), Err(Refused::Busy));
+        assert_eq!(settle(Test("late"), Duration::from_millis(50)), Err(Refused::Busy));
         drop(held);
-        settle(Group::Stream, LONG).unwrap();
+        settle(Test("late"), LONG).unwrap();
         assert!(noted(&log).is_empty());
     }
 
     #[test]
     fn one_that_began_is_waited_for_past_the_limit() {
-        let _one = alone();
         let (began, begun) = channel();
         let (go, held) = channel::<()>();
         let asked = std::thread::spawn(move || {
-            wait(Group::Stream, Duration::from_millis(50), move || {
+            wait(Test("began"), Duration::from_millis(50), move || {
                 began.send(()).unwrap();
                 let _ = held.recv();
                 7
@@ -269,37 +262,34 @@ mod tests {
 
     #[test]
     fn a_panic_ends_only_its_own_action() {
-        let _one = alone();
         // Also one that holds a lock.
         static HELD: Mutex<()> = Mutex::new(());
-        let broke = add(Group::Voice, || {
+        let broke = add(Test("panic"), || {
             let _held = HELD.lock().unwrap_or_else(|e| e.into_inner());
             panic!("a test's own")
         });
-        assert_eq!(add(Group::Voice, || 7).recv_timeout(LONG), Ok(7));
+        assert_eq!(add(Test("panic"), || 7).recv_timeout(LONG), Ok(7));
         assert!(broke.recv_timeout(LONG).is_err());
-        assert_eq!(wait(Group::Voice, LONG, || panic!("a test's own")), Err::<(), _>(Refused::Broke));
-        assert_eq!(wait(Group::Voice, LONG, || 7), Ok(7));
+        assert_eq!(wait(Test("panic"), LONG, || panic!("a test's own")), Err::<(), _>(Refused::Broke));
+        assert_eq!(wait(Test("panic"), LONG, || 7), Ok(7));
     }
 
     #[test]
     fn a_queue_is_not_waited_for_inside_a_queue() {
-        let _one = alone();
-        let inside = add(Group::Voice, || (wait(Group::Stream, LONG, || ()), settle(Group::Voice, LONG)));
+        let inside = add(Test("inside"), || (wait(Test("another than inside"), LONG, || ()), settle(Test("inside"), LONG)));
         assert_eq!(inside.recv_timeout(LONG), Ok((Err(Refused::Inside), Err(Refused::Inside))));
     }
 
     #[test]
     fn actions_asked_from_many_threads_all_run() {
-        let _one = alone();
         let log = Log::default();
         std::thread::scope(|s| {
             for t in 0..8 {
                 let log = &log;
-                s.spawn(move || (0..100).for_each(|i| drop(add(Group::Voice, note(log, format!("{t} {i}"))))));
+                s.spawn(move || (0..100).for_each(|i| drop(add(Test("threads"), note(log, format!("{t} {i}"))))));
             }
         });
-        settle(Group::Voice, LONG).unwrap();
+        settle(Test("threads"), LONG).unwrap();
         let log = noted(&log);
         assert_eq!(log.len(), 800);
         for t in 0..8 {

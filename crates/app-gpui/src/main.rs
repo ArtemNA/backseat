@@ -48,6 +48,7 @@ use gpui_kit::*;
 actions!(backseat, [VideoBadge, VideoStats, VideoFullscreen, VideoWindowed]);
 use i18n::{t, tf, tu};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -950,13 +951,11 @@ impl Shell {
         .detach();
     }
 
-    /// Runs a slower core call (`core::in_order`: in the order asked, off the UI thread) and
-    /// draws again once it is done.
-    pub(crate) fn in_order_then_tick(&mut self, f: impl FnOnce() + Send + 'static, cx: &mut Context<Self>) {
-        let rx = core::in_order(f);
+    /// Draws again once an action in a queue (`core::queue`) is done.
+    pub(crate) fn tick_after(&mut self, done: Receiver<()>, cx: &mut Context<Self>) {
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let ex = cx.background_executor().clone();
-            let _ = ex.spawn(async move { rx.recv() }).await;
+            let _ = ex.spawn(async move { done.recv() }).await;
             let _ = this.update(cx, |s, cx| {
                 s.snap.voice = core::voice_view(&s.core);
                 s.tick(cx);
@@ -1219,8 +1218,7 @@ impl Shell {
                     })),
             )
             .child(icon_button("voice-leave", "icons/phone-off.svg", t("voice.leave")).text_color(rgb(ui::DANGER_TEXT)).on_click(cx.listener(|s, _, _, cx| {
-                let c = s.core.clone();
-                s.in_order_then_tick(move || core::leave_voice(&c), cx);
+                s.tick_after(core::leave_voice(&s.core), cx);
             })))
     }
 
@@ -1237,7 +1235,7 @@ impl Shell {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
                 if let Err(e) = &result {
-                    let text = if e == core::SETTLE_BUSY { t("notice.last_action_busy") } else { tf("voice.failed", &[("e", e)]) };
+                    let text = if e == core::QUEUE_BUSY { t("notice.last_action_busy") } else { tf("voice.failed", &[("e", e)]) };
                     s.problem(text, Some(notice::Again::Voice));
                 }
                 s.snap.voice = core::voice_view(&s.core);
@@ -1858,8 +1856,7 @@ fn main() {
             window.on_window_should_close(cx, move |_, cx| {
                 if close.close_to_tray.load(Ordering::SeqCst) {
                     // The window goes, and the microphone test with it.
-                    let c = close.clone();
-                    let _ = core::in_order(move || core::stop_mic_test(&c));
+                    core::set_mic_test(&close, false);
                     hide_main_window();
                     eprintln!("window: hidden in the tray");
                     return false;
