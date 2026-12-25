@@ -9,6 +9,7 @@ mod seltext;
 mod dialogs;
 mod theme;
 mod layout;
+mod rows;
 mod search_ui;
 mod api_chat;
 mod phone_ui;
@@ -1390,7 +1391,7 @@ pub(crate) fn icon_button(id: &'static str, icon: &'static str, tip: SharedStrin
 /// content: it moved away with it, its thumb stuck at the top. The caller sizes the wrapper this
 /// returns (flex_1, a width); `area` fills it.
 #[track_caller]
-pub(crate) fn scroll_y(area: Stateful<Div>, handle: &ScrollHandle) -> Div {
+pub(crate) fn scroll_y<H: gpui_kit::component::scroll::ScrollbarHandle + Clone>(area: impl IntoElement + Styled, handle: &H) -> Div {
     use gpui_kit::component::scroll::Scrollbar;
     let wrap = div().relative().flex().flex_col().min_h_0().min_w_0();
     let bar = Scrollbar::vertical(handle).id(ElementId::CodeLocation(*std::panic::Location::caller())).viewport_from_layout();

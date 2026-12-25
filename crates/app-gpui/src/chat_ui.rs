@@ -16,6 +16,19 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Tests only: when the app's chat was first drawn, for STREAMER_DEBUG_CHAT_GROW_MS.
+fn grow_start() -> Instant {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *START.get_or_init(Instant::now)
+}
+
+/// Tests only: by how much the chat's end has grown (STREAMER_DEBUG_CHAT_GROW_MS, `_PX`).
+fn grown() -> Option<f32> {
+    let ms = std::env::var("STREAMER_DEBUG_CHAT_GROW_MS").ok()?.parse::<u64>().ok()?;
+    let px = std::env::var("STREAMER_DEBUG_CHAT_GROW_PX").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(300.);
+    (grow_start().elapsed() >= Duration::from_millis(ms)).then_some(px)
+}
+
 /// Messages shown (the newest).
 const SHOWN: usize = 300;
 
@@ -40,7 +53,11 @@ pub struct ChatPanel {
     pub(crate) room: String,
     pub conv: Option<String>,
     pub input: Entity<TextareaState>,
-    scroll: ScrollHandle,
+    /// The messages on screen, scrolled (`rows`).
+    rows: crate::rows::Rows,
+    /// How far the code blocks are scrolled sideways, by message and block (a row off the
+    /// screen keeps nothing of its own).
+    code_scroll: std::cell::RefCell<HashMap<(String, usize), ScrollHandle>>,
     /// The messages' list takes the focus after a drag selected text in it: Ctrl+C then goes
     /// up from it to the window's Copy (gpui-base's Root), which copies the selection. With
     /// nothing focused it reached nothing (review 2026-12-04); in the message box it is the
@@ -59,21 +76,15 @@ pub struct ChatPanel {
     pub(crate) msgs: Vec<MsgView>,
     /// Spoilers shown (message id, span).
     revealed: HashSet<(String, usize)>,
-    /// Preview pictures by message id and index.
-    images: HashMap<(String, usize), Arc<Image>>,
+    /// Preview pictures by message id and index, with their width to height (their place is
+    /// kept before they are decoded: a row off the screen is not measured again when they are).
+    images: HashMap<(String, usize), (Arc<Image>, f32)>,
     /// What was copied last, and when (the button says "Copied" a moment).
     copied: Option<(String, Instant)>,
     pub sending: bool,
     pub error: Option<String>,
     /// Scroll to the end at the next draw (a new message, a chat opened).
     stick: bool,
-    /// At the end and kept there while what is above grows (a link's preview or a picture
-    /// that comes after the chat was scrolled: it opened short of the end, 2026-12-02),
-    /// until the user scrolls up. With the bottom of the content the last draw saw.
-    follow: bool,
-    last_max: Pixels,
-    /// How far it was scrolled the draw before: only the reader moves it up.
-    last_off: Pixels,
     /// Tests: the last line written.
     reported: String,
     /// The box's placeholder as set last.
@@ -136,7 +147,7 @@ impl ChatPanel {
             }
         });
         let open = settings().get("chat.open").and_then(|v| v.as_bool()).unwrap_or(true);
-        ChatPanel { open, room: String::new(), conv: None, input, scroll: ScrollHandle::new(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, follow: true, last_max: px(0.), last_off: px(0.), reported: String::new(), placeholder: String::new(), files: HashMap::new(), foreign: HashSet::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, reading: false, asked_seen: 0, need_full: true, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], lightbox: None, img_cache: None, dims: Default::default(), dims_wait: Default::default(), parsed: Default::default(), _sub }
+        ChatPanel { open, room: String::new(), conv: None, input, rows: crate::rows::Rows::new(), code_scroll: Default::default(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), foreign: HashSet::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, reading: false, asked_seen: 0, need_full: true, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], lightbox: None, img_cache: None, dims: Default::default(), dims_wait: Default::default(), parsed: Default::default(), _sub }
     }
 
     /// The chat on screen.
@@ -373,6 +384,10 @@ impl Shell {
         p.file_seen = r.ask.file_gen;
         if !r.ask.full {
             p.files = r.files;
+            // (A picture here now is taller than its card was.)
+            for (i, _) in p.msgs.iter().enumerate().filter(|(_, m)| !m.files.is_empty()) {
+                p.rows.measure(i..i + 1);
+            }
             return;
         }
         // Asked to read again meanwhile (`seen` set to MAX): that stands.
@@ -386,8 +401,7 @@ impl Shell {
         let msgs = r.msgs;
         // New at the end and we were at (or near) the bottom: follow it.
         let near_bottom = {
-            let max = p.scroll.max_offset().y;
-            let off = -p.scroll.offset().y;
+            let (off, max) = p.rows.scrolled();
             max - off < px(80.)
         };
         if msgs.last().map(|m| &m.id) != p.msgs.last().map(|m| &m.id) && (near_bottom || msgs.last().is_some_and(|m| m.mine)) {
@@ -407,7 +421,11 @@ impl Shell {
         p.files = r.files;
         p.foreign = r.foreign;
         p.parsed.borrow_mut().retain(|id, _| msgs.iter().any(|m| &m.id == id));
-        p.msgs = msgs;
+        p.code_scroll.borrow_mut().retain(|(id, _), _| msgs.iter().any(|m| &m.id == id));
+        let old = std::mem::replace(&mut p.msgs, msgs);
+        let ids = |l: &'_ [MsgView]| l.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        let (old, new) = (ids(&old), ids(&p.msgs));
+        p.rows.change(&old.iter().map(String::as_str).collect::<Vec<_>>(), &new.iter().map(String::as_str).collect::<Vec<_>>());
     }
 
     /// Opens a chat: None, the room's; Some, a private one (on "Home").
@@ -830,47 +848,16 @@ impl Shell {
     /// The chat itself: its messages (scrolling), a notice, and the box to write in. Fills
     /// the space it is given (the middle column under the stage, or "Home").
     pub fn chat_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        // The "new" line's place among the scrolled children (each message is one).
-        let new_ix = self.chat.new_from.as_ref().and_then(|id| self.chat.msgs.iter().position(|m| &m.id == id));
         if self.chat.jump_new {
             self.chat.jump_new = false;
-            if let Some(ix) = new_ix {
-                // Opened at the line, not kept at the end (it was taken back to the end when the
-                // chat before was shorter, review 2026-12-02).
-                self.chat.follow = false;
-                // A little of what was read stays above the line.
-                let handle = self.chat.scroll.clone();
-                handle.scroll_to_top_of_item(ix);
-                window.on_next_frame(move |_, _| handle.scroll_to_top_of_item(ix));
+            let p = &mut self.chat;
+            if let Some(ix) = p.new_from.as_ref().and_then(|id| p.msgs.iter().position(|m| &m.id == id)) {
+                p.rows.open_at(ix);
             }
         } else if self.chat.stick {
             self.chat.stick = false;
-            self.chat.follow = true;
-            self.chat.scroll.scroll_to_bottom();
-            // Once more after layout (the newest message's height is known only then).
-            let handle = self.chat.scroll.clone();
-            window.on_next_frame(move |_, _| handle.scroll_to_bottom());
-        } else {
-            // Kept at the end while content grows under a reader who was there: asked each
-            // draw, it is done after layout, with what grew in this very frame. Only the reader
-            // moves the offset up (growth leaves it, shrinking clamps it to the end): scrolled up,
-            // no longer kept there; scrolled back down to the end (the layout as it was), kept
-            // again. Not from the layout alone: a chat just opened is not laid out yet (its end
-            // read as the chat before's), and a jump to the "new" line may land at the end
-            // (review 2026-12-02). STREAMER_DEBUG_NO_FOLLOW: never (the spoiled variant).
-            let (max, off) = (self.chat.scroll.max_offset().y, -self.chat.scroll.offset().y);
-            let stable = (self.chat.last_max - max).abs() < px(2.) && max > px(0.);
-            if self.chat.follow && off < self.chat.last_off - px(2.) && max - off >= px(2.) {
-                self.chat.follow = false;
-            } else if !self.chat.follow && stable && off > self.chat.last_off + px(2.) && max - off < px(2.) {
-                self.chat.follow = true;
-            }
-            if self.chat.follow && std::env::var_os("STREAMER_DEBUG_NO_FOLLOW").is_none() {
-                self.chat.scroll.scroll_to_bottom();
-            }
+            self.chat.rows.to_end();
         }
-        self.chat.last_max = self.chat.scroll.max_offset().y;
-        self.chat.last_off = -self.chat.scroll.offset().y;
         let img_key = self.chat.shown_key.clone();
         if self.chat.img_cache.as_ref().is_none_or(|(k, _)| *k != img_key) {
             self.chat.img_cache = Some((img_key, gpui::RetainAllImageCache::new(cx)));
@@ -879,53 +866,12 @@ impl Shell {
         let cur = p.current();
         let room_conv = chat::room_conv(&p.room);
         let private = cur != room_conv;
-        let me_weak = cx.entity().downgrade();
-        // The messages are the scrolled element's own children (one each), so the "new" line
-        // can be scrolled to by its message's index.
-        let mut list = div().id("chat-scroll").overflow_y_scroll().track_scroll(&p.scroll).flex().flex_col().pb_2();
-        let mut prev: Option<&MsgView> = None;
-        // "Delivered" only by our last message; one not delivered yet says so wherever it is.
-        let last_mine = p.msgs.iter().rposition(|m| m.mine);
-        for (i, m) in p.msgs.iter().enumerate() {
-            let new_here = new_ix == Some(i);
-            // A new group when the author changes or 5 minutes passed (or after the line).
-            let new_day = prev.is_none_or(|x| day_of(x.ts) != day_of(m.ts));
-            let head = new_here || new_day || prev.is_none_or(|x| x.author != m.author || m.ts - x.ts > 5 * 60_000);
-            let msg = self.message(i, m, head, last_mine == Some(i), me_weak.clone(), window, cx);
-            // (One child per message, so its index is the message's. The first one takes what is
-            // free above: a short conversation starts by the message box, at the bottom.)
-            list = list.child(if new_here || new_day || i == 0 {
-                let line = || div().flex_1().h(px(1.)).bg(rgb(color::line()));
-                div()
-                    .flex()
-                    .flex_col()
-                    .when(i == 0, |d| d.mt_auto())
-                    .when(new_day, |d| d.child(div().mx_4().mt_3().mb_1().flex().items_center().gap_3().child(line()).child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::muted())).child(day_text(m.ts))).child(line())))
-                    .when(new_here, |d| d.child(
-                        div()
-                            .id("new-line")
-                            .mx_4()
-                            .mt_3()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().flex_1().h(px(1.)).bg(rgb(color::live())))
-                            .child(div().px_1p5().rounded_sm().bg(rgb(color::live())).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child(t("chat.new"))),
-                    ))
-                    .child(msg)
-                    .into_any_element()
-            } else {
-                msg
-            });
-            prev = Some(m);
-        }
         // Tests only: STREAMER_DEBUG_CHAT_GROW_MS=<ms>: that long after the app starts, the
-        // chat's end grows by 300 px (STREAMER_DEBUG_CHAT_GROW_PX: another height) (as a link's preview or a picture loaded late) and a redraw
-        // is asked for then.
+        // chat's end grows by 300 px (STREAMER_DEBUG_CHAT_GROW_PX: another height; `chat_row`) (as a
+        // link's preview or a picture loaded late) and a redraw is asked for then.
         if let Some(ms) = std::env::var("STREAMER_DEBUG_CHAT_GROW_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
-            static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
             static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            let at = *START.get_or_init(Instant::now) + std::time::Duration::from_millis(ms);
+            let at = grow_start() + std::time::Duration::from_millis(ms);
             if Instant::now() >= at {
                 static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if !TOLD.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -934,7 +880,8 @@ impl Shell {
                     cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
                         cx.background_executor().timer(std::time::Duration::from_millis(1000)).await;
                         let r = this.update(cx, |s, _| {
-                            eprintln!("test: chat after growing: scroll {:.0}/{:.0}", -f32::from(s.chat.scroll.offset().y), f32::from(s.chat.scroll.max_offset().y));
+                            let (off, max) = s.chat.rows.scrolled();
+                            eprintln!("test: chat after growing: scroll {:.0}/{:.0}", f32::from(off), f32::from(max));
                             s.report_chat();
                         });
                         if r.is_err() {
@@ -943,9 +890,6 @@ impl Shell {
                     })
                     .detach();
                 }
-                // STREAMER_DEBUG_CHAT_GROW_PX: by that much instead.
-                let grow = std::env::var("STREAMER_DEBUG_CHAT_GROW_PX").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(300.);
-                list = list.child(div().flex_none().h(px(grow)));
             } else if !ASKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
                     cx.background_executor().timer(at.saturating_duration_since(Instant::now()) + std::time::Duration::from_millis(50)).await;
@@ -954,9 +898,12 @@ impl Shell {
                 .detach();
             }
         }
-        if p.msgs.is_empty() {
-            list = list.child(div().px_4().py_6().text_color(rgb(color::muted())).text_center().child(if private { t("chat.empty_dm") } else { t("chat.empty") }));
-        }
+        let messages = if p.msgs.is_empty() {
+            div().min_h_0().overflow_hidden().child(div().px_4().py_6().text_color(rgb(color::muted())).text_center().child(if private { t("chat.empty_dm") } else { t("chat.empty") }))
+        } else {
+            let row = std::rc::Rc::new(cx.processor(Self::chat_row));
+            self.chat.rows.draw(self.chat.msgs.len(), row)
+        };
         let composer = self.chat_composer(window, cx);
         let p = &self.chat;
         div()
@@ -966,7 +913,7 @@ impl Shell {
             .min_w_0()
             .flex()
             .flex_col()
-            .child(crate::scroll_y(list, &p.scroll).flex_1().child({
+            .child(messages.relative().flex_1().child({
                 let (focus, pressed) = (p.list_focus.clone(), p.list_pressed.clone());
                 canvas(|bounds, _, _| bounds, move |_, area, window, _| crate::seltext::focus_after_drag(area, focus, pressed, window)).absolute().inset_0()
             }))
@@ -977,6 +924,41 @@ impl Shell {
             .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(rgb(color::hover())))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, window, cx| s.attach_files(paths.paths().to_vec(), window, cx)))
             .child(composer)
+            .into_any_element()
+    }
+
+    /// A message as the chat's list draws it, with the day's line and the "new" line above it.
+    fn chat_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.chat;
+        let Some(m) = p.msgs.get(ix) else { return div().into_any_element() };
+        let prev = ix.checked_sub(1).and_then(|i| p.msgs.get(i));
+        let new_here = p.new_from.as_ref() == Some(&m.id);
+        // A new group when the author changes or 5 minutes passed (or after the line).
+        let new_day = prev.is_none_or(|x| day_of(x.ts) != day_of(m.ts));
+        let head = new_here || new_day || prev.is_none_or(|x| x.author != m.author || m.ts - x.ts > 5 * 60_000);
+        // "Delivered" only by our last message; one not delivered yet says so wherever it is.
+        let last_mine = p.msgs.iter().rposition(|m| m.mine) == Some(ix);
+        let last = ix + 1 == p.msgs.len();
+        let msg = self.message(ix, m, head, last_mine, cx.entity().downgrade(), window, cx);
+        let line = || div().flex_1().h(px(1.)).bg(rgb(color::line()));
+        div()
+            .flex()
+            .flex_col()
+            .when(new_day, |d| d.child(div().mx_4().mt_3().mb_1().flex().items_center().gap_3().child(line()).child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::muted())).child(day_text(m.ts))).child(line())))
+            .when(new_here, |d| d.child(
+                div()
+                    .id("new-line")
+                    .mx_4()
+                    .mt_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().h(px(1.)).bg(rgb(color::live())))
+                    .child(div().px_1p5().rounded_sm().bg(rgb(color::live())).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child(t("chat.new"))),
+            ))
+            .child(msg)
+            // A little air under the last one (in its row: a list scrolls by its rows alone).
+            .when(last, |d| d.pb_2().children(grown().map(|h| div().flex_none().h(px(h)))))
             .into_any_element()
     }
 
@@ -1279,6 +1261,7 @@ impl Shell {
         let key = format!("code:{id}:{bi}");
         let copied = self.was_copied(&key);
         let code_s = code.to_string();
+        let sideways = self.chat.code_scroll.borrow_mut().entry((id.to_string(), bi)).or_default().clone();
         let lines: Vec<String> = code.split('\n').map(|l| {
             let l = l.strip_suffix('\r').unwrap_or(l).replace('\t', "    ");
             if l.is_empty() { " ".to_string() } else { l }
@@ -1316,7 +1299,7 @@ impl Shell {
                             .on_click(cx.listener(move |s, _, _, cx| s.copy(key.clone(), code_s.clone(), cx))),
                     ),
             )
-            .child(div().id(SharedString::from(format!("code-{id}-{bi}"))).overflow_x_scroll().px_3().pb_2().pt_0p5().font_family("Consolas").text_size(px(13.)).text_color(rgb(0xdbdee1)).children(lines.into_iter().enumerate().map(|(li, l)| {
+            .child(div().id(SharedString::from(format!("code-{id}-{bi}"))).overflow_x_scroll().track_scroll(&sideways).px_3().pb_2().pt_0p5().font_family("Consolas").text_size(px(13.)).text_color(rgb(0xdbdee1)).children(lines.into_iter().enumerate().map(|(li, l)| {
                 // Each line selectable (a part of the code copied with Ctrl+C), as the text.
                 // STREAMER_DEBUG_CODE_UNSELECTABLE: plain lines, as before (the spoiled variant).
                 if std::env::var_os("STREAMER_DEBUG_CODE_UNSELECTABLE").is_some() {
@@ -1619,7 +1602,7 @@ impl Shell {
             }))
             .child(div().id(SharedString::from(format!("embed-title-{id}-{ei}"))).cursor_pointer().text_color(rgb(color::link())).font_weight(FontWeight::SEMIBOLD).hover(|s| s.underline()).child(e.title.clone()).on_click(move |_, _, cx| open_web(&u1, cx)))
             .when(!e.description.is_empty(), |d| d.child(div().text_xs().text_color(rgb(color::text())).line_clamp(3).child(e.description.clone())))
-            .when_some(image, |d, img_src| {
+            .when_some(image, |d, (img_src, ratio)| {
                 d.child(
                     div()
                         .id(SharedString::from(format!("embed-img-{id}-{ei}")))
@@ -1628,7 +1611,7 @@ impl Shell {
                         .rounded_md()
                         .overflow_hidden()
                         .cursor_pointer()
-                        .child(img(img_src).w_full().object_fit(ObjectFit::Contain))
+                        .child(img(img_src).w_full().aspect_ratio(ratio).object_fit(ObjectFit::Contain))
                         .when(youtube, |d| d.child(div().absolute().inset_0().flex().items_center().justify_center().child(div().size_12().rounded_full().bg(rgba(0x000000aa)).flex().items_center().justify_center().text_color(rgb(color::bright())).child(Icon::default().path("icons/play.svg")))))
                         .on_click(move |_, _, cx| open_web(&u2, cx)),
                 )
@@ -1649,10 +1632,8 @@ impl Shell {
                 // 40 KB may still claim a huge picture (a small PNG of 50000x50000 eats the
                 // memory when decoded): its header looked at first; 1 MP and 1600 a side at most (a 2 KB
                 // PNG of 4096x4096 was 64 MB decoded, two a message: round 2 of the 0.5 review).
-                let fits = image::ImageReader::new(std::io::Cursor::new(&b)).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok()).is_some_and(|(w, h)| w > 0 && h > 0 && w <= 1600 && h <= 1600 && (w as u64) * (h as u64) <= 1_000_000);
-                if !fits {
-                    continue;
-                }
+                let dims = image::ImageReader::new(std::io::Cursor::new(&b)).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok());
+                let Some((w, h)) = dims.filter(|&(w, h)| w > 0 && h > 0 && w <= 1600 && h <= 1600 && (w as u64) * (h as u64) <= 1_000_000) else { continue };
                 // PNG or JPEG only (`chat::model::thumb_kind_ok`): an animated one of many frames
                 // fits in 40 KB and fills the memory when drawn (round 1 of the 0.5 review).
                 let fmt = if b.starts_with(&[0x89, b'P', b'N', b'G']) {
@@ -1662,7 +1643,7 @@ impl Shell {
                 } else {
                     continue;
                 };
-                self.chat.images.insert(k, Arc::new(Image::from_bytes(fmt, b)));
+                self.chat.images.insert(k, (Arc::new(Image::from_bytes(fmt, b)), w as f32 / h as f32));
             }
         }
     }
@@ -1710,8 +1691,8 @@ impl Shell {
             convs.join(" "),
             p.peers.len(),
             msgs.join(" | "),
-            -f32::from(p.scroll.offset().y),
-            f32::from(p.scroll.max_offset().y),
+            f32::from(p.rows.scrolled().0),
+            f32::from(p.rows.scrolled().1),
             p.pending.len()
         );
         if line != p.reported {
@@ -2016,9 +1997,9 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                     s.layout.tab = arg.parse().unwrap_or(0);
                     cx.notify();
                 }
-                // The chat scrolled to its top (as the wheel does: the handle's offset).
+                // The chat scrolled to its top.
                 "scrolltop" => {
-                    s.chat.scroll.set_offset(point(px(0.), px(0.)));
+                    s.chat.rows.to_top();
                     cx.notify();
                 }
                 "home" => s.open_home(window, cx),
