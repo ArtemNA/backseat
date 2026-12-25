@@ -6,7 +6,7 @@
 
 use crate::{chats, state_load, state_update, App};
 use media::session::Session;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Once, Weak};
 use std::time::{Duration, Instant};
 
@@ -353,20 +353,45 @@ impl Known {
 /// By room.
 static KNOWN: Mutex<std::collections::BTreeMap<String, Known>> = Mutex::new(std::collections::BTreeMap::new());
 
-/// The key of each member of the session's room who has proven it, or signed with one we know:
-/// for what is shown only, it lets nobody in.
-pub(crate) fn keys(s: &Session) -> HashMap<u64, String> {
+/// The key of each member of the session's room who has proven it, or signed with one we know,
+/// and who of them has proven it on a link: for what is shown only, it lets nobody in. Reads no
+/// store (the window asks): a signature counts once `look` has checked it.
+pub(crate) fn keys(s: &Session) -> (HashMap<u64, String>, HashSet<u64>) {
+    let (members, proven, sigs) = now(s);
+    let mut all = KNOWN.lock().unwrap();
+    let known = all.entry(s.room.clone()).or_default();
+    // What is to be checked is found again by `check`.
+    known.look(&members, proven, &sigs);
+    (known.keys(), known.proven.keys().copied().collect())
+}
+
+type Now = (Vec<(u64, String)>, HashMap<u64, String>, HashMap<u64, String>);
+
+/// The members of the session's room, the keys proven there and what was signed.
+fn now(s: &Session) -> Now {
     let members: Vec<_> = s.peers().into_iter().map(|p| (p.id, p.name)).collect();
     let proven = chats::keys_in(&s.room);
     let mut sigs = s.signed_peers();
     chats::held_in(&s.room).iter().for_each(|id| drop(sigs.remove(id)));
-    let said = KNOWN.lock().unwrap().entry(s.room.clone()).or_default().look(&members, proven, &sigs);
+    (members, proven, sigs)
+}
+
+/// Checks what members of the session's room signed. Reads the store: never for the window.
+fn check(s: &Session) {
+    let (members, proven, sigs) = now(s);
+    let (said, with) = {
+        let mut all = KNOWN.lock().unwrap();
+        let known = all.entry(s.room.clone()).or_default();
+        (known.look(&members, proven, &sigs), known.with.clone())
+    };
     // The engine is asked outside the lock.
     let checked = if said.is_empty() { None } else { chats::signed_in(&s.room, s.id, said) };
     let mut all = KNOWN.lock().unwrap();
     let known = all.entry(s.room.clone()).or_default();
-    known.checked(checked.unwrap_or_default());
-    known.keys()
+    // A key proven meanwhile may be theirs: checked anew at the next look.
+    if known.with == with {
+        known.checked(checked.unwrap_or_default());
+    }
 }
 
 /// The key of a member of `room` who is not another device of ours (`keys`).
@@ -378,7 +403,7 @@ pub fn person(room: &str, id: u64) -> Option<String> {
 fn look(app: &App) {
     let all = sessions(app);
     KNOWN.lock().unwrap().retain(|room, _| all.iter().any(|s| s.room == *room));
-    all.iter().for_each(|s| drop(keys(s)));
+    all.iter().for_each(|s| check(s));
 }
 
 /// Whether a member may be another device of ours whose key is not here yet: by our name. It
@@ -389,8 +414,9 @@ pub(crate) fn may_be_ours(me: &str, id: u64, name: &str, keys: &HashMap<u64, Str
 
 /// Members to leave out of a list: of one person's devices (`keys`: each member's proven key)
 /// those with nothing going on, but one. `on`: we, or one that speaks, streams or is watched;
-/// `here`: at the device.
-pub(crate) fn doubles(members: &[(u64, bool, bool)], keys: &HashMap<u64, String>) -> Vec<u64> {
+/// `here`: at the device. One we have a link with (`linked`) stays before one that only signed:
+/// what can be done with a person (their pictures, a direct connection) goes over that link.
+pub(crate) fn doubles(members: &[(u64, bool, bool)], keys: &HashMap<u64, String>, linked: &HashSet<u64>) -> Vec<u64> {
     let mut by_key: HashMap<&str, Vec<&(u64, bool, bool)>> = HashMap::new();
     for m in members {
         if let Some(k) = keys.get(&m.0) {
@@ -399,10 +425,17 @@ pub(crate) fn doubles(members: &[(u64, bool, bool)], keys: &HashMap<u64, String>
     }
     let mut out = vec![];
     for mut of in by_key.into_values().filter(|v| v.len() > 1) {
-        of.sort_by_key(|(id, on, here)| (!on, !here, *id));
+        of.sort_by_key(|(id, on, here)| (!on, !linked.contains(id), !here, *id));
         out.extend(of.iter().skip(1).filter(|(_, on, _)| !on).map(|m| m.0));
     }
     out
+}
+
+/// The members whose person is at one of their devices here: none of them is shown as away
+/// (the device in the list may be another one).
+pub(crate) fn at_hand(members: &[(u64, bool, bool)], keys: &HashMap<u64, String>) -> HashSet<u64> {
+    let here: HashSet<&String> = members.iter().filter(|(_, _, here)| *here).filter_map(|(id, _, _)| keys.get(id)).collect();
+    keys.iter().filter(|(_, k)| here.contains(k)).map(|(id, _)| *id).collect()
 }
 
 #[cfg(test)]
@@ -489,7 +522,7 @@ mod tests {
         assert_eq!(said.iter().map(|s| s.id).collect::<Vec<_>>(), [2], "who is proven is not asked of");
         known.checked(say(said, Some("ann")));
         assert_eq!(known.keys(), HashMap::from([(1, "ann".to_string()), (2, "ann".to_string())]));
-        assert_eq!(doubles(&[(1, false, true), (2, false, true)], &known.keys()), [2], "one row");
+        assert_eq!(doubles(&[(1, false, true), (2, false, true)], &known.keys(), &HashSet::new()), [2], "one row");
         // A link says more than a signature.
         known.look(&both, key(2, "eve"), &sigs);
         assert_eq!(known.keys()[&2], "eve");
@@ -516,7 +549,7 @@ mod tests {
     fn one_person_is_one_row() {
         let keys: HashMap<u64, String> = [(1, "me"), (2, "ann"), (3, "ann"), (4, "bob"), (5, "me"), (6, "ann")].map(|(i, k)| (i, k.to_string())).into();
         let out = |m: &[(u64, bool, bool)]| {
-            let mut v = doubles(m, &keys);
+            let mut v = doubles(m, &keys, &HashSet::from([2, 3, 4, 5, 6]));
             v.sort();
             v
         };
@@ -525,5 +558,11 @@ mod tests {
         assert_eq!(out(&[(2, false, true), (3, true, false)]), [2], "the one that speaks");
         assert_eq!(out(&[(2, true, true), (3, true, true), (6, false, true)]), [6], "a stream from one, voice from the other");
         assert!(out(&[(2, false, true), (4, false, true)]).is_empty());
+        // The PC has the link, the phone in their hands only signed: the PC's row, not as away.
+        let two = [(2, false, true), (3, false, false), (4, false, false)];
+        assert_eq!(doubles(&two, &keys, &HashSet::from([3, 4])), [2]);
+        assert_eq!(doubles(&[(2, true, true), (3, false, false)], &keys, &HashSet::from([3])), [3], "but what goes on goes first");
+        let hand = at_hand(&two, &keys);
+        assert!(hand.contains(&3) && hand.contains(&2) && !hand.contains(&4));
     }
 }

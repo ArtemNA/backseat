@@ -6,14 +6,18 @@ import { backSwipe } from '../src/swipe.js';
 function page(t, { back = true, selecting = false } = {}) {
   t.mock.timers.enable({ apis: ['Date'] });
   const root = new EventTarget(), shown = [];
-  let pressed = 0;
+  let pressed = 0, under = null;
   const own = { back };
   backSwipe(root, { button: () => own.back ? { click: () => pressed++ } : null, show: far => shown.push(far), end: press => { shown.push(press !== null); press?.(); }, now: () => Date.now(), selecting: () => selecting });
   const say = (type, points, on = '') => {
-    const e = Object.assign(new Event(type, { cancelable: true }), { touches: points.map(([clientX, clientY]) => ({ clientX, clientY })) });
-    Object.defineProperty(e, 'target', { value: { closest: what => what.split(', ').includes(on) ? {} : null } });
-    root.dispatchEvent(e);
-    return e.defaultPrevented;
+    if (type === 'touchstart') under = Object.assign(new EventTarget(), { isConnected: true, closest: what => what.split(', ').includes(on) ? {} : null });
+    // A touch stays with what it began on, and goes no further up once that is out of the page.
+    return [under, ...under.isConnected ? [root] : []].map(to => {
+      const e = Object.assign(new Event(type, { cancelable: true }), { touches: points.map(([clientX, clientY]) => ({ clientX, clientY })) });
+      if (to === root) Object.defineProperty(e, 'target', { value: under });
+      to.dispatchEvent(e);
+      return e.defaultPrevented;
+    }).at(-1);
   };
   /** From the first point through the others in `ms`; how often "back" was pressed in all. */
   const swipe = (points, { ms = 600, on, end = 'touchend' } = {}) => {
@@ -22,7 +26,7 @@ function page(t, { back = true, selecting = false } = {}) {
     say(end, []);
     return pressed;
   };
-  return { own, say, swipe, shown };
+  return { own, say, swipe, shown, drawAnew: () => { under.isConnected = false; }, pressed: () => pressed };
 }
 
 test('from the left edge: as the button', t => {
@@ -32,6 +36,18 @@ test('from the left edge: as the button', t => {
   assert.equal(swipe([[5, 300], [40, 305], [50, 305]]), 1, 'let go too soon');
   assert.equal(swipe([[5, 300], [100, 305], [30, 305]]), 1, 'brought back');
   assert.equal(swipe([[5, 300], [25, 305], [45, 305]], { ms: 100 }), 2, 'a flick');
+});
+
+test('what is under the finger is drawn anew', t => {
+  const { say, shown, drawAnew, pressed } = page(t);
+  for (const last of [100, 20]) {
+    say('touchstart', [[5, 300]]);
+    say('touchmove', [[60, 300]]);
+    drawAnew();
+    say('touchmove', [[last, 300]]);
+    say('touchend', []);
+  }
+  assert.deepEqual([shown, pressed()], [[55, 95, true, 55, 15, false], 1]);
 });
 
 test('no other swipe goes back', t => {
