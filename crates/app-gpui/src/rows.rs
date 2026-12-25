@@ -6,6 +6,7 @@
 //! Before, every message shown (up to 300) was laid out and drawn again at each draw of the
 //! window.
 
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::*;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -123,8 +124,7 @@ impl Rows {
         let rows = list(self.list.clone(), move |ix, window, cx| {
             let drawn = drawn.clone();
             // (Where it is drawn: a row only measured has no place.)
-            let place = canvas(move |at, _, _| drawn.borrow_mut().push((ix, at)), |_, _, _, _| {}).absolute().inset_0();
-            div().relative().w_full().child(r(ix, window, cx)).child(place).into_any_element()
+            div().relative().w_full().child(r(ix, window, cx)).on_prepaint(move |at, _, _| drawn.borrow_mut().push((ix, at))).into_any_element()
         });
         crate::scroll_y(rows, &self.list).on_scroll(self.wheel()).child(self.hold(row))
     }

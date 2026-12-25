@@ -8,6 +8,7 @@
 use crate::i18n::t;
 use crate::{color, Shell};
 use backseat_core::{self as core, PeerView};
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -96,25 +97,18 @@ impl Shell {
     fn video_box(&self, id: u64, above: Vec<u64>, under: bool) -> impl IntoElement {
         let embedded = self.snap.watches.iter().find(|w| w.streamer == id).is_some_and(|w| w.embedded);
         let (core, placed) = (self.core.clone(), self.room.placed.clone());
-        canvas(
-            move |b, window, _| {
-                let s = window.scale_factor();
-                let rect = (embedded && f32::from(b.size.width) > 4.0 && f32::from(b.size.height) > 4.0).then(|| {
-                    ((f32::from(b.origin.x) * s).round() as i32, (f32::from(b.origin.y) * s).round() as i32, (f32::from(b.size.width) * s).round() as i32, (f32::from(b.size.height) * s).round() as i32)
-                });
-                let mut placed = placed.borrow_mut();
-                if placed.get(&id) != Some(&rect) {
-                    // The big one under the small ones, whichever of their processes is quicker.
-                    core::video_place_z(&core, id, rect, under);
-                    placed.insert(id, rect);
-                    for a in &above {
-                        placed.remove(a);
-                    }
+        div().size_full().on_prepaint(move |b, window, _| {
+            let rect = crate::ui::video_rect(embedded, b, window);
+            let mut placed = placed.borrow_mut();
+            if placed.get(&id) != Some(&rect) {
+                // The big one under the small ones, whichever of their processes is quicker.
+                core::video_place_z(&core, id, rect, under);
+                placed.insert(id, rect);
+                for a in &above {
+                    placed.remove(a);
                 }
-            },
-            |_, _, _, _| {},
-        )
-        .size_full()
+            }
+        })
     }
 
     /// A watched stream not on screen now: its video window away.

@@ -6,6 +6,7 @@
 use crate::i18n::{t, tf};
 use crate::{color, Shell};
 use backseat_core as core;
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -85,20 +86,13 @@ impl Shell {
         let w = (f32::from(vp.width) - 120.0).clamp(240.0, 960.0);
         let h = (w * 9.0 / 16.0).min(f32::from(vp.height) - 220.0).max(120.0);
         let picture = v.has_video.then(|| {
-            canvas(
-                move |b, window, _| {
-                    let s = window.scale_factor();
-                    let rect = ((f32::from(b.origin.x) * s).round() as i32, (f32::from(b.origin.y) * s).round() as i32, (f32::from(b.size.width) * s).round() as i32, (f32::from(b.size.height) * s).round() as i32);
-                    if PLACED.with(|p| p.get()) != Some(rect) {
-                        PLACED.with(|p| p.set(Some(rect)));
-                        core::player::place(Some(rect));
-                    }
-                },
-                |_, _, _, _| {},
-            )
-            .w(px(w))
-            .h(px(h))
-            .bg(rgb(0x000000))
+            div().w(px(w)).h(px(h)).bg(rgb(0x000000)).on_prepaint(|b, window, _| {
+                let rect = crate::ui::physical(b, window);
+                if PLACED.with(|p| p.get()) != Some(rect) {
+                    PLACED.with(|p| p.set(Some(rect)));
+                    core::player::place(Some(rect));
+                }
+            })
         });
         let btn = |id: &'static str, icon: &'static str| crate::ui::button(id).flex_none().p_2().rounded_md().cursor_pointer().text_color(rgb(color::bright())).hover(|s| s.bg(rgb(color::hover()))).child(Icon::default().path(icon).small());
         let bar = div()
@@ -116,7 +110,7 @@ impl Shell {
                     .rounded_full()
                     .bg(rgb(color::code()))
                     .child(div().absolute().left_0().top_0().h(px(6.)).rounded_full().bg(rgb(color::accent())).w(relative(frac)))
-                    .child(canvas(|b, _, _| BAR.with(|c| c.set((f32::from(b.origin.x), f32::from(b.size.width)))), |_, _, _, _| {}).absolute().inset_0()),
+                    .on_prepaint(|b, _, _| BAR.with(|c| c.set((f32::from(b.origin.x), f32::from(b.size.width))))),
             )
             .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, _, _| {
                 let (x0, wd) = BAR.with(|c| c.get());

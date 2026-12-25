@@ -7,6 +7,7 @@
 use crate::i18n::{t, tf, tu};
 use crate::{avatar, color, icon_button, row, set_setting, settings, voice_avatar, voice_link, Room, Shell};
 use backseat_core::{self as core, chats, PeerView};
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -1109,16 +1110,10 @@ impl Shell {
             .child(chat)
             // Tests: where the middle ends against the window's bottom.
             .child(
-                canvas(
-                    move |b, w, _| {
-                        overflow.set((f32::from(b.origin.y) - f32::from(w.viewport_size().height)).max(0.));
-                        center.set((f32::from(b.origin.x), f32::from(b.size.width)));
-                    },
-                    |_, _, _, _| {},
-                )
-                .w_full()
-                .h(px(0.))
-                .flex_none(),
+                div().w_full().h(px(0.)).flex_none().on_prepaint(move |b, w, _| {
+                    overflow.set((f32::from(b.origin.y) - f32::from(w.viewport_size().height)).max(0.));
+                    center.set((f32::from(b.origin.x), f32::from(b.size.width)));
+                }),
             )
             // Dragging the stage's edge: anywhere over the middle, until the button is let go.
             .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {

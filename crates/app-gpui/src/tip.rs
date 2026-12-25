@@ -6,6 +6,7 @@
 //! STREAMER_DEBUG_TIPS_INLINE: drawn by GPUI in the window, as before (the spoiled variant).
 
 use crate::color;
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -53,7 +54,7 @@ struct Tip {
 impl Render for Tip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (id, text, me) = (self.id, self.text.clone(), cx.entity().downgrade());
-        let owner = hwnd_of(window);
+        let owner = crate::dialog_window::hwnd_of(window);
         div()
             .max_w(px(MAX_W))
             .px_2()
@@ -62,28 +63,21 @@ impl Render for Tip {
             .map(|d| if self.failed { d.rounded_md().bg(rgb(color::popup())).border_1().border_color(rgb(color::line())).text_color(rgb(color::text())) } else { d.opacity(0.) })
             .child(self.text.clone())
             // Where GPUI would draw it (kept inside the window): there, in its own window.
-            .child(
-                canvas(
-                    move |b, window, cx| {
-                        // Under an open menu or dialog the mouse may still rest on the button that
-                        // opened it: nothing to say there.
-                        if crate::dialog_window::covers(owner) {
-                            return;
+            .on_prepaint(move |b, window, cx| {
+                // Under an open menu or dialog the mouse may still rest on the button that
+                // opened it: nothing to say there.
+                if crate::dialog_window::covers(owner) {
+                    return;
+                }
+                if OWNER.load(Ordering::SeqCst) != id && !show(owner, id, &text, (f32::from(b.origin.x), f32::from(b.origin.y)), window.scale_factor()) {
+                    let _ = me.update(cx, |t, cx| {
+                        if !t.failed {
+                            t.failed = true;
+                            cx.notify();
                         }
-                        if OWNER.load(Ordering::SeqCst) != id && !show(owner, id, &text, (f32::from(b.origin.x), f32::from(b.origin.y)), window.scale_factor()) {
-                            let _ = me.update(cx, |t, cx| {
-                                if !t.failed {
-                                    t.failed = true;
-                                    cx.notify();
-                                }
-                            });
-                        }
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .inset_0(),
-            )
+                    });
+                }
+            })
     }
 }
 
@@ -112,14 +106,6 @@ fn hide(id: u64) {
     }
     if backseat_core::testing() {
         eprintln!("tip: hidden");
-    }
-}
-
-fn hwnd_of(window: &Window) -> isize {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
-        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
-        _ => 0,
     }
 }
 

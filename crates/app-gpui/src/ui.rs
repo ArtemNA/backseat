@@ -200,6 +200,18 @@ pub fn field_bg(cx: &App) -> Hsla {
     Hsla::from(rgb(color::rail())).blend(cx.theme().input_background())
 }
 
+/// `b` in the physical pixels of the window's client area (where a video window goes).
+pub fn physical(b: Bounds<Pixels>, window: &Window) -> (i32, i32, i32, i32) {
+    let s = window.scale_factor();
+    let px = |v: Pixels| (f32::from(v) * s).round() as i32;
+    (px(b.origin.x), px(b.origin.y), px(b.size.width), px(b.size.height))
+}
+
+/// `physical`, for a video that is shown in the window and has room there; else None.
+pub fn video_rect(embedded: bool, b: Bounds<Pixels>, window: &Window) -> Option<(i32, i32, i32, i32)> {
+    (embedded && f32::from(b.size.width) > 4.0 && f32::from(b.size.height) > 4.0).then(|| physical(b, window))
+}
+
 /// A group's small heading.
 pub fn cap(text: impl Into<SharedString>) -> Div {
     div().flex_none().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::muted())).child(text.into())

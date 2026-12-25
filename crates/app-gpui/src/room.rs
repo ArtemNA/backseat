@@ -4,6 +4,7 @@
 use crate::i18n::{num, t, tf};
 use crate::{color, settings, Shell};
 use backseat_core::{self as core, sampler::{LiveStats, WatchStats}, PeerView};
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::Button;
 use crate::watch_ui::Tile;
 use gpui_kit::component::{Icon, Sizable as _};
@@ -335,25 +336,17 @@ impl Shell {
         let popped = w.popped;
         let placed = self.room.placed.clone();
         // The video window goes over this box, in physical pixels of the window's client area.
-        let video = canvas(
-            move |b, window, cx| {
-                let s = window.scale_factor();
-                let rect = (embedded && f32::from(b.size.width) > 4.0 && f32::from(b.size.height) > 4.0).then(|| {
-                    ((f32::from(b.origin.x) * s).round() as i32, (f32::from(b.origin.y) * s).round() as i32, (f32::from(b.size.width) * s).round() as i32, (f32::from(b.size.height) * s).round() as i32)
-                });
-                if std::env::var_os("STREAMER_DEBUG_NO_PLACE").is_some() {
-                    return;
-                }
-                let mut placed = placed.borrow_mut();
-                if placed.get(&id) != Some(&rect) {
-                    core::video_place(&core, id, rect);
-                    placed.insert(id, rect);
-                }
-                let _ = cx;
-            },
-            |_, _, _, _| {},
-        )
-        .size_full();
+        let video = div().size_full().on_prepaint(move |b, window, _| {
+            let rect = crate::ui::video_rect(embedded, b, window);
+            if std::env::var_os("STREAMER_DEBUG_NO_PLACE").is_some() {
+                return;
+            }
+            let mut placed = placed.borrow_mut();
+            if placed.get(&id) != Some(&rect) {
+                core::video_place(&core, id, rect);
+                placed.insert(id, rect);
+            }
+        });
         card()
             .id(SharedString::from(format!("tile-{id}")))
             .flex_1()
@@ -510,7 +503,7 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_4()
-            .child(canvas(move |b, _, _| edge2.set((edge2.get().0, f32::from(b.right()))), |_, _, _, _| {}).absolute().inset_0())
+            .on_prepaint(move |b, _, _| edge2.set((edge2.get().0, f32::from(b.right()))))
             .when(big, |d| d.child(self.big_preview(cx)))
             .child(
                 div()
@@ -527,7 +520,7 @@ impl Shell {
                     )
                     .child(tile(t("live.viewers"), l.viewers.len().to_string()))
                     .child(tile(t("live.encoding"), format!("{fps} fps")).child(small_text(tf("live.layers", &[("n", &active.len()), ("list", &if active.is_empty() { "—".to_string() } else { active.iter().map(|x| short_quality(&x.quality)).collect::<Vec<_>>().join(", ") })]))))
-                    .child(tile(t("live.upload"), up).relative().child(canvas(move |b, _, _| edge.set((f32::from(b.right()), edge.get().1)), |_, _, _, _| {}).absolute().inset_0()).child(div().h_2().rounded(px(4.)).bg(rgb(color::rail())).child(div().h_2().rounded(px(4.)).w(relative((l.upload_mbit / cap).min(1.0) as f32)).bg(rgb(if wont_fit { 0xf0b232 } else { 0x2f9e6e }))))),
+                    .child(tile(t("live.upload"), up).relative().on_prepaint(move |b, _, _| edge.set((f32::from(b.right()), edge.get().1))).child(div().h_2().rounded(px(4.)).bg(rgb(color::rail())).child(div().h_2().rounded(px(4.)).w(relative((l.upload_mbit / cap).min(1.0) as f32)).bg(rgb(if wont_fit { 0xf0b232 } else { 0x2f9e6e }))))),
             )
             .when(wont_fit, |d| d.child(div().p_3().rounded_md().bg(rgb(0x3a3220)).text_color(rgb(0xf0d48a)).child(tf("up.next_wont_fit", &[("used", &num(l.upload_mbit)), ("add", &num(l.ceiling_mbit)), ("limit", &num(limit))]))))
             .child(if l.viewers.is_empty() {

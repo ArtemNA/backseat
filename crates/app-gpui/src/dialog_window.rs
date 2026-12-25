@@ -432,7 +432,7 @@ fn open(shell: WeakEntity<Shell>, kind: Shows, cx: &mut App) -> Task<Option<Dial
 }
 
 /// The Win32 window of a GPUI one (0: none).
-fn hwnd_of(window: &Window) -> isize {
+pub fn hwnd_of(window: &Window) -> isize {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
         Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
