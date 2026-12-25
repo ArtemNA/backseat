@@ -53,7 +53,7 @@ the work in the background, and the answer comes back to the UI when it is ready
   our own window). From another thread it waits for the UI thread, which may want that lock.
 
 *Today:* slower calls already run in the background (`core::queue`, GPUI's background
-executor). Some file reads are still on the UI thread, see the next rule.
+executor). In `app-gpui`, files are read and written in `disk`, called from the background only.
 
 ### Drawing only draws
 
@@ -61,8 +61,8 @@ executor). Some file reads are still on the UI thread, see the next rule.
 ask the system for nothing and start no actions. What a frame needs (a file's size, a picture's
 dimensions) is found out beforehand, in the background, and kept in the state.
 
-*Today:* the chat still looks at files while it draws, for the sizes and dimensions of
-pictures and attachments.
+*Today:* so in the chat: what it draws of files is in `ChatPanel::looks`, found with the messages
+and again every two seconds while it is drawn.
 
 ### Actions wait in a queue by what they change
 

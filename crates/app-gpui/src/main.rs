@@ -10,7 +10,9 @@ mod seltext;
 mod dialogs;
 mod theme;
 mod thumbs;
+mod attach;
 mod background;
+mod disk;
 mod unsent;
 mod layout;
 mod rows;
@@ -1494,6 +1496,7 @@ impl Render for Shell {
         self.theater_chat_to_room(window, cx);
         self.sync_chat(cx);
         self.give_back_unsent(window, cx);
+        self.look_at_files(cx);
         self.chat_images(cx);
         self.sync_dialog_window(cx);
         // In its own window (`dialog_window`) unless it is one drawn here.
