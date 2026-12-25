@@ -41,7 +41,7 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 - A picture or a link's preview that cannot be unpacked no longer closes the app: only that picture is missing.
 - The 30-second sound recording for a bug report no longer takes the hum of the mains for a crackle.
 
-**A new license.** Backseat is now under the GNU AGPL v3 instead of MIT: it stays free and open, and whoever shares a changed version or runs one for others gives them its code too. Versions up to 0.6.0-beta.3 stay under MIT.
+**A new license.** Backseat is now under the GNU AGPL v3 instead of MIT: it stays free and open, and whoever shares a changed version or runs one for others gives them its code too. Versions up to 0.6.0-beta.3 stay under MIT. The settings say so and link to the source code, in the Windows app and in the browser, and the invite pages of a server link to its code. The installer and the web page now also carry the license texts of every library in them.
 
 **One viewer too many is told so.** A phone or a browser can stream to 3 people at once. In the Windows app the next one saw only *Connecting…* with no end; now it says that the stream has as many viewers as it can, and the picture comes by itself when someone leaves.
 

@@ -269,3 +269,26 @@ async fn invite_page_for_phones() {
         assert!(page.starts_with("HTTP/1.1 200") && !page.contains("<svg ") && page.contains("web=\"\""), "{page}");
     }
 }
+
+/// The pages link to the code of the server that gave them, as its license asks.
+#[tokio::test]
+async fn pages_link_to_the_source_code() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for (own, link) in [(None, "href=\"https://github.com/ArtemNA/backseat\""), (Some("https://example.com/a?b=1&c=\"2"), "href=\"https://example.com/a?b=1&amp;c=&quot;2\"")] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = server::Server::with_temp(server::Config::default(), Some(key()));
+        assert!(server.set_source("javascript:alert(1)").is_err());
+        if let Some(own) = own {
+            server.set_source(own).unwrap();
+        }
+        tokio::spawn(server::serve(listener, server));
+        for path in ["/j/TWTG-M4VC-THR7".to_string(), format!("/t/{}", key().make(temp::now() + 3600))] {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            let mut page = String::new();
+            s.read_to_string(&mut page).await.unwrap();
+            assert!(page.contains(link), "{page}");
+        }
+    }
+}

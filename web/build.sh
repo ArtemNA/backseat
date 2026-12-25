@@ -8,3 +8,14 @@ have=$(wasm-bindgen --version | cut -d' ' -f2)
 [ "$want" = "$have" ] || { echo "wasm-bindgen $want is needed, here is $have" >&2; exit 1; }
 cargo build --release --locked -p chat-web --target wasm32-unknown-unknown
 wasm-bindgen --target web --no-typescript --out-dir web/pkg "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/chat_web.wasm"
+# What the page has in it and under which licenses, for its settings.
+{
+  echo 'Backseat, https://github.com/ArtemNA/backseat'
+  echo 'Copyright (C) ArtemNA and contributors. Its license is the first below; those of the libraries in it follow.'
+  echo
+  cat LICENSE
+} > web/pkg/licenses.txt
+rest=$(mktemp)
+trap 'rm -f "$rest"' EXIT
+cargo run --quiet --locked -p licenses -- chat-web wasm32-unknown-unknown "$rest"
+{ echo; cat "$rest"; } >> web/pkg/licenses.txt

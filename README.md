@@ -334,6 +334,12 @@ If your service starts the new server before it stops the old one, set `STREAMER
 people in the rooms to the new one, and an update does not interrupt voice or streams. Without
 this, everyone comes back by themselves after a few seconds.
 
+### A changed server
+
+The invite pages link to the source code of the server, by default this repository. If you run a
+changed server for others, the license asks you to give them its code: set `STREAMER_SOURCE_URL`
+to the address where it is.
+
 ### A relay for people who cannot connect directly (optional)
 
 *Works with Backseat 0.6.0-beta.2 and later.*
