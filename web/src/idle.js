@@ -16,6 +16,18 @@ export function awaySince({ hiddenAt, touchedAt, speaking, watching, now }) {
   return now - touchedAt >= (watching ? AFTER_WATCHING_MS : AFTER_MS) ? touchedAt : null;
 }
 
+/** On a computer the page is in front of them for so long after a touch (the app's `in_hand`). */
+const IN_HAND_MS = 2 * 60_000;
+
+/**
+ * Whether the person has the page in front of them: what comes is read then, and their phone stays
+ * quiet. On a phone one reads or watches with nothing touched, and the screen goes off by itself.
+ */
+export function atHand({ computer, hiddenAt, focused, touchedAt, watching, now }) {
+  if (hiddenAt !== null || (computer && !focused)) return false;
+  return now - touchedAt < (computer ? IN_HAND_MS : watching ? AFTER_WATCHING_MS : AFTER_MS);
+}
+
 /** How long the question whether someone still watches waits for an answer. */
 const ANSWER_MS = 60_000;
 

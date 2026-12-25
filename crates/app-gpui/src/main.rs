@@ -1451,6 +1451,14 @@ pub(crate) fn idle_text(secs: u64) -> SharedString {
     }
 }
 
+/// "1 h 42 min": how long someone is in voice, or streams.
+pub(crate) fn how_long(secs: u64) -> SharedString {
+    match secs / 60 {
+        m @ 0..=59 => i18n::tf("time.min", &[("m", &m)]).to_string().into(),
+        m => i18n::tf("time.hours", &[("h", &(m / 60)), ("m", &(m % 60))]).to_string().into(),
+    }
+}
+
 /// An avatar with a green ring while its person speaks (the ring's room is always kept, so
 /// nothing moves when it shows).
 fn voice_avatar(name: &str, speaking: bool) -> Div {

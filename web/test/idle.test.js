@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Idle, Still, awaySince } from '../src/idle.js';
+import { Idle, Still, atHand, awaySince } from '../src/idle.js';
 
 const MIN = 60_000;
 
@@ -12,6 +12,21 @@ test('when a person is away', () => {
   assert.equal(awaySince({ ...at, now: 30 * MIN, watching: true }), 0);
   assert.equal(awaySince({ ...at, now: 5, hiddenAt: 3 }), 3, 'at once behind a locked screen');
   assert.equal(awaySince({ ...at, now: 60 * MIN, hiddenAt: 3, speaking: true }), null);
+});
+
+test('when the page is in front of a person', () => {
+  const pc = { computer: true, hiddenAt: null, focused: true, touchedAt: 0, watching: false, now: 0 }, phone = { ...pc, computer: false, focused: false };
+  assert.equal(atHand({ ...pc, now: 2 * MIN - 1 }), true);
+  assert.equal(atHand({ ...pc, now: 2 * MIN }), false, 'a tab left open');
+  assert.equal(atHand({ ...pc, now: 2 * MIN, watching: true }), false, 'as in the app');
+  assert.equal(atHand({ ...pc, focused: false }), false, 'beside another window');
+  assert.equal(atHand({ ...pc, hiddenAt: 0 }), false);
+  // A phone lies in the hand with nothing touched, and its screen goes off by itself.
+  assert.equal(atHand({ ...phone, now: 10 * MIN - 1 }), true, 'one reads');
+  assert.equal(atHand({ ...phone, now: 10 * MIN }), false);
+  assert.equal(atHand({ ...phone, now: 30 * MIN - 1, watching: true }), true);
+  assert.equal(atHand({ ...phone, now: 30 * MIN, watching: true }), false);
+  assert.equal(atHand({ ...phone, hiddenAt: 0 }), false, 'locked');
 });
 
 test('a stream over the server stops when nobody watches', () => {

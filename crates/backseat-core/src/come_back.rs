@@ -10,6 +10,7 @@
 
 use super::{App, GoLive};
 use media::session::Session;
+use media::since::{self, Began, Ms};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -58,7 +59,21 @@ struct Saved {
     at: u64,
     /// When this run brought something back, if it did.
     came_back: Option<u64>,
+    /// Unix time since when we were in voice, and since when anyone was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    voice_since: Option<(u64, Option<u64>)>,
     doing: Doing,
+}
+
+/// `Saved::voice_since` for this run, at unix time `unix`.
+fn from_unix((mine, room): (u64, Option<u64>), unix: u64) -> Began {
+    let here = |at: u64| since::now() - unix.saturating_sub(at) as Ms * 1000;
+    Began { mine: here(mine), room: room.map(here) }
+}
+
+fn to_unix(began: Began, unix: u64) -> (u64, Option<u64>) {
+    let at = |at: Ms| unix.saturating_sub(super::secs_since(at));
+    (at(began.mine), began.room.map(at))
 }
 
 /// One thing on the list and how bringing it back goes.
@@ -104,12 +119,14 @@ struct Seen {
 struct Live {
     req: GoLive,
     pid: Option<u32>,
+    since: Option<Ms>,
 }
 
 #[derive(Default)]
 struct State {
     place: String,
-    voice: Option<Want<()>>,
+    /// Since when we are in it.
+    voice: Option<Want<Option<Began>>>,
     watches: Vec<Want<Seen>>,
     live: Option<Want<Live>>,
     came_back: Option<u64>,
@@ -189,6 +206,7 @@ pub fn start(app: &Arc<App>) {
         let _ = std::fs::remove_file(&path);
         if let Some(s) = saved {
             if fresh(&s, now()) {
+                let began = s.voice_since.map(|at| from_unix(at, now()));
                 let d = s.doing;
                 eprintln!("come back: the app went down {} s ago; voice {}, {} streams", now().saturating_sub(s.at), d.voice, d.watches.len());
                 if d.voice {
@@ -196,7 +214,7 @@ pub fn start(app: &Arc<App>) {
                 }
                 let mut st = app.come_back.state.lock().unwrap();
                 st.place = d.place;
-                st.voice = d.voice.then(|| Want::lost(()));
+                st.voice = d.voice.then(|| Want::lost(began));
                 st.watches = d.watches.into_iter().map(|who| Want::lost(Seen { who, id: 0 })).collect();
                 st.came_back = Some(now());
                 st.down = Some(s.at as i64 * 1000);
@@ -271,7 +289,9 @@ fn tick(app: &Arc<App>) {
                 st.place = place.clone();
             }
             if s.voice().is_some() {
-                st.voice.get_or_insert_with(|| Want::running(())).seen();
+                let v = st.voice.get_or_insert_with(|| Want::running(None));
+                v.what = s.voice_began().or(v.what);
+                v.seen();
             }
             let peers = s.peers();
             for w in s.watching() {
@@ -294,7 +314,7 @@ fn tick(app: &Arc<App>) {
                     Some(l) if l.what.req.kind == req.kind && l.what.req.id == req.id => l.what.pid,
                     _ => window_pid(&req),
                 };
-                st.live = Some(Want::running(Live { req, pid }));
+                st.live = Some(Want::running(Live { req, pid, since: s.live_since(s.id) }));
             }
         }
         // What of it is missing.
@@ -345,8 +365,8 @@ fn tick(app: &Arc<App>) {
                 if !cb.voice_busy.swap(true, Ordering::SeqCst) {
                     v.tried();
                     let since = v.missing;
+                    start_voice = Some((s.clone(), v.what));
                     lost = Some(st.lost_at(since));
-                    start_voice = Some(s.clone());
                 }
             }
             let keys = all.iter().position(|(_, x)| Arc::ptr_eq(x, &s)).map(|i| &keys[i]);
@@ -382,10 +402,10 @@ fn tick(app: &Arc<App>) {
     if lost.is_some() {
         super::devices::coming_back(lost);
     }
-    if let Some(s) = start_voice {
+    if let Some((s, began)) = start_voice {
         run(app, |a| &a.come_back.voice_busy, move |a| {
             eprintln!("come back: joining voice in {} again", s.room);
-            super::join_voice_of(a, s)
+            super::join_voice_of(a, s, began)
         });
     }
     if let Some((s, id, quality)) = start_watch {
@@ -405,7 +425,7 @@ fn tick(app: &Arc<App>) {
                 return Err("the window we streamed is gone".into());
             }
             eprintln!("come back: streaming in {} again", s.room);
-            s.start_streaming(super::live_config(&l.req)?).map(|_| ())
+            s.start_streaming_since(super::live_config(&l.req)?, l.since).map(|_| ())
         });
     }
 }
@@ -459,7 +479,7 @@ fn write(st: &mut State, prefs: (bool, bool), force: bool) {
     if !force && st.written.as_ref().is_some_and(|(d, t)| *d == doing && t.elapsed() < HEARTBEAT) {
         return;
     }
-    let saved = Saved { at: now(), came_back: st.came_back, doing };
+    let saved = Saved { at: now(), came_back: st.came_back, voice_since: st.voice.as_ref().and_then(|v| v.what).map(|b| to_unix(b, now())), doing };
     let tmp = path.with_extension("json.tmp");
     let r = serde_json::to_string(&saved).map_err(|e| e.to_string()).and_then(|t| std::fs::write(&tmp, t).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|e| e.to_string()));
     if let Err(e) = r {
@@ -562,7 +582,7 @@ mod tests {
     use super::*;
 
     fn saved(at: u64, came_back: Option<u64>) -> Saved {
-        Saved { at, came_back, doing: Doing { voice: true, ..Default::default() } }
+        Saved { at, came_back, voice_since: None, doing: Doing { voice: true, ..Default::default() } }
     }
 
     #[test]
@@ -571,7 +591,19 @@ mod tests {
         assert!(fresh(&saved(1000, None), 1300));
         assert!(!fresh(&saved(1000, None), 1301));
         assert!(!fresh(&saved(1000, None), 900), "a clock set back");
-        assert!(!fresh(&Saved { at: 1000, came_back: None, doing: Doing::default() }, 1000), "nothing was going on");
+        assert!(!fresh(&Saved { at: 1000, came_back: None, voice_since: None, doing: Doing::default() }, 1000), "nothing was going on");
+    }
+
+    /// The app was down for 90 s: they count too.
+    #[test]
+    fn the_time_in_voice_goes_on_after_a_restart() {
+        let began = Began { mine: since::now() - 600_500, room: Some(since::now() - 7_200_500) };
+        let kept = to_unix(began, 1_000_000);
+        assert_eq!(kept, (999_400, Some(992_800)));
+        let again = from_unix(kept, 1_000_090);
+        assert_eq!((super::super::secs_since(again.mine), super::super::secs_since(again.room.unwrap())), (690, 7290));
+        let old = r#"{"at":1,"came_back":null,"doing":{"place":"","voice":true,"mic_off":false,"sound_off":false,"watches":[]}}"#;
+        assert_eq!(serde_json::from_str::<Saved>(old).unwrap().voice_since, None, "saved by a version before");
     }
 
     #[test]
@@ -583,11 +615,11 @@ mod tests {
     #[test]
     fn what_goes_on_at_another_device_does_not_come_back() {
         let seen = |id| Seen { who: Watched { key: None, name: "Taras".into(), quality: None }, id };
-        let mut st = State { voice: Some(Want::lost(())), watches: vec![Want::lost(seen(1)), Want::running(seen(2))], ..Default::default() };
+        let mut st = State { voice: Some(Want::lost(None)), watches: vec![Want::lost(seen(1)), Want::running(seen(2))], ..Default::default() };
         st.elsewhere();
         assert!(st.voice.is_none());
         assert_eq!(st.watches.iter().map(|w| w.what.id).collect::<Vec<_>>(), [2], "what runs is not ended here");
-        st.voice = Some(Want::running(()));
+        st.voice = Some(Want::running(None));
         st.elsewhere();
         assert!(st.voice.is_some());
         assert!((chat::now_ms() - st.lost_at(None)).abs() < 1000);
@@ -630,7 +662,7 @@ mod tests {
             {
                 let mut st = app.come_back.state.lock().unwrap();
                 st.place = "s|r|n".into();
-                st.voice = Some(Want::running(()));
+                st.voice = Some(Want::running(None));
                 write(&mut st, (true, false), true);
             }
             assert!(path.exists());

@@ -135,6 +135,9 @@ export class RoomChat extends EventTarget {
   /** The room lists someone new: who waited only for that is let in. */
   relist() { for (const [peer, who] of [...this.#waiting]) if (who.trusted) this.#meet(peer, who); }
 
+  /** Whether the person has this device in front of them: else their phone is told of what comes. */
+  setHere(here) { if (!this.#stop.signal.aborted) this.#chat.setHere(here); }
+
   /** Since when this device is in voice or watching (ms), or null: for the person's others. */
   setBusy(since) { this.#chat.setBusy(since ?? undefined); }
 
@@ -171,9 +174,8 @@ export class RoomChat extends EventTarget {
   }
 
   /** The page came to the front, or left it. */
-  async #shown(here) {
-    this.#chat.setHere(here);
-    if (!here) return this.save();
+  async #shown(shown) {
+    if (!shown) return this.save();
     globalThis.navigator?.clearAppBadge?.().catch(() => {});
     await this.#keep(this.#takeWaiting());
   }

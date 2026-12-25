@@ -5,6 +5,7 @@ import { RoomChat } from './chat.js';
 import { Files } from './files.js';
 import * as filestore from './filestore.js';
 import { Idle } from './idle.js';
+import { Times } from './times.js';
 import * as kept from './kept.js';
 import { here, isPhone } from './install.js';
 import { Links } from './links.js';
@@ -51,7 +52,8 @@ class Place {
     this.room = new Room(saved.server, { room: saved.room, name: saved.name, title: saved.title, pass: saved.pass });
     this.links = new Links(this.room, { iceServers: ICE, without, phone: isPhone(here()) });
     this.idle = new Idle(this.room);
-    this.voice = new Voice(this.room, this.links, id => this.known.get(id)?.trusted === true);
+    this.times = new Times(this.room);
+    this.voice = new Voice(this.room, this.links, id => this.known.get(id)?.trusted === true, this.times);
     this.chat = new RoomChat(engine, { profile, name: saved.name, room: saved.room, links: this.links, title: saved.title ?? saved.room, push, sender: sender(saved.server, this.room), shows: id => this.room.peers.get(id)?.name ?? null });
     this.room.addEventListener('peer', () => this.chat.relist());
     this.signed = new Signed(this.room, this.chat);
@@ -120,7 +122,7 @@ export const persons = members => {
 
 /** Events: `change` (anything shown), `message` {message, live}, `moved` (voice or watching went on on another device), `no-stream` (none comes over the relay), `asked` (`Watch`), `relay-level` (`Links`), `not-kept`. */
 export class Backseat extends EventTarget {
-  #engine; #profile; #push; #without; #names; #others = new Map(); #meetings = new Map(); #devices; #ids; #busy = null; #away = null; #sound = true; #mic = true; #hold = false; #talks = false; #track = null;
+  #engine; #profile; #push; #without; #names; #others = new Map(); #meetings = new Map(); #devices; #ids; #busy = null; #away = null; #here = !globalThis.document?.hidden; #sound = true; #mic = true; #hold = false; #talks = false; #track = null;
 
   places = [];
   /** The room we are in voice in, and the stream we watch: {place, watch}; null: none. */
@@ -130,7 +132,7 @@ export class Backseat extends EventTarget {
   unread = {};
   /** The chats' files (`Files`). */
   files;
-  /** The chat in front of the person; null: none. */
+  /** The chat on the screen; null: none. */
   viewing = null;
   /** What was written since then is new here, not history. */
   #since = Date.now();
@@ -241,7 +243,7 @@ export class Backseat extends EventTarget {
     links.addEventListener('relay-level', e => this.dispatchEvent(new CustomEvent('relay-level', { detail: e.detail })));
     voice.addEventListener('change', () => this.#changed());
     place.idle.set(this.#away);
-    place.idle.addEventListener('change', () => this.#changed());
+    for (const one of [place.idle, place.times]) one.addEventListener('change', () => this.#changed());
     place.signed.addEventListener('change', () => this.#changed());
     chat.addEventListener('peer', e => {
       const { peer, key, name, trusted } = e.detail;
@@ -293,7 +295,7 @@ export class Backseat extends EventTarget {
       if (message.author === this.me) for (const p of this.places) p.chat.passOn(message.conv);
       else {
         this.#names[message.author] ??= chat.personName(message.name, message.author);
-        if (message.conv === this.viewing && !document.hidden) this.#read(message.conv);
+        if (message.conv === this.viewing && this.#here) this.#read(message.conv);
         else this.#recount();
       }
       this.dispatchEvent(new CustomEvent('message', { detail: e.detail }));
@@ -314,6 +316,7 @@ export class Backseat extends EventTarget {
     });
     chat.addEventListener('not-kept', e => this.dispatchEvent(new CustomEvent('not-kept', { detail: e.detail })));
     chat.setBusy(this.#busy);
+    chat.setHere(this.#here);
   }
 
   /** Our devices meet in a room of their own on each server, whichever rooms each is in. */
@@ -397,6 +400,14 @@ export class Backseat extends EventTarget {
     return all.length && all.every(m => m !== null) ? Math.min(...all) : null;
   }
 
+  /** Whether the person has the page in front of them (`atHand`): else nothing is read here, and their phone is told. */
+  setHere(here) {
+    if (here === this.#here) return;
+    this.#here = here;
+    for (const chat of this.#chats()) chat.setHere(here);
+    this.view(this.viewing);
+  }
+
   // ---- Chats
 
   /** The private chat with the person who has `key`. */
@@ -467,10 +478,10 @@ export class Backseat extends EventTarget {
     return later(places[0]);
   }
 
-  /** The person has this chat in front of them now; null: none. */
+  /** This chat is on the screen now; null: none. */
   view(conv) {
     this.viewing = conv;
-    if (conv && this.unread[conv] && !document.hidden) this.#read(conv);
+    if (conv && this.unread[conv] && this.#here) this.#read(conv);
   }
 
   /** A chat is read: our other devices hear of it, in whichever room each is. */
@@ -499,7 +510,9 @@ export class Backseat extends EventTarget {
     if (!place.voice.members.size) place.chat.firstInVoice();
     this.speaking = place;
     place.voice.setState(this.mic, this.sound);
-    place.voice.join(track);
+    // Moved here from another device of ours, which leaves once we are in: the same person goes on.
+    const since = [...place.ours].filter(id => place.voice.members.has(id)).map(id => place.times.voice(id)).filter(at => at !== null);
+    place.voice.join(track, since.length ? Math.min(...since) : null);
     this.#state();
   }
 

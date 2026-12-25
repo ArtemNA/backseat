@@ -46,7 +46,8 @@ export function desktop(root, app, ui) {
   const streamerName = () => app.watching ? app.watching.place.room.peers.get(app.watching.watch.streamer)?.name ?? '' : '';
   const badge = n => n > 0 && h('span', { class: 'count', 'aria-label': text.unread(n) }, n > 99 ? '99+' : n);
   const small = (name, label, act, more = '') => iconButton(name, label, act, `small ${more}`);
-  const caption = said => h('h2', { class: 'caption' }, said);
+  const time = said => said && h('span', { class: 'time' }, said);
+  const caption = (said, lasts) => h('h2', { class: 'caption' }, said, time(lasts));
 
   // ---- Menus and cards at the pointer
 
@@ -110,19 +111,20 @@ export function desktop(root, app, ui) {
   const roomSide = part('div', { class: 'part' }, () => {
     const here = place();
     return here && { conv: here.conv, state: here.state, chat: !only || !watching(here),
-      live: app.members(here).filter(m => m.streaming).map(m => ({ ...m, on: watching(here) && app.watching.watch.streamer === m.id, linking: ui.linking(m) })),
-      mine: app.speaking === here && { name: app.myName, mic: app.mic, sound: app.sound },
-      voice: [...here.voice.members].map(([id, s]) => ({ id, ...s, name: here.room.peers.get(id)?.name ?? '' })) };
+      live: app.members(here).filter(m => m.streaming).map(m => ({ ...m, on: watching(here) && app.watching.watch.streamer === m.id, linking: ui.linking(m), time: ui.lasting(here.times.live(m.id)) })),
+      time: ui.lasting(here.times.anyone),
+      mine: app.speaking === here && { name: app.myName, mic: app.mic, sound: app.sound, time: ui.lasting(here.times.mine) },
+      voice: [...here.voice.members].map(([id, s]) => ({ id, ...s, name: here.room.peers.get(id)?.name ?? '', time: ui.lasting(here.times.voice(id)) })) };
   }, now => now && [
     caption(own.text),
     h('button', { type: 'button', class: 'channel', 'aria-current': 'page', onclick: () => root.querySelector('.composer textarea')?.focus() }, h('span', {}, '#'), own.chat),
     caption(own.live(now.live.length)),
-    ...now.live.map(m => h('div', { class: 'live-row' }, face(m.name, m.key, 28), h('strong', {}, m.name), h('span', { class: 'red-dot' }), h('span', { class: 'space' }),
+    ...now.live.map(m => h('div', { class: 'live-row' }, face(m.name, m.key, 28), h('span', { class: 'two' }, h('strong', {}, m.name), time(m.time)), h('span', { class: 'red-dot' }), h('span', { class: 'space' }),
       m.on ? h('span', { class: 'sub' }, own.watching) : !m.trusted ? m.linking && h('span', { class: 'sub' }, text.linking) : !m.streams ? small('server', text.noStream, () => ui.toast(text.noStream)) : h('button', { type: 'button', class: 'main tiny', onclick: () => ui.watch(place(), m.id) }, text.watch))),
     !now.live.length && h('p', { class: 'none' }, own.nobodyLive),
-    caption(own.voice(now.voice.length + (now.mine ? 1 : 0))),
-    now.mine && h('div', { class: 'voice-row', 'data-who': 'me' }, face(now.mine.name, null, 24), h('span', { class: 'space' }, now.mine.name), micOff(now.mine.mic, now.mine.sound)),
-    ...now.voice.map(m => h('button', { type: 'button', class: 'voice-row', 'data-who': m.id, onclick: e => { const one = app.members(place()).find(o => o.id === m.id); if (one) personCard(pointer(e), one, place()); } }, face(m.name, null, 24), h('span', { class: 'space' }, m.name), micOff(m.mic, m.sound))),
+    caption(own.voice(now.voice.length + (now.mine ? 1 : 0)), now.time),
+    now.mine && h('div', { class: 'voice-row', 'data-who': 'me' }, face(now.mine.name, null, 24), h('span', { class: 'space' }, now.mine.name), micOff(now.mine.mic, now.mine.sound), time(now.mine.time)),
+    ...now.voice.map(m => h('button', { type: 'button', class: 'voice-row', 'data-who': m.id, onclick: e => { const one = app.members(place()).find(o => o.id === m.id); if (one) personCard(pointer(e), one, place()); } }, face(m.name, null, 24), h('span', { class: 'space' }, m.name), micOff(m.mic, m.sound), time(m.time))),
     !now.mine && h('button', { type: 'button', class: 'join-voice', disabled: now.state !== 'in', onclick: () => ui.joinVoice(place()) }, icon('head', 16), text.joinVoice),
   ].filter(Boolean));
   const homeSide = part('div', { class: 'part' }, () => !place() && { all: app.privates().map(({ last, ...p }) => ({ ...p, where: app.where(p.key)?.label ?? null, here: at().conv === p.conv })) }, now => now && [
