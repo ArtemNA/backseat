@@ -8,12 +8,12 @@ const EDGE = 28, FAR = 72, FLICK = 32, FLICK_MS = 200;
 const SLOP = 8;
 
 /**
- * `button()`: the "back" button there is now, or null: then a swipe does nothing. `show(far, enough)`:
- * how far the finger is, `enough`: letting go presses it; null: over.
+ * `button()`: the "back" button there is now, or null: then a swipe does nothing. `show(far)`: how
+ * far the finger is. `end(press)`: it is over; `press()` presses the button, null: not far enough.
  */
-export function backSwipe(root, { button, show = () => {}, signal, now = () => performance.now(), selecting = () => !getSelection().isCollapsed }) {
+export function backSwipe(root, { button, show = () => {}, end = press => press?.(), signal, now = () => performance.now(), selecting = () => !getSelection().isCollapsed }) {
   let swipe = null;
-  const over = () => { if (swipe?.goes) show(null); swipe = null; };
+  const over = (press = null) => { const { goes } = swipe ?? {}; swipe = null; if (goes) end(press); };
   const enough = far => far >= FAR || (far >= FLICK && now() - swipe.at <= FLICK_MS);
   root.addEventListener('touchstart', e => {
     over();
@@ -34,12 +34,10 @@ export function backSwipe(root, { button, show = () => {}, signal, now = () => p
     }
     e.preventDefault();
     swipe.far = far;
-    show(Math.max(0, far), enough(far));
+    show(Math.max(0, far));
   }, { passive: false, signal });
   root.addEventListener('touchend', () => {
-    const press = swipe?.goes && enough(swipe.far);
-    over();
-    if (press) button()?.click();
+    over(swipe?.goes && enough(swipe.far) ? () => button()?.click() : null);
   }, { signal });
-  root.addEventListener('touchcancel', over, { signal });
+  root.addEventListener('touchcancel', () => over(), { signal });
 }

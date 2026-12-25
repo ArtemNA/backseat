@@ -1,4 +1,6 @@
 /* The app's palettes (crates/app-gpui/src/theme.rs). */
+/* An iPhone makes letters bigger by itself once the page has been on its side, and only some of them. */
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 :root { color-scheme: dark; }
 :root { --side: #1c1d27; --main: #22232f; --bar: #191a22; --select: #343546; --line: #30313f; --strong: #434456; --input: #2b2c3a; --text: #d9dbe6; --muted: #9c9eb3; --bright: #f3f4fa; --accent: #7b6cf0; --accent-hover: #8b7cf6; --on-accent: #ffffff; --link: #a99dff; --live: #f0596b; --green: #4cc38a; }
 :root[data-theme=slate] { --side: #1a212b; --main: #1f2732; --bar: #171d26; --select: #2d3947; --line: #2c3644; --strong: #3d4a5a; --input: #27313d; --text: #d3dae3; --muted: #97a3b4; --bright: #f1f4f8; --accent: #5b7cf0; --accent-hover: #6c8cff; --on-accent: #ffffff; --link: #8fa8ff; --live: #ef5a5a; --green: #4cc38a; }
