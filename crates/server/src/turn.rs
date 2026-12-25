@@ -275,6 +275,13 @@ impl Relay {
         r
     }
 
+    /// `rules` in a handover's room: a profile's way to another device and nothing else.
+    pub fn rules_for_handover(rules: &Rules) -> Rules {
+        let mut r = rules.clone();
+        r.allow = Allow { chat: r.allow.chat, max_file: r.allow.max_file, ..Allow::default() };
+        r
+    }
+
     fn rules_at(&self, unix: u64, now: Instant) -> Rules {
         let mut r = Rules { order: self.cfg.order, retry_secs: self.cfg.retry.0, retry_max_secs: self.cfg.retry.1, allow: Allow { phone_kbit: self.cfg.phone.kbit, ..self.cfg.allow }, phone_idle_secs: self.cfg.phone.idle_secs, phone_hidden_secs: self.cfg.phone.hidden_secs, ..Rules::default() };
         let Some(b) = &self.cfg.budget else { return r };
@@ -307,13 +314,13 @@ impl Relay {
         r
     }
 
-    /// A login for one member; blocking (an HTTP request to the provider).
-    pub fn login(&self) -> Result<Login, String> {
-        let ends = protocol::temp::now() + self.cfg.ttl.as_secs();
+    /// A login for one member that lasts `ttl`; blocking (an HTTP request to the provider).
+    pub fn login(&self, ttl: Duration) -> Result<Login, String> {
+        let ends = protocol::temp::now() + ttl.as_secs();
         match &self.cfg.provider {
             Provider::Fixed { urls, username, credential } => Ok(Login { urls: urls.clone(), username: username.clone(), credential: credential.clone(), ends: None }),
             Provider::Cloudflare { key_id, token, api } => {
-                let l = new_login(api, key_id, token, self.cfg.ttl, ends)?;
+                let l = new_login(api, key_id, token, ttl, ends)?;
                 let mut given = self.given.lock().unwrap();
                 let now = protocol::temp::now();
                 given.retain(|g| g.ends.is_some_and(|e| e > now));
@@ -348,9 +355,9 @@ impl Relay {
         text
     }
 
-    /// Whether `login` has enough of its time left to be handed out again.
-    pub fn fresh(&self, login: &Login) -> bool {
-        login.ends.is_none_or(|e| e.saturating_sub(protocol::temp::now()) as f64 >= self.cfg.ttl.as_secs_f64() * REUSE_LEFT)
+    /// Whether `login`, given for `ttl`, has enough of its time left to be handed out again.
+    pub fn fresh(&self, login: &Login, ttl: Duration) -> bool {
+        login.ends.is_none_or(|e| e.saturating_sub(protocol::temp::now()) as f64 >= ttl.as_secs_f64() * REUSE_LEFT)
     }
 
     /// Takes back every login handed out; blocking. One that could not be taken back stays for

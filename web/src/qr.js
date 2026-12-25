@@ -32,9 +32,14 @@ async function reader(engine) {
 /**
  * Shows the back camera in `video` until `take(text)` says true to a code it saw; that text.
  * Null once `signal` is aborted. Rejects when there is no camera or it is not allowed.
+ * With `hold` the camera goes on after the code, unseen, until that is aborted: only while a page
+ * captures does Safari tell a link the phone's own address, and a PC on the same Wi-Fi may be
+ * reached by no other.
  */
-export async function scan(video, engine, { signal, take = () => true } = {}) {
+export async function scan(video, engine, { signal, hold, take = () => true } = {}) {
   const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } } });
+  let held = false;
+  const stop = () => stream.getTracks().forEach(track => track.stop());
   try {
     video.srcObject = stream;
     video.muted = video.playsInline = true;
@@ -42,12 +47,16 @@ export async function scan(video, engine, { signal, take = () => true } = {}) {
     const read = await reader(engine);
     while (!signal?.aborted) {
       const text = video.videoWidth ? await read(video).catch(() => undefined) : undefined;
-      if (text && take(text)) return text;
+      if (text && take(text)) {
+        held = Boolean(hold && !hold.aborted);
+        if (held) hold.addEventListener('abort', stop, { once: true });
+        return text;
+      }
       await new Promise(resolve => setTimeout(resolve, EVERY_MS));
     }
     return null;
   } finally {
-    stream.getTracks().forEach(track => track.stop());
+    if (!held) stop();
     video.srcObject = null;
   }
 }
