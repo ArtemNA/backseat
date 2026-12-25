@@ -50,14 +50,17 @@ if ($hash -ne $sha256) { throw "OpenSSL source hash $hash, expected $sha256" }
 if ($LASTEXITCODE) { throw 'the OpenSSL source could not be unpacked' }
 
 # The default algorithms, as GStreamer's own build has. PDBALTPATH: without it each DLL names
-# the folder it was built in. The libraries only: no programs, tests or manuals.
+# the folder it was built in; so do the texts of its errors (__FILE__ of the headers) without
+# d1trimfile, given in CL because CFLAGS would replace OpenSSL's own (/O2). The libraries only:
+# no programs, tests or manuals, and no dependency files (a second run of cl for each source).
 Set-Content "$work\build.cmd" -Encoding ascii -Value @"
 @echo off
 call "$vcvars" >nul || exit /b 1
 set "PATH=$perl;$nasm;%PATH%"
 set "LDFLAGS=/PDBALTPATH:openssl.pdb"
+set CL=/d1trimfile:"$work\openssl-$version\\"
 cd /d "$work\openssl-$version" || exit /b 1
-perl Configure VC-WIN64A shared no-apps no-tests no-docs || exit /b 1
+perl Configure VC-WIN64A shared no-apps no-tests no-docs no-makedepend || exit /b 1
 nmake /nologo build_libs || exit /b 1
 "@
 $log = "$work\build.log"
