@@ -10,7 +10,7 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **The interface on the official GPUI.** The Windows app now draws with GPUI as its authors publish it, and its switches, choices, buttons, fields and progress bars are the library's own instead of ours. They look a little different, and text on a button in the *Graphite* and *Mocha* themes is dark and easier to read. A chat with a hundred pictures takes about half the memory it took.
 
-**The app from the keyboard.** *Tab* and *Shift+Tab* go through the rooms, the chats, the voice and stream controls, the menus, the settings and the player, *Enter* or *Space* presses, and a frame shows where you are. In the message box *Tab* completes a name as before.
+**The app from the keyboard.** *Tab* and *Shift+Tab* go through the rooms, the chats, the voice and stream controls, the menus, the settings and the player, *Enter* or *Space* presses, and a frame shows where you are.
 
 - The player's bar can be dragged, and the arrow keys move it.
 - A long line of code in a message scrolls sideways: by its bar, or with *Shift* and the wheel.
