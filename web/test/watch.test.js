@@ -11,6 +11,7 @@ test('a format that comes and does not show is done without, never the last one'
 
 test('reads the picture out of the statistics', () => {
   assert.deepEqual(picture([{ type: 'inbound-rtp', kind: 'audio', packetsReceived: 9 }, { type: 'inbound-rtp', kind: 'video', packetsReceived: 5, framesDecoded: 4, frameHeight: 720, codecId: 'c' }, { id: 'c', mimeType: 'video/H264' }]), { packets: 5, frames: 4, height: 720, codec: 'H264' });
+  assert.equal(picture([{ type: 'inbound-rtp', kind: 'video', frameWidth: 720, frameHeight: 1280 }]).height, 720, 'a phone held upright');
   assert.deepEqual(picture([]), { packets: 0, frames: 0, height: 0, codec: undefined });
 });
 
@@ -145,4 +146,16 @@ test('a picture that came is not asked for anew', async t => {
   sent.length = 0;
   for (let i = 0; i < 20; i++) await tick();
   assert.deepEqual(sent, []);
+});
+
+test('a streamer who says there is nothing for now is not asked again and again', async t => {
+  const { room, sent, watch, tick } = setup(t);
+  const say = payload => room.dispatchEvent(new CustomEvent('signal', { detail: { from: 7, kind: 's/state', payload } }));
+  say('many');
+  sent.length = 0;
+  for (let i = 0; i < 20; i++) await tick();
+  assert.deepEqual([watch.told, sent], ['many', []]);
+  say('live');
+  for (let i = 0; i < 2; i++) await tick();
+  assert.deepEqual(sent, ask.slice(1), 'now it should come');
 });

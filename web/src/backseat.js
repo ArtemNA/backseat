@@ -13,6 +13,7 @@ import { sender } from './push.js';
 import { Room } from './room.js';
 import { Signed } from './signed.js';
 import { devicesRoom } from './signin.js';
+import { Stream } from './stream.js';
 import { Voice } from './voice.js';
 import { Watch } from './watch.js';
 
@@ -54,6 +55,11 @@ class Place {
     this.idle = new Idle(this.room);
     this.times = new Times(this.room);
     this.voice = new Voice(this.room, this.links, id => this.known.get(id)?.trusted === true, this.times);
+    this.stream = new Stream(this.room, this.links, this.times, {
+      lets: id => this.known.get(id)?.trusted === true,
+      // Who hears our microphone in voice, from this device or another of ours, does not get it twice.
+      hears: id => !(this.voice.members.has(id) && (this.voice.on || [...this.ours].some(o => this.voice.members.has(o)))),
+    });
     this.chat = new RoomChat(engine, { profile, name: saved.name, room: saved.room, links: this.links, title: saved.title ?? saved.room, push, sender: sender(saved.server, this.room), shows: id => this.room.peers.get(id)?.name ?? null });
     this.room.addEventListener('peer', () => this.chat.relist());
     this.signed = new Signed(this.room, this.chat);
@@ -75,6 +81,7 @@ class Place {
   }
 
   async stop() {
+    this.stream.stop();
     this.links.stop();
     this.room.leave();
     await this.chat.stop();
@@ -122,12 +129,14 @@ export const persons = members => {
 
 /** Events: `change` (anything shown), `message` {message, live}, `moved` (voice or watching went on on another device), `no-stream` (none comes over the relay), `asked` (`Watch`), `relay-level` (`Links`), `not-kept`. */
 export class Backseat extends EventTarget {
-  #engine; #profile; #push; #without; #names; #others = new Map(); #meetings = new Map(); #devices; #ids; #busy = null; #away = null; #here = !globalThis.document?.hidden; #sound = true; #mic = true; #hold = false; #talks = false; #track = null;
+  #engine; #profile; #push; #without; #names; #others = new Map(); #meetings = new Map(); #devices; #ids; #busy = null; #away = null; #here = !globalThis.document?.hidden; #sound = true; #mic = true; #hold = false; #talks = false; #track = null; #heard = true;
 
   places = [];
   /** The room we are in voice in, and the stream we watch: {place, watch}; null: none. */
   speaking = null;
   watching = null;
+  /** The room our own stream goes to; null: none. */
+  live = null;
   /** Chat to the number of messages not read here or on another device of ours (`#recount`). */
   unread = {};
   /** The chats' files (`Files`). */
@@ -194,6 +203,7 @@ export class Backseat extends EventTarget {
   async remove(place) {
     if (this.speaking === place) this.leaveVoice();
     if (this.watching?.place === place) this.unwatch();
+    if (this.live === place) this.endStream();
     this.places = this.places.filter(p => p !== place);
     delete this.#ids[`${place.saved.server}|${place.saved.room}`];
     await this.#keepRooms();
@@ -241,7 +251,8 @@ export class Backseat extends EventTarget {
       this.#changed();
     });
     links.addEventListener('relay-level', e => this.dispatchEvent(new CustomEvent('relay-level', { detail: e.detail })));
-    voice.addEventListener('change', () => this.#changed());
+    voice.addEventListener('change', () => { place.stream.relet(); this.#changed(); });
+    place.stream.addEventListener('change', () => this.#changed());
     place.idle.set(this.#away);
     for (const one of [place.idle, place.times]) one.addEventListener('change', () => this.#changed());
     place.signed.addEventListener('change', () => this.#changed());
@@ -251,6 +262,7 @@ export class Backseat extends EventTarget {
       if (key === this.me) place.ours.add(peer); else place.ours.delete(peer);
       if (trusted) links.prove(peer);
       voice.relet();
+      place.stream.relet();
       if (trusted && key !== this.me) this.#names[key] = chat.personName(name, key);
       this.#changed();
     });
@@ -260,6 +272,7 @@ export class Backseat extends EventTarget {
       if (links.moving(peer)) return;
       for (const ids of [place.known, place.between, place.old]) ids.delete(peer);
       voice.relet();
+      place.stream.relet();
       this.#changed();
     };
     chat.addEventListener('gone', gone);
@@ -519,9 +532,9 @@ export class Backseat extends EventTarget {
   /** Another microphone's track. */
   setTrack(track) {
     // Asked for in voice, and voice was left meanwhile.
-    if (!this.speaking) return track.stop();
+    if (!this.speaking && !this.live) return track.stop();
     this.#take(track);
-    this.speaking.voice.setMic(track);
+    this.speaking?.voice.setMic(track);
     this.#state();
   }
 
@@ -536,8 +549,8 @@ export class Backseat extends EventTarget {
     if (!place) return;
     this.speaking = null;
     place.voice.leave();
-    this.#track?.stop();
-    this.#track = null;
+    // Our stream goes on with it.
+    if (!this.live || !this.#heard) this.#take(null);
     this.#state();
   }
 
@@ -554,7 +567,13 @@ export class Backseat extends EventTarget {
     this.#letIn();
   }
 
-  #letIn() { if (this.#track) this.#track.enabled = this.mic && (!this.#hold || this.#talks); }
+  /** The microphone's track, for voice and our stream alike: a phone gives one at a time. */
+  get track() { return this.#track; }
+
+  #letIn() {
+    if (this.#track) this.#track.enabled = !this.speaking || (this.mic && (!this.#hold || this.#talks));
+    this.live?.stream.setSound(this.#heard ? this.#track : null);
+  }
 
   setMic(on) {
     // With the sound off the microphone is too: turned on, both are.
@@ -573,6 +592,36 @@ export class Backseat extends EventTarget {
     this.speaking?.voice.setState(this.mic, this.sound);
     this.#tellBusy();
     this.#changed();
+  }
+
+  // ---- Our own stream
+
+  /** Whether our stream has the microphone's sound. */
+  get streamHeard() { return this.#heard && this.#track !== null; }
+
+  /** Streams `video` to `place`, with the microphone `mic` (null: that of voice, or none); `quality`: the best anyone gets. */
+  startStream(place, { video, mic = null, heard = true }, quality) {
+    this.endStream();
+    this.#heard = heard;
+    if (mic) this.#take(mic);
+    this.live = place;
+    place.stream.start({ video }, quality);
+    this.#state();
+  }
+
+  endStream() {
+    const place = this.live;
+    if (!place) return;
+    this.live = null;
+    place.stream.stop();
+    if (!this.speaking) this.#take(null);
+    this.#state();
+  }
+
+  /** Turns the stream's sound on or off; on, a microphone is to be there (`setTrack`). */
+  setStreamHeard(on) {
+    this.#heard = on;
+    this.#state();
   }
 
   // ---- Watching
@@ -618,10 +667,10 @@ export class Backseat extends EventTarget {
 
   #tellBusy() {
     const now = this.speaking !== null || this.watching !== null;
+    this.files.busy = now || this.live !== null;
     const since = now ? this.#busy ?? Date.now() : null;
     if (since === this.#busy) return;
     this.#busy = since;
-    this.files.busy = now;
     for (const { chat } of [...this.places, ...this.#meetings.values()]) chat.setBusy(since);
   }
 
@@ -634,6 +683,7 @@ export class Backseat extends EventTarget {
 
   /** The page is over: there is no time for more. */
   quit() {
+    this.endStream();
     this.leaveVoice();
     this.unwatch();
     for (const { room } of [...this.places, ...this.#meetings.values()]) room.pause();
@@ -645,6 +695,7 @@ export class Backseat extends EventTarget {
   }
 
   async stop() {
+    this.endStream();
     this.leaveVoice();
     this.unwatch();
     await Promise.all([...this.places, ...this.#meetings.values()].map(p => p.stop()));

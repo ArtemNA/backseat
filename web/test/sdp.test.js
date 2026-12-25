@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { binding, drop, dropFec, fingerprint, fromApp, toApp, videoFormats } from '../src/sdp.js';
+import { START_KBIT, binding, drop, dropFec, fingerprint, fromApp, startAt, toApp, videoFormats } from '../src/sdp.js';
 import { APP_OFFER } from './app-offer.sdp.js';
 
 const mlines = sdp => sdp.split('\r\n').filter(l => l.startsWith('m='));
@@ -83,4 +83,17 @@ test('the binding is the same text on both sides, written as the app writes it',
   assert.equal(binding(a, b), '0FA0|FF01');
   assert.equal(binding(b, a), binding(a, b));
   assert.throws(() => fingerprint('v=0\r\na=fingerprint:sha-1 00\r\n'));
+});
+
+test('a picture sent from here starts at a good bitrate; voice and the repeats are left alone', () => {
+  const sdp = startAt(fromApp(APP_OFFER), 1234);
+  const said = sdp.match(/a=fmtp:\d+ .*x-google-start-bitrate=.*/g).map(line => line.match(/^a=fmtp:(\d+)/)[1]);
+  assert.deepEqual(said.sort(), ['100', '96', '98'], 'each format once, those with no fmtp too');
+  assert.ok(sdp.includes(`x-google-start-bitrate=${START_KBIT}`) && !sdp.includes('1234'), 'done twice it is the same');
+});
+
+test('neither side is told which way up a picture is: it comes turned already', () => {
+  const line = 'a=extmap:3 urn:3gpp:video-orientation\r\n', other = 'a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid\r\n';
+  const offer = BROWSER_OFFER.replace('a=mid:1\r\n', `a=mid:1\r\n${line}${other}`);
+  for (const sdp of [toApp(offer), fromApp(offer)]) assert.deepEqual([sdp.includes('orientation'), sdp.includes(other)], [false, true]);
 });

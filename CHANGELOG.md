@@ -8,6 +8,8 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **"Add a phone" also works where the phone finds no direct way to the PC.** After the QR code was read, the phone could stay on three dots for two minutes and then give up, even on the same Wi-Fi. It now looks for a direct way and for one over the server's relay at once and takes the one that works; the profile stays sealed with the code's key. It says what it is doing, and if neither works, says so after 45 seconds and what to try. The Windows app needs no update for it (from 0.6.0-beta.2 on); a server of your own does.
 
+**Stream the phone's camera.** In a room on the phone press the camera at the top: look, choose the front or the back camera, the sound and the best quality, then *Go live*. Friends watch it as any stream, in the Windows app from 0.5.4 on and in the browser. Up to 3 people watch at once over direct connections, and one over the server's relay, where it allows streams for phones, in 720p at up to 4 Mbit/s. With the screen locked or the app in the background the stream is paused, and those who watch see that.
+
 **The interface on the official GPUI.** The Windows app now draws with GPUI as its authors publish it, and its switches, choices, buttons, fields and progress bars are the library's own instead of ours. They look a little different, and text on a button in the *Graphite* and *Mocha* themes is dark and easier to read. A chat with a hundred pictures takes about half the memory it took.
 
 **The app from the keyboard.** *Tab* and *Shift+Tab* go through the rooms, the chats, the voice and stream controls, the menus, the settings and the player, *Enter* or *Space* presses, and a frame shows where you are.

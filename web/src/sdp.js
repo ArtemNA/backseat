@@ -63,8 +63,36 @@ function fixOpus(sdp) {
   }).join('');
 }
 
+/**
+ * Takes out the word on which way up a picture is. Named by both, a browser sends a phone's camera
+ * as the sensor sees it, and the app shows it lying; without it the picture itself is turned.
+ */
+const upright = sdp => sdp.replace(/^a=extmap:\d+(?:\/\w+)? urn:3gpp:video-orientation\r?\n/gm, '');
+
+/**
+ * The bitrate a picture sent from here starts with. Left alone a browser begins at 300 kbit/s, in
+ * 320x180, and with the app at the other end, which reports little of what arrives, took 40 s to
+ * reach 720p. From here it still goes down at once when the way is narrow.
+ */
+export const START_KBIT = 2000;
+
+/** `sdp` of the other side, by which a browser starts sending its picture at `kbit`. */
+export function startAt(sdp, kbit) {
+  return parts(sdp).map(part => {
+    if (!part.startsWith('m=video ')) return part;
+    const said = `x-google-start-bitrate=${kbit}`, lines = part.split(CRLF);
+    const formats = lines.map(line => line.match(/^a=rtpmap:(\d+) (?!rtx\/)/i)?.[1]).filter(Boolean);
+    return lines.flatMap(line => {
+      const n = numberOf(line);
+      if (!formats.includes(n)) return [line];
+      if (line.startsWith('a=fmtp:')) return [line.includes('x-google-start-bitrate') ? line : `${line};${said}`];
+      return line.startsWith('a=rtpmap:') && !lines.some(l => l.startsWith(`a=fmtp:${n} `)) ? [line, `a=fmtp:${n} ${said}`] : [line];
+    }).join(CRLF);
+  }).join('');
+}
+
 /** What the app sent (an offer or an answer), as a browser takes it. */
-export const fromApp = sdp => fixOpus(dropFec(sdp));
+export const fromApp = sdp => startAt(upright(fixOpus(dropFec(sdp))), START_KBIT);
 
 /** The app's formats that `sdp` has for the stream's picture. */
 export const videoFormats = sdp => {
@@ -100,7 +128,7 @@ export function toApp(offer, codecs = Object.keys(VIDEO).filter(name => videoFor
   };
   const want = [['audio', sound(VOICE)], ['video', video], ['audio', sound(STREAM_SOUND)]];
   let media = 0;
-  const out = parts(offer).map(part => {
+  const out = parts(upright(offer)).map(part => {
     if (!isMedia(part)) return part;
     const [kind, { pts, lines }] = want[media++] ?? [];
     if (!part.startsWith(`m=${kind} `)) throw new Error('not the m-lines of the one connection');
