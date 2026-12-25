@@ -9,6 +9,7 @@ mod seek;
 mod seltext;
 mod dialogs;
 mod theme;
+mod thumbs;
 mod layout;
 mod rows;
 mod search_ui;

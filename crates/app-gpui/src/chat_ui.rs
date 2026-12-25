@@ -135,10 +135,10 @@ pub struct ChatPanel {
     pending_sizes: std::cell::RefCell<HashMap<std::path::PathBuf, u64>>,
     /// A picture shown big over the window (a click on it in the chat; a click or Esc closes).
     pub lightbox: Option<std::path::PathBuf>,
-    /// The pictures shown in the open chat, with that chat's key: a new chat gets a new cache
+    /// The pictures shown in the open chat, as small as shown there, with that chat's key: a new chat gets a new cache
     /// and the old one's pictures leave memory (and the GPU) with it. Before, every picture
     /// seen stayed until the app closed (review 2026-12-01).
-    img_cache: Option<(String, Entity<gpui::RetainAllImageCache>)>,
+    img_cache: Option<(String, Entity<crate::thumbs::Thumbs>)>,
     /// Pictures' sizes in pixels by file, read once from their headers (None: unreadable).
     dims: std::cell::RefCell<HashMap<std::path::PathBuf, Option<(u32, u32)>>>,
     /// Animations whose frames are still being counted (`chats::animation_ok`): their size, so
@@ -565,7 +565,15 @@ impl Shell {
 
     /// The picture shown big, over everything: a click anywhere (or Esc) closes it.
     pub fn render_lightbox(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let p = self.chat.lightbox.clone()?;
+        let cache = self.chat.img_cache.as_ref().map(|(_, c)| c.clone());
+        let Some(p) = self.chat.lightbox.clone() else {
+            if let Some(c) = cache {
+                c.update(cx, |c, _| c.close_big());
+            }
+            return None;
+        };
+        // Whole here, not as small as in the chat; let go when it closes.
+        let big = cache.map(|c| c.update(cx, |c, cx| c.big(&p, cx)));
         let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         Some(
             div()
@@ -581,7 +589,7 @@ impl Shell {
                 .gap_3()
                 .p_8()
                 .cursor_pointer()
-                .child(img(p).when_some(self.chat.img_cache.as_ref(), |i, (_, c)| i.image_cache(c)).max_w(relative(0.92)).max_h(relative(0.85)).object_fit(ObjectFit::Contain))
+                .child(img(p).when_some(big, |i, c| i.image_cache(&c)).max_w(relative(0.92)).max_h(relative(0.85)).object_fit(ObjectFit::Contain))
                 .child(div().text_sm().text_color(rgb(0xd0d0d0)).child(name))
                 .on_click(cx.listener(|s, _, _, cx| {
                     s.chat.lightbox = None;
@@ -881,7 +889,7 @@ impl Shell {
         }
         let img_key = self.chat.shown_key.clone();
         if self.chat.img_cache.as_ref().is_none_or(|(k, _)| *k != img_key) {
-            self.chat.img_cache = Some((img_key, gpui::RetainAllImageCache::new(cx)));
+            self.chat.img_cache = Some((img_key, crate::thumbs::Thumbs::new(cx)));
         }
         let p = &self.chat;
         let cur = p.current();

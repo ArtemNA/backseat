@@ -16,7 +16,8 @@ it is being changed anyway, not in one big rewrite.
   people have. A new message or field must be one that an older app can ignore; try the change
   with 0.5.4 on the other side.
 - **What another person's app sends is checked** before it is used: its size, its form, and who it
-  is from. Limits live beside the types they protect (`MAX_...`).
+  is from. The limit comes before the memory is taken: a small picture file can unpack into
+  gigabytes. Limits live beside the types they protect (`MAX_...`).
 - **Nothing is downloaded unasked.** A file comes by itself only when the user has allowed its
   author or the room, and then only a picture of up to 5 MB. A "no" to any of them, or to the
   server, wins.
@@ -30,9 +31,12 @@ it is being changed anyway, not in one big rewrite.
 - **A new test is seen failing first**, on a version of the code with the fix taken out. Where that
   is worth repeating, a `STREAMER_DEBUG_...` variable switches the old behavior back on ("the
   spoiled variant"). A check is not loosened only to make it pass.
+- **A test checks what reaches the person**, not a step on the way: a sound level can be right
+  while the speakers are silent.
 - **Dependencies must fit the license.** No library under a GPL-only license (`tools/bundle.ps1`
   refuses such crates); LGPL ones stay separate DLLs. Whatever is shipped is listed in
-  [THIRD-PARTY.md](THIRD-PARTY.md).
+  [THIRD-PARTY.md](THIRD-PARTY.md). Update crates by name (`cargo update <crate>`) and read what
+  changed in `Cargo.lock`.
 
 ## Where the code is going
 
@@ -40,6 +44,13 @@ it is being changed anyway, not in one big rewrite.
 
 Disk, network, devices, and any lock that such work holds stay off the UI thread. A click starts
 the work in the background, and the answer comes back to the UI when it is ready.
+
+- `cx.spawn` runs on the UI thread: it waits for the work and applies the answer. The work itself
+  goes to `cx.background_executor()`, and an endless loop gets a thread of its own.
+- An answer may come late, when another chat or room is already open. Check that it is still
+  wanted where it goes.
+- Hold no lock during a call that sends a message to a window (`SetParent`, `GetWindowTextW` on
+  our own window). From another thread it waits for the UI thread, which may want that lock.
 
 *Today:* slower calls already run in the background (`core::in_order`, GPUI's background
 executor). Some file reads are still on the UI thread, see the next rule.
@@ -59,14 +70,38 @@ pictures and attachments.
   room", "the settings file". Turning something on and turning it off go to the same queue, from
   wherever they are asked, so they never overtake each other.
 - **A queue works in one of two ways.** *Every action, in order* is for what must not be lost,
-  such as messages. *Only the latest* is for switches: a newer action replaces the one still
-  waiting, so five quick clicks do not run five times.
+  such as messages. *Only the latest* is for switches: a newer action replaces one of the same
+  kind still waiting, so five quick clicks do not run five times. Muting never throws out a
+  waiting "join voice". Such an action says the state wanted ("on"), not "the other one".
 - **Different queues run side by side.** A slow action holds up only its own queue.
 - **An action never waits for another queue**, or two of them can block each other for good.
   Actions that depend on each other's order belong in one queue.
+- **A failed action stops nobody else.** After an error or a panic the queue goes on, and the
+  screen shows what is really so.
 
 *Today:* `core::in_order` is a single queue for voice settings, the microphone test,
 leaving voice and ending a stream, so a slow call there holds up the others.
+
+### A failure stays small
+
+- **A panic in background work must not close the app.** GPUI does not catch one in a background
+  task, and on Windows it ends the whole process. Work on data from others (pictures, links,
+  files) is wrapped in `catch_unwind`. A lock held at a caught panic is poisoned: the next
+  `lock().unwrap()` on it panics too.
+- **Every network call has a time limit**, and every background thread something that ends it.
+- **Errors are seen**: on the screen when the person can do something about it, in the log always.
+
+*Today:* partly so. New background work follows this from the start.
+
+### Saved files survive a bad moment
+
+A file is written whole beside the old one and then renamed over it, by one writer at a time. One
+that is there but cannot be read (locked, damaged) is never written over with defaults: it is
+read again, or a copy is put aside first. A field it does not know is skipped, a missing one has a
+default.
+
+*Today:* files are written whole, and the chat's key and the file rights are never written over
+unread. The settings and rooms (`state.json`) do not have that second guard yet.
 
 ### One place for the app's file paths
 
