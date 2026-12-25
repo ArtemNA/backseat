@@ -3,6 +3,7 @@ name = "chat"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 # The room chat's messages: signed records, their store (behind a trait; SQLite is one), and
 # the sync between members. No GStreamer: the links that carry it are in media::chat.

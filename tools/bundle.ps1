@@ -102,7 +102,7 @@ while ($todo.Count) {
 }
 
 foreach ($l in $licenses) { Copy-Item "$Gst\share\licenses\$l" "$Out\licenses\" -Recurse }
-Copy-Item "$root\THIRD-PARTY.md" "$Out\licenses\"
+Copy-Item "$root\LICENSE", "$root\ADDITIONAL-PERMISSION.md", "$root\THIRD-PARTY.md" "$Out\licenses\"
 # The voice denoiser (crates/deep_filter): its own license texts.
 New-Item -ItemType Directory "$Out\licenses\DeepFilterNet" -Force | Out-Null
 Copy-Item "$root\crates\deep_filter\LICENSE*" "$Out\licenses\DeepFilterNet\"
@@ -111,7 +111,10 @@ $crates = cargo tree -p app-gpui --target x86_64-pc-windows-msvc -e normal --pre
   ForEach-Object { $_ -replace ' \(.*?\)', '' -replace ' \(\*\)$', '' } | Sort-Object -Unique
 if (-not $crates) { throw 'cargo tree gave no crate list' }
 @('Rust crates in backseat.exe (name version  license)', '') + $crates | Set-Content "$Out\licenses\rust-crates.txt"
-$bad = $crates | Where-Object { $_ -match 'GPL' -and $_ -notmatch 'LGPL' -and $_ -notmatch ' OR ' }
+# Backseat's own crates are under the AGPL; nobody else's may be under a GPL-only license.
+$ours = (cargo metadata --no-deps --format-version 1 2>$null | ConvertFrom-Json).packages | ForEach-Object { "$($_.name) v$($_.version)  $($_.license)" }
+if (-not $ours) { throw 'cargo metadata gave no crates of the workspace' }
+$bad = $crates | Where-Object { $_ -match 'GPL' -and $_ -notmatch 'LGPL' -and $_ -notmatch ' OR ' -and $_ -notin $ours }
 if ($bad) { 'crates under a GPL-only license:'; $bad; exit 1 }
 
 $files = Get-ChildItem $Out -Recurse -File
