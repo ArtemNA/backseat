@@ -22,6 +22,8 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **A direct connection through a home router no longer stands still now and then.** After the way between two routers was found, voice and chat could still wait about 20 seconds and then go another way, when some other program on the PC used the same port number. More likely with many programs running.
 
+**Messages of a room no longer wait as the app starts.** When someone was met right after the start, the room's messages could stand for up to half a second while the app loaded what a connection needs. It now loads that beforehand.
+
 ## 0.6.0-beta.3
 
 **A phone connects and shows a stream sooner.** Where only the server's relay gets through, the page now goes over it after 2 seconds instead of 8 and looks for a direct way beside it at once: the pair moves there when there is one. With a friend's app older than 0.6.0-beta.2 it takes as long as before. The sign over a stream that is starting leaves with the first picture, and a slow start is not begun again. A tap on the stream no longer presses what is behind it.
