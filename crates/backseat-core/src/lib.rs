@@ -1750,7 +1750,13 @@ fn state_save(json: &str) -> Result<(), String> {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     // What is read back from now on (the file is ours alone).
     if let serde_json::Value::Object(m) = &value {
-        *STATE_CACHE.lock().unwrap() = Some((path.clone(), m.clone()));
+        let mut cache = STATE_CACHE.lock().unwrap();
+        // There but not read (`state_read`): what it holds is not ours to write over.
+        let unread = cache.as_ref().is_some_and(|c| c.path == path && c.unread);
+        *cache = Some(StateCache { path: path.clone(), map: m.clone(), unread });
+        if unread {
+            return Ok(());
+        }
     }
     std::fs::write(&tmp, json.as_bytes()).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &path).map_err(|e| {
@@ -1759,36 +1765,73 @@ fn state_save(json: &str) -> Result<(), String> {
     })
 }
 
-/// The state file's object, or an empty one when there is none or it cannot be read.
+/// The state file's object, or an empty one when there is none or it cannot be read (then the
+/// file is left as it is, or a copy of it is: `state_read`).
 /// STREAMER_APP_STATE_FILE reads another file (tests of the GPUI UI).
 pub fn state_load() -> serde_json::Map<String, serde_json::Value> {
     let path = std::env::var_os("STREAMER_APP_STATE_FILE").map(std::path::PathBuf::from).or_else(state_file);
     // Read from the disk once, then kept (saving updates it): the window read and parsed the whole
     // file several times a second (review 2026-12-01).
-    if let Some((p, m)) = STATE_CACHE.lock().unwrap().as_ref() {
-        if Some(p) == path.as_ref() {
-            return m.clone();
+    // Held over the read: of two threads at once, the later put an older state over a saved one.
+    let mut cache = STATE_CACHE.lock().unwrap();
+    if let Some(c) = cache.as_ref() {
+        if Some(&c.path) == path.as_ref() {
+            return c.map.clone();
         }
     }
-    let m = state_read(path.clone());
-    if let Some(p) = path {
-        *STATE_CACHE.lock().unwrap() = Some((p, m.clone()));
-    }
-    m
+    let Some(path) = path else { return Default::default() };
+    let (map, unread) = state_read(&path);
+    *cache = Some(StateCache { path, map: map.clone(), unread });
+    map
 }
 
-/// The state, as `state_load` last read or saved it, with its file.
-static STATE_CACHE: Mutex<Option<(std::path::PathBuf, serde_json::Map<String, serde_json::Value>)>> = Mutex::new(None);
+/// The state, as `state_load` last read or `state_save` saved it, with its file.
+struct StateCache {
+    path: std::path::PathBuf,
+    map: serde_json::Map<String, serde_json::Value>,
+    /// The file is there but could not be read: not written this run, changes hold until the
+    /// app quits.
+    unread: bool,
+}
 
-fn state_read(path: Option<std::path::PathBuf>) -> serde_json::Map<String, serde_json::Value> {
-    let text = path.and_then(|p| std::fs::read_to_string(p).ok());
-    match text.map(|t| serde_json::from_str::<serde_json::Value>(&t)) {
-        Some(Ok(serde_json::Value::Object(m))) => m,
-        Some(Err(e)) => {
-            eprintln!("state: cannot read the file: {e}");
-            Default::default()
+static STATE_CACHE: Mutex<Option<StateCache>> = Mutex::new(None);
+
+/// Reads the state file; true with it when the file must not be written over: it is there but
+/// does not read (another program holds it), or it is damaged and no copy could be put aside.
+fn state_read(path: &std::path::Path) -> (serde_json::Map<String, serde_json::Value>, bool) {
+    use std::io::ErrorKind::NotFound;
+    let mut read = std::fs::read(path);
+    // A few tries: an antivirus may hold it a moment at the start.
+    for _ in 0..3 {
+        if !matches!(&read, Err(e) if e.kind() != NotFound) {
+            break;
         }
-        _ => Default::default(),
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        read = std::fs::read(path);
+    }
+    let bytes = match read {
+        Ok(b) => b,
+        Err(e) if e.kind() == NotFound => return Default::default(),
+        Err(e) => {
+            eprintln!("state: the file does not read ({e}); kept as it is, changes hold until the app quits");
+            return (Default::default(), true);
+        }
+    };
+    let why = match serde_json::from_slice(&bytes) {
+        Ok(serde_json::Value::Object(m)) => return (m, false),
+        Ok(_) => "not an object".to_string(),
+        Err(e) => e.to_string(),
+    };
+    let aside = path.with_extension("json.damaged");
+    match std::fs::copy(path, &aside) {
+        Ok(_) => {
+            eprintln!("state: the file is damaged ({why}); a copy is kept as state.json.damaged, starting empty");
+            (Default::default(), false)
+        }
+        Err(e) => {
+            eprintln!("state: the file is damaged ({why}) and no copy could be made ({e}); kept as it is, changes hold until the app quits");
+            (Default::default(), true)
+        }
     }
 }
 
@@ -3722,13 +3765,109 @@ mod voice_room_tests {
 
 #[cfg(test)]
 mod state_tests {
+    use std::path::PathBuf;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// The state file in a folder of its own, removed at the end. One test at a time: the
+    /// folder is named by the environment.
+    struct Place(PathBuf, #[allow(dead_code)] MutexGuard<'static, ()>);
+
+    impl Place {
+        fn new(name: &str) -> Self {
+            static ONE: Mutex<()> = Mutex::new(());
+            let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = std::env::temp_dir().join(format!("bs-state-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::env::set_var("STREAMER_APP_TEST_STATE_FILE", "1");
+            std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &dir);
+            Place(dir, one)
+        }
+
+        fn file(&self) -> PathBuf {
+            self.0.join("state.json")
+        }
+    }
+
+    impl Drop for Place {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Opened so that nobody else can read it, as an antivirus does.
+    #[cfg(windows)]
+    fn hold(p: &std::path::Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(0).open(p).unwrap()
+    }
+
+    const ROOMS: &str = r#"{"rooms":[{"room":"a"}],"settings":{"x":1}}"#;
+
+    fn set(k: &str) {
+        super::state_update(|m| {
+            m.insert(k.into(), true.into());
+        })
+        .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_for_a_moment_is_read() {
+        let place = Place::new("moment");
+        std::fs::write(place.file(), ROOMS).unwrap();
+        let held = hold(&place.file());
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            drop(held);
+        });
+        assert!(super::state_load().contains_key("rooms"));
+        t.join().unwrap();
+        set("new");
+        let saved = std::fs::read_to_string(place.file()).unwrap();
+        assert!(saved.contains("rooms") && saved.contains("new"), "{saved}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_does_not_read_is_not_written_over() {
+        let place = Place::new("held");
+        std::fs::write(place.file(), ROOMS).unwrap();
+        let held = hold(&place.file());
+        assert!(super::state_load().is_empty());
+        drop(held);
+        set("one");
+        set("two");
+        assert_eq!(std::fs::read_to_string(place.file()).unwrap(), ROOMS);
+        // What was changed holds while the app runs.
+        let m = super::state_load();
+        assert!(m.contains_key("one") && m.contains_key("two"));
+    }
+
+    #[test]
+    fn a_damaged_file_is_kept_aside() {
+        // Cut short; not text at all; not an object.
+        for (i, bad) in [&ROOMS.as_bytes()[..30], &[0xFF, 0, 0], b"[]"].into_iter().enumerate() {
+            let place = Place::new(&format!("damaged{i}"));
+            std::fs::write(place.file(), bad).unwrap();
+            set("new");
+            assert_eq!(std::fs::read(place.0.join("state.json.damaged")).unwrap(), bad);
+            assert_eq!(std::fs::read_to_string(place.file()).unwrap(), r#"{"new":true}"#);
+        }
+    }
+
+    #[test]
+    fn a_missing_file_is_a_new_one() {
+        let place = Place::new("missing");
+        set("new");
+        assert_eq!(std::fs::read_to_string(place.file()).unwrap(), r#"{"new":true}"#);
+        assert!(!place.0.join("state.json.damaged").exists());
+    }
+
     /// Two threads change the state file at once (the UI a setting, a room's thread the rooms
     /// left): nothing of either is lost.
     #[test]
     fn changes_at_once_are_all_kept() {
-        let dir = std::env::temp_dir().join(format!("bs-state-{}", std::process::id()));
-        std::env::set_var("STREAMER_APP_TEST_STATE_FILE", "1");
-        std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &dir);
+        let _place = Place::new("at-once");
         let threads: Vec<_> = (0..4)
             .map(|t| {
                 std::thread::spawn(move || {
@@ -3747,6 +3886,5 @@ mod state_tests {
         let m = super::state_load();
         let lost: Vec<String> = (0..4).flat_map(|t| (0..25).map(move |i| format!("{t}-{i}"))).filter(|k| !m.contains_key(k)).collect();
         assert!(lost.is_empty(), "lost: {lost:?}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -10,6 +10,8 @@ mod seltext;
 mod dialogs;
 mod theme;
 mod thumbs;
+mod background;
+mod unsent;
 mod layout;
 mod rows;
 mod search_ui;
@@ -1500,6 +1502,7 @@ impl Render for Shell {
         self.sync_tiles(window, cx);
         self.theater_chat_to_room(window, cx);
         self.sync_chat(cx);
+        self.give_back_unsent(window, cx);
         self.chat_images(cx);
         self.sync_dialog_window(cx);
         // In its own window (`dialog_window`) unless it is one drawn here.
