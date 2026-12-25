@@ -1,6 +1,7 @@
 import { DEFAULTS, showApp as showRooms } from './app.js';
 import { Backseat, ICE } from './backseat.js';
 import { way as wayIn } from './desktop.js';
+import { takeInvites } from './invite.js';
 import { here, Installing, isComputer, pickLanguage, way } from './install.js';
 import * as kept from './kept.js';
 import { newProfile } from './profile.js';
@@ -16,6 +17,10 @@ const PUBLISHED = 'https://artemna.github.io/backseat/';
 
 /** Before the first `await` here: the browser's offer does not wait. */
 const installing = new Installing();
+
+/** An invite that comes while the rooms are open (app.js). */
+const inviting = new EventTarget();
+await takeInvites(() => inviting.dispatchEvent(new Event('came')));
 
 const chosen = await kept.get('language').catch(() => null);
 const lang = pickLanguage([chosen, ...navigator.languages], Object.keys(STRINGS));
@@ -57,7 +62,8 @@ function showButton() {
   installing.changed = () => { install.hidden = !installing.offered; };
   installing.changed();
   addEventListener('appinstalled', () => show(element('p', text.installed)));
-  show(install, quiet(text.menu));
+  // The app and this browser keep the same things on Android: an invite waits for it.
+  kept.get('invite').then(waits => show(...waits ? [element('p', text.invited)] : [], install, quiet(text.menu))).catch(() => show(install, quiet(text.menu)));
 }
 
 function showSteps() {
@@ -81,7 +87,7 @@ function showWindows() {
 /** A Mac or Linux: all of it in the browser, and to install it only for who wants to. */
 async function showDesktop() {
   document.getElementById('about').textContent = text.aboutPc;
-  if (installing.installed || await kept.get('profile').catch(() => null)) return showApp();
+  if (installing.installed || await kept.get('profile').catch(() => null) || await kept.get('invite').catch(() => null)) return showApp();
   const how = quiet('');
   how.role = 'status';
   const onWindows = quiet(`${text.onWindows} `);
@@ -160,7 +166,7 @@ async function openRooms() {
   // Not asked again: the browser may drop what is kept of a page it takes for a passing one.
   navigator.storage?.persist?.().catch(() => {});
   const shown = new AbortController();
-  showRooms(root, app, { signal: shown.signal, computer, installing, engine, settings, lang, updates: update, signIn: async () => {
+  showRooms(root, app, { signal: shown.signal, computer, installing, inviting, engine, settings, lang, updates: update, signIn: async () => {
     shown.abort();
     await app.stop();
     root.remove();

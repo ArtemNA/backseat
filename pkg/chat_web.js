@@ -86,6 +86,28 @@ export class Chat {
         }
     }
     /**
+     * Whether our message `id` can be taken back: nobody else has it.
+     * @param {string} id
+     * @returns {boolean}
+     */
+    canCancel(id) {
+        const ptr0 = passStringToWasm0(id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.chat_canCancel(this.__wbg_ptr, ptr0, len0);
+        return ret !== 0;
+    }
+    /**
+     * Takes back our message `id` (`cancelled` follows); false: it is too late.
+     * @param {string} id
+     * @returns {boolean}
+     */
+    cancel(id) {
+        const ptr0 = passStringToWasm0(id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.chat_cancel(this.__wbg_ptr, ptr0, len0);
+        return ret !== 0;
+    }
+    /**
      * The chats with messages, newest first (JSON).
      * @returns {string}
      */
@@ -347,6 +369,19 @@ export class Chat {
             throw e;
         }
         wasm.chat_pushed(this.__wbg_ptr, ptr0, len0, ptr1, len1, val3, val4);
+    }
+    /**
+     * Chat `conv` is read; the messages that were not until now, for `tellRead`.
+     * @param {string} conv
+     * @returns {string[]}
+     */
+    readChat(conv) {
+        const ptr0 = passStringToWasm0(conv, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.chat_readChat(this.__wbg_ptr, ptr0, len0);
+        var v2 = getArrayJsValueFromWasm0(ret[0], ret[1]);
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v2;
     }
     /**
      * We do not send what they asked for.
@@ -618,6 +653,15 @@ export class Chat {
         return ret !== 0;
     }
     /**
+     * Message `id` was taken back: for our other devices in this room.
+     * @param {string} id
+     */
+    tellCancelled(id) {
+        const ptr0 = passStringToWasm0(id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.chat_tellCancelled(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
      * Our other devices look whether they lack something of chat `conv`.
      * @param {string} conv
      */
@@ -625,6 +669,15 @@ export class Chat {
         const ptr0 = passStringToWasm0(conv, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
         wasm.chat_tellDevices(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * These were read here: for our other devices in this room.
+     * @param {string[]} ids
+     */
+    tellRead(ids) {
+        const ptr0 = passArrayJsValueToWasm0(ids, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.chat_tellRead(this.__wbg_ptr, ptr0, len0);
     }
     /**
      * Every few seconds.
@@ -650,6 +703,33 @@ export class Chat {
             throw e;
         }
         wasm.chat_trust(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+    }
+    /**
+     * The last `n` of the others' messages in `conv` are not read (a page before this counted them).
+     * @param {string} conv
+     * @param {number} n
+     */
+    unreadLast(conv, n) {
+        const val2 = +n;
+        const ptr0 = passStringToWasm0(conv, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.chat_unreadLast(this.__wbg_ptr, ptr0, len0, val2);
+    }
+    /**
+     * How many messages of each chat are not read, in every room: {chat: count} (JSON).
+     * @returns {string}
+     */
+    unread() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.chat_unread(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
     }
 }
 if (Symbol.dispose) Chat.prototype[Symbol.dispose] = Chat.prototype.free;
@@ -1140,6 +1220,17 @@ function addToExternrefTable0(obj) {
     return idx;
 }
 
+function getArrayJsValueFromWasm0(ptr, len) {
+    ptr = ptr >>> 0;
+    const mem = getDataViewMemory0();
+    const result = [];
+    for (let i = ptr; i < ptr + 4 * len; i += 4) {
+        result.push(wasm.__wbindgen_externrefs.get(mem.getUint32(i, true)));
+    }
+    wasm.__externref_drop_slice(ptr, len);
+    return result;
+}
+
 function getArrayU8FromWasm0(ptr, len) {
     ptr = ptr >>> 0;
     return getUint8ArrayMemory0().subarray(ptr / 1, ptr / 1 + len);
@@ -1198,6 +1289,16 @@ function passArrayF64ToWasm0(arg, malloc) {
     const ptr = malloc(arg.length * 8, 8) >>> 0;
     getFloat64ArrayMemory0().set(arg, ptr / 8);
     WASM_VECTOR_LEN = arg.length;
+    return ptr;
+}
+
+function passArrayJsValueToWasm0(array, malloc) {
+    const ptr = malloc(array.length * 4, 4) >>> 0;
+    for (let i = 0; i < array.length; i++) {
+        const add = addToExternrefTable0(array[i]);
+        getDataViewMemory0().setUint32(ptr + 4 * i, add, true);
+    }
+    WASM_VECTOR_LEN = array.length;
     return ptr;
 }
 

@@ -8,7 +8,7 @@ import { face as keyFace, h, icon, iconButton, initials, linked, part } from './
 import { byOwner, maybeHere, persons } from './backseat.js';
 import { awaySince, Still } from './idle.js';
 import { isIos } from './install.js';
-import { inviteLink, newCode, readInvite } from './invite.js';
+import { inviteLink, newCode, readInvite, takeInvite } from './invite.js';
 import { BUILD, VERSION } from './build.js';
 import * as kept from './kept.js';
 import { writeProfile } from './profile.js';
@@ -18,6 +18,7 @@ import { Loudness } from './loudness.js';
 import { StreamLog } from './streamlog.js';
 import { STRINGS, textsFor } from './strings.js';
 import { Flow } from './watch.js';
+import { scan } from './qr.js';
 import { backSwipe } from './swipe.js';
 import { ownTaps } from './touch.js';
 import { noZoom, seen as inSightOf } from './zoom.js';
@@ -114,9 +115,10 @@ export function wanted({ quality, kbit = null, mobile, overServer }, onMobile, s
 /**
  * Shows `app` (a `Backseat`) in `root`. `updates`: the `Update`, or null. `engine`: the loaded pkg/chat_web.js; `settings`: as
  * `DEFAULTS`; `lang`; `signIn()`: leaves the app for the camera.
- * `computer`: a Mac or Linux; `installing`: whether and how the page is installed (`install.js`).
+ * `computer`: a Mac or Linux; `installing`: whether and how the page is installed (`install.js`);
+ * `inviting`: says `came` when an invite was kept (`takeInvites`).
  */
-export function showApp(root, app, { engine, settings, lang, updates, signIn, signal, computer = false, installing }) {
+export function showApp(root, app, { engine, settings, lang, updates, signIn, signal, computer = false, installing, inviting }) {
   const text = textsFor(lang, computer).ui;
   const face = computer ? namedFace : keyFace;
   /** A computer's own screens (desktop.js); null on a phone or a tablet. */
@@ -625,15 +627,16 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     if (fresh && auto) inSight.observe(card);
     return card;
   };
+  const undo = m => h('button', { type: 'button', class: 'undo', onclick: () => app.cancel(m.id) }, text.cancel);
   const attachments = (m, conv) => [
     ...(m.files ?? []).map(f => fileCard(f, conv, m.author, app.isNew(m))),
     ...(m.embeds ?? []).filter(e => /^https?:\/\//i.test(e.url) && URL.canParse(e.url)).map(e => h('a', { class: 'file', href: e.url, target: '_blank', rel: 'noopener noreferrer' }, thumb(e.thumb), h('div', {}, h('div', { class: 'sub' }, e.site), h('div', { class: 'filename' }, e.title))))];
-  const message = (m, conv, answer, { said, sent }) => h('article', { class: 'message' }, face(app.name(m.author), m.author, 36), h('div', { class: 'body' },
+  const message = (m, conv, answer, { said, sent, cancel }) => h('article', { class: 'message' }, face(app.name(m.author), m.author, 36), h('div', { class: 'body' },
     h('div', { class: 'by' }, h('strong', {}, m.author === app.me ? app.myName : app.name(m.author)), h('time', { datetime: new Date(m.ts).toISOString() }, clock.format(m.ts))),
     m.reply_to && h('div', { class: 'answered' }, said ? lastLine(said) : '\u2026'),
     m.text && h('div', { class: 'text', onclick: e => { if (!e.target.closest('a') && !getSelection().toString()) menu(m, conv, answer); } }, linked(m.text)),
     ...attachments(m, conv),
-    sent && h('div', { class: 'sub' }, text.sent[sent])));
+    sent && h('div', { class: 'sub' }, text.sent[sent], cancel && undo(m))));
 
   /** A chat's messages and the field to write in: [log, composer]. */
   const chat = (conv, to) => {
@@ -641,14 +644,14 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     const answer = m => { reply = m; answering.update(); field.focus(); };
     const log = h('div', { class: 'log', role: 'log', tabindex: 0 }, part('div', { class: 'messages' }, () => {
       const all = app.history(conv, { limit });
-      return { all, people: [...new Set(all.map(m => m.author))].map(k => app.name(k)), sent: sentStates(all, app) };
-    }, ({ all, sent }) => {
+      return { all, people: [...new Set(all.map(m => m.author))].map(k => app.name(k)), sent: sentStates(all, app), cancel: all.filter(m => m.author === app.me && app.canCancel(m.id)).map(m => m.id) };
+    }, ({ all, sent, cancel }) => {
       let today = null;
       if (!all.length) return h('p', { class: 'quiet' }, text.empty);
       return all.flatMap((m, i) => {
         const date = day.format(m.ts), next = date !== today;
         today = date;
-        const how = { said: all.find(x => x.id === m.reply_to), sent: sent[m.id], head: startsGroup(all[i - 1], m, !next) };
+        const how = { said: all.find(x => x.id === m.reply_to), sent: sent[m.id], cancel: cancel.includes(m.id), head: startsGroup(all[i - 1], m, !next) };
         return [next && h('h2', { class: 'day' }, date), (pc?.message ?? message)(m, conv, answer, how)];
       });
     }));
@@ -1129,21 +1132,60 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     goRoom(await app.add({ ...room, name: name || app.myName || 'phone' }), true);
     if (installing.installed) navigator.serviceWorker?.ready.then(offerPush).catch(() => {});
   };
+  /** What an invite says of itself, under the field it is in. */
+  const saidBy = read => !read ? null : [read.title && `\u201c${read.title}\u201d`, read.server && new URL(read.server).host].filter(Boolean).join(', ') || null;
+  const invitedTo = field => {
+    const said = part('div', { class: 'sub', role: 'status' }, () => saidBy(readInvite(field.value)), to => to && text.invitedTo(to));
+    field.addEventListener('input', () => said.update());
+    return said;
+  };
+  /** An invite the page was opened with: its room if we have it, else the form to join, filled in. */
+  const openInvite = async () => {
+    const said = await takeInvite().catch(() => null), read = said && readInvite(said);
+    if (!read || signal?.aborted) return;
+    for (const box of root.querySelectorAll('dialog[open]')) box.close();
+    const place = app.places.find(p => p.saved.room === read.room && p.saved.server === read.server);
+    if (place) goRoom(place); else go({ screen: 'add', invite: said });
+  };
+  /** The camera, until it sees an invite: `take(text)`. */
+  const scanInvite = take => {
+    const stop = new AbortController(), picture = h('video', {}), says = h('p', { role: 'status' }, text.scanHow);
+    const box = h('dialog', { class: 'viewer scan', 'aria-label': text.scan, onclose: () => { stop.abort(); box.remove(); } },
+      h('header', { class: 'top' }, iconButton('back', text.back, () => box.close(), 'back'), h('div', { class: 'titles' }, h('h1', {}, text.scan))), picture, says);
+    root.append(box);
+    box.showModal();
+    scan(picture, engine, { signal: stop.signal, take: said => Boolean(readInvite(said)?.server) || void (says.textContent = text.badCode) }).then(said => {
+      if (said === null) return;
+      box.close();
+      take(said);
+    }, error => {
+      console.warn('scan:', error);
+      if (stop.signal.aborted) return;
+      box.close();
+      toast(textsFor(lang, computer).failed.camera);
+    });
+  };
   const labelled = (said, field) => h('label', {}, h('span', {}, said), field);
   const addScreen = () => {
     const name = h('input', { value: app.myName, required: computer || onlyHere !== false, maxlength: NAME_MAX, autocomplete: 'nickname' });
-    const code = h('input', { autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false' });
+    const code = h('input', { value: at.invite ?? '', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false' });
+    const to = invitedTo(code);
     const title = h('input', { maxlength: TITLE_MAX, autocomplete: 'off' });
     const known = app.places[0]?.saved.server ?? null;
     const enter = room => enterRoom(room, name.value.trim());
-    const node = h('section', { class: 'room' }, top(text.add), h('div', { class: 'scroll' },
-      h('form', { onsubmit: e => {
-        e.preventDefault();
-        const read = readInvite(code.value);
-        if (!read) return toast(text.badCode);
-        if (!read.server && !known) return toast(text.noServer);
-        enter({ ...read, server: read.server ?? known });
-      } }, labelled(text.name, name), labelled(text.code, code), h('button', { class: 'main' }, text.join)),
+    const scanned = said => {
+      code.value = said;
+      to.update();
+      form.requestSubmit();
+    };
+    const form = h('form', { onsubmit: e => {
+      e.preventDefault();
+      const read = readInvite(code.value);
+      if (!read) return toast(text.badCode);
+      if (!read.server && !known) return toast(text.noServer);
+      enter({ ...read, server: read.server ?? known });
+    } }, labelled(text.name, name), h('button', { type: 'button', class: 'plain', onclick: () => scanInvite(scanned) }, icon('qr'), text.scan), labelled(text.code, code), to, h('button', { class: 'main' }, text.join));
+    const node = h('section', { class: 'room' }, top(text.add), h('div', { class: 'scroll' }, form,
       known && h('form', { onsubmit: e => { e.preventDefault(); enter({ server: known, room: newCode(), title: title.value.trim() || null }); } }, h('h2', {}, text.make), labelled(text.roomName, title), h('button', { class: 'plain' }, text.make))));
     node.update = () => {};
     return node;
@@ -1272,8 +1314,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     pc = desktop(root, app, {
       text, settings, clock, day, placed, nameMax: NAME_MAX, titleMax: TITLE_MAX, build: text.build(VERSION, BUILD), at: () => at, holding: () => holding, flowing: () => flowing, update: () => update(),
       goRoom, goPrivate, goHome: () => go({ screen: 'home' }), goAdd: () => go({ screen: 'add' }), back, enter: enterRoom, make: (server, title, name) => enterRoom({ server, room: newCode(), title }, name),
-      invite, copy, toast, warnings, warned, linking, overServer, remove: place => ask(text.removeSure(place.label), () => app.remove(place)),
-      chat, attachments, lastLine, saidIn, watch, joinVoice, leave, openVoice, talkButton,
+      invitedTo, invite, copy, toast, warnings, warned, linking, overServer, remove: place => ask(text.removeSure(place.label), () => app.remove(place)),
+      chat, attachments, undo, lastLine, saidIn, watch, joinVoice, leave, openVoice, talkButton,
       openQuality, setFull, streamHeard: () => streamSound && settings.streamLoud > 0,
       muteStream: () => { if (!settings.streamLoud) { settings.streamLoud = 100; streamSound = true; setSettings({}); } else streamSound = !streamSound; playStream(); update(); },
       streamLoud: loud => { loudness.ready(alone); settings.streamLoud = loud; streamSound ||= loud > 0; playStream(); update(); },
@@ -1431,6 +1473,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     goTag(tag);
   };
   document.addEventListener('visibilitychange', front, { signal });
+  inviting?.addEventListener('came', openInvite, { signal });
   // Files dropped on the page would open in place of it, and end voice with it.
   const dropped = e => {
     if (!e.dataTransfer?.types.includes('Files')) return;
@@ -1498,4 +1541,5 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   // As the program opens: in the room one was in last.
   else if (computer && same(trail(), [{ screen: 'home' }])) kept.get('lastRoom').then(last => { if (at.screen === 'home') goRoom(app.places.find(p => p.conv === last) ?? app.places[0], true); }).catch(() => {});
   front();
+  openInvite();
 }
