@@ -13,31 +13,36 @@ const SLOP = 8;
  */
 export function backSwipe(root, { button, show = () => {}, end = press => press?.(), signal, now = () => performance.now(), selecting = () => !getSelection().isCollapsed }) {
   let swipe = null;
-  const over = (press = null) => { const { goes } = swipe ?? {}; swipe = null; if (goes) end(press); };
+  const over = (press = null) => { const { goes, gone } = swipe ?? {}; swipe = null; gone?.abort(); if (goes) end(press); };
   const enough = far => far >= FAR || (far >= FLICK && now() - swipe.at <= FLICK_MS);
   root.addEventListener('touchstart', e => {
     over();
     const [{ clientX: x, clientY: y }] = e.touches;
     // The stream and what is typed or dragged have touches of their own.
     if (e.touches.length > 1 || x > EDGE || e.target.closest('.stage, input, textarea, .grip') || selecting()) return;
-    if (button()) swipe = { x, y, at: now(), far: 0, goes: false };
+    if (!button()) return;
+    swipe = { x, y, at: now(), far: 0, goes: false, gone: new AbortController() };
+    // Drawn anew under the finger, what it is on is out of the page, and its touches come to it alone.
+    const on = e.target;
+    for (const [type, act] of Object.entries(acts)) on.addEventListener(type, e => { if (!on.isConnected) act(e); }, { passive: false, signal: swipe.gone.signal });
   }, { passive: true, signal });
-  root.addEventListener('touchmove', e => {
-    if (!swipe) return;
-    if (e.touches.length > 1) return over();
-    const [{ clientX, clientY }] = e.touches, far = clientX - swipe.x, along = Math.abs(clientY - swipe.y);
-    if (!swipe.goes) {
-      if (Math.max(Math.abs(far), along) < SLOP) return;
-      // Along the page: it scrolls, or a scroll has begun already.
-      if (far <= along || e.cancelable === false) return over();
-      swipe.goes = true;
-    }
-    e.preventDefault();
-    swipe.far = far;
-    show(Math.max(0, far));
-  }, { passive: false, signal });
-  root.addEventListener('touchend', () => {
-    over(swipe?.goes && enough(swipe.far) ? () => button()?.click() : null);
-  }, { signal });
-  root.addEventListener('touchcancel', () => over(), { signal });
+  const acts = {
+    touchmove(e) {
+      if (!swipe) return;
+      if (e.touches.length > 1) return over();
+      const [{ clientX, clientY }] = e.touches, far = clientX - swipe.x, along = Math.abs(clientY - swipe.y);
+      if (!swipe.goes) {
+        if (Math.max(Math.abs(far), along) < SLOP) return;
+        // Along the page: it scrolls, or a scroll has begun already.
+        if (far <= along || e.cancelable === false) return over();
+        swipe.goes = true;
+      }
+      e.preventDefault();
+      swipe.far = far;
+      show(Math.max(0, far));
+    },
+    touchend: () => over(swipe?.goes && enough(swipe.far) ? () => button()?.click() : null),
+    touchcancel: () => over(),
+  };
+  for (const [type, act] of Object.entries(acts)) root.addEventListener(type, act, { passive: false, signal });
 }
