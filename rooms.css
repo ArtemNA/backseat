@@ -117,6 +117,9 @@ body.in #page { display: none; }
 
 /* A panel from the bottom; over a turned picture it is turned with it. */
 #app .sheet { width: 100%; max-width: 560px; max-height: 80dvh; margin: auto auto 0; padding: 0; border-radius: 18px 18px 0 0; overflow-y: auto; overscroll-behavior: contain; }
+#app .legal { padding-top: 0; display: flex; flex-wrap: wrap; gap: 4px 20px; }
+#app .legal :is(a, button) { min-height: 44px; display: flex; align-items: center; color: var(--link); text-decoration: underline; }
+.licenses { margin: 0; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 .sheet .head { display: flex; align-items: center; justify-content: space-between; }
 .inside { display: flex; flex-direction: column; gap: 8px; padding: 0 16px calc(16px + env(safe-area-inset-bottom)); }
 .inside h2 { font-size: 18px; color: var(--bright); }

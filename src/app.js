@@ -66,6 +66,8 @@ export const THEMES = ['dusk', 'slate', 'graphite', 'mocha', 'discord'];
 export const DEFAULTS = { showAway: true, suppress: true, quality: AUTO, kbit: null, mobile: LIGHT, overServer: null, lockText: true, theme: 'dusk', hold: false, voiceLoud: 100, streamLoud: 100, pictures: {}, own: OWN_USUAL, screen: SCREEN_USUAL, facing: 'environment' };
 
 const FILES_MAX = 10;
+/** The source code: the license wants it to be easy to find. */
+const SOURCE = 'https://github.com/ArtemNA/backseat';
 /**
  * The biggest file an iPhone saves: its share sheet, the only way out of an installed page,
  * first takes the whole file into the page's memory, twice (WebKit's ShareDataReader), and a
@@ -572,6 +574,11 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     card.close();
     ownPaused = false;
   };
+  /** Our stream there ends with it, the camera or the screen too. */
+  const removeRoom = place => {
+    if (app.live === place) endOwn();
+    return app.remove(place);
+  };
   const watchersOf = place => {
     const names = state => place.stream.viewers.filter(v => v.state === state).map(v => place.room.peers.get(v.id)?.name).filter(Boolean).join(', ');
     return { live: names('live'), many: names('many'), relay: names('relay') };
@@ -630,6 +637,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       if (picking) return;
       picking = true;
       try { await source.open(); } finally { picking = false; }
+      // What was shown closed meanwhile, and the stream with it.
+      if (!ownView && !app.live) source.close();
     };
     const pickAgain = () => pick().catch(error => { if (!refusedByHand(error)) toast(text.noScreen); }).finally(() => ownView?.update());
     const parts = [
@@ -1316,7 +1325,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       !members.length && h('p', { class: 'quiet' }, text.nobody),
       ...(gone => gone.length ? [h('h2', {}, text.wroteHere), ...gone.map(key => h('div', { class: 'member' }, h('div', { class: 'line' }, face(app.name(key), key, 44), h('div', { class: 'titles' }, h('strong', {}, app.name(key))), iconButton('chat', text.write(app.name(key)), () => goPrivate(app.privateWith(key))))))] : [])(wrote.filter(key => !maybeHere(members, key, app.name(key), engine.sameName))),
       h('button', { type: 'button', class: 'main', onclick: () => invite(place) }, text.invite),
-      h('button', { type: 'button', class: 'plain red', onclick: () => ask(text.removeSure(place.label), () => app.remove(place)) }, text.remove),
+      h('button', { type: 'button', class: 'plain red', onclick: () => ask(text.removeSure(place.label), () => removeRoom(place)) }, text.remove),
     ]);
     const node = h('section', { class: 'room' }, top(text.members, place.label), people);
     node.update = () => people.update();
@@ -1497,8 +1506,17 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       choose(STRINGS[lang].language, Object.fromEntries(Object.entries(STRINGS).map(([code, { name }]) => [code, name])), lang, async language => { await kept.set({ language }); location.reload(); }),
       files.fetched > 0 && act(text.kept, size(files.fetched), () => ask(text.forget(size(files.fetched)), () => files.forget().catch(() => toast(text.notKept))))),
   });
+  /** What it is under, where its code is, and the licenses of all that is in it (build.sh writes them). */
+  const about = () => [h('p', { class: 'quiet' }, text.build(VERSION, BUILD), h('br'), text.free), h('p', { class: 'quiet legal' },
+    h('a', { href: SOURCE, target: '_blank', rel: 'noopener noreferrer' }, text.source), h('button', { type: 'button', onclick: openLicenses }, text.licenses))];
+  // In a sheet, not as a page: an installed app has no way back from one.
+  const openLicenses = async () => {
+    const got = await fetch('pkg/licenses.txt').then(answer => answer.ok ? answer.text() : null).catch(() => null);
+    if (got === null) return toast(text.noLicenses);
+    openSheet(text.licenses, null, h('pre', { class: 'licenses', tabindex: 0 }, got));
+  };
   const settingsScreen = () => {
-    const all = part('div', { class: 'scroll' }, settingsState, () => [...Object.values(settingGroups()), h('p', { class: 'quiet' }, text.build(VERSION, BUILD))]);
+    const all = part('div', { class: 'scroll' }, settingsState, () => [...Object.values(settingGroups()), ...about()]);
     const node = h('section', { class: 'room' }, h('header', { class: 'home' }, h('h1', { class: 'brand' }, text.settings)), all);
     node.update = () => all.update();
     return node;
@@ -1513,9 +1531,9 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
 
   if (computer) {
     pc = desktop(root, app, {
-      text, settings, clock, day, placed, nameMax: NAME_MAX, titleMax: TITLE_MAX, build: text.build(VERSION, BUILD), at: () => at, holding: () => holding, flowing: () => flowing, update: () => update(),
+      text, settings, clock, day, placed, nameMax: NAME_MAX, titleMax: TITLE_MAX, about, at: () => at, holding: () => holding, flowing: () => flowing, update: () => update(),
       goRoom, goPrivate, goHome: () => go({ screen: 'home' }), goAdd: () => go({ screen: 'add' }), back, enter: enterRoom, make: (server, title, name) => enterRoom({ server, room: newCode(), title }, name),
-      invitedTo, invite, copy, toast, warnings, warned, linking, overServer, remove: place => ask(text.removeSure(place.label), () => app.remove(place)),
+      invitedTo, invite, copy, toast, warnings, warned, linking, overServer, remove: place => ask(text.removeSure(place.label), () => removeRoom(place)),
       chat, attachments, undo, lastLine, saidIn, lasting, watch, joinVoice, leave, openVoice, talkButton,
       openQuality, setFull, streamHeard: () => streamSound && settings.streamLoud > 0,
       muteStream: () => { if (!settings.streamLoud) { settings.streamLoud = 100; streamSound = true; setSettings({}); } else streamSound = !streamSound; playStream(); update(); },
