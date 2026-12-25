@@ -94,6 +94,9 @@ struct Peer {
     away: bool,
     /// The relay login this member got (asked for again after each break); None: never asked.
     relay: Option<protocol::relay::Login>,
+    /// In a handover's room: someone in it may use the relay in a room of theirs, so it is lent to
+    /// this one (`Server::lends`).
+    lent: bool,
     /// It asked for the relay: it is told when the rules change, also back from `Off`.
     relay_told: bool,
     /// A login is being made for it.
@@ -224,9 +227,20 @@ impl Server {
         self.rooms.lock().unwrap().peers.len()
     }
 
-    /// The relay, if `room` may use it; never one the apps make for themselves.
-    fn relay_for(&self, room: &str) -> Option<&Arc<turn::Relay>> {
-        self.relay.as_ref().filter(|r| service::kind(room).is_none() && r.room_may(room, self.signed(room)))
+    /// The relay, if `room` may use it. Of the rooms the apps make for themselves only a
+    /// handover's may, and only when `lent`.
+    fn relay_for(&self, room: &str, lent: bool) -> Option<&Arc<turn::Relay>> {
+        self.relay.as_ref().filter(|r| match service::kind(room) {
+            None => r.room_may(room, self.signed(room)),
+            Some(kind) => kind == service::Kind::Handover && lent,
+        })
+    }
+
+    /// Whether who joins the handover's `room` with `pass` (codes of their rooms) brings the relay
+    /// to it: one of those rooms may use it. So nobody gets a login here who could not have one there.
+    fn lends(&self, room: &str, pass: &[String]) -> bool {
+        service::kind(room) == Some(service::Kind::Handover)
+            && self.relay.as_ref().is_some_and(|r| pass.iter().take(service::MAX_PASS).any(|p| service::kind(p).is_none() && self.temp_ends(p).is_ok() && r.room_may(p, self.signed(p))))
     }
 
     /// Made with the owner's secret.
@@ -234,9 +248,17 @@ impl Server {
         self.temp.as_ref().is_some_and(|k| k.check(room).is_some())
     }
 
-    /// The relay's rules now, as they are in `room`.
-    fn relay_rules(&self, relay: &turn::Relay, room: &str) -> protocol::relay::Rules {
-        relay.rules_in(&relay.rules(), room, self.signed(room))
+    /// `rules` of the relay as they are in `room`.
+    fn relay_rules(&self, relay: &turn::Relay, rules: &protocol::relay::Rules, room: &str) -> protocol::relay::Rules {
+        match service::kind(room) {
+            None => relay.rules_in(rules, room, self.signed(room)),
+            Some(_) => turn::Relay::rules_for_handover(rules),
+        }
+    }
+
+    /// How long a login given in `room` lasts: a handover's no longer than its room.
+    fn login_ttl(&self, relay: &turn::Relay, room: &str) -> Duration {
+        if service::kind(room).is_some() { self.cfg.handover.min(relay.cfg.ttl) } else { relay.cfg.ttl }
     }
 
     /// Answers `ClientMsg::Relay`: the rules and a login. The login is made out of the locks (a
@@ -245,14 +267,15 @@ impl Server {
         use protocol::relay::{NOT_HERE, UNAVAILABLE};
         let mut rooms = self.rooms.lock().unwrap();
         let p = rooms.peers.get_mut(&id)?;
-        let Some(relay) = self.relay_for(&p.room).cloned() else { return Some(NOT_HERE.into()) };
+        let Some(relay) = self.relay_for(&p.room, p.lent).cloned() else { return Some(NOT_HERE.into()) };
         p.relay_told = true;
-        let rules = self.relay_rules(&relay, &p.room);
+        let rules = self.relay_rules(&relay, &relay.rules(), &p.room);
+        let ttl = self.login_ttl(&relay, &p.room);
         if rules.allow.nothing() {
             p.tx.send(ServerMsg::Relay { rules, login: None });
             return None;
         }
-        if let Some(login) = p.relay.clone().filter(|l| relay.fresh(l)) {
+        if let Some(login) = p.relay.clone().filter(|l| relay.fresh(l, ttl)) {
             p.tx.send(ServerMsg::Relay { rules, login: Some(login) });
             return None;
         }
@@ -263,12 +286,12 @@ impl Server {
         let me = self.clone();
         tokio::spawn(async move {
             let r = relay.clone();
-            let made = tokio::task::spawn_blocking(move || r.login()).await.unwrap_or_else(|_| Err("the request broke".into()));
+            let made = tokio::task::spawn_blocking(move || r.login(ttl)).await.unwrap_or_else(|_| Err("the request broke".into()));
             let mut rooms = me.rooms.lock().unwrap();
             // The traffic may have run out meanwhile: the login is then not given (and
             // `take_back` has it).
             let Some(p) = rooms.peers.get_mut(&id) else { return };
-            let rules = me.relay_rules(&relay, &p.room);
+            let rules = me.relay_rules(&relay, &relay.rules(), &p.room);
             p.relay_asked = false;
             match made {
                 Ok(login) => {
@@ -319,7 +342,7 @@ impl Server {
             if changed || (rules.allow.phone_kbit > 0 && rules.used_pct != told.used_pct) {
                 let mut rooms = me.rooms.lock().unwrap();
                 for p in rooms.peers.values_mut().filter(|p| p.relay_told) {
-                    p.tx.send(ServerMsg::Relay { rules: relay.rules_in(&rules, &p.room, me.signed(&p.room)), login: None });
+                    p.tx.send(ServerMsg::Relay { rules: me.relay_rules(&relay, &rules, &p.room), login: None });
                     if rules.allow.nothing() {
                         p.relay = None;
                     }
@@ -409,7 +432,8 @@ impl Server {
             Some(kind) => (self.service_ends(kind, &room, pass)?, None),
             None => (self.temp_ends(&room)?, title),
         };
-        let joined = self.join_checked(room.clone(), name, title, resume, tx)?;
+        let lends = self.lends(&room, pass);
+        let joined = self.join_checked(room.clone(), name, title, resume, lends, tx)?;
         if let Some(ends) = ends {
             self.schedule_end(room, ends);
         }
@@ -484,10 +508,12 @@ impl Server {
         println!("server: a temporary room ended");
     }
 
-    fn join_checked(&self, room: String, name: String, title: Option<String>, resume: Option<Resume>, tx: Outbox) -> Result<(PeerId, u64), String> {
+    fn join_checked(&self, room: String, name: String, title: Option<String>, resume: Option<Resume>, lends: bool, tx: Outbox) -> Result<(PeerId, u64), String> {
         let conn = self.next_conn.fetch_add(1, Ordering::Relaxed);
-        let relay = self.relay_for(&room).map(|r| self.relay_rules(r, &room));
         let mut rooms = self.rooms.lock().unwrap();
+        // The phone names no room: the relay is here for it when the PC it comes to brought it.
+        let lent = lends || rooms.peers.values().any(|p| p.room == room && p.lent);
+        let relay = self.relay_for(&room, lent).map(|r| self.relay_rules(r, &r.rules(), &room));
         if let Some(r) = resume {
             let others: Vec<PeerInfo> = rooms.peers.iter().filter(|(k, p)| **k != r.id && p.room == room).map(|(_, p)| p.info.clone()).collect();
             let title = rooms.titles.get(&room).cloned();
@@ -495,6 +521,7 @@ impl Server {
                 p.tx = tx.clone();
                 p.conn = conn;
                 p.away = false;
+                p.lent |= lends;
                 tx.send(ServerMsg::Welcome { id: r.id, room, peers: others, title, token: Some(r.token), relay });
                 return Ok((r.id, conn));
             }
@@ -514,7 +541,7 @@ impl Server {
         let token = new_token(id);
         tx.send(ServerMsg::Welcome { id, room: room.clone(), peers: members, title, token: Some(token.clone()), relay });
         rooms.broadcast(&room, id, &ServerMsg::PeerJoined { peer: info.clone() });
-        rooms.peers.insert(id, Peer { info, room, tx, watching: HashSet::new(), token, conn, away: false, relay: None, relay_told: false, relay_asked: false });
+        rooms.peers.insert(id, Peer { info, room, tx, watching: HashSet::new(), token, conn, away: false, relay: None, lent, relay_told: false, relay_asked: false });
         Ok((id, conn))
     }
 

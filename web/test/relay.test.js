@@ -158,8 +158,8 @@ class Channel extends EventTarget {
 }
 
 /** Two pages joined by a server; `world.direct`: whether a direct link comes up. */
-function two(t, { direct = true, order, can = () => '1' } = {}) {
-  const world = { direct, relay: true, pcs: [] };
+function two(t, { direct = true, order, can = () => '1', both = false, relay = true } = {}) {
+  const world = { direct, relay, pcs: [] };
   const sdp = pc => `v=0\r\na=fingerprint:sha-256 ${pc.n}\r\n`;
   class FakePc {
     static waiting = null;
@@ -185,7 +185,8 @@ function two(t, { direct = true, order, can = () => '1' } = {}) {
     }
     get relayed() { return this.config.iceTransportPolicy === 'relay'; }
     connect() {
-      if (!(this.relayed || this.other.relayed ? world.relay : world.direct)) return;
+      const relays = [this, this.other].some(pc => pc.config.iceServers?.length);
+      if (!(this.relayed || this.other.relayed ? world.relay : world.direct || (world.relay && relays))) return;
       this.channels = this.other.channels.map(c => { const mine = new Channel(c.label); [mine.other, c.other] = [c, mine]; return mine; });
       for (const c of this.channels) this.ondatachannel({ channel: c });
       for (const c of [...this.channels, ...this.other.channels]) { c.readyState = 'open'; c.onopen?.(); }
@@ -202,7 +203,7 @@ function two(t, { direct = true, order, can = () => '1' } = {}) {
     emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })); },
   }));
   world.rules = rules({ order: order ?? 'direct_first' });
-  const links = rooms.map(room => new Links(room));
+  const links = rooms.map((room, i) => new Links(room, { both: both && i === 1 }));
   const heard = links.map(l => {
     const all = [];
     for (const type of ['open', 'closed', 'relay-level']) l.addEventListener(type, e => all.push(`${type}${e.detail.moved ? ' moved' : ''}`));
@@ -224,6 +225,23 @@ test('nothing direct works: over the relay, within its limits', async t => {
   assert.deepEqual(live().map(pc => pc.relayed), [true, true]);
   assert.deepEqual(mics(live()).sort(), ['mic 0', 'mic 1']);
   assert.deepEqual(heard.map(h => h.filter(x => x === 'open')), [['open'], ['open']]);
+});
+
+test('both ways at once: open by the relay with no wait, though only one side asks for it', async t => {
+  const after = clock(t), { links, live } = two(t, { direct: false, both: true });
+  await after(500);
+  assert.deepEqual([links[0].up(2), links[1].up(1)], [true, true]);
+  const theirs = live().find(pc => pc.config.iceServers?.length);
+  assert.deepEqual([theirs.config.iceServers[0].username, theirs.relayed], ['u', false], 'a direct one stays possible');
+});
+
+test('both ways at once come to nothing: over the relay alone, from both sides', async t => {
+  const after = clock(t), { links, live, world } = two(t, { direct: false, both: true, relay: false });
+  await after(1500);
+  world.relay = true;
+  assert.deepEqual([links[0].up(2), live().some(pc => pc.relayed)], [false, false]);
+  await after(6000);
+  assert.deepEqual([links[0].up(2), live().filter(pc => pc.relayed).length], [true, 2]);
 });
 
 test('who does not look for a direct way beside the relay gets the whole time for one', async t => {

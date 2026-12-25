@@ -21,6 +21,8 @@ const OPEN_MS = 20000;
 const DIRECT_MS = 8000, RELAYED_MS = 10000;
 /** The same with a member who looks for a direct way beside the relay too: the pair comes back to it. */
 const HEAD_START_MS = 2000;
+/** With `both`: how long a first link waits for the login, and then has to open one way or the other. */
+const BOTH_LOGIN_MS = 1500, BOTH_MS = 5000;
 /** A link not open by then may need the relay: a login is asked for. */
 const LOGIN_MS = 3000;
 /** A link just made is not made anew because the other side asks: both saw the last one break. */
@@ -51,14 +53,17 @@ const TRACKS = ['voice', 'video', 'sound'];
  * is running out, and someone here is on it.
  * `without`: stream formats this browser names and does not show (see `refuse`). `phone`: this is a
  * phone or a tablet, which the relay may take a small stream for: the others are told so.
+ * `both`: a link looks for a direct way and one over the relay at once and takes the one that works,
+ * a direct one if both do. Nobody is told which, so not where the relay limits what may go through.
  */
 export class Links extends EventTarget {
-  #room; #config; #without; #links = new Map(); #trials = new Map(); #old = new Map(); #known = new Set(); #can = new Map(); #asked = new Map(); #tries = new Map(); #relay; #mic = null; #hears = null; #timer; #version;
+  #room; #config; #both; #without; #links = new Map(); #trials = new Map(); #old = new Map(); #known = new Set(); #can = new Map(); #asked = new Map(); #tries = new Map(); #relay; #mic = null; #hears = null; #timer; #version;
 
-  constructor(room, { iceServers = [], without = [], phone = false } = {}) {
+  constructor(room, { iceServers = [], without = [], phone = false, both = false } = {}) {
     super();
     this.#room = room;
     this.#config = { iceServers, bundlePolicy: 'max-bundle' };
+    this.#both = both;
     this.#without = [...without];
     this.#version = phone ? `${VERSION} phone` : VERSION;
     this.#relay = new Relay(() => room.send({ type: 'relay' }), phone);
@@ -309,13 +314,24 @@ export class Links extends EventTarget {
   /** Before anything of the link is made: over the relay, or directly. */
   async #way(peer, link) {
     const servers = await this.#relay.over(peer);
-    if (!servers || this.#links.get(peer) !== link) return;
+    if (this.#links.get(peer) !== link) return;
+    if (!servers) return this.#both ? this.#addRelay(peer, link) : undefined;
     link.made = Date.now();
     // Theirs is marked so too, whatever made us take it.
     this.#say(peer, 'relay', '1');
     // Nothing direct beside it: what may go through depends on knowing which way it goes.
     if (servers.length) link.pc.setConfiguration({ ...this.#config, iceServers: servers, iceTransportPolicy: 'relay' });
     this.#onRelay(peer, link);
+  }
+
+  /** The relay's addresses beside the link's own (`both`), if a login comes soon. */
+  async #addRelay(peer, link) {
+    const servers = await Promise.race([this.#relay.servers(), sleep(BOTH_LOGIN_MS)]);
+    if (this.#links.get(peer) !== link) return;
+    link.made = Date.now();
+    if (!servers?.length) return;
+    link.both = true;
+    link.pc.setConfiguration({ ...this.#config, iceServers: [...this.#config.iceServers, ...servers] });
   }
 
   #onRelay(peer, link) {
@@ -401,6 +417,8 @@ export class Links extends EventTarget {
   /** Whether a link with `peer` that is not open `ms` after it was made is given up. */
   #overdue(peer, link, ms) {
     if (link.relayed) return ms >= RELAYED_MS;
+    // Then over the relay alone, theirs as well: their network may let nothing else out.
+    if (link.both) return ms >= BOTH_MS;
     const [login, direct] = this.#can.has(peer) && !this.#relay.failed(peer) ? [0, HEAD_START_MS] : [LOGIN_MS, DIRECT_MS];
     return ms >= OPEN_MS || (ms >= login && this.#relay.here && ms >= direct);
   }

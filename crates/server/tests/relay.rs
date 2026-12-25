@@ -16,6 +16,8 @@ struct Fake {
     /// Percent of the month used; None: the usage query is refused.
     used: Option<u64>,
     made: u32,
+    /// How long each login was asked to last, seconds.
+    ttls: Vec<u64>,
     checked: bool,
     down: bool,
     /// The keys are not taken: 401, and an error that repeats the account's id.
@@ -48,6 +50,7 @@ async fn provider() -> (String, Shared) {
                     return (axum::http::StatusCode::CREATED, r#"{"iceServers":[{"urls":["turn:t:3478"],"username":"check","credential":"c"}]}"#.into());
                 }
                 f.made += 1;
+                f.ttls.push(serde_json::from_str::<serde_json::Value>(&body).unwrap()["ttl"].as_u64().unwrap());
                 let n = f.made;
                 (axum::http::StatusCode::CREATED, format!(r#"{{"iceServers":[{{"urls":["stun:s:3478"]}},{{"urls":["turn:t:3478?transport=udp"],"username":"user{n}","credential":"pass{n}"}}]}}"#))
             }),
@@ -116,9 +119,13 @@ struct Client(tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStre
 
 impl Client {
     async fn join(url: &str, room: &str) -> (Self, Option<protocol::relay::Rules>) {
+        Self::join_with(url, room, &[]).await
+    }
+
+    async fn join_with(url: &str, room: &str, pass: &[&str]) -> (Self, Option<protocol::relay::Rules>) {
         let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
         let mut c = Self(ws);
-        c.send(ClientMsg::Join { room: room.into(), name: "n".into(), title: None, resume: None, pass: vec![] }).await;
+        c.send(ClientMsg::Join { room: room.into(), name: "n".into(), title: None, resume: None, pass: pass.iter().map(|p| p.to_string()).collect() }).await;
         match c.next().await {
             ServerMsg::Welcome { relay, .. } => (c, relay),
             m => panic!("{m:?}"),
@@ -316,16 +323,40 @@ async fn a_refused_count_keeps_the_level() {
     assert_eq!(rules.unwrap().level, Level::Limited);
 }
 
-/// Not for the rooms the apps make for themselves, also with every room allowed.
-#[tokio::test]
-async fn none_for_service_rooms() {
+/// A phone that gets its profile may need the relay as well: it is lent to the handover's room by
+/// who comes with the code of a room that may use it, for as long as that room is open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handover_borrows_the_relay_of_its_maker_s_room() {
     let (api, f) = provider().await;
     let mut c = config(&api);
-    c.rooms = turn::Rooms::All;
+    c.allow.voice = true;
+    c.phone.kbit = 4000;
     let url = start(Some(c)).await;
-    assert!(Client::join(&url, "BBBB").await.1.is_some());
-    for room in ["handover-GT7GSGEHZY96", "devices-GT7GSGEHZY96"] {
-        let (mut c, rules) = Client::join(&url, room).await;
+    let room = "handover-GT7GSGEHZY96";
+    let (mut pc, rules) = Client::join_with(&url, room, &["BBBB", "AAAA"]).await;
+    let allow = rules.expect("the relay is lent").allow;
+    assert!(allow.chat && !allow.voice && !allow.stream && allow.phone_kbit == 0);
+    let (mut phone, rules) = Client::join(&url, room).await;
+    assert!(rules.expect("for who comes to them too").allow.chat);
+    assert!(matches!(pc.next().await, ServerMsg::PeerJoined { .. }));
+    for c in [&mut pc, &mut phone] {
+        let l = login(c.ask().await);
+        let left = l.ends.unwrap() - protocol::temp::now();
+        assert!((590..=600).contains(&left), "{left} s");
+        assert_eq!(login(c.ask().await), l, "asked again: the same one");
+    }
+    let f = f.lock().unwrap();
+    assert_eq!((f.made, f.ttls.as_slice()), (2, &[600, 600][..]));
+}
+
+/// Nobody gets a login through such a room who has none in a room of their own; one person's
+/// devices never do.
+#[tokio::test(flavor = "multi_thread")]
+async fn service_rooms_give_a_stranger_no_relay() {
+    let (api, f) = provider().await;
+    let url = start(Some(config(&api))).await;
+    for (room, pass) in [("handover-GT7GSGEHZY96", &[][..]), ("handover-5EKP0X62F4ET", &["BBBB", "handover-GT7GSGEHZY96"]), ("devices-GT7GSGEHZY96", &["AAAA"])] {
+        let (mut c, rules) = Client::join_with(&url, room, pass).await;
         assert_eq!(rules, None, "{room}");
         assert_eq!(c.ask().await, ServerMsg::Error { message: NOT_HERE.into() }, "{room}");
     }

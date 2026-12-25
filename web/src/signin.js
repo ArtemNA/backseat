@@ -19,6 +19,8 @@ const ANSWER_MS = 130_000;
 const PIECE_MS = 30_000;
 /** The server to answer, and the PC to be there: it is before the code is shown. */
 const THERE_MS = 15_000;
+/** The link with the PC to open: directly or over the server's relay, where it lends one. */
+const LINK_MS = 45_000;
 
 const utf8 = new TextEncoder();
 
@@ -95,12 +97,12 @@ export class Taking {
 /**
  * Takes the profile of the PC whose code said `invite` (`readCode`); the profile file's text
  * (`readProfile`). `progress(part)`: null while the PC is asked, then 0 to 1. Throws 'no-server',
- * 'refused' (or the code is no longer good) or 'broken'.
+ * 'refused' (or the code is no longer good), 'no-link' (the two found no way to each other) or 'broken'.
  */
 export async function signIn(invite, device, { progress = () => {}, iceServers = [] } = {}) {
   const taking = await Taking.of(invite);
   const room = new Room(invite.server, { room: await Taking.room(invite), name: NAME });
-  const links = new Links(room, { iceServers });
+  const links = new Links(room, { iceServers, both: true });
   let steps = Promise.resolve(), timer, all = null;
   try {
     return await new Promise((resolve, reject) => {
@@ -112,7 +114,7 @@ export async function signIn(invite, device, { progress = () => {}, iceServers =
       within(THERE_MS, 'no-server');
       // Nobody waits there (a server for its owner's rooms), or too many came.
       room.addEventListener('error', () => reject(new Error('refused')));
-      room.addEventListener('welcome', ({ detail: { peers } }) => within(peers.length ? ANSWER_MS : THERE_MS, 'refused'), { once: true });
+      room.addEventListener('welcome', ({ detail: { peers } }) => peers.length ? within(LINK_MS, 'no-link') : within(THERE_MS, 'refused'), { once: true });
       // The PC leaves when we said it is all here, when its person said no, or when the code's
       // time is over.
       room.addEventListener('left', () => all === null ? reject(new Error('refused')) : resolve(all));
