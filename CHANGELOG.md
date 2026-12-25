@@ -22,6 +22,8 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **A direct connection through a home router no longer stands still now and then.** After the way between two routers was found, voice and chat could still wait about 20 seconds and then go another way, when some other program on the PC used the same port number. More likely with many programs running.
 
+**Messages of a room no longer wait as the app starts.** When someone was met right after the start, the room's messages could stand for up to half a second while the app loaded what a connection needs. It now loads that beforehand.
+
 **One viewer too many is told so.** A phone or a browser can stream to 3 people at once. In the Windows app the next one saw only *Connecting…* with no end; now it says that the stream has as many viewers as it can, and the picture comes by itself when someone leaves.
 
 **A video format no longer goes missing after one failure.** When the graphics card's encoder failed once, for example because it was busy, its format was gone from the *Start streaming* window until Backseat was started again. It is now tried again when the window opens.
