@@ -58,6 +58,8 @@ export class Stream extends EventTarget {
     room.addEventListener('welcome', () => {
       if (!this.on) return;
       room.send({ type: 'set_streaming', streaming: true });
+      // Said before that word, it was not taken from someone who does not stream.
+      this.#times.streams(this.#times.stream);
       // What was told while it was away may be lost.
       for (const viewer of this.#viewers.values()) viewer.said = null;
       this.relet();

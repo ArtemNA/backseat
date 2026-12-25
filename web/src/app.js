@@ -637,6 +637,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       if (picking) return;
       picking = true;
       try { await source.open(); } finally { picking = false; }
+      // What was shown closed meanwhile, and the stream with it.
+      if (!ownView && !app.live) source.close();
     };
     const pickAgain = () => pick().catch(error => { if (!refusedByHand(error)) toast(text.noScreen); }).finally(() => ownView?.update());
     const parts = [

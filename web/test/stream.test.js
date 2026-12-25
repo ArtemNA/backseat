@@ -46,6 +46,9 @@ test('each viewer gets what they asked for, and another when they ask again', t 
   assert.ok(room.said.some(([to, kind, said]) => to === 2 && kind === 's/via' && said === '2'), '0.5.4 waits for it');
   says(2, 'v/quality', '1080p60 4000');
   assert.deepEqual([gets.get(2).height, gets.get(2).kbit, gets.get(3).kbit], [1080, 4000, 8000], 'only theirs changes');
+  says(2, 'v/quality', '2160p120 50000');
+  assert.deepEqual([gets.get(2).height, gets.get(2).kbit], [1080, 8000], 'the most there is');
+  says(2, 'v/quality', '1080p60 4000');
   says(2, 'v/quality', 'nonsense');
   assert.equal(gets.get(2).kbit, 4000);
   stream.setQuality({ height: 720, fps: 30, kbit: 2000 });
@@ -198,8 +201,11 @@ test('the viewers\u2019 clocks, how long it goes on, and the server after a brea
   emit('peer', { id: 9, streaming: false });
   assert.deepEqual(live(9), ['90'], 'once to who comes');
   room.sent.length = 0;
+  const order = [], { send, signal } = room;
+  Object.assign(room, { send(m) { order.push(m.type); send.call(room, m); }, signal(...all) { if (all[1] === 'e/live') order.push(all[1]); signal.apply(room, all); } });
   emit('welcome', { resumed: false });
   assert.deepEqual(room.sent, [{ type: 'set_streaming', streaming: true }]);
+  assert.equal(order.at(-1), 'e/live', 'for how long, once they know that it streams');
   stream.stop();
   emit('welcome', { resumed: true });
   assert.equal(room.sent.length, 2, 'nothing once it is over');

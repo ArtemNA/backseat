@@ -58,6 +58,9 @@ export function notShown(codec, formats) {
   return bad.length < formats.length ? bad : [];
 }
 
+/** More than any stream has: a page that streams gives its own quality then. */
+const MOST = '2160p120 50000';
+
 /**
  * Events: `look` (every two seconds), `refused` {names} (formats this browser does not show: to
  * be kept for the next links), `asked` {anew} (once more, as nothing came), `end` (the streamer stopped or left).
@@ -82,7 +85,12 @@ export class Watch extends EventTarget {
     const check = () => { if (!room.peers.get(streamer)?.streaming) this.#end(); };
     for (const type of ['left', 'peer', 'welcome']) room.addEventListener(type, check, { signal });
     // Asked for while the server was away: that word was lost. Watched already, it takes no second one.
-    room.addEventListener('welcome', e => { if (e.detail.resumed) this.#subscribe(); }, { signal });
+    // What the streamer said meanwhile was lost too: 'paused' stayed over a picture that moves.
+    room.addEventListener('welcome', e => {
+      if (!e.detail.resumed) return;
+      this.told = null;
+      this.#subscribe();
+    }, { signal });
     // Moved from the relay: the stream moves by itself.
     links.addEventListener('open', e => { if (e.detail.peer === streamer && !e.detail.moved) this.#ask(); }, { signal });
     links.addEventListener('path', e => { if (e.detail.peer === streamer && links.up(streamer)) this.fit(); }, { signal });
@@ -99,10 +107,11 @@ export class Watch extends EventTarget {
   fit() {
     const quality = this.#quality();
     if (quality === this.#asked) return;
-    // The streamer's own has no word for a change: asked for anew.
-    if (!quality) return this.#ask();
+    // An app has no word for the streamer's own: asked for anew. A page would give our place to who
+    // waits for one, and takes the most there is as that.
+    if (!quality && this.told === null) return this.#ask();
     this.#asked = quality;
-    this.#room.signal(this.streamer, 'v/quality', quality);
+    this.#room.signal(this.streamer, 'v/quality', quality ?? MOST);
   }
 
   stop() {
