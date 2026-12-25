@@ -107,8 +107,26 @@ fn identity() -> Option<&'static Identity> {
     static TURN: Mutex<()> = Mutex::new(());
     once_made(&ID, &TURN, || {
         let p = dir()?.join("chat.key");
-        Identity::load_or_create(&p).inspect_err(|e| eprintln!("chat: no key: {e}")).ok()
+        Identity::load_or_create(&p).inspect_err(|e| say_new(format!("chat: no key: {e}"))).ok()
     })
+}
+
+/// Logs why the chat's files cannot be had: once per reason, not at every try (a broken file
+/// logged a line every 5 s for as long as the app ran).
+fn say_new(why: String) {
+    static SAID: Mutex<Option<String>> = Mutex::new(None);
+    if let Some(why) = news(&mut SAID.lock().unwrap_or_else(|e| e.into_inner()), why) {
+        eprintln!("{why}");
+    }
+}
+
+/// `why` when it is not what was said last.
+fn news(said: &mut Option<String>, why: String) -> Option<String> {
+    if said.as_ref() == Some(&why) {
+        return None;
+    }
+    *said = Some(why.clone());
+    Some(why)
 }
 
 /// What `cell` keeps, made by `make` (one at a time) until it is there: a failure is not kept.
@@ -132,11 +150,13 @@ pub fn my_key() -> Option<String> {
 /// files (another program holds them) it is tried again for as long as the room is there: no
 /// chat means no voice and no streams either.
 pub fn attach(s: &Arc<Session>, name: &str) {
-    if start(s, name) || dir().is_none() {
+    if start(s, name, std::time::Duration::ZERO) || dir().is_none() {
         return;
     }
     eprintln!("chat: its files cannot be had now; trying again");
     let (s, name) = (Arc::downgrade(s), name.to_string());
+    // Tests only: a start tried again takes that much longer at its end (the room left meanwhile).
+    let slow = std::env::var("STREAMER_DEBUG_CHAT_SLOW_RETRY").ok().and_then(|v| v.parse().ok()).map_or(std::time::Duration::ZERO, std::time::Duration::from_millis);
     std::thread::spawn(move || {
         for n in 1u64.. {
             std::thread::sleep(std::time::Duration::from_millis((250 * n).min(5000)));
@@ -144,7 +164,7 @@ pub fn attach(s: &Arc<Session>, name: &str) {
             if s.left() {
                 return;
             }
-            if start(&s, &name) {
+            if start(&s, &name, slow) {
                 eprintln!("chat: started at try {}", n + 1);
                 return;
             }
@@ -153,12 +173,12 @@ pub fn attach(s: &Arc<Session>, name: &str) {
 }
 
 /// False: the key or the store cannot be had now.
-fn start(s: &Arc<Session>, name: &str) -> bool {
+fn start(s: &Arc<Session>, name: &str, slow: std::time::Duration) -> bool {
     let (Some(id), Some(dir)) = (identity(), dir()) else { return false };
     let store = match chat::SqliteStore::open(&dir.join("chat.db")) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("chat: cannot open the store: {e}");
+            say_new(format!("chat: cannot open the store: {e}"));
             return false;
         }
     };
@@ -293,11 +313,19 @@ fn start(s: &Arc<Session>, name: &str) -> bool {
     engine.attach_files(Arc::new(FileLink(Arc::downgrade(&links))), downloads(&room));
     let caps = state().lock().unwrap().caps;
     engine.set_file_caps(caps.0, caps.1);
+    std::thread::sleep(slow);
     // The old engine (a room joined again) is dropped after the lock: closing its store
     // and readers is not done while the UI waits on the chat state.
     let signer = Arc::downgrade(&engine);
     let old = {
         let mut st = state().lock().unwrap();
+        // Left while this ran (a start tried again): the room may be joined anew already, and its
+        // chat is that one's. Its links stop here: the leave may have come before them.
+        if s.left() {
+            drop(st);
+            links.stop();
+            return true;
+        }
         // A new direct connection: no pair until its other side proves its key.
         if s.direct {
             st.direct_pair = None;
@@ -1253,6 +1281,15 @@ mod identity_tests {
         assert_eq!(super::once_made(&KEY, &turn, || None), None);
         assert_eq!(super::once_made(&KEY, &turn, || Some(1)), Some(&1));
         assert_eq!(super::once_made(&KEY, &turn, || Some(2)), Some(&1));
+    }
+
+    /// The same failure at every try is logged once, another one again.
+    #[test]
+    fn a_failure_is_said_once() {
+        let mut said = None;
+        assert_eq!(super::news(&mut said, "a".into()).as_deref(), Some("a"));
+        assert_eq!(super::news(&mut said, "a".into()), None);
+        assert_eq!(super::news(&mut said, "b".into()).as_deref(), Some("b"));
     }
 }
 

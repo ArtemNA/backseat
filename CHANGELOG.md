@@ -11,6 +11,15 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 - On a phone and in the browser, a stream's bitrate can be chosen apart from its size: 2 to 20 Mbit/s directly, never more than the streamer's own, and 2 or 4 Mbit/s through the relay. Works with streamers on older versions.
 - On a phone, the page that scans the QR code no longer jumps to its top, and *Cancel* is always in sight.
 - On a phone, your PC is in your own row of that list (*You · in voice on your other device*), also while it is still being connected, and a friend who is in the room is no longer listed again under *Others who wrote here*. Works with friends and PCs on older versions.
+- The tooltip of a button no longer stays over the video, or over full screen after a click on "Fullscreen (F11)".
+- After the network held a stream back for about 0.6 s, the picture could stand for up to 0.68 s; now it is about half a second again.
+- A room removed from the list no longer comes back when two are removed while one of them is connecting.
+- After a start with the chat's files locked by another program, a room joined again keeps its chat and voice.
+- "My connection" no longer shows "-0.0 Mbit/s".
+- "Start streaming" now checks the video encoder again. If the chosen format no longer works (the graphics card or its driver changed), the stream starts in another one, and if none works, the app says so.
+- "Showing 25 of 60 fps" over a stream now appears only when the window itself does not keep up, not when the network delivers the frames in bunches.
+- A hidden spoiler in text you select in the chat is copied as "[spoiler]".
+- The click that brings Backseat back in front from a game no longer closes the open settings or the "Start streaming" dialog.
 
 **A phone connects and shows a stream sooner.** Where only the server's relay gets through, the page now goes over it after 2 seconds instead of 8 and looks for a direct way beside it at once: the pair moves there when there is one. With a friend's app older than 0.6.0-beta.2 it takes as long as before. The sign over a stream that is starting leaves with the first picture, and a slow start is not begun again. A tap on the stream no longer presses what is behind it.
 

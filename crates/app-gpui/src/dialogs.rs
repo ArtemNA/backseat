@@ -755,6 +755,7 @@ impl Shell {
                                 core::SETTLE_BUSY => Some(t("notice.last_action_busy").to_string()),
                                 // The dialog says so itself, for as long as it is so.
                                 core::NOBODY_TO_STREAM => None,
+                                core::NO_ENCODER => Some(t("golive.no_encoder").to_string()),
                                 _ => Some(e),
                             };
                             // A quick stream (`quick_live`) starts with the dialog hidden: it
@@ -2205,7 +2206,8 @@ impl Shell {
                 // A list open in the card takes that click to close itself only.
                 .when(!self.dialog_inline(), |d| {
                     d.on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| {
-                        if !gpui_kit::component::GlobalState::is_in_deferred_context(cx) {
+                        // (Nor one that only brings our window back in front.)
+                        if !gpui_kit::component::GlobalState::is_in_deferred_context(cx) && !crate::dialog_window::click_returns() {
                             s.close_dialog(cx);
                         }
                     }))

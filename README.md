@@ -480,7 +480,7 @@ invite links that open the app, and `/push` for notifications from the web app.
 ## Build from source
 
 You need Rust (stable, MSVC), Visual Studio 2022 or its Build Tools with the C++
-workload, GStreamer 1.28.8 (the official MSVC x86_64 installer from
+workload, GStreamer 1.28.9 (the official MSVC x86_64 installer from
 <https://gstreamer.freedesktop.org/download/>, runtime and development files) and NSIS 3.
 
 ```powershell

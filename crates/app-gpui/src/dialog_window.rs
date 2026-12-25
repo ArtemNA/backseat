@@ -54,6 +54,38 @@ pub fn dialog_in_front() -> bool {
     h != 0 && unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize == h
 }
 
+/// The click being handled now came from another program (a game): it made our window the one
+/// in front, and beside the card it closes nothing.
+static RETURNS: AtomicBool = AtomicBool::new(false);
+
+pub fn click_returns() -> bool {
+    RETURNS.load(Ordering::SeqCst)
+}
+
+/// Watches the dialog's window for such clicks: Windows asks before the click itself
+/// (WM_MOUSEACTIVATE) whether it activates, with the old window still in front.
+fn watch_returns(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+        unsafe {
+            if msg == WM_MOUSEACTIVATE {
+                RETURNS.store(GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) != crate::hwnd(), Ordering::SeqCst);
+            }
+            let out = DefSubclassProc(h, msg, wp, lp);
+            if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
+                RETURNS.store(false, Ordering::SeqCst);
+            }
+            out
+        }
+    }
+    RETURNS.store(false, Ordering::SeqCst);
+    if !unsafe { SetWindowSubclass(hwnd, Some(proc), 0x5156, 0) }.as_bool() {
+        eprintln!("dialog: a click from another program will close it");
+    }
+}
+
 /// Asks for the dialog's window to be laid over the main one again (it moved, was resized,
 /// hidden or shown): a message to the main window, handled from its message loop, outside
 /// GPUI's updates (a size change made inside one does not reach the dialog's GPUI window).
@@ -388,6 +420,7 @@ fn own(hwnd: isize) {
         let _ = SetWindowPos(me, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
     follow_moves(main);
+    watch_returns(me);
 }
 
 /// The main window's moves and size changes move the dialog's window at once (not at the

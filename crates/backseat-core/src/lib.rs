@@ -939,9 +939,14 @@ impl MyLink {
     }
 }
 
+/// What the watches bring together. Not `sum`: of none it is -0.0 ("Receiving -0.0 Mbit/s").
+fn down_mbit(watches: &[sampler::WatchStats]) -> f64 {
+    watches.iter().fold(0.0, |all, w| all + w.mbit)
+}
+
 /// Reads "My connection" (short locks: the sessions', the voice's latency table).
 pub fn my_link(app: &App, watches: &[sampler::WatchStats]) -> MyLink {
-    let mut l = MyLink { down_mbit: watches.iter().map(|w| w.mbit).sum(), ..Default::default() };
+    let mut l = MyLink { down_mbit: down_mbit(watches), ..Default::default() };
     l.up_mbit = app.sampler.live().map(|x| x.upload_mbit);
     l.server_ms = app.session.lock().unwrap().clone().and_then(|s| s.server_rtt_ms());
     let Some(s) = voice_session(app) else { return l };
@@ -2710,9 +2715,31 @@ pub fn set_muted(app: &App, streamer: u64, muted: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// A watch whose video window shows fewer frames than come (`sampler`'s test, the same).
+/// A watch whose video window does not keep up: it shows fewer frames than come, and they come
+/// evenly (no gap of three frames' time). After a gap the network lets a bunch go at once, and
+/// only the newest of it is shown: nothing is wrong with the window then.
 pub fn throttled(w: &sampler::WatchStats) -> bool {
-    w.received_fps > 20.0 && w.shown_fps < w.received_fps * 0.8
+    w.received_fps > 20.0 && w.shown_fps < w.received_fps * 0.8 && w.gap_max_ms > 0.0 && w.gap_max_ms < 3000.0 / w.received_fps
+}
+
+#[cfg(test)]
+mod throttled_tests {
+    use super::*;
+
+    fn watch(received_fps: f64, shown_fps: f64, gap_max_ms: f64) -> sampler::WatchStats {
+        sampler::WatchStats { received_fps, shown_fps, gap_max_ms, ..Default::default() }
+    }
+
+    #[test]
+    fn only_a_window_behind_an_even_stream() {
+        assert!(throttled(&watch(60.0, 25.0, 22.0)));
+        assert!(throttled(&watch(30.0, 15.0, 40.0)));
+        assert!(!throttled(&watch(60.0, 58.0, 22.0)));
+        // A hold of the network, then what it held at once.
+        assert!(!throttled(&watch(60.0, 40.0, 300.0)));
+        // Not known yet how they come.
+        assert!(!throttled(&watch(60.0, 25.0, 0.0)));
+    }
 }
 
 /// The notice over each watched video (`present::Window::set_notice`): `notices` by
@@ -2874,6 +2901,9 @@ fn live_config(req: &GoLive) -> Result<HostConfig, String> {
     })
 }
 
+/// `go_live`: no hardware encoder works.
+pub const NO_ENCODER: &str = "No video encoder works on this computer now. If the graphics card or its driver was changed, restart Backseat.";
+
 /// Starts streaming in the open room. Blocks.
 pub fn go_live(app: &Arc<App>, req: GoLive) -> Result<(), String> {
     // An End asked just before (`in_order`) is done first.
@@ -2887,7 +2917,15 @@ pub fn go_live(app: &Arc<App>, req: GoLive) -> Result<(), String> {
         return Err(NOBODY_TO_STREAM.into());
     }
     quiet_background(app);
-    let cfg = live_config(&req)?;
+    let mut cfg = live_config(&req)?;
+    // STREAMER_DEBUG_NO_ENCODER_CHECK: what worked as the app started, as before (spoiled).
+    if std::env::var_os("STREAMER_DEBUG_NO_ENCODER_CHECK").is_none() {
+        let codec = media::platform::codec_now(cfg.codec).ok_or(NO_ENCODER)?;
+        if codec != cfg.codec {
+            eprintln!("live: no {} encoder works now, {} instead", cfg.codec.short(), codec.short());
+            cfg.codec = codec;
+        }
+    }
     eprintln!("live: {}x{}@{} {} kbit/s {} audio {}", cfg.mode.width, cfg.mode.height, cfg.mode.fps, cfg.kbit, cfg.codec.short(), if !cfg.audio { "none" } else if cfg.audio_pid.is_some() { "app" } else { "system" });
     s.start_streaming(cfg).inspect_err(|e| eprintln!("go_live failed: {e}"))?;
     chats::push_event(&s.room, chat::push::STREAM);
@@ -2995,6 +3033,14 @@ fn relay_level(l: protocol::relay::Level) -> &'static str {
 fn own_end(reason: &str) -> bool {
     let own: &[&str] = &["left the room", "stopped", "window closed"];
     own.contains(&reason)
+}
+
+#[cfg(test)]
+mod my_link_tests {
+    #[test]
+    fn nothing_watched_is_a_plain_zero() {
+        assert_eq!(format!("{:.1}", super::down_mbit(&[])), "0.0");
+    }
 }
 
 #[cfg(test)]

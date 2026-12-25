@@ -430,7 +430,7 @@ pub fn test_tray_close(window: &mut Window, cx: &mut Context<Shell>) {
 }
 
 /// STREAMER_APP_TEST_ENTRY="sec|action|arg;;...": at that second after the start "open" (a saved
-/// room's code, as its click in the rail), "remove" (from its menu), "link" (an invite link
+/// room's code, as its click in the rail), "remove" (from its menu), "rename" (to "Ann2"), "link" (an invite link
 /// clicked), "direct" (the card's way without a server), "back" (the form's), "plus" (the rail's). Logs each change
 /// of "test: entry: current .. connected .. card .. rail [..] page ..".
 pub fn test_entry(window: &mut Window, cx: &mut Context<Shell>) {
@@ -454,6 +454,7 @@ pub fn test_entry(window: &mut Window, cx: &mut Context<Shell>) {
                     match (action.as_str(), room) {
                         ("open", Some(r)) => s.open_room(r, cx),
                         ("remove", Some(r)) => s.forget_room(&r),
+                        ("rename", Some(r)) => s.rename_room(&r, "Ann2", cx),
                         ("link", _) => s.handle_link(&arg, cx),
                         ("direct", _) => {
                             s.open_join(cx);

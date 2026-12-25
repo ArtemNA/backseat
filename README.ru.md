@@ -481,7 +481,7 @@ cargo run --release -p server -- 0.0.0.0:7800
 ## Сборка из кода
 
 Нужны Rust (stable, MSVC), Visual Studio 2022 или её Build Tools с набором для C++,
-GStreamer 1.28.8 (официальный установщик MSVC x86_64 с
+GStreamer 1.28.9 (официальный установщик MSVC x86_64 с
 <https://gstreamer.freedesktop.org/download/>, runtime и файлы для разработки) и NSIS 3.
 
 ```powershell

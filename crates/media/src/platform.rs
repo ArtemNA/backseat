@@ -50,41 +50,88 @@ pub fn encoder_candidates(codec: Codec) -> Vec<(String, EncoderKind)> {
     ]
 }
 
+/// Which encoders really encode here (`encoder_works`), by element name.
+static WORKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, bool>>> = std::sync::LazyLock::new(Default::default);
+
 /// Whether this encoder really encodes here: a few frames of a small test picture through
-/// it, once per run (cached). The element existing is not enough: on an AMD laptop with a
-/// 2021 driver amfh265enc is there but fails to start ("Failed to set bit depth").
+/// it, once per run (cached), and again as a stream starts (`codec_now`). The element existing
+/// is not enough: on an AMD laptop with a 2021 driver amfh265enc is there but fails to start
+/// ("Failed to set bit depth").
 pub fn encoder_works(name: &str, kind: EncoderKind, codec: Codec) -> bool {
-    use gst::prelude::*;
-    static CACHE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, bool>>> = std::sync::LazyLock::new(Default::default);
-    if let Some(&ok) = CACHE.lock().unwrap().get(name) {
+    if let Some(&ok) = WORKS.lock().unwrap().get(name) {
         return ok;
     }
-    let ok = gst::ElementFactory::find(name).is_some() && {
-        let desc = format!(
-            "videotestsrc num-buffers=5 ! video/x-raw,width=640,height=360,framerate=30/1 ! d3d11upload ! d3d11convert ! \
-             video/x-raw(memory:D3D11Memory),format=NV12 ! {name} {} ! fakesink",
-            encoder_properties(kind, codec, 2000, 30, 60)
-        );
-        match gst::parse::launch(&desc) {
-            Ok(p) => {
-                let ok = p.set_state(gst::State::Playing).is_ok()
-                    && p.bus().is_some_and(|bus| {
-                        matches!(
-                            bus.timed_pop_filtered(gst::ClockTime::from_seconds(5), &[gst::MessageType::Eos, gst::MessageType::Error]).map(|m| m.type_()),
-                            Some(gst::MessageType::Eos)
-                        )
-                    });
-                let _ = p.set_state(gst::State::Null);
-                ok
-            }
-            Err(_) => false,
-        }
-    };
+    let ok = try_encoder(name, kind, codec).unwrap_or(false);
     if !ok && gst::ElementFactory::find(name).is_some() {
         eprintln!("encoder {name} is installed but does not work here; not offered");
     }
-    CACHE.lock().unwrap().insert(name.to_string(), ok);
+    WORKS.lock().unwrap().insert(name.to_string(), ok);
     ok
+}
+
+/// Tries the encoder now. None: no answer in 5 s (a busy computer, a stuck driver).
+fn try_encoder(name: &str, kind: EncoderKind, codec: Codec) -> Option<bool> {
+    use gst::prelude::*;
+    if gst::ElementFactory::find(name).is_none() || debug_gone(name) {
+        return Some(false);
+    }
+    let desc = format!(
+        "videotestsrc num-buffers=5 ! video/x-raw,width=640,height=360,framerate=30/1 ! d3d11upload ! d3d11convert ! \
+         video/x-raw(memory:D3D11Memory),format=NV12 ! {name} {} ! fakesink",
+        encoder_properties(kind, codec, 2000, 30, 60)
+    );
+    let Ok(p) = gst::parse::launch(&desc) else { return Some(false) };
+    let ok = if p.set_state(gst::State::Playing).is_err() {
+        Some(false)
+    } else {
+        let end = p.bus().and_then(|bus| bus.timed_pop_filtered(gst::ClockTime::from_seconds(5), &[gst::MessageType::Eos, gst::MessageType::Error]));
+        end.map(|m| m.type_() == gst::MessageType::Eos)
+    };
+    let _ = p.set_state(gst::State::Null);
+    ok
+}
+
+/// Tests only: STREAMER_DEBUG_ENCODERS_GONE="av1,h265;8": from 8 s after the first look, the
+/// encoders whose names hold one of these fail, as after the graphics card was changed.
+fn debug_gone(name: &str) -> bool {
+    static GONE: std::sync::LazyLock<Option<(Vec<String>, std::time::Instant)>> = std::sync::LazyLock::new(|| {
+        let v = std::env::var("STREAMER_DEBUG_ENCODERS_GONE").ok()?;
+        let (names, s) = v.split_once(';')?;
+        Some((names.split(',').map(String::from).collect(), std::time::Instant::now() + std::time::Duration::from_secs(s.parse().ok()?)))
+    });
+    GONE.as_ref().is_some_and(|(names, at)| std::time::Instant::now() >= *at && names.iter().any(|n| name.contains(n.as_str())))
+}
+
+/// The codec to start a stream in: `want` if an encoder for it works now, else another that
+/// does; None: none works. Tried anew: what worked as the app started may be gone (the graphics
+/// card or its driver changed). Blocks (each try
+/// takes a moment); one with no answer counts as it did before.
+pub fn codec_now(want: Codec) -> Option<Codec> {
+    codec_order(want).into_iter().find(|c| {
+        encoder_candidates(*c).into_iter().any(|(name, kind)| {
+            let was = encoder_works(&name, kind, *c);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (n, c) = (name.clone(), *c);
+            std::thread::spawn(move || {
+                let _ = tx.send(try_encoder(&n, kind, c));
+            });
+            let now = rx.recv_timeout(std::time::Duration::from_secs(6)).ok().flatten().unwrap_or(was);
+            if now != was {
+                eprintln!("encoder {name} {} now", if now { "works" } else { "does not work" });
+                // Another card or driver: what was known of the others may be wrong too.
+                let mut works = WORKS.lock().unwrap();
+                works.clear();
+                works.insert(name, now);
+            }
+            now
+        })
+    })
+}
+
+/// `want` first, then the others, the ones most devices show first.
+fn codec_order(want: Codec) -> Vec<Codec> {
+    let others = [Codec::H265, Codec::H264, Codec::Av1].into_iter().filter(|c| *c != want);
+    std::iter::once(want).chain(others).collect()
 }
 
 /// The first encoder for this codec that really works here.

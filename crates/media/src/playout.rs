@@ -105,6 +105,41 @@ const AFTER_GAP: Duration = Duration::from_secs(1);
 /// Over the wait kept by more than this, the sound plays faster (see `shorten`).
 const OVER_MS: u64 = 50;
 
+/// The backlog that comes after the queue ran dry: whether to cut it (see `AFTER_GAP`).
+#[derive(Debug, Default)]
+struct Backlog {
+    /// When the queue last ran dry, or this backlog was last cut.
+    last: Option<std::time::Instant>,
+    /// Cutting, until the wait is down to the wait kept.
+    cutting: bool,
+}
+
+impl Backlog {
+    fn ran_dry(&mut self, now: std::time::Instant) {
+        self.last = Some(now);
+    }
+
+    /// Whether the piece now leaving is cut, with `level` waiting behind it; `over`: the policy
+    /// wants the wait down. In one go, down to the wait kept (as the backlog came in, every other
+    /// piece was cut: 11 cuts in 10 s, each a join heard).
+    fn cut(&mut self, over: bool, level: u64, keep: u64, now: std::time::Instant) -> bool {
+        if over && level > keep + OVER_MS && self.last.is_some_and(|t| now.duration_since(t) < AFTER_GAP) {
+            self.cutting = true;
+        }
+        if !over || level <= keep {
+            self.cutting = false;
+        }
+        // A backlog still coming a second after the gap (a link little faster than the stream) is
+        // the same one: its end was played out faster instead, the sound's wait went up to
+        // 600 ms and the picture's with it, 650-670 ms of a frozen picture instead of 500
+        // (2026-12-24).
+        if self.cutting {
+            self.last = Some(now);
+        }
+        self.cutting
+    }
+}
+
 /// The wait to keep in hand, from the holds seen on the way (as the voice's cushion): once the
 /// last `RESERVE_WINDOW` has two holds or more (one odd hold does not raise it), the longest of
 /// them and `RESERVE_MARGIN_MS`, between the configured target and `RESERVE_CAP_MS`.
@@ -439,11 +474,7 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
     let minute = Arc::new(Mutex::new((u64::MAX, 0u64, 0u32, 0u64, false, 0i64, 0u64)));
     // Over the minute: times the queue ran dry (a gap heard), and the wait kept now.
     let dry = Arc::new(Mutex::new((0u32, target)));
-    // When the queue last ran dry (see AFTER_GAP).
-    let last_gap = Arc::new(Mutex::new(None::<std::time::Instant>));
-    let last_gap2 = last_gap.clone();
-    // Cutting a backlog after a gap, until the wait is down to the wait kept.
-    let hard_cut = Mutex::new(false);
+    let backlog = Mutex::new(Backlog::default());
     let d2 = dry.clone();
     let m2 = minute.clone();
     // The wait of each piece played, summed, and how many: its mean in the report.
@@ -466,7 +497,6 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
             .unwrap_or(0);
         let keep = if fixed { target } else { reserve.lock().unwrap().target(target, std::time::Instant::now()) };
         keep_now.store(keep, std::sync::atomic::Ordering::Relaxed);
-        let after_gap = last_gap.lock().unwrap().is_some_and(|t| t.elapsed() < AFTER_GAP);
         let smoothed = {
             let mut s = smooth.lock().unwrap();
             *s += (level as f64 - *s) * (piece as f64 / 200.0).min(1.0);
@@ -482,19 +512,8 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
             pol.set_target(keep, high);
             pol.cut(level, std::time::Instant::now())
         };
-        // Just after a gap, a backlog over the most allowed is cut, not played out faster: in one
-        // go, down to the wait kept (as the backlog came in, every other piece was cut: 11 cuts
-        // in 10 s, each a join heard).
-        let cut_now = {
-            let mut h = hard_cut.lock().unwrap();
-            if cut && after_gap && level > keep + OVER_MS {
-                *h = true;
-            }
-            if !cut || level <= keep {
-                *h = false;
-            }
-            *h
-        };
+        // Just after a gap, a backlog over the most allowed is cut, not played out faster.
+        let cut_now = backlog.lock().unwrap().cut(cut, level, keep, std::time::Instant::now());
         {
             let mut m = m2.lock().unwrap();
             // Cuts only (playing faster is counted where it is done).
@@ -615,7 +634,7 @@ pub fn wait_queue(pipeline: &gst::Pipeline, video_wait: Arc<std::sync::atomic::A
             let mut d = d2.lock().unwrap();
             if restart && e.is_some() {
                 d.0 += 1;
-                *last_gap2.lock().unwrap() = Some(std::time::Instant::now());
+                backlog.lock().unwrap().ran_dry(std::time::Instant::now());
             }
             d.1 = keep;
         }
@@ -721,6 +740,65 @@ mod tests {
         let (a, b) = (step(&samples(&d)), step(&samples(&out)));
         assert!(b as f32 <= a as f32 * 1.2, "steps {a} -> {b}");
         assert!(lengthen(&d[..40 * 4], 2, 24).is_none(), "too short to add to");
+    }
+
+    /// The queue after a 600 ms gap with 400 ms kept, as a link brings the backlog in `rate` times
+    /// faster than it plays: (the most it waited past the first second, cut ms, faster ms).
+    fn after_a_gap(rate: f64, secs: u64) -> (u64, u64, u64) {
+        let t = Instant::now();
+        let (mut p, mut b) = (Policy::new(20, 200), Backlog::default());
+        b.ran_dry(t);
+        let (mut level, mut ms) = (400.0f64, 0f64);
+        // What the link still has to bring over the stream's own rate.
+        let mut extra = 600.0f64;
+        let (mut most, mut cut_ms, mut faster_ms) = (0u64, 0u64, 0f64);
+        while ms < secs as f64 * 1000.0 {
+            let now = t + Duration::from_millis(ms as u64);
+            p.set_target(400, 200);
+            let over = p.cut(level as u64, now);
+            if b.cut(over, level as u64, 400, now) {
+                cut_ms += 10;
+                level -= 10.0;
+                continue;
+            }
+            // A piece plays: 10 ms, or 9 when faster.
+            let plays = if over { 9.0 } else { 10.0 };
+            faster_ms += 10.0 - plays;
+            if ms > 1000.0 {
+                most = most.max(level as u64);
+            }
+            let more = (plays * (rate - 1.0)).min(extra);
+            extra -= more;
+            level += plays + more - 10.0;
+            ms += plays;
+        }
+        (most, cut_ms, faster_ms as u64)
+    }
+
+    /// A backlog that is still coming when the second after the gap is over is cut to its end
+    /// (its end was played faster and the wait grew: 600 ms seen, the picture frozen for 650).
+    #[test]
+    fn a_slow_backlog_is_cut_to_its_end() {
+        for rate in [1.2, 1.35, 2.0, 5.0] {
+            let (most, cut, faster) = after_a_gap(rate, 8);
+            assert!(most <= 400 + OVER_MS + 10, "rate {rate}: waited {most} ms");
+            assert!(cut >= 500 && faster <= 60, "rate {rate}: cut {cut} ms, faster {faster} ms");
+            assert!(cut <= 620, "rate {rate}: no more than the backlog, {cut} ms");
+        }
+    }
+
+    /// With no gap and no cut in the last second a surplus is played faster, never cut.
+    #[test]
+    fn a_surplus_without_a_gap_is_not_cut() {
+        let t = Instant::now();
+        let mut b = Backlog::default();
+        assert!(!b.cut(true, 500, 400, t));
+        b.ran_dry(t);
+        assert!(!b.cut(true, 500, 400, t + Duration::from_millis(1500)));
+        assert!(b.cut(true, 500, 400, t + Duration::from_millis(900)));
+        assert!(b.cut(true, 410, 400, t + Duration::from_millis(900)), "in one go, down to the wait kept");
+        assert!(!b.cut(true, 400, 400, t + Duration::from_millis(900)));
+        assert!(!b.cut(true, 500, 400, t + Duration::from_millis(1950)), "a second after the last cut: over");
     }
 
     #[test]

@@ -332,7 +332,7 @@ impl Shell {
                 s.sync_dialog_window(cx);
                 s.place_dialog_window();
                 // Clicks, mouse moves and T in the videos: at once, not with the 1 s tick.
-                s.poll_video_input(cx);
+                s.poll_video_input(window, cx);
                 // A stream's sound changed (here or in its video window): saved for the next ones.
                 if let Some((muted, volume)) = core::take_stream_sound_change() {
                     set_setting("watch.muted", serde_json::Value::Bool(muted));
@@ -595,7 +595,8 @@ impl Shell {
                         core::leave_for_good(&s.core, Duration::from_millis(300));
                         s.snap = core::snapshot(&s.core);
                         s.current = None;
-                        next = next.or(prev.filter(|_| was_open));
+                        // Unless that one was taken off too: opened, it would be back on it.
+                        next = next.or(prev.filter(|p| was_open && s.rooms.iter().any(|x| x.same(p))));
                         result = Err("the room was removed meanwhile".into());
                     }
                     Err(_) if removed => s.current = prev.filter(|_| was_open),
