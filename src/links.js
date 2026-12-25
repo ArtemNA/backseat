@@ -54,20 +54,21 @@ const FORMATS = ['H264', 'H265', 'AV1'];
  * `path` {peer}: what `limits` says of the member changed; `relay-level` (the level): the relay's traffic
  * is running out, and someone here is on it.
  * `without`: stream formats this browser names and does not show (see `refuse`). `phone`: this is a
- * phone or a tablet, which the relay may take a small stream for: the others are told so.
+ * phone or a tablet, which the relay may take a small stream for: the others are told so. `streams`:
+ * this is a computer whose own stream may be as small, which the app takes from who says "phone".
  * `both`: a link looks for a direct way and one over the relay at once and takes the one that works,
  * a direct one if both do. Nobody is told which, so not where the relay limits what may go through.
  */
 export class Links extends EventTarget {
-  #room; #config; #both; #without; #links = new Map(); #trials = new Map(); #old = new Map(); #known = new Set(); #can = new Map(); #asked = new Map(); #tries = new Map(); #relay; #mic = null; #hears = null; #streams = new Map(); #timer; #version;
+  #room; #config; #both; #without; #links = new Map(); #trials = new Map(); #old = new Map(); #known = new Set(); #can = new Map(); #asked = new Map(); #tries = new Map(); #relay; #mic = null; #hears = null; #streams = new Map(); #timer; #phone; #streamer;
 
-  constructor(room, { iceServers = [], without = [], phone = false, both = false } = {}) {
+  constructor(room, { iceServers = [], without = [], phone = false, streams = false, both = false } = {}) {
     super();
     this.#room = room;
     this.#config = { iceServers, bundlePolicy: 'max-bundle' };
     this.#both = both;
     this.#without = [...without];
-    this.#version = phone ? `${VERSION} phone` : VERSION;
+    [this.#phone, this.#streamer] = [phone, streams];
     this.#relay = new Relay(() => room.send({ type: 'relay' }), phone);
     room.addEventListener('welcome', e => {
       this.#told(e.detail.relay ?? null);
@@ -128,6 +129,9 @@ export class Links extends EventTarget {
 
   /** What may go to and from `peer`, {chat, voice, stream, max_file}; null: anything, it is not on the relay. */
   limits(peer) { return this.#links.get(peer)?.relayed ? this.#relay.limits : null; }
+
+  /** What our stream to `peer` may be (`Relay.outward`); null: anything, they are not on the relay. */
+  outward(peer) { return this.#links.get(peer)?.relayed ? this.#relay.outward : null; }
 
   /** The rules of a small stream from `peer` (`Relay.small`); null: it is not on the relay, or there are none. */
   small(peer) { return this.#links.get(peer)?.relayed ? this.#relay.small : null; }
@@ -248,6 +252,9 @@ export class Links extends EventTarget {
   #say(peer, kind, payload) {
     this.#room.signal(peer, `m/${kind}`, payload);
   }
+
+  /** Where the relay takes every stream, a computer does not ask for small ones. */
+  get #version() { return this.#phone || (this.#streamer && !this.#relay.allow?.stream) ? `${VERSION} phone` : VERSION; }
 
   #greet(peer) {
     if (!this.#known.has(peer)) this.#say(peer, 'v', this.#version);

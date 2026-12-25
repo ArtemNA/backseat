@@ -112,16 +112,18 @@ export function desktop(root, app, ui) {
     const here = place();
     return here && { conv: here.conv, state: here.state, chat: !only || !watching(here),
       live: app.members(here).filter(m => m.streaming).map(m => ({ ...m, on: watching(here) && app.watching.watch.streamer === m.id, linking: ui.linking(m), time: ui.lasting(here.times.live(m.id)) })),
+      ours: app.live === here && { name: app.myName, time: ui.lasting(here.times.stream) },
       time: ui.lasting(here.times.anyone),
       mine: app.speaking === here && { name: app.myName, mic: app.mic, sound: app.sound, time: ui.lasting(here.times.mine) },
       voice: [...here.voice.members].map(([id, s]) => ({ id, ...s, name: here.room.peers.get(id)?.name ?? '', time: ui.lasting(here.times.voice(id)) })) };
   }, now => now && [
     caption(own.text),
     h('button', { type: 'button', class: 'channel', 'aria-current': 'page', onclick: () => root.querySelector('.composer textarea')?.focus() }, h('span', {}, '#'), own.chat),
-    caption(own.live(now.live.length)),
+    caption(own.live(now.live.length + (now.ours ? 1 : 0))),
+    now.ours && h('div', { class: 'live-row' }, face(now.ours.name, app.me, 28), h('span', { class: 'two' }, h('strong', {}, now.ours.name), time(now.ours.time)), h('span', { class: 'red-dot' })),
     ...now.live.map(m => h('div', { class: 'live-row' }, face(m.name, m.key, 28), h('span', { class: 'two' }, h('strong', {}, m.name), time(m.time)), h('span', { class: 'red-dot' }), h('span', { class: 'space' }),
       m.on ? h('span', { class: 'sub' }, own.watching) : !m.trusted ? m.linking && h('span', { class: 'sub' }, text.linking) : !m.streams ? small('server', text.noStream, () => ui.toast(text.noStream)) : h('button', { type: 'button', class: 'main tiny', onclick: () => ui.watch(place(), m.id) }, text.watch))),
-    !now.live.length && h('p', { class: 'none' }, own.nobodyLive),
+    !now.live.length && !now.ours && h('p', { class: 'none' }, own.nobodyLive),
     caption(own.voice(now.voice.length + (now.mine ? 1 : 0)), now.time),
     now.mine && h('div', { class: 'voice-row', 'data-who': 'me' }, face(now.mine.name, null, 24), h('span', { class: 'space' }, now.mine.name), micOff(now.mine.mic, now.mine.sound), time(now.mine.time)),
     ...now.voice.map(m => h('button', { type: 'button', class: 'voice-row', 'data-who': m.id, onclick: e => { const one = app.members(place()).find(o => o.id === m.id); if (one) personCard(pointer(e), one, place()); } }, face(m.name, null, 24), h('span', { class: 'space' }, m.name), micOff(m.mic, m.sound), time(m.time))),
@@ -142,7 +144,9 @@ export function desktop(root, app, ui) {
     const some = place() ? [place().state] : app.places.map(p => p.state);
     return { name: app.myName, state: some.includes('in') ? 'connected' : some.includes('joining') ? 'connecting' : 'none' };
   }, now => [face(now.name, null, 32), h('div', { class: 'two' }, h('strong', {}, now.name), h('span', { class: `link ${now.state}` }, own[now.state])), small('cog', text.settings, () => openSettings())]);
-  const side = h('aside', { class: 'side' }, sideHead, h('div', { class: 'side-scroll' }, roomSide, homeSide), voiceBar, userBar);
+  /** The app's main button, over our name; live anywhere, what goes on instead (`ui.onair`). */
+  const goLive = part('div', { class: 'go-live' }, () => ui.canStream && !app.live && place() && { state: place().state }, now => now && h('button', { type: 'button', class: 'main', disabled: now.state !== 'in', onclick: () => ui.stream(place()) }, icon('screen', 16), own.goLive));
+  const side = h('aside', { class: 'side' }, sideHead, h('div', { class: 'side-scroll' }, roomSide, homeSide), goLive, ui.onair, voiceBar, userBar);
 
   // ---- The middle
 
@@ -340,7 +344,7 @@ export function desktop(root, app, ui) {
     moved: () => root.classList.remove('drawer'),
     update: () => {
       if (!app.watching) only = folkBeside = false;
-      for (const one of [rail, sideHead, roomSide, homeSide, userBar]) one.update();
+      for (const one of [rail, sideHead, roomSide, homeSide, goLive, userBar]) one.update();
       if (!ui.holding()) voiceBar.update();
       settingsBox?.update();
     },

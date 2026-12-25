@@ -81,6 +81,7 @@ export const STRINGS = {
       signInHow: 'On your PC open Backseat: Settings, Profile, \u201cAdd a phone\u201d. Then show the code to this computer\u2019s camera.',
       failed: { damaged: 'What this browser keeps does not open. Bring your profile again.', camera: 'No camera, or it is not allowed. Allow it in the browser and try again, or use a profile file.', kept: 'The browser does not let Backseat keep a profile. A private window does not; open a usual one.', 'no-link': 'This browser could not reach the PC. Connect both to the same network, turn off any VPN, and make a new code.' },
       ui: {
+        screenHint: 'Only you see this yet.', pickAgain: 'Pick another', noScreenSound: 'No sound goes with this picture: the browser gives none, or it has the voices of the room in it. In Chrome a tab has its sound, and on a Mac the whole system too.', noScreen: 'The browser may not record the screen. On a Mac allow it in System Settings, Privacy & Security, Screen Recording, and open the browser again.', screenGone: 'Your stream ended: sharing was stopped, or the window was closed.',
         noCamera: 'No camera, or it is not allowed. Allow it in the browser\u2019s settings for this page.',
         noMic: 'No microphone, or it is not allowed. Allow it in the browser\u2019s settings for this page.', awake: 'The screen stays on while you are in voice.', volumeHint: 'The computer\u2019s volume changes everything at once.',
         noPlay: 'This browser cannot play it. Save it instead.', fileFailed: { space: 'not enough room in this browser' }, kept: 'Files in this browser',
@@ -90,6 +91,7 @@ export const STRINGS = {
         installBy: { menu: 'Open the browser\u2019s menu and choose \u201cInstall\u201d. Your profile stays the same.', dock: 'The app in the Dock starts empty, so take your profile along. 1. Save the profile file. 2. In the menu bar choose File, \u201cAdd to Dock\u201d. 3. Open Backseat from the Dock and choose \u201cUse a profile file\u201d.' },
         guard: { title: 'Your profile is only in this browser', why: 'If the browser erases its data, your key and chats are gone.', safari: 'Safari may do it after a week without a visit.', save: 'Save the file', later: 'Later' },
         pc: {
+          goLive: 'Start streaming',
           text: 'Text', chat: 'chat', live: n => `Live \u2014 ${n}`, voice: n => `Voice \u2014 ${n}`, nobodyLive: 'Nobody is live', watching: 'watching', online: n => `Online \u2014 ${n}`, you: name => `${name} (You)`,
           connected: 'connected', connecting: 'connecting\u2026', none: 'no connection', hidePeople: 'Hide people', showPeople: 'Show people', quality: 'Quality',
           stream: 'Stream', only: 'Chat only', watchingWho: name => `Watching ${name}`, soundOn: 'sound on', soundOff: 'sound off', toStream: 'Back to the stream', history: 'Chat history', hide: 'Hide', theater: 'Over the whole window',
@@ -179,6 +181,7 @@ export const STRINGS = {
       signInHow: 'На ПК у Backseat відкрий «Налаштування», «Профіль», «Додати телефон». Потім покажи код камері цього комп\u2019ютера.',
       failed: { damaged: 'Те, що зберігає цей браузер, не відкривається. Перенеси профіль ще раз.', camera: 'Камери немає або її не дозволено. Дозволь її в браузері й спробуй ще раз або візьми файл профілю.', kept: 'Браузер не дає Backseat зберегти профіль. Так буває в приватному вікні: відкрий звичайне.', 'no-link': 'Браузер не зміг з\u2019єднатися з ПК. Підключи обидва до однієї мережі, вимкни VPN і зроби новий код.' },
       ui: {
+        screenHint: 'Поки що це бачиш лише ти.', pickAgain: 'Вибрати інше', noScreenSound: 'Ця картинка йде без звуку: браузер його не дає або в ньому чути голоси кімнати. У Chrome звук має вкладка, а на Mac і вся система.', noScreen: 'Браузеру не дозволено записувати екран. На Mac дозволь це в «Системних параметрах», «Приватність і безпека», «Запис екрана», і відкрий браузер знову.', screenGone: 'Твій стрім завершено: показ зупинили або вікно закрили.',
         noCamera: 'Камери немає або її не дозволено. Дозволь її для цієї сторінки в налаштуваннях браузера.',
         noMic: 'Мікрофона немає або його не дозволено. Дозволь його для цієї сторінки в налаштуваннях браузера.', awake: 'Екран не гасне, поки ти в голосі.', volumeHint: 'Гучність комп\u2019ютера змінює все разом.',
         noPlay: 'Цей браузер не може його показати. Збережи його.', fileFailed: { space: 'у браузері бракує місця' }, kept: 'Файли в цьому браузері',
@@ -188,6 +191,7 @@ export const STRINGS = {
         installBy: { menu: 'Відкрий меню браузера й вибери «Встановити». Профіль лишиться той самий.', dock: 'Застосунок у Dock відкриється порожнім, тож візьми профіль із собою. 1. Збережи файл профілю. 2. У рядку меню вибери «Файл», «Додати на панель Dock». 3. Відкрий Backseat із Dock і вибери «Узяти файл профілю».' },
         guard: { title: 'Твій профіль є лише в цьому браузері', why: 'Якщо браузер зітре свої дані, ключ і чати зникнуть.', safari: 'Safari може зробити це після тижня без відвідин.', save: 'Зберегти файл', later: 'Пізніше' },
         pc: {
+          goLive: 'Почати стрім',
           text: 'Текст', chat: 'чат', live: n => `В ефірі \u2014 ${n}`, voice: n => `Голос \u2014 ${n}`, nobodyLive: 'Ніхто не в ефірі', watching: 'дивишся', online: n => `Онлайн \u2014 ${n}`, you: name => `${name} (Ти)`,
           connected: 'на зв\u2019язку', connecting: 'з\u2019єднуюсь\u2026', none: 'немає зв\u2019язку', hidePeople: 'Сховати людей', showPeople: 'Показати людей', quality: 'Якість',
           stream: 'Стрім', only: 'Тільки чат', watchingWho: name => `Дивишся: ${name}`, soundOn: 'звук увімкнено', soundOff: 'звук вимкнено', toStream: 'Повернутись', history: 'Історія чату', hide: 'Сховати', theater: 'На все вікно',
@@ -277,6 +281,7 @@ export const STRINGS = {
       signInHow: 'На ПК в Backseat открой «Настройки», «Профиль», «Добавить телефон». Затем покажи код камере этого компьютера.',
       failed: { damaged: 'То, что хранит этот браузер, не открывается. Перенеси профиль ещё раз.', camera: 'Камеры нет или она не разрешена. Разреши её в браузере и попробуй ещё раз или возьми файл профиля.', kept: 'Браузер не даёт Backseat сохранить профиль. Так бывает в приватном окне: открой обычное.', 'no-link': 'Браузер не смог соединиться с ПК. Подключи оба к одной сети, выключи VPN и сделай новый код.' },
       ui: {
+        screenHint: 'Пока это видишь только ты.', pickAgain: 'Выбрать другое', noScreenSound: 'Эта картинка идёт без звука: браузер его не даёт или в нём слышны голоса комнаты. В Chrome звук есть у вкладки, а на Mac и у всей системы.', noScreen: 'Браузеру не разрешено записывать экран. На Mac разреши это в «Системных настройках», «Конфиденциальность и безопасность», «Запись экрана», и открой браузер снова.', screenGone: 'Твой стрим завершён: показ остановили или окно закрыли.',
         noCamera: 'Камеры нет или она не разрешена. Разреши её для этой страницы в настройках браузера.',
         noMic: 'Микрофона нет или он не разрешён. Разреши его для этой страницы в настройках браузера.', awake: 'Экран не гаснет, пока ты в голосе.', volumeHint: 'Громкость компьютера меняет всё сразу.',
         noPlay: 'Этот браузер не может его показать. Сохрани его.', fileFailed: { space: 'в браузере не хватает места' }, kept: 'Файлы в этом браузере',
@@ -286,6 +291,7 @@ export const STRINGS = {
         installBy: { menu: 'Открой меню браузера и выбери «Установить». Профиль останется тем же.', dock: 'Приложение в Dock откроется пустым, поэтому возьми профиль с собой. 1. Сохрани файл профиля. 2. В строке меню выбери «Файл», «Добавить в Dock». 3. Открой Backseat из Dock и выбери «Взять файл профиля».' },
         guard: { title: 'Твой профиль есть только в этом браузере', why: 'Если браузер сотрёт свои данные, ключ и чаты исчезнут.', safari: 'Safari может сделать это после недели без посещений.', save: 'Сохранить файл', later: 'Позже' },
         pc: {
+          goLive: 'Начать стрим',
           text: 'Текст', chat: 'чат', live: n => `В эфире \u2014 ${n}`, voice: n => `Голос \u2014 ${n}`, nobodyLive: 'Никто не в эфире', watching: 'смотришь', online: n => `Онлайн \u2014 ${n}`, you: name => `${name} (Ты)`,
           connected: 'на связи', connecting: 'соединяюсь\u2026', none: 'нет связи', hidePeople: 'Скрыть людей', showPeople: 'Показать людей', quality: 'Качество',
           stream: 'Стрим', only: 'Только чат', watchingWho: name => `Смотришь: ${name}`, soundOn: 'звук включён', soundOff: 'звук выключен', toStream: 'Вернуться', history: 'История чата', hide: 'Скрыть', theater: 'На всё окно',
