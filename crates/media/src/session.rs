@@ -1539,14 +1539,12 @@ impl Session {
                     self.tell_member(id);
                     self.tell_live(id);
                 }
-                // Chat: links with who left meanwhile go; the others hear "hi" again (a link
-                // that broke meanwhile is made anew by its keepalive).
+                // Chat: links with who left meanwhile go; the others hear "hi" again. A link
+                // that was being made is looked after (`ChatLinks::back`), one that broke
+                // meanwhile is made anew by its keepalive.
                 if let Some(c) = self.chat() {
                     let here: Vec<PeerId> = peers.iter().map(|p| p.id).collect();
-                    c.keep(&here);
-                    for id in here {
-                        c.hello(id);
-                    }
+                    c.back(&here);
                 }
                 // Voice: who left meanwhile is gone; the others hear "hi" again, so whoever
                 // joined meanwhile (their "hi" to us was lost) connects with us now, and whoever
