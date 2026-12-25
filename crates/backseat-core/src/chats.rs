@@ -335,9 +335,13 @@ fn start(s: &Arc<Session>, name: &str, slow: std::time::Duration) -> bool {
         if s.direct {
             st.direct_pair = None;
         }
-        st.rooms.insert(room, RoomChat { session: Arc::downgrade(s), engine })
+        st.rooms.insert(room, RoomChat { session: Arc::downgrade(s), engine: engine.clone() })
     };
-    drop(old);
+    // Its downloads go on in the new one: on a thread of their own, a big part is hashed again
+    // for seconds. (The thread not started: the old engine goes, and they are asked for by hand.)
+    if let Some(old) = old {
+        let _ = std::thread::Builder::new().name("chat-take-downloads".into()).spawn(move || engine.take_downloads(&old.engine));
+    }
     // Who we are, told through the server before any link: our two devices are one row at once
     // (`devices::keys`). In the devices' own room, and on a direct connection, nobody needs it.
     if !s.direct && !crate::devices::is_ours(&s.room) {
