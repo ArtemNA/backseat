@@ -50,9 +50,9 @@ $plugins = @(
 )
 # License folders under share\licenses for the libraries that end up in the folder.
 $licenses = @(
-  'gstreamer-1.0', 'gst-plugins-base-1.0', 'gst-plugins-bad-1.0', 'glib', 'libffi',
+  'gstreamer-1.0', 'gst-plugins-base-1.0', 'gst-plugins-good-1.0', 'gst-plugins-bad-1.0', 'glib', 'libffi',
   'proxy-libintl', 'pcre2', 'zlib', 'orc', 'opus', 'libnice', 'libsrtp', 'openssl', 'dav1d', 'gst-plugins-rs', 'webrtc-audio-processing',
-  'flac', 'libogg', 'libvorbis', 'libvpx', 'mpg123'
+  'flac', 'libogg', 'libvorbis', 'libvpx', 'mpg123', 'bzip2'
 )
 $vcRuntime = '^(vcruntime140(_1)?|msvcp140(_\d)?|concrt140)\.dll$'
 
@@ -127,6 +127,9 @@ $ours = (cargo metadata --no-deps --format-version 1 2>$null | ConvertFrom-Json)
 if (-not $ours) { throw 'cargo metadata gave no crates of the workspace' }
 $bad = $crates | Where-Object { $_ -match 'GPL' -and $_ -notmatch 'LGPL' -and $_ -notmatch ' OR ' -and $_ -notin $ours }
 if ($bad) { 'crates under a GPL-only license:'; $bad; exit 1 }
+# Their license texts, with the authors' names: the licenses ask for them.
+cargo run --quiet --locked -p licenses -- app-gpui x86_64-pc-windows-msvc "$Out\licenses\rust-crates-licenses.txt"
+if ($LASTEXITCODE) { throw 'the license texts of the crates are not whole' }
 
 $files = Get-ChildItem $Out -Recurse -File
 $mb = { param($x) ($x | Measure-Object Length -Sum).Sum / 1MB }

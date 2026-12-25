@@ -24,7 +24,7 @@ VIAddVersionKey "ProductName" "${NAME}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "FileDescription" "${NAME} installer"
-VIAddVersionKey "LegalCopyright" ""
+VIAddVersionKey "LegalCopyright" "Copyright (C) ArtemNA and contributors. GNU AGPL v3."
 
 !define MUI_ICON "..\crates\app-gpui\icons\icon.ico"
 !define MUI_UNICON "..\crates\app-gpui\icons\icon.ico"

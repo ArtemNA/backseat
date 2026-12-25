@@ -179,6 +179,8 @@ pub struct Server {
     me: handoff::Me,
     /// The relay (TURN) for pairs with no direct path; None: there is none.
     relay: Option<Arc<turn::Relay>>,
+    /// Where the source code of this server is, when not at SOURCE.
+    source: std::sync::OnceLock<String>,
     /// Connections open now.
     connections: AtomicUsize,
     /// Bytes received from all clients, for checking that no media passes through.
@@ -200,11 +202,20 @@ impl Server {
         Self::with_relay(cfg, temp, owner_only, None)
     }
 
+    /// The source code of a changed server, for the link on its pages: the AGPL asks whoever runs
+    /// one for others to offer them its code. Only the first call counts.
+    pub fn set_source(&self, url: &str) -> Result<(), &'static str> {
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            return Err("the source code's address does not begin with https:// or http://");
+        }
+        self.source.set(url.into()).map_err(|_| "the source code's address is set already")
+    }
+
     /// Like `with_rooms`; `relay`: the TURN server pairs with no direct path may use. Its
     /// traffic is watched only inside a tokio runtime (`watch_relay`, started by `serve`).
     pub fn with_relay(cfg: Config, temp: Option<TempKey>, owner_only: Option<std::collections::HashSet<String>>, relay: Option<turn::Config>) -> Arc<Self> {
         let relay = relay.map(|c| Arc::new(turn::Relay::new(c)));
-        Arc::new(Self { cfg, temp, owner_only, relay, rooms: Mutex::default(), next_id: AtomicU64::new(first_id()), next_conn: AtomicU64::new(1), me: Default::default(), connections: AtomicUsize::new(0), bytes_in: AtomicU64::new(0) })
+        Arc::new(Self { cfg, temp, owner_only, relay, rooms: Mutex::default(), next_id: AtomicU64::new(first_id()), next_conn: AtomicU64::new(1), me: Default::default(), source: Default::default(), connections: AtomicUsize::new(0), bytes_in: AtomicU64::new(0) })
     }
 
     pub fn router(self: &Arc<Self>) -> Router {
@@ -598,7 +609,7 @@ async fn invite_page(
         Some(t) => format!("{clean}?title={}", percent_encode(t)),
         None => clean.clone(),
     };
-    page(&headers, 'j', &href, &clean, None, title.as_deref())
+    page(&server, &headers, 'j', &href, &clean, None, title.as_deref())
 }
 
 /// The web app, for a phone, a Mac or Linux. What follows the `#` stays in the browser: its
@@ -661,7 +672,7 @@ async fn temp_invite_page(
         Some(t) => format!("{clean}?title={}", percent_encode(t)),
         None => clean.clone(),
     };
-    page(&headers, 't', &href, &clean, Some(ends), title.as_deref())
+    page(&server, &headers, 't', &href, &clean, Some(ends), title.as_deref())
 }
 
 /// Upper case letters and digits only, with the look-alike letters Crockford base32 reads
@@ -679,7 +690,7 @@ fn clean_code(code: &str) -> String {
 }
 
 /// `kind`: 'j' or 't', as in the page's own address; `href`: the code, with its title if it has one.
-fn page(headers: &axum::http::HeaderMap, kind: char, href: &str, code: &str, ends: Option<u64>, title: Option<&str>) -> axum::response::Response {
+fn page(server: &Server, headers: &axum::http::HeaderMap, kind: char, href: &str, code: &str, ends: Option<u64>, title: Option<&str>) -> axum::response::Response {
     use axum::response::IntoResponse;
     let shown = code.as_bytes().chunks(4).map(|x| String::from_utf8_lossy(x).into_owned()).collect::<Vec<_>>().join("-");
     let ended = ends.is_some_and(|e| protocol::temp::now() >= e);
@@ -693,6 +704,7 @@ fn page(headers: &axum::http::HeaderMap, kind: char, href: &str, code: &str, end
         .replace("{ENDED}", if ended { "1" } else { "0" })
         .replace("{HREF}", &with_server(href, own.as_ref()))
         .replace("{SHOWN}", &shown)
+        .replace("{SOURCE}", &html_escape(server.source.get().map_or(SOURCE, String::as_str)))
         // Last: a title is the one value that could hold a placeholder's text.
         .replace("{TITLE}", &html_escape(title.unwrap_or("Backseat")));
     (
@@ -724,6 +736,9 @@ pub fn percent_encode(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
+/// Where the source code is.
+const SOURCE: &str = "https://github.com/ArtemNA/backseat";
+
 const INVITE_PAGE: &str = r#"<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{TITLE}</title>
@@ -752,15 +767,16 @@ a{color:#8fa8ff}
 <p id="get" hidden><a id="getlink" href="{WEB}"></a></p>
 <div id="qr" hidden>{QR}<p id="qrnote"></p></div>
 <small id="codeline"><span id="codenote">The code alone works only if your app already uses this server:</span> <code id="code">{SHOWN}</code></small>
+<small><a id="source" href="{SOURCE}">Source code</a></small>
 </main>
 <script>
 var ENDS={ENDS},ENDED={ENDED};
 var L={en:["You are invited to a room.","Open in Backseat","No app or nothing happens? In Backseat press “+”, choose “I have an invite” and paste this link:","A temporary room, open until ","This temporary room has ended.","Copy","Copied","The code alone works only if your app already uses this server:",
-"On a phone: in Backseat press “+”, “Scan a QR code”.","Open in the browser","Backseat did not open? Copy this link and paste it there: press “+”, then “Invite link or code”.","Copy this link, open Backseat from the Home Screen, press “+” and paste it into “Invite link or code”.","No Backseat on this device yet?","Backseat on Windows: press “+”, choose “I have an invite” and paste this link:"],
+"On a phone: in Backseat press “+”, “Scan a QR code”.","Open in the browser","Backseat did not open? Copy this link and paste it there: press “+”, then “Invite link or code”.","Copy this link, open Backseat from the Home Screen, press “+” and paste it into “Invite link or code”.","No Backseat on this device yet?","Backseat on Windows: press “+”, choose “I have an invite” and paste this link:","Source code"],
 uk:["Вас запрошують у кімнату.","Відкрити в Backseat","Немає застосунку або нічого не сталося? У Backseat натисніть «+», виберіть «Маю запрошення» і вставте це посилання:","Тимчасова кімната, відкрита до ","Ця тимчасова кімната завершилася.","Копіювати","Скопійовано","Сам код підійде, лише якщо ваш застосунок уже на цьому сервері:",
-"На телефоні: у Backseat натисніть «+», «Сканувати QR-код».","Відкрити в браузері","Backseat не відкрився? Скопіюйте це посилання і вставте там: «+», поле «Посилання або код запрошення».","Скопіюйте це посилання, відкрийте Backseat з початкового екрана, натисніть «+» і вставте його в поле «Посилання або код запрошення».","Ще немає Backseat на цьому пристрої?","Backseat на Windows: натисніть «+», виберіть «Маю запрошення» і вставте це посилання:"],
+"На телефоні: у Backseat натисніть «+», «Сканувати QR-код».","Відкрити в браузері","Backseat не відкрився? Скопіюйте це посилання і вставте там: «+», поле «Посилання або код запрошення».","Скопіюйте це посилання, відкрийте Backseat з початкового екрана, натисніть «+» і вставте його в поле «Посилання або код запрошення».","Ще немає Backseat на цьому пристрої?","Backseat на Windows: натисніть «+», виберіть «Маю запрошення» і вставте це посилання:","Вихідний код"],
 ru:["Вас приглашают в комнату.","Открыть в Backseat","Нет приложения или ничего не произошло? В Backseat нажмите «+», выберите «Есть приглашение» и вставьте эту ссылку:","Временная комната, открыта до ","Эта временная комната завершилась.","Копировать","Скопировано","Сам код подойдёт, только если ваше приложение уже на этом сервере:",
-"На телефоне: в Backseat нажмите «+», «Сканировать QR-код».","Открыть в браузере","Backseat не открылся? Скопируйте эту ссылку и вставьте там: «+», поле «Ссылка или код приглашения».","Скопируйте эту ссылку, откройте Backseat с экрана «Домой», нажмите «+» и вставьте её в поле «Ссылка или код приглашения».","Ещё нет Backseat на этом устройстве?","Backseat на Windows: нажмите «+», выберите «Есть приглашение» и вставьте эту ссылку:"]};
+"На телефоне: в Backseat нажмите «+», «Сканировать QR-код».","Открыть в браузере","Backseat не открылся? Скопируйте эту ссылку и вставьте там: «+», поле «Ссылка или код приглашения».","Скопируйте эту ссылку, откройте Backseat с экрана «Домой», нажмите «+» и вставьте её в поле «Ссылка или код приглашения».","Ещё нет Backseat на этом устройстве?","Backseat на Windows: нажмите «+», выберите «Есть приглашение» и вставьте эту ссылку:","Исходный код"]};
 var lang=(navigator.language||"").slice(0,2),l=L[lang]||L.en,$=function(i){return document.getElementById(i)};
 $("lead").textContent=l[0];$("open").textContent=l[1];$("manual").textContent=l[2];$("copy").textContent=l[5];$("codenote").textContent=l[7];
 // The page's own address: it names this server, so an app set to another (or none) still finds the room.
@@ -769,7 +785,7 @@ $("copy").onclick=function(){var t=$("link");t.select();var ok=function(){$("cop
 if(ENDS){$("until").textContent=l[3]+new Date(ENDS*1000).toLocaleString(navigator.language||undefined,{dateStyle:"medium",timeStyle:"short"});}
 // An iPad says it is a Mac; a Mac has no touch screen.
 var ua=navigator.userAgent,web="{WEB}",win=/Windows/.test(ua),android=/Android/.test(ua),ios=/iPhone|iPad|iPod/.test(ua)||(/Macintosh/.test(ua)&&navigator.maxTouchPoints>1);
-$("qrnote").textContent=l[8];$("getlink").textContent=l[12];
+$("qrnote").textContent=l[8];$("getlink").textContent=l[12];$("source").textContent=l[14];
 $("qr").hidden=!web||android||ios;
 if(!win){
   $("open").href=web;$("open").hidden=!web||ios;$("open").textContent=android?l[1]:l[9];
