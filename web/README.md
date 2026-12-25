@@ -34,6 +34,7 @@ What is here:
 - `src/zoom.js`: no zoom, as in an app.
 - `src/idle.js`: who stepped away, and whether this person did; whether the page is in front of them, or
   their phone is told of what comes.
+- `src/times.js`: for how long who is in voice or streams, as the members tell each other.
 - `src/signed.js`: who a member is before any link with them, by what they signed.
 - `src/relay.js`: the server's relay (TURN) and who goes over it, by the rules of `crates/media/src/chat/relay.rs`.
 - `src/sdp.js`: what has to be rewritten between a browser's SDP and the app's.

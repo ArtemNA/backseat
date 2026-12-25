@@ -26,6 +26,7 @@ pub mod update;
 
 use media::config::{Codec, HostConfig, IceConfig, Quality, Source, VideoMode, ViewerConfig};
 use media::session::{Event, Session};
+use media::since::Began;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
@@ -422,6 +423,10 @@ pub struct PeerView {
     pub streams: Option<bool>,
     /// Goes by our name and has no connection with us yet: perhaps our phone, coming.
     pub connecting: bool,
+    /// In voice, and streaming, for this many seconds; None: not, or not known since when (they
+    /// have an older version and were at it before we came).
+    pub voice_secs: Option<u64>,
+    pub live_secs: Option<u64>,
 }
 
 /// Whether a stream started now would reach nobody (`go_live` refuses it).
@@ -472,6 +477,13 @@ pub struct Snapshot {
     pub background: Vec<String>,
     /// The game we play, if any.
     pub game: Option<GameNow>,
+    /// Someone has been in the room's voice for this many seconds; None: nobody, or not known.
+    pub voice_secs: Option<u64>,
+}
+
+/// Seconds since `at` (`Session::voice_since` and the like).
+fn secs_since(at: media::since::Ms) -> u64 {
+    (media::since::now() - at).max(0) as u64 / 1000
 }
 
 /// The room's voice chat as the UI shows it.
@@ -606,7 +618,11 @@ pub fn join_voice(app: &Arc<App>) -> Result<(), String> {
     settle()?;
     let s = app.session.lock().unwrap().clone().ok_or("not in a room")?;
     let first = s.voice().is_none() && s.voice_members().is_empty();
-    join_voice_of(app, s.clone())?;
+    // Moved here from another device of ours: the same person goes on (it leaves voice once we
+    // are in it, `devices`).
+    let ours = chats::our_devices(&s.room);
+    let mine = s.voice_members().into_iter().filter(|id| ours.contains(id)).filter_map(|id| s.voice_since(id)).min();
+    join_voice_of(app, s.clone(), mine.map(|mine| Began { mine, room: None }))?;
     if first && s.voice().is_some() {
         chats::push_event(&s.room, chat::push::VOICE);
     }
@@ -614,7 +630,8 @@ pub fn join_voice(app: &Arc<App>) -> Result<(), String> {
 }
 
 /// `join_voice` in the room of `s`: the open one, or (`come_back`) one in the background.
-fn join_voice_of(app: &Arc<App>, s: Arc<Session>) -> Result<(), String> {
+/// `began`: it was only interrupted, or moved.
+fn join_voice_of(app: &Arc<App>, s: Arc<Session>, began: Option<Began>) -> Result<(), String> {
     // Joined by the user: a rejoin still running from a settings change is no longer theirs
     // to finish or undo (it saw "left" and took down the voice joined here).
     let my = {
@@ -639,7 +656,7 @@ fn join_voice_of(app: &Arc<App>, s: Arc<Session>) -> Result<(), String> {
     }
     app.voice_joining.lock().unwrap().push(s.clone());
     let joining = Joining(app, s.clone());
-    join_voice_in(app, s.clone())?;
+    join_voice_in(app, s.clone(), began)?;
     drop(joining);
     // The user's last voice action wins, not the join that ended last. `rejoin` holds the
     // number of the latest join (or a settings rejoin) and whether a Leave came after it.
@@ -681,7 +698,7 @@ fn join_voice_of(app: &Arc<App>, s: Arc<Session>) -> Result<(), String> {
 
 /// Joins voice in `s`: the open room, or (joining again after a settings change) the room
 /// kept in the background whose voice it was.
-fn join_voice_in(app: &Arc<App>, s: Arc<Session>) -> Result<(), String> {
+fn join_voice_in(app: &Arc<App>, s: Arc<Session>, began: Option<Began>) -> Result<(), String> {
     // Voice, like watching and streaming, happens in one room at a time; a room in the
     // background that joins again is that one room.
     let open = app.session.lock().unwrap().as_ref().is_some_and(|o| Arc::ptr_eq(o, &s));
@@ -704,7 +721,7 @@ fn join_voice_in(app: &Arc<App>, s: Arc<Session>) -> Result<(), String> {
     }
     let (mic, deaf) = *app.voice_prefs.lock().unwrap();
     s.set_voice_state(mic || deaf, deaf);
-    let v = s.join_voice(cfg).inspect_err(|e| eprintln!("voice failed: {e}"))?;
+    let v = s.join_voice_since(cfg, began).inspect_err(|e| eprintln!("voice failed: {e}"))?;
     *app.voice_built.lock().unwrap() = Some(built);
     v.set_mic_muted(mic || deaf);
     v.set_deafened(deaf);
@@ -1044,6 +1061,7 @@ pub fn set_voice_settings(app: &Arc<App>, new: VoiceSettings) {
         eprintln!("voice: microphone changed, rejoining");
         // The voice joins again where it was, also in a room kept in the background.
         if let Some(s) = voice_session(app) {
+            let began = s.voice_began();
             s.leave_voice();
             let my = {
                 let mut r = app.rejoin.lock().unwrap();
@@ -1118,7 +1136,7 @@ pub fn set_voice_settings(app: &Arc<App>, new: VoiceSettings) {
                         return;
                     }
                 }
-                let mut r = join_voice_in(&a, s.clone());
+                let mut r = join_voice_in(&a, s.clone(), began);
                 // Joined after the voice was left or the room closed: the microphone it opened
                 // would stay open, out of reach. A newer rejoin owns the voice: leave it be.
                 if settle(&a, &s, r.is_ok()) {
@@ -1139,7 +1157,7 @@ pub fn set_voice_settings(app: &Arc<App>, new: VoiceSettings) {
                     }
                     eprintln!("voice: settings changed while rejoining, again");
                     s.leave_voice();
-                    r = join_voice_in(&a, s.clone());
+                    r = join_voice_in(&a, s.clone(), began);
                     if settle(&a, &s, r.is_ok()) {
                         return;
                     }
@@ -1394,7 +1412,7 @@ fn snapshot_with(app: &App, take: bool) -> Snapshot {
     let s = app.session.lock().unwrap().clone();
     let (notice, link) = if take { (app.notice.lock().unwrap().take(), app.link.lock().unwrap().take()) } else { (None, None) };
     let Some(s) = s else {
-        return Snapshot { connected: false, room: String::new(), title: None, me: 0, peers: vec![], watches: vec![], live: None, notice, link, direct: None, voice: voice_view(app), reconnecting: app.rejoining.load(std::sync::atomic::Ordering::SeqCst), background: background_rooms(app), game };
+        return Snapshot { connected: false, room: String::new(), title: None, me: 0, peers: vec![], watches: vec![], live: None, notice, link, direct: None, voice: voice_view(app), reconnecting: app.rejoining.load(std::sync::atomic::Ordering::SeqCst), background: background_rooms(app), game, voice_secs: None };
     };
     let watching: Vec<u64> = s.watching().iter().map(|w| w.streamer).collect();
     let away = s.away_peers();
@@ -1418,7 +1436,7 @@ fn snapshot_with(app: &App, take: bool) -> Snapshot {
         .peers()
         .into_iter()
         .filter(|p| !doubles.contains(&p.id))
-        .map(|p| PeerView { connecting: connecting(&p), me: p.id == s.id, watching: watching.contains(&p.id), away: away.contains(&p.id) && !at_hand.contains(&p.id), direct: in_direct.contains(&p.id), game: if p.id == s.id { mine.clone() } else { games.get(&p.id).cloned() }, idle: if p.id == s.id { my_idle } else { idle.get(&p.id).filter(|_| !at_hand.contains(&p.id)).map(|d| d.as_secs()) }, outdated: outdated.get(&p.id).copied(), relay_missed: relay_missed.contains(&p.id), streams: ways.get(&p.id).copied(), id: p.id, name: p.name, streaming: p.streaming })
+        .map(|p| PeerView { voice_secs: s.voice_since(p.id).map(secs_since), live_secs: s.live_since(p.id).map(secs_since), connecting: connecting(&p), me: p.id == s.id, watching: watching.contains(&p.id), away: away.contains(&p.id) && !at_hand.contains(&p.id), direct: in_direct.contains(&p.id), game: if p.id == s.id { mine.clone() } else { games.get(&p.id).cloned() }, idle: if p.id == s.id { my_idle } else { idle.get(&p.id).filter(|_| !at_hand.contains(&p.id)).map(|d| d.as_secs()) }, outdated: outdated.get(&p.id).copied(), relay_missed: relay_missed.contains(&p.id), streams: ways.get(&p.id).copied(), id: p.id, name: p.name, streaming: p.streaming })
         .collect();
     Snapshot {
         connected: true,
@@ -1437,6 +1455,7 @@ fn snapshot_with(app: &App, take: bool) -> Snapshot {
         // other side), "failed" (no hole either) or "waiting".
         direct: s.direct.then(|| app.direct.lock().unwrap().as_ref().map(|(c, _)| c.status()).unwrap_or("waiting")),
         voice: voice_view(app),
+        voice_secs: s.room_voice_since().map(secs_since),
     }
 }
 

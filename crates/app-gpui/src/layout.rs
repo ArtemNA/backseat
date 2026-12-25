@@ -191,7 +191,9 @@ fn channel(id: SharedString, on: bool) -> Stateful<Div> {
 }
 
 /// Someone live, in the side panel: their picture, their name, the game.
-fn live_row(id: SharedString, who: &str, title: String, game: Option<String>, on: bool) -> Stateful<Div> {
+/// `secs`: how long they stream; before the game, whose name may be cut.
+fn live_row(id: SharedString, who: &str, title: String, secs: Option<u64>, game: Option<String>, on: bool) -> Stateful<Div> {
+    let under: Vec<String> = secs.map(|s| crate::how_long(s).to_string()).into_iter().chain(game).collect();
     div()
         .id(id)
         .mx_2()
@@ -219,7 +221,7 @@ fn live_row(id: SharedString, who: &str, title: String, game: Option<String>, on
                         .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(title))
                         .child(div().size(px(7.)).flex_none().rounded_full().bg(rgb(color::live()))),
                 )
-                .children(game.map(|g| div().truncate().text_xs().text_color(rgb(color::muted())).child(g))),
+                .when(!under.is_empty(), |d| d.child(div().truncate().text_xs().text_color(rgb(color::muted())).child(under.join(" · ")))),
         )
 }
 
@@ -507,14 +509,14 @@ impl Shell {
                             // Ours first: its page (what we show, who watches).
                             .when(live, |d| {
                                 let game = self.snap.game.as_ref().map(|g| g.name.clone());
-                                d.child(live_row("ch-studio".into(), &me, t("lay.your_stream").to_string(), game, studio).on_click(cx.listener(|s, _, _, cx| {
+                                d.child(live_row("ch-studio".into(), &me, t("lay.your_stream").to_string(), self.snap.peers.iter().find(|p| p.me).and_then(|p| p.live_secs), game, studio).on_click(cx.listener(|s, _, _, cx| {
                                     s.layout.studio = true;
                                     cx.notify();
                                 })))
                             })
                             .children(streams.iter().map(|p| {
                                 let id = p.id;
-                                live_row(SharedString::from(format!("ch-live-{id}")), &p.name, p.name.clone(), p.game.clone(), false)
+                                live_row(SharedString::from(format!("ch-live-{id}")), &p.name, p.name.clone(), p.live_secs, p.game.clone(), false)
                                     .child(if p.watching {
                                         div().flex_none().text_xs().text_color(rgb(color::muted())).child(t("lay.watching")).into_any_element()
                                     } else if p.streams == Some(false) {
@@ -535,7 +537,12 @@ impl Shell {
                                     }))
                             }))
                             .when(streams.is_empty() && !live, |d| d.child(div().px_4().py_1().text_sm().text_color(rgb(color::quiet())).child(t("lay.nobody_live"))))
-                            .child(section(tf("voice.section", &[("n", &in_voice.len())]).to_string()))
+                            .child(
+                                section(tf("voice.section", &[("n", &in_voice.len())]).to_string())
+                                    .flex()
+                                    .justify_between()
+                                    .children(self.snap.voice_secs.map(|s| div().id("voice-time").font_weight(FontWeight::NORMAL).tooltip(crate::tip::tip(t("voice.room_time"))).child(crate::how_long(s)))),
+                            )
                             .children(in_voice.iter().map(|p| {
                                 let (id, name, me) = (p.id, p.name.clone(), p.me);
                                 let muted = if p.me { v.mic_muted || v.deafened } else { v.muted.contains(&p.id) };
@@ -562,6 +569,7 @@ impl Shell {
                                     .when(!me && crate::voice_ui::muted_here(&app_core, v.joined, id, &p.name), |d| d.child(div().id(SharedString::from(format!("muted-here-{id}"))).text_color(rgb(color::muted())).child(Icon::default().path("icons/volume-x.svg").small())))
                                     .when(muted, |d| d.child(div().text_color(rgb(color::live())).child(Icon::default().path("icons/mic-off.svg").small())))
                                     .when(deaf, |d| d.child(div().text_color(rgb(color::live())).child(Icon::default().path("icons/headphone-off.svg").small())))
+                                    .children(p.voice_secs.map(|s| div().flex_none().text_xs().text_color(rgb(color::muted())).child(crate::how_long(s))))
                             }))
                             .when(!v.joined, |d| {
                                 d.child(
