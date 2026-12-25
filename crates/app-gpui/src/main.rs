@@ -35,6 +35,7 @@ mod tray;
 mod autostart;
 mod api;
 
+use crate::ui::Keyed as _;
 use backseat_core::{self as core, App as Core, Snapshot};
 use gpui_kit::component::{Sizable as _, Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -211,6 +212,8 @@ struct Shell {
     player_seek: Option<seek::Seek>,
     /// Who had the keyboard when it opened.
     player_from: Option<FocusHandle>,
+    /// The player's own: while it is open, Tab stays within it.
+    player_focus: FocusHandle,
 }
 
 /// One value of the state file.
@@ -272,7 +275,7 @@ impl Shell {
         let join = join::Join::new(window, cx);
         let chat = chat_ui::ChatPanel::new(window, cx);
         let search = search_ui::SearchPanel::new(window, cx);
-        let mut shell = Shell { core, watch_menu: None, notice_hold: Default::default(), snap, rooms, current: None, joining: false, asked: None, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, error_again: None, failed: None, copied: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, old_hidden: Default::default(), delay_offer: false, voice_menu: None, link_menu: None, dialog_win: None, dialog_win_busy: false, main_win: Some(window.window_handle()), link_at: None, my_link: Default::default(), game_menu: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), over_seen: Default::default(), search, player_seek: None, player_from: None };
+        let mut shell = Shell { core, watch_menu: None, notice_hold: Default::default(), snap, rooms, current: None, joining: false, asked: None, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, error_again: None, failed: None, copied: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, old_hidden: Default::default(), delay_offer: false, voice_menu: None, link_menu: None, dialog_win: None, dialog_win_busy: false, main_win: Some(window.window_handle()), link_at: None, my_link: Default::default(), game_menu: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), over_seen: Default::default(), search, player_seek: None, player_from: None, player_focus: cx.focus_handle() };
         voice_ui::apply_settings(&shell.core);
         delay_ui::apply();
         // Before any room opens: what the app did when it went down moments ago comes back.
@@ -1052,6 +1055,7 @@ impl Shell {
         .child(
             div()
                 .id("home")
+                .keyed_around()
                 .relative()
                 .size_12()
                 .flex_none()
@@ -1081,6 +1085,7 @@ impl Shell {
             let room = r.clone();
             div()
                 .id(("room", i))
+                .keyed_around()
                 .relative()
                 .when(unread > 0, |d| d.child(div().absolute().right(px(-4.)).bottom(px(-4.)).min_w(px(18.)).h(px(18.)).px_1().rounded_full().border_2().border_color(rgb(color::rail())).bg(rgb(color::live())).flex().items_center().justify_center().text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(unread.min(99).to_string())))
                 .when(kept && mark.is_none(), |d| d.child(div().absolute().right(px(-2.)).bottom(px(-2.)).size(px(16.)).rounded_full().bg(rgb(color::rail())).flex().items_center().justify_center().child(div().size(px(10.)).rounded_full().bg(rgb(color::green())))))
@@ -1140,6 +1145,7 @@ impl Shell {
         .child(
             div()
                 .id("add-room")
+                .keyed_around()
                 .size_12()
                 .flex_none()
                 .flex()

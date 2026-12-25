@@ -2,6 +2,7 @@
 //! its tile), others live with a Watch button, and our own stream's panel.
 
 use crate::i18n::{num, t, tf};
+use crate::ui::Keyed as _;
 use crate::{color, settings, Shell};
 use backseat_core::{self as core, sampler::{LiveStats, WatchStats}, PeerView};
 use gpui_kit::base::ElementExt as _;
@@ -501,7 +502,7 @@ impl Shell {
                     .when(wrap, |d| d.flex_wrap())
                     .gap_3()
                     .child(
-                        card().id("preview-card").flex_none().p(px(8.)).flex().flex_col().gap_1p5().cursor_pointer().when(big, |d| d.hidden()).tooltip(crate::tip::tip(t("live.preview_big"))).on_click(cx.listener(|s, _, _, cx| s.set_preview_big(true, cx))).child(small_text(t("live.preview"))).child(
+                        card().id("preview-card").keyed().flex_none().p(px(8.)).flex().flex_col().gap_1p5().cursor_pointer().when(big, |d| d.hidden()).tooltip(crate::tip::tip(t("live.preview_big"))).on_click(cx.listener(|s, _, _, cx| s.set_preview_big(true, cx))).child(small_text(t("live.preview"))).child(
                             div().w(px(224.)).h(px(126.)).rounded_md().bg(rgb(0x000000)).overflow_hidden().flex().items_center().justify_center().map(|d| match &self.room.preview {
                                 Some(i) => d.child(img(i.clone()).w_full().h_full().object_fit(ObjectFit::Contain)),
                                 None => d.child(div().px_3().text_xs().text_center().text_color(rgb(color::muted())).child(t("live.preview_paused"))),

@@ -1311,15 +1311,15 @@ impl Shell {
                             .on_click(cx.listener(move |s, _, _, cx| s.copy(key.clone(), code_s.clone(), cx))),
                     ),
             )
-            .child(div().id(SharedString::from(format!("code-{id}-{bi}"))).overflow_x_scroll().track_scroll(&sideways).px_3().pb_2().pt_0p5().font_family(CODE_FONT).text_size(px(13.)).text_color(rgb(0xdbdee1)).children(lines.into_iter().enumerate().map(|(li, l)| {
+            .child(crate::ui::sideways(SharedString::from(format!("code-{id}-{bi}")), &sideways, lines.into_iter().enumerate().map(|(li, l)| {
                 // Each line selectable (a part of the code copied with Ctrl+C), as the text.
                 // STREAMER_DEBUG_CODE_UNSELECTABLE: plain lines, as before (the spoiled variant).
                 if std::env::var_os("STREAMER_DEBUG_CODE_UNSELECTABLE").is_some() {
-                    div().whitespace_nowrap().child(l).into_any_element()
+                    l.into_any_element()
                 } else {
-                    div().whitespace_nowrap().child(crate::seltext::ChatText::new(SharedString::from(format!("c-{id}-{bi}-{li}")), l, vec![], tint(color::accent(), 0.35)).order(order)).into_any_element()
+                    crate::seltext::ChatText::new(SharedString::from(format!("c-{id}-{bi}-{li}")), l, vec![], tint(color::accent(), 0.35)).order(order).into_any_element()
                 }
-            })))
+            })).pt_0p5().font_family(CODE_FONT).text_size(px(13.)).text_color(rgb(0xdbdee1)))
     }
 
     /// A file in a message: a picture shows once it is here; every file has its card (name,

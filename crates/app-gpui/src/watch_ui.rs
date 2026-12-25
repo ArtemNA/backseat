@@ -4,6 +4,7 @@
 
 use crate::i18n::{num, t, tf};
 use crate::room::{mbit, PRESETS, VIEW_MODES};
+use crate::ui::Keyed as _;
 use crate::{color, tip, ui, Shell};
 use backseat_core::{self as core, sampler::WatchStats, PeerView};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -134,6 +135,7 @@ impl Shell {
             let open = self.watch_menu.is_some_and(|m| m.id == id && m.what == Opened::Quality);
             div()
                 .id(SharedString::from(format!("bar-mode-{id}")))
+                .keyed()
                 .flex_shrink(1.)
                 .min_w(px(60.))
                 .h(px(28.))

@@ -4,6 +4,7 @@
 use crate::color;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::radio::Radio;
+use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -52,6 +53,38 @@ pub fn menu(id: &'static str, width: f32) -> Stateful<Div> {
 /// row (a scrolled list cuts off what is outside it).
 pub fn focus_frame(s: StyleRefinement) -> StyleRefinement {
     s.bg(rgb(color::hover())).shadow(vec![BoxShadow::new(px(0.), px(0.), rgb(color::accent()).into()).spread_radius(px(2.)).inset()])
+}
+
+/// The same around something that has a colour or a picture of its own.
+fn focus_ring(s: StyleRefinement) -> StyleRefinement {
+    s.shadow(vec![BoxShadow::new(px(0.), px(0.), rgb(color::bright()).into()).spread_radius(px(2.))])
+}
+
+/// What is clicked and is no control of the library's: Tab reaches it, Enter and Space click
+/// it. The mouse leaves the keyboard where it was (in the message box), as the library's
+/// buttons do.
+pub trait Keyed: InteractiveElement + Sized {
+    fn keyed(self) -> Self {
+        self.tab_index(0).focus_visible(focus_frame).on_any_mouse_down(|_, window, _| window.prevent_default())
+    }
+
+    /// For one with a colour or a picture of its own: the frame goes around it.
+    fn keyed_around(self) -> Self {
+        self.tab_index(0).focus_visible(focus_ring).on_any_mouse_down(|_, window, _| window.prevent_default())
+    }
+}
+
+impl Keyed for Stateful<Div> {}
+
+/// Lines that do not wrap, scrolled sideways where they are longer than the place: by the bar
+/// under them, Shift and the wheel, or a touchpad. (The wheel alone goes on to what is around.)
+pub fn sideways(id: SharedString, handle: &ScrollHandle, lines: impl IntoIterator<Item = AnyElement>) -> Div {
+    let mut area = div().id(id.clone()).flex().flex_col().items_start().overflow_x_scroll().track_scroll(handle).pb_3();
+    area.style().restrict_scroll_to_axis = Some(true);
+    // (Each line as wide as its text: only then is there something to scroll to.)
+    let area = area.children(lines.into_iter().map(|l| div().flex_none().min_w_full().px_3().whitespace_nowrap().child(l)));
+    let bar = Scrollbar::horizontal(handle).id(SharedString::from(format!("{id}-bar"))).viewport_from_layout();
+    div().relative().child(area).child(div().absolute().inset_0().child(bar))
 }
 
 /// A menu's row: an icon, what it does, and in small under it what that means.

@@ -4,6 +4,7 @@
 //! A click on a result opens its chat.
 
 use crate::i18n::{t, tf};
+use crate::ui::Keyed as _;
 use crate::{avatar, color, Room, Shell};
 use backseat_core::chats::{self, Found};
 use chat::{Search, HAS_CODE, HAS_FILE, HAS_IMAGE, HAS_LINK};
@@ -201,6 +202,7 @@ impl Shell {
             }
             div()
                 .id(("found", i))
+                .keyed()
                 .mx_2()
                 .p_2()
                 .rounded_md()

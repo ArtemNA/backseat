@@ -2,6 +2,7 @@
 //! shown to the others ("Shared ▾": a menu of rooms) and a button that streams it at once.
 
 use crate::i18n::t;
+use crate::ui::Keyed as _;
 use crate::{color, icon_button, row, set_game_shared, settings, Shell};
 use backseat_core as core;
 use gpui_kit::component::checkbox::Checkbox;
@@ -44,6 +45,7 @@ impl Shell {
                                     .child(
                                         div()
                                             .id("game-mark")
+                                            .keyed_around()
                                             .px_1p5()
                                             .rounded_sm()
                                             .cursor_pointer()
@@ -60,6 +62,7 @@ impl Shell {
                         .when(g.shown && g.status, |d| d.child(
                             div()
                                 .id("game-share")
+                                .keyed()
                                 .flex()
                                 .items_center()
                                 .gap_1()
@@ -69,8 +72,8 @@ impl Shell {
                                 .hover(|s| s.text_color(rgb(color::bright())))
                                 .child(t(if g.shared { "game.shared" } else { "game.not_shared" }))
                                 .child(Icon::default().path("icons/chevron-down.svg").xsmall())
-                                .on_mouse_down(MouseButton::Left, cx.listener(|s, e: &MouseDownEvent, _, cx| {
-                                    s.game_menu = Some(e.position);
+                                .on_click(cx.listener(|s, e: &ClickEvent, _, cx| {
+                                    s.game_menu = Some(e.position());
                                     cx.notify();
                                 })),
                         )),

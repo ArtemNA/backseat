@@ -2,6 +2,7 @@
 //! where two people swap two texts (or short codes for them) through any messenger.
 
 use crate::i18n::{t, tf, tu};
+use crate::ui::Keyed as _;
 use crate::{color, settings, set_setting, Room, Shell};
 use backseat_core as core;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -584,6 +585,7 @@ impl Shell {
         let way = |id: &'static str, icon: &'static str, title: &str, about: &str, main: bool| {
             div()
                 .id(id)
+                .keyed()
                 .px_4()
                 .py(px(14.))
                 .flex()
@@ -620,6 +622,7 @@ impl Shell {
                     div().flex().justify_center().child(
                         div()
                             .id("m-direct")
+                            .keyed()
                             .flex()
                             .items_center()
                             .gap_2()

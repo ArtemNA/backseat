@@ -6,6 +6,7 @@
 //! is typed into the chat.
 
 use crate::i18n::t;
+use crate::ui::Keyed as _;
 use crate::{color, Shell};
 use backseat_core::{self as core, PeerView};
 use gpui_kit::base::ElementExt as _;
@@ -144,6 +145,7 @@ impl Shell {
             let id = p.id;
             div()
                 .id(SharedString::from(format!("theater-to-{id}")))
+                .keyed()
                 .px_2()
                 .py_1()
                 .rounded_md()
@@ -196,6 +198,7 @@ impl Shell {
                 .child(
                     div()
                         .id("theater-history")
+                        .keyed()
                         .flex_none()
                         .mr_4()
                         .mb_4()

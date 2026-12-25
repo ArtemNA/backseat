@@ -7,7 +7,7 @@ use crate::i18n::{t, tf};
 use crate::seek::Seek;
 use crate::{color, Shell};
 use backseat_core as core;
-use gpui_kit::base::ElementExt as _;
+use gpui_kit::base::{ElementExt as _, FocusTrapElement as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -84,11 +84,14 @@ impl Shell {
             // Its bar and buttons may have had the keyboard: back to who had it before.
             if let Some(f) = self.player_from.take() {
                 f.focus(window, cx);
+            } else if self.player_focus.contains_focused(window, cx) {
+                window.blur(cx);
             }
             return None;
         };
         if self.player_seek.is_none() && self.player_from.is_none() {
             self.player_from = window.focused(cx);
+            self.player_focus.focus(window, cx);
         }
         let (pos, dur) = (v.pos_ms, v.dur_ms);
         let seek = self.player_seek.get_or_insert_with(|| Seek::new(cx, |ms| core::player::control("seek", ms as f64)));
@@ -143,7 +146,6 @@ impl Shell {
         };
         Some(
             div()
-                .id("player")
                 .absolute()
                 .inset_0()
                 .occlude()
@@ -169,6 +171,7 @@ impl Shell {
                         .when_some(status, |d, s| d.child(div().w(px(w)).text_xs().text_color(rgb(color::muted())).child(s)))
                         .child(controls),
                 )
+                .focus_trap("player", &self.player_focus)
                 .into_any_element(),
         )
     }

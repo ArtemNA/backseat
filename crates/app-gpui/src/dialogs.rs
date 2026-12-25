@@ -4,6 +4,7 @@
 
 use crate::room::PRESETS;
 use crate::i18n::{num, t, tf, tu, LANGS};
+use crate::ui::Keyed as _;
 use crate::{color, set_setting, settings, state_value, ui, Shell};
 use backseat_core::{self as core, GoLive, Sources};
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
@@ -775,6 +776,7 @@ impl Shell {
             let (image, icon) = thumbs.get(&(screen, id)).cloned().unwrap_or((None, None));
             div()
                 .id(SharedString::from(format!("src-{id}")))
+                .keyed_around()
                 .w(px(196.))
                 .p_2()
                 .flex()
@@ -849,6 +851,7 @@ impl Shell {
                     let (image, _) = thumbs.get(&(screen, id)).cloned().unwrap_or((None, None));
                     div()
                         .id(SharedString::from(format!("mon-{id}")))
+                        .keyed_around()
                         .absolute()
                         .left(px((rx - x0) as f32 * scale + gap))
                         .top(px((ry - y0) as f32 * scale + gap))
@@ -965,6 +968,7 @@ impl Shell {
         let more = g.more;
         let summary = div()
             .id("golive-quality")
+            .keyed()
             .pl_4()
             .pr_3()
             .py(px(10.))
@@ -1813,6 +1817,7 @@ impl Shell {
                     // The theme itself in small: its background, its accent.
                     div()
                         .id(SharedString::from(format!("theme-{id}")))
+                        .keyed()
                         .w(px(84.))
                         .flex()
                         .flex_col()
@@ -1911,6 +1916,7 @@ impl Shell {
                             .child(
                                 div()
                                     .id(("ex-del", i))
+                                    .keyed()
                                     .cursor_pointer()
                                     .px_1()
                                     .text_color(rgb(color::muted()))
@@ -2147,6 +2153,7 @@ impl Shell {
                             .child(
                                 div()
                                     .id("set-close")
+                                    .keyed()
                                     .size_8()
                                     .flex()
                                     .items_center()

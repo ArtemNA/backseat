@@ -2,6 +2,7 @@
 //! member's volume (right click on them in the voice list), kept by name in the settings.
 
 use crate::i18n::{t, tf};
+use crate::ui::Keyed as _;
 use crate::{color, set_setting, settings, ui, Shell};
 use backseat_core as core;
 use gpui_kit::component::button::ButtonVariants as _;
@@ -362,6 +363,7 @@ impl Shell {
                         d.child(
                             div()
                                 .id("voice-volume-reset")
+                                .keyed()
                                 .cursor_pointer()
                                 .text_xs()
                                 .text_color(rgb(color::link()))

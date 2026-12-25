@@ -3,6 +3,7 @@
 //! and the room server's round trip. Read in the tick (`Shell::refresh_link`), not in a draw.
 
 use crate::i18n::{t, tf};
+use crate::ui::Keyed as _;
 use crate::{color, Shell};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -34,15 +35,15 @@ impl Shell {
         let good = self.my_link.good(&self.snap.watches);
         div()
             .id("my-link")
+            .keyed()
             .truncate()
             .text_xs()
             .cursor_pointer()
             .text_color(rgb(if good { color::green() } else { 0xf0b232 }))
             .hover(|d| d.underline())
             .child(format!("● {}", t(if good { "link.good" } else { "link.delays" })))
-            .on_mouse_down(MouseButton::Left, cx.listener(|s, e: &MouseDownEvent, _, cx| {
-                cx.stop_propagation();
-                s.link_menu = if s.link_menu.is_some() { None } else { Some(e.position) };
+            .on_click(cx.listener(|s, e: &ClickEvent, _, cx| {
+                s.link_menu = if s.link_menu.is_some() { None } else { Some(e.position()) };
                 s.link_at = None;
                 s.refresh_link();
                 cx.notify();
