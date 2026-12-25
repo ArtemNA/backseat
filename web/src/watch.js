@@ -67,6 +67,8 @@ const MOST = '2160p120 50000';
  */
 export class Watch extends EventTarget {
   #room; #links; #quality; #asked; #timer; #stop = new AbortController(); #last = null; #dark = 0; #quiet = 0; #patience = ANEW_LOOKS;
+  /** The streamer is a page, not an app: it says what is of ours. */
+  #page = false;
 
   /** What a page that streams says of ours: 'live', 'paused', 'many' (it has as many viewers as it can), 'relay' (not over the server's relay); null: nothing, as an app. */
   told = null;
@@ -90,12 +92,15 @@ export class Watch extends EventTarget {
       if (!e.detail.resumed) return;
       this.told = null;
       this.#subscribe();
+      // To its quality, said once more, a page answers with that anew.
+      if (this.#page) this.#say();
     }, { signal });
     // Moved from the relay: the stream moves by itself.
     links.addEventListener('open', e => { if (e.detail.peer === streamer && !e.detail.moved) this.#ask(); }, { signal });
     links.addEventListener('path', e => { if (e.detail.peer === streamer && links.up(streamer)) this.fit(); }, { signal });
     room.addEventListener('signal', ({ detail: { from, kind, payload } }) => {
       if (from !== streamer || kind !== 's/state') return;
+      this.#page = true;
       this.told = payload;
       this.dispatchEvent(new Event('look'));
     }, { signal });
@@ -109,10 +114,12 @@ export class Watch extends EventTarget {
     if (quality === this.#asked) return;
     // An app has no word for the streamer's own: asked for anew. A page would give our place to who
     // waits for one, and takes the most there is as that.
-    if (!quality && this.told === null) return this.#ask();
+    if (!quality && !this.#page) return this.#ask();
     this.#asked = quality;
-    this.#room.signal(this.streamer, 'v/quality', quality ?? MOST);
+    this.#say();
   }
+
+  #say() { this.#room.signal(this.streamer, 'v/quality', this.#asked ?? MOST); }
 
   stop() {
     if (this.#stop.signal.aborted) return;

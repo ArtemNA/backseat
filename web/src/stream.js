@@ -155,6 +155,8 @@ export class Stream extends EventTarget {
     else if (kind === 'quality') {
       if (!parseQuality(payload, this.#most)) return;
       viewer.asked = payload;
+      // Asked by one who was away too, who may have missed what was said.
+      viewer.said = null;
       this.relet();
     } else if (kind === 'catchup' && Number(payload) > 0) {
       clearTimeout(viewer.held);

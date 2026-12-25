@@ -60,14 +60,16 @@ test('each viewer gets what they asked for, and another when they ask again', t 
 });
 
 test('three on direct links; the next one waits for a place and is told so', t => {
-  const { stream, ask, gets, states, told, emit } = setup(t);
+  const { stream, ask, gets, states, told, says, emit } = setup(t);
   stream.start({ video: 'camera' }, MOST);
   for (const id of [2, 3, 4, 5]) ask(id);
   assert.deepEqual(states(), { 2: 'live', 3: 'live', 4: 'live', 5: 'many' });
   assert.equal(gets.has(5), false);
   assert.deepEqual(told(5), ['many']);
+  says(5, 'v/quality', '720p30 2000');
+  assert.deepEqual([states()[5], told(5)], ['many', ['many', 'many']], 'who asks may have missed it');
   emit('left', 3);
-  assert.deepEqual([gets.has(5), told(5)], [true, ['many', 'live']]);
+  assert.deepEqual([gets.has(5), told(5)], [true, ['many', 'many', 'live']]);
 });
 
 test('who watches keeps their place when another one\u2019s link breaks', t => {
