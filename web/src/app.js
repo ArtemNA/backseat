@@ -6,7 +6,7 @@
 import { desktop, face as namedFace, startsGroup } from './desktop.js';
 import { face as keyFace, h, icon, iconButton, initials, linked, part } from './dom.js';
 import { byOwner, maybeHere, persons } from './backseat.js';
-import { awaySince, Still } from './idle.js';
+import { atHand, awaySince, Still } from './idle.js';
 import { isIos } from './install.js';
 import { inviteLink, newCode, readInvite, takeInvite } from './invite.js';
 import { BUILD, VERSION } from './build.js';
@@ -1436,7 +1436,21 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   // Whether this person is here, for the others.
   let touchedAt = Date.now(), hiddenAt = document.hidden ? Date.now() : null;
   const tellAway = () => app.setAway(settings.showAway ? awaySince({ hiddenAt, touchedAt, speaking: app.speaking !== null, watching: app.watching !== null, now: Date.now() }) : null);
-  for (const type of ['pointerdown', 'keydown', 'wheel']) document.addEventListener(type, () => { touchedAt = Date.now(); tellAway(); }, { passive: true, capture: true });
+  const tellHere = () => app.setHere(atHand({ computer, hiddenAt, focused: document.hasFocus(), touchedAt, watching: app.watching !== null, now: Date.now() }));
+  const touched = () => { touchedAt = Date.now(); tellAway(); tellHere(); };
+  for (const type of ['pointerdown', 'keydown', 'wheel']) document.addEventListener(type, touched, { passive: true, capture: true });
+  if (computer) {
+    // A browser also says that the mouse moved when the page moved under it.
+    let mouse = '';
+    document.addEventListener('pointermove', e => {
+      const now = `${e.screenX} ${e.screenY}`;
+      if (mouse !== now) touched();
+      mouse = now;
+    }, { passive: true, capture: true });
+    addEventListener('focus', touched);
+    addEventListener('blur', tellHere);
+  }
+  tellHere();
   // A stream over the server's relay uses its traffic: not for nobody.
   const still = new Still();
   let question = null;
@@ -1453,13 +1467,12 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       question = ask(text.stoppedFor[said], () => watch(place, streamer), text.no);
     }
   };
-  setInterval(lookStill, STILL_MS);
+  setInterval(() => { lookStill(); tellHere(); }, STILL_MS);
   document.addEventListener('visibilitychange', () => {
     // First with how it was: a phone may have stopped the page, and its clock, meanwhile.
     lookStill();
     hiddenAt = document.hidden ? Date.now() : null;
-    touchedAt = Date.now();
-    tellAway();
+    touched();
   });
   setInterval(() => { tellAway(); if (!document.hidden) update(); }, AWAY_MS);
 

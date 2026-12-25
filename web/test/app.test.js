@@ -170,19 +170,18 @@ test('a stream closed while the server was away does not come on', () => {
   assert.deepEqual(sent, [{ type: 'unsubscribe', streamer: 1 }]);
 });
 
-test('what is read or taken back here is told in every room', t => {
-  globalThis.document = { hidden: false };
-  t.after(() => { delete globalThis.document; });
+test('what is read or taken back here is told in every room', () => {
   const [dm, gone] = [`dm:${'a'.repeat(64)}:${ME}`, 'room:GONE'], store = { [dm]: ['1', '2'], 'room:B': ['3'], [gone]: ['4'] };
-  const chat = room => ({ room, told: [], unread: () => Object.fromEntries(Object.entries(store).map(([c, ids]) => [c, ids.length])), tellRead(ids) { this.told.push(ids); },
+  const chat = room => ({ room, told: [], unread: () => Object.fromEntries(Object.entries(store).map(([c, ids]) => [c, ids.length])), tellRead(ids) { this.told.push(ids); }, setHere(here) { this.here = here; },
     readChat(conv) { const ids = store[conv] ?? []; delete store[conv]; return ids; }, cancel: id => id === '9' });
   const [one, two] = ['room:A', 'room:B'].map(conv => Object.assign(place({}), { conv, chat: chat(conv) })), a = app(one, two);
   a.unread = { [dm]: 2 };
-  document.hidden = true;
+  a.setHere(false);
   a.view(dm);
   assert.deepEqual([store[dm], one.chat.told], [['1', '2'], []], 'nobody sees it');
-  document.hidden = false;
-  a.view(dm);
+  assert.deepEqual([one.chat.here, two.chat.here], [false, false], 'their phone is told');
+  a.setHere(true);
+  assert.deepEqual([one.chat.here, two.chat.here], [true, true]);
   assert.deepEqual([one.chat.told, two.chat.told], [[['1', '2']], [['1', '2']]]);
   assert.deepEqual(a.unread, { 'room:B': 1 }, 'a room that cannot be opened here has no count');
   assert.deepEqual([a.cancel('9'), a.cancel('8')], [true, false]);
@@ -203,10 +202,31 @@ test('no one is listed twice while the links are still being made', () => {
   for (const other of [{ name: 'Cat' }, { key: CAT }, { between: true }, { old: true }]) assert.equal(here({ ...bob, ...other }), false);
 });
 
+test('a message is read once the person is back, also in a chat left open', t => {
+  const real = globalThis.WebSocket, unread = [];
+  globalThis.WebSocket = class { send() {} close() {} };
+  const chat = { room: () => 'room:R', setLimits() {}, setPusher() {}, setHere(here) { this.here = here; }, setBusy() {}, tick() {}, free() {}, personName: name => name, tellRead() {}, unread: () => JSON.stringify(unread.length ? { 'room:R': unread.length } : {}), readChat: () => unread.splice(0) };
+  let say;
+  const engine = { Chat: function (...all) { say = m => all[5](JSON.stringify(m)); return chat; } };
+  const a = new Backseat({ engine, profile: { public: ME }, saved: [], push: null, without: [], names: {} });
+  t.after(async () => { await a.stop().catch(() => {}); globalThis.WebSocket = real; });
+  a.setHere(false);
+  a.add({ server: 'wss://s/ws', room: 'R', name: 'Me' });
+  assert.equal(chat.here, false, 'a room opened meanwhile knows it too');
+  a.view('room:R');
+  const come = id => { unread.push(id); say({ type: 'message', live: true, message: { id, conv: 'room:R', author: 'a'.repeat(64), name: 'Ann', text: 'hi', ts: 1 } }); };
+  come('1');
+  assert.deepEqual([unread, a.unread], [['1'], { 'room:R': 1 }]);
+  a.setHere(true);
+  assert.deepEqual([chat.here, unread, a.unread], [true, [], {}]);
+  come('2');
+  assert.deepEqual(unread, [], 'read as it comes');
+});
+
 test('the places this phone had before it was closed are its own', t => {
   const [real, sockets] = [globalThis.WebSocket, []];
   globalThis.WebSocket = class { static OPEN = 1; readyState = 1; sent = []; constructor() { sockets.push(this); } send(text) { this.sent.push(JSON.parse(text)); } close() {} };
-  const chat = { room: () => 'room:R', setLimits() {}, setPusher() {}, setHere() {}, setBusy() {}, tick() {}, free() {}, signMember: () => 'mine', signedMember: () => undefined };
+  const chat = { room: () => 'room:R', setLimits() {}, setPusher() {}, setHere(here) { this.here = here; }, setBusy() {}, tick() {}, free() {}, signMember: () => 'mine', signedMember: () => undefined };
   const engine = { Chat: function () { return chat; }, sameName: (a, b) => a === b };
   const a = new Backseat({ engine, profile: { public: ME }, saved: [{ server: 'wss://s/ws', room: 'R', name: 'Me' }], push: null, without: [], names: {}, unread: {}, ids: { 'wss://s/ws|R': [3, 4, 5, 9] } });
   t.after(async () => { await a.stop().catch(() => {}); globalThis.WebSocket = real; });
