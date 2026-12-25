@@ -1497,7 +1497,7 @@ impl Render for Shell {
         self.sync_tiles(window, cx);
         self.theater_chat_to_room(window, cx);
         self.sync_chat(cx);
-        self.chat_images();
+        self.chat_images(cx);
         self.sync_dialog_window(cx);
         // In its own window (`dialog_window`) unless it is one drawn here.
         let dialog = if self.dialog_inline() { self.render_dialog(cx) } else { None };

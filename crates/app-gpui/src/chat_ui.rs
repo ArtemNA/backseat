@@ -29,6 +29,8 @@ fn grown() -> Option<f32> {
     (grow_start().elapsed() >= Duration::from_millis(ms)).then_some(px)
 }
 
+const CODE_FONT: &str = "Consolas";
+
 /// Messages shown (the newest).
 const SHOWN: usize = 300;
 
@@ -79,6 +81,9 @@ pub struct ChatPanel {
     /// Preview pictures by message id and index, with their width to height (their place is
     /// kept before they are decoded: a row off the screen is not measured again when they are).
     images: HashMap<(String, usize), (Arc<Image>, f32)>,
+    /// Those of messages no longer shown, let go at the next draw (`chat_images`): GPUI keeps a
+    /// decoded picture until told otherwise.
+    images_gone: Vec<Arc<Image>>,
     /// What was copied last, and when (the button says "Copied" a moment).
     copied: Option<(String, Instant)>,
     pub sending: bool,
@@ -122,6 +127,8 @@ pub struct ChatPanel {
     /// Files waiting to go with the next message (pasted, dropped, picked): shown over the
     /// box, sent with Enter (as Discord), each can be taken off.
     pub pending: Vec<std::path::PathBuf>,
+    /// Their sizes, read once each (it was at every draw).
+    pending_sizes: std::cell::RefCell<HashMap<std::path::PathBuf, u64>>,
     /// A picture shown big over the window (a click on it in the chat; a click or Esc closes).
     pub lightbox: Option<std::path::PathBuf>,
     /// The pictures shown in the open chat, with that chat's key: a new chat gets a new cache
@@ -147,7 +154,7 @@ impl ChatPanel {
             }
         });
         let open = settings().get("chat.open").and_then(|v| v.as_bool()).unwrap_or(true);
-        ChatPanel { open, room: String::new(), conv: None, input, rows: crate::rows::Rows::new(), code_scroll: Default::default(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), copied: None, sending: false, error: None, stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), foreign: HashSet::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, reading: false, asked_seen: 0, need_full: true, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], lightbox: None, img_cache: None, dims: Default::default(), dims_wait: Default::default(), parsed: Default::default(), _sub }
+        ChatPanel { open, room: String::new(), conv: None, input, rows: crate::rows::Rows::new(), code_scroll: Default::default(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), images_gone: vec![], copied: None, sending: false, error: None, stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), foreign: HashSet::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, reading: false, asked_seen: 0, need_full: true, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], pending_sizes: Default::default(), lightbox: None, img_cache: None, dims: Default::default(), dims_wait: Default::default(), parsed: Default::default(), _sub }
     }
 
     /// The chat on screen.
@@ -311,7 +318,7 @@ impl Shell {
                 p.conv = None;
             }
             p.stick = true;
-            p.images.clear();
+            p.images_gone.extend(p.images.drain().map(|(_, i)| i.0));
             p.need_full = true;
         }
         let visible = self.snap.connected || p.home;
@@ -421,6 +428,7 @@ impl Shell {
         p.files = r.files;
         p.foreign = r.foreign;
         p.parsed.borrow_mut().retain(|id, _| msgs.iter().any(|m| &m.id == id));
+        p.images_gone.extend(p.images.extract_if(|(id, _), _| !msgs.iter().any(|m| &m.id == id)).map(|(_, i)| i.0));
         p.code_scroll.borrow_mut().retain(|(id, _), _| msgs.iter().any(|m| &m.id == id));
         let old = std::mem::replace(&mut p.msgs, msgs);
         let ids = |l: &'_ [MsgView]| l.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
@@ -1003,6 +1011,7 @@ impl Shell {
             ))
         });
         let p = &self.chat;
+        p.pending_sizes.borrow_mut().retain(|f, _| p.pending.contains(f));
         div()
             .flex_none()
             .flex()
@@ -1013,7 +1022,7 @@ impl Shell {
             .when(!p.pending.is_empty(), |d| {
                 d.child(div().mx_4().mb_1().flex().flex_wrap().gap_2().children(p.pending.iter().enumerate().map(|(i, path)| {
                     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                    let size = *p.pending_sizes.borrow_mut().entry(path.clone()).or_insert_with(|| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0));
                     let image = matches!(path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(), Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"));
                     div()
                         .id(("pending", i))
@@ -1183,6 +1192,8 @@ impl Shell {
         let mut hl: Vec<(std::ops::Range<usize>, HighlightStyle)> = vec![];
         let mut clicks: Vec<(std::ops::Range<usize>, Option<String>, usize)> = vec![];
         let mut hidden: Vec<std::ops::Range<usize>> = vec![];
+        // `code` in the font of the code blocks.
+        let mut fonts: Vec<(std::ops::Range<usize>, SharedString)> = vec![];
         for (si, s) in spans.iter().enumerate() {
             let start = text.len();
             text.push_str(&s.text);
@@ -1202,6 +1213,12 @@ impl Shell {
             if st.code {
                 h.background_color = Some(hsla(color::code()));
                 h.color = Some(hsla(0xe3e5e8));
+                // Neighbours in one range: an override takes only the runs that lie wholly in it.
+                match fonts.last_mut() {
+                    Some((l, _)) if l.end == r.start => l.end = r.end,
+                    _ if r.is_empty() => {}
+                    _ => fonts.push((r.clone(), CODE_FONT.into())),
+                }
             }
             if s.link.is_some() {
                 h.color = Some(hsla(color::link()));
@@ -1228,7 +1245,7 @@ impl Shell {
         // Selectable (copied with Ctrl+C), links and spoilers still clicked (`seltext`).
         // STREAMER_DEBUG_TEXT_UNSELECTABLE: InteractiveText, as before (the spoiled variant).
         if std::env::var_os("STREAMER_DEBUG_TEXT_UNSELECTABLE").is_some() {
-            let styled = StyledText::new(text).with_highlights(hl);
+            let styled = StyledText::new(text).with_highlights(hl).with_font_family_overrides(fonts);
             return div().min_w_0().text_color(rgb(color::text())).child(InteractiveText::new(SharedString::from(format!("t-{id}-{bi}")), styled).on_click(ranges, move |i, _, cx| {
                 let (_, link, key) = clicks[i].clone();
                 match link {
@@ -1242,7 +1259,7 @@ impl Shell {
                 }
             })).into_any_element();
         }
-        div().min_w_0().text_color(rgb(color::text())).child(crate::seltext::ChatText::new(SharedString::from(format!("t-{id}-{bi}")), text, hl, tint(color::accent(), 0.35)).order(order).links(links).hidden(hidden, t("chat.spoiler_copied")).on_click(ranges, move |i, _, cx| {
+        div().min_w_0().text_color(rgb(color::text())).child(crate::seltext::ChatText::new(SharedString::from(format!("t-{id}-{bi}")), text, hl, tint(color::accent(), 0.35)).fonts(fonts).order(order).links(links).hidden(hidden, t("chat.spoiler_copied")).on_click(ranges, move |i, _, cx| {
             let (_, link, key) = clicks[i].clone();
             match link {
                 Some(u) => open_link(&u, cx),
@@ -1299,7 +1316,7 @@ impl Shell {
                             .on_click(cx.listener(move |s, _, _, cx| s.copy(key.clone(), code_s.clone(), cx))),
                     ),
             )
-            .child(div().id(SharedString::from(format!("code-{id}-{bi}"))).overflow_x_scroll().track_scroll(&sideways).px_3().pb_2().pt_0p5().font_family("Consolas").text_size(px(13.)).text_color(rgb(0xdbdee1)).children(lines.into_iter().enumerate().map(|(li, l)| {
+            .child(div().id(SharedString::from(format!("code-{id}-{bi}"))).overflow_x_scroll().track_scroll(&sideways).px_3().pb_2().pt_0p5().font_family(CODE_FONT).text_size(px(13.)).text_color(rgb(0xdbdee1)).children(lines.into_iter().enumerate().map(|(li, l)| {
                 // Each line selectable (a part of the code copied with Ctrl+C), as the text.
                 // STREAMER_DEBUG_CODE_UNSELECTABLE: plain lines, as before (the spoiled variant).
                 if std::env::var_os("STREAMER_DEBUG_CODE_UNSELECTABLE").is_some() {
@@ -1620,8 +1637,11 @@ impl Shell {
     }
 
     /// Decodes new preview pictures once (base64 to an image), for the messages on screen.
-    pub fn chat_images(&mut self) {
+    pub fn chat_images(&mut self, cx: &mut App) {
         use base64::Engine as _;
+        for i in self.chat.images_gone.drain(..) {
+            i.remove_asset(cx);
+        }
         for m in &self.chat.msgs {
             for (ei, e) in m.embeds.iter().enumerate() {
                 let k = (m.id.clone(), ei);

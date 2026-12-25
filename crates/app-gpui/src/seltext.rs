@@ -164,6 +164,12 @@ impl ChatText {
         self
     }
 
+    /// Another font for parts of it (in order, apart from each other).
+    pub fn fonts(mut self, fonts: Vec<(Range<usize>, SharedString)>) -> Self {
+        self.styled = self.styled.with_font_family_overrides(fonts);
+        self
+    }
+
     /// The link of each range given to `on_click` (None: not a link).
     pub fn links(mut self, links: Vec<Option<String>>) -> Self {
         self.links = links;
