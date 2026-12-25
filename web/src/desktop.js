@@ -308,7 +308,7 @@ export function desktop(root, app, ui) {
     const titles = { voice: text.voiceAndWatching, notifications: text.notifications, pictures: text.pictures, profile: text.profile, look: text.look };
     const pages = part('nav', { 'aria-label': text.settings }, () => ({ page, some: Object.entries(ui.settingGroups()).filter(([, g]) => g).map(([name]) => name) }), now => [h('h1', {}, text.settings), h('div', { class: 'caption' }, 'Backseat'),
       ...now.some.map(name => h('button', { type: 'button', 'aria-current': name === now.page && 'page', onclick: () => { page = name; settingsBox.update(); } }, icon(PAGES[name], 16), titles[name])),
-      h('span', { class: 'space' }), h('p', { class: 'sub' }, ui.build)]);
+      h('span', { class: 'space' }), ...ui.about()]);
     const inside = part('div', { class: 'page' }, what, () => ui.settingGroups()[page] ?? null);
     const title = part('h2', {}, () => titles[page], said => said);
     const box = settingsBox = h('dialog', { class: 'settings', 'aria-label': text.settings, onclose: () => { box.remove(); settingsBox = null; }, onclick: e => { if (e.target === box) box.close(); } }, pages, h('div', { class: 'pane' }, h('header', {}, title, iconButton('close', text.close, () => box.close())), inside));

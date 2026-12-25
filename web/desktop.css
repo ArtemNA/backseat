@@ -234,7 +234,9 @@
 .pc .settings nav { width: 210px; flex: none; display: flex; flex-direction: column; gap: 2px; padding: 20px 10px 12px; background: var(--side); }
 .pc .settings nav h1 { padding: 0 10px 12px; font-size: 18px; font-weight: 700; color: var(--bright); }
 .pc .settings nav .caption { padding: 4px 10px; }
-.pc .settings nav .sub { padding: 0 10px; }
+#app.pc .settings nav .quiet { padding: 0 10px; font-size: 12px; }
+#app.pc .settings nav .legal { gap: 0 12px; }
+#app.pc .settings nav .legal :is(a, button) { min-height: 28px; padding: 0; }
 #app.pc .settings nav button { min-height: 36px; padding: 4px 10px; display: flex; align-items: center; gap: 10px; border-radius: 6px; line-height: 18px; }
 #app.pc .settings nav button:hover { background: var(--hover); }
 #app.pc .settings nav [aria-current] { background: var(--select); color: var(--bright); }

@@ -26,6 +26,8 @@ const ATOM: &str = "https://github.com/ArtemNA/backseat/releases.atom";
 const DOWNLOAD: &str = "https://github.com/ArtemNA/backseat/releases/download";
 /// Every release with its notes ("what's new"), for the settings' link.
 pub const RELEASES_PAGE: &str = "https://github.com/ArtemNA/backseat/releases";
+/// The source code, for the settings' link: the license wants it to be easy to find.
+pub const SOURCE_PAGE: &str = "https://github.com/ArtemNA/backseat";
 /// The mirror: MIRROR/latest.json names the version, its files are at MIRROR/v<version>/<file>.
 const MIRROR: &str = "https://downloads.sourceforge.net/project/backseat";
 /// A release's files on the mirror, for people.

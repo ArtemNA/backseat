@@ -88,6 +88,9 @@ async fn main() {
         eprintln!("server: relay on, but STREAMER_TURN_ROOMS names no room: none may use it");
     }
     let server = server::Server::with_relay(server::Config::default(), temp, owner_only, relay);
+    if let Some(Err(e)) = std::env::var("STREAMER_SOURCE_URL").ok().filter(|u| !u.is_empty()).map(|u| server.set_source(u.trim())) {
+        eprintln!("server: STREAMER_SOURCE_URL: {e}; the pages link to Backseat's own code");
+    }
     let listener = match tokio::net::TcpListener::bind(&listen).await {
         Ok(l) => l,
         Err(e) => {
