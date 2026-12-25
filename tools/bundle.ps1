@@ -70,8 +70,9 @@ if (-not $NoBuild) {
   $env:PKG_CONFIG_PATH = "$Gst\lib\pkgconfig"
   # Compiled into the app (option_env!); empty means the user types the server.
   $env:STREAMER_SERVER_URL = $Server
-  # The app with the native UI (crates/app-gpui; its exe is app.exe).
-  cargo build --release -p app-gpui
+  # The app with the native UI (crates/app-gpui; its exe is app.exe), with exactly the library
+  # versions of Cargo.lock: the ones that were checked.
+  cargo build --release --locked -p app-gpui
   Remove-Item Env:STREAMER_SERVER_URL -ErrorAction SilentlyContinue
   if ($LASTEXITCODE) { throw 'build failed' }
 }
