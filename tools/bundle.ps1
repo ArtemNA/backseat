@@ -50,10 +50,13 @@ $plugins = @(
 )
 # License folders under share\licenses for the libraries that end up in the folder.
 $licenses = @(
-  'gstreamer-1.0', 'gst-plugins-base-1.0', 'gst-plugins-good-1.0', 'gst-plugins-bad-1.0', 'glib', 'libffi',
+  'gstreamer-1.0', 'gst-plugins-base-1.0', 'gst-plugins-bad-1.0', 'glib', 'libffi',
   'proxy-libintl', 'pcre2', 'zlib', 'orc', 'opus', 'libnice', 'libsrtp', 'openssl', 'dav1d', 'gst-plugins-rs', 'webrtc-audio-processing',
   'flac', 'libogg', 'libvorbis', 'libvpx', 'mpg123', 'bzip2'
 )
+# Now, not after the build.
+$none = $licenses | Where-Object { -not (Test-Path "$Gst\share\licenses\$_") }
+if ($none) { throw "GStreamer has no license folder for: $($none -join ', '). It has: $((Get-ChildItem "$Gst\share\licenses").Name -join ', ')" }
 $vcRuntime = '^(vcruntime140(_1)?|msvcp140(_\d)?|concrt140)\.dll$'
 
 $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath

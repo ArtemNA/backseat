@@ -10,7 +10,8 @@ Their license texts are in the `licenses` folder of the installation.
 
 The GStreamer libraries and plugins are licensed under the GNU Lesser General Public
 License, version 2.1 or later (the texts in `licenses/gstreamer-1.0`,
-`licenses/gst-plugins-base-1.0`, `licenses/gst-plugins-good-1.0`, `licenses/gst-plugins-bad-1.0`).
+`licenses/gst-plugins-base-1.0`, `licenses/gst-plugins-bad-1.0`; the plugins from
+gst-plugins-good, for which GStreamer's build has no folder, are under the same license).
 Two of the plugins, `gstdtls.dll` and `gstsctp.dll`, are under a BSD license. GLib,
 GObject, GIO, GModule and proxy-libintl are under the LGPL as well, libnice under LGPL 2.1 or
 MPL 1.1.
