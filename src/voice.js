@@ -1,18 +1,21 @@
 // Who is in voice in a room, and this person's place in it (crates/media/src/session.rs,
 // `on_voice`). The sound itself goes over the links (links.js).
 
+import { Times } from './times.js';
+
 const JOIN = 'join';
 
 /** `change`: someone came, left, or turned a microphone or the sound off or on. */
 export class Voice extends EventTarget {
-  #room; #links; #mic = null; #with = new Set(); #told = new Set(); #lets; #state = '0 0'; #left = false;
+  #room; #links; #mic = null; #with = new Set(); #told = new Set(); #lets; #state = '0 0'; #left = false; #times;
 
   /** The others in voice: id to {mic, sound}, false when it is off. */
   members = new Map();
 
   /** `lets(peer)`: whether a member is let in (`RoomChat`): the others hear nothing of us, nor we of them. */
-  constructor(room, links, lets = () => true) {
+  constructor(room, links, lets = () => true, times = new Times(room)) {
     super();
+    this.#times = times;
     this.#lets = lets;
     this.#room = room;
     this.#links = links;
@@ -41,8 +44,9 @@ export class Voice extends EventTarget {
   /** Someone is let in, or no more. */
   relet() { this.#links.setMic(this.#mic, this.heard); }
 
-  /** Joins with the microphone's track. */
-  join(mic) {
+  /** Joins with the microphone's track; `began` (ms): in voice since then, on another device of ours. */
+  join(mic, began = null) {
+    if (!this.on) this.#times.joined(began);
     this.#mic = mic;
     for (const peer of this.#room.peers.keys()) this.#hi(peer, JOIN);
     for (const peer of this.members.keys()) this.#connect(peer);
@@ -59,6 +63,7 @@ export class Voice extends EventTarget {
     if (!this.on) return;
     for (const peer of this.#room.peers.keys()) this.#say(peer, 'bye');
     this.#mic = null;
+    this.#times.left();
     this.#left = true;
     this.#with.clear();
     this.#told.clear();
@@ -77,11 +82,13 @@ export class Voice extends EventTarget {
   #hi(peer, payload) {
     this.#told.add(peer);
     this.#say(peer, 'hi', payload);
+    this.#times.tell(peer);
   }
 
   #take(peer, kind, payload) {
     if (kind === 'hi') {
       const known = this.members.has(peer);
+      this.#times.entered(peer, payload === JOIN);
       if (!known) this.members.set(peer, { mic: true, sound: true });
       // Someone who thinks we are in voice: a "bye" of ours was lost.
       if (!this.on) this.#say(peer, 'bye');
@@ -116,6 +123,7 @@ export class Voice extends EventTarget {
   }
 
   #gone(peer) {
+    this.#times.gone(peer);
     if (this.#with.delete(peer)) this.#links.setMic(this.#mic, this.heard);
     if (this.members.delete(peer)) this.#changed();
   }
