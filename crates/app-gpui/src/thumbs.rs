@@ -16,9 +16,10 @@ use std::time::Duration;
 
 /// The box a picture is shown in, in the chat (logical pixels).
 pub const BOX: (f32, f32) = (320., 240.);
-/// Pictures kept beyond the newest `KEEP_LAST` (more than fit on a screen).
+/// Pictures kept beyond the newest `KEEP_LAST` (as many as fit on a tall screen: one on it that
+/// was let go would be read again at every draw). A long GIF is 14 MB, so not more of them.
 const KEEP_BYTES: usize = 48 << 20;
-const KEEP_LAST: usize = 24;
+const KEEP_LAST: usize = 12;
 
 type Loaded = Result<Arc<RenderImage>, ImageCacheError>;
 
