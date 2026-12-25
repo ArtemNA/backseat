@@ -235,14 +235,10 @@ impl Shell {
                     .child(ui::cap(tf("tile.bitrate", &[("unit", &t("unit.mbit"))])).px_2().pt_1().pb_2())
                     .child(div().px_2().pb_1p5().flex().flex_wrap().gap_1p5().children((0..=PRESETS.len()).map(|i| {
                         let on = kbit == i;
-                        div()
-                            .id(SharedString::from(format!("quality-kbit-{i}")))
+                        ui::chip(SharedString::from(format!("quality-kbit-{i}")), on)
                             .h(px(28.))
                             .px_2p5()
-                            .flex()
-                            .items_center()
                             .rounded_md()
-                            .cursor_pointer()
                             .text_size(px(13.))
                             .bg(rgb(if on { color::accent() } else { color::hover() }))
                             .text_color(rgb(if on { color::on_accent() } else { color::text() }))

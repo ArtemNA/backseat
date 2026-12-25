@@ -100,7 +100,7 @@ impl Shell {
             .h(px(h))
             .bg(rgb(0x000000))
         });
-        let btn = |id: &'static str, icon: &'static str| div().id(id).flex_none().p_2().rounded_md().cursor_pointer().text_color(rgb(color::bright())).hover(|s| s.bg(rgb(color::hover()))).child(Icon::default().path(icon).small());
+        let btn = |id: &'static str, icon: &'static str| crate::ui::button(id).flex_none().p_2().rounded_md().cursor_pointer().text_color(rgb(color::bright())).hover(|s| s.bg(rgb(color::hover()))).child(Icon::default().path(icon).small());
         let bar = div()
             .id("player-bar")
             .flex_1()

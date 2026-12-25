@@ -580,7 +580,8 @@ impl Shell {
         // A test (or a direct connection ending) sets the way itself: its page then.
         let start = self.first_page();
         let server_row = core::built_in().is_none() && mode != Mode::Direct && !start;
-        let name = div().flex().flex_col().gap_2().child(label(tu("connect.name"))).child(sunk(Input::new(&j.name)));
+        let field_bg = crate::ui::field_bg(cx);
+        let name = div().flex().flex_col().gap_2().child(label(tu("connect.name"))).child(Input::new(&j.name).bg(field_bg));
         let way = |id: &'static str, icon: &'static str, title: &str, about: &str, main: bool| {
             div()
                 .id(id)
@@ -658,10 +659,10 @@ impl Shell {
                 .flex_col()
                 .gap(px(14.))
                 .child(hero(title, about))
-                .when(server_row, |d| d.child(label(tu("connect.server"))).child(sunk(Input::new(&j.server))))
+                .when(server_row, |d| d.child(label(tu("connect.server"))).child(Input::new(&j.server).bg(field_bg)))
                 .child(name)
-                .when(mode == Mode::Create, |d| d.child(label(tu("join.room_title"))).child(sunk(Input::new(&j.title))))
-                .when(mode == Mode::Code && !j.invited, |d| d.child(label(tu("join.code"))).child(sunk(Input::new(&j.code))))
+                .when(mode == Mode::Create, |d| d.child(label(tu("join.room_title"))).child(Input::new(&j.title).bg(field_bg)))
+                .when(mode == Mode::Code && !j.invited, |d| d.child(label(tu("join.code"))).child(Input::new(&j.code).bg(field_bg)))
                 .when(mode == Mode::Direct, |d| d.child(self.render_direct(cx)))
                 .children(error)
                 .children(submit)
@@ -690,7 +691,7 @@ impl Shell {
                             .items_center()
                             .gap_2()
                             .child(Icon::default().path("icons/languages.svg").small().text_color(rgb(color::muted())))
-                            .child(div().w(px(150.)).child(sunk(Select::new(&self.join.lang).small()).cursor_pointer()))
+                            .child(div().w(px(150.)).cursor_pointer().child(Select::new(&self.join.lang).small().bg(field_bg)))
                             .child(div().flex_1())
                             .child(Button::new("join-settings").cursor_pointer().ghost().small().icon(Icon::default().path("icons/settings.svg")).label(t("set.open")).on_click(cx.listener(|s, _, w, cx| s.open_settings(crate::dialogs::SetTab::General, w, cx)))),
                     ),
@@ -700,6 +701,7 @@ impl Shell {
     }
 
     fn render_direct(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let field_bg = crate::ui::field_bg(cx);
         let j = &self.join;
         let st = &j.step;
         let making = st.making;
@@ -737,7 +739,7 @@ impl Shell {
                 None => {}
             }
             let text = j.outgoing.read(cx).value().to_string();
-            col.child(sunk(Textarea::new(&j.outgoing).h(px(90.)).readonly(true))).child(div().flex().child(Button::new("copy-text").cursor_pointer().label(t(if j.copied == Some("text") { "direct.copied" } else { "direct.copy" })).on_click(cx.listener(move |s, _, _, cx| {
+            col.child(Textarea::new(&j.outgoing).h(px(90.)).readonly(true).bg(field_bg)).child(div().flex().child(Button::new("copy-text").cursor_pointer().label(t(if j.copied == Some("text") { "direct.copied" } else { "direct.copy" })).on_click(cx.listener(move |s, _, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                 s.join.copied = Some("text");
                 cx.notify();
@@ -750,7 +752,8 @@ impl Shell {
             .gap_3()
             .child(small(t("direct.about")))
             .child(
-                seg_bar()
+                crate::ui::seg_bar("role")
+                    .w_full()
                     .child(seg("r-invite", t("direct.role_invite"), role == Role::Invite).on_click(cx.listener(|s, _, w, cx| s.set_role(Role::Invite, w, cx))))
                     .child(seg("r-answer", t("direct.role_answer"), role == Role::Answer).on_click(cx.listener(|s, _, w, cx| s.set_role(Role::Answer, w, cx)))),
             );
@@ -763,7 +766,7 @@ impl Shell {
                 col = col
                     .child(outgoing(t("direct.send_invite"), &st.invite_code, cx))
                     .child(bold(t("direct.paste_answer")))
-                    .child(sunk(Textarea::new(&j.incoming).h(px(90.))))
+                    .child(Textarea::new(&j.incoming).h(px(90.)).bg(field_bg))
                     .child(
                         Button::new("connect").cursor_pointer()
                             .primary()
@@ -777,7 +780,7 @@ impl Shell {
                 col = col
                     .child(short)
                     .child(bold(t("direct.paste_invite")))
-                    .child(sunk(Textarea::new(&j.incoming).h(px(90.))))
+                    .child(Textarea::new(&j.incoming).h(px(90.)).bg(field_bg))
                     .child(Button::new("make-answer").cursor_pointer().primary().disabled(making).label(busy_label("direct.make_answer")).on_click(cx.listener(|s, _, w, cx| s.make_answer(w, cx))));
             }
             (Role::Answer, _, true) => {
@@ -809,36 +812,10 @@ impl Shell {
     }
 }
 
-/// A field on the darkest colour: gpui-component draws a dark-theme field see-through, so
-/// what is under it makes it darker than the card.
-fn sunk(field: impl IntoElement) -> Div {
-    div().rounded_md().bg(rgb(color::rail())).child(field)
-}
-
-/// A segmented switch: options on a sunk strip, the chosen one lighter.
 /// The whole width of the form, the options sharing it; a long name (in a translation)
 /// takes a second line instead of pushing out of the card.
-fn seg_bar() -> Div {
-    div().w_full().flex().gap_1().p_1().rounded_lg().bg(rgb(color::rail()))
-}
-
-fn seg(id: &'static str, label: SharedString, on: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex_1()
-        .min_w_0()
-        .px_2()
-        .py_1p5()
-        .min_h(px(32.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_center()
-        .rounded_md()
-        .cursor_pointer()
-        .when(on, |d| d.bg(rgb(color::select())).text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD))
-        .when(!on, |d| d.text_color(rgb(color::muted())).hover(|s| s.text_color(rgb(color::text()))))
-        .child(label)
+fn seg(id: &'static str, label: SharedString, on: bool) -> gpui_kit::base::Toggle {
+    crate::ui::seg(id, label, on, false).flex_1().min_w_0().px_2().py_1p5().min_h(px(32.)).text_center()
 }
 
 /// Tests only: STREAMER_APP_TEST_DIRECT="invite|answer NAME DIR [code|nocode] [leave]" drives

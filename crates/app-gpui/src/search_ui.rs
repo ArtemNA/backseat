@@ -147,8 +147,8 @@ impl Shell {
     }
 
     /// The box in a header.
-    pub fn search_box(&self) -> impl IntoElement {
-        div().w(px(220.)).flex_none().rounded_md().bg(rgb(color::rail())).child(Input::new(&self.search.input).small().prefix(Icon::default().path("icons/search.svg").small()))
+    pub fn search_box(&self, cx: &App) -> impl IntoElement {
+        div().w(px(220.)).flex_none().child(Input::new(&self.search.input).small().bg(crate::ui::field_bg(cx)).prefix(Icon::default().path("icons/search.svg").small()))
     }
 
     /// A chat's name for a result: "# room" or "@person".
@@ -182,15 +182,11 @@ impl Shell {
     pub fn search_column(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let s = &self.search;
         let chip = |id: &'static str, label: SharedString, on: bool| {
-            div()
-                .id(id)
+            crate::ui::chip(id, on)
                 .h(px(24.))
                 .px_2()
-                .flex()
-                .items_center()
                 .rounded_full()
                 .text_xs()
-                .cursor_pointer()
                 .when(on, |d| d.bg(rgb(color::accent())).text_color(rgb(color::on_accent())))
                 .when(!on, |d| d.bg(rgb(color::hover())).text_color(rgb(color::text())).hover(|s| s.bg(rgb(color::select()))))
                 .child(label)

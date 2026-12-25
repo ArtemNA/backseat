@@ -239,24 +239,13 @@ fn devices(input: bool) -> Vec<(&'static str, String)> {
     out
 }
 
-/// A segmented switch: options on a sunk strip, the chosen one lighter.
-fn seg_bar() -> Div {
-    div().flex().flex_wrap().self_start().gap_1().p_1().rounded_lg().bg(rgb(color::rail()))
+/// `ui::seg_bar` whose options take a second line when they do not fit one.
+fn seg_bar(id: &'static str) -> gpui_kit::base::ToggleGroup {
+    crate::ui::seg_bar(id).flex_wrap().self_start()
 }
 
-fn seg(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool, disabled: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .px_3()
-        .h(px(30.))
-        .flex()
-        .items_center()
-        .rounded_md()
-        .when(!disabled, |d| d.cursor_pointer())
-        .when(on, |d| d.bg(rgb(color::select())).text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD))
-        .when(!on && !disabled, |d| d.text_color(rgb(color::muted())).hover(|s| s.text_color(rgb(color::text()))))
-        .when(!on && disabled, |d| d.text_color(rgb(0x5c5f66)))
-        .child(label.into())
+fn seg(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool, disabled: bool) -> gpui_kit::base::Toggle {
+    crate::ui::seg(id, label, on, disabled).px_3().h(px(30.))
 }
 
 fn legend(text: SharedString) -> Div {
@@ -298,7 +287,7 @@ pub fn dev_mode() -> bool {
 }
 
 /// `ui::toggle` that does `f` with what it is switched to.
-fn toggle(id: &'static str, label: SharedString, sub: Option<SharedString>, on: bool, cx: &mut Context<Shell>, f: impl Fn(&mut Shell, bool, &mut Context<Shell>) + 'static) -> Stateful<Div> {
+fn toggle(id: &'static str, label: SharedString, sub: Option<SharedString>, on: bool, cx: &mut Context<Shell>, f: impl Fn(&mut Shell, bool, &mut Context<Shell>) + 'static) -> gpui_kit::base::Switch {
     crate::ui::toggle(id, label, sub, on).on_click(cx.listener(move |s, _, _, cx| {
         f(s, !on, cx);
         cx.notify();
@@ -906,7 +895,7 @@ impl Shell {
         });
         let audio_row = {
             let opts: Vec<(Audio, SharedString)> = [(Audio::System, t("golive.audio_system")), (Audio::App, t("golive.audio_app")), (Audio::None, t("golive.audio_none"))].into_iter().filter(|(a, _)| *a != Audio::App || !screen).collect();
-            seg_bar().children(opts.into_iter().map(|(a, label)| {
+            seg_bar("audio").children(opts.into_iter().map(|(a, label)| {
                 // While live, sound stays on or off as it started; which sound may change.
                 let locked = g.editing && (g.live_audio_none != (a == Audio::None));
                 seg(SharedString::from(format!("audio-{}", a.key())), label, g.audio == a, locked).when(!locked, |d| {
@@ -920,7 +909,7 @@ impl Shell {
                 })
             }))
         };
-        let res_row = seg_bar().children(["720", "1080", "1440"].into_iter().map(|r| {
+        let res_row = seg_bar("res").children(["720", "1080", "1440"].into_iter().map(|r| {
             seg(SharedString::from(format!("res-{r}")), format!("{r}p"), g.res == r, false).on_click(cx.listener(move |s, _, _, cx| {
                 if let Some(g) = s.dialogs.golive.as_mut() {
                     g.res = r;
@@ -930,7 +919,7 @@ impl Shell {
                 cx.notify();
             }))
         }));
-        let fps_row = seg_bar().children(["30", "60"].into_iter().map(|f| {
+        let fps_row = seg_bar("fps").children(["30", "60"].into_iter().map(|f| {
             seg(SharedString::from(format!("fps-{f}")), f, g.fps == f, false).on_click(cx.listener(move |s, _, _, cx| {
                 if let Some(g) = s.dialogs.golive.as_mut() {
                     g.fps = f;
@@ -938,7 +927,7 @@ impl Shell {
                 cx.notify();
             }))
         }));
-        let kbit_row = seg_bar().children(PRESETS.into_iter().map(|k| {
+        let kbit_row = seg_bar("kbit").children(PRESETS.into_iter().map(|k| {
             seg(SharedString::from(format!("kbit-{k}")), mbit(k), g.kbit == k, false).on_click(cx.listener(move |s, _, _, cx| {
                 if let Some(g) = s.dialogs.golive.as_mut() {
                     g.kbit = k;
@@ -946,7 +935,7 @@ impl Shell {
                 cx.notify();
             }))
         }));
-        let codec_row = seg_bar().children(codecs.iter().cloned().map(|c| {
+        let codec_row = seg_bar("codec").children(codecs.iter().cloned().map(|c| {
             let label = match c.as_str() {
                 "av1" => "AV1",
                 "h265" => "H.265",
@@ -972,7 +961,7 @@ impl Shell {
             "av1" => "golive.codec_av1",
             _ => "golive.codec_h265",
         });
-        let control = |label: SharedString, row: Div| div().flex().flex_col().gap_1().child(small(label)).child(row);
+        let control = |label: SharedString, row: gpui_kit::base::ToggleGroup| div().flex().flex_col().gap_1().child(small(label)).child(row);
         let up = if limit > 0.0 { tf("golive.upload_limit", &[("mbit", &num(need)), ("n", &n), ("limit", &num(limit))]) } else { tf("golive.upload", &[("mbit", &num(need)), ("n", &n)]) };
         // What is chosen, in one line; its buttons when asked for.
         let codec_name = match g.codec.as_str() {
@@ -1026,7 +1015,7 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap_4()
-                        .child(seg_bar().child(seg("tab-screen", t("golive.screen"), screen, false).on_click(cx.listener(|s, _, _, cx| s.golive_tab(true, cx)))).child(seg("tab-window", t("golive.window"), !screen, false).on_click(cx.listener(|s, _, _, cx| s.golive_tab(false, cx)))))
+                        .child(seg_bar("tabs").child(seg("tab-screen", t("golive.screen"), screen, false).on_click(cx.listener(|s, _, _, cx| s.golive_tab(true, cx)))).child(seg("tab-window", t("golive.window"), !screen, false).on_click(cx.listener(|s, _, _, cx| s.golive_tab(false, cx)))))
                         .map(|d| match layout {
                             Some(l) => d.child(l),
                             None => d.child(div().flex().flex_wrap().gap_2p5().children(sources)),
@@ -1050,7 +1039,7 @@ impl Shell {
                                             .child(div().flex().flex_wrap().gap_4().child(control(t("golive.resolution"), res_row)).child(control(t("golive.fps"), fps_row)).child(control(t("golive.codec"), codec_row)))
                                             .child(control(t("golive.bitrate"), kbit_row))
                                             .child(small(note))
-                                            .child(div().flex().items_center().gap_3().child(small(t("up.limit"))).child(div().w(px(120.)).rounded_md().bg(rgb(color::rail())).child(Input::new(&g.limit).small())).child(div().flex_1().min_w_0().child(small(t("up.limit_hint"))))),
+                                            .child(div().flex().items_center().gap_3().child(small(t("up.limit"))).child(div().w(px(120.)).child(Input::new(&g.limit).small().bg(crate::ui::field_bg(cx)))).child(div().flex_1().min_w_0().child(small(t("up.limit_hint"))))),
                                     )
                                 })
                                 .when(over, |d| d.child(banner(tf("up.over", &[("need", &num(need)), ("limit", &num(limit))]), true))),
@@ -1124,7 +1113,7 @@ impl Shell {
             .flex_col()
             .gap_3()
             .child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(tf("rename.title", &[("room", &r.label())])))
-            .child(div().rounded_md().bg(rgb(color::rail())).child(Input::new(&name)))
+            .child(Input::new(&name).bg(crate::ui::field_bg(cx)))
             .child(
                 div()
                     .flex()
@@ -1773,9 +1762,10 @@ impl Shell {
         let tray = settings().get("tray").and_then(|v| v.as_bool()) != Some(false);
         let auto = settings().get("autoUpdate").and_then(|v| v.as_bool()) != Some(false);
         let field = |label: SharedString, el: AnyElement| div().flex().flex_col().gap_1p5().child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::muted())).child(label)).child(el);
+        let field_bg = crate::ui::field_bg(cx);
         let pick = |section: Option<&'static str>, key: &'static str| -> AnyElement {
             match st.prefs.iter().find(|p| p.section == section && p.key == key) {
-                Some(p) => div().rounded_md().bg(rgb(color::rail())).cursor_pointer().child(Select::new(&p.picker)).into_any_element(),
+                Some(p) => div().cursor_pointer().child(Select::new(&p.picker).bg(field_bg)).into_any_element(),
                 None => div().into_any_element(),
             }
         };

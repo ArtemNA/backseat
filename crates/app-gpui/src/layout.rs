@@ -149,9 +149,8 @@ impl Activity {
 }
 
 /// A small text button under the stage (fold the streams, the chat).
-fn fold_button(id: &'static str, label: String, _cx: &mut Context<Shell>) -> Stateful<Div> {
-    div()
-        .id(id)
+fn fold_button(id: &'static str, label: String, _cx: &mut Context<Shell>) -> gpui_kit::base::Button {
+    crate::ui::button(id)
         .px_2p5()
         .py_1()
         .rounded_md()
@@ -750,7 +749,7 @@ impl Shell {
                 )
             })
             .child(div().flex_1())
-            .child(self.search_box());
+            .child(self.search_box(cx));
         let body = if d.is_some() { self.chat_body(window, cx) } else { div().flex_1().flex().items_center().justify_center().text_color(rgb(color::muted())).child(t("lay.no_dms")).into_any_element() };
         div().flex_1().h_full().min_w_0().bg(rgb(color::main())).flex().flex_col().child(header).child(body).into_any_element()
     }
@@ -863,7 +862,7 @@ impl Shell {
             .child(div().flex_1().min_w_0().flex().justify_end().px_2().when_some(live.clone().filter(|_| studio), |d, l| {
                 d.child(div().min_w_0().truncate().text_xs().text_color(rgb(color::muted())).child(format!("{} {} · {}", crate::room::short_quality(&l.ceiling), t("unit.mbit"), l.encoder)))
             }))
-            .child(self.search_box())
+            .child(self.search_box(cx))
             .when(self.snap.direct.is_none(), |d| {
                 let on = self.people_shown();
                 d.child(icon_button("people-toggle", "icons/users.svg", t(if on { "lay.hide_people" } else { "lay.show_people" }), color::bright()).when(on, |b| b.text_color(rgb(color::bright()))).on_click(cx.listener(move |s, _, _, cx| s.set_people(!on, cx))))
@@ -1239,7 +1238,7 @@ impl Shell {
                 })))
             });
         let content = if searching && (self.snap.connected || self.chat.home) {
-            div().flex_1().min_h_0().flex().flex_col().child(div().p_2().child(self.search_box())).child(self.search_column(cx).w_full().flex_1().min_h_0()).into_any_element()
+            div().flex_1().min_h_0().flex().flex_col().child(div().p_2().child(self.search_box(cx))).child(self.search_column(cx).w_full().flex_1().min_h_0()).into_any_element()
         } else if self.chat.home {
             self.center_home(window, cx)
         } else if self.snap.connected && !self.joining {

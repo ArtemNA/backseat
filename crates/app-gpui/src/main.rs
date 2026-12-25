@@ -1370,14 +1370,11 @@ pub(crate) fn beta() -> Div {
 }
 
 /// A small icon button in a header: grey, `hover` colour under the pointer, a tooltip.
-pub(crate) fn icon_button(id: &'static str, icon: &'static str, tip: SharedString, hover: u32) -> Stateful<Div> {
+pub(crate) fn icon_button(id: &'static str, icon: &'static str, tip: SharedString, hover: u32) -> gpui_kit::base::Button {
     use gpui_kit::component::{Icon, Sizable as _};
-    div()
-        .id(id)
+    ui::button(id)
+        .accessibility_label(tip.clone())
         .size_7()
-        .flex()
-        .items_center()
-        .justify_center()
         .rounded_md()
         .cursor_pointer()
         .text_color(rgb(color::muted()))
