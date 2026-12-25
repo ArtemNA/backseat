@@ -24,6 +24,8 @@ pub mod push;
 #[cfg(pq)]
 pub mod seal;
 pub mod store;
+#[doc(hidden)]
+pub mod test_folder;
 pub mod ui_thread;
 /// The request that takes a notification to a push service (a page makes its own).
 #[cfg(all(pq, not(target_arch = "wasm32")))]

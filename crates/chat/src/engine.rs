@@ -1965,7 +1965,8 @@ pub(crate) mod tests {
     fn a_second_device_is_known_before_any_link() {
         let secret = |n: u8| Identity::from_secret_hex(&crate::hex(&[n; 32])).unwrap();
         let (ann, bob) = (secret(1).public(), secret(2).public());
-        let path = std::env::temp_dir().join(format!("backseat-signed-{}.db", crate::model::random_id()));
+        let dir = crate::test_folder::Folder::new("signed");
+        let path = dir.join("chat.db");
         let mut n = Net::new();
         n.add(1, "Ann", "r", SqliteStore::memory().unwrap(), secret(1));
         n.add(2, "Bob", "r", SqliteStore::open(&path).unwrap(), secret(2));
@@ -1992,8 +1993,6 @@ pub(crate) mod tests {
         assert_eq!(e.signed_member(3, 2, "anyone", &e.sign_member(3, 2)), Some(bob), "our own device");
         // It lets nobody in.
         assert!(e.proven().is_empty() && e.peers().is_empty());
-        drop(n);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -2037,8 +2036,7 @@ pub(crate) mod tests {
     /// An identity with its ML-DSA key (as one made by the app on Windows).
     #[cfg(pq)]
     fn pq_id() -> Identity {
-        let p = std::env::temp_dir().join(format!("chat-eng-pq-{}", random_hex(6))).join("chat.key");
-        Identity::load_or_create(&p).unwrap()
+        Identity::load_or_create(&crate::test_folder::Folder::new("pq").join("chat.key")).unwrap()
     }
 
     /// Two members with the layer: after the handshake the link is sealed both ways and what goes
@@ -2087,11 +2085,11 @@ pub(crate) mod tests {
     #[cfg(pq)]
     #[test]
     fn pq_key_changed_kept_and_both_talk() {
-        let dir = std::env::temp_dir().join(format!("chat-eng-pin-{}", random_hex(6)));
+        let dir = crate::test_folder::Folder::new("pin");
         let kp = dir.join("chat.key");
         let b = Identity::load_or_create(&kp).unwrap();
         let mut n = Net::new();
-        let store_a = std::env::temp_dir().join(format!("chat-eng-pin-a-{}.db", random_hex(4)));
+        let store_a = dir.join("a.db");
         n.add(1, "A", "r", SqliteStore::open(&store_a).unwrap(), pq_id());
         n.add(2, "B", "r", SqliteStore::memory().unwrap(), b);
         n.link(1, 2);
@@ -2113,7 +2111,6 @@ pub(crate) mod tests {
         n.engines[&2].send(&room, "from B", None).unwrap();
         n.pump();
         assert!(n.texts(2, &room).contains(&"from A".to_string()) && n.texts(1, &room).contains(&"from B".to_string()), "both ways");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A member M linked to A and to V passes V's proof on to A (round 1 of the 0.5 review: the
@@ -2366,10 +2363,11 @@ pub(crate) mod tests {
 
     #[test]
     fn offline_member_catches_up_but_not_on_others_private_chat() {
+        let dir = crate::test_folder::Folder::new("catch-up");
         let mut n = Net::new();
         let (a, b, c) = ids();
         let (ka, kb) = (a.public(), b.public());
-        let cpath = std::env::temp_dir().join(format!("chat-eng-{}.db", random_hex(4)));
+        let cpath = dir.join("chat.db");
         n.add(1, "A", "r", SqliteStore::memory().unwrap(), a);
         n.add(2, "B", "r", SqliteStore::memory().unwrap(), b);
         n.add(3, "C", "r", SqliteStore::open(&cpath).unwrap(), c);
@@ -2403,10 +2401,6 @@ pub(crate) mod tests {
             e.prune();
         }
         assert!(n.texts(3, &room).is_empty());
-        drop(n);
-        for ext in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{ext}", cpath.display()));
-        }
     }
 
     #[test]
@@ -2569,9 +2563,10 @@ pub(crate) mod tests {
     /// fsync), the UI's reads (peers, history, chats) wait for nothing; the message is kept and
     /// told once, then read back. Returns the slowest of the reads.
     fn reads_during_a_slow_write() -> Duration {
+        let dir = crate::test_folder::Folder::new("slow");
         let mut n = Net::new();
         let (a, b, _) = ids();
-        let path = std::env::temp_dir().join(format!("chat-slow-{}.db", random_hex(4)));
+        let path = dir.join("chat.db");
         n.add(1, "A", "r", SqliteStore::memory().unwrap(), a);
         n.add(2, "B", "r", SqliteStore::open(&path).unwrap(), b);
         n.link(1, 2);
@@ -2607,10 +2602,6 @@ pub(crate) mod tests {
         assert_eq!(told, 1);
         n.pump();
         assert!(n.events[&1].lock().unwrap().iter().any(|e| matches!(e, Event::Delivered { count: 1, .. })));
-        drop(n);
-        for x in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{x}", path.display()));
-        }
         worst
     }
 

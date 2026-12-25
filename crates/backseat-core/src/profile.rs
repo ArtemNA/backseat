@@ -61,7 +61,7 @@ pub struct Info {
 }
 
 fn chat_dir() -> Result<PathBuf, String> {
-    media::paths::chat().ok_or_else(|| "no folder for the chat".to_string())
+    crate::paths::chat().ok_or_else(|| "no folder for the chat".to_string())
 }
 
 /// This install's profile for a phone, with the saved rooms: what `export` writes, in memory.
@@ -219,7 +219,7 @@ fn stage(dir: &Path, f: File, db: Option<Vec<u8>>) -> Result<Info, String> {
 /// (the old key and store kept as "*.before-import"). Waits up to 10 s for the app before to
 /// let go of its store. Says what it did, if anything.
 pub fn apply_staged() -> Option<Result<(), String>> {
-    let dir = media::paths::chat()?;
+    let dir = crate::paths::chat()?;
     let key_new = dir.join("chat.key.import");
     if !key_new.exists() {
         return None;
@@ -333,7 +333,7 @@ fn prune_backups(dir: &Path, keep: usize) {
 /// An import made ready but not taken (the restart failed): its files go, the current
 /// profile stays.
 pub fn unstage() {
-    let Some(dir) = media::paths::chat() else { return };
+    let Some(dir) = crate::paths::chat() else { return };
     for x in ["chat.key.import", "chat.db.import", "chat.db.import-none", "chat.key.pq.import", "chat.key.pq.import-none"] {
         let _ = std::fs::remove_file(dir.join(x));
     }
@@ -355,8 +355,7 @@ mod tests {
 
     #[test]
     fn only_the_newest_backups_stay() {
-        let d = std::env::temp_dir().join(format!("backseat-prune-test-{}", chat::model::random_id()));
-        std::fs::create_dir_all(&d).unwrap();
+        let d = chat::test_folder::Folder::new("prune");
         for t in [5, 9, 7] {
             std::fs::write(d.join(format!("chat.key.before-import-{t}")), "k").unwrap();
             std::fs::write(d.join(format!("chat.db.before-import-{t}")), "d").unwrap();
@@ -367,12 +366,11 @@ mod tests {
         left.sort();
         // The oldest (5) and the newest (9) of each kind.
         assert_eq!(left, ["chat.db.before-import-5", "chat.db.before-import-9", "chat.key", "chat.key.before-import-5", "chat.key.before-import-9"]);
-        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
     fn export_then_import_moves_the_key_and_history() {
-        let base = std::env::temp_dir().join(format!("backseat-profile-test-{}", chat::model::random_id()));
+        let base = chat::test_folder::Folder::new("profile");
         let (a, b) = (base.join("a"), base.join("b"));
         std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir_all(&b).unwrap();
@@ -414,6 +412,5 @@ mod tests {
         std::fs::write(base.join("y"), f.to_string()).unwrap();
         assert_eq!(check(&base.join("y")).unwrap_err(), DAMAGED);
         std::env::remove_var("STREAMER_CHAT_DIR");
-        let _ = std::fs::remove_dir_all(base);
     }
 }

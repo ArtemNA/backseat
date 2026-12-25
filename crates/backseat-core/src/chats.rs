@@ -103,7 +103,7 @@ fn identity() -> Option<&'static Identity> {
     static ID: OnceLock<Identity> = OnceLock::new();
     static TURN: Mutex<()> = Mutex::new(());
     once_made(&ID, &TURN, || {
-        let p = media::paths::chat()?.join("chat.key");
+        let p = crate::paths::chat()?.join("chat.key");
         chat::ui_thread::disk("the chat's key");
         Identity::load_or_create(&p).inspect_err(|e| say_new(format!("chat: no key: {e}"))).ok()
     })
@@ -148,7 +148,7 @@ pub fn my_key() -> Option<String> {
 /// files (another program holds them) it is tried again for as long as the room is there: no
 /// chat means no voice and no streams either.
 pub fn attach(s: &Arc<Session>, name: &str) {
-    if start(s, name, std::time::Duration::ZERO) || media::paths::chat().is_none() {
+    if start(s, name, std::time::Duration::ZERO) || crate::paths::chat().is_none() {
         return;
     }
     eprintln!("chat: its files cannot be had now; trying again");
@@ -172,7 +172,7 @@ pub fn attach(s: &Arc<Session>, name: &str) {
 
 /// False: the key or the store cannot be had now.
 fn start(s: &Arc<Session>, name: &str, slow: std::time::Duration) -> bool {
-    let (Some(id), Some(dir)) = (identity(), media::paths::chat()) else { return false };
+    let (Some(id), Some(dir)) = (identity(), crate::paths::chat()) else { return false };
     let store = match chat::SqliteStore::open(&dir.join("chat.db")) {
         Ok(s) => s,
         Err(e) => {
@@ -392,7 +392,7 @@ pub(crate) fn our_devices(room: &str) -> Vec<u64> {
 
 /// The room where the devices with our key meet.
 pub(crate) fn devices_room() -> Option<String> {
-    let key = std::fs::read_to_string(media::paths::chat()?.join("chat.key")).ok()?;
+    let key = std::fs::read_to_string(crate::paths::chat()?.join("chat.key")).ok()?;
     Some(chat::handover::devices_room(&key))
 }
 

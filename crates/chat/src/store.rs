@@ -849,35 +849,29 @@ mod tests {
 
     #[test]
     fn pq_key_pinned_latest() {
-        let p = std::env::temp_dir().join(format!("chat-pin-{}.db", crate::model::random_hex(4)));
+        let dir = crate::test_folder::Folder::new("store");
+        let p = dir.join("chat.db");
         let mut s = SqliteStore::open(&p).unwrap();
         assert_eq!(s.pinned_pq("k1").unwrap(), None);
         s.pin_pq("k1", b"first").unwrap();
         s.pin_pq("k1", b"second").unwrap();
         drop(s);
         assert_eq!(SqliteStore::open(&p).unwrap().pinned_pq("k1").unwrap().as_deref(), Some(&b"second"[..]));
-        for ext in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{ext}", p.display()));
-        }
     }
 
     #[test]
     fn kept_across_reopen() {
-        let p = std::env::temp_dir().join(format!("chat-store-{}.db", crate::model::random_hex(4)));
+        let dir = crate::test_folder::Folder::new("store");
+        let p = dir.join("chat.db");
         let a = Identity::generate();
         let m = a.write("room:x", "A", 5, "kept", None, vec![]);
         SqliteStore::open(&p).unwrap().add(&m).unwrap();
         assert_eq!(SqliteStore::open(&p).unwrap().get(&[m.id.clone()]).unwrap(), vec![m]);
-        for ext in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{ext}", p.display()));
-        }
     }
 
     #[test]
     fn a_cancel_waits_for_another_rooms_write() {
-        let dir = std::env::temp_dir().join(format!("chat-cancel-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_folder::Folder::new("cancel");
         let p = dir.join("chat.db");
         let me = Identity::generate();
         let m = me.write("r", "A", 1, "late", None, vec![]);
@@ -891,8 +885,6 @@ mod tests {
         });
         assert!(matches!(st.cancel(&m.id, &m.author), Ok(Cancel::Done)));
         t.join().unwrap();
-        drop(st);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn file(name: &str, mime: &str) -> crate::FileRef {
@@ -941,7 +933,8 @@ mod tests {
 
     #[test]
     fn search_finds_messages_kept_before_it() {
-        let p = std::env::temp_dir().join(format!("chat-store-{}.db", crate::model::random_hex(4)));
+        let dir = crate::test_folder::Folder::new("store");
+        let p = dir.join("chat.db");
         let a = Identity::generate();
         let m = a.write("room:x", "A", 5, "old words", None, vec![]);
         {
@@ -952,9 +945,6 @@ mod tests {
             assert_eq!(st.search(&Search { text: "old".into(), ..Default::default() }, 10).unwrap().len(), 0);
         }
         assert_eq!(SqliteStore::open(&p).unwrap().search(&Search { text: "old".into(), ..Default::default() }, 10).unwrap(), vec![m]);
-        for ext in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{ext}", p.display()));
-        }
     }
 
     /// Several rooms open the store of a new profile at once: all get it (one was refused as
@@ -962,15 +952,13 @@ mod tests {
     #[test]
     fn a_new_store_opens_for_all_at_once() {
         for _ in 0..20 {
-            let p = std::env::temp_dir().join(format!("chat-store-{}.db", crate::model::random_hex(4)));
+            let dir = crate::test_folder::Folder::new("store");
+            let p = dir.join("chat.db");
             let start = std::sync::Barrier::new(3);
             let failed: Vec<String> = std::thread::scope(|s| {
                 let all: Vec<_> = (0..3).map(|_| s.spawn(|| { start.wait(); SqliteStore::open(&p).err() })).collect();
                 all.into_iter().filter_map(|t| t.join().unwrap()).collect()
             });
-            for ext in ["", "-wal", "-shm"] {
-                let _ = std::fs::remove_file(format!("{}{ext}", p.display()));
-            }
             assert!(failed.is_empty(), "{failed:?}");
         }
     }
