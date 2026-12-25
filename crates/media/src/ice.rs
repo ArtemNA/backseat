@@ -13,6 +13,10 @@ pub fn configure(webrtc: &gst::Element, ice: &IceConfig) {
         let agent = webrtc.property::<gst::glib::Object>("ice-agent");
         agent.set_property("min-rtp-port", p.port as u32);
         agent.set_property("max-rtp-port", p.port as u32);
+        // UDP only, as the hole is: the agent also opens this port for TCP on every network card,
+        // and with one of those taken by another program it gave up all its addresses, so the link
+        // stood still for 20 s (2026-12-25).
+        agent.set_property("ice-tcp", false);
     }
     if let Some(stun) = &ice.stun {
         webrtc.set_property("stun-server", stun);
