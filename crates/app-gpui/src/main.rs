@@ -33,6 +33,7 @@ mod delay_ui;
 mod player_ui;
 mod tray;
 mod autostart;
+mod place;
 mod api;
 
 use crate::ui::Keyed as _;
@@ -43,7 +44,7 @@ use gpui_kit::*;
 
 actions!(backseat, [VideoBadge, VideoStats, VideoFullscreen, VideoWindowed]);
 use i18n::{t, tf, tu};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -415,6 +416,7 @@ impl Shell {
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
+        place::tick();
         self.snap = core::snapshot(&self.core);
         // Files never crowd out the sound and the picture: limits while live, watching or in voice.
         let full = settings().get("chat.files_full").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1734,15 +1736,23 @@ fn window_visible() -> bool {
     unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd()).as_bool() }
 }
 
+/// The main window was not shown yet: `place::first_show` does it.
+static FIRST_SHOW: AtomicBool = AtomicBool::new(true);
+
 /// Brings the main window back (the tray, a later start).
 pub fn show_main_window() {
     use windows::Win32::UI::WindowsAndMessaging::*;
     if MAIN_HWND.load(Ordering::SeqCst) == 0 {
         return;
     }
+    let first = FIRST_SHOW.swap(false, Ordering::SeqCst);
     unsafe {
         let h = hwnd();
-        let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
+        if first {
+            place::first_show(h);
+        } else {
+            let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
+        }
         let _ = SetForegroundWindow(h);
     }
 }
@@ -1751,6 +1761,7 @@ pub(crate) fn hide_main_window() {
     use windows::Win32::UI::WindowsAndMessaging::*;
     // A tooltip shown just then stayed on the desktop.
     tip::clear();
+    place::keep(hwnd(), true);
     unsafe {
         let _ = ShowWindow(hwnd(), SW_HIDE);
     }
@@ -1826,13 +1837,11 @@ fn main() {
             t.tokens.button_danger_foreground = h(0xffffff).into();
             t.button_danger_foreground = h(0xffffff);
         }
-        // STREAMER_APP_TEST_SIZE "WxH": the window's size (tests of narrow windows).
-        let (w, h) = std::env::var("STREAMER_APP_TEST_SIZE").ok().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)))).unwrap_or((1280., 800.));
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(w), px(h)), cx)),
             titlebar: Some(TitlebarOptions { title: Some("Backseat".into()), ..Default::default() }),
-            show: !hidden,
-            focus: !hidden,
+            // Shown below, where it was left (`place`).
+            show: false,
+            focus: false,
             ..Default::default()
         };
         let c = core.clone();
@@ -1890,6 +1899,10 @@ fn main() {
         let core = core.clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
             let opened = opened.await;
+            // Outside the update: showing it sends the window messages that need one.
+            if opened.is_ok() && !hidden && FIRST_SHOW.swap(false, Ordering::SeqCst) {
+                place::first_show(hwnd());
+            }
             cx.update(|cx| {
                 if let Err(e) = opened {
                     eprintln!("window: {e}");
