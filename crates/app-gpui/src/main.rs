@@ -595,7 +595,13 @@ impl Shell {
         self.remember(&r);
         let core = self.core.clone();
         let (r_room, wanted) = (r.room.clone(), r.clone());
-        let task = cx.background_executor().spawn(async move { core::connect(&core, &r.server, &r.room, &r.name, r.title.as_deref()) });
+        let secret = self.secret_for(&r);
+        let task = cx.background_executor().spawn(async move {
+            if let Some(s) = secret {
+                core::chats::came_with_secret(&r.room, &s);
+            }
+            core::connect(&core, &r.server, &r.room, &r.name, r.title.as_deref())
+        });
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let mut result = task.await;
             let _ = this.update(cx, |s, cx| {
@@ -664,6 +670,7 @@ impl Shell {
             self.open_room(known, cx);
             return;
         }
+        self.join.secret = join::parse_secret(link).map(|s| (code.clone(), s));
         // The link's own server first (the invite page names it), then the settings'.
         let server = core::built_in()
             .map(String::from)
@@ -731,7 +738,7 @@ impl Shell {
             })
             .child(ui::item("rm-invite", "icons/user-plus.svg", t("rooms.copy_invite"), None).on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                 this.room_menu = None;
-                this.copy_invite_at(&r2, e.position(), cx);
+                this.copy_invite(&r2, e.position(), cx);
             })))
             .child(ui::item("rm-rename", "icons/pencil.svg", t("rooms.rename"), None).on_click(cx.listener(move |this, _, w, cx| this.rename_from_menu(r3.clone(), w, cx))))
             .child(ui::hr())
@@ -775,28 +782,30 @@ impl Shell {
         )
     }
 
-    /// Copies a room's invite (a code room: text with the link and code; an older room: its name).
-    pub(crate) fn copy_invite(&mut self, r: &Room, cx: &mut Context<Self>) {
-        let code = if join::is_code(&r.room) { join::fmt_code(&r.room) } else { r.room.clone() };
-        let text = if join::is_code(&r.room) { tf("invite.text", &[("title", &r.label()), ("code", &code), ("link", &join::invite_link(r))]).to_string() } else { code.clone() };
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.copied = Some((r.room.clone(), std::time::Instant::now()));
-        if core::testing() {
-            eprintln!("test: invite copied {code}");
-        }
-        cx.notify();
-        // The button's check mark goes after a moment.
+    /// Copies a room's invite (a code room: text with its link; an older room: its name) from a
+    /// click at `at`: "Copied" shows there.
+    pub(crate) fn copy_invite(&mut self, r: &Room, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let (r, is_code) = (r.clone(), join::is_code(&r.room));
+        // The room's secret is in the store. (An older room's name is no link: it carries none.)
+        let room = r.room.clone();
+        let secret = cx.background_executor().spawn(async move { is_code.then(|| core::chats::invite_secret(&room)).flatten() });
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+            let secret = secret.await;
+            let _ = this.update(cx, |s, cx| {
+                let text = if is_code { tf("invite.text", &[("title", &r.label()), ("link", &join::invite_link(&r, secret.as_deref()))]).to_string() } else { r.room.clone() };
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                s.copied = Some((r.room.clone(), std::time::Instant::now()));
+                if core::testing() {
+                    eprintln!("test: invite copied {}", if is_code { join::fmt_code(&r.room) } else { r.room.clone() });
+                }
+                tip::flash(&t(if is_code { "room.copied" } else { "room.copied_plain" }), at, cx);
+                cx.notify();
+            });
+            // The button's check mark goes after a moment.
             cx.background_executor().timer(notice::COPIED).await;
             let _ = this.update(cx, |_, cx| cx.notify());
         })
         .detach();
-    }
-
-    /// The same from a click at `at`: "Copied" shows there at once.
-    pub(crate) fn copy_invite_at(&mut self, r: &Room, at: Point<Pixels>, cx: &mut Context<Self>) {
-        self.copy_invite(r, cx);
-        tip::flash(&t(if join::is_code(&r.room) { "room.copied" } else { "room.copied_plain" }), at, cx);
     }
 
     /// This room's invite was copied a moment ago.
@@ -1587,7 +1596,7 @@ impl Render for Shell {
 
 // Icons (lucide): gpui-kit's default set for its components, plus the few this app uses that
 // the default set leaves out. Only these are in the exe, not the whole catalog.
-gpui_kit::assets::icon_assets!(ExtraIcons, [Server, Link, Volume1, Clock, UserPlus, LogOut, Volume2, VolumeX, SquareArrowOutUpRight, PictureInPicture, Maximize, Plus, Settings, Monitor, Mic, MicOff, Headphones, HeadphoneOff, PhoneOff, Zap, Link2, MessageSquare, Send, AtSign, Play, Paperclip, File, Image, Users, SlidersHorizontal, MonitorOff, Activity, Gamepad2, ScreenShare, FolderOpen, TvMinimalPlay, Minimize, WifiOff, RefreshCw, TriangleAlert, X, Power, Pencil, LogIn, EyeOff, Reply, Ticket, Languages, User, Eye, Code]);
+gpui_kit::assets::icon_assets!(ExtraIcons, [Server, Link, Volume1, Clock, UserPlus, LogOut, Volume2, VolumeX, SquareArrowOutUpRight, PictureInPicture, Maximize, Plus, Settings, Monitor, Mic, MicOff, Headphones, HeadphoneOff, PhoneOff, Zap, Link2, MessageSquare, Send, AtSign, Play, Paperclip, File, Image, Users, SlidersHorizontal, MonitorOff, Activity, Gamepad2, ScreenShare, FolderOpen, TvMinimalPlay, Minimize, WifiOff, RefreshCw, TriangleAlert, X, Power, Pencil, LogIn, EyeOff, Reply, Ticket, Languages, User, Eye, Code, Shield, ShieldCheck]);
 
 /// Every icon the code names is in the exe: one that is not shows as nothing.
 #[cfg(test)]

@@ -9,7 +9,7 @@ const SAVE_MS = 1000;
 /**
  * Events (`detail`): `message` {message, live}, `delivered` {id, count}, `cancelled` {id} (one of ours was taken back) and `read` (some were, on
  * another device of ours), both for `Backseat` to tell in every room, `peer` {peer, key, name,
- * trusted}, `gone` {peer}, `limits` {peer} (what may go to and from them changed: `maxFile`), `key-changed` {key, name}, `in-between` {peer, key, name},
+ * trusted, uninvited} (new here, without the room's secret), `gone` {peer}, `limits` {peer} (what may go to and from them changed: `maxFile`), `key-changed` {key, name}, `in-between` {peer, key, name},
  * `file-asked` {peer, file, xfer, offset, rate}, `file-rate` {peer, xfer, rate}, `file-stop`
  * {peer, xfer}, `file-refused` {peer, xfer, why} and `piece` {peer, xfer, offset, body} (files.js),
  * `too-old` {peer}, `busy` {peer, since, now} (another device of this person is in voice or
@@ -23,14 +23,16 @@ export class RoomChat extends EventTarget {
    * notifications (`push.js`): `title`, the room's name in them; `push`, this phone's
    * subscription, or null; `sender`, how the ones to others' phones go. `shows(peer)`: the name the
    * room shows for a member, null when it lists none yet; without it nobody is compared with it.
+   * `secret`: of the invite the room was joined by, or made with.
    */
-  constructor(engine, { profile, name, room, links, title, push = null, sender, shows = null }) {
+  constructor(engine, { profile, name, room, links, title, push = null, sender, shows = null, secret = null }) {
     super();
     this.#engine = engine;
     this.#links = links;
     this.#shows = shows;
     this.#chat = new engine.Chat(profile.key, profile.pq, name, room, (peer, text) => links.sendText(peer, text), text => this.#tell(JSON.parse(text)), peer => links.binding(peer) ?? '');
     this.#chat.setLimits(peer => { const limits = links.limits(peer); return limits ? JSON.stringify(limits) : undefined; });
+    if (secret) this.#chat.cameWithSecret(secret);
     const { signal } = this.#stop;
     if (sender) this.#chat.setPusher(text => this.#push(sender, JSON.parse(text)));
     if (push) this.#chat.setPush(JSON.stringify(push));
@@ -117,6 +119,19 @@ export class RoomChat extends EventTarget {
   authors() { return JSON.parse(this.#chat.authors()); }
   /** How the person with `key`, who calls themselves `name`, is shown. */
   personName(name, key) { return this.#chat.personName(name, key); }
+
+  /** The room's secret for an invite's link; undefined: it could not be kept. */
+  inviteSecret() {
+    this.#later();
+    return this.#chat.inviteSecret();
+  }
+
+  /** The keys of the people whose security code was compared. */
+  verified() { return this.#chat.verified(); }
+  setVerified(key, on) {
+    this.#chat.setVerified(key, on);
+    this.#later();
+  }
 
   /** Our signature that we are member `id`, for member `to`; and whose one of theirs is, undefined: nobody's we know (signed.js). */
   signMember(id, to) { return this.#chat.signMember(id, to); }

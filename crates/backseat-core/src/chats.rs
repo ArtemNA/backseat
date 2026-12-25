@@ -74,6 +74,8 @@ struct State {
     held: Vec<Held>,
     /// Members whose link was held by someone in between during this run (`Event::InBetween`).
     in_between: std::collections::HashSet<String>,
+    /// The people whose security code the user compared (as the store has them).
+    verified: std::collections::HashSet<String>,
 }
 
 /// How safe a file from someone else looks: by what is inside, when it came since the start;
@@ -216,7 +218,7 @@ fn start(s: &Arc<Session>, name: &str, slow: std::time::Duration) -> bool {
             // not hold (someone in between: made anew).
             if let Some(l) = links_for_events.upgrade() {
                 match &e {
-                    Event::Peer { peer, key, name, trusted } => {
+                    Event::Peer { peer, key, name, trusted, uninvited } => {
                         // The link this proof came on: what follows is that link's only (one
                         // made anew meanwhile proved nothing: round 11 of the review). None
                         // (not a link's frame): nothing goes.
@@ -266,7 +268,7 @@ fn start(s: &Arc<Session>, name: &str, slow: std::time::Duration) -> bool {
                             // goes from here on is taken off by it: the link is marked dead first.)
                             if on.as_ref().is_none_or(|on| on.alive()) {
                                 st.held.retain(|h| !(h.room == ev_room && h.peer == *peer));
-                                st.held.push(Held { room: ev_room.clone(), peer: *peer, key: key.clone(), name: name.clone(), shown: other, unlisted, trusted: *trusted, on, links: Arc::downgrade(&l), session: session.clone() });
+                                st.held.push(Held { room: ev_room.clone(), peer: *peer, key: key.clone(), name: name.clone(), shown: other, unlisted, trusted: *trusted, uninvited: *uninvited, on, links: Arc::downgrade(&l), session: session.clone() });
                             }
                             drop(st);
                             bump();
@@ -316,6 +318,7 @@ fn start(s: &Arc<Session>, name: &str, slow: std::time::Duration) -> bool {
     crate::push::attach(&engine);
     engine.set_here(crate::idle::at_hand());
     engine.attach_files(Arc::new(FileLink(Arc::downgrade(&links))), downloads(&room));
+    let compared = engine.verified();
     let caps = state().lock().unwrap().caps;
     engine.set_file_caps(caps.0, caps.1);
     std::thread::sleep(slow);
@@ -335,6 +338,7 @@ fn start(s: &Arc<Session>, name: &str, slow: std::time::Duration) -> bool {
         if s.direct {
             st.direct_pair = None;
         }
+        st.verified.extend(compared);
         st.rooms.insert(room, RoomChat { session: Arc::downgrade(s), engine })
     };
     drop(old);
@@ -506,6 +510,8 @@ struct Held {
     unlisted: bool,
     /// Its key is the one known for its name (or the first seen).
     trusted: bool,
+    /// Not trusted as someone new who came without the room's invite (`Event::Peer`).
+    uninvited: bool,
     /// The link it proved itself on: trusted, only that one's media goes.
     on: Option<media::chat::LinkToken>,
     links: Weak<media::chat::ChatLinks>,
@@ -580,10 +586,10 @@ fn let_in(h: &Held) {
     }
 }
 
-/// Members whose key is not the one known for their name: (room, key, name). Their chat, files,
-/// voice and stream wait for `trust_held`.
+/// Members whose key is not the one known for their name, or who came without the room's invite.
+/// Their chat, files, voice and stream wait for `trust_held`.
 pub fn held_keys() -> Vec<HeldKey> {
-    state().lock().unwrap().held.iter().map(|h| HeldKey { room: h.room.clone(), peer: h.peer, key: h.key.clone(), name: h.name.clone(), shown: h.shown.clone() }).collect()
+    state().lock().unwrap().held.iter().map(|h| HeldKey { room: h.room.clone(), peer: h.peer, key: h.key.clone(), name: h.name.clone(), shown: h.shown.clone(), uninvited: h.uninvited }).collect()
 }
 
 /// A member held (`held_keys`): its room, key, the name it proved itself with and, when the
@@ -594,6 +600,7 @@ pub struct HeldKey {
     pub key: String,
     pub name: String,
     pub shown: Option<String>,
+    pub uninvited: bool,
 }
 
 /// The user trusts the new key of the member held in `room` with `key`: kept for its name, its
@@ -617,6 +624,68 @@ pub fn trust_held(room: &str, peer: u64, key: &str) {
     let_in(&h);
     eprintln!("chat: the user trusted a member's new key ({})", crate::api::loggable(&h.name));
     bump();
+}
+
+/// The chat's store, for what needs no engine (a room not open now).
+fn store() -> Result<chat::SqliteStore, String> {
+    chat::SqliteStore::open(&dir().ok_or("no folder for the chat")?.join("chat.db"))
+}
+
+/// The secret for an invite to `room` (`Engine::invite_secret`), made now if it has none yet.
+/// Off the UI's thread (it writes the store).
+pub fn invite_secret(room: &str) -> Option<String> {
+    if let Some((e, _)) = engine(room) {
+        return e.invite_secret();
+    }
+    let conv = chat::room_conv(room);
+    store().and_then(|mut s| Ok(chat::secret::or_new(&mut s, &conv)?.into_iter().next())).unwrap_or_else(|e| {
+        eprintln!("chat: no secret for an invite: {e}");
+        None
+    })
+}
+
+/// The secret `room` has here, if any. Off the UI's thread.
+pub(crate) fn room_secret(room: &str) -> Option<String> {
+    store().and_then(|s| chat::ChatStore::secrets(&s, &chat::room_conv(room))).ok()?.into_iter().next()
+}
+
+/// The invite `room` is joined by (or made with) has `secret`: said before the join, so that the
+/// first ones met there are known by it (`Engine::came_with_secret`). Off the UI's thread.
+pub fn came_with_secret(room: &str, secret: &str) {
+    let done = match engine(room) {
+        Some((e, _)) => return e.came_with_secret(secret),
+        None => store().and_then(|mut s| chat::secret::first(&mut s, &chat::room_conv(room), secret)),
+    };
+    if let Err(e) = done {
+        eprintln!("chat: cannot keep an invite's secret: {e}");
+    }
+}
+
+/// Our security code with the person whose key is `key`: 60 digits, the same on their screen.
+pub fn security_code(key: &str) -> Option<String> {
+    identity()?.security_code(key)
+}
+
+/// The user compared the security code with the person whose key is `key`.
+pub fn verified(key: &str) -> bool {
+    state().lock().unwrap().verified.contains(key)
+}
+
+/// Shown at once; kept off the UI's thread.
+pub fn set_verified(key: &str, on: bool) {
+    let mut st = state().lock().unwrap();
+    if on {
+        st.verified.insert(key.into());
+    } else {
+        st.verified.remove(key);
+    }
+    drop(st);
+    let key = key.to_string();
+    let _ = crate::in_order(move || {
+        if let Err(e) = store().and_then(|mut s| chat::ChatStore::set_verified(&mut s, &key, on)) {
+            eprintln!("chat: cannot keep a compared key: {e}");
+        }
+    });
 }
 
 /// Whether someone was in between on a link with the member with `key` during this run.
@@ -1433,7 +1502,7 @@ mod held_tests {
     /// proved; the others go on waiting for the user.
     #[test]
     fn one_listed_late_is_let_in_only_as_itself() {
-        let h = |peer, unlisted, trusted| Held { room: "R".into(), peer, key: format!("k{peer}"), name: "Bob".into(), shown: Some("?".into()), unlisted, trusted, on: None, links: Weak::new(), session: Weak::new() };
+        let h = |peer, unlisted, trusted| Held { room: "R".into(), peer, key: format!("k{peer}"), name: "Bob".into(), shown: Some("?".into()), unlisted, trusted, uninvited: false, on: None, links: Weak::new(), session: Weak::new() };
         // 1: itself; 2: another name; 3: another key; 4: still not listed; 5: held as shown
         // under another name, not as unlisted.
         let mut held = vec![h(1, true, true), h(2, true, true), h(3, true, false), h(4, true, true), h(5, false, true)];

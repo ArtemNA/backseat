@@ -506,7 +506,7 @@ impl Shell {
                     })
                     .when_some(open, |d, r| {
                         let (icon, tip) = if copied { ("icons/check.svg", "room.invite_copied") } else { ("icons/user-plus.svg", "room.invite") };
-                        d.child(icon_button("invite", icon, t(tip)).when(copied, |b| b.text_color(rgb(color::green()))).on_click(cx.listener(move |this, e: &ClickEvent, _, cx| this.copy_invite_at(&r, e.position(), cx))))
+                        d.child(icon_button("invite", icon, t(tip)).when(copied, |b| b.text_color(rgb(color::green()))).on_click(cx.listener(move |this, e: &ClickEvent, _, cx| this.copy_invite(&r, e.position(), cx))))
                     })
                     // A direct connection has no menu: it ends here.
                     .when(direct && self.snap.connected, |d| d.child(icon_button("leave", "icons/log-out.svg", t("room.leave")).on_click(cx.listener(|this, _, _, cx| this.leave(cx))))),

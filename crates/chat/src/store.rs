@@ -106,6 +106,30 @@ pub trait ChatStore: Send {
         let _ = (scope, name, key);
         Ok(())
     }
+    /// Whether `key` is known in `scope`, under whatever name.
+    fn knows_key(&self, scope: &str, key: &str) -> Result<bool, String> {
+        let _ = (scope, key);
+        Ok(false)
+    }
+    /// The secrets of `room` known here (`secret`), the first one goes into invites.
+    fn secrets(&self, room: &str) -> Result<Vec<String>, String> {
+        let _ = room;
+        Ok(vec![])
+    }
+    /// Keeps these too, and gives all there are then: the `secret::MAX_SECRETS` first in order,
+    /// so members who tell each other theirs end with the same ones.
+    fn keep_secrets(&mut self, room: &str, secrets: &[String]) -> Result<Vec<String>, String> {
+        let _ = (room, secrets);
+        Ok(vec![])
+    }
+    /// The keys whose security code the user compared with their owner.
+    fn verified(&self) -> Result<Vec<String>, String> {
+        Ok(vec![])
+    }
+    fn set_verified(&mut self, key: &str, on: bool) -> Result<(), String> {
+        let _ = (key, on);
+        Ok(())
+    }
     /// The phones to notify in `room` (a member's told their address there in the kept days):
     /// everyone's, or the ones of the member with `key`.
     fn push_addresses(&self, room: &str, key: Option<&str>) -> Result<Vec<Kept>, String> {
@@ -405,7 +429,9 @@ impl SqliteStore {
              CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY, conv TEXT NOT NULL, ts INTEGER NOT NULL, read INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS seen_unread ON seen (conv, id) WHERE read = 0;
              CREATE TABLE IF NOT EXISTS cancelled (id TEXT PRIMARY KEY, ts INTEGER NOT NULL, json TEXT);
-             CREATE TABLE IF NOT EXISTS told (id TEXT PRIMARY KEY, ts INTEGER NOT NULL);";
+             CREATE TABLE IF NOT EXISTS told (id TEXT PRIMARY KEY, ts INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS room_secrets (room TEXT NOT NULL, secret TEXT NOT NULL, PRIMARY KEY (room, secret));
+             CREATE TABLE IF NOT EXISTS verified (key TEXT PRIMARY KEY, since INTEGER NOT NULL);";
         // The first change to WAL does not wait for others (SQLite gives up at once there): of
         // several rooms on a new profile one got "database is locked" and had no chat.
         let since = crate::time::Instant::now();
@@ -469,6 +495,42 @@ impl ChatStore for SqliteStore {
 
     fn add_name_key(&mut self, scope: &str, name: &str, key: &str) -> Result<(), String> {
         self.db.execute("INSERT OR IGNORE INTO known_names (scope, name, key, since) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![scope, name, key, crate::now_ms()]).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    fn knows_key(&self, scope: &str, key: &str) -> Result<bool, String> {
+        self.db.query_row("SELECT EXISTS (SELECT 1 FROM known_names WHERE scope = ?1 AND key = ?2)", params![scope, key], |r| r.get(0)).map_err(e)
+    }
+
+    fn secrets(&self, room: &str) -> Result<Vec<String>, String> {
+        let mut q = self.db.prepare_cached("SELECT secret FROM room_secrets WHERE room = ?1 ORDER BY secret LIMIT ?2").map_err(e)?;
+        let rows = q.query_map(params![room, crate::secret::MAX_SECRETS as i64], |r| r.get(0)).map_err(e)?;
+        rows.collect::<Result<_, _>>().map_err(e)
+    }
+
+    fn keep_secrets(&mut self, room: &str, secrets: &[String]) -> Result<Vec<String>, String> {
+        for s in secrets {
+            self.db.execute("INSERT OR IGNORE INTO room_secrets (room, secret) VALUES (?1, ?2)", params![room, s]).map_err(e)?;
+        }
+        let kept = self.secrets(room)?;
+        if let Some(last) = kept.last().filter(|_| kept.len() >= crate::secret::MAX_SECRETS) {
+            self.db.execute("DELETE FROM room_secrets WHERE room = ?1 AND secret > ?2", params![room, last]).map_err(e)?;
+        }
+        Ok(kept)
+    }
+
+    fn verified(&self) -> Result<Vec<String>, String> {
+        let mut q = self.db.prepare_cached("SELECT key FROM verified").map_err(e)?;
+        let rows = q.query_map([], |r| r.get(0)).map_err(e)?;
+        rows.collect::<Result<_, _>>().map_err(e)
+    }
+
+    fn set_verified(&mut self, key: &str, on: bool) -> Result<(), String> {
+        let done = if on {
+            self.db.execute("INSERT OR IGNORE INTO verified (key, since) VALUES (?1, ?2)", params![key, crate::now_ms()])
+        } else {
+            self.db.execute("DELETE FROM verified WHERE key = ?1", [key])
+        };
+        done.map(|_| ()).map_err(e)
     }
 
     fn pin_pq(&mut self, key: &str, pq: &[u8]) -> Result<(), String> {
@@ -796,6 +858,16 @@ mod tests {
     use super::*;
     use crate::model::Identity;
     use crate::DAY_MS;
+
+    #[test]
+    fn a_room_keeps_no_more_than_so_many_secrets() {
+        let mut s = SqliteStore::memory().unwrap();
+        let many: Vec<String> = (0..crate::secret::MAX_SECRETS * 3).map(|_| crate::secret::new_secret()).collect();
+        let kept = s.keep_secrets("room:r", &many).unwrap();
+        assert_eq!(kept, s.secrets("room:r").unwrap());
+        s.keep_secrets("room:q", &many[..1]).unwrap();
+        assert_eq!(s.db.query_row("SELECT count(*) FROM room_secrets", [], |r| r.get::<_, i64>(0)).unwrap(), crate::secret::MAX_SECRETS as i64 + 1);
+    }
 
     #[test]
     fn add_list_days_prune() {

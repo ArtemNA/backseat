@@ -2,6 +2,15 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.6.0-beta.5
+
+**An invite link carries a secret of the room.** *Copy invite* now gives a link with a secret in it that is not sent to the server, and the QR code on the invite's page has it too. Whoever joins by such a link is let in at once, as before. Someone new who comes without it, by the bare code or an older link, is shown as such, and chat, files, voice and stream with them wait for your *Trust*. People you already know in a room stay known, and rooms, links and friends on 0.5.4 go on working.
+
+- A room you already have gets its secret when its invite is first copied, and everyone in the room on this version gets it as well.
+- The phone and the browser do the same.
+
+**Compare the security code.** *Security code* in a person's card shows 60 digits, the same on both sides. Read them to each other in a call or in person, press *They match*, and the person is marked as compared on this device. If the digits differ, someone may be between you.
+
 ## 0.6.0-beta.4
 
 **How long in voice, how long live.** Beside everyone in voice you now see for how long they have been there, beside *Voice* for how long there has been someone at all, and under a stream for how long it goes on: in the Windows app, on the phone and in the browser. The time goes on over a lost connection, a restart or update of the app that brings the voice back, and a move from the PC to the phone; it starts again after leaving voice or ending the stream. For someone on an older version it shows only when they began while you were there. The server needs no update. The app's API has the times too.

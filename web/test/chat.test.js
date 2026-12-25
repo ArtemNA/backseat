@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { RoomChat } from '../src/chat.js';
+import { newSecret } from '../src/invite.js';
 import { newProfile, readProfile, writeProfile } from '../src/profile.js';
 import { data, loadEngine } from './engine.js';
 
@@ -23,12 +24,12 @@ class PairedLinks extends EventTarget {
   emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })); }
 }
 
-function pair(t, { profiles = [newProfile(engine), newProfile(engine)], prints = ['AA|BB', 'AA|BB'], shows, names = ['ann', 'bob'] } = {}) {
+function pair(t, { profiles = [newProfile(engine), newProfile(engine)], prints = ['AA|BB', 'AA|BB'], shows, names = ['ann', 'bob'], room = 'R', secrets = [] } = {}) {
   const links = [new PairedLinks(), new PairedLinks()];
   links.forEach((l, i) => { l.other = links[1 - i]; l.peer = 2 - i; l.print = prints[i]; });
   const members = links.map((l, i) => {
     const events = [];
-    const chat = new RoomChat(engines[i], { profile: profiles[i], name: names[i], room: 'R', links: l, shows: i ? undefined : shows });
+    const chat = new RoomChat(engines[i], { profile: profiles[i], name: names[i], room, links: l, shows: i ? undefined : shows, secret: secrets[i] });
     for (const type of ['message', 'delivered', 'peer', 'gone', 'in-between']) chat.addEventListener(type, e => events.push([type, e.detail]));
     t.after(() => chat.stop());
     return { chat, events, links: l };
@@ -63,6 +64,30 @@ test('two members prove who they are, seal the link and talk', { skip }, async t
   assert.equal(bob.events.at(-1)[1].message.conv, secret);
   ann.links.emit('closed', { peer: ann.links.peer });
   assert.equal(ann.events.at(-1)[0], 'gone');
+});
+
+test('someone new is let in by the room\u2019s secret, else by the user', { skip }, async t => {
+  const met = m => m.events.filter(e => e[0] === 'peer').map(e => [e[1].name, e[1].trusted, e[1].uninvited ?? false]);
+  const secret = newSecret(), profiles = [newProfile(engine), newProfile(engine)];
+  // Rooms of their own: the engines' stores are shared by all the tests here.
+  const [cy, di] = pair(t, { profiles, names: ['cy', 'di'], room: 'S1', secrets: [secret, secret] });
+  await settle();
+  assert.deepEqual([met(cy), met(di)], [[['di', true, false]], [['cy', true, false]]]);
+  assert.equal(cy.chat.inviteSecret(), secret, 'one for every invite');
+  const [ed, flo] = pair(t, { profiles, names: ['ed', 'flo'], room: 'S2', secrets: [secret] });
+  await settle();
+  assert.deepEqual([met(ed), met(flo)], [[['flo', false, true]], [['ed', true, false]]], 'flo\u2019s room has no secret: she takes who comes, as before');
+  ed.chat.trust(ed.links.peer);
+  await settle();
+  assert.equal(flo.chat.inviteSecret(), secret, 'told once let in');
+  // The code the two would read to each other.
+  const [a, b] = profiles.map(p => engine.publicKey(p.key, p.pq)), code = engine.securityCode(a, b);
+  assert.match(code, /^\d{60}$/);
+  assert.equal(engine.securityCode(b, a), code);
+  ed.chat.setVerified(b, true);
+  assert.deepEqual(ed.chat.verified(), [b]);
+  ed.chat.setVerified(b, false);
+  assert.deepEqual(ed.chat.verified(), []);
 });
 
 test('two devices of one person: taken back on both, read on both', { skip }, async t => {
@@ -129,6 +154,7 @@ test('one the room lists late is let in by itself', { skip }, async t => {
   ann.chat.relist();
   assert.equal(ann.events.find(e => e[0] === 'peer')[1].trusted, true, 'as the names read, not as they are written');
   ann.chat.send(ann.chat.room, 'hi');
+  await settle();
 });
 
 test('a proof made for another link is not taken', { skip }, async t => {

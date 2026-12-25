@@ -82,7 +82,8 @@ export function desktop(root, app, ui) {
   const personCard = (point, m, place) => {
     const box = pop(point, m.name, h('div', { class: 'who-card' }, face(m.name, m.key, 40), h('div', {}, h('strong', {}, m.name), h('div', { class: 'sub' }, stateOf(m), m.relayed && ui.overServer()))),
       ...ui.warned(m, place),
-      m.key && m.trusted && h('button', { type: 'button', class: 'main', onclick: () => { box.close(); ui.goPrivate(app.privateWith(m.key), true); } }, own.privately));
+      m.key && m.trusted && h('button', { type: 'button', class: 'main', onclick: () => { box.close(); ui.goPrivate(app.privateWith(m.key), true); } }, own.privately),
+      m.key && m.trusted && m.key !== app.me && h('button', { type: 'button', class: 'plain', onclick: () => { box.close(); ui.openSecurity(m, place); } }, icon(m.compared ? 'shielded' : 'shield', 16), m.compared ? `${text.security}: ${text.compared.toLowerCase()}` : text.security));
     return box;
   };
 
@@ -181,7 +182,7 @@ export function desktop(root, app, ui) {
 
   const notes = here => part('div', { class: 'notes' }, () => ({ state: here.state, why: here.why, bad: ui.warnings(here).map(m => m.id), missed: app.members(here).filter(m => m.missed).map(m => m.name) }), ({ state, why, bad, missed }) => [
     state !== 'in' && h('p', {}, { joining: text.joining, lost: text.lost, refused: text.refused }[state], state === 'refused' && why ? `: ${why}` : ''),
-    ...bad.map(id => { const m = app.members(here).find(o => o.id === id); return m && h('button', { type: 'button', onclick: e => personCard(pointer(e), m, here) }, h('strong', {}, `${m.name}: `), m.trusted === false ? text.newKey : m.between ? text.between : text.tooOld); }),
+    ...bad.map(id => { const m = app.members(here).find(o => o.id === id); return m && h('button', { type: 'button', onclick: e => personCard(pointer(e), m, here) }, h('strong', {}, `${m.name}: `), m.trusted === false ? ui.whyNot(m) : m.between ? text.between : text.tooOld); }),
     missed.length > 0 && h('p', {}, h('strong', {}, text.noWay(missed.join(', '))), ` ${text.noWayHint}`),
   ]);
 

@@ -43,6 +43,12 @@ pub fn public_key(key: &str, pq: &str) -> Result<String, JsValue> {
     Ok(identity(key, pq)?.public())
 }
 
+/// The security code of two people by their keys, 60 digits; none: not two keys.
+#[wasm_bindgen(js_name = securityCode)]
+pub fn security_code(a: &str, b: &str) -> Option<String> {
+    chat::secret::security_code(a, b)
+}
+
 /// Takes a store's bytes (a profile's history, or what `save` gave) in place of the one here.
 /// Before any `Chat` is made.
 #[wasm_bindgen]
@@ -417,6 +423,28 @@ impl Chat {
         self.engine.trust(name, key);
     }
 
+    /// The room's secret for an invite link (`chat::Engine::invite_secret`).
+    #[wasm_bindgen(js_name = inviteSecret)]
+    pub fn invite_secret(&self) -> Option<String> {
+        self.engine.invite_secret()
+    }
+
+    /// The secret of the invite this room was joined by; before any link opens.
+    #[wasm_bindgen(js_name = cameWithSecret)]
+    pub fn came_with_secret(&self, secret: &str) {
+        self.engine.came_with_secret(secret);
+    }
+
+    /// The keys of the people whose security code (`securityCode`) the user compared.
+    pub fn verified(&self) -> Vec<String> {
+        self.engine.verified()
+    }
+
+    #[wasm_bindgen(js_name = setVerified)]
+    pub fn set_verified(&self, key: &str, on: bool) {
+        self.engine.set_verified(key, on);
+    }
+
     /// `f(json)` sends each notification, {key, device, to, body (base64url), ttl}, and says what
     /// came of it (`pushed`), later: not during the call.
     #[wasm_bindgen(js_name = setPusher)]
@@ -497,7 +525,7 @@ fn shown(e: Event) -> Option<Value> {
         Event::Delivered { id, count } => json!({ "type": "delivered", "id": id, "count": count }),
         Event::Cancelled { id } => json!({ "type": "cancelled", "id": id }),
         Event::Read => json!({ "type": "read" }),
-        Event::Peer { peer, key, name, trusted } => json!({ "type": "peer", "peer": peer, "key": key, "name": name, "trusted": trusted }),
+        Event::Peer { peer, key, name, trusted, uninvited } => json!({ "type": "peer", "peer": peer, "key": key, "name": name, "trusted": trusted, "uninvited": uninvited }),
         Event::PeerGone { peer } => json!({ "type": "gone", "peer": peer }),
         Event::KeyChanged { key, name } => json!({ "type": "key-changed", "key": key, "name": name }),
         Event::InBetween { peer, key, name } => json!({ "type": "in-between", "peer": peer, "key": key, "name": name }),

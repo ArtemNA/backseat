@@ -633,27 +633,6 @@ fn with_server(href: &str, own: Option<&(bool, String)>) -> String {
     format!("{href}{sep}server={}", percent_encode(&format!("{ws}://{host}/ws")))
 }
 
-/// A QR code as an SVG picture; empty when `text` is too long for one.
-fn qr_svg(text: &str) -> String {
-    /// The light edge a reader needs, in dots.
-    const EDGE: usize = 4;
-    let Ok(code) = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::M) else { return String::new() };
-    let wide = code.width();
-    let mut dots = String::new();
-    for (y, row) in code.to_colors().chunks(wide).enumerate() {
-        let mut x = 0;
-        // A run of dark dots is one shape: no seams between them.
-        for run in row.chunk_by(|a, b| a == b) {
-            if run[0] == qrcode::Color::Dark {
-                dots += &format!("M{} {}h{n}v1h-{n}z", x + EDGE, y + EDGE, n = run.len());
-            }
-            x += run.len();
-        }
-    }
-    let side = wide + 2 * EDGE;
-    format!(r##"<svg viewBox="0 0 {side} {side}" shape-rendering="crispEdges" role="img" aria-label="QR"><path fill="#fff" d="M0 0h{side}v{side}H0z"/><path d="{dots}"/></svg>"##)
-}
-
 /// A temporary room's invite (`/t/CODE?title=...`): the same page with its end time, or a
 /// note that it has ended. A code this server did not sign is no invite.
 async fn temp_invite_page(
@@ -699,7 +678,7 @@ fn page(server: &Server, headers: &axum::http::HeaderMap, kind: char, href: &str
     let link = own.as_ref().filter(|(https, _)| *https && !ended).map(|(_, host)| format!("https://{host}/{kind}/{shown}{}", href.strip_prefix(code).unwrap_or_default()));
     let html = INVITE_PAGE
         .replace("{WEB}", &link.as_ref().map(|l| format!("{WEB_APP}{}", percent_encode(l))).unwrap_or_default())
-        .replace("{QR}", &link.as_deref().map(qr_svg).unwrap_or_default())
+        .replace("{QRJS}", QR_JS)
         .replace("{ENDS}", &ends.unwrap_or(0).to_string())
         .replace("{ENDED}", if ended { "1" } else { "0" })
         .replace("{HREF}", &with_server(href, own.as_ref()))
@@ -739,7 +718,10 @@ pub fn percent_encode(s: &str) -> String {
 /// Where the source code is.
 const SOURCE: &str = "https://github.com/ArtemNA/backseat";
 
-const INVITE_PAGE: &str = r#"<!doctype html>
+/// Draws the invite's QR code in the page (`qrSvg`).
+const QR_JS: &str = include_str!("qr.js");
+
+const INVITE_PAGE: &str = r##"<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{TITLE}</title>
 <style>
@@ -765,11 +747,12 @@ a{color:#8fa8ff}
 <p id="manual">No app or nothing happens? In Backseat press “+”, choose “I have an invite” and paste this link:</p>
 <div class="link" id="linkrow"><input id="link" readonly><button id="copy" type="button">Copy</button></div>
 <p id="get" hidden><a id="getlink" href="{WEB}"></a></p>
-<div id="qr" hidden>{QR}<p id="qrnote"></p></div>
+<div id="qr" hidden><p id="qrnote"></p></div>
 <small id="codeline"><span id="codenote">The code alone works only if your app already uses this server:</span> <code id="code">{SHOWN}</code></small>
 <small><a id="source" href="{SOURCE}">Source code</a></small>
 </main>
 <script>
+{QRJS}
 var ENDS={ENDS},ENDED={ENDED};
 var L={en:["You are invited to a room.","Open in Backseat","No app or nothing happens? In Backseat press “+”, choose “I have an invite” and paste this link:","A temporary room, open until ","This temporary room has ended.","Copy","Copied","The code alone works only if your app already uses this server:",
 "On a phone: in Backseat press “+”, “Scan a QR code”.","Open in the browser","Backseat did not open? Copy this link and paste it there: press “+”, then “Invite link or code”.","Copy this link, open Backseat from the Home Screen, press “+” and paste it into “Invite link or code”.","No Backseat on this device yet?","Backseat on Windows: press “+”, choose “I have an invite” and paste this link:","Source code"],
@@ -784,7 +767,17 @@ $("link").value=location.href;
 $("copy").onclick=function(){var t=$("link");t.select();var ok=function(){$("copy").textContent=l[6]};if(navigator.clipboard){navigator.clipboard.writeText(t.value).then(ok,function(){document.execCommand("copy");ok()})}else{document.execCommand("copy");ok()}};
 if(ENDS){$("until").textContent=l[3]+new Date(ENDS*1000).toLocaleString(navigator.language||undefined,{dateStyle:"medium",timeStyle:"short"});}
 // An iPad says it is a Mac; a Mac has no touch screen.
-var ua=navigator.userAgent,web="{WEB}",win=/Windows/.test(ua),android=/Android/.test(ua),ios=/iPhone|iPad|iPod/.test(ua)||(/Macintosh/.test(ua)&&navigator.maxTouchPoints>1);
+var ua=navigator.userAgent,web="{WEB}",app="backseat://join/{HREF}",win=/Windows/.test(ua),android=/Android/.test(ua),ios=/iPhone|iPad|iPod/.test(ua)||(/Macintosh/.test(ua)&&navigator.maxTouchPoints>1);
+// The room's secret, after the "#": browsers send it to no server, so what goes further is made here.
+var k=/^#k=([0-9A-Za-z]{26})$/.exec(location.hash);
+if(k){
+  app+=(app.indexOf("?")<0?"?":"&")+"k="+k[1];
+  if(web)web+=encodeURIComponent((web.indexOf("%3F")<0?"":"&")+k[0]);
+  $("open").href=app;$("getlink").href=web;
+  // Who comes by the code alone has to be let in.
+  $("codeline").hidden=true;
+}
+if(web)$("qr").insertAdjacentHTML("afterbegin",qrSvg(decodeURIComponent(web.slice(web.indexOf("#join=")+6))));
 $("qrnote").textContent=l[8];$("getlink").textContent=l[12];$("source").textContent=l[14];
 $("qr").hidden=!web||android||ios;
 if(!win){
@@ -793,10 +786,10 @@ if(!win){
   $("get").hidden=!web||!ios;
 }
 if(ENDED){$("lead").textContent=l[4];["until","open","manual","linkrow","codeline","qr","get"].forEach(function(i){$(i).hidden=true});}
-else if(win)setTimeout(function(){location.href="backseat://join/{HREF}"},300);
+else if(win)setTimeout(function(){location.href=app},300);
 </script>
 </body></html>
-"#;
+"##;
 
 async fn upgrade(ws: WebSocketUpgrade, State(server): State<Arc<Server>>) -> axum::response::Response {
     use axum::response::IntoResponse;

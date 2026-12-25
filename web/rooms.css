@@ -178,6 +178,8 @@ body.in #page { display: none; }
 .voices { display: flex; align-items: center; gap: 4px; font-size: 15px; }
 .voices .space { padding-left: 4px; }
 #app .warn { padding: 10px 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; border-radius: 12px; background: var(--select); font-size: 15px; }
+#app .security .digits { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; padding: 14px 8px; border-radius: 12px; background: var(--main); font-size: 17px; font-weight: 600; text-align: center; font-variant-numeric: tabular-nums; }
+#app .security .done { display: flex; align-items: center; gap: 8px; color: var(--green); }
 #app button.warn { flex-wrap: nowrap; }
 
 /* The stream lies over the screens, one element for all of them: app.js puts it over the room's
