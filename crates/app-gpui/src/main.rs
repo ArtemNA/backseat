@@ -445,7 +445,8 @@ impl Shell {
                 } else if since.get_or_insert(now).elapsed() >= NOTICE_HOLD {
                     (*on, *since) = (!*on, None);
                 }
-                on.then(|| (w.streamer, text.clone()))
+                // The streamer sends nothing now: the last picture stands there.
+                w.held.map(String::from).or_else(|| on.then(|| text.clone())).map(|t| (w.streamer, t))
             }).collect();
             // An error or "reconnecting" is said over the videos too (the line for it floats
             // over the middle and the video windows lie above it): before the frame rate.

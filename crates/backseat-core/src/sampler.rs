@@ -2,7 +2,7 @@
 //! so the UI never takes a series that another reader also drains.
 
 use media::marker::Marker;
-use media::session::Session;
+use media::session::{Held, Session};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -28,6 +28,10 @@ pub struct WatchStats {
     pub drop_busy: f64,
     pub latency_ms: f64,
     pub window_closed: bool,
+    /// Why no picture comes, by the streamer's own word, while none does. The window shows it in
+    /// the picture's place before the first one, the app over the last one after. Not in the API.
+    #[serde(skip)]
+    pub held: Option<&'static str>,
     /// What we asked for ("720p30 2000"), None for the streamer's own quality.
     pub quality: Option<String>,
     pub fullscreen: bool,
@@ -306,6 +310,18 @@ fn window_status(name: &str) -> String {
     }
 }
 
+/// Why the streamer sends no picture now.
+fn held_text(held: Held) -> &'static str {
+    match (held, UI_LANG.lock().unwrap().as_str()) {
+        (Held::Many, "uk") => "У цього стріму вже найбільше глядачів, скільки можна. Ви побачите його, коли хтось вийде.",
+        (Held::Many, "ru") => "У этого стрима уже столько зрителей, сколько можно. Вы увидите его, когда кто-то выйдет.",
+        (Held::Many, _) => "This stream has as many viewers as it can. You will see it when someone leaves.",
+        (Held::Relay, "uk") => "Ви з'єднані через сервер, а він зараз стрімів не пропускає.",
+        (Held::Relay, "ru") => "Вы соединены через сервер, а он сейчас стримов не пропускает.",
+        (Held::Relay, _) => "You are connected over the relay server, and it takes no streams now.",
+    }
+}
+
 fn sample(inner: &Mutex<Inner>) {
     let session = inner.lock().unwrap().session.as_ref().and_then(|w| w.upgrade());
     let Some(s) = session else { return };
@@ -392,6 +408,8 @@ fn sample(inner: &Mutex<Inner>) {
             drop_busy: drops.2.saturating_sub(d0.2) as f64 / dt,
             latency_ms,
             window_closed: w.viewer.window_closed(),
+            // Only while none comes: the word that it goes on may be lost with the server's connection.
+            held: w.held.lock().unwrap().filter(|_| frames == f0).map(held_text),
             quality: w.quality.lock().unwrap().clone(),
             fullscreen: w.viewer.window.as_ref().map(|x| x.state().fullscreen).unwrap_or(false),
             topmost: w.viewer.window.as_ref().map(|x| x.state().topmost).unwrap_or(false),
@@ -413,7 +431,8 @@ fn sample(inner: &Mutex<Inner>) {
         if let Some(win) = &w.viewer.window {
             if w.viewer.stats.frames.load(Ordering::Relaxed) == 0 {
                 let name = names.get(&w.streamer).cloned().unwrap_or_default();
-                win.set_status(&window_status(&name));
+                let held = watches.iter().find(|x| x.streamer == w.streamer).and_then(|x| x.held);
+                win.set_status(&held.map_or_else(|| window_status(&name), String::from));
             } else {
                 win.set_status("");
             }

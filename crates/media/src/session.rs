@@ -53,6 +53,8 @@ const GAME_NAME_MAX: usize = 80;
 /// "v/via": the viewer takes the stream over the pair's one connection; "s/via": the streamer
 /// sends it there. There is no other way since 0.5.5, but 0.5.4 and older 0.5 need both said.
 const VIA: &str = "via";
+/// "s/state", from a streamer in a browser: whether its picture comes now (`Held`).
+const STATE: &str = "state";
 
 /// What changed, for the UI or a command-line report.
 #[derive(Debug, Clone)]
@@ -88,6 +90,27 @@ impl Outbox for Tagged {
     }
 }
 
+/// Why a streamer sends us nothing for now. Only a browser says so (web/src/stream.js), which
+/// encodes for each viewer apart and so has few; it sends by itself once it can.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Held {
+    /// It has as many viewers as it can.
+    Many,
+    /// We are connected over the relay, which takes no streams now.
+    Relay,
+}
+
+impl Held {
+    /// The payload of "s/state"; its other words ("live", "paused": a picture says so) are none.
+    fn told(word: &str) -> Option<Self> {
+        match word {
+            "many" => Some(Self::Many),
+            "relay" => Some(Self::Relay),
+            _ => None,
+        }
+    }
+}
+
 /// One stream we watch.
 pub struct Watch {
     pub streamer: PeerId,
@@ -95,6 +118,8 @@ pub struct Watch {
     pub clock: HostClock,
     /// The quality last asked for ("720p30 2000"), None for the streamer's own.
     pub quality: Mutex<Option<String>>,
+    /// Why no picture comes now, by the streamer's own word; None: one comes, or is to come.
+    pub held: Mutex<Option<Held>>,
     link: Arc<dyn Outbox>,
     stop: Arc<AtomicBool>,
 }
@@ -624,6 +649,7 @@ impl Session {
             viewer,
             clock,
             quality: Mutex::new(quality.clone()),
+            held: Mutex::new(None),
             link,
             stop: Arc::new(AtomicBool::new(false)),
         });
@@ -1412,6 +1438,11 @@ impl Session {
                     if let Some(w) = w {
                         if k == VIA {
                             eprintln!("viewer: the stream of {from} comes over the one connection");
+                        } else if k == STATE {
+                            let held = Held::told(&payload);
+                            if std::mem::replace(&mut *w.held.lock().unwrap(), held) != held {
+                                eprintln!("viewer: the stream of {from}: {}", held.map_or("goes on".into(), |h| format!("held back ({h:?})")));
+                            }
                         } else {
                             w.viewer.on_message(&w.clock, k, &payload);
                         }
@@ -1748,6 +1779,12 @@ mod tests {
             }
         }
         assert_eq!(errors, ["payload too large"]);
+    }
+
+    /// The words are those of web/src/stream.js (`relet`).
+    #[test]
+    fn a_streamer_says_why_no_picture_comes() {
+        assert_eq!(["many", "relay", "live", "paused", ""].map(Held::told), [Some(Held::Many), Some(Held::Relay), None, None, None]);
     }
 
     /// A friend on this version and one on 0.5.4, both in voice and one streaming before we came.
