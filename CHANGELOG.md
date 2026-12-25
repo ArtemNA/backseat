@@ -8,6 +8,14 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **"Add a phone" also works where the phone finds no direct way to the PC.** After the QR code was read, the phone could stay on three dots for two minutes and then give up, even on the same Wi-Fi. It now looks for a direct way and for one over the server's relay at once and takes the one that works; the profile stays sealed with the code's key. It says what it is doing, and if neither works, says so after 45 seconds and what to try. The Windows app needs no update for it (from 0.6.0-beta.2 on); a server of your own does.
 
+**The interface on the official GPUI.** The Windows app now draws with GPUI as its authors publish it, and its switches, choices, buttons, fields and progress bars are the library's own instead of ours. They look a little different, and text on a button in the *Graphite* and *Mocha* themes is dark and easier to read. A chat with a hundred pictures takes about half the memory it took.
+
+**The app from the keyboard.** *Tab* and *Shift+Tab* go through the rooms, the chats, the voice and stream controls, the menus, the settings and the player, *Enter* or *Space* presses, and a frame shows where you are. In the message box *Tab* completes a name as before.
+
+- The player's bar can be dragged, and the arrow keys move it.
+- A long line of code in a message scrolls sideways: by its bar, or with *Shift* and the wheel.
+- Text selected over several screens of the chat is copied whole.
+
 ## 0.6.0-beta.3
 
 **A phone connects and shows a stream sooner.** Where only the server's relay gets through, the page now goes over it after 2 seconds instead of 8 and looks for a direct way beside it at once: the pair moves there when there is one. With a friend's app older than 0.6.0-beta.2 it takes as long as before. The sign over a stream that is starting leaves with the first picture, and a slow start is not begun again. A tap on the stream no longer presses what is behind it.
