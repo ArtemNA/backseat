@@ -15,7 +15,7 @@ backseat-core = { path = "../backseat-core" }
 chat = { path = "../chat" }
 protocol = { path = "../protocol" }
 media.workspace = true
-gpui-kit = "=0.9.1"
+gpui-kit = "=1.1.0"
 raw-window-handle = "0.6"
 serde_json = "1"
 base64 = "0.22"

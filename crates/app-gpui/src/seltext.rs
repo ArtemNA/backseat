@@ -55,6 +55,25 @@ pub fn test_span(sub: &str) -> Option<(Point<Pixels>, Point<Pixels>)> {
     })
 }
 
+thread_local! {
+    /// The first and the last message with selected text among those drawn in this frame.
+    static SELECTED: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The chat is about to be drawn: what the frame before had is forgotten.
+pub fn new_frame() {
+    SELECTED.with(|s| s.set(None));
+    if recording() {
+        PAINTED.with(|p| p.borrow_mut().clear());
+    }
+}
+
+/// The first and the last message (their index) that the window's selection takes in, among
+/// those drawn so far in this frame.
+pub fn selected_rows() -> Option<(usize, usize)> {
+    SELECTED.with(|s| s.get())
+}
+
 pub struct ChatText {
     id: ElementId,
     text: SharedString,
@@ -63,6 +82,8 @@ pub struct ChatText {
     on_click: Option<OnClick>,
     color: Hsla,
     order: u64,
+    /// Its message's index in the chat.
+    row: Option<usize>,
     /// The link of each clickable range (None: a spoiler), told to the message's right-click
     /// menu (`take_right_link`).
     links: Vec<Option<String>>,
@@ -128,7 +149,7 @@ pub struct Kept {
 impl ChatText {
     pub fn new(id: impl Into<ElementId>, text: impl Into<SharedString>, highlights: Vec<(Range<usize>, HighlightStyle)>, color: Hsla) -> Self {
         let text = text.into();
-        Self { id: id.into(), styled: StyledText::new(text.clone()).with_highlights(highlights), text, clicks: vec![], on_click: None, color, order: 0, links: vec![], hidden: vec![], mark: SharedString::default() }
+        Self { id: id.into(), styled: StyledText::new(text.clone()).with_highlights(highlights), text, clicks: vec![], on_click: None, color, order: 0, row: None, links: vec![], hidden: vec![], mark: SharedString::default() }
     }
 
     /// Its place among the window's selectable texts (a selection from one to another takes
@@ -137,8 +158,15 @@ impl ChatText {
     /// 2026-12-04).
     /// STREAMER_DEBUG_TEXT_ONE_ORDER: all in one place, as at first (the spoiled variant).
     pub fn order(mut self, order: u64) -> Self {
+        self.row = Some((order / 1000) as usize);
         static ONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         self.order = if *ONE.get_or_init(|| std::env::var_os("STREAMER_DEBUG_TEXT_ONE_ORDER").is_some()) { 0 } else { order };
+        self
+    }
+
+    /// Another font for parts of it (in order, apart from each other).
+    pub fn fonts(mut self, fonts: Vec<(Range<usize>, SharedString)>) -> Self {
+        self.styled = self.styled.with_font_family_overrides(fonts);
         self
     }
 
@@ -187,13 +215,6 @@ impl ChatText {
     }
 }
 
-impl IntoElement for ChatText {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for ChatText {
     type RequestLayoutState = Kept;
     type PrepaintState = Hitbox;
@@ -231,6 +252,9 @@ impl Element for ChatText {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let reg = TextSelectionRegistration::new(hitbox.clone(), bounds).with_text_bounds(vec![bounds]).with_document_order(self.order).with_rendered_element(handle, window, cx);
         handle.register(reg, window, cx);
+        if let Some(row) = self.row.filter(|_| handle.snapshot(cx).is_some()) {
+            SELECTED.with(|s| s.set(Some(s.get().map_or((row, row), |(a, b)| (a.min(row), b.max(row))))));
+        }
         hitbox
     }
 

@@ -2,8 +2,10 @@
 //! its tile), others live with a Watch button, and our own stream's panel.
 
 use crate::i18n::{num, t, tf};
+use crate::ui::Keyed as _;
 use crate::{color, settings, Shell};
 use backseat_core::{self as core, sampler::{LiveStats, WatchStats}, PeerView};
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::Button;
 use crate::watch_ui::Tile;
 use gpui_kit::component::{Icon, Sizable as _};
@@ -299,19 +301,7 @@ impl Shell {
         // How they share it: over the stage, only with several.
         let picker = (n > 1).then(|| {
             let opt = |a: u8, key: &'static str| {
-                let on = self.layout.arrange == a;
-                div()
-                    .id(SharedString::from(format!("arrange-{a}")))
-                    .px_2()
-                    .py(px(3.))
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(if on { color::bright() } else { color::muted() }))
-                    .when(on, |d| d.bg(rgb(color::input())))
-                    .hover(|d| d.text_color(rgb(color::bright())))
-                    .child(t(key))
+                crate::ui::choice(SharedString::from(format!("arrange-{a}")), t(key), self.layout.arrange == a)
                     .on_click(cx.listener(move |s, _, _, cx| s.set_arrange(a, cx)))
             };
             div()
@@ -320,7 +310,7 @@ impl Shell {
                 .gap_2()
                 .child(div().flex_1())
                 .child(small_text(t("stage.arrange")))
-                .child(div().flex().gap(px(2.)).p(px(2.)).rounded_md().bg(rgb(color::side())).child(opt(0, "stage.auto")).child(opt(1, "stage.row")).child(opt(2, "stage.big")).child(opt(3, "stage.grid")))
+                .child(crate::ui::choices("arrange").small().child(opt(0, "stage.auto")).child(opt(1, "stage.row")).child(opt(2, "stage.big")).child(opt(3, "stage.grid")))
         });
         // Watching (stream-first): the streams to the middle's edges, as theater.
         let ye = self.stream_first();
@@ -337,25 +327,17 @@ impl Shell {
         let popped = w.popped;
         let placed = self.room.placed.clone();
         // The video window goes over this box, in physical pixels of the window's client area.
-        let video = canvas(
-            move |b, window, cx| {
-                let s = window.scale_factor();
-                let rect = (embedded && f32::from(b.size.width) > 4.0 && f32::from(b.size.height) > 4.0).then(|| {
-                    ((f32::from(b.origin.x) * s).round() as i32, (f32::from(b.origin.y) * s).round() as i32, (f32::from(b.size.width) * s).round() as i32, (f32::from(b.size.height) * s).round() as i32)
-                });
-                if std::env::var_os("STREAMER_DEBUG_NO_PLACE").is_some() {
-                    return;
-                }
-                let mut placed = placed.borrow_mut();
-                if placed.get(&id) != Some(&rect) {
-                    core::video_place(&core, id, rect);
-                    placed.insert(id, rect);
-                }
-                let _ = cx;
-            },
-            |_, _, _, _| {},
-        )
-        .size_full();
+        let video = div().size_full().on_prepaint(move |b, window, _| {
+            let rect = crate::ui::video_rect(embedded, b, window);
+            if std::env::var_os("STREAMER_DEBUG_NO_PLACE").is_some() {
+                return;
+            }
+            let mut placed = placed.borrow_mut();
+            if placed.get(&id) != Some(&rect) {
+                core::video_place(&core, id, rect);
+                placed.insert(id, rect);
+            }
+        });
         card()
             .id(SharedString::from(format!("tile-{id}")))
             .flex_1()
@@ -512,7 +494,7 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_4()
-            .child(canvas(move |b, _, _| edge2.set((edge2.get().0, f32::from(b.right()))), |_, _, _, _| {}).absolute().inset_0())
+            .on_prepaint(move |b, _, _| edge2.set((edge2.get().0, f32::from(b.right()))))
             .when(big, |d| d.child(self.big_preview(cx)))
             .child(
                 div()
@@ -520,7 +502,7 @@ impl Shell {
                     .when(wrap, |d| d.flex_wrap())
                     .gap_3()
                     .child(
-                        card().id("preview-card").flex_none().p(px(8.)).flex().flex_col().gap_1p5().cursor_pointer().when(big, |d| d.hidden()).tooltip(crate::tip::tip(t("live.preview_big"))).on_click(cx.listener(|s, _, _, cx| s.set_preview_big(true, cx))).child(small_text(t("live.preview"))).child(
+                        card().id("preview-card").keyed().flex_none().p(px(8.)).flex().flex_col().gap_1p5().cursor_pointer().when(big, |d| d.hidden()).tooltip(crate::tip::tip(t("live.preview_big"))).on_click(cx.listener(|s, _, _, cx| s.set_preview_big(true, cx))).child(small_text(t("live.preview"))).child(
                             div().w(px(224.)).h(px(126.)).rounded_md().bg(rgb(0x000000)).overflow_hidden().flex().items_center().justify_center().map(|d| match &self.room.preview {
                                 Some(i) => d.child(img(i.clone()).w_full().h_full().object_fit(ObjectFit::Contain)),
                                 None => d.child(div().px_3().text_xs().text_center().text_color(rgb(color::muted())).child(t("live.preview_paused"))),
@@ -529,7 +511,7 @@ impl Shell {
                     )
                     .child(tile(t("live.viewers"), l.viewers.len().to_string()))
                     .child(tile(t("live.encoding"), format!("{fps} fps")).child(small_text(tf("live.layers", &[("n", &active.len()), ("list", &if active.is_empty() { "—".to_string() } else { active.iter().map(|x| short_quality(&x.quality)).collect::<Vec<_>>().join(", ") })]))))
-                    .child(tile(t("live.upload"), up).relative().child(canvas(move |b, _, _| edge.set((f32::from(b.right()), edge.get().1)), |_, _, _, _| {}).absolute().inset_0()).child(div().h_2().rounded(px(4.)).bg(rgb(color::rail())).child(div().h_2().rounded(px(4.)).w(relative((l.upload_mbit / cap).min(1.0) as f32)).bg(rgb(if wont_fit { 0xf0b232 } else { 0x2f9e6e }))))),
+                    .child(tile(t("live.upload"), up).relative().on_prepaint(move |b, _, _| edge.set((f32::from(b.right()), edge.get().1))).child(gpui_kit::component::progress::Progress::new("live-upload").value((l.upload_mbit / cap * 100.).floor() as f32).color(rgb(if wont_fit { 0xf0b232 } else { 0x2f9e6e })))),
             )
             .when(wont_fit, |d| d.child(div().p_3().rounded_md().bg(rgb(0x3a3220)).text_color(rgb(0xf0d48a)).child(tf("up.next_wont_fit", &[("used", &num(l.upload_mbit)), ("add", &num(l.ceiling_mbit)), ("limit", &num(limit))]))))
             .child(if l.viewers.is_empty() {

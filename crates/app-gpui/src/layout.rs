@@ -5,10 +5,12 @@
 //! "Variant 1+3".
 
 use crate::i18n::{t, tf, tu};
+use crate::ui::Keyed as _;
 use crate::{avatar, color, icon_button, row, set_setting, settings, voice_avatar, voice_link, Room, Shell};
 use backseat_core::{self as core, chats, PeerView};
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -149,21 +151,8 @@ impl Activity {
 }
 
 /// A small text button under the stage (fold the streams, the chat).
-fn fold_button(id: &'static str, label: String, _cx: &mut Context<Shell>) -> Stateful<Div> {
-    div()
-        .id(id)
-        .px_2p5()
-        .py_1()
-        .rounded_md()
-        .cursor_pointer()
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .bg(rgb(color::input()))
-        .border_1()
-        .border_color(rgb(color::line()))
-        .text_color(rgb(color::text()))
-        .hover(|s| s.bg(rgb(color::hover())).text_color(rgb(color::bright())))
-        .child(label)
+fn fold_button(id: &'static str, label: String, _cx: &mut Context<Shell>) -> Button {
+    Button::new(id).small().cursor_pointer().label(label)
 }
 
 fn section(text: String) -> Div {
@@ -178,6 +167,7 @@ fn badge(n: u32) -> Div {
 fn channel(id: SharedString, on: bool) -> Stateful<Div> {
     div()
         .id(id)
+        .keyed()
         .mx_2()
         .px_2()
         .py_1p5()
@@ -196,6 +186,7 @@ fn live_row(id: SharedString, who: &str, title: String, secs: Option<u64>, game:
     let under: Vec<String> = secs.map(|s| crate::how_long(s).to_string()).into_iter().chain(game).collect();
     div()
         .id(id)
+        .keyed()
         .mx_2()
         .px_2()
         .py_1p5()
@@ -330,6 +321,7 @@ impl Shell {
         Some(div().flex_none().py_1().bg(rgb(color::bar())).border_b_1().border_color(rgb(color::line())).children(lines.into_iter().enumerate().map(|(i, (id, text, c, code))| {
             div()
                 .id((id, i))
+                .keyed()
                 .mx_2()
                 .px_2()
                 .py_1()
@@ -476,11 +468,13 @@ impl Shell {
                             .when(direct, |d| d.child(crate::beta()));
                         match open.clone() {
                             Some(r) => name
+                                .keyed()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgb(color::hover())))
                                 .child(crate::ui::chevron("icons/chevron-down.svg"))
-                                .on_mouse_down(MouseButton::Left, cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                                    s.room_menu = Some((r.clone(), point(e.position.x.min(px(88.)), e.position.y + px(20.))));
+                                .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
+                                    let at = e.position();
+                                    s.room_menu = Some((r.clone(), point(at.x.min(px(88.)), at.y + px(20.))));
                                     cx.notify();
                                 })),
                             None => name,
@@ -488,10 +482,10 @@ impl Shell {
                     })
                     .when_some(open, |d, r| {
                         let (icon, tip) = if copied { ("icons/check.svg", "room.invite_copied") } else { ("icons/user-plus.svg", "room.invite") };
-                        d.child(icon_button("invite", icon, t(tip), color::bright()).when(copied, |b| b.text_color(rgb(color::green()))).on_click(cx.listener(move |this, e: &ClickEvent, _, cx| this.copy_invite_at(&r, e.position(), cx))))
+                        d.child(icon_button("invite", icon, t(tip)).when(copied, |b| b.text_color(rgb(color::green()))).on_click(cx.listener(move |this, e: &ClickEvent, _, cx| this.copy_invite_at(&r, e.position(), cx))))
                     })
                     // A direct connection has no menu: it ends here.
-                    .when(direct && self.snap.connected, |d| d.child(icon_button("leave", "icons/log-out.svg", t("room.leave"), color::live()).on_click(cx.listener(|this, _, _, cx| this.leave(cx))))),
+                    .when(direct && self.snap.connected, |d| d.child(icon_button("leave", "icons/log-out.svg", t("room.leave")).on_click(cx.listener(|this, _, _, cx| this.leave(cx))))),
             )
             .child(
                 div()
@@ -551,15 +545,15 @@ impl Shell {
                                 row()
                                     .id(SharedString::from(format!("voice-member-{id}")))
                                     .py_1()
-                                    .when(!me, |d| d.cursor_pointer().rounded_md().hover(|s| s.bg(rgb(color::hover()))))
+                                    .when(!me, |d| d.keyed().cursor_pointer().rounded_md().hover(|s| s.bg(rgb(color::hover()))))
                                     .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                                         if !me {
                                             this.open_voice_menu(id, name.clone(), e.position, window, cx);
                                         }
                                     }))
-                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                                    .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                                         if !me {
-                                            this.open_voice_menu(id, left_name.clone(), e.position, window, cx);
+                                            this.open_voice_menu(id, left_name.clone(), e.position(), window, cx);
                                         }
                                     }))
                                     .child(crate::with_moon(voice_avatar(&p.name, v.speaking.contains(&p.id)), p.idle, color::side()))
@@ -575,6 +569,7 @@ impl Shell {
                                 d.child(
                                     div()
                                         .id("join-voice")
+                                        .keyed_around()
                                         .mx_2()
                                         .mt_1p5()
                                         .h(px(36.))
@@ -665,7 +660,7 @@ impl Shell {
                     .child({
                         let name = div().id("me-name").truncate().text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD).child(me.to_string());
                         if self.rename_me_room().is_some() {
-                            name.cursor_pointer().hover(|s| s.underline()).tooltip(crate::tip::tip(t("rooms.rename"))).on_click(cx.listener(|s, _, w, cx| s.rename_me(w, cx))).into_any_element()
+                            name.keyed().cursor_pointer().hover(|s| s.underline()).tooltip(crate::tip::tip(t("rooms.rename"))).on_click(cx.listener(|s, _, w, cx| s.rename_me(w, cx))).into_any_element()
                         } else {
                             name.into_any_element()
                         }
@@ -677,7 +672,7 @@ impl Shell {
                         self.snap.connected.then(|| self.link_line(cx).into_any_element())
                     }),
             )
-            .child(icon_button("settings-btn", "icons/settings.svg", t("set.open"), color::bright()).on_click(cx.listener(|s, _, w, cx| s.open_settings(crate::dialogs::SetTab::General, w, cx))))
+            .child(icon_button("settings-btn", "icons/settings.svg", t("set.open")).on_click(cx.listener(|s, _, w, cx| s.open_settings(crate::dialogs::SetTab::General, w, cx))))
     }
 
     /// Home's side panel: every private chat, newest first, then people online in a shared
@@ -747,7 +742,7 @@ impl Shell {
                         .id("dm-online-in")
                         .text_xs()
                         .text_color(rgb(if via.is_some() { color::green() } else { color::quiet() }))
-                        .when(via.is_some(), |x| x.cursor_pointer().hover(|s| s.underline()))
+                        .when(via.is_some(), |x| x.keyed().cursor_pointer().hover(|s| s.underline()))
                         .child(match &via {
                             Some(r) => tf("lay.online_in", &[("room", &label(r))]).to_string(),
                             None => t("lay.offline").to_string(),
@@ -776,7 +771,7 @@ impl Shell {
                 .px_2()
                 .rounded_md()
                 .when((p.away || p.connecting) && !me, |d| d.opacity(0.55))
-                .when(!me, |d| d.cursor_pointer().hover(|s| s.bg(rgb(color::hover()))))
+                .when(!me, |d| d.keyed().cursor_pointer().hover(|s| s.bg(rgb(color::hover()))))
                 .child(crate::with_moon(avatar(&p.name), p.idle, color::side()))
                 .when_some(p.idle, |d, secs| d.tooltip(crate::tip::tip(crate::idle_text(secs))))
                 .child(
@@ -830,6 +825,7 @@ impl Shell {
         let tab = |id: &'static str, label: String, on: bool| {
             div()
                 .id(id)
+                .keyed()
                 .h(px(30.))
                 .px_3()
                 .flex()
@@ -874,7 +870,7 @@ impl Shell {
             .child(self.search_box())
             .when(self.snap.direct.is_none(), |d| {
                 let on = self.people_shown();
-                d.child(icon_button("people-toggle", "icons/users.svg", t(if on { "lay.hide_people" } else { "lay.show_people" }), color::bright()).when(on, |b| b.text_color(rgb(color::bright()))).on_click(cx.listener(move |s, _, _, cx| s.set_people(!on, cx))))
+                d.child(icon_button("people-toggle", "icons/users.svg", t(if on { "lay.hide_people" } else { "lay.show_people" })).selected(on).on_click(cx.listener(move |s, _, _, cx| s.set_people(!on, cx))))
             });
         // A narrow window: its tabs in place of the header; the streams and the people tabs.
         let narrow = self.narrow();
@@ -936,6 +932,7 @@ impl Shell {
                 // "Chat only": the stream goes on; this bar says so and brings it back.
                 div()
                     .id("chat-only-bar")
+                    .keyed()
                     .flex_none()
                     .mx_4()
                     .mt_3()
@@ -960,6 +957,7 @@ impl Shell {
             } else if folded {
                 div()
                     .id("stage-folded")
+                    .keyed()
                     .flex_none()
                     .mx_4()
                     .mt_3()
@@ -1044,6 +1042,7 @@ impl Shell {
                     .child(
                         div()
                             .id("history-open")
+                            .keyed()
                             .flex_none()
                             .mr_4()
                             .mb_4()
@@ -1068,6 +1067,7 @@ impl Shell {
             let unread = chats::chat_unread_rooms().get(&self.snap.room).copied().unwrap_or(0);
             div()
                 .id("chat-folded")
+                .keyed()
                 .flex_none()
                 .mx_4()
                 .mb_4()
@@ -1118,16 +1118,10 @@ impl Shell {
             .child(chat)
             // Tests: where the middle ends against the window's bottom.
             .child(
-                canvas(
-                    move |b, w, _| {
-                        overflow.set((f32::from(b.origin.y) - f32::from(w.viewport_size().height)).max(0.));
-                        center.set((f32::from(b.origin.x), f32::from(b.size.width)));
-                    },
-                    |_, _, _, _| {},
-                )
-                .w_full()
-                .h(px(0.))
-                .flex_none(),
+                div().w_full().h(px(0.)).flex_none().on_prepaint(move |b, w, _| {
+                    overflow.set((f32::from(b.origin.y) - f32::from(w.viewport_size().height)).max(0.));
+                    center.set((f32::from(b.origin.x), f32::from(b.size.width)));
+                }),
             )
             // Dragging the stage's edge: anywhere over the middle, until the button is let go.
             .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
@@ -1151,6 +1145,7 @@ impl Shell {
                 let id = p.id;
                 div()
                     .id(SharedString::from(format!("watch-{id}")))
+                    .keyed()
                     .flex()
                     .items_center()
                     .gap_1p5()
@@ -1177,6 +1172,7 @@ impl Shell {
             let on = !studio && self.layout.tab == n;
             div()
                 .id(id)
+                .keyed()
                 .flex_1()
                 .h(px(30.))
                 .flex()
@@ -1233,7 +1229,7 @@ impl Shell {
             .child(
                 div()
                     .relative()
-                    .child(icon_button("drawer", "icons/menu.svg", t("lay.menu"), color::bright()).on_click(cx.listener(|s, _, _, cx| {
+                    .child(icon_button("drawer", "icons/menu.svg", t("lay.menu")).on_click(cx.listener(|s, _, _, cx| {
                         s.layout.drawer = !s.layout.drawer;
                         cx.notify();
                     })))
@@ -1241,7 +1237,7 @@ impl Shell {
             )
             .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(title))
             .when(self.snap.connected || self.chat.home, |d| {
-                d.child(icon_button("narrow-search", "icons/search.svg", t("search.title"), color::bright()).when(searching, |b| b.text_color(rgb(color::accent()))).on_click(cx.listener(move |s, _, _, cx| {
+                d.child(icon_button("narrow-search", "icons/search.svg", t("search.title")).selected(searching).on_click(cx.listener(move |s, _, _, cx| {
                     s.search.open = !searching;
                     cx.notify();
                 })))

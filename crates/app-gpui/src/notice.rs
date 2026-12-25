@@ -125,25 +125,15 @@ impl Shell {
                 row(0x3b2326, ui::DANGER_TEXT, e.clone().into())
                     .when_some(again, |d, a| {
                         d.child(
-                            div()
-                                .id("notice-again")
-                                .flex_none()
-                                .h(px(28.))
-                                .px_3()
-                                .flex()
-                                .items_center()
-                                .rounded_md()
+                            Button::new("notice-again")
                                 .cursor_pointer()
-                                .bg(rgb(0x5c3035))
-                                .hover(|s| s.bg(rgb(0x6d3a40)))
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xffffff))
-                                .child(t("notice.again"))
+                                .danger()
+                                .small()
+                                .label(t("notice.again"))
                                 .on_click(cx.listener(move |s, _, _, cx| s.again(a.clone(), cx))),
                         )
                     })
-                    .child(crate::icon_button("notice-close", "icons/x.svg", t("notice.close"), color::bright()).size_6().on_click(cx.listener(|s, _, _, cx| {
+                    .child(crate::icon_button("notice-close", "icons/x.svg", t("notice.close")).on_click(cx.listener(|s, _, _, cx| {
                         s.clear_problem();
                         cx.notify();
                     }))),

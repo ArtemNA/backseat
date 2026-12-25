@@ -4,6 +4,7 @@
 
 use crate::i18n::{num, t, tf};
 use crate::room::{mbit, PRESETS, VIEW_MODES};
+use crate::ui::Keyed as _;
 use crate::{color, tip, ui, Shell};
 use backseat_core::{self as core, sampler::WatchStats, PeerView};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -134,6 +135,7 @@ impl Shell {
             let open = self.watch_menu.is_some_and(|m| m.id == id && m.what == Opened::Quality);
             div()
                 .id(SharedString::from(format!("bar-mode-{id}")))
+                .keyed()
                 .flex_shrink(1.)
                 .min_w(px(60.))
                 .h(px(28.))
@@ -234,20 +236,7 @@ impl Shell {
                     .child(ui::hr())
                     .child(ui::cap(tf("tile.bitrate", &[("unit", &t("unit.mbit"))])).px_2().pt_1().pb_2())
                     .child(div().px_2().pb_1p5().flex().flex_wrap().gap_1p5().children((0..=PRESETS.len()).map(|i| {
-                        let on = kbit == i;
-                        div()
-                            .id(SharedString::from(format!("quality-kbit-{i}")))
-                            .h(px(28.))
-                            .px_2p5()
-                            .flex()
-                            .items_center()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_size(px(13.))
-                            .bg(rgb(if on { color::accent() } else { color::hover() }))
-                            .text_color(rgb(if on { color::on_accent() } else { color::text() }))
-                            .hover(|s| s.opacity(0.85))
-                            .child(if i == 0 { t("tile.auto") } else { mbit(PRESETS[i - 1]).into() })
+                        ui::choice(SharedString::from(format!("quality-kbit-{i}")), if i == 0 { t("tile.auto") } else { mbit(PRESETS[i - 1]).into() }, kbit == i)
                             .on_click(cx.listener(move |s, _, _, cx| s.pick_quality(id, None, Some(i), cx)))
                     })))
                     .child(div().px_2().pt_1().pb_1p5().text_xs().text_color(rgb(color::muted())).child(now))

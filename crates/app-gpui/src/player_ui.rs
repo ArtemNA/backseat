@@ -1,19 +1,21 @@
 //! The chat's player (0.5, `core::player`): over the chat as the big picture is - a dimmed
 //! window, the video in the middle (its own process's window, placed here), under it play or
-//! pause, where it is (a click on the bar goes there), the volume, close (or Esc). A sound file
-//! has the same bar with no picture. Opening runs off the UI thread.
+//! pause, where it is (a click on the bar or a drag goes there), the volume, close (or Esc).
+//! A sound file has the same bar with no picture. Opening runs off the UI thread.
 
 use crate::i18n::{t, tf};
+use crate::seek::Seek;
 use crate::{color, Shell};
 use backseat_core as core;
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::base::{ElementExt as _, FocusTrapElement as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
 
 thread_local! {
-    /// The progress bar's place on screen (for a click on it), and the picture's last place sent.
-    static BAR: Cell<(f32, f32)> = const { Cell::new((0.0, 0.0)) };
+    /// The picture's last place sent.
     static PLACED: Cell<Option<(i32, i32, i32, i32)>> = const { Cell::new(None) };
     /// The volume shown (0..2); the player starts at 1.
     static VOLUME: Cell<f64> = const { Cell::new(1.0) };
@@ -52,6 +54,7 @@ impl Shell {
     pub(crate) fn open_player(&mut self, path: std::path::PathBuf, name: String, cx: &mut Context<Self>) {
         let parent = crate::hwnd().0 as isize;
         PLACED.with(|p| p.set(None));
+        self.player_seek = None;
         VOLUME.with(|v| v.set(1.0));
         let task = cx.background_executor().spawn(async move { core::player::open(parent, &path, &name) });
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
@@ -69,15 +72,30 @@ impl Shell {
 
     pub(crate) fn close_player(&mut self, cx: &mut Context<Self>) {
         PLACED.with(|p| p.set(None));
+        self.player_seek = None;
         core::player::close();
         cx.notify();
     }
 
     /// The player over the window, while one is open.
     pub fn player_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let v = core::player::view()?;
+        let Some(v) = core::player::view() else {
+            self.player_seek = None;
+            // Its bar and buttons may have had the keyboard: back to who had it before.
+            if let Some(f) = self.player_from.take() {
+                f.focus(window, cx);
+            } else if self.player_focus.contains_focused(window, cx) {
+                window.blur(cx);
+            }
+            return None;
+        };
+        if self.player_seek.is_none() && self.player_from.is_none() {
+            self.player_from = window.focused(cx);
+            self.player_focus.focus(window, cx);
+        }
         let (pos, dur) = (v.pos_ms, v.dur_ms);
-        let frac = if dur > 0 { (pos as f32 / dur as f32).clamp(0.0, 1.0) } else { 0.0 };
+        let seek = self.player_seek.get_or_insert_with(|| Seek::new(cx, |ms| core::player::control("seek", ms as f64)));
+        let (bar, pos) = seek.draw(pos, dur, window, cx);
         let playing = v.playing && !v.ended;
         let volume = VOLUME.with(|x| x.get());
         // The picture's box: 16:9 within the window, at most 960 wide.
@@ -85,46 +103,15 @@ impl Shell {
         let w = (f32::from(vp.width) - 120.0).clamp(240.0, 960.0);
         let h = (w * 9.0 / 16.0).min(f32::from(vp.height) - 220.0).max(120.0);
         let picture = v.has_video.then(|| {
-            canvas(
-                move |b, window, _| {
-                    let s = window.scale_factor();
-                    let rect = ((f32::from(b.origin.x) * s).round() as i32, (f32::from(b.origin.y) * s).round() as i32, (f32::from(b.size.width) * s).round() as i32, (f32::from(b.size.height) * s).round() as i32);
-                    if PLACED.with(|p| p.get()) != Some(rect) {
-                        PLACED.with(|p| p.set(Some(rect)));
-                        core::player::place(Some(rect));
-                    }
-                },
-                |_, _, _, _| {},
-            )
-            .w(px(w))
-            .h(px(h))
-            .bg(rgb(0x000000))
-        });
-        let btn = |id: &'static str, icon: &'static str| div().id(id).flex_none().p_2().rounded_md().cursor_pointer().text_color(rgb(color::bright())).hover(|s| s.bg(rgb(color::hover()))).child(Icon::default().path(icon).small());
-        let bar = div()
-            .id("player-bar")
-            .flex_1()
-            .h(px(18.))
-            .flex()
-            .items_center()
-            .cursor_pointer()
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .h(px(6.))
-                    .rounded_full()
-                    .bg(rgb(color::code()))
-                    .child(div().absolute().left_0().top_0().h(px(6.)).rounded_full().bg(rgb(color::accent())).w(relative(frac)))
-                    .child(canvas(|b, _, _| BAR.with(|c| c.set((f32::from(b.origin.x), f32::from(b.size.width)))), |_, _, _, _| {}).absolute().inset_0()),
-            )
-            .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, _, _| {
-                let (x0, wd) = BAR.with(|c| c.get());
-                if wd > 0.0 && dur > 0 {
-                    let f = ((f32::from(e.position.x) - x0) / wd).clamp(0.0, 1.0) as f64;
-                    core::player::control("seek", f * dur as f64);
+            div().w(px(w)).h(px(h)).bg(rgb(0x000000)).on_prepaint(|b, window, _| {
+                let rect = crate::ui::physical(b, window);
+                if PLACED.with(|p| p.get()) != Some(rect) {
+                    PLACED.with(|p| p.set(Some(rect)));
+                    core::player::place(Some(rect));
                 }
-            });
+            })
+        });
+        let btn = |id: &'static str, icon: &'static str| Button::new(id).ghost().cursor_pointer().icon(Icon::default().path(icon));
         let controls = div()
             .w(px(w))
             .flex()
@@ -132,7 +119,7 @@ impl Shell {
             .gap_2()
             .child(btn("player-play", if playing { "icons/pause.svg" } else { "icons/play.svg" }).on_click(move |_, _, _| core::player::control(if playing { "pause" } else { "play" }, 0.0)))
             .child(div().flex_none().text_xs().text_color(rgb(color::text())).child(format!("{} / {}", clock(pos), if dur > 0 { clock(dur) } else { "-:--".into() })))
-            .child(bar)
+            .child(div().flex_1().px_2().cursor_pointer().child(bar))
             .child(btn("player-quieter", "icons/volume-1.svg").on_click(cx.listener(move |_, _, _, cx| {
                 let v = (volume - 0.1).max(0.0);
                 VOLUME.with(|x| x.set(v));
@@ -159,7 +146,6 @@ impl Shell {
         };
         Some(
             div()
-                .id("player")
                 .absolute()
                 .inset_0()
                 .occlude()
@@ -185,6 +171,7 @@ impl Shell {
                         .when_some(status, |d, s| d.child(div().w(px(w)).text_xs().text_color(rgb(color::muted())).child(s)))
                         .child(controls),
                 )
+                .focus_trap("player", &self.player_focus)
                 .into_any_element(),
         )
     }

@@ -5,10 +5,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod chat_ui;
+mod seek;
 mod seltext;
 mod dialogs;
 mod theme;
 mod layout;
+mod rows;
 mod search_ui;
 mod api_chat;
 mod phone_ui;
@@ -33,6 +35,7 @@ mod tray;
 mod autostart;
 mod api;
 
+use crate::ui::Keyed as _;
 use backseat_core::{self as core, App as Core, Snapshot};
 use gpui_kit::component::{Sizable as _, Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -205,6 +208,12 @@ struct Shell {
     over_seen: std::collections::HashMap<String, std::time::Instant>,
     /// Search over the messages (`search_ui`).
     search: search_ui::SearchPanel,
+    /// The bar of the open player.
+    player_seek: Option<seek::Seek>,
+    /// Who had the keyboard when it opened.
+    player_from: Option<FocusHandle>,
+    /// The player's own: while it is open, Tab stays within it.
+    player_focus: FocusHandle,
 }
 
 /// One value of the state file.
@@ -266,7 +275,7 @@ impl Shell {
         let join = join::Join::new(window, cx);
         let chat = chat_ui::ChatPanel::new(window, cx);
         let search = search_ui::SearchPanel::new(window, cx);
-        let mut shell = Shell { core, watch_menu: None, notice_hold: Default::default(), snap, rooms, current: None, joining: false, asked: None, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, error_again: None, failed: None, copied: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, old_hidden: Default::default(), delay_offer: false, voice_menu: None, link_menu: None, dialog_win: None, dialog_win_busy: false, main_win: Some(window.window_handle()), link_at: None, my_link: Default::default(), game_menu: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), over_seen: Default::default(), search };
+        let mut shell = Shell { core, watch_menu: None, notice_hold: Default::default(), snap, rooms, current: None, joining: false, asked: None, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, error_again: None, failed: None, copied: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, old_hidden: Default::default(), delay_offer: false, voice_menu: None, link_menu: None, dialog_win: None, dialog_win_busy: false, main_win: Some(window.window_handle()), link_at: None, my_link: Default::default(), game_menu: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), over_seen: Default::default(), search, player_seek: None, player_from: None, player_focus: cx.focus_handle() };
         voice_ui::apply_settings(&shell.core);
         delay_ui::apply();
         // Before any room opens: what the app did when it went down moments ago comes back.
@@ -1046,6 +1055,7 @@ impl Shell {
         .child(
             div()
                 .id("home")
+                .keyed_around()
                 .relative()
                 .size_12()
                 .flex_none()
@@ -1054,9 +1064,9 @@ impl Shell {
                 .justify_center()
                 .rounded(px(if home { 16. } else { 24. }))
                 .bg(rgb(if home { color::accent() } else { color::main() }))
-                .text_color(rgb(color::bright()))
+                .text_color(rgb(if home { color::on_accent() } else { color::bright() }))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(color::accent())).rounded(px(16.)))
+                .hover(|s| s.bg(rgb(color::accent())).text_color(rgb(color::on_accent())).rounded(px(16.)))
                 .child(gpui_kit::component::Icon::default().path("icons/message-square.svg").size_6())
                 .when(dm_unread > 0, |d| d.child(div().absolute().right(px(-4.)).bottom(px(-4.)).min_w(px(18.)).h(px(18.)).px_1().rounded_full().border_2().border_color(rgb(color::rail())).bg(rgb(color::live())).flex().items_center().justify_center().text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child(dm_unread.min(99).to_string())))
                 .tooltip(tip::tip(t("lay.home")))
@@ -1075,6 +1085,7 @@ impl Shell {
             let room = r.clone();
             div()
                 .id(("room", i))
+                .keyed_around()
                 .relative()
                 .when(unread > 0, |d| d.child(div().absolute().right(px(-4.)).bottom(px(-4.)).min_w(px(18.)).h(px(18.)).px_1().rounded_full().border_2().border_color(rgb(color::rail())).bg(rgb(color::live())).flex().items_center().justify_center().text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(unread.min(99).to_string())))
                 .when(kept && mark.is_none(), |d| d.child(div().absolute().right(px(-2.)).bottom(px(-2.)).size(px(16.)).rounded_full().bg(rgb(color::rail())).flex().items_center().justify_center().child(div().size(px(10.)).rounded_full().bg(rgb(color::green())))))
@@ -1134,6 +1145,7 @@ impl Shell {
         .child(
             div()
                 .id("add-room")
+                .keyed_around()
                 .size_12()
                 .flex_none()
                 .flex()
@@ -1189,7 +1201,7 @@ impl Shell {
                     }),
             )
             .child(
-                icon_button("voice-mic", if mic_off { "icons/mic-off.svg" } else { "icons/mic.svg" }, t(if mic_off { "voice.unmute" } else { "voice.mute" }), color::bright())
+                icon_button("voice-mic", if mic_off { "icons/mic-off.svg" } else { "icons/mic.svg" }, t(if mic_off { "voice.unmute" } else { "voice.mute" }))
                     .when(mic_off, |d| d.text_color(rgb(color::live())))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         core::set_mic_muted(&s.core, !mic_off);
@@ -1198,7 +1210,7 @@ impl Shell {
                     })),
             )
             .child(
-                icon_button("voice-deaf", if deaf { "icons/headphone-off.svg" } else { "icons/headphones.svg" }, t(if deaf { "voice.undeafen" } else { "voice.deafen" }), color::bright())
+                icon_button("voice-deaf", if deaf { "icons/headphone-off.svg" } else { "icons/headphones.svg" }, t(if deaf { "voice.undeafen" } else { "voice.deafen" }))
                     .when(deaf, |d| d.text_color(rgb(color::live())))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         core::set_deafened(&s.core, !deaf);
@@ -1206,7 +1218,7 @@ impl Shell {
                         cx.notify();
                     })),
             )
-            .child(icon_button("voice-leave", "icons/phone-off.svg", t("voice.leave"), color::live()).text_color(rgb(ui::DANGER_TEXT)).on_click(cx.listener(|s, _, _, cx| {
+            .child(icon_button("voice-leave", "icons/phone-off.svg", t("voice.leave")).text_color(rgb(ui::DANGER_TEXT)).on_click(cx.listener(|s, _, _, cx| {
                 let c = s.core.clone();
                 s.in_order_then_tick(move || core::leave_voice(&c), cx);
             })))
@@ -1277,18 +1289,12 @@ impl Shell {
     /// download has no progress to show), or a newer version to install.
     fn update_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         use gpui_kit::component::button::Button;
+        use gpui_kit::component::progress::Progress;
         let bar = || div().flex_none().flex().items_center().gap_3().px_4().h(px(36.)).text_color(rgb(color::bright()));
         if let Some(v) = &self.installing {
-            let track = div().absolute().left_0().right_0().bottom_0().h(px(3.)).bg(rgb(0x2b4f9e)).overflow_hidden().child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .h_full()
-                    .w(relative(0.3))
-                    .bg(rgb(0xffffff))
-                    .with_animation("update-progress", Animation::new(Duration::from_millis(1400)).repeat(), |d, t| d.left(relative(t * 1.3 - 0.3))),
-            );
-            return Some(bar().relative().bg(rgb(color::accent())).child(tf("update.installing", &[("v", v)])).child(track).into_any_element());
+            let text = tf("update.installing", &[("v", v)]);
+            let track = Progress::new("update-bar").loading(true).accessibility_label(text.clone()).xsmall().color(rgb(color::on_accent())).absolute().bottom_0();
+            return Some(bar().relative().bg(rgb(color::accent())).text_color(rgb(color::on_accent())).child(text).child(track).into_any_element());
         }
         let u = self.update.clone().filter(|_| !self.update_hidden)?;
         Some(
@@ -1297,14 +1303,7 @@ impl Shell {
                 .child(div().flex_1().min_w_0().truncate().child(tf("set.available", &[("v", &u.latest)])))
                 .child(Button::new("update-install").cursor_pointer().small().label(t("set.install")).on_click(cx.listener(|s, _, _, cx| s.install_update_now(cx))))
                 .child(
-                    div()
-                        .id("update-hide")
-                        .cursor_pointer()
-                        .px_1()
-                        .text_color(rgb(0xd7f5df))
-                        .hover(|d| d.text_color(rgb(0xffffff)))
-                        .child("✕")
-                        .tooltip(crate::tip::tip(t("update.later")))
+                    icon_button("update-hide", "icons/x.svg", t("update.later"))
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.update_hidden = true;
                             cx.notify();
@@ -1368,21 +1367,14 @@ pub(crate) fn beta() -> Div {
     div().ml_1p5().px(px(5.)).py(px(1.)).rounded(px(4.)).bg(rgb(0xb5652a)).text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child("BETA")
 }
 
-/// A small icon button in a header: grey, `hover` colour under the pointer, a tooltip.
-pub(crate) fn icon_button(id: &'static str, icon: &'static str, tip: SharedString, hover: u32) -> Stateful<Div> {
+/// A small icon button with a tooltip.
+pub(crate) fn icon_button(id: &'static str, icon: &'static str, tip: SharedString) -> gpui_kit::component::button::Button {
+    use gpui_kit::component::button::{Button, ButtonVariants as _};
     use gpui_kit::component::{Icon, Sizable as _};
-    div()
-        .id(id)
-        .size_7()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_md()
-        .cursor_pointer()
-        .text_color(rgb(color::muted()))
-        .hover(move |s| s.text_color(rgb(hover)).bg(rgb(color::hover())))
-        .tooltip(crate::tip::tip(tip.clone()))
-        .child(Icon::default().path(icon).small())
+    let mut b = Button::new(id).ghost().small().cursor_pointer().icon(Icon::default().path(icon)).accessibility_label(tip.clone());
+    // (Its own tooltip is drawn in the window, under a video.)
+    b.interactivity().tooltip(tip::tip(tip));
+    b
 }
 
 /// A vertical scroll area with its scrollbar on a layer over it, as gpui-kit's own scrollable
@@ -1390,7 +1382,7 @@ pub(crate) fn icon_button(id: &'static str, icon: &'static str, tip: SharedStrin
 /// content: it moved away with it, its thumb stuck at the top. The caller sizes the wrapper this
 /// returns (flex_1, a width); `area` fills it.
 #[track_caller]
-pub(crate) fn scroll_y(area: Stateful<Div>, handle: &ScrollHandle) -> Div {
+pub(crate) fn scroll_y<H: gpui_kit::component::scroll::ScrollbarHandle + Clone>(area: impl IntoElement + Styled, handle: &H) -> Div {
     use gpui_kit::component::scroll::Scrollbar;
     let wrap = div().relative().flex().flex_col().min_h_0().min_w_0();
     let bar = Scrollbar::vertical(handle).id(ElementId::CodeLocation(*std::panic::Location::caller())).viewport_from_layout();
@@ -1504,7 +1496,7 @@ impl Render for Shell {
         self.sync_tiles(window, cx);
         self.theater_chat_to_room(window, cx);
         self.sync_chat(cx);
-        self.chat_images();
+        self.chat_images(cx);
         self.sync_dialog_window(cx);
         // In its own window (`dialog_window`) unless it is one drawn here.
         let dialog = if self.dialog_inline() { self.render_dialog(cx) } else { None };
@@ -1513,9 +1505,9 @@ impl Render for Shell {
         let menu = if inline { self.render_room_menu(cx) } else { None };
         let voice_menu = if inline { self.render_voice_menu(cx) } else { None };
         let msg_menu = if inline { self.render_msg_menu(cx) } else { None };
-        let game_menu = if inline { self.render_game_menu(window, cx) } else { None };
+        let game_menu = if inline { self.render_game_menu(cx) } else { None };
         let watch_menu = if inline { self.render_watch_menu(cx) } else { None };
-        let link_menu = if inline { self.render_link_menu(window, cx) } else { None };
+        let link_menu = if inline { self.render_link_menu(cx) } else { None };
         let theater = self.theater_on();
         let lightbox = self.render_lightbox(cx);
         if self.join_shown() {
@@ -1648,7 +1640,7 @@ impl AssetSource for AppAssets {
     }
 }
 
-/// GPUI (gpui-pre-windows 0.3.12, `handle_size_msg`) does not resize its drawing surface on the
+/// GPUI (gpui_platform_windows 0.3.0, `handle_size_msg`) does not resize its drawing surface on the
 /// first WM_SIZE after the window was minimized (it counts on a call that is not there): a window
 /// that came back at another size, moved by Windows to another monitor meanwhile (the user's
 /// monitor turned off, 2026-12-06), drew only its old size, the rest see-through, until dragged.
@@ -1837,7 +1829,7 @@ fn main() {
         // STREAMER_APP_TEST_SIZE "WxH": the window's size (tests of narrow windows).
         let (w, h) = std::env::var("STREAMER_APP_TEST_SIZE").ok().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)))).unwrap_or((1280., 800.));
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(size(px(w), px(h)), cx)),
+            window_bounds: Some(WindowBounds::centered(None, size(px(w), px(h)), cx)),
             titlebar: Some(TitlebarOptions { title: Some("Backseat".into()), ..Default::default() }),
             show: !hidden,
             focus: !hidden,
@@ -1895,19 +1887,26 @@ fn main() {
             }
             shell
         });
-        if let Err(e) = opened {
-            eprintln!("window: {e}");
-            cx.quit();
-            return;
-        }
-        match tray::start(core.clone()) {
-            Ok(()) => eprintln!("tray: ready"),
-            Err(e) => eprintln!("tray: {e}"),
-        }
-        if hidden {
-            eprintln!("window: started with Windows, hidden in the tray");
-        } else {
-            cx.activate(true);
-        }
+        let core = core.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let opened = opened.await;
+            cx.update(|cx| {
+                if let Err(e) = opened {
+                    eprintln!("window: {e}");
+                    cx.quit();
+                    return;
+                }
+                match tray::start(core) {
+                    Ok(()) => eprintln!("tray: ready"),
+                    Err(e) => eprintln!("tray: {e}"),
+                }
+                if hidden {
+                    eprintln!("window: started with Windows, hidden in the tray");
+                } else {
+                    cx.activate(true);
+                }
+            });
+        })
+        .detach();
     });
 }
