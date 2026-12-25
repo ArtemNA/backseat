@@ -151,6 +151,16 @@ impl Client {
         self.send(ClientMsg::Relay).await;
         self.next().await
     }
+
+    /// As `ask`, for a login, where phones may stream: how much of the month is used is told as it
+    /// changes, maybe just before the answer.
+    async fn ask_login(&mut self) -> protocol::relay::Login {
+        let mut m = self.ask().await;
+        while matches!(m, ServerMsg::Relay { login: None, .. }) {
+            m = self.next().await;
+        }
+        login(m)
+    }
 }
 
 fn login(m: ServerMsg) -> protocol::relay::Login {
@@ -340,10 +350,10 @@ async fn a_handover_borrows_the_relay_of_its_maker_s_room() {
     assert!(rules.expect("for who comes to them too").allow.chat);
     assert!(matches!(pc.next().await, ServerMsg::PeerJoined { .. }));
     for c in [&mut pc, &mut phone] {
-        let l = login(c.ask().await);
+        let l = c.ask_login().await;
         let left = l.ends.unwrap() - protocol::temp::now();
         assert!((590..=600).contains(&left), "{left} s");
-        assert_eq!(login(c.ask().await), l, "asked again: the same one");
+        assert_eq!(c.ask_login().await, l, "asked again: the same one");
     }
     let f = f.lock().unwrap();
     assert_eq!((f.made, f.ttls.as_slice()), (2, &[600, 600][..]));
