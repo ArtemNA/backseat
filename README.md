@@ -89,7 +89,7 @@ good connection) and the picture as sharp as your upload allows.
   allowed; anything else waits for your click. Received sound and video play in the app's
   own player.
 - **Your game, as in Discord:** Backseat shows the others the game you play (from your
-  Steam, Epic, GOG, Xbox or other library), and its button streams that game in one click
+  Steam, Epic, GOG, Xbox or other library), and its button streams that game in one click.
   Shown per room, or turned off everywhere.
 - **One connection per friend:** voice, streams, chat and files share it, so joining voice
   or opening a stream starts at once, and after a network drop it all comes back together.
@@ -205,7 +205,8 @@ the invite's page, open on a computer. A link you got on the phone itself: on An
 opens Backseat with the invite; on an iPhone no link can open the app, so copy it on that page and paste it after *+*.
 
 **One profile, two devices.** The others see one person. Chat works on both, and they give
-each other what one of them missed when both are online. Voice and watching are on one at a
+each other what one of them missed when both are online. What you read on one is read on the
+other, and a message nobody has yet can be cancelled on either (both on 0.6.0-beta.3 or later). Voice and watching are on one at a
 time: the one that started last has it, and the other leaves by itself. You are asked first.
 
 **Notifications** come while the app is closed: the installed app asks about them once, when you

@@ -4,18 +4,29 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 ## 0.6.0-beta.3
 
+**A phone connects and shows a stream sooner.** Where only the server's relay gets through, the page now goes over it after 2 seconds instead of 8 and looks for a direct way beside it at once: the pair moves there when there is one. With a friend's app older than 0.6.0-beta.2 it takes as long as before. The sign over a stream that is starting leaves with the first picture, and a slow start is not begun again. A tap on the stream no longer presses what is behind it.
+
 **Cancel a message nobody has yet.** Your own message that is not delivered has *Cancel* beside it, on the PC and on the phone. It goes from both of your devices and is never sent. Once someone has it, or a notification with it went to their phone, it can no longer be cancelled; if it turns out that they got it while you cancelled it, it comes back.
 
 **Read on one device, read on the other.** What you read on the phone is no longer unread on the PC, and the other way round, in private chats and in rooms: at once when both are online, else as soon as they meet. What is unread now also stays unread after a restart of the app. For both of these your two devices need this version; your friends do not.
 
 **One person with two devices is one in the list at once.** After an update or a restart, a friend with a PC and a phone was shown twice until both had connected directly, which a phone may never do. Each device now signs, through the server, which member it is, and an app that already knows the friend's key shows one row right away. The server sees no key, and the signature lets nobody in: chat, voice and streams wait for the connection's own proof as before. Someone whose key your app does not know yet is still two rows until the first connection. Both sides need this version; older ones ignore the signature and need no update of the server.
 
+**Backseat on a Mac or Linux, in the browser.** The [web page](https://artemna.github.io/backseat/) now opens there at once and looks like the Windows app: voice, chat with files, watching streams and notifications, with a new profile made on the spot or the one from your PC. It can be installed as an app, but does not have to be. A profile made in a browser is only there, so the page offers to save its file.
+
+**Invites for phones, Macs and Linux.** The page of an invite link now has a QR code with the same link: on a phone press *+*, *Scan a QR code*. Opened on Android, a Mac or Linux, the page's button brings the invite into the web app, also while you still make a profile there. On an iPhone, where no link can open an installed web app, the page says how to copy it over. The QR code and the button need the server's new version, behind HTTPS.
+
+**A new profile on a phone.** Without Backseat on a PC, a phone can now start with a profile of its own. The QR code stays the first choice, and the app asks before it makes a second person of you.
+
 - On a phone, the list of members shows one row for each person, and closing and opening the page quickly no longer lists you several times.
 - On a phone, a swipe from the left edge does what the *back* button at the top left does, the same on an iPhone and on Android. The page goes with the finger, over the one it leads to. The main screens have no such button, and a swipe does nothing there.
 - On an iPhone, letters no longer grow in parts of the page after the phone has been on its side.
-- On a phone and in the browser, a stream's bitrate can be chosen apart from its size: 2 to 20 Mbit/s directly, never more than the streamer's own, and 2 or 4 Mbit/s through the relay. Works with streamers on older versions.
+- On a phone and in the browser, a stream's bitrate can be chosen apart from its size: 2 to 20 Mbit/s directly, never more than the streamer's own, and on a phone 2 or 4 Mbit/s through the relay, where the server allows it. Works with streamers on older versions.
 - On a phone, the page that scans the QR code no longer jumps to its top, and *Cancel* is always in sight.
 - On a phone, your PC is in your own row of that list (*You · in voice on your other device*), also while it is still being connected, and a friend who is in the room is no longer listed again under *Others who wrote here*. Works with friends and PCs on older versions.
+
+In the Windows app:
+
 - When a phone or a friend leaves the room, the app no longer shows the error "no peer … in this room".
 - The tooltip of a button no longer stays over the video, or over full screen after a click on "Fullscreen (F11)".
 - After the network held a stream back for about 0.6 s, the picture could stand for up to 0.68 s; now it is about half a second again.
@@ -26,14 +37,6 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 - "Showing 25 of 60 fps" over a stream now appears only when the window itself does not keep up, not when the network delivers the frames in bunches.
 - A hidden spoiler in text you select in the chat is copied as "[spoiler]".
 - The click that brings Backseat back in front from a game no longer closes the open settings or the "Start streaming" dialog.
-
-**A phone connects and shows a stream sooner.** Where only the server's relay gets through, the page now goes over it after 2 seconds instead of 8 and looks for a direct way beside it at once: the pair moves there when there is one. With a friend's app older than 0.6.0-beta.2 it takes as long as before. The sign over a stream that is starting leaves with the first picture, and a slow start is not begun again. A tap on the stream no longer presses what is behind it.
-
-**Backseat on a Mac or Linux, in the browser.** The [web page](https://artemna.github.io/backseat/) now opens there at once and looks like the Windows app: voice, chat with files, watching streams and notifications, with a new profile made on the spot or the one from your PC. It can be installed as an app, but does not have to be. A profile made in a browser is only there, so the page offers to save its file.
-
-**Invites for phones, Macs and Linux.** The page of an invite link now has a QR code with the same link: on a phone press *+*, *Scan a QR code*. Opened on Android, a Mac or Linux, the page's button brings the invite into the web app, also while you still make a profile there. On an iPhone, where no link can open an installed web app, the page says how to copy it over. The QR code and the button need the server's new version, behind HTTPS.
-
-**A new profile on a phone.** Without Backseat on a PC, a phone can now start with a profile of its own. The QR code stays the first choice, and the app asks before it makes a second person of you.
 
 ## 0.6.0-beta.2
 

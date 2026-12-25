@@ -836,6 +836,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     placeStage();
   };
   const placeStage = () => {
+    // A page on its way with a finger is not where it will be: `slide.over` places it.
+    if (slide) return;
     const now = mode();
     let box = null;
     const all = root.getBoundingClientRect();
@@ -1348,6 +1350,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
         moved.classList.remove('slides', 'settles');
         root.classList.remove('bares');
         for (const name of ['--far', '--gone']) moved.style.removeProperty(name);
+        placeStage();
       };
       return {
         settles: false, over,
