@@ -751,8 +751,9 @@ impl Shell {
             .child(small(t("direct.about")))
             .child(
                 crate::ui::choices("role")
-                    .child(crate::ui::choice("r-invite", t("direct.role_invite"), role == Role::Invite).on_click(cx.listener(|s, _, w, cx| s.set_role(Role::Invite, w, cx))))
-                    .child(crate::ui::choice("r-answer", t("direct.role_answer"), role == Role::Answer).on_click(cx.listener(|s, _, w, cx| s.set_role(Role::Answer, w, cx)))),
+                    .w_full()
+                    .child(crate::ui::choice("r-invite", t("direct.role_invite"), role == Role::Invite).flex_grow_1().on_click(cx.listener(|s, _, w, cx| s.set_role(Role::Invite, w, cx))))
+                    .child(crate::ui::choice("r-answer", t("direct.role_answer"), role == Role::Answer).flex_grow_1().on_click(cx.listener(|s, _, w, cx| s.set_role(Role::Answer, w, cx)))),
             );
         let busy_label = |idle: &str| t(if making { "direct.making" } else { idle });
         match (role, st.invite.is_some(), st.answer.is_some()) {

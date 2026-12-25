@@ -4,7 +4,7 @@
 use crate::color;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::radio::Radio;
-use gpui_kit::component::{Icon, Selectable as _, Sizable as _};
+use gpui_kit::component::{Icon, Selectable as _, Sizable as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -48,6 +48,12 @@ pub fn menu(id: &'static str, width: f32) -> Stateful<Div> {
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
 }
 
+/// How a row the keyboard is on looks: a frame, as the library's controls have, but inside the
+/// row (a scrolled list cuts off what is outside it).
+pub fn focus_frame(s: StyleRefinement) -> StyleRefinement {
+    s.bg(rgb(color::hover())).shadow(vec![BoxShadow::new(px(0.), px(0.), rgb(color::accent()).into()).spread_radius(px(2.)).inset()])
+}
+
 /// A menu's row: an icon, what it does, and in small under it what that means.
 pub fn item(id: impl Into<ElementId>, icon: &'static str, label: impl Into<SharedString>, sub: Option<SharedString>) -> Stateful<Div> {
     item_colour(id, icon, label, sub, color::text(), color::muted())
@@ -63,7 +69,7 @@ fn item_colour(id: impl Into<ElementId>, icon: &'static str, label: impl Into<Sh
     div()
         .id(id)
         .tab_index(0)
-        .focus_visible(|s| s.bg(rgb(color::hover())))
+        .focus_visible(focus_frame)
         .flex_none()
         .min_h(px(34.))
         .px_2()
@@ -99,7 +105,7 @@ pub fn choice(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool
 /// `choice`s side by side; those that do not fit (a long translation, a narrow window) take
 /// another line, else they are cut off.
 pub fn choices(id: &'static str) -> ButtonGroup {
-    ButtonGroup::new(id).flex_wrap()
+    ButtonGroup::new(id).flex_wrap().with_size(Size::Medium)
 }
 
 /// `b` in the physical pixels of the window's client area (where a video window goes).

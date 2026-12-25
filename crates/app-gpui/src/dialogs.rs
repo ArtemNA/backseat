@@ -1765,7 +1765,7 @@ impl Shell {
             div()
                 .id(id)
                 .tab_index(0)
-                .focus_visible(|s| s.bg(rgb(color::hover())))
+                .focus_visible(ui::focus_frame)
                 .h(px(36.))
                 .flex_none()
                 .px(px(10.))

@@ -309,7 +309,7 @@ impl Shell {
                 .gap_2()
                 .child(div().flex_1())
                 .child(small_text(t("stage.arrange")))
-                .child(crate::ui::choices("arrange").child(opt(0, "stage.auto")).child(opt(1, "stage.row")).child(opt(2, "stage.big")).child(opt(3, "stage.grid")))
+                .child(crate::ui::choices("arrange").small().child(opt(0, "stage.auto")).child(opt(1, "stage.row")).child(opt(2, "stage.big")).child(opt(3, "stage.grid")))
         });
         // Watching (stream-first): the streams to the middle's edges, as theater.
         let ye = self.stream_first();

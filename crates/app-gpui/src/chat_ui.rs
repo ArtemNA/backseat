@@ -1330,7 +1330,7 @@ impl Shell {
         let btn = |label: SharedString, what: &'static str, primary: bool| {
             let id = id.clone();
             Button::new(SharedString::from(format!("file-{what}-{id}")))
-                .xsmall()
+                .small()
                 .cursor_pointer()
                 .when(primary, |b| b.primary())
                 .label(label)
