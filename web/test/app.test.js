@@ -162,6 +162,32 @@ test('one microphone at a time, and none after voice', () => {
   assert.deepEqual([second.stopped, late.stopped], [true, true]);
 });
 
+test('a muted microphone does not come on in our stream when voice is left', () => {
+  const a = app(place({})), [room] = a.places;
+  a.files = {};
+  Object.assign(room.voice, { join() {}, setMic() {}, setState() {}, leave() {} });
+  room.chat = { firstInVoice() {}, setBusy() {} };
+  room.stream = { start() {}, stop() {}, setSound(track) { this.sound = track; } };
+  const mic = () => ({ enabled: true, stopped: false, stop() { this.stopped = true; } });
+  const streams = before => {
+    const track = mic();
+    a.joinVoice(room, track);
+    a.startStream(room, { video: 'camera' }, null);
+    before();
+    a.leaveVoice();
+    const heard = !track.stopped && track.enabled && room.stream.sound === track, said = a.streamHeard;
+    a.endStream();
+    a.setHold(false);
+    a.setSound(true);
+    a.setMic(true);
+    return [heard, said];
+  };
+  assert.deepEqual(streams(() => {}), [true, true], 'it was heard: the stream keeps it');
+  assert.deepEqual(streams(() => a.setMic(false)), [false, false], 'muted');
+  assert.deepEqual(streams(() => a.setSound(false)), [false, false], 'muted with the sound');
+  assert.deepEqual(streams(() => a.setHold(true)), [false, false], 'only while a button is held');
+});
+
 test('a stream closed while the server was away does not come on', () => {
   const a = app(place({})), [room] = a.places, sent = [];
   room.room = { peers: new Map([[1, { id: 1, streaming: true }], [2, { id: 2, streaming: true }], [3, { id: 3, streaming: false }]]), send: m => sent.push(m) };

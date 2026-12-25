@@ -67,8 +67,42 @@ test('three on direct links; the next one waits for a place and is told so', t =
   assert.deepEqual([gets.has(5), told(5)], [true, ['many', 'live']]);
 });
 
+test('who watches keeps their place when another one\u2019s link breaks', t => {
+  const { stream, ask, states, down, relay, link } = setup(t);
+  stream.start({ video: 'camera' }, MOST);
+  for (const id of [2, 3, 4, 5]) ask(id);
+  down.add(2);
+  link('closed', { peer: 2 });
+  assert.deepEqual(states(), { 2: null, 3: 'live', 4: 'live', 5: 'live' });
+  down.delete(2);
+  link('open', { peer: 2 });
+  assert.deepEqual(states(), { 2: 'many', 3: 'live', 4: 'live', 5: 'live' }, 'the one who came meanwhile stays');
+  relay.set(5, {});
+  link('path', { peer: 5 });
+  assert.deepEqual(states(), { 2: 'live', 3: 'live', 4: 'live', 5: 'live' });
+  relay.set(2, {});
+  link('path', { peer: 2 });
+  assert.deepEqual(states(), { 2: 'many', 3: 'live', 4: 'live', 5: 'live' }, 'the relay has its viewer');
+});
+
+test('those who watch are told again once the server is back', t => {
+  const { stream, ask, emit, room, told } = setup(t);
+  stream.start({ video: 'camera' }, MOST);
+  ask(2);
+  stream.pause('card');
+  assert.deepEqual(told(2), ['live', 'paused']);
+  // The page was asleep: this word is lost.
+  const signal = room.signal;
+  room.signal = () => false;
+  stream.pause(null);
+  room.signal = signal;
+  assert.deepEqual(told(2), ['live', 'paused']);
+  emit('welcome', { resumed: true });
+  assert.deepEqual(told(2), ['live', 'paused', 'live']);
+});
+
 test('over the relay one viewer, small, and nobody once it takes no streams', t => {
-  const { stream, relay, ask, gets, states, link, told } = setup(t);
+  const { stream, relay, ask, gets, states, link, told, emit } = setup(t);
   for (const id of [2, 3]) relay.set(id, { kbit: 4000 });
   stream.start({ video: 'camera' }, MOST);
   for (const id of [2, 3, 4, 5, 6]) ask(id, '1080p60 8000');
@@ -83,7 +117,9 @@ test('over the relay one viewer, small, and nobody once it takes no streams', t 
   assert.deepEqual([gets.has(2), states()[2], told(2).at(-1), gets.has(4)], [false, 'relay', 'relay', true]);
   relay.delete(2);
   link('path', { peer: 2 });
-  assert.equal(states()[2], 'live', 'a direct way was found, and it is among the first three');
+  assert.equal(states()[2], 'many', 'a direct way was found, but three watch already');
+  emit('left', 6);
+  assert.deepEqual(states(), { 2: 'live', 3: 'relay', 4: 'live', 5: 'live' });
 });
 
 test('nothing goes to who is not proven, nor over a link that is not open', t => {

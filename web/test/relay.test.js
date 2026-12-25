@@ -313,12 +313,14 @@ test('back to a direct link: the voice goes over one of the two, and the old one
   assert.deepEqual(heard.map(h => h.slice(-2)), [['closed moved', 'open moved'], ['closed moved', 'open moved']]);
   assert.deepEqual([mics([oldA, oldB]).sort(), mics([newA, newB])], [['mic 0', 'mic 1'], [null, null]]);
   assert.equal(links[0].voices(2).length, 1, 'nothing of who is not proven is played');
+  assert.notEqual(links[0].outward(2), null, 'our stream still goes over the relay');
   links[0].prove(2);
   links[1].prove(1);
   assert.deepEqual([mics([oldA, oldB]), mics([newA, newB]).sort()], [[null, null], ['mic 0', 'mic 1']]);
   assert.equal(links[0].voices(2).length, 2, 'theirs may still come on the old one');
   await after(3000);
   assert.deepEqual([live().length, links[0].limits(2), links[0].voices(2).length], [2, null, 1]);
+  assert.equal(links[0].outward(2), null);
 });
 
 test('not proven on the direct link: it is not kept', async t => {

@@ -28,7 +28,7 @@ What is here:
 - `src/stream.js`: our own stream: who watches, what each of them gets (never more than was chosen here),
   the pause. At most 3 people on direct connections and 1 over the server's relay, there at most
   720p30 and 4 Mbit/s: a browser encodes and sends for each viewer apart. A page that watches is told
-  why nothing comes (`s/state`); the app knows no such word and waits.
+  why nothing comes (`s/state`), and the app from 0.6.0-beta.4 on; an older one waits.
 - `src/camera.js`: the phone's camera for it, front or back, and the picture sent while it is paused.
   A phone takes the camera from a page out of sight, so the stream is paused then.
 - `src/screen.js`: a Mac's or Linux's screen, window or tab for it. The whole system's sound is taken only

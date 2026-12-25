@@ -572,6 +572,11 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     card.close();
     ownPaused = false;
   };
+  /** Our stream there ends with it, the camera or the screen too. */
+  const removeRoom = place => {
+    if (app.live === place) endOwn();
+    return app.remove(place);
+  };
   const watchersOf = place => {
     const names = state => place.stream.viewers.filter(v => v.state === state).map(v => place.room.peers.get(v.id)?.name).filter(Boolean).join(', ');
     return { live: names('live'), many: names('many'), relay: names('relay') };
@@ -1316,7 +1321,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       !members.length && h('p', { class: 'quiet' }, text.nobody),
       ...(gone => gone.length ? [h('h2', {}, text.wroteHere), ...gone.map(key => h('div', { class: 'member' }, h('div', { class: 'line' }, face(app.name(key), key, 44), h('div', { class: 'titles' }, h('strong', {}, app.name(key))), iconButton('chat', text.write(app.name(key)), () => goPrivate(app.privateWith(key))))))] : [])(wrote.filter(key => !maybeHere(members, key, app.name(key), engine.sameName))),
       h('button', { type: 'button', class: 'main', onclick: () => invite(place) }, text.invite),
-      h('button', { type: 'button', class: 'plain red', onclick: () => ask(text.removeSure(place.label), () => app.remove(place)) }, text.remove),
+      h('button', { type: 'button', class: 'plain red', onclick: () => ask(text.removeSure(place.label), () => removeRoom(place)) }, text.remove),
     ]);
     const node = h('section', { class: 'room' }, top(text.members, place.label), people);
     node.update = () => people.update();
@@ -1515,7 +1520,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     pc = desktop(root, app, {
       text, settings, clock, day, placed, nameMax: NAME_MAX, titleMax: TITLE_MAX, build: text.build(VERSION, BUILD), at: () => at, holding: () => holding, flowing: () => flowing, update: () => update(),
       goRoom, goPrivate, goHome: () => go({ screen: 'home' }), goAdd: () => go({ screen: 'add' }), back, enter: enterRoom, make: (server, title, name) => enterRoom({ server, room: newCode(), title }, name),
-      invitedTo, invite, copy, toast, warnings, warned, linking, overServer, remove: place => ask(text.removeSure(place.label), () => app.remove(place)),
+      invitedTo, invite, copy, toast, warnings, warned, linking, overServer, remove: place => ask(text.removeSure(place.label), () => removeRoom(place)),
       chat, attachments, undo, lastLine, saidIn, lasting, watch, joinVoice, leave, openVoice, talkButton,
       openQuality, setFull, streamHeard: () => streamSound && settings.streamLoud > 0,
       muteStream: () => { if (!settings.streamLoud) { settings.streamLoud = 100; streamSound = true; setSettings({}); } else streamSound = !streamSound; playStream(); update(); },
