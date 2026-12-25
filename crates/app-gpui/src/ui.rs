@@ -84,7 +84,7 @@ pub fn chevron(icon: &'static str) -> Div {
     div().flex_none().text_color(rgb(color::muted())).child(Icon::default().path(icon).xsmall())
 }
 
-/// One of several in a menu, with a dot by the chosen one.
+/// One of several in a menu, with a tick by the chosen one.
 pub fn radio(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Radio {
     Radio::new(id).label(label.into()).checked(on).px_2().py_1p5()
 }
