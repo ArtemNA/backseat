@@ -105,7 +105,7 @@ impl Shell {
 
     /// Where the game is shown: every saved room, and a direct connection while one is open.
     /// Opens upwards from the click (the bar is at the bottom).
-    pub fn render_game_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn render_game_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let at = self.game_menu?;
         let set = settings();
         let mut rooms: Vec<(String, String)> = self.rooms.iter().map(|r| (r.room.clone(), r.label())).collect();
@@ -129,23 +129,16 @@ impl Shell {
             })
             .collect();
         let empty = boxes.is_empty();
-        let bottom = (window.viewport_size().height - at.y + px(8.)).max(px(0.));
         Some(
-            div()
-                .id("game-menu-backdrop")
-                .absolute()
-                .inset_0()
-                .occlude()
+            crate::ui::backdrop("game-menu-backdrop")
                 .on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| {
                     s.game_menu = None;
                     cx.notify();
                 }))
-                .child(
+                .child(crate::ui::above(
+                    at,
                     div()
                         .id("game-menu")
-                        .absolute()
-                        .left(at.x)
-                        .bottom(bottom)
                         .w(px(260.))
                         .p_3()
                         .gap_2()
@@ -160,7 +153,7 @@ impl Shell {
                         .child(div().text_xs().text_color(rgb(color::muted())).child(t("game.share_hint")))
                         .when(empty, |d| d.child(div().text_xs().text_color(rgb(color::muted())).child(t("game.no_rooms"))))
                         .children(boxes),
-                )
+                ))
                 .into_any_element(),
         )
     }

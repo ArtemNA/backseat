@@ -22,6 +22,12 @@ pub fn at(at: Point<Pixels>, card: impl IntoElement) -> Anchored {
     anchored().position(at).snap_to_window_with_margin(px(8.)).child(card)
 }
 
+/// `card` over `at`, its lower left corner a little above it (what the panel under the rooms
+/// opens), moved back inside the window too.
+pub fn above(at: Point<Pixels>, card: impl IntoElement) -> Anchored {
+    anchored().anchor(Anchor::BottomLeft).position(at - point(px(0.), px(8.))).snap_to_window_with_margin(px(8.)).child(card)
+}
+
 /// A menu's card.
 pub fn menu(id: &'static str, width: f32) -> Stateful<Div> {
     div()

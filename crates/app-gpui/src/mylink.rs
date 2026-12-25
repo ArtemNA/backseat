@@ -49,7 +49,7 @@ impl Shell {
             }))
     }
 
-    pub fn render_link_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn render_link_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let at = self.link_menu?;
         let l = &self.my_link;
         let ms = |v: f64| format!("{:.2} {}", v / 1000.0, t("unit.s"));
@@ -81,12 +81,8 @@ impl Shell {
         let hints: Vec<AnyElement> = l.peers.iter().filter(|p| p.held_ms >= 80.0).map(|p| div().text_xs().text_color(rgb(0xf0d48a)).child(tf("link.held", &[("name", &p.name)])).into_any_element()).collect();
         let row = |label: SharedString, value: String| div().flex().justify_between().gap_2().text_sm().child(div().text_color(rgb(color::muted())).child(label)).child(div().text_color(rgb(color::text())).child(value));
         let mbit = t("unit.mbit");
-        let bottom = (window.viewport_size().height - at.y + px(8.)).max(px(0.));
         let menu = div()
             .id("link-menu")
-            .absolute()
-            .left(at.x)
-            .bottom(bottom)
             .w(px(320.))
             .p_3()
             .gap_2()
@@ -106,16 +102,12 @@ impl Shell {
             .child(row(t("link.getting"), format!("{:.1} {mbit}", l.down_mbit)))
             .when_some(l.server_ms, |d, v| d.child(row(t("link.server"), tf("link.server_ms", &[("ms", &v)]).to_string())));
         Some(
-            div()
-                .id("link-menu-backdrop")
-                .absolute()
-                .inset_0()
-                .occlude()
+            crate::ui::backdrop("link-menu-backdrop")
                 .on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| {
                     s.link_menu = None;
                     cx.notify();
                 }))
-                .child(menu)
+                .child(crate::ui::above(at, menu))
                 .into_any_element(),
         )
     }

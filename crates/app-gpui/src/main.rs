@@ -1277,11 +1277,13 @@ impl Shell {
     /// Across the top of the window: an update being downloaded (with a moving bar, as the
     /// download has no progress to show), or a newer version to install.
     fn update_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use gpui_kit::base::{Progress, ProgressIndicator};
         use gpui_kit::component::button::Button;
         let bar = || div().flex_none().flex().items_center().gap_3().px_4().h(px(36.)).text_color(rgb(color::bright()));
         if let Some(v) = &self.installing {
-            let track = div().absolute().left_0().right_0().bottom_0().h(px(3.)).bg(rgb(0x2b4f9e)).overflow_hidden().child(
-                div()
+            let text = tf("update.installing", &[("v", v)]);
+            let track = Progress::new("update-bar").indeterminate(true).accessibility_label(text.clone()).absolute().left_0().right_0().bottom_0().h(px(3.)).bg(rgb(0x2b4f9e)).overflow_hidden().child(
+                ProgressIndicator::new()
                     .absolute()
                     .top_0()
                     .h_full()
@@ -1289,7 +1291,7 @@ impl Shell {
                     .bg(rgb(0xffffff))
                     .with_animation("update-progress", Animation::new(Duration::from_millis(1400)).repeat(), |d, t| d.left(relative(t * 1.3 - 0.3))),
             );
-            return Some(bar().relative().bg(rgb(color::accent())).child(tf("update.installing", &[("v", v)])).child(track).into_any_element());
+            return Some(bar().relative().bg(rgb(color::accent())).child(text).child(track).into_any_element());
         }
         let u = self.update.clone().filter(|_| !self.update_hidden)?;
         Some(
@@ -1503,9 +1505,9 @@ impl Render for Shell {
         let menu = if inline { self.render_room_menu(cx) } else { None };
         let voice_menu = if inline { self.render_voice_menu(cx) } else { None };
         let msg_menu = if inline { self.render_msg_menu(cx) } else { None };
-        let game_menu = if inline { self.render_game_menu(window, cx) } else { None };
+        let game_menu = if inline { self.render_game_menu(cx) } else { None };
         let watch_menu = if inline { self.render_watch_menu(cx) } else { None };
-        let link_menu = if inline { self.render_link_menu(window, cx) } else { None };
+        let link_menu = if inline { self.render_link_menu(cx) } else { None };
         let theater = self.theater_on();
         let lightbox = self.render_lightbox(cx);
         if self.join_shown() {

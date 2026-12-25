@@ -137,7 +137,7 @@ impl Render for DialogView {
             s.update(cx, |s, cx| match kind {
                 Shows::Dialog(_) => s.render_dialog(cx),
                 // One menu is open at a time; each draws its own see-through backdrop.
-                Shows::Menu => s.render_voice_menu(cx).or_else(|| s.render_room_menu(cx)).or_else(|| s.render_link_menu(window, cx)).or_else(|| s.render_game_menu(window, cx)).or_else(|| s.render_watch_menu(cx)).or_else(|| s.render_msg_menu(cx)),
+                Shows::Menu => s.render_voice_menu(cx).or_else(|| s.render_room_menu(cx)).or_else(|| s.render_link_menu(cx)).or_else(|| s.render_game_menu(cx)).or_else(|| s.render_watch_menu(cx)).or_else(|| s.render_msg_menu(cx)),
             })
         });
         // Nothing focused in the window (just opened, or the field that had it made again):

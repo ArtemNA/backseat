@@ -125,13 +125,10 @@ impl Shell {
                 row(0x3b2326, ui::DANGER_TEXT, e.clone().into())
                     .when_some(again, |d, a| {
                         d.child(
-                            div()
-                                .id("notice-again")
+                            ui::button("notice-again")
                                 .flex_none()
                                 .h(px(28.))
                                 .px_3()
-                                .flex()
-                                .items_center()
                                 .rounded_md()
                                 .cursor_pointer()
                                 .bg(rgb(0x5c3035))
