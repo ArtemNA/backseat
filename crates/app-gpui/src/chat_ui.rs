@@ -111,7 +111,7 @@ pub struct ChatPanel {
     shown_key: String,
     /// Unread in the chat just opened, read before it counts as seen (`sync_chat`).
     opened_unread: u32,
-    /// Only the message box is on screen, under a stream (`sync_chat`).
+    /// Its messages are not on screen (`Shell::history_hidden`, theater).
     history_closed: bool,
     /// A read of the chat runs off the UI thread (`sync_chat`): one at a time.
     reading: bool,
@@ -314,7 +314,7 @@ impl Shell {
     pub fn sync_chat(&mut self, cx: &mut Context<Self>) {
         let room = self.snap.room.clone();
         // STREAMER_DEBUG_THEATER_READS: read at once all the same (the spoiled variant).
-        let history_closed = (self.theater_on() || (self.stream_first() && !self.layout.history)) && std::env::var_os("STREAMER_DEBUG_THEATER_READS").is_none();
+        let history_closed = (self.theater_on() || self.history_hidden()) && std::env::var_os("STREAMER_DEBUG_THEATER_READS").is_none();
         let p = &mut self.chat;
         let gen = chats::chat_gen();
         let room_changed = p.room != room;

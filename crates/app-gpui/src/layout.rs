@@ -235,6 +235,30 @@ impl Shell {
         self.chat.home || studio || self.layout.stage_folded || self.chat_only()
     }
 
+    /// The open chat's messages are not on screen: something else is in their place (our stream's
+    /// page, a narrow window's other tabs or its search), or the chat is folded or its history
+    /// closed under a stream. As `center_room` and `narrow_body` draw it; theater apart.
+    pub fn history_hidden(&self) -> bool {
+        let narrow = self.narrow();
+        if narrow && self.search.open {
+            return true;
+        }
+        if self.chat.home {
+            return false;
+        }
+        if self.layout.studio && self.snap.live.is_some() {
+            return true;
+        }
+        if narrow {
+            return self.layout.tab != 0;
+        }
+        if self.stream_first() {
+            return !self.layout.history;
+        }
+        let me = self.snap.me;
+        self.layout.chat_folded && !self.layout.stage_folded && !self.chat_only() && self.snap.peers.iter().any(|p| p.streaming && p.id != me && p.watching)
+    }
+
     /// The "Chat only" tab is on (a wide or medium window: a narrow one has its own tabs).
     /// STREAMER_DEBUG_CHAT_ONLY_VIDEO: the stream's picture stays shown under it (the spoiled
     /// variant of `chat-only-gate`).
@@ -1199,7 +1223,7 @@ impl Shell {
             .gap_1()
             .border_b_1()
             .border_color(rgb(color::line()))
-            .child(tab("ntab-chat", t("lay.tab_chat").to_string(), 0).when(unread > 0 && self.layout.tab != 0, |d| d.child(badge(unread))))
+            .child(tab("ntab-chat", t("lay.tab_chat").to_string(), 0).when(unread > 0 && (studio || self.layout.tab != 0), |d| d.child(badge(unread))))
             .child(tab("ntab-streams", tf("lay.tab_streams", &[("n", &streams)]).to_string(), 1))
             .child(tab("ntab-people", tf("lay.tab_people", &[("n", &people)]).to_string(), 2))
     }

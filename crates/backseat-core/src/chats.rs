@@ -52,8 +52,8 @@ struct State {
     unread: HashMap<String, u32>,
     /// The chat on screen (its new messages are read at once).
     viewing: Option<(String, String)>,
-    /// Only its box is there, its messages are not (a stream watched with the chat history
-    /// closed): what comes is not read by that.
+    /// Its messages are not on screen (a stream watched with the chat history closed, our own
+    /// stream's page): what comes is not read by that.
     history_closed: bool,
     /// The last name seen for each key.
     names: HashMap<String, String>,
@@ -1072,8 +1072,8 @@ impl State {
 }
 
 /// The chat on screen (None: none). It counts as read here at once; for our other devices, and
-/// after a restart, once the person is there to see it. With `history_closed` only its box is
-/// there: it stays unread until the history opens. Called at every draw.
+/// after a restart, once the person is there to see it. With `history_closed` its messages
+/// are not there: it stays unread until the history opens. Called at every draw.
 pub fn chat_viewing(v: Option<(String, String)>, history_closed: bool) {
     let (read, turned) = {
         let mut st = state().lock().unwrap();
