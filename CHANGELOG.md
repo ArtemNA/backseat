@@ -30,6 +30,7 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 - An invite to a direct connection goes away when the person it is with has left the room, instead of standing for two minutes. If the connection does not start on one side, the other is told at once, and why in your language and only once.
 - The voice no longer gets lost when the microphone is changed twice in a row, or when you switch rooms in that moment.
+- Messages that come while you watch a stream with the chat history closed, in theater too, stay unread until you open it: their number is at *Chat history*, and it opens at the first of them.
 - With people in the room whose connection is still being made, the chat says so instead of *Nobody it is for is online*.
 - A file with a very long name keeps its ending, so a picture still comes as a picture.
 - Importing a profile made by a newer Backseat says that this one needs an update, and a history too big for a profile file is said at the export, not on the new PC.

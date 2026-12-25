@@ -37,6 +37,13 @@ impl Shell {
         self.layout.theater && !self.narrow()
     }
 
+    /// The count at "Chat history" while it is closed: the room's unread messages, and those of the
+    /// private chat the box writes to (always so in a direct connection).
+    pub fn history_unread(&self) -> u32 {
+        let (cur, room) = (self.chat.current(), chat::room_conv(&self.snap.room));
+        core::chats::chat_unread_of(&room) + if cur == room { 0 } else { core::chats::chat_unread_of(&cur) }
+    }
+
     /// Once as theater comes on (each draw, before the chat is read): its box writes to the
     /// room, whose messages show over the picture, so a private chat open before goes back to
     /// the room's. Only then: one opened in theater stays (a person's "Write", the search).
@@ -186,7 +193,7 @@ impl Shell {
         // STREAMER_DEBUG_THEATER_NO_BOX: none, as before (the spoiled variant).
         let chat_room = std::env::var_os("STREAMER_DEBUG_THEATER_NO_BOX").is_none();
         let bottom = chat_room.then(|| {
-            let unread = backseat_core::chats::chat_unread_rooms().get(&self.snap.room).copied().unwrap_or(0);
+            let unread = self.history_unread();
             div()
                 .id("theater-chat")
                 .flex_none()

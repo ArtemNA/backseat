@@ -1033,7 +1033,7 @@ impl Shell {
                 // The chat is in its column on the right.
                 div().into_any_element()
             } else {
-                let unread = chats::chat_unread_rooms().get(&self.snap.room).copied().unwrap_or(0);
+                let unread = self.history_unread();
                 div()
                     .flex_none()
                     .flex()

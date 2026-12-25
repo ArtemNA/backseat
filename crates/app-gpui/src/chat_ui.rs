@@ -111,6 +111,8 @@ pub struct ChatPanel {
     shown_key: String,
     /// Unread in the chat just opened, read before it counts as seen (`sync_chat`).
     opened_unread: u32,
+    /// Only the message box is on screen, under a stream (`sync_chat`).
+    history_closed: bool,
     /// A read of the chat runs off the UI thread (`sync_chat`): one at a time.
     reading: bool,
     /// `seen` when that read was asked: changed meanwhile (set to MAX: read again), it stays.
@@ -156,7 +158,7 @@ impl ChatPanel {
             }
         });
         let open = settings().get("chat.open").and_then(|v| v.as_bool()).unwrap_or(true);
-        ChatPanel { open, room: String::new(), conv: None, input, rows: crate::rows::Rows::new(), code_scroll: Default::default(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), images_gone: vec![], copied: None, sending: false, error: None, stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), foreign: HashSet::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, reading: false, asked_seen: 0, need_full: true, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], pending_sizes: Default::default(), lightbox: None, img_cache: None, dims: Default::default(), dims_wait: Default::default(), parsed: Default::default(), _sub }
+        ChatPanel { open, room: String::new(), conv: None, input, rows: crate::rows::Rows::new(), code_scroll: Default::default(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), images_gone: vec![], copied: None, sending: false, error: None, stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), foreign: HashSet::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, history_closed: false, reading: false, asked_seen: 0, need_full: true, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], pending_sizes: Default::default(), lightbox: None, img_cache: None, dims: Default::default(), dims_wait: Default::default(), parsed: Default::default(), _sub }
     }
 
     /// The chat on screen.
@@ -311,6 +313,8 @@ impl Shell {
     /// here, as before (the spoiled variant).
     pub fn sync_chat(&mut self, cx: &mut Context<Self>) {
         let room = self.snap.room.clone();
+        // STREAMER_DEBUG_THEATER_READS: read at once all the same (the spoiled variant).
+        let history_closed = (self.theater_on() || (self.stream_first() && !self.layout.history)) && std::env::var_os("STREAMER_DEBUG_THEATER_READS").is_none();
         let p = &mut self.chat;
         let gen = chats::chat_gen();
         let room_changed = p.room != room;
@@ -344,7 +348,13 @@ impl Shell {
             p.pending.clear();
             p.need_full = true;
         }
-        chats::chat_viewing(visible.then(|| (read.clone(), p.current())));
+        // Its history opens again: at the first of what came meanwhile, as a chat just opened.
+        if std::mem::replace(&mut p.history_closed, history_closed) && !history_closed {
+            p.new_from = None;
+            p.opened_unread = chats::chat_unread_of(&p.current());
+            p.need_full = true;
+        }
+        chats::chat_viewing(visible.then(|| (read.clone(), p.current())), history_closed);
         if p.reading {
             return;
         }

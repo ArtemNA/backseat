@@ -52,6 +52,9 @@ struct State {
     unread: HashMap<String, u32>,
     /// The chat on screen (its new messages are read at once).
     viewing: Option<(String, String)>,
+    /// Only its box is there, its messages are not (a stream watched with the chat history
+    /// closed): what comes is not read by that.
+    history_closed: bool,
     /// The last name seen for each key.
     names: HashMap<String, String>,
     /// Our uploads: by file, each member's (bytes sent, size).
@@ -1041,7 +1044,7 @@ fn read_soon(convs: Vec<String>) {
 impl State {
     /// How many messages of `conv` count as unread: of the chat on screen none.
     fn unread_in(&self, conv: &str) -> u32 {
-        if self.viewing.as_ref().is_some_and(|(_, c)| c == conv) {
+        if !self.history_closed && self.viewing.as_ref().is_some_and(|(_, c)| c == conv) {
             return 0;
         }
         self.unread.get(conv).copied().unwrap_or(0)
@@ -1049,26 +1052,37 @@ impl State {
 
     /// The chat on screen, when some of it is not read.
     fn viewing_unread(&self) -> Option<String> {
-        self.viewing.as_ref().map(|(_, c)| c).filter(|c| self.unread.contains_key(*c)).cloned()
+        self.viewing.as_ref().filter(|_| !self.history_closed).map(|(_, c)| c).filter(|c| self.unread.contains_key(*c)).cloned()
     }
 
     /// Puts another chat on screen; gives those read by that: going from one chat to another
-    /// is the person's own doing, so both were in front of them.
-    fn view(&mut self, v: Option<(String, String)>) -> Vec<String> {
+    /// is the person's own doing, so both were in front of them. (Its history opening is not
+    /// always: a stream that ends brings it back.)
+    fn view(&mut self, v: Option<(String, String)>, history_closed: bool) -> Vec<String> {
         if self.viewing == v {
+            self.history_closed = history_closed;
             return vec![];
         }
         let left = self.viewing_unread();
         let moved = self.viewing.is_some() && v.is_some();
         self.viewing = v;
+        self.history_closed = history_closed;
         left.into_iter().chain(self.viewing_unread()).filter(|_| moved).collect()
     }
 }
 
 /// The chat on screen (None: none). It counts as read here at once; for our other devices, and
-/// after a restart, once the person is there to see it. Called at every draw.
-pub fn chat_viewing(v: Option<(String, String)>) {
-    let read = state().lock().unwrap().view(v);
+/// after a restart, once the person is there to see it. With `history_closed` only its box is
+/// there: it stays unread until the history opens. Called at every draw.
+pub fn chat_viewing(v: Option<(String, String)>, history_closed: bool) {
+    let (read, turned) = {
+        let mut st = state().lock().unwrap();
+        let before = st.history_closed;
+        (st.view(v, history_closed), before != history_closed)
+    };
+    if turned {
+        GEN.fetch_add(1, Ordering::SeqCst);
+    }
     if read.is_empty() {
         read_viewed();
     } else {
@@ -1352,13 +1366,29 @@ mod unread_tests {
         let at = |c: &str| Some(("R".to_string(), c.to_string()));
         assert_eq!((st.unread_in("dm:a:b"), st.unread_in("room:R"), st.unread_in("room:Q")), (2, 1, 0));
         // The window opened by itself with this chat: maybe nobody is there.
-        assert!(st.view(at("room:R")).is_empty());
+        assert!(st.view(at("room:R"), false).is_empty());
         assert_eq!((st.unread_in("room:R"), st.viewing_unread().as_deref()), (0, Some("room:R")));
-        assert!(st.view(at("room:R")).is_empty(), "drawn again");
+        assert!(st.view(at("room:R"), false).is_empty(), "drawn again");
         // To another one: someone does that.
-        assert_eq!(st.view(at("dm:a:b")), ["room:R", "dm:a:b"]);
-        assert!(st.view(None).is_empty());
+        assert_eq!(st.view(at("dm:a:b"), false), ["room:R", "dm:a:b"]);
+        assert!(st.view(None, false).is_empty());
         assert_eq!(st.unread_in("dm:a:b"), 2, "until it is read in the store");
+    }
+
+    /// A stream watched with the history closed: what comes stays unread until it opens.
+    #[test]
+    fn a_chat_with_its_history_closed_stays_unread() {
+        let mut st = State { unread: [("dm:a:b".to_string(), 2), ("room:R".to_string(), 1)].into(), ..Default::default() };
+        let at = |c: &str| Some(("R".to_string(), c.to_string()));
+        st.view(at("room:R"), true);
+        assert_eq!((st.unread_in("room:R"), st.viewing_unread()), (1, None));
+        // Opened: on screen, read once the person is there.
+        assert!(st.view(at("room:R"), false).is_empty());
+        assert_eq!((st.unread_in("room:R"), st.viewing_unread().as_deref()), (0, Some("room:R")));
+        // Closed again, and to another chat's box: neither is read by that.
+        st.view(at("room:R"), true);
+        assert!(st.view(at("dm:a:b"), true).is_empty());
+        assert_eq!((st.unread_in("room:R"), st.unread_in("dm:a:b")), (1, 2));
     }
 }
 
