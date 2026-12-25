@@ -22,11 +22,9 @@ pub fn mark() {
     if on() {
         return;
     }
-    if let Err(e) = state_update(|st| {
+    state_update(|st| {
         st.insert(STATE.into(), true.into());
-    }) {
-        eprintln!("devices: {e}");
-    }
+    });
 }
 
 fn on() -> bool {

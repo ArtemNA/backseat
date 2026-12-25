@@ -80,8 +80,9 @@ pictures and attachments.
   screen shows what is really so.
 
 *Today:* the queues are in `core::queue`: `add` for every action in order, `latest` for only the
-latest of a kind, `wait` for a caller that needs the answer. The app's actions still go through
-`core::in_order`, a single queue for voice settings, the microphone test, leaving voice and ending
+latest of a kind, `wait` for a caller that needs the answer. The settings and rooms are saved
+through one (`core::state_update`). The voice and the stream still go through `core::in_order`, a
+single queue for voice settings, the microphone test, leaving voice and ending
 a stream, so a slow call there holds up the others.
 
 ### A failure stays small
@@ -104,7 +105,10 @@ that is there but cannot be read (locked, damaged) is never written over with de
 read again, or a copy is put aside first. A field it does not know is skipped, a missing one has a
 default.
 
-*Today:* so for the chat's key, the file rights, and the settings and rooms (`state.json`).
+The new file is on the disk (`sync_all`) before the rename, or a power cut leaves an empty one.
+
+*Today:* so for the chat's key, the file rights, and the settings and rooms (`state.json`); of
+these only `state.json` waits for the disk.
 
 ### One place for the app's file paths
 

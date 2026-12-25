@@ -200,7 +200,7 @@ pub fn upload_limit() -> f64 {
 }
 
 fn set_upload_limit(v: f64) {
-    let _ = core::state_update(|state| {
+    core::state_update(|state| {
         if v > 0.0 {
             state.insert("uploadLimit".into(), serde_json::json!(v));
         } else {
