@@ -7,7 +7,8 @@ const TICK_MS = 5000;
 const SAVE_MS = 1000;
 
 /**
- * Events (`detail`): `message` {message, live}, `delivered` {id, count}, `peer` {peer, key, name,
+ * Events (`detail`): `message` {message, live}, `delivered` {id, count}, `cancelled` {id} (one of ours was taken back) and `read` (some were, on
+ * another device of ours), both for `Backseat` to tell in every room, `peer` {peer, key, name,
  * trusted}, `gone` {peer}, `limits` {peer} (what may go to and from them changed: `maxFile`), `key-changed` {key, name}, `in-between` {peer, key, name},
  * `file-asked` {peer, file, xfer, offset, rate}, `file-rate` {peer, xfer, rate}, `file-stop`
  * {peer, xfer}, `file-refused` {peer, xfer, why} and `piece` {peer, xfer, offset, body} (files.js),
@@ -90,6 +91,28 @@ export class RoomChat extends EventTarget {
   delivered(id) { return this.#chat.delivered(id); }
   /** Whether another device of this person has our message `id`: it gives it to whoever it meets. */
   onOurDevice(id) { return this.#chat.onOurDevice(id); }
+
+  /** Whether our message can be taken back (nobody else has it); `cancel` does it, false: too late. */
+  canCancel(id) { return this.#chat.canCancel(id); }
+  cancel(id) { return this.#chat.cancel(id); }
+
+  /** How many messages of each chat, in any room, are not read: {chat: count}. */
+  unread() { return JSON.parse(this.#chat.unread()); }
+  /** The person has `conv` in front of them; the ids of what was not read until now. */
+  readChat(conv) {
+    const ids = this.#chat.readChat(conv);
+    if (ids.length) this.#later();
+    return ids;
+  }
+  /** The last `n` of the others' in `conv` are not read. */
+  unreadLast(conv, n) {
+    this.#chat.unreadLast(conv, n);
+    this.#later();
+  }
+  /** Our other devices in this room hear what was read or taken back here. */
+  tellRead(ids) { this.#chat.tellRead(ids); }
+  tellCancelled(id) { this.#chat.tellCancelled(id); }
+
   /** Everyone who wrote what is kept, as they are shown: key to name. */
   authors() { return JSON.parse(this.#chat.authors()); }
   /** How the person with `key`, who calls themselves `name`, is shown. */
@@ -207,11 +230,14 @@ export class RoomChat extends EventTarget {
     this.#emit('peer', { peer, key, name, trusted: true });
   }
 
+  /** The store changed: it is kept soon. */
+  #later() { this.#save ??= setTimeout(() => this.save(), SAVE_MS); }
+
   #emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })); }
 
   #tell({ type, ...detail }) {
     // Also who was seen with which key, not only the messages.
-    this.#save ??= setTimeout(() => this.save(), SAVE_MS);
+    this.#later();
     if (type === 'peer') {
       const { peer, ...who } = detail;
       return this.#meet(peer, who);

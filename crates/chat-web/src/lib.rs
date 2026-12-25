@@ -333,6 +333,48 @@ impl Chat {
         self.engine.on_our_device(id)
     }
 
+    /// Whether our message `id` can be taken back: nobody else has it.
+    #[wasm_bindgen(js_name = canCancel)]
+    pub fn can_cancel(&self, id: &str) -> bool {
+        self.engine.can_cancel(id)
+    }
+
+    /// Takes back our message `id` (`cancelled` follows); false: it is too late.
+    pub fn cancel(&self, id: &str) -> bool {
+        let done = self.engine.cancel(id).is_ok();
+        self.tell();
+        done
+    }
+
+    /// Message `id` was taken back: for our other devices in this room.
+    #[wasm_bindgen(js_name = tellCancelled)]
+    pub fn tell_cancelled(&self, id: &str) {
+        self.engine.tell_cancelled(id);
+    }
+
+    /// How many messages of each chat are not read, in every room: {chat: count} (JSON).
+    pub fn unread(&self) -> String {
+        json!(self.engine.unread().into_iter().collect::<std::collections::BTreeMap<_, _>>()).to_string()
+    }
+
+    /// Chat `conv` is read; the messages that were not until now, for `tellRead`.
+    #[wasm_bindgen(js_name = readChat)]
+    pub fn read_chat(&self, conv: &str) -> Vec<String> {
+        self.engine.read_chat(conv)
+    }
+
+    /// These were read here: for our other devices in this room.
+    #[wasm_bindgen(js_name = tellRead)]
+    pub fn tell_read(&self, ids: Vec<String>) {
+        self.engine.tell_read(&ids);
+    }
+
+    /// The last `n` of the others' messages in `conv` are not read (a page before this counted them).
+    #[wasm_bindgen(js_name = unreadLast)]
+    pub fn unread_last(&self, conv: &str, n: usize) {
+        self.engine.unread_last(conv, n);
+    }
+
     /// Everyone who wrote what is kept here, as they are shown: {key: name} (JSON).
     pub fn authors(&self) -> String {
         json!(self.engine.authors().into_iter().collect::<std::collections::BTreeMap<_, _>>()).to_string()
@@ -453,6 +495,8 @@ fn shown(e: Event) -> Option<Value> {
     Some(match e {
         Event::Message { msg, live } => json!({ "type": "message", "message": msg, "live": live }),
         Event::Delivered { id, count } => json!({ "type": "delivered", "id": id, "count": count }),
+        Event::Cancelled { id } => json!({ "type": "cancelled", "id": id }),
+        Event::Read => json!({ "type": "read" }),
         Event::Peer { peer, key, name, trusted } => json!({ "type": "peer", "peer": peer, "key": key, "name": name, "trusted": trusted }),
         Event::PeerGone { peer } => json!({ "type": "gone", "peer": peer }),
         Event::KeyChanged { key, name } => json!({ "type": "key-changed", "key": key, "name": name }),

@@ -18,8 +18,12 @@ pub struct DaySum {
 }
 
 pub trait ChatStore: Send {
-    /// Keeps `m` (already verified); false when it was there.
-    fn add(&mut self, m: &Message) -> Result<bool, String>;
+    /// Keeps `m` (already verified); false when it was there, or is cancelled (`cancel`).
+    fn add(&mut self, m: &Message) -> Result<bool, String> {
+        self.add_new(m, false)
+    }
+    /// `add`; `unread`: someone else's, not read until `read` says so (or said so before it came).
+    fn add_new(&mut self, m: &Message, unread: bool) -> Result<bool, String>;
     /// A chat's messages before `before` (ms; None: up to now), the last `limit` of them,
     /// oldest first.
     fn list(&self, conv: &str, before: Option<i64>, limit: usize) -> Result<Vec<Message>, String>;
@@ -119,11 +123,83 @@ pub trait ChatStore: Send {
         let _ = (key, endpoint);
         Ok(())
     }
+    /// How many messages of each chat are not read: (chat, count).
+    fn unread(&self) -> Result<Vec<(String, u32)>, String> {
+        Ok(vec![])
+    }
+    /// The ids of those: of one chat, or of all.
+    fn unread_ids(&self, conv: Option<&str>) -> Result<Vec<String>, String> {
+        let _ = conv;
+        Ok(vec![])
+    }
+    /// These messages are read, also ones that are not here yet; whether one here was not.
+    fn read(&mut self, ids: &[String]) -> Result<bool, String> {
+        let _ = ids;
+        Ok(false)
+    }
+    /// Which of these are read here (one kept before that was counted is).
+    fn read_of(&self, ids: &[String]) -> Result<Vec<String>, String> {
+        let _ = ids;
+        Ok(vec![])
+    }
+    /// The last `n` messages of `conv` not by `me` are not read (counted by a version that kept
+    /// only their number).
+    fn unread_last(&mut self, conv: &str, me: &str, n: usize) -> Result<(), String> {
+        let _ = (conv, me, n);
+        Ok(())
+    }
+    /// Takes back message `id` of `me`, unless someone else has it: it is not kept, sent or taken
+    /// from anyone any more. One that is not here is only marked so.
+    fn cancel(&mut self, id: &str, me: &str) -> Result<Cancel, String> {
+        let _ = (id, me);
+        Ok(Cancel::NotOurs)
+    }
+    /// Which of these are taken back.
+    fn cancelled(&self, ids: &[String]) -> Result<Vec<String>, String> {
+        let _ = ids;
+        Ok(vec![])
+    }
+    /// All that are.
+    fn all_cancelled(&self) -> Result<Vec<String>, String> {
+        Ok(vec![])
+    }
+    /// The message taken back as `id`, when it was here.
+    fn cancelled_message(&self, id: &str) -> Result<Option<Message>, String> {
+        let _ = id;
+        Ok(None)
+    }
+    /// Someone got it after all: it is kept again (given back) or, when it never was here, may come.
+    fn restore(&mut self, id: &str) -> Result<Option<Message>, String> {
+        let _ = id;
+        Ok(None)
+    }
+    /// A notification with message `id` went to someone's phone: they have seen it.
+    fn told(&mut self, id: &str) -> Result<(), String> {
+        let _ = id;
+        Ok(())
+    }
+    /// Who has our message `id` besides `me`, and whether a phone was told of it.
+    fn reached(&self, id: &str, me: &str) -> Result<(Vec<String>, bool), String> {
+        let _ = (id, me);
+        Ok((vec![], false))
+    }
     /// Whether the member with `key` has message `id`.
     fn acked_by(&self, id: &str, key: &str) -> Result<bool, String> {
         let _ = (id, key);
         Ok(false)
     }
+}
+
+/// What came of `ChatStore::cancel`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cancel {
+    /// It was here and is gone.
+    Done,
+    /// It was not here, or is taken back already.
+    Marked,
+    /// Someone has it, or was told of it.
+    Reached,
+    NotOurs,
 }
 
 /// Opens a read-only way in to a store (`ChatStore::reader`).
@@ -320,7 +396,11 @@ impl SqliteStore {
              CREATE TABLE IF NOT EXISTS local_files (file_id TEXT PRIMARY KEY, path TEXT NOT NULL, conv TEXT NOT NULL, size INTEGER NOT NULL, mine INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS search (id TEXT PRIMARY KEY, conv TEXT NOT NULL, ts INTEGER NOT NULL, who TEXT NOT NULL, body TEXT NOT NULL, has INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS search_ts ON search (ts);
-             CREATE TABLE IF NOT EXISTS push (room TEXT NOT NULL, key TEXT NOT NULL, device TEXT NOT NULL, address TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY (room, key, device));";
+             CREATE TABLE IF NOT EXISTS push (room TEXT NOT NULL, key TEXT NOT NULL, device TEXT NOT NULL, address TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY (room, key, device));
+             CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY, conv TEXT NOT NULL, ts INTEGER NOT NULL, read INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS seen_unread ON seen (conv, id) WHERE read = 0;
+             CREATE TABLE IF NOT EXISTS cancelled (id TEXT PRIMARY KEY, ts INTEGER NOT NULL, json TEXT);
+             CREATE TABLE IF NOT EXISTS told (id TEXT PRIMARY KEY, ts INTEGER NOT NULL);";
         // The first change to WAL does not wait for others (SQLite gives up at once there): of
         // several rooms on a new profile one got "database is locked" and had no chat.
         let since = crate::time::Instant::now();
@@ -390,13 +470,16 @@ impl ChatStore for SqliteStore {
         self.db.execute("INSERT OR REPLACE INTO pq_keys (key, pq, since) VALUES (?1, ?2, ?3)", rusqlite::params![key, pq, crate::now_ms()]).map(|_| ()).map_err(|e| e.to_string())
     }
 
-    fn add(&mut self, m: &Message) -> Result<bool, String> {
+    fn add_new(&mut self, m: &Message, unread: bool) -> Result<bool, String> {
         let json = serde_json::to_string(m).map_err(|x| x.to_string())?;
         // One transaction: readers (their own connections) see the message with its files and
         // search entry or not at all, and it is one write to the disk, not three or more.
         let tx = self.db.transaction().map_err(e)?;
-        let n = tx.execute("INSERT OR IGNORE INTO messages (id, conv, ts, day, json) VALUES (?1, ?2, ?3, ?4, ?5)", params![m.id, m.conv, m.ts, m.day(), json]).map_err(e)?;
+        let n = tx.execute("INSERT OR IGNORE INTO messages (id, conv, ts, day, json) SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (SELECT 1 FROM cancelled WHERE id = ?1)", params![m.id, m.conv, m.ts, m.day(), json]).map_err(e)?;
         if n == 1 {
+            if unread {
+                tx.execute("INSERT OR IGNORE INTO seen (id, conv, ts, read) VALUES (?1, ?2, ?3, 0)", params![m.id, m.conv, m.ts]).map_err(e)?;
+            }
             index(&tx, m)?;
             for f in &m.files {
                 // The first message with a file id keeps it (another cannot take it over); one
@@ -458,7 +541,11 @@ impl ChatStore for SqliteStore {
         tx.execute("DELETE FROM acks WHERE id IN (SELECT id FROM messages WHERE ts < ?1)", params![before_ts]).map_err(e)?;
         tx.execute("DELETE FROM local_files WHERE file_id IN (SELECT file_id FROM files WHERE msg_id IN (SELECT id FROM messages WHERE ts < ?1))", params![before_ts]).map_err(e)?;
         tx.execute("DELETE FROM files WHERE msg_id IN (SELECT id FROM messages WHERE ts < ?1)", params![before_ts]).map_err(e)?;
-        tx.execute("DELETE FROM search WHERE ts < ?1", params![before_ts]).map_err(e)?;
+        tx.execute("DELETE FROM local_files WHERE file_id IN (SELECT file_id FROM files WHERE msg_id IN (SELECT id FROM cancelled WHERE ts < ?1))", params![before_ts]).map_err(e)?;
+        tx.execute("DELETE FROM files WHERE msg_id IN (SELECT id FROM cancelled WHERE ts < ?1)", params![before_ts]).map_err(e)?;
+        for table in ["search", "seen", "cancelled", "told"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE ts < ?1"), params![before_ts]).map_err(e)?;
+        }
         let n = tx.execute("DELETE FROM messages WHERE ts < ?1", params![before_ts]).map_err(e)?;
         tx.commit().map_err(e)?;
         Ok(n)
@@ -505,6 +592,111 @@ impl ChatStore for SqliteStore {
 
     fn drop_endpoint(&mut self, key: &str, endpoint: &str) -> Result<(), String> {
         self.db.execute("DELETE FROM push WHERE key = ?1 AND json_extract(address, '$.endpoint') = ?2", params![key, endpoint]).map(|_| ()).map_err(e)
+    }
+
+    fn unread(&self) -> Result<Vec<(String, u32)>, String> {
+        let mut st = self.db.prepare_cached("SELECT conv, COUNT(*) FROM seen WHERE read = 0 GROUP BY conv").map_err(e)?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?;
+        rows.collect::<Result<_, _>>().map_err(e)
+    }
+
+    fn unread_ids(&self, conv: Option<&str>) -> Result<Vec<String>, String> {
+        let mut st = self.db.prepare_cached("SELECT id FROM seen WHERE read = 0 AND (?1 IS NULL OR conv = ?1)").map_err(e)?;
+        let rows = st.query_map(params![conv], |r| r.get(0)).map_err(e)?;
+        rows.collect::<Result<_, _>>().map_err(e)
+    }
+
+    fn read(&mut self, ids: &[String]) -> Result<bool, String> {
+        let tx = self.db.transaction().map_err(e)?;
+        let mut news = false;
+        for id in ids {
+            let here = tx.prepare_cached("UPDATE seen SET read = 1 WHERE id = ?1 AND read = 0").and_then(|mut st| st.execute(params![id])).map_err(e)?;
+            news |= here > 0;
+            // One not here yet comes as read.
+            tx.prepare_cached("INSERT OR IGNORE INTO seen (id, conv, ts, read) VALUES (?1, '', ?2, 1)").and_then(|mut st| st.execute(params![id, crate::now_ms()])).map_err(e)?;
+        }
+        tx.commit().map_err(e)?;
+        Ok(news)
+    }
+
+    fn read_of(&self, ids: &[String]) -> Result<Vec<String>, String> {
+        let mut st = self.db.prepare_cached("SELECT COALESCE((SELECT read FROM seen WHERE id = ?1), EXISTS (SELECT 1 FROM messages WHERE id = ?1))").map_err(e)?;
+        let mut out = vec![];
+        for id in ids {
+            if st.query_row(params![id], |r| r.get(0)).map_err(e)? {
+                out.push(id.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    fn unread_last(&mut self, conv: &str, me: &str, n: usize) -> Result<(), String> {
+        self.db.execute("INSERT OR IGNORE INTO seen (id, conv, ts, read) SELECT id, conv, ts, 0 FROM messages WHERE conv = ?1 AND json_extract(json, '$.author') <> ?2 ORDER BY ts DESC, id DESC LIMIT ?3", params![conv, me, n as i64]).map(|_| ()).map_err(e)
+    }
+
+    fn cancel(&mut self, id: &str, me: &str) -> Result<Cancel, String> {
+        let tx = self.db.transaction().map_err(e)?;
+        let json: Option<String> = tx.query_row("SELECT json FROM messages WHERE id = ?1", params![id], |r| r.get(0)).optional().map_err(e)?;
+        let Some(m) = json.clone().and_then(parse) else {
+            tx.execute("INSERT OR IGNORE INTO cancelled (id, ts) VALUES (?1, ?2)", params![id, crate::now_ms()]).map_err(e)?;
+            tx.commit().map_err(e)?;
+            return Ok(Cancel::Marked);
+        };
+        if m.author != me {
+            return Ok(Cancel::NotOurs);
+        }
+        let reached: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM acks WHERE id = ?1 AND by_key <> ?2) OR EXISTS (SELECT 1 FROM told WHERE id = ?1)", params![id, me], |r| r.get(0)).map_err(e)?;
+        if reached {
+            return Ok(Cancel::Reached);
+        }
+        // (Its files' rows wait with it: without the message nobody is given them.)
+        tx.execute("INSERT OR REPLACE INTO cancelled (id, ts, json) VALUES (?1, ?2, ?3)", params![id, m.ts, json]).map_err(e)?;
+        for sql in ["DELETE FROM messages WHERE id = ?1", "DELETE FROM search WHERE id = ?1", "DELETE FROM acks WHERE id = ?1"] {
+            tx.execute(sql, params![id]).map_err(e)?;
+        }
+        tx.commit().map_err(e)?;
+        Ok(Cancel::Done)
+    }
+
+    fn cancelled(&self, ids: &[String]) -> Result<Vec<String>, String> {
+        let mut st = self.db.prepare_cached("SELECT EXISTS (SELECT 1 FROM cancelled WHERE id = ?1)").map_err(e)?;
+        let mut out = vec![];
+        for id in ids {
+            if st.query_row(params![id], |r| r.get(0)).map_err(e)? {
+                out.push(id.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    fn all_cancelled(&self) -> Result<Vec<String>, String> {
+        let mut st = self.db.prepare_cached("SELECT id FROM cancelled").map_err(e)?;
+        let rows = st.query_map([], |r| r.get(0)).map_err(e)?;
+        rows.collect::<Result<_, _>>().map_err(e)
+    }
+
+    fn cancelled_message(&self, id: &str) -> Result<Option<Message>, String> {
+        let json = self.db.query_row("SELECT json FROM cancelled WHERE id = ?1", params![id], |r| r.get::<_, Option<String>>(0)).optional().map_err(e)?;
+        Ok(json.flatten().and_then(parse))
+    }
+
+    fn restore(&mut self, id: &str) -> Result<Option<Message>, String> {
+        let m = self.cancelled_message(id)?;
+        self.db.execute("DELETE FROM cancelled WHERE id = ?1", params![id]).map_err(e)?;
+        if let Some(m) = &m {
+            self.add(m)?;
+        }
+        Ok(m)
+    }
+
+    fn told(&mut self, id: &str) -> Result<(), String> {
+        self.db.execute("INSERT OR IGNORE INTO told (id, ts) VALUES (?1, ?2)", params![id, crate::now_ms()]).map(|_| ()).map_err(e)
+    }
+
+    fn reached(&self, id: &str, me: &str) -> Result<(Vec<String>, bool), String> {
+        let mut st = self.db.prepare_cached("SELECT by_key FROM acks WHERE id = ?1 AND by_key <> ?2").map_err(e)?;
+        let by = st.query_map(params![id, me], |r| r.get(0)).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
+        Ok((by, self.db.query_row("SELECT EXISTS (SELECT 1 FROM told WHERE id = ?1)", params![id], |r| r.get(0)).map_err(e)?))
     }
 
     fn acked_by(&self, id: &str, key: &str) -> Result<bool, String> {
@@ -620,6 +812,24 @@ mod tests {
     }
 
     /// The ML-DSA key kept for a member: the last one given (a new one replaces it).
+    #[test]
+    fn what_is_taken_back_does_not_come_again_until_given_back() {
+        let me = crate::Identity::generate();
+        let mut s = SqliteStore::memory().unwrap();
+        let m = |t: &str| me.write("room:r", "Ann", 5, t, None, vec![]);
+        let (here, never) = (m("here"), m("never here"));
+        assert!(s.add(&here).unwrap());
+        assert_eq!(s.cancel(&here.id, &me.public()).unwrap(), Cancel::Done);
+        // Its word came before the message itself.
+        assert_eq!(s.cancel(&never.id, &me.public()).unwrap(), Cancel::Marked);
+        assert!(!s.add(&here).unwrap() && !s.add(&never).unwrap());
+        assert_eq!(s.restore(&here.id).unwrap().map(|m| m.id), Some(here.id.clone()));
+        assert!(s.restore(&never.id).unwrap().is_none() && s.add(&never).unwrap());
+        assert!(!s.add(&here).unwrap(), "here already");
+        s.prune(6).unwrap();
+        assert!(s.all_cancelled().unwrap().is_empty());
+    }
+
     #[test]
     fn pq_key_pinned_latest() {
         let p = std::env::temp_dir().join(format!("chat-pin-{}.db", crate::model::random_hex(4)));

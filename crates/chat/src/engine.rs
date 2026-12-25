@@ -6,12 +6,15 @@
 //! other asks its ids ("want" / "ids") and fetches what it lacks ("get" / "msg"). A new
 //! message goes to everyone online it is for ("msg" live), and each acks it ("ack").
 //!
+//! Between two devices of one person also: which messages are read ("unread" asks, "read" says)
+//! and which of theirs were taken back before anyone had them ("cancel"; "kept": someone has it).
+//!
 //! A message is accepted only when its author's signature holds, it belongs to a chat this
 //! link may carry (the room's; a private chat only between its two), and its time is within
 //! the kept 30 days. A synced message only when it was asked for.
 
 use crate::model::{dm_conv, dm_keys, random_hex, verify_sig, Identity, Message, MAX_TEXT};
-use crate::store::{ChatStore, DaySum};
+use crate::store::{Cancel, ChatStore, DaySum};
 use crate::{DAY_MS, KEEP_DAYS};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -90,6 +93,15 @@ enum Frame {
     /// Between two devices of one person: since when the sender's is the one in voice or watching
     /// (none: it is not), and whether that is just now (`Engine::set_busy`).
     Busy { since: Option<i64>, now: bool },
+    /// The next four are between two devices of one person too; others' are not taken, and one
+    /// older than 0.6.0-beta.3 ignores them. These messages are read.
+    Read { ids: Vec<String> },
+    /// These are not read at the sender's: which of them are, at the other? (`Read`)
+    Unread { ids: Vec<String> },
+    /// These of ours are taken back (`Engine::cancel`).
+    Cancel { ids: Vec<String> },
+    /// This one is not: the members with the keys `by` have it, or a phone was `told` of it.
+    Kept { id: String, by: Vec<String>, #[serde(default)] told: bool },
 }
 
 /// The longest invite or answer text of a direct connection taken from a member.
@@ -140,6 +152,12 @@ enum Write {
     NameKey(String, String),
     /// A phone's address for notifications, or none any more: key, device.
     Push(String, String, Option<crate::push::Address>),
+    /// Read on another device of ours.
+    Read(Vec<String>),
+    /// Taken back on our device `peer`.
+    Cancel(PeerId, Vec<String>),
+    /// One of ours taken back here is with the members with these keys, or a phone was told of it.
+    Restore(String, Vec<String>, bool),
 }
 
 /// Idle read-only ways in to the store kept for the next reads (`Engine::read`).
@@ -151,6 +169,11 @@ pub enum Event {
     Message { msg: Message, live: bool },
     /// Our message `id` is now with `count` others.
     Delivered { id: String, count: usize },
+    /// Our message `id` was taken back, here or on another device of ours: the app tells our
+    /// devices in every room (`Engine::tell_cancelled`).
+    Cancelled { id: String },
+    /// Messages were read on another device of ours.
+    Read,
     /// A member proved who they are. `trusted`: their key is the one known for their name in
     /// this room (or the first seen); false: the name was seen with another key before, so
     /// their chat, files and media wait for the user's "Trust" (`Engine::trust`,
@@ -185,6 +208,15 @@ pub enum SendError {
     /// Not a chat of this room's or of ours.
     NotAllowed,
     Empty,
+    Store(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelError {
+    /// Someone has it already, or their phone was told of it.
+    Reached,
+    /// Not a message of ours that is here.
+    NotOurs,
     Store(String),
 }
 
@@ -534,12 +566,16 @@ impl Engine {
     fn apply(&self, writes: Vec<Write>, events: &mut Vec<Event>) {
         for w in writes {
             match w {
-                Write::Add(m, live) => match self.write(|s| s.add(&m)) {
+                Write::Add(m, live) => match self.write(|s| s.add_new(&m, m.author != self.my_key)) {
                     Ok(true) => events.push(Event::Message { msg: m, live }),
                     Ok(false) => {}
                     Err(e) => eprintln!("chat: cannot keep a message: {e}"),
                 },
                 Write::Ack(id, key) => {
+                    // Taken back while it was on its way there.
+                    if key != self.my_key && self.taken_back(&id).is_some_and(|m| self.allowed(&m.conv, &key)) {
+                        self.restore(&id, &[], false, events);
+                    }
                     let count = self.write(|s| {
                         let mine = s.get(std::slice::from_ref(&id)).ok().and_then(|v| v.into_iter().next()).is_some_and(|m| m.author == self.my_key && self.allowed(&m.conv, &key));
                         (mine && s.ack(&id, &key).is_ok()).then_some(())
@@ -567,6 +603,25 @@ impl Engine {
                         eprintln!("chat: cannot keep a phone's address: {e}");
                     }
                 }
+                Write::Read(ids) => match self.write(|s| s.read(&ids)) {
+                    Ok(true) => events.push(Event::Read),
+                    Ok(false) => {}
+                    Err(e) => eprintln!("chat: cannot keep what was read: {e}"),
+                },
+                Write::Cancel(peer, ids) => {
+                    for id in ids {
+                        match self.write(|s| s.cancel(&id, &self.my_key)) {
+                            Ok(Cancel::Done) => events.push(Event::Cancelled { id }),
+                            Ok(Cancel::Reached) => {
+                                let (by, told) = self.read(|s| s.reached(&id, &self.my_key)).unwrap_or_default();
+                                self.send_frame(peer, &frame(&Frame::Kept { id, by, told }));
+                            }
+                            Ok(Cancel::Marked | Cancel::NotOurs) => {}
+                            Err(e) => eprintln!("chat: cannot take a message back: {e}"),
+                        }
+                    }
+                }
+                Write::Restore(id, by, told) => self.restore(&id, &by, told, events),
                 Write::Pin(key, pq) => {
                     if let Err(e) = self.write(|s| s.pin_pq(&key, &pq)) {
                         eprintln!("chat: cannot keep a post-quantum key: {e}");
@@ -574,6 +629,38 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// Our message taken back as `id`, when it was here.
+    fn taken_back(&self, id: &str) -> Option<Message> {
+        self.read(|s| s.cancelled_message(id)).ok().flatten()
+    }
+
+    /// Our message `id`, taken back, reached someone all the same (`by`, `told`): it is here again.
+    fn restore(&self, id: &str, by: &[String], told: bool, events: &mut Vec<Event>) {
+        let back = self.write(|s| {
+            let m = s.restore(id)?;
+            for key in by {
+                s.ack(id, key)?;
+            }
+            if told {
+                s.told(id)?;
+            }
+            Ok::<_, String>(m)
+        });
+        match back {
+            Ok(Some(msg)) => events.push(Event::Message { msg, live: false }),
+            Ok(None) => {}
+            Err(e) => eprintln!("chat: cannot give a message back: {e}"),
+        }
+    }
+
+    /// A notification with our message `id` went to someone's phone: they may have read it, so it
+    /// cannot be taken back any more.
+    pub(crate) fn told(&self, id: &str) {
+        let mut events = vec![];
+        self.restore(id, &[], true, &mut events);
+        self.flush(vec![], events);
     }
 
     pub fn my_key(&self) -> &str {
@@ -615,6 +702,73 @@ impl Engine {
         let days = self.read(|s| s.days(conv, now.div_euclid(DAY_MS) - KEEP_DAYS)).unwrap_or_default();
         let text = frame(&Frame::Have { conv: conv.into(), days, reply: true });
         devices.into_iter().for_each(|p| self.send_frame(p, &text));
+    }
+
+    fn tell_ids(&self, ids: &[String], f: impl Fn(Vec<String>) -> Frame) {
+        for peer in self.devices() {
+            for ids in ids.chunks(IDS_PER_FRAME) {
+                self.send_frame(peer, &frame(&f(ids.to_vec())));
+            }
+        }
+    }
+
+    /// How many messages of each chat are not read: (chat, count). Of every room, as the store is.
+    pub fn unread(&self) -> Vec<(String, u32)> {
+        self.read(|s| s.unread()).unwrap_or_default()
+    }
+
+    /// The person has chat `conv` in front of them: the messages of it that were not read until
+    /// now, for our other devices in every room (`tell_read`).
+    pub fn read_chat(&self, conv: &str) -> Vec<String> {
+        let ids = self.read(|s| s.unread_ids(Some(conv))).unwrap_or_default();
+        if ids.is_empty() {
+            return ids;
+        }
+        if let Err(e) = self.write(|s| s.read(&ids)) {
+            eprintln!("chat: cannot keep what was read: {e}");
+        }
+        ids
+    }
+
+    /// These messages were read here: for our other devices.
+    pub fn tell_read(&self, ids: &[String]) {
+        self.tell_ids(ids, |ids| Frame::Read { ids });
+    }
+
+    /// The last `n` messages of the others in `conv` are not read: what a version before
+    /// 0.6.0-beta.3 counted.
+    pub fn unread_last(&self, conv: &str, n: usize) {
+        if let Err(e) = self.write(|s| s.unread_last(conv, &self.my_key, n)) {
+            eprintln!("chat: cannot keep what is unread: {e}");
+        }
+    }
+
+    /// Whether our message `id` can be taken back: nobody else has it, and no phone was told of it.
+    pub fn can_cancel(&self, id: &str) -> bool {
+        self.read(|s| s.reached(id, &self.my_key)).is_ok_and(|(by, told)| by.is_empty() && !told)
+    }
+
+    /// Takes back our message `id`, which nobody else has yet: it goes from here and from our
+    /// other devices and is not sent any more. When it turns out that someone got it meanwhile, it
+    /// is here again (`Event::Message`).
+    pub fn cancel(&self, id: &str) -> Result<(), CancelError> {
+        // One that is not here must not be marked: it could be anyone's.
+        if !self.read(|s| s.get(&[id.to_string()])).map_err(CancelError::Store)?.iter().any(|m| m.author == self.my_key) {
+            return Err(CancelError::NotOurs);
+        }
+        match self.write(|s| s.cancel(id, &self.my_key)).map_err(CancelError::Store)? {
+            Cancel::Done => {
+                (self.events)(Event::Cancelled { id: id.into() });
+                Ok(())
+            }
+            Cancel::Reached => Err(CancelError::Reached),
+            Cancel::Marked | Cancel::NotOurs => Err(CancelError::NotOurs),
+        }
+    }
+
+    /// Our message `id` was taken back (`Event::Cancelled`): for our other devices.
+    pub fn tell_cancelled(&self, id: &str) {
+        self.tell_ids(&[id.to_string()], |ids| Frame::Cancel { ids });
     }
 
     /// Something of ours came to chat `conv` here from another device of ours: the others here,
@@ -979,6 +1133,10 @@ impl Engine {
         }
         let since = now.div_euclid(DAY_MS) - KEEP_DAYS;
         let convs = if key == self.my_key {
+            // First what was taken back: it is not asked for or given then.
+            let (gone, unread) = self.read(|s| (s.all_cancelled(), s.unread_ids(None)));
+            out.extend(gone.unwrap_or_default().chunks(IDS_PER_FRAME).map(|ids| (peer, frame(&Frame::Cancel { ids: ids.to_vec() }))));
+            out.extend(unread.unwrap_or_default().chunks(IDS_PER_FRAME).map(|ids| (peer, frame(&Frame::Unread { ids: ids.to_vec() }))));
             let kept = self.read(|s| s.convs()).unwrap_or_default();
             kept.into_iter().map(|(c, _)| c).filter(|c| self.allowed(c, key)).collect()
         } else {
@@ -1219,7 +1377,7 @@ impl Engine {
             return;
         }
         if !p.admitted {
-            if matches!(f, Frame::Here { .. } | Frame::Push { .. } | Frame::Busy { .. }) {
+            if matches!(f, Frame::Here { .. } | Frame::Push { .. } | Frame::Busy { .. } | Frame::Read { .. } | Frame::Unread { .. } | Frame::Cancel { .. } | Frame::Kept { .. }) {
                 if p.proven && p.early.len() < MAX_EARLY {
                     p.early.push(f);
                 }
@@ -1249,6 +1407,35 @@ impl Engine {
             Frame::Busy { since, now } => {
                 if key == self.my_key {
                     events.push(Event::Busy { peer, since, now });
+                }
+            }
+            // Only our own devices say these.
+            Frame::Read { .. } | Frame::Unread { .. } | Frame::Cancel { .. } | Frame::Kept { .. } if key != self.my_key => {}
+            Frame::Read { mut ids } => {
+                ids.truncate(IDS_PER_FRAME);
+                ids.retain(|id| id.len() == 32);
+                writes.push(Write::Read(ids));
+            }
+            Frame::Unread { mut ids } => {
+                ids.truncate(IDS_PER_FRAME);
+                let ids = self.read(|s| s.read_of(&ids)).unwrap_or_default();
+                if !ids.is_empty() {
+                    out.push((peer, frame(&Frame::Read { ids })));
+                }
+            }
+            Frame::Cancel { mut ids } => {
+                ids.truncate(IDS_PER_FRAME);
+                ids.retain(|id| id.len() == 32);
+                writes.push(Write::Cancel(peer, ids));
+            }
+            Frame::Kept { id, by, told } => {
+                if self.read(|s| s.cancelled(std::slice::from_ref(&id))).is_ok_and(|v| !v.is_empty()) {
+                    // Never here itself: fetched from there.
+                    if self.taken_back(&id).is_none() && p.asked.len() < MAX_ASKED {
+                        p.asked.insert(id.clone());
+                        out.push((peer, frame(&Frame::Get { ids: vec![id.clone()] })));
+                    }
+                    writes.push(Write::Restore(id, by, told));
                 }
             }
             Frame::Msg { m, live } => {
@@ -1321,7 +1508,28 @@ impl Engine {
                     return;
                 }
                 let have: HashSet<String> = self.read(|s| s.ids_on(&conv, day)).unwrap_or_default().into_iter().collect();
-                let missing: Vec<String> = ids.into_iter().filter(|id| id.len() == 32 && !have.contains(id)).take(IDS_PER_FRAME).collect();
+                let mut missing: Vec<String> = ids.into_iter().filter(|id| id.len() == 32 && !have.contains(id)).take(IDS_PER_FRAME).collect();
+                let gone = self.read(|s| s.cancelled(&missing)).unwrap_or_default();
+                if !gone.is_empty() {
+                    if key == self.my_key {
+                        // It has not heard, or knows better (`Kept`).
+                        missing.retain(|id| !gone.contains(id));
+                        out.push((peer, frame(&Frame::Cancel { ids: gone })));
+                    } else {
+                        // They have what we took back: it came to them before that.
+                        for id in gone {
+                            if self.taken_back(&id).is_some() {
+                                missing.retain(|m| *m != id);
+                            }
+                            writes.push(Write::Restore(id, vec![key.clone()], false));
+                        }
+                    }
+                }
+                if key != self.my_key && !missing.is_empty() {
+                    // Another device of ours may have had them, and read them.
+                    let ours: Vec<PeerId> = i.peers.iter().filter(|(_, p)| p.admitted && p.key.as_ref() == Some(&self.my_key)).map(|(id, _)| *id).collect();
+                    out.extend(ours.into_iter().map(|p| (p, frame(&Frame::Unread { ids: missing.clone() }))));
+                }
                 let p = i.peers.get_mut(&peer).expect("ensured");
                 // Bounded: a member could send "ids" frames without end, each adding up to a
                 // thousand made-up ids here (review 2026-12-02).
@@ -1336,7 +1544,15 @@ impl Engine {
                 }
             }
             Frame::Get { ids } => {
-                for m in self.read(|s| s.get(&ids[..ids.len().min(GET_PER_FRAME)])).unwrap_or_default() {
+                let ids = &ids[..ids.len().min(GET_PER_FRAME)];
+                if key == self.my_key {
+                    // Before the messages: they are not new there for a moment.
+                    let ids = self.read(|s| s.read_of(ids)).unwrap_or_default();
+                    if !ids.is_empty() {
+                        out.push((peer, frame(&Frame::Read { ids })));
+                    }
+                }
+                for m in self.read(|s| s.get(ids)).unwrap_or_default() {
                     if self.allowed(&m.conv, &key) {
                         out.push((peer, frame(&Frame::Msg { m, live: false })));
                     }
@@ -1430,6 +1646,220 @@ pub(crate) mod tests {
         pub(crate) fn texts(&self, id: PeerId, conv: &str) -> Vec<String> {
             self.engines[&id].history(conv, None, 1000).into_iter().map(|m| m.text).collect()
         }
+    }
+
+    /// Takes back `id` on `e` as the app does: told to our devices here.
+    fn take_back(n: &Net, id: PeerId, m: &Message) -> Result<(), CancelError> {
+        let r = n.engines[&id].cancel(&m.id);
+        if r.is_ok() {
+            n.engines[&id].tell_cancelled(&m.id);
+        }
+        n.pump();
+        r
+    }
+
+    #[test]
+    fn what_nobody_has_is_taken_back_on_both_devices_and_never_sent() {
+        let mut n = ann_twice(Identity::generate());
+        let (pc, bob, phone) = (n.engines[&1].clone(), n.engines[&2].clone(), n.engines[&3].clone());
+        let room = room_conv("r");
+        n.link(1, 3);
+        let write = |text: &str| {
+            // Each its own time: they are listed by it.
+            n.clock.fetch_add(1, Ordering::SeqCst);
+            let m = phone.share_page_files(&room, text, None, vec![], true).unwrap();
+            n.pump();
+            m
+        };
+        let (one, two, three) = (write("one"), write("two"), write("three"));
+        assert_eq!(n.texts(1, &room), ["one", "two", "three"]);
+        assert!(phone.can_cancel(&one.id), "our PC having it is nobody else");
+        assert_eq!(take_back(&n, 3, &one), Ok(()));
+        assert_eq!((n.texts(1, &room), n.texts(3, &room)), (vec!["two".to_string(), "three".into()], vec!["two".to_string(), "three".into()]));
+        assert!(n.events[&1].lock().unwrap().contains(&Event::Cancelled { id: one.id.clone() }));
+        assert!(phone.search(&crate::Search { text: "one".into(), ..Default::default() }, 9).is_empty());
+        assert_eq!(take_back(&n, 3, &one), Err(CancelError::NotOurs), "once");
+        // The PC was off then: it hears of it once it is back, before it gives it to anyone.
+        n.unlink(1, 3);
+        assert_eq!(take_back(&n, 3, &two), Ok(()));
+        assert!(n.texts(1, &room).contains(&"two".into()));
+        n.link(1, 3);
+        assert_eq!((n.texts(1, &room), n.texts(3, &room)), (vec!["three".to_string()], vec!["three".to_string()]));
+        n.link(1, 2);
+        n.link(2, 3);
+        n.clock.fetch_add(RESYNC_MS, Ordering::SeqCst);
+        [&pc, &bob, &phone].iter().for_each(|e| e.tick());
+        n.pump();
+        for id in 1..=3 {
+            assert_eq!(n.texts(id, &room), ["three"]);
+        }
+        assert_eq!((phone.can_cancel(&three.id), take_back(&n, 3, &three)), (false, Err(CancelError::Reached)));
+        assert_eq!(take_back(&n, 2, &three), Err(CancelError::NotOurs));
+    }
+
+    #[test]
+    fn what_someone_got_meanwhile_is_here_again() {
+        let mut n = ann_twice(Identity::generate());
+        let (pc, phone) = (n.engines[&1].clone(), n.engines[&3].clone());
+        let room = room_conv("r");
+        // Bob has it from the PC, and the phone does not know.
+        n.link(1, 3);
+        let m = phone.share_page_files(&room, "by the pc", None, vec![], true).unwrap();
+        n.pump();
+        n.link(1, 2);
+        assert_eq!((n.texts(2, &room), phone.delivered(&m.id)), (vec!["by the pc".to_string()], 0));
+        assert_eq!(take_back(&n, 3, &m), Ok(()));
+        assert_eq!((n.texts(3, &room), n.texts(1, &room)), (vec!["by the pc".to_string()], vec!["by the pc".to_string()]));
+        assert_eq!((phone.delivered(&m.id), phone.can_cancel(&m.id)), (1, false), "said to be with him");
+        // On its way to him when it is taken back: his ack comes after.
+        let m = pc.send(&room, "on its way", None).unwrap();
+        assert_eq!(take_back(&n, 1, &m), Ok(()));
+        assert_eq!((n.texts(1, &room).len(), pc.delivered(&m.id)), (2, 1));
+        pc.tell_devices(&room);
+        n.pump();
+        assert_eq!(n.texts(3, &room).len(), 2, "the phone, told to take it back, too");
+        // He has it from the PC, which is off; the phone hears it from him.
+        n.unlink(1, 2);
+        let m = pc.share_page_files(&room, "from him", None, vec![], true).unwrap();
+        n.pump();
+        n.unlink(1, 3);
+        n.link(1, 2);
+        n.unlink(1, 2);
+        assert_eq!(take_back(&n, 3, &m), Ok(()));
+        n.link(2, 3);
+        assert_eq!((n.texts(3, &room).len(), phone.delivered(&m.id)), (3, 1));
+    }
+
+    #[test]
+    fn a_message_never_here_that_is_kept_there_is_fetched() {
+        let mut n = ann_twice(Identity::generate());
+        let (pc, phone) = (n.engines[&1].clone(), n.engines[&3].clone());
+        let room = room_conv("r");
+        let m = pc.share_page_files(&room, "kept", None, vec![], true).unwrap();
+        // The phone heard of taking it back only, and the PC gave it to Bob after.
+        phone.write(|s| s.cancel(&m.id, phone.my_key())).unwrap();
+        n.link(1, 2);
+        n.link(1, 3);
+        assert_eq!((n.texts(3, &room), phone.delivered(&m.id)), (vec!["kept".to_string()], 1));
+        assert_eq!(n.texts(1, &room), ["kept"]);
+    }
+
+    #[test]
+    fn read_on_one_device_is_read_on_the_other() {
+        let mut n = ann_twice(Identity::generate());
+        let (pc, bob, phone) = (n.engines[&1].clone(), n.engines[&2].clone(), n.engines[&3].clone());
+        let (room, dm) = (room_conv("r"), dm_conv(pc.my_key(), bob.my_key()));
+        for (a, b) in [(1, 2), (2, 3), (1, 3)] {
+            n.link(a, b);
+        }
+        let read = |id: PeerId, conv: &str| {
+            let e = &n.engines[&id];
+            e.tell_read(&e.read_chat(conv));
+        };
+        bob.send(&room, "to all", None).unwrap();
+        bob.send(&dm, "to you", None).unwrap();
+        bob.send(&dm, "and this", None).unwrap();
+        n.pump();
+        let both = |v: &[(&str, u32)]| {
+            for e in [&pc, &phone] {
+                let mut u = e.unread();
+                u.sort();
+                assert_eq!(u.iter().map(|(c, n)| (c.as_str(), *n)).collect::<Vec<_>>(), v);
+            }
+        };
+        both(&[(&dm, 2), (&room, 1)]);
+        assert!(bob.unread().is_empty(), "his own");
+        read(3, &dm);
+        n.pump();
+        both(&[(&room, 1)]);
+        assert!(n.events[&1].lock().unwrap().contains(&Event::Read));
+        read(1, &room);
+        n.pump();
+        both(&[]);
+        // Read before it came to the other one.
+        n.clock.fetch_add(1, Ordering::SeqCst);
+        bob.send(&room, "slow", None).unwrap();
+        let held: Vec<_> = { let mut q = n.queue.lock().unwrap(); let at = q.iter().position(|(_, to, _)| *to == 1).unwrap(); q.remove(at).into_iter().collect() };
+        n.pump();
+        read(3, &room);
+        n.pump();
+        n.queue.lock().unwrap().extend(held);
+        n.pump();
+        assert_eq!(n.texts(1, &room), ["to all", "slow"]);
+        both(&[]);
+    }
+
+    #[test]
+    fn what_was_read_while_the_other_was_off_is_not_new_there() {
+        let mut n = ann_twice(Identity::generate());
+        let (pc, bob, phone) = (n.engines[&1].clone(), n.engines[&2].clone(), n.engines[&3].clone());
+        let room = room_conv("r");
+        n.link(1, 2);
+        n.link(2, 3);
+        bob.send(&room, "both have it", None).unwrap();
+        n.pump();
+        n.unlink(1, 2);
+        bob.send(&room, "the phone only", None).unwrap();
+        n.pump();
+        phone.read_chat(&room);
+        bob.send(&room, "not read yet", None).unwrap();
+        n.pump();
+        assert_eq!((pc.unread(), phone.unread()), (vec![(room.clone(), 1)], vec![(room.clone(), 1)]));
+        n.link(1, 3);
+        assert_eq!(n.texts(1, &room).len(), 3);
+        assert_eq!((pc.unread(), phone.unread()), (vec![(room.clone(), 1)], vec![(room.clone(), 1)]), "the last one");
+        // Caught up on from Bob, with the phone there to ask.
+        n.unlink(1, 3);
+        bob.send(&room, "four", None).unwrap();
+        n.pump();
+        phone.read_chat(&room);
+        n.queue.lock().unwrap().clear();
+        n.links.insert((1, 3));
+        for (a, b) in [(1, 3), (3, 1)] {
+            n.engines[&a].link_open(b);
+        }
+        n.pump();
+        assert!(pc.unread().is_empty() && phone.unread().is_empty());
+        // One that comes late is not read, whatever was read after it was written.
+        n.unlink(2, 3);
+        bob.share_page_files(&room, "late", None, vec![], true).unwrap();
+        n.clock.fetch_add(60_000, Ordering::SeqCst);
+        phone.read_chat(&room);
+        n.link(2, 3);
+        assert_eq!(phone.unread(), [(room, 1)]);
+    }
+
+    #[test]
+    fn nobody_else_takes_back_or_reads_for_us() {
+        let mut n = ann_twice(Identity::generate());
+        let (pc, bob) = (n.engines[&1].clone(), n.engines[&2].clone());
+        let room = room_conv("r");
+        let m = pc.share_page_files(&room, "ours", None, vec![], true).unwrap();
+        n.link(1, 2);
+        let his = bob.send(&room, "his", None).unwrap();
+        n.pump();
+        let from = n.log.lock().unwrap().len();
+        for f in [Frame::Cancel { ids: vec![m.id.clone(), his.id.clone()] }, Frame::Read { ids: vec![his.id.clone()] }, Frame::Unread { ids: vec![m.id.clone()] }, Frame::Kept { id: m.id.clone(), by: vec!["f".repeat(64)], told: true }] {
+            bob.send_frame(1, &frame(&f));
+        }
+        n.pump();
+        assert_eq!(n.log.lock().unwrap().len(), from + 4, "nothing is answered");
+        assert_eq!((n.texts(1, &room).len(), pc.unread(), pc.delivered(&m.id)), (2, vec![(room, 1)], 1));
+    }
+
+    #[test]
+    fn what_an_older_version_counted_stays_unread() {
+        let mut s = SqliteStore::memory().unwrap();
+        let (me, bob) = (Identity::generate(), Identity::generate());
+        for (i, who) in [&bob, &bob, &me, &bob].into_iter().enumerate() {
+            s.add(&who.write("room:r", "x", i as i64, &i.to_string(), None, vec![])).unwrap();
+        }
+        assert_eq!(s.unread().unwrap(), [], "kept before: read");
+        s.unread_last("room:r", &me.public(), 2).unwrap();
+        let ids = s.unread_ids(Some("room:r")).unwrap();
+        assert_eq!(s.get(&ids).unwrap().iter().map(|m| m.ts).collect::<HashSet<_>>(), HashSet::from([1, 3]));
+        s.prune(2).unwrap();
+        assert_eq!(s.unread().unwrap(), [("room:r".to_string(), 1)]);
     }
 
     /// Ann (1) with a PC and a phone (3) that have one profile, and Bob (2), in one room.

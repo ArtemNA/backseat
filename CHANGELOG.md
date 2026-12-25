@@ -4,6 +4,10 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 ## 0.6.0-beta.3
 
+**Cancel a message nobody has yet.** Your own message that is not delivered has *Cancel* beside it, on the PC and on the phone. It goes from both of your devices and is never sent. Once someone has it, or a notification with it went to their phone, it can no longer be cancelled; if it turns out that they got it while you cancelled it, it comes back.
+
+**Read on one device, read on the other.** What you read on the phone is no longer unread on the PC, and the other way round, in private chats and in rooms: at once when both are online, else as soon as they meet. What is unread now also stays unread after a restart of the app. For both of these your two devices need this version; your friends do not.
+
 **One person with two devices is one in the list at once.** After an update or a restart, a friend with a PC and a phone was shown twice until both had connected directly, which a phone may never do. Each device now signs, through the server, which member it is, and an app that already knows the friend's key shows one row right away. The server sees no key, and the signature lets nobody in: chat, voice and streams wait for the connection's own proof as before. Someone whose key your app does not know yet is still two rows until the first connection. Both sides need this version; older ones ignore the signature and need no update of the server.
 
 - On a phone, the list of members shows one row for each person, and closing and opening the page quickly no longer lists you several times.

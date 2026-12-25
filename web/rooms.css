@@ -31,6 +31,8 @@ body.in #page { display: none; }
 .icon, .icon svg { display: flex; flex: none; }
 .space { flex: 1; min-width: 0; }
 .sub { font-size: 13px; color: var(--muted); }
+/* By the words under a message; the finger has more room than it looks. */
+#app .undo { margin: -10px 0 -10px 2px; padding: 10px 8px; font-size: 13px; color: var(--link, currentColor); text-decoration: underline; }
 .quiet { font-size: 15px; color: var(--muted); }
 #app .quiet:is(p, a) { padding: 12px 16px; }
 #app .numbers { padding: 0 0 12px; font-size: 15px; font-variant-numeric: tabular-nums; }

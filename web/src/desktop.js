@@ -270,7 +270,7 @@ export function desktop(root, app, ui) {
   // ---- A message
 
   const links = said => linked(said).filter(p => typeof p !== 'string').map(a => a.href);
-  const message = (m, conv, answer, { said, sent, head }) => {
+  const message = (m, conv, answer, { said, sent, cancel, head }) => {
     const mine = m.author === app.me, name = mine ? app.myName : app.name(m.author);
     const more = point => menu(point, own.more, [
       ['reply', text.reply, () => answer(m)],
@@ -286,7 +286,7 @@ export function desktop(root, app, ui) {
         m.reply_to && h('div', { class: 'answered' }, said ? ui.lastLine(said) : '\u2026'),
         m.text && h('div', { class: 'text' }, linked(m.text)),
         ...ui.attachments(m, conv),
-        sent && h('div', { class: 'sub sent' }, sent === 'delivered' && icon('check', 12), text.sent[sent])),
+        sent && h('div', { class: 'sub sent' }, sent === 'delivered' && icon('check', 12), text.sent[sent], cancel && ui.undo(m))),
       h('div', { class: 'tools' }, small('reply', text.reply, () => answer(m)), small('more', own.more, e => more(under(e.currentTarget)))));
   };
 

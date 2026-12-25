@@ -132,8 +132,7 @@ fn read(r: &Request) -> Reply {
         Ok(c) => c,
         Err(e) => return e,
     };
-    let room = conv.strip_prefix("room:").unwrap_or("").to_string();
-    chats::chat_mark_read(&room, &conv);
+    chats::chat_mark_read(&conv);
     Reply::ok(json!({ "conv": conv, "unread": 0 }))
 }
 

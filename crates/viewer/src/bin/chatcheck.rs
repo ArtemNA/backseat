@@ -283,6 +283,8 @@ fn main() {
                             println!("chatupload {} to {peer} done {size}", &file_id[..8]);
                         }
                     }
+                    chat::Event::Cancelled { id } => println!("chatcancelled {id}"),
+                    chat::Event::Read => println!("chatread"),
                     chat::Event::Busy { peer, since, now } => println!("chatbusy {peer} {since:?} {now}"),
                     chat::Event::Direct { name, what, .. } => println!("chatdirect {what} from {name}"),
                     chat::Event::KeyChanged { name, .. } => println!("chatkeychanged {name}"),
