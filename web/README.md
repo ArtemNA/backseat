@@ -25,6 +25,12 @@ What is here:
   not read, voice in one room, one watched stream, and giving way to the person's other device.
 - `src/voice.js`, `src/watch.js`: who is in voice, and watching a stream (another format when the one
   that comes does not show).
+- `src/stream.js`: our own stream: who watches, what each of them gets (never more than was chosen here),
+  the pause. At most 3 people on direct connections and 1 over the server's relay, there at most
+  720p30 and 4 Mbit/s: a browser encodes and sends for each viewer apart. A page that watches is told
+  why nothing comes (`s/state`); the app knows no such word and waits.
+- `src/camera.js`: the phone's camera for it, front or back, and the picture sent while it is paused.
+  A phone takes the camera from a page out of sight, so the stream is paused then.
 - `src/invite.js`: invites, as the app reads and makes them, and one the page is opened with (`#join=` and the
   invite's link, from the button on the server's page); it waits up to an hour for a profile.
 - `src/room.js`: a place in a room on the signaling server, taken back after a break.
@@ -59,7 +65,7 @@ What is here:
   notifications (`check-sw.js`); gives a report to copy. Not a part of the app.
 - `sw.js`, `manifest.webmanifest`, `icons`: what a browser needs to install it.
 
-What is not: the volume of one person, streaming.
+What is not: the volume of one person, streaming the screen (a phone's browser gives no page its screen; a Mac's or Linux's is to come).
 
 No packages from npm; the chat's engine is built with `./build.sh` (what it needs is said there).
 Tests, with Node 22 or newer (the engine's are left out when it is not built):

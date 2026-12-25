@@ -82,7 +82,11 @@ body.in #page { display: none; }
 .voiced { display: flex; align-items: center; gap: 5px; color: var(--green); }
 .badge { min-width: 24px; height: 24px; padding: 0 7px; display: flex; align-items: center; justify-content: center; border-radius: 12px; background: var(--accent); color: var(--on-accent); font-size: 14px; font-weight: 700; }
 
-.bar { grid-area: 3 / 1; display: flex; align-items: center; gap: 4px; padding: 6px 8px calc(6px + env(safe-area-inset-bottom)) 14px; background: var(--bar); border-top: 1px solid var(--line); }
+.foot { grid-area: 3 / 1; min-width: 0; }
+.onair { display: flex; align-items: center; gap: 4px; padding: 2px 8px 2px 14px; background: var(--bar); border-top: 1px solid var(--line); }
+.onair:empty { display: none; }
+#app .onair .live { color: var(--bright); }
+.bar { display: flex; align-items: center; gap: 4px; padding: 6px 8px calc(6px + env(safe-area-inset-bottom)) 14px; background: var(--bar); border-top: 1px solid var(--line); }
 .news { grid-area: 1 / 1 / 2 / -1; display: flex; align-items: center; gap: 12px; padding: 8px 8px 8px 16px; background: var(--bar); border-bottom: 1px solid var(--line); }
 .news:empty { display: none; }
 @media (max-width: 599px) { .guard { flex-wrap: wrap; } .guard .space { flex-basis: 100%; } }
@@ -120,7 +124,7 @@ body.in #page { display: none; }
 /* The swipe from the edge that goes back (swipe.js): the page goes with the finger, over what was before it. */
 #app.slides { overflow: hidden; }
 .slides .screen { position: relative; z-index: 1; background: var(--main); box-shadow: -12px 0 32px #0007; }
-.slides .bar { z-index: 1; }
+.slides .foot { z-index: 1; }
 .slides:is(dialog), .slides .screen, .slides .stage[data-mode=room] { transform: translateX(var(--far, 0)); will-change: transform; }
 .under { grid-area: 2 / 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .under > * { flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -302,13 +306,15 @@ form label { display: flex; flex-direction: column; gap: 6px; font-size: 15px; }
 .full.writing .over { width: auto; right: calc(88px + env(safe-area-inset-right)); }
 .full.typing :is(.over, .down) { bottom: 8px; }
 .over .lines > span { max-width: 100%; padding: 6px 12px; border-radius: 10px; background: rgb(10 11 16 / .72); color: #fff; font-size: 15px; overflow-wrap: anywhere; }
+/* (An upright picture, a phone's camera, has the whole screen as it is.) */
 @media (orientation: portrait) {
-  .full :is(.picture, .layer) { position: absolute; inset: auto; top: 50%; left: 50%; width: var(--height, 100dvh); height: 100dvw; transform: translate(-50%, -50%) rotate(90deg); }
-  .full .controls, .full .over { --edge: max(16px, env(safe-area-inset-top)); left: var(--edge); }
-  .full .controls { right: max(16px, env(safe-area-inset-bottom)); }
-  .full .up { top: 14px; }
-  .full .down, .full .over { bottom: 24px; }
-  #app.full .sheet { inset: 50% auto auto 0; margin: 0; width: min(560px, 100dvh); max-height: 86dvw; transform-origin: 0 0; transform: rotate(90deg) translate(-50%, -100%); }
+  .full.tall:not(.typing) .over { bottom: calc(80px + env(safe-area-inset-bottom)); width: 75%; }
+  .full:not(.tall) :is(.picture, .layer) { position: absolute; inset: auto; top: 50%; left: 50%; width: var(--height, 100dvh); height: 100dvw; transform: translate(-50%, -50%) rotate(90deg); }
+  .full:not(.tall) .controls, .full:not(.tall) .over { --edge: max(16px, env(safe-area-inset-top)); left: var(--edge); }
+  .full:not(.tall) .controls { right: max(16px, env(safe-area-inset-bottom)); }
+  .full:not(.tall) .up { top: 14px; }
+  .full:not(.tall) .down, .full:not(.tall) .over { bottom: 24px; }
+  #app.full:not(.tall) .sheet { inset: 50% auto auto 0; margin: 0; width: min(560px, 100dvh); max-height: 86dvw; transform-origin: 0 0; transform: rotate(90deg) translate(-50%, -100%); }
 }
 
 @media (max-width: 899px), (max-height: 499px) {
@@ -316,7 +322,7 @@ form label { display: flex; flex-direction: column; gap: 6px; font-size: 15px; }
   #app.bares .list { display: flex; }
   #app.bares .tabs { display: flex; position: absolute; left: 0; right: 0; bottom: 0; }
   .watching .strip > :not(.voices) { display: none; }
-  .typing .top, .typing .news, #app.typing .bar { display: none; }
+  .typing .top, .typing .news, #app.typing .foot { display: none; }
 }
 
 /* A tablet: the list and the voice bar at the left, the room beside, its chat at the right. */
@@ -331,7 +337,7 @@ form label { display: flex; flex-direction: column; gap: 6px; font-size: 15px; }
   .home .brand { font-size: 22px; }
   .screen, .under { grid-area: 2 / 2 / 5 / 3; }
   .bares .list { position: relative; z-index: 2; transform: none; opacity: 1; }
-  .bar, .tabs { border-right: 1px solid var(--line); }
+  .foot, .tabs { border-right: 1px solid var(--line); }
   #app .bar { padding-bottom: 6px; }
   #app .composer { padding-bottom: calc(8px + env(safe-area-inset-bottom)); }
   .room > .scroll, .room > .rows { width: 100%; max-width: 640px; margin: 0 auto; }
@@ -340,6 +346,31 @@ form label { display: flex; flex-direction: column; gap: 6px; font-size: 15px; }
   .watching .hole { grid-area: 2 / 1; height: auto; }
   .watching .strip { grid-area: 3 / 1; }
   .watching .chat { grid-area: 1 / 2 / 4 / 3; border-left: 1px solid var(--line); }
+}
+
+/* What a streamer says instead of a picture, over whatever was shown last. */
+.told { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 0 12%; background: #0a0b10; text-align: center; }
+.own .told { background: rgb(10 11 16 / .8); }
+
+/* Our own stream: the camera's picture whole, as the others get it, and what is done with it under the thumb. */
+#app .camera { color: #fff; }
+.camera .top { border: 0; }
+.camera .top :is(h1, .sub) { color: #fff; }
+.own { position: relative; flex: 1; min-height: 0; }
+.own video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.own .mirror { transform: scaleX(-1); }
+.camera .notes p { padding: 8px 16px; font-size: 14px; }
+.acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px; }
+#app .camera .ib.dark, #app .camera .pill { background: #2b2d3a; }
+#app .camera .ib.bad { background: var(--live); }
+#app .camera .pill { min-height: 44px; }
+#app .camera .main { flex: 1 1 100%; }
+#app .camera .ends { background: var(--live); color: #1a0c0f; }
+@media (orientation: landscape) and (max-height: 499px) {
+  .viewer.camera[open] { display: grid; grid-template: auto auto 1fr auto / minmax(0, 1fr) 224px; padding-left: env(safe-area-inset-left); padding-right: env(safe-area-inset-right); }
+  .camera .own { grid-area: 1 / 1 / -1 / 2; }
+  .camera :is(.top, .notes, .acts) { grid-column: 2; }
+  .camera .acts { grid-row: 4; }
 }
 
 /* The camera for an invite's QR code. */

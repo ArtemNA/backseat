@@ -8,7 +8,7 @@ const GOOD_MS = 30_000;
 
 /**
  * Events (`detail`): `welcome` {id, peers, title, resumed, relay}, `peer` (joined or changed),
- * `relay` {rules, login} (crates/protocol, `relay`), `left` (an id), `signal` {from, kind, payload}, `error` (text), `down` (ms until the next try).
+ * `relay` {rules, login} (crates/protocol, `relay`), `subscribe` {viewer, quality} and `unsubscribe` {viewer} (to our stream), `left` (an id), `signal` {from, kind, payload}, `error` (text), `down` (ms until the next try).
  */
 export class Room extends EventTarget {
   #url; #join; #pass; #ws; #alive; #retry; #resume = null; #tries = 0; #since = null; #closed = false; #away = false;
@@ -126,6 +126,10 @@ export class Room extends EventTarget {
       this.#emit('left', m.id);
     } else if (m.type === 'signal') {
       this.#emit('signal', { from: m.from, kind: m.kind, payload: m.payload });
+    } else if (m.type === 'subscribe_request') {
+      this.#emit('subscribe', { viewer: m.viewer, quality: m.quality ?? null });
+    } else if (m.type === 'unsubscribe_request') {
+      this.#emit('unsubscribe', { viewer: m.viewer });
     } else if (m.type === 'relay') {
       this.#emit('relay', { rules: m.rules, login: m.login ?? null });
     } else if (m.type === 'error') {

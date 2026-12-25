@@ -12,11 +12,11 @@ const DARK_PACKETS = 50;
  */
 const AGAIN_LOOKS = 2, ANEW_LOOKS = 8;
 
-/** What of `all` (an RTCStatsReport's values) is about the picture. */
+/** What of `all` (an RTCStatsReport's values) is about the picture; its height as a size is called, the shorter side. */
 export function picture(all) {
   const video = all.find(s => s.type === 'inbound-rtp' && s.kind === 'video');
   const codec = all.find(s => s.id === video?.codecId)?.mimeType?.split('/')[1];
-  return { packets: video?.packetsReceived ?? 0, frames: video?.framesDecoded ?? 0, height: video?.frameHeight ?? 0, codec };
+  return { packets: video?.packetsReceived ?? 0, frames: video?.framesDecoded ?? 0, height: Math.min(video?.frameHeight ?? 0, video?.frameWidth || Infinity), codec };
 }
 
 /** Rates are over so many looks: one second's swings with every key frame. */
@@ -65,6 +65,8 @@ export function notShown(codec, formats) {
 export class Watch extends EventTarget {
   #room; #links; #quality; #asked; #timer; #stop = new AbortController(); #last = null; #dark = 0; #quiet = 0; #patience = ANEW_LOOKS;
 
+  /** What a page that streams says of ours: 'live', 'paused', 'many' (it has as many viewers as it can), 'relay' (not over the server's relay); null: nothing, as an app. */
+  told = null;
   /** The stream's height and frames a second, as shown now; null before the first picture. */
   now = null;
 
@@ -84,6 +86,11 @@ export class Watch extends EventTarget {
     // Moved from the relay: the stream moves by itself.
     links.addEventListener('open', e => { if (e.detail.peer === streamer && !e.detail.moved) this.#ask(); }, { signal });
     links.addEventListener('path', e => { if (e.detail.peer === streamer && links.up(streamer)) this.fit(); }, { signal });
+    room.addEventListener('signal', ({ detail: { from, kind, payload } }) => {
+      if (from !== streamer || kind !== 's/state') return;
+      this.told = payload;
+      this.dispatchEvent(new Event('look'));
+    }, { signal });
     this.#ask();
     this.#timer = setInterval(() => this.#look(), LOOK_MS);
   }
@@ -104,6 +111,9 @@ export class Watch extends EventTarget {
     clearInterval(this.#timer);
     this.#room.send({ type: 'unsubscribe', streamer: this.streamer });
   }
+
+  /** Whether there is nothing to come for now, by the streamer's own word. */
+  get #waits() { return ['paused', 'many', 'relay'].includes(this.told); }
 
   #end() {
     this.stop();
@@ -141,7 +151,7 @@ export class Watch extends EventTarget {
         // The link is made anew without them; its `open` asks again.
         this.#links.refuse(this.streamer, names);
       }
-    } else if (this.#links.up(this.streamer)) {
+    } else if (this.#links.up(this.streamer) && !this.#waits) {
       const anew = ++this.#quiet >= this.#patience;
       if (anew) {
         this.#patience *= 2;

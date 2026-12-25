@@ -8,6 +8,8 @@ import { face as keyFace, h, icon, iconButton, initials, linked, part } from './
 import { byOwner, maybeHere, persons } from './backseat.js';
 import { atHand, awaySince, Still } from './idle.js';
 import { minutes } from './times.js';
+import { Camera, Card } from './camera.js';
+import { parseQuality } from './stream.js';
 import { isIos } from './install.js';
 import { inviteLink, newCode, readInvite, takeInvite } from './invite.js';
 import { BUILD, VERSION } from './build.js';
@@ -53,10 +55,12 @@ const QUALITIES = { [OWN]: null, [BEST]: '1080p60', '720p60 4000': '720p60', [LI
 /** The bitrates to choose from: some of those the app has ready (`KBIT_PRESETS`, crates/media/src/config.rs). */
 const KBITS = [2000, 4000, 8000, 12000, 20000];
 const BIGGEST = '1440p60';
+/** What our own stream may be at best: more heats a phone, which encodes it for each viewer apart. */
+const OWN_SIZES = { '720p30': '720p', '1080p30': '1080p' }, OWN_KBITS = [2000, 4000, 8000], OWN_USUAL = '720p30 4000';
 /** How often a stream that uses the server's traffic is looked after. */
 const STILL_MS = 5000;
 export const THEMES = ['dusk', 'slate', 'graphite', 'mocha', 'discord'];
-export const DEFAULTS = { showAway: true, suppress: true, quality: AUTO, kbit: null, mobile: LIGHT, overServer: null, lockText: true, theme: 'dusk', hold: false, voiceLoud: 100, streamLoud: 100, pictures: {} };
+export const DEFAULTS = { showAway: true, suppress: true, quality: AUTO, kbit: null, mobile: LIGHT, overServer: null, lockText: true, theme: 'dusk', hold: false, voiceLoud: 100, streamLoud: 100, pictures: {}, own: OWN_USUAL, facing: 'environment' };
 
 const FILES_MAX = 10;
 /**
@@ -127,6 +131,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   const clock = new Intl.DateTimeFormat(lang, { hour: '2-digit', minute: '2-digit' });
   const day = new Intl.DateTimeFormat(lang, { weekday: 'short', day: 'numeric', month: 'long' });
   const drafts = new Map();
+  /** The best our own stream may be, as chosen. */
+  const ownMost = () => parseQuality(settings.own) ?? parseQuality(OWN_USUAL);
   /** Chat to the files picked for its next message. */
   const picked = new Map();
   const ios = isIos({ ua: navigator.userAgent, touchPoints: navigator.maxTouchPoints });
@@ -253,7 +259,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   };
   /** How many messages wait in the other chats. */
   const elsewhere = () => Object.entries(app.unread).reduce((n, [conv, more]) => n + (conv === at.conv ? 0 : more), 0);
-  const top = (title, sub, ...acts) => h('header', { class: 'top' }, iconButton('back', text.back, back, 'back'), at.conv && badge(elsewhere()), h('div', { class: 'titles' }, h('h1', {}, title), sub && h('div', { class: 'sub' }, sub)), ...acts);
+  const top = (title, sub, ...acts) => h('header', { class: 'top' }, iconButton('back', text.back, back, 'back'), at.conv && badge(elsewhere()), h('div', { class: 'titles' }, h('h1', {}, title), sub && h('div', { class: 'sub' }, sub)), ...acts.filter(Boolean));
   const badge = n => n > 0 && h('span', { class: 'badge', 'aria-label': text.unread(n) }, n > 99 ? '99+' : n);
   const square = label => h('span', { class: 'square', 'aria-hidden': 'true' }, initials(label));
 
@@ -277,6 +283,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   const countFrames = () => video.requestVideoFrameCallback?.(() => { if (shownFrames++ === firstOf) { streamLog?.say('first picture'); update(); } countFrames(); });
   countFrames();
   for (const type of ['loadedmetadata', 'playing', 'pause', 'waiting', 'stalled', 'suspend', 'emptied', 'resize', 'error']) video.addEventListener(type, () => streamLog?.say(`video: ${type}`));
+  video.addEventListener('resize', () => update());
   let seen = [];
   const playStream = () => {
     const loud = settings.streamLoud / 100, beside = apart || (!loudness.own && loud < 1);
@@ -371,7 +378,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
 
   let awake = null, wanting = false;
   const keepAwake = async () => {
-    const want = app.speaking !== null || app.watching !== null || app.files.moving;
+    const want = app.speaking !== null || app.watching !== null || app.live !== null || app.files.moving;
     if (!want) { awake?.release(); awake = null; }
     if (!want || document.hidden || wanting || (awake && !awake.released)) return;
     wanting = true;
@@ -379,20 +386,22 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     wanting = false;
   };
 
-  const microphone = async () => {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, autoGainControl: true, noiseSuppression: settings.suppress } });
-    const [track] = stream.getAudioTracks();
+  const micAsked = () => ({ echoCancellation: true, autoGainControl: true, noiseSuppression: settings.suppress });
+  const microphone = async () => heldMic((await navigator.mediaDevices.getUserMedia({ audio: micAsked() })).getAudioTracks()[0]);
+  const heldMic = track => {
     // Taken by a call or another app: asked for again, once.
-    track.addEventListener('ended', () => { if (app.speaking) microphone().then(t => app.setTrack(t), () => toast(text.noMic)); });
+    track.addEventListener('ended', () => { if (app.track === track) newMic(); });
     return track;
   };
+  /** Another track of the microphone in its place, for voice and our stream. */
+  const newMic = () => microphone().then(t => app.setTrack(t), () => toast(text.noMic));
   let joining = false;
   const joinVoice = place => takeOver(() => enterVoice(place));
   const enterVoice = async place => {
     if (joining) return;
     if (settings.voiceLoud < 100) loudness.ready();
     joining = true;
-    try { app.joinVoice(place, await microphone()); } catch (error) {
+    try { app.joinVoice(place, app.track ?? await microphone()); } catch (error) {
       console.warn('voice:', error);
       toast(text.noMic);
     } finally { joining = false; }
@@ -434,7 +443,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     update();
   };
   /** An iPhone turns nothing: there the picture is turned (app.css). */
-  const lockWide = () => globalThis.screen.orientation?.lock?.('landscape').catch(() => {});
+  const lockWide = () => tall() ? undefined : globalThis.screen.orientation?.lock?.('landscape').catch(() => {});
   document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement && full) setFull(false); });
 
   // ---- The list
@@ -511,6 +520,152 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     pc?.talking(talking);
   };
 
+  // ---- Our own stream: the phone's camera
+
+  const canStream = !computer && Boolean(navigator.mediaDevices?.getUserMedia);
+  const camera = new Camera({ facing: settings.facing, height: ownMost().height }), card = new Card();
+  /** Its window; the stream goes on without it. */
+  let cameraView = null;
+  /** Paused by hand; out of sight it is paused too: a phone takes the camera from the page then. */
+  let ownPaused = false;
+  const pauseOwn = () => {
+    const pause = app.live !== null && (ownPaused || document.hidden);
+    if (!pause) card.hide();
+    app.live?.stream.pause(pause ? card.show() : null);
+    update();
+  };
+  camera.addEventListener('track', ({ detail: { track } }) => { app.live?.stream.setVideo(track); cameraView?.shows(); });
+  camera.addEventListener('lost', () => {
+    ownPaused = true;
+    pauseOwn();
+    toast(text.cameraLost);
+  });
+  document.addEventListener('visibilitychange', async () => {
+    if (!camera.track) return;
+    if (app.live) pauseOwn();
+    if (document.hidden) return;
+    await camera.wake();
+    pauseOwn();
+  }, { signal });
+  const goOn = async on => {
+    if (on && camera.track.readyState !== 'live') await camera.wake();
+    ownPaused = !on || camera.track?.readyState !== 'live';
+    pauseOwn();
+  };
+  const endOwn = () => {
+    app.endStream();
+    camera.close();
+    card.close();
+    ownPaused = false;
+  };
+  const watchersOf = place => {
+    const names = state => place.stream.viewers.filter(v => v.state === state).map(v => place.room.peers.get(v.id)?.name).filter(Boolean).join(', ');
+    return { live: names('live'), many: names('many'), relay: names('relay') };
+  };
+  const ownQuality = () => {
+    const choice = part('div', { class: 'choice' }, () => settings.own, own => {
+      const [size, kbit] = [sizeOf(own), kbitOf(own)];
+      const set = async (q, k) => {
+        setSettings({ own: `${q} ${k}` });
+        choice.update();
+        await camera.resize(ownMost().height);
+        app.live?.stream.setQuality(ownMost());
+        update();
+      };
+      return [h('div', { class: 'caption' }, text.size),
+        ...Object.entries(OWN_SIZES).map(([q, said]) => h('button', { type: 'button', class: 'set', 'aria-pressed': String(q === size), onclick: () => set(q, kbit) }, h('span', { class: 'space' }, said), q === size && h('span', { class: 'dot' }))),
+        h('div', { class: 'caption' }, text.bitrate),
+        h('div', { class: 'kbits' }, OWN_KBITS.map(k => h('button', { type: 'button', 'aria-pressed': String(k === kbit), onclick: () => set(size, k) }, String(k / 1000)))),
+        h('p', { class: 'quiet' }, text.ownQuality)];
+    });
+    openSheet(text.quality, null, choice);
+  };
+  /** Opens the camera's window in a tap: to look first, then to go live to `place`; while live, that stream's. */
+  const openCamera = to => async () => {
+    if (cameraView) return;
+    const place = app.live ?? to;
+    const own = h('video', { playsinline: true, autoplay: true });
+    own.muted = true;
+    /** The microphone, until the stream has it. */
+    let mic = null, heard = app.live ? app.streamHeard : app.elsewhere !== 'voice', ready = app.live !== null;
+    const isLive = () => app.live === place;
+    const sound = async () => {
+      const on = !(isLive() ? app.streamHeard : heard && mic);
+      if (on && !app.track && !mic) {
+        try { mic = await microphone(); } catch { return toast(text.noMic); }
+        if (cameraView !== box) return mic.stop();
+      }
+      heard = on;
+      if (isLive()) {
+        if (mic) app.setTrack(mic);
+        mic = null;
+        app.setStreamHeard(on);
+      }
+      box.update();
+    };
+    const start = () => {
+      app.startStream(place, { video: camera.track, mic, heard }, ownMost());
+      mic = null;
+      pauseOwn();
+    };
+    const parts = [
+      part('header', { class: 'top' }, () => ({ live: isLive(), time: isLive() && lasting(place.times.stream), names: watchersOf(place).live }), now => [
+        iconButton('back', now.live ? text.minimise : text.back, () => box.close(), 'back'),
+        h('div', { class: 'titles' }, h('h1', { class: now.live ? 'live' : '' }, now.live ? text.youLive : place.label), h('div', { class: 'sub' }, now.live ? [now.time, now.names ? text.watchers(now.names) : text.noWatchers].filter(Boolean).join(' \u00b7 ') : text.cameraHint)),
+      ]),
+      h('div', { class: 'own' }, own, part('div', { class: 'waiting' }, () => !ready ? 'wait' : isLive() && ownPaused ? 'paused' : null, now => now && (now === 'wait' ? h('span', { class: 'spin' }) : h('p', { class: 'told' }, text.paused)))),
+      part('div', { class: 'notes' }, () => isLive() && watchersOf(place), now => now && [now.many && h('p', {}, text.noRoomFor(now.many)), now.relay && h('p', {}, text.noRelay(now.relay))]),
+      part('div', { class: 'acts' }, () => ({ ready, live: isLive(), paused: ownPaused, voice: app.speaking !== null, mic: app.mic, hold: settings.hold, heard: isLive() ? app.streamHeard : heard && mic !== null, own: settings.own, lost: place.state !== 'in' }), now => [
+        iconButton('turn', text.flipCamera, async () => { await camera.flip(); setSettings({ facing: camera.facing }); cameraView?.shows(); }, 'dark'),
+        // In voice it is the microphone of both.
+        now.voice ? talkOrMic('dark') : iconButton(now.heard ? 'mic' : 'micoff', now.heard ? text.ownSoundOff : text.ownSoundOn, sound, now.heard ? 'dark' : 'dark bad'),
+        h('button', { type: 'button', class: 'pill', title: text.quality, onclick: ownQuality }, `${OWN_SIZES[sizeOf(now.own)]} \u00b7 ${text.upTo(kbitOf(now.own) / 1000)}`),
+        now.live && iconButton(now.paused ? 'play' : 'pause', now.paused ? text.goOn : text.pause, () => goOn(ownPaused), now.paused ? 'on' : 'dark'),
+        now.live ? h('button', { type: 'button', class: 'main ends', onclick: () => { endOwn(); box.close(); } }, text.endStream)
+          : h('button', { type: 'button', class: 'main', disabled: !now.ready || now.lost, onclick: start }, text.goLive),
+      ]),
+    ];
+    const box = cameraView = h('dialog', { class: 'viewer camera', 'aria-label': text.camera, onclose: () => {
+      cameraView = null;
+      box.remove();
+      own.srcObject = null;
+      mic?.stop();
+      if (!app.live) camera.close();
+      update();
+    } }, ...parts);
+    box.update = () => { for (const one of parts) one.update?.(); parts[1].lastChild.update(); };
+    box.shows = () => {
+      own.classList.toggle('mirror', camera.facing === 'user');
+      own.srcObject = camera.track && new MediaStream([camera.track]);
+      own.play().catch(() => {});
+    };
+    root.append(box);
+    box.showModal();
+    if (ready) return box.shows();
+    try {
+      // One question for both; in voice the microphone is here already.
+      const got = await camera.open(heard && !app.track ? micAsked() : null);
+      if (cameraView !== box) {
+        got?.stop();
+        return camera.close();
+      }
+      mic = got && heldMic(got);
+      ready = true;
+      box.update();
+    } catch (error) {
+      console.warn('camera:', error);
+      if (cameraView !== box) return;
+      box.close();
+      toast(text.noCamera);
+    }
+  };
+  /** Over the voice's bar, on every screen: that we are live. */
+  const onair = part('div', { class: 'onair' }, () => app.live && { paused: app.live.stream.paused, label: app.live.label, lost: app.live.state !== 'in', n: app.live.stream.viewers.filter(v => v.state === 'live').length }, now => now && [
+    h('button', { type: 'button', class: 'now', onclick: openCamera(null) }, h('strong', { class: 'live' }, now.paused ? text.livePaused : text.youLive), h('span', {}, `${now.label} \u00b7 ${now.lost ? text.lost : now.n ? text.watching(now.n) : text.noWatchers}`)),
+    iconButton('close', text.endStream, () => ask(text.endSure, endOwn), 'red'),
+  ]);
+  const foot = h('div', { class: 'foot' }, onair, bar);
+
   /** The three sides of the app, under the thumb. */
   const TABS = { home: ['chat', text.chats], folk: ['people', text.folk], settings: ['gear', text.settings] };
   const tabs = part('nav', { class: 'tabs', 'aria-label': 'Backseat' }, () => ({ now: at.screen in TABS ? at.screen : 'home', unread: Object.values(app.unread).reduce((n, more) => n + more, 0) }), ({ now, unread }) =>
@@ -524,7 +679,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   const typed = () => [...drafts.values()].some(said => said.trim()) || [...picked.values()].some(some => some.length)
     || [...root.querySelectorAll('textarea, input:not([type=file], [type=range])')].some(field => field.value.trim());
   /** What an update would break off (update.js). */
-  const doing = () => app.speaking || joining ? 'voice' : app.watching ? 'watching' : app.files.moving ? 'file'
+  const doing = () => app.live ? 'live' : app.speaking || joining ? 'voice' : app.watching ? 'watching' : app.files.moving ? 'file'
     : typed() || attaching ? 'text' : root.querySelector('dialog[open]') ? 'dialog' : null;
   if (updates) updates.busy = doing;
   const news = part('div', { class: 'news', role: 'status' }, () => updates?.ready && { why: doing() }, now => now && [
@@ -757,9 +912,13 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   /** The chat written to on its own screen, since a turned picture has its keyboard upright: then back. */
   let aside = null, fullAgain = false;
   const upright = matchMedia(computer ? 'not all' : '(orientation: portrait)');
+  /** An upright picture: a phone's camera. */
+  const tall = () => video.videoHeight > video.videoWidth;
+  /** Whether the whole-screen picture lies on a phone held upright (rooms.css). */
+  const lies = () => upright.matches && !tall();
   const toWhom = conv => app.other(conv) ? app.name(app.other(conv)) : text.roomChat;
   const write = conv => {
-    if (!upright.matches) {
+    if (!lies()) {
       writing = conv;
       app.view(conv);
       stage.update();
@@ -810,7 +969,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   const over = h('div', { class: 'over' }, lastSaid, quick);
   over.update = () => { lastSaid.update(); quick.update(); };
   const shown = [
-    part('div', { class: 'waiting' }, () => !app.watching ? null : app.watching.place.state === 'lost' ? text.lost : !watched().now && shownFrames <= firstOf && text.waiting, said => said && [h('span', { class: 'spin' }), h('p', {}, said)]),
+    part('div', { class: 'waiting' }, () => !app.watching ? null : app.watching.place.state === 'lost' ? { said: text.lost } : text.told[watched().told] ? { said: text.told[watched().told], still: true } : !watched().now && shownFrames <= firstOf && { said: text.waiting }, now => now && (now.still ? h('p', { class: 'told' }, now.said) : [h('span', { class: 'spin' }), h('p', {}, now.said)])),
     part('div', { class: 'controls up' }, () => pc && mode() === 'room' ? null : ({ mode: mode(), writing, controls, now: watched()?.now, by: streamer()?.name, sound: streamSound, relayed: app.watching ? app.watching.place.links.limits(watched().streamer) !== null : false, most: smallNow() && Number(wanted(settings, false, smallNow()).split(' ')[1]) }), now => now && (({ mode, now, by, sound, relayed, most }) => writing ? [] : mode === 'mini' ? [muteButton(sound), h('span', { class: 'space' }), iconButton('close', text.stopWatching, () => app.unwatch(), 'dark')] : controls && [
       mode === 'full' ? iconButton('small', text.notFull, () => setFull(false), 'dark') : iconButton('min', text.minimise, back, 'dark'),
       h('strong', { class: 'live' }, by), h('span', { class: 'space' }), h('button', { type: 'button', class: 'pill', title: text.quality, onclick: () => openQuality() }, relayed && icon('server', 16), now ? `${now.height}p \u00b7 ${most ? text.upTo(most / 1000) : text.fps(now.fps)}` : text.quality),
@@ -833,8 +992,9 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       if (moves) setTimeout(() => stage.classList.remove('moves'), MOVE_MS);
     }
     root.classList.toggle('full', now === 'full');
+    root.classList.toggle('tall', tall());
     // Nothing behind a full screen is there to be touched.
-    for (const under of [news, guard, list, main, bar, tabs, ...pc ? [pc.rail, pc.side] : []]) under.inert = now === 'full';
+    for (const under of [news, guard, list, main, foot, tabs, ...pc ? [pc.rail, pc.side] : []]) under.inert = now === 'full';
     root.classList.toggle('writing', writing !== null);
     placeStage();
   };
@@ -934,7 +1094,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       // Not in voice at all: the bar below asks to join.
       !here && elsewhere && h('div', { class: 'voices' }, voice.slice(0, 4).map(v => face(v.name, v.key, 28)), h('span', { class: 'space' }, voice.length ? text.inVoice(voice.length) : text.noVoice), h('button', { type: 'button', class: 'plain', disabled: state !== 'in', onclick: () => joinVoice(place) }, icon('head', 20), text.joinVoice)),
     ]);
-    const head = part('div', {}, () => ({ label: place.label, n: app.headcount(place), state: place.state, more: elsewhere() }), ({ label, n, state }) => top(label, state === 'in' ? text.here(n) : '', iconButton('invite', text.invite, () => invite(place)), iconButton('people', text.members, () => go({ screen: 'people', place }))));
+    const head = part('div', {}, () => ({ label: place.label, n: app.headcount(place), state: place.state, more: elsewhere() }), ({ label, n, state }) => top(label, state === 'in' ? text.here(n) : '', canStream && state === 'in' && iconButton('camera', text.camera, openCamera(place)), iconButton('invite', text.invite, () => invite(place)), iconButton('people', text.members, () => go({ screen: 'people', place }))));
     const [log, composer] = chat(place.conv, text.roomChat);
     const node = h('section', { class: 'room' }, head, hole, strip, h('div', { class: 'chat' }, log, composer));
     node.update = () => {
@@ -965,7 +1125,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   const openSheet = (title, sub, ...content) => {
     sheet?.close();
     // Down is to the left when the picture is turned (rooms.css).
-    const down = e => full && upright.matches ? -e.clientX : e.clientY;
+    const down = e => full && lies() ? -e.clientX : e.clientY;
     const grip = h('div', { class: 'grip', onpointerdown: start => {
       grip.setPointerCapture(start.pointerId);
       grip.onpointermove = e => { if (down(e) - down(start) > DRAG) box.close(); };
@@ -1292,7 +1452,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   const settingGroups = () => ({
     voice: group(text.voiceAndWatching, flip(text.holdToTalk, settings.hold, () => setHold(!settings.hold)), flip(text.suppress, settings.suppress, async () => {
       setSettings({ suppress: !settings.suppress });
-      if (app.speaking) microphone().then(t => app.setTrack(t), () => toast(text.noMic));
+      if (app.track) newMic();
     }), choose(text.quality, qualities(), settings.quality, quality => setSettings({ quality })),
     mobileKnown() && choose(text.mobile, Object.fromEntries(Object.entries(qualities()).filter(([q]) => q !== AUTO)), settings.mobile, mobile => setSettings({ mobile }))),
     notifications: group(text.notifications, ...push ? [
@@ -1337,7 +1497,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
 
   const main = h('main', { class: 'screen' });
   noZoom();
-  root.append(news, guard, ...pc ? [pc.rail, pc.side, main] : [list, main, bar, tabs], stage, h('div', { class: 'layer' }, banner, toasts));
+  root.append(news, guard, ...pc ? [pc.rail, pc.side, main] : [list, main, foot, tabs], stage, h('div', { class: 'layer' }, banner, toasts));
   ownTaps(root, stage, { signal });
   if (!computer) {
     /** The page goes with the finger, over what "back" leads to; `box`: an open window goes instead. */
@@ -1404,7 +1564,11 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       see();
       keepAwake();
       rows.update();
-      if (!holding) bar.update();
+      if (!holding) {
+        bar.update();
+        onair.update();
+        cameraView?.update();
+      }
       showTalking();
       tabs.update();
       pc?.update();
@@ -1414,7 +1578,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       banner.update();
       root.classList.toggle('speaking', app.speaking !== null);
       root.classList.toggle('tabbed', at.screen in TABS);
-      root.classList.toggle('docked', bar.childElementCount > 0);
+      root.classList.toggle('docked', foot.querySelector('button') !== null);
       screen?.update();
       stage.update();
     });
@@ -1442,7 +1606,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
 
   // Whether this person is here, for the others.
   let touchedAt = Date.now(), hiddenAt = document.hidden ? Date.now() : null;
-  const tellAway = () => app.setAway(settings.showAway ? awaySince({ hiddenAt, touchedAt, speaking: app.speaking !== null, watching: app.watching !== null, now: Date.now() }) : null);
+  const tellAway = () => app.setAway(settings.showAway ? awaySince({ hiddenAt, touchedAt, speaking: app.speaking !== null || app.live !== null, watching: app.watching !== null, now: Date.now() }) : null);
   const tellHere = () => app.setHere(atHand({ computer, hiddenAt, focused: document.hasFocus(), touchedAt, watching: app.watching !== null, now: Date.now() }));
   const touched = () => { touchedAt = Date.now(); tellAway(); tellHere(); };
   for (const type of ['pointerdown', 'keydown', 'wheel']) document.addEventListener(type, touched, { passive: true, capture: true });
@@ -1512,7 +1676,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   addEventListener('popstate', restore, { signal });
   // The others see at once that this page is over, not when the server misses it.
   let left = false;
-  addEventListener('pagehide', () => { left = true; app.quit(); }, { signal });
+  addEventListener('pagehide', () => { left = true; endOwn(); app.quit(); }, { signal });
   // The browser kept the page as it was and shows it again. Not a reload: with another document
   // beside it in the history an iPhone went round and round.
   const comeBack = ({ type }) => {

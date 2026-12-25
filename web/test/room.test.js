@@ -157,3 +157,15 @@ test('an address the page may not ask is refused, and the page goes on', async t
   room.leave();
   assert.equal(events.length, 1, 'not tried again');
 });
+
+test('who asks for our stream, and who no more', t => {
+  const { room, socket } = setup(t);
+  const asked = [];
+  for (const type of ['subscribe', 'unsubscribe']) room.addEventListener(type, e => asked.push([type, e.detail]));
+  socket().open();
+  socket().say({ type: 'subscribe_request', viewer: 7, quality: '720p30 2000' });
+  socket().say({ type: 'subscribe_request', viewer: 8 });
+  socket().say({ type: 'unsubscribe_request', viewer: 7 });
+  assert.deepEqual(asked, [['subscribe', { viewer: 7, quality: '720p30 2000' }], ['subscribe', { viewer: 8, quality: null }], ['unsubscribe', { viewer: 7 }]]);
+  room.leave();
+});
