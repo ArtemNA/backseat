@@ -20,6 +20,8 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 - A long line of code in a message scrolls sideways: by its bar, or with *Shift* and the wheel.
 - Text selected over several screens of the chat is copied whole.
 
+**The window opens where you left it.** The Windows app remembers its window's place, size, monitor and whether it was maximized. If that monitor is off or unplugged, the window opens in the middle of the main one, and goes back to its own monitor at a later start when that is on again, unless you moved the window meanwhile.
+
 **A direct connection through a home router no longer stands still now and then.** After the way between two routers was found, voice and chat could still wait about 20 seconds and then go another way, when some other program on the PC used the same port number. More likely with many programs running.
 
 **Messages of a room no longer wait as the app starts.** When someone was met right after the start, the room's messages could stand for up to half a second while the app loaded what a connection needs. It now loads that beforehand.

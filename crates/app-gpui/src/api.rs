@@ -189,7 +189,8 @@ fn pump(s: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
                 if core::testing() {
                     eprintln!("test: api asks for the source");
                 } else {
-                    crate::show_main_window();
+                    // Outside this update: a first showing sends the window messages that need one.
+                    cx.spawn(async move |_, _: &mut AsyncApp| crate::show_main_window()).detach();
                 }
                 done(Ok(()));
             }
