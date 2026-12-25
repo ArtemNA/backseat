@@ -323,8 +323,7 @@ pub fn test_ui_actions(window: &mut Window, cx: &mut Context<Shell>) {
         ex.timer(Duration::from_millis(4000)).await;
         step("voice leave");
         let _ = this.update(cx, |s, cx| {
-            let c = s.core.clone();
-            s.in_order_then_tick(move || core::leave_voice(&c), cx);
+            s.tick_after(core::leave_voice(&s.core), cx);
         });
         ex.timer(Duration::from_millis(2000)).await;
         step("search");
@@ -341,8 +340,7 @@ pub fn test_ui_actions(window: &mut Window, cx: &mut Context<Shell>) {
         ex.timer(Duration::from_millis(1500)).await;
         step("end live");
         let _ = this.update(cx, |s, cx| {
-            let c = s.core.clone();
-            s.in_order_then_tick(move || core::end_live_anywhere(&c), cx);
+            s.tick_after(core::end_live_anywhere(&s.core), cx);
         });
         ex.timer(Duration::from_millis(2000)).await;
         step("leave");

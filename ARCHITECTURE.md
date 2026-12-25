@@ -52,7 +52,7 @@ the work in the background, and the answer comes back to the UI when it is ready
 - Hold no lock during a call that sends a message to a window (`SetParent`, `GetWindowTextW` on
   our own window). From another thread it waits for the UI thread, which may want that lock.
 
-*Today:* slower calls already run in the background (`core::in_order`, GPUI's background
+*Today:* slower calls already run in the background (`core::queue`, GPUI's background
 executor). Some file reads are still on the UI thread, see the next rule.
 
 ### Drawing only draws
@@ -80,10 +80,11 @@ pictures and attachments.
   screen shows what is really so.
 
 *Today:* the queues are in `core::queue`: `add` for every action in order, `latest` for only the
-latest of a kind, `wait` for a caller that needs the answer. The settings and rooms are saved
-through one (`core::state_update`). The voice and the stream still go through `core::in_order`, a
-single queue for voice settings, the microphone test, leaving voice and ending
-a stream, so a slow call there holds up the others.
+latest of a kind, `wait` for a caller that needs the answer. The voice, our stream and the
+settings file have theirs, inside the calls that change them (`core::leave_voice`, `go_live`,
+`state_update`), so a caller cannot go around them. What comes back by itself after a lost
+connection (`come_back`) and the rejoin after a microphone change still run beside the voice's
+queue and check for themselves that they are still wanted. The chat has no queue yet.
 
 ### A failure stays small
 

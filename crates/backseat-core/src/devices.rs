@@ -155,7 +155,7 @@ fn leave_here(app: Arc<App>) {
             crate::come_back::unwatched(&app, id);
             s.unwatch(id);
         }
-        crate::leave_voice(&app);
+        let _ = crate::leave_voice(&app).recv();
         {
             let (mut b, mut lost) = (BUSY.lock().unwrap(), LOST.lock().unwrap());
             // Something else may still be coming back (`come_back`), or just did: it gives way too.
