@@ -9,6 +9,7 @@ pub mod come_back;
 pub mod games;
 pub mod idle;
 pub mod profile;
+pub mod queue;
 pub mod dm_direct;
 pub mod file_rights;
 pub mod player;
