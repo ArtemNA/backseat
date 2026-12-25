@@ -699,6 +699,17 @@ fn unique(dir: &Path, name: &str) -> PathBuf {
     (1..).map(|i| dir.join(format!("{stem} ({i}){ext}"))).find(|p| !p.exists()).unwrap()
 }
 
+/// A file's name as its message carries it: at most 200 characters, its ending kept (without it a
+/// picture with a long name came as a file of no known kind).
+pub(crate) fn short_name(name: &str) -> String {
+    const MAX: usize = 200;
+    if name.chars().count() <= MAX {
+        return name.into();
+    }
+    let ending = name.rfind('.').map(|i| &name[i..]).filter(|e| e.chars().count() <= 20).unwrap_or("");
+    name.chars().take(MAX - ending.chars().count()).chain(ending.chars()).collect()
+}
+
 /// A guess of the type from the name (for showing pictures; never for opening anything).
 pub fn mime_of(name: &str) -> &'static str {
     match name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
@@ -829,10 +840,13 @@ impl Engine {
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
             let file_id = random_hex(16);
             locals.push(LocalFile { file_id: file_id.clone(), path: p.clone(), conv: conv.into(), size: meta.len(), mine: true });
-            refs.push(FileRef { file_id, sha256, mime: mime_of(&name).into(), name: name.chars().take(200).collect(), size: meta.len(), owner: me.clone(), thumb: None });
+            refs.push(FileRef { file_id, sha256, mime: mime_of(&name).into(), name: short_name(&name), size: meta.len(), owner: me.clone(), thumb: None });
         }
         self.write(|s| locals.iter().try_for_each(|l| s.set_local(l))).map_err(SendError::Store)?;
-        self.send_full(conv, text, None, vec![], refs, false)
+        // Not sent: they are not shared, and nothing would ever remove them.
+        self.send_full(conv, text, None, vec![], refs, false).inspect_err(|_| {
+            let _ = self.write(|s| locals.iter().try_for_each(|l| s.drop_local(&l.file_id)));
+        })
     }
 
     /// How a file stands here.
@@ -1819,6 +1833,29 @@ mod tests {
             FileState::Done { path } => Some(path),
             _ => None,
         }
+    }
+
+    /// A message with files that did not go leaves nothing of them in the store.
+    #[test]
+    fn files_not_sent_are_not_kept() {
+        let p = Pair::new();
+        let kept = |e: &Engine| e.read(|s| s.locals()).unwrap();
+        assert_eq!(p.e[0].share(p.e[0].room(), "", &[p.file(10), p.file(20)]), Err(SendError::NobodyOnline));
+        assert_eq!(kept(&p.e[0]), 0);
+        p.link();
+        assert!(p.pump(|| p.e.iter().all(|e| !e.peers().is_empty()), || {}));
+        p.e[0].share(p.e[0].room(), "", &[p.file(10), p.file(20)]).unwrap();
+        assert_eq!(kept(&p.e[0]), 2);
+    }
+
+    #[test]
+    fn a_long_name_keeps_its_ending() {
+        assert_eq!(short_name("cat.png"), "cat.png");
+        let s = short_name(&format!("{}.png", "ї".repeat(230)));
+        assert_eq!((s.chars().count(), mime_of(&s)), (200, "image/png"));
+        // No ending to keep: cut.
+        assert_eq!(short_name(&"a".repeat(230)), "a".repeat(200));
+        assert_eq!(short_name(&format!("a.{}", "b".repeat(230))).chars().count(), 200);
     }
 
     /// On a relay with a limit: a small file goes, a bigger one waits (whichever side knows of the

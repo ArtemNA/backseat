@@ -478,6 +478,7 @@ impl Shell {
         self.chat.error = None;
         let previews = settings().get("chat.previews").and_then(|v| v.as_bool()).unwrap_or(true);
         let send_text = text.clone();
+        let (room_was, conv_was) = (room.clone(), conv.clone());
         let task = cx.background_executor().spawn(async move { chats::chat_send(&room, &conv, &send_text, previews) });
         cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
             let r = task.await;
@@ -485,7 +486,7 @@ impl Shell {
                 s.chat.sending = false;
                 if let Err(e) = r {
                     eprintln!("chat: not sent: {e}");
-                    s.chat.error = Some(if e.contains("NobodyOnline") || e == "offline" { t("chat.nobody").to_string() } else if e.contains("TooBig") { t("chat.too_big").to_string() } else { tf("chat.failed", &[("e", &e)]).to_string() });
+                    s.chat.error = Some(if e.contains("NobodyOnline") || e == "offline" { s.nobody_text(&conv_was, &room_was) } else if e.contains("TooBig") { t("chat.too_big").to_string() } else { tf("chat.failed", &[("e", &e)]).to_string() });
                     // The text comes back to the box, unless something new was typed.
                     if s.chat.input.read(cx).value().is_empty() {
                         s.chat.input.update(cx, |i, cx| i.set_value(text.clone(), window, cx));
@@ -529,7 +530,7 @@ impl Shell {
                 s.chat.preparing = s.chat.preparing.saturating_sub(n);
                 if let Err((e, back_text, back_paths)) = r {
                     eprintln!("chat: files not shared: {e}");
-                    s.chat.error = Some(if e.contains("NobodyOnline") || e == "offline" { t("chat.nobody").to_string() } else { tf("chat.failed", &[("e", &e)]).to_string() });
+                    s.chat.error = Some(if e.contains("NobodyOnline") || e == "offline" { s.nobody_text(&back_conv, &back_room) } else { tf("chat.failed", &[("e", &e)]).to_string() });
                     // Not sent: the text and the files come back, as for a message without
                     // files (they were lost, review 2026-12-02); only to the chat they were for,
                     // and not over something new typed there meanwhile.
@@ -972,6 +973,16 @@ impl Shell {
             .into_any_element()
     }
 
+    /// Why a message in chat `conv` of room `room` goes to nobody now: nobody is there, or the
+    /// connections with those who are there are still being made.
+    fn nobody_text(&self, conv: &str, room: &str) -> String {
+        let coming = conv == chat::room_conv(room) && room == self.snap.room && chats::chat_peers(room).is_empty() && {
+            let held = chats::held_keys();
+            self.snap.peers.iter().any(|p| !p.me && p.outdated.is_none() && !p.relay_missed && !held.iter().any(|h| h.room == room && h.peer == p.id))
+        };
+        t(if coming { "chat.connecting" } else { "chat.nobody" }).to_string()
+    }
+
     /// The chat's bottom: what stops sending, files being prepared or waiting, the message box.
     /// Under the messages in the chat; alone under the streams in the stream-first layout (Є).
     pub fn chat_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -989,7 +1000,7 @@ impl Shell {
         let other = if private { chat::dm_keys(&cur).and_then(|(a, b)| chats::my_key().map(|me| if a == me { b.to_string() } else { a.to_string() })) } else { None };
         let changed = other.as_deref().is_some_and(chats::key_changed);
         let between = other.as_deref().is_some_and(chats::in_between);
-        let notice = p.error.clone().or_else(|| between.then(|| tf("chat.in_between", &[("name", &dm_name)]).to_string())).or_else(|| changed.then(|| tf("chat.key_changed", &[("name", &dm_name)]).to_string())).or_else(|| (!can_send).then(|| t("chat.nobody").to_string()));
+        let notice = p.error.clone().or_else(|| between.then(|| tf("chat.in_between", &[("name", &dm_name)]).to_string())).or_else(|| changed.then(|| tf("chat.key_changed", &[("name", &dm_name)]).to_string())).or_else(|| (!can_send).then(|| self.nobody_text(&cur, &p.via())));
         let placeholder = tf("chat.write", &[("to", &title)]).to_string();
         // The placeholder follows the chat (a value set each draw only when it changed).
         let changed = p.placeholder != placeholder;

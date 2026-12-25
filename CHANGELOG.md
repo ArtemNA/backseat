@@ -26,6 +26,15 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **Messages of a room no longer wait as the app starts.** When someone was met right after the start, the room's messages could stand for up to half a second while the app loaded what a connection needs. It now loads that beforehand.
 
+**Small fixes.**
+
+- An invite to a direct connection goes away when the person it is with has left the room, instead of standing for two minutes. If the connection does not start on one side, the other is told at once, and why in your language and only once.
+- The voice no longer gets lost when the microphone is changed twice in a row, or when you switch rooms in that moment.
+- With people in the room whose connection is still being made, the chat says so instead of *Nobody it is for is online*.
+- A file with a very long name keeps its ending, so a picture still comes as a picture.
+- Importing a profile made by a newer Backseat says that this one needs an update, and a history too big for a profile file is said at the export, not on the new PC.
+- The 30-second sound recording for a bug report no longer takes the hum of the mains for a crackle.
+
 **A new license.** Backseat is now under the GNU AGPL v3 instead of MIT: it stays free and open, and whoever shares a changed version or runs one for others gives them its code too. Versions up to 0.6.0-beta.3 stay under MIT.
 
 **One viewer too many is told so.** A phone or a browser can stream to 3 people at once. In the Windows app the next one saw only *Connecting…* with no end; now it says that the stream has as many viewers as it can, and the picture comes by itself when someone leaves.

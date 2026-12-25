@@ -21,7 +21,7 @@ impl FilterBusy for Result<(), String> {
     /// "busy" (a step of ours already runs) counts as nothing to report.
     fn filter_busy(self) -> Result<(), String> {
         match self {
-            Err(e) if e == "busy" => Ok(()),
+            Err(e) if e == core::dm_direct::BUSY => Ok(()),
             r => r,
         }
     }
@@ -202,7 +202,7 @@ impl Shell {
             // A second click while the first one's step runs ("busy"): nothing to say.
             if let Err(e) = task.await.filter_busy() {
                 let _ = this.update(cx, |s, cx| {
-                    s.problem(tf("dmd.failed_now", &[("e", &e)]), None);
+                    s.problem(tf("dmd.failed_now", &[("e", &why(&e))]), None);
                     cx.notify();
                 });
             }
@@ -215,10 +215,24 @@ impl Shell {
     pub(crate) fn dm_direct_news(&mut self) {
         let Some((what, name)) = core::dm_direct::take_news() else { return };
         let text = match what.split_once(':') {
-            Some(("failed", e)) => tf("dmd.failed", &[("name", &name), ("e", &e)]),
+            Some(("failed", e)) => tf("dmd.failed", &[("name", &name), ("e", &why(e))]),
             _ => tf(&format!("dmd.{what}"), &[("name", &name)]),
         };
         self.problem(text, None);
+    }
+}
+
+/// Why a step of an invite did not go, in the person's language.
+fn why(e: &str) -> SharedString {
+    use core::dm_direct as d;
+    match e {
+        d::ALREADY => t("dmd.e_already"),
+        d::WAITING => t("dmd.e_waiting"),
+        d::OFFLINE | d::NO_CHAT => t("dmd.e_offline"),
+        d::GONE | d::TAKEN_BACK => t("dmd.e_gone"),
+        d::EXPIRING => t("dmd.e_expiring"),
+        d::LEFT => t("dmd.e_left"),
+        e => e.to_string().into(),
     }
 }
 
