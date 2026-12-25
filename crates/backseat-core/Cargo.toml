@@ -3,6 +3,7 @@ name = "backseat-core"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 # Everything the app does apart from drawing its window: rooms, the direct connection,
 # streaming and watching, short codes, the state file, updates. Both UIs use it.

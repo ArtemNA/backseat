@@ -3,6 +3,7 @@ name = "chat-web"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 # The room chat's engine for a page (`web/`), and the reader of QR codes. Empty but on wasm32:
 # built by web/build.sh, never part of the app.
