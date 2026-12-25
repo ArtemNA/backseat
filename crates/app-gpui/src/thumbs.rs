@@ -1,0 +1,202 @@
+//! The chat's pictures as small as they are shown. GPUI keeps a picture unpacked at its full
+//! size: a photo of 4000x3000 is 48 MB for a box of 320x240, and a chat with a hundred
+//! pictures took half a gigabyte. Here each is made smaller off the UI thread, right after it
+//! is read, and those scrolled away longest ago are let go past `KEEP_BYTES` (read again when
+//! they are back on screen). The one opened big (`render_lightbox`) is read by itself.
+
+use gpui_kit::*;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// The box a picture is shown in, in the chat (logical pixels).
+pub const BOX: (f32, f32) = (320., 240.);
+/// Pictures kept beyond the newest `KEEP_LAST` (more than fit on a screen).
+const KEEP_BYTES: usize = 48 << 20;
+const KEEP_LAST: usize = 24;
+
+type Loaded = Result<Arc<RenderImage>, ImageCacheError>;
+
+struct Entry {
+    /// None while it is read.
+    image: Option<Loaded>,
+    bytes: usize,
+    /// The screen's scale it was made for.
+    scale: f32,
+    used: u64,
+    /// Who asked meanwhile: drawn again when it is there.
+    views: Vec<EntityId>,
+    _task: Task<()>,
+}
+
+pub struct Thumbs {
+    me: WeakEntity<Thumbs>,
+    entries: HashMap<Resource, Entry>,
+    clock: u64,
+    /// The one opened big, whole, while it is open.
+    big: Option<(PathBuf, Entity<RetainAllImageCache>)>,
+}
+
+impl Thumbs {
+    pub fn new(cx: &mut App) -> Entity<Self> {
+        let e = cx.new(|cx| Thumbs { me: cx.weak_entity(), entries: HashMap::new(), clock: 0, big: None });
+        cx.observe_release(&e, |s, cx| {
+            for (_, e) in s.entries.drain() {
+                forget(e, cx);
+            }
+        })
+        .detach();
+        e
+    }
+
+    /// Where the picture opened big is kept whole; the one opened before it is let go.
+    pub fn big(&mut self, path: &Path, cx: &mut App) -> Entity<RetainAllImageCache> {
+        match &self.big {
+            Some((p, c)) if p == path => c.clone(),
+            _ => {
+                let c = RetainAllImageCache::new(cx);
+                self.big = Some((path.to_path_buf(), c.clone()));
+                c
+            }
+        }
+    }
+
+    pub fn close_big(&mut self) {
+        self.big = None;
+    }
+
+    /// Unpacked bytes held now, without the big one.
+    pub fn bytes(&self) -> usize {
+        self.entries.values().map(|e| e.bytes).sum()
+    }
+
+    fn start(&self, source: &Resource, scale: f32, cx: &mut App) -> Task<()> {
+        let read = ImageAssetLoader::load(source.clone(), cx);
+        let read = cx.background_executor().spawn(async move { read.await.map(|i| shrink(i, (BOX.0 * scale, BOX.1 * scale))) });
+        let (me, source) = (self.me.clone(), source.clone());
+        cx.spawn(async move |cx| {
+            let image = read.await;
+            if let Err(e) = &image {
+                eprintln!("chat: picture not shown: {e}");
+            }
+            let _ = me.update(cx, |s, cx| {
+                let Some(e) = s.entries.get_mut(&source) else { return };
+                e.bytes = image.as_ref().map_or(0, |i| size_of_image(i));
+                e.image = Some(image);
+                for v in e.views.drain(..) {
+                    App::notify(cx, v);
+                }
+                s.trim(cx);
+            });
+        })
+    }
+
+    /// Lets go of those shown longest ago, past `KEEP_BYTES`.
+    fn trim(&mut self, cx: &mut App) {
+        let mut total = self.bytes();
+        if total <= KEEP_BYTES || spoiled() {
+            return;
+        }
+        let mut old: Vec<(u64, Resource)> = self.entries.iter().filter(|(_, e)| e.image.is_some()).map(|(k, e)| (e.used, k.clone())).collect();
+        old.sort_unstable_by_key(|(used, _)| std::cmp::Reverse(*used));
+        while total > KEEP_BYTES && old.len() > KEEP_LAST {
+            let Some(e) = old.pop().and_then(|(_, k)| self.entries.remove(&k)) else { break };
+            total -= e.bytes;
+            forget(e, cx);
+        }
+    }
+}
+
+impl ImageCache for Thumbs {
+    fn load(&mut self, source: &Resource, window: &mut Window, cx: &mut App) -> Option<Loaded> {
+        self.clock += 1;
+        let (now, scale) = (self.clock, window.scale_factor());
+        // On a monitor with a bigger scale it would be blurred: made again.
+        if self.entries.get(source).is_some_and(|e| e.scale < scale) {
+            if let Some(e) = self.entries.remove(source) {
+                forget(e, cx);
+            }
+        }
+        if !self.entries.contains_key(source) {
+            let _task = self.start(source, scale, cx);
+            self.entries.insert(source.clone(), Entry { image: None, bytes: 0, scale, used: now, views: vec![], _task });
+        }
+        let e = self.entries.get_mut(source)?;
+        e.used = now;
+        if e.image.is_none() {
+            let v = window.current_view();
+            if !e.views.contains(&v) {
+                e.views.push(v);
+            }
+        }
+        e.image.clone()
+    }
+}
+
+/// Out of the graphics memory too.
+fn forget(e: Entry, cx: &mut App) {
+    if let Some(Ok(i)) = e.image {
+        cx.drop_image(i, None);
+    }
+}
+
+fn size_of_image(i: &RenderImage) -> usize {
+    (0..i.frame_count()).filter_map(|n| i.as_bytes(n)).map(|b| b.len()).sum()
+}
+
+/// STREAMER_DEBUG_BIG_THUMBS: pictures kept whole and all of them, the old way (the spoiled variant).
+fn spoiled() -> bool {
+    std::env::var_os("STREAMER_DEBUG_BIG_THUMBS").is_some()
+}
+
+/// The picture within `max` (pixels), in its own shape; an animation frame by frame. One that
+/// fits already stays as it is.
+fn shrink(i: Arc<RenderImage>, max: (f32, f32)) -> Arc<RenderImage> {
+    let whole = i.size(0);
+    let (w, h) = (whole.width.0 as f32, whole.height.0 as f32);
+    let k = (max.0 / w).min(max.1 / h);
+    if !(k < 1.) || spoiled() {
+        return i;
+    }
+    let (tw, th) = ((w * k).round().max(1.) as u32, (h * k).round().max(1.) as u32);
+    let mut frames = Vec::with_capacity(i.frame_count());
+    for n in 0..i.frame_count() {
+        let size = i.size(n);
+        let Some(view) = i.as_bytes(n).and_then(|b| image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(size.width.0 as u32, size.height.0 as u32, b)) else { return i };
+        frames.push(image::Frame::from_parts(image::imageops::resize(&view, tw, th, image::imageops::FilterType::Triangle), 0, 0, i.delay(n)));
+    }
+    Arc::new(RenderImage::new(frames))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    fn picture(w: u32, h: u32, frames: u32) -> Arc<RenderImage> {
+        let one = |n: u32| image::Frame::from_parts(image::RgbaImage::from_pixel(w, h, image::Rgba([10, 20, 30 + n as u8, 255])), 0, 0, image::Delay::from_numer_denom_ms(40 + n, 1));
+        Arc::new(RenderImage::new((0..frames).map(one).collect::<Vec<_>>()))
+    }
+
+    #[test]
+    fn a_photo_takes_as_much_as_its_box() {
+        let i = shrink(picture(4000, 3000, 1), BOX);
+        assert_eq!((i.size(0).width.0, i.size(0).height.0), (320, 240));
+        assert_eq!(size_of_image(&i), 320 * 240 * 4);
+        // The colours in their places.
+        assert_eq!(&i.as_bytes(0).unwrap()[..4], [10, 20, 30, 255]);
+        // Its own shape; never thinner than a pixel.
+        assert_eq!(shrink(picture(2000, 500, 1), BOX).size(0).height.0, 80);
+        assert_eq!(shrink(picture(8000, 2, 1), BOX).size(0).height.0, 1);
+    }
+
+    #[test]
+    fn a_small_one_stays_and_an_animation_keeps_its_frames() {
+        let small = picture(300, 200, 1);
+        assert!(Arc::ptr_eq(&small, &shrink(small.clone(), BOX)));
+        let i = shrink(picture(640, 480, 3), BOX);
+        assert_eq!(i.frame_count(), 3);
+        assert_eq!(i.as_bytes(2).unwrap()[2], 32);
+        assert_eq!(i.delay(2).numer_denom_ms(), (42, 1));
+    }
+}

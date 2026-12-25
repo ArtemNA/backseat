@@ -32,6 +32,8 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **A video format no longer goes missing after one failure.** When the graphics card's encoder failed once, for example because it was busy, its format was gone from the *Start streaming* window until Backseat was started again. It is now tried again when the window opens.
 
+**Pictures in the chat take far less memory.** A photo was kept unpacked at its full size to be shown small. It is now made as small as it is shown, and pictures scrolled far away are let go and read again when you come back to them. Click one and it opens whole, as before.
+
 ## 0.6.0-beta.3
 
 **A phone connects and shows a stream sooner.** Where only the server's relay gets through, the page now goes over it after 2 seconds instead of 8 and looks for a direct way beside it at once: the pair moves there when there is one. With a friend's app older than 0.6.0-beta.2 it takes as long as before. The sign over a stream that is starting leaves with the first picture, and a slow start is not begun again. A tap on the stream no longer presses what is behind it.
