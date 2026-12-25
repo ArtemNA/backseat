@@ -8,8 +8,10 @@
 //! window at every refresh of the screen, 144 times a second for a GIF of 10. Here the window is
 //! drawn again only when the next picture of it is due, and only while it is drawn at all.
 
+use crate::background::caught;
 use gpui_kit::*;
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -92,7 +94,17 @@ impl Thumbs {
     fn start(&self, source: &Resource, scale: f32, cx: &mut App) -> Task<()> {
         let read = ImageAssetLoader::load(source.clone(), cx);
         let whole = self.whole;
-        let read = cx.background_executor().spawn(async move { read.await.map(|i| frames(if whole { i } else { shrink(i, (BOX.0 * scale, BOX.1 * scale)) })) });
+        let read = cx.background_executor().spawn(async move {
+            // From others: a decoder that panics on it costs that picture, not the app.
+            let work = async {
+                // Tests only: a picture whose decoder panics.
+                if std::env::var_os("STREAMER_DEBUG_PICTURE_PANICS").is_some() {
+                    panic!("a test's own");
+                }
+                read.await.map(|i| frames(if whole { i } else { shrink(i, (BOX.0 * scale, BOX.1 * scale)) }))
+            };
+            caught("a picture", work).await.unwrap_or_else(|e| Err(ImageCacheError::Asset(e.into())))
+        });
         let (me, source) = (self.me.clone(), source.clone());
         cx.spawn(async move |cx| {
             let image = read.await;
@@ -176,6 +188,23 @@ impl ImageCache for Thumbs {
             self.entries.get_mut(source)?.turn = Some(turn);
         }
         Some(Ok(image))
+    }
+}
+
+/// A link preview's picture, unpacked as GPUI does it, but a decoder that panics on it costs that
+/// picture, not the app.
+pub enum Preview {}
+
+impl Asset for Preview {
+    type Source = Arc<Image>;
+    type Output = Loaded;
+
+    fn load(source: Arc<Image>, cx: &mut App) -> impl Future<Output = Loaded> + Send + 'static {
+        let svg = cx.svg_renderer();
+        async move {
+            let r = caught("a preview's picture", async { source.to_image_data(svg).map_err(ImageCacheError::from) }).await;
+            r.unwrap_or_else(|e| Err(ImageCacheError::Asset(e.into()))).inspect_err(|e| eprintln!("chat: preview picture not shown: {e}"))
+        }
     }
 }
 
