@@ -96,9 +96,10 @@ still wanted.
 - **Every network call has a time limit**, and every background thread something that ends it.
 - **Errors are seen**: on the screen when the person can do something about it, in the log always.
 
-*Today:* partly so. Pictures from others, link previews and sending go through
-`background::caught`, which makes a panic an error; most other background work does not yet. New
-background work follows this from the start.
+*Today:* so in `app-gpui`: its background tasks start with `background::run` or
+`background::start`, which make a panic an error, and a test refuses one that does not. A
+panic with a lock held is still felt later, by whoever locks it next, and one on the UI thread
+closes the app.
 
 ### Saved files survive a bad moment
 

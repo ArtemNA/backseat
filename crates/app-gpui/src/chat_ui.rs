@@ -4,7 +4,7 @@
 //! in (Enter sends, Shift+Enter a new line).
 
 use crate::attach;
-use crate::background::caught;
+use crate::background;
 use crate::disk::{self, Looks};
 use crate::i18n::{t, tf};
 use crate::unsent::Unsent;
@@ -121,6 +121,8 @@ pub struct ChatPanel {
     history_closed: bool,
     /// A read of the chat runs off the UI thread (`sync_chat`): one at a time.
     reading: bool,
+    /// The last read panicked: the error on screen is about that, and goes with the next one.
+    read_broke: bool,
     /// `seen` when that read was asked: changed meanwhile (set to MAX: read again), it stays.
     asked_seen: u64,
     /// The room or the chat on screen changed: the next read is a whole one.
@@ -165,7 +167,7 @@ impl ChatPanel {
             }
         });
         let open = settings().get("chat.open").and_then(|v| v.as_bool()).unwrap_or(true);
-        ChatPanel { open, room: String::new(), conv: None, input, rows: crate::rows::Rows::new(), code_scroll: Default::default(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), images_gone: vec![], copied: None, sending: false, error: None, unsent: Default::default(), stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), foreign: HashSet::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, history_closed: false, reading: false, asked_seen: 0, need_full: true, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], attaching: Default::default(), lightbox: None, img_cache: None, looks: Default::default(), looked: None, looking: false, parsed: Default::default(), _sub }
+        ChatPanel { open, room: String::new(), conv: None, input, rows: crate::rows::Rows::new(), code_scroll: Default::default(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), images_gone: vec![], copied: None, sending: false, error: None, unsent: Default::default(), stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), foreign: HashSet::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, history_closed: false, reading: false, read_broke: false, asked_seen: 0, need_full: true, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], attaching: Default::default(), lightbox: None, img_cache: None, looks: Default::default(), looked: None, looking: false, parsed: Default::default(), _sub }
     }
 
     /// The messages with files are measured again: what is known of a file changes its height.
@@ -309,9 +311,18 @@ fn is_picture(f: &chat::FileRef) -> bool {
     chat::files::mime_of(&chat::files::safe_name(&f.name)).starts_with("image/")
 }
 
+/// After a read of the chat that panicked, the next one comes this much later.
+const READ_AGAIN: Duration = Duration::from_secs(2);
+
 /// Reads the chat (off the UI thread). STREAMER_DEBUG_CHAT_READ_SLOW_MS=<ms>: it takes that
-/// much longer (tests).
+/// much longer (tests). STREAMER_DEBUG_CHAT_READ_PANICS=<n>: the first n reads panic (tests).
 fn read_chat(ask: ChatAsk) -> ChatRead {
+    if let Some(n) = std::env::var("STREAMER_DEBUG_CHAT_READ_PANICS").ok().and_then(|v| v.parse::<u32>().ok()) {
+        static READS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < n {
+            panic!("a test's own");
+        }
+    }
     if let Some(ms) = std::env::var("STREAMER_DEBUG_CHAT_READ_SLOW_MS").ok().and_then(|v| v.parse().ok()) {
         std::thread::sleep(Duration::from_millis(ms));
     }
@@ -423,13 +434,29 @@ impl Shell {
             self.apply_chat_read(r);
             return;
         }
-        let task = cx.background_executor().spawn(async move { read_chat(ask) });
+        let task = background::start(cx, "reading the chat", move || read_chat(ask));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let r = task.await;
+            let broke = r.is_err();
             let _ = this.update(cx, |s, cx| {
-                s.apply_chat_read(r);
+                match r {
+                    Ok(r) => s.apply_chat_read(r),
+                    Err(e) => {
+                        s.chat.error = Some(tf("notice.error", &[("msg", &e)]).to_string());
+                        s.chat.read_broke = true;
+                    }
+                }
                 cx.notify();
             });
+            // Read again, but not at every draw: what broke it may still be there.
+            if broke {
+                cx.background_executor().timer(READ_AGAIN).await;
+                let _ = this.update(cx, |s, cx| {
+                    s.chat.reading = false;
+                    s.chat.need_full = true;
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }
@@ -450,9 +477,9 @@ impl Shell {
         }
         p.looking = true;
         let known = p.looks.clone();
-        let task = cx.background_executor().spawn(async move { disk::look_at(wanted, &known) });
+        let task = background::start(cx, "looking at files", move || disk::look_at(wanted, &known));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
-            let now = task.await;
+            let now = task.await.unwrap_or_default();
             let _ = this.update(cx, |s, cx| {
                 let p = &mut s.chat;
                 p.looking = false;
@@ -476,6 +503,9 @@ impl Shell {
     fn apply_chat_read(&mut self, r: ChatRead) {
         let p = &mut self.chat;
         p.reading = false;
+        if std::mem::take(&mut p.read_broke) {
+            p.error = None;
+        }
         if r.ask.key != p.shown_key || r.ask.room != p.room {
             p.need_full = true;
             return;
@@ -594,7 +624,7 @@ impl Shell {
         let previews = settings().get("chat.previews").and_then(|v| v.as_bool()).unwrap_or(true);
         let send_text = text.clone();
         let (room_was, conv_was) = (room.clone(), conv.clone());
-        let task = cx.background_executor().spawn(async move { caught("sending", async { chats::chat_send(&room, &conv, &send_text, previews) }).await.and_then(|r| r) });
+        let task = background::run(cx, "sending", move || chats::chat_send(&room, &conv, &send_text, previews));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let r = task.await;
             let _ = this.update(cx, |s, cx| {
@@ -649,21 +679,22 @@ impl Shell {
         let (back_room, back_conv) = (room.clone(), conv.clone());
         // At most ten files a message: more go in more messages, the text with the first (the
         // rest were dropped without a word, review 2026-12-02). What was not sent comes back.
-        let task = cx.background_executor().spawn(async move {
+        let task = background::start(cx, "sharing files", move || {
             // (Gone since they were attached: the rest go; with none left the text comes back.)
             let paths = disk::files_of(paths);
             if paths.is_empty() {
                 return Err((String::new(), text, vec![]));
             }
             for (i, chunk) in paths.chunks(chat::MAX_FILES).enumerate() {
-                if let Err(e) = chats::chat_share(&room, &conv, if i == 0 { &text } else { "" }, chunk) {
+                let shared = background::guarded("sharing files", || chats::chat_share(&room, &conv, if i == 0 { &text } else { "" }, chunk));
+                if let Err(e) = shared.and_then(|r| r) {
                     return Err((e, if i == 0 { text } else { String::new() }, paths[i * chat::MAX_FILES..].to_vec()));
                 }
             }
             Ok(())
         });
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
-            let r = task.await;
+            let r = task.await.unwrap_or_else(|e| Err((e, String::new(), vec![])));
             let _ = this.update(cx, |s, cx| {
                 s.chat.preparing = s.chat.preparing.saturating_sub(n);
                 if let Err((e, back_text, back_paths)) = r {
@@ -735,17 +766,13 @@ impl Shell {
     fn attach(&mut self, find: impl FnOnce() -> Vec<std::path::PathBuf> + Send + 'static, or_text: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let conv = self.chat.current();
         let id = self.chat.attaching.begin(&conv);
-        let task = cx.background_executor().spawn(async move {
-            caught("attaching files", async {
-                let files = find();
-                let looks = disk::look_at(files.iter().cloned(), &Looks::new());
-                (files, looks)
-            })
-            .await
-            .unwrap_or_default()
+        let task = background::start(cx, "attaching files", move || {
+            let files = find();
+            let looks = disk::look_at(files.iter().cloned(), &Looks::new());
+            (files, looks)
         });
         cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
-            let (files, looks) = task.await;
+            let (files, looks) = task.await.unwrap_or_default();
             let _ = this.update_in(cx, |s, window, cx| {
                 s.chat.looks.extend(looks);
                 let nothing = files.is_empty();
@@ -791,7 +818,7 @@ impl Shell {
         std::thread::spawn(move || {
             let _ = tx.send(crate::picker::pick(owner, &title));
         });
-        let task = cx.background_executor().spawn(async move { rx.recv().unwrap_or(Ok(crate::picker::Picked::Cancelled)) });
+        let task = background::run(cx, "choosing files", move || rx.recv().unwrap_or(Ok(crate::picker::Picked::Cancelled)));
         cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
             let r = task.await;
             let _ = this.update_in(cx, |s, window, cx| {
@@ -832,7 +859,7 @@ impl Shell {
             }
         };
         // Off the UI thread: the rights file is written, the download asked for.
-        cx.background_executor().spawn(async move { work() }).detach();
+        background::start(cx, "allowing files", work).detach();
         cx.notify();
     }
 
@@ -862,7 +889,7 @@ impl Shell {
             }
             Ok(())
         };
-        let task = cx.background_executor().spawn(async move { run() });
+        let task = background::run(cx, "a file", run);
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let r = task.await;
             let _ = this.update(cx, |s, cx| {
@@ -961,7 +988,7 @@ impl Shell {
 
     /// Takes back a message nobody has yet. Too late: it is read again as it is, delivered.
     fn cancel_message(&mut self, id: String, cx: &mut Context<Self>) {
-        cx.background_executor().spawn(async move { chats::chat_take_back(&id) }).detach();
+        background::start(cx, "taking a message back", move || chats::chat_take_back(&id)).detach();
         cx.notify();
     }
 

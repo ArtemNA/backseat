@@ -5,7 +5,7 @@
 
 use crate::i18n::{t, tf};
 use crate::ui::Keyed as _;
-use crate::{avatar, color, Room, Shell};
+use crate::{avatar, background, color, Room, Shell};
 use backseat_core::chats::{self, Found};
 use chat::{Search, HAS_CODE, HAS_FILE, HAS_IMAGE, HAS_LINK};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -117,9 +117,9 @@ impl Shell {
         }
         s.running = true;
         let asked = s.asked;
-        let task = cx.background_executor().spawn(async move { chats::chat_search(q, LIMIT) });
+        let task = background::start(cx, "the search", move || chats::chat_search(q, LIMIT));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
-            let found = task.await;
+            let found = task.await.unwrap_or_default();
             let _ = this.update(cx, |s, cx| {
                 s.search.running = false;
                 if s.search.asked == asked {

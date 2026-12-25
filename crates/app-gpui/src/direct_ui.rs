@@ -3,7 +3,7 @@
 //! button does. The work (making the texts, connecting) runs off the UI thread.
 
 use crate::i18n::{t, tf};
-use crate::{color, row, Shell};
+use crate::{background, color, row, Shell};
 use backseat_core as core;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
@@ -58,7 +58,7 @@ impl Shell {
                     .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD).child(text)).child(div().text_xs().text_color(rgb(color::muted())).child(format!("{} · {}", t("key.held_hint"), key_tag(&key)))))
                     .child(Button::new(("key-trust", i)).cursor_pointer().small().label(t("key.trust")).on_click(cx.listener(move |_, _, _, cx| {
                         let (r, k) = (r.clone(), k.clone());
-                        cx.background_executor().spawn(async move { core::chats::trust_held(&r, p, &k) }).detach();
+                        background::start(cx, "trusting a key", move || core::chats::trust_held(&r, p, &k)).detach();
                         cx.notify();
                     }))),
             );
@@ -191,13 +191,13 @@ impl Shell {
 
     /// A quick step (decline, cancel): off the UI thread too (it sends over a chat link).
     fn dm_direct_do(&mut self, f: impl FnOnce() + Send + 'static, cx: &mut Context<Self>) {
-        cx.background_executor().spawn(async move { f() }).detach();
+        background::start(cx, "a direct connection", f).detach();
         cx.notify();
     }
 
     /// A step that may fail: its error under the header.
     fn dm_direct_run(&mut self, f: impl FnOnce() -> Result<(), String> + Send + 'static, cx: &mut Context<Self>) {
-        let task = cx.background_executor().spawn(async move { f() });
+        let task = background::run(cx, "a direct connection", f);
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             // A second click while the first one's step runs ("busy"): nothing to say.
             if let Err(e) = task.await.filter_busy() {

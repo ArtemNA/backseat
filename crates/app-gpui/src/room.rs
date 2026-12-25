@@ -3,7 +3,7 @@
 
 use crate::i18n::{num, t, tf};
 use crate::ui::Keyed as _;
-use crate::{color, settings, Shell};
+use crate::{background, color, settings, Shell};
 use backseat_core::{self as core, sampler::{LiveStats, WatchStats}, PeerView};
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::Button;
@@ -119,7 +119,7 @@ impl Shell {
     pub fn watch_stream_then(&mut self, id: u64, quality: Option<String>, cx: &mut Context<Self>, done: Option<crate::api::Done>) {
         let core = self.core.clone();
         let quality = quality.or_else(watch_request);
-        let task = cx.background_executor().spawn(async move { core::watch(&core, id, quality) });
+        let task = background::run(cx, "watching", move || core::watch(&core, id, quality));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let result = task.await;
             // A second click while the first is being set up: nothing went wrong.
