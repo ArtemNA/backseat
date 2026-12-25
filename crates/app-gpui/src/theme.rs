@@ -110,6 +110,11 @@ pub fn apply(cx: &mut App) {
     t.tokens.primary = h(p.accent).into();
     t.tokens.primary_hover = h(p.accent_hover).into();
     t.tokens.primary_active = h(p.accent).into();
+    // Icon buttons and rows of lists: under the pointer, and chosen.
+    t.accent = h(p.select);
+    t.accent_foreground = h(p.bright);
+    t.tokens.accent = h(p.select).into();
+    t.tokens.secondary_active = h(p.select).into();
     // Scrollbars stay visible, so a long chat or page shows it scrolls. Through the setter:
     // the field alone (Theme::global_mut) did not reach the scrollbars' own settings, so they
     // showed only under the pointer. STREAMER_DEBUG_SCROLLBAR_FIELD: the field alone.

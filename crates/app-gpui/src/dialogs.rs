@@ -4,12 +4,13 @@
 
 use crate::room::PRESETS;
 use crate::i18n::{num, t, tf, tu, LANGS};
-use crate::{color, set_setting, settings, state_value, Shell};
+use crate::{color, set_setting, settings, state_value, ui, Shell};
 use backseat_core::{self as core, GoLive, Sources};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Icon, IndexPath, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -239,15 +240,6 @@ fn devices(input: bool) -> Vec<(&'static str, String)> {
     out
 }
 
-/// `ui::seg_bar` whose options take a second line when they do not fit one.
-fn seg_bar(id: &'static str) -> gpui_kit::base::ToggleGroup {
-    crate::ui::seg_bar(id).flex_wrap().self_start()
-}
-
-fn seg(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool, disabled: bool) -> gpui_kit::base::Toggle {
-    crate::ui::seg(id, label, on, disabled).px_3().h(px(30.))
-}
-
 fn legend(text: SharedString) -> Div {
     div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::muted())).child(text)
 }
@@ -286,12 +278,14 @@ pub fn dev_mode() -> bool {
     settings().get("dev").and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
-/// `ui::toggle` that does `f` with what it is switched to.
-fn toggle(id: &'static str, label: SharedString, sub: Option<SharedString>, on: bool, cx: &mut Context<Shell>, f: impl Fn(&mut Shell, bool, &mut Context<Shell>) + 'static) -> gpui_kit::base::Switch {
-    crate::ui::toggle(id, label, sub, on).on_click(cx.listener(move |s, _, _, cx| {
-        f(s, !on, cx);
+/// A setting that is on or off: the switch with its name, and in small under it what that
+/// means. `f` gets what it is switched to.
+fn toggle(id: &'static str, label: SharedString, sub: Option<SharedString>, on: bool, cx: &mut Context<Shell>, f: impl Fn(&mut Shell, bool, &mut Context<Shell>) + 'static) -> Div {
+    let switch = Switch::new(id).label(label).checked(on).cursor_pointer().on_click(cx.listener(move |s, on: &bool, _, cx| {
+        f(s, *on, cx);
         cx.notify();
-    }))
+    }));
+    div().flex().flex_col().gap_1().child(switch).children(sub.map(|s| small(s).pl(px(44.))))
 }
 
 fn small(t: impl Into<SharedString>) -> Div {
@@ -895,22 +889,20 @@ impl Shell {
         });
         let audio_row = {
             let opts: Vec<(Audio, SharedString)> = [(Audio::System, t("golive.audio_system")), (Audio::App, t("golive.audio_app")), (Audio::None, t("golive.audio_none"))].into_iter().filter(|(a, _)| *a != Audio::App || !screen).collect();
-            seg_bar("audio").children(opts.into_iter().map(|(a, label)| {
+            ButtonGroup::new("audio").children(opts.into_iter().map(|(a, label)| {
                 // While live, sound stays on or off as it started; which sound may change.
                 let locked = g.editing && (g.live_audio_none != (a == Audio::None));
-                seg(SharedString::from(format!("audio-{}", a.key())), label, g.audio == a, locked).when(!locked, |d| {
-                    d.on_click(cx.listener(move |s, _, _, cx| {
-                        if let Some(g) = s.dialogs.golive.as_mut() {
-                            g.audio = a;
-                            g.audio_picked = true;
-                        }
-                        cx.notify();
-                    }))
-                })
+                ui::choice(SharedString::from(format!("audio-{}", a.key())), label, g.audio == a).disabled(locked).on_click(cx.listener(move |s, _, _, cx| {
+                    if let Some(g) = s.dialogs.golive.as_mut() {
+                        g.audio = a;
+                        g.audio_picked = true;
+                    }
+                    cx.notify();
+                }))
             }))
         };
-        let res_row = seg_bar("res").children(["720", "1080", "1440"].into_iter().map(|r| {
-            seg(SharedString::from(format!("res-{r}")), format!("{r}p"), g.res == r, false).on_click(cx.listener(move |s, _, _, cx| {
+        let res_row = ButtonGroup::new("res").children(["720", "1080", "1440"].into_iter().map(|r| {
+            ui::choice(SharedString::from(format!("res-{r}")), format!("{r}p"), g.res == r).on_click(cx.listener(move |s, _, _, cx| {
                 if let Some(g) = s.dialogs.golive.as_mut() {
                     g.res = r;
                     g.res_picked = true;
@@ -919,29 +911,29 @@ impl Shell {
                 cx.notify();
             }))
         }));
-        let fps_row = seg_bar("fps").children(["30", "60"].into_iter().map(|f| {
-            seg(SharedString::from(format!("fps-{f}")), f, g.fps == f, false).on_click(cx.listener(move |s, _, _, cx| {
+        let fps_row = ButtonGroup::new("fps").children(["30", "60"].into_iter().map(|f| {
+            ui::choice(SharedString::from(format!("fps-{f}")), f, g.fps == f).on_click(cx.listener(move |s, _, _, cx| {
                 if let Some(g) = s.dialogs.golive.as_mut() {
                     g.fps = f;
                 }
                 cx.notify();
             }))
         }));
-        let kbit_row = seg_bar("kbit").children(PRESETS.into_iter().map(|k| {
-            seg(SharedString::from(format!("kbit-{k}")), mbit(k), g.kbit == k, false).on_click(cx.listener(move |s, _, _, cx| {
+        let kbit_row = ButtonGroup::new("kbit").children(PRESETS.into_iter().map(|k| {
+            ui::choice(SharedString::from(format!("kbit-{k}")), mbit(k), g.kbit == k).on_click(cx.listener(move |s, _, _, cx| {
                 if let Some(g) = s.dialogs.golive.as_mut() {
                     g.kbit = k;
                 }
                 cx.notify();
             }))
         }));
-        let codec_row = seg_bar("codec").children(codecs.iter().cloned().map(|c| {
+        let codec_row = ButtonGroup::new("codec").children(codecs.iter().cloned().map(|c| {
             let label = match c.as_str() {
                 "av1" => "AV1",
                 "h265" => "H.265",
                 _ => "H.264",
             };
-            seg(SharedString::from(format!("codec-{c}")), label, g.codec == c, false).on_click(cx.listener(move |s, _, _, cx| {
+            ui::choice(SharedString::from(format!("codec-{c}")), label, g.codec == c).on_click(cx.listener(move |s, _, _, cx| {
                 if let Some(g) = s.dialogs.golive.as_mut() {
                     // AV1 gives about the same picture with fewer bits: 15 where the others use 20.
                     if c == "av1" && g.codec != "av1" && g.kbit == 20000 {
@@ -961,7 +953,7 @@ impl Shell {
             "av1" => "golive.codec_av1",
             _ => "golive.codec_h265",
         });
-        let control = |label: SharedString, row: gpui_kit::base::ToggleGroup| div().flex().flex_col().gap_1().child(small(label)).child(row);
+        let control = |label: SharedString, row: ButtonGroup| div().flex().flex_col().gap_1().child(small(label)).child(row);
         let up = if limit > 0.0 { tf("golive.upload_limit", &[("mbit", &num(need)), ("n", &n), ("limit", &num(limit))]) } else { tf("golive.upload", &[("mbit", &num(need)), ("n", &n)]) };
         // What is chosen, in one line; its buttons when asked for.
         let codec_name = match g.codec.as_str() {
@@ -1015,7 +1007,7 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap_4()
-                        .child(seg_bar("tabs").child(seg("tab-screen", t("golive.screen"), screen, false).on_click(cx.listener(|s, _, _, cx| s.golive_tab(true, cx)))).child(seg("tab-window", t("golive.window"), !screen, false).on_click(cx.listener(|s, _, _, cx| s.golive_tab(false, cx)))))
+                        .child(ButtonGroup::new("tabs").child(ui::choice("tab-screen", t("golive.screen"), screen).on_click(cx.listener(|s, _, _, cx| s.golive_tab(true, cx)))).child(ui::choice("tab-window", t("golive.window"), !screen).on_click(cx.listener(|s, _, _, cx| s.golive_tab(false, cx)))))
                         .map(|d| match layout {
                             Some(l) => d.child(l),
                             None => d.child(div().flex().flex_wrap().gap_2p5().children(sources)),
@@ -1039,7 +1031,7 @@ impl Shell {
                                             .child(div().flex().flex_wrap().gap_4().child(control(t("golive.resolution"), res_row)).child(control(t("golive.fps"), fps_row)).child(control(t("golive.codec"), codec_row)))
                                             .child(control(t("golive.bitrate"), kbit_row))
                                             .child(small(note))
-                                            .child(div().flex().items_center().gap_3().child(small(t("up.limit"))).child(div().w(px(120.)).child(Input::new(&g.limit).small().bg(crate::ui::field_bg(cx)))).child(div().flex_1().min_w_0().child(small(t("up.limit_hint"))))),
+                                            .child(div().flex().items_center().gap_3().child(small(t("up.limit"))).child(div().w(px(120.)).child(Input::new(&g.limit).small())).child(div().flex_1().min_w_0().child(small(t("up.limit_hint"))))),
                                     )
                                 })
                                 .when(over, |d| d.child(banner(tf("up.over", &[("need", &num(need)), ("limit", &num(limit))]), true))),
@@ -1113,7 +1105,7 @@ impl Shell {
             .flex_col()
             .gap_3()
             .child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(tf("rename.title", &[("room", &r.label())])))
-            .child(Input::new(&name).bg(crate::ui::field_bg(cx)))
+            .child(Input::new(&name))
             .child(
                 div()
                     .flex()
@@ -1762,10 +1754,9 @@ impl Shell {
         let tray = settings().get("tray").and_then(|v| v.as_bool()) != Some(false);
         let auto = settings().get("autoUpdate").and_then(|v| v.as_bool()) != Some(false);
         let field = |label: SharedString, el: AnyElement| div().flex().flex_col().gap_1p5().child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::muted())).child(label)).child(el);
-        let field_bg = crate::ui::field_bg(cx);
         let pick = |section: Option<&'static str>, key: &'static str| -> AnyElement {
             match st.prefs.iter().find(|p| p.section == section && p.key == key) {
-                Some(p) => div().cursor_pointer().child(Select::new(&p.picker).bg(field_bg)).into_any_element(),
+                Some(p) => div().cursor_pointer().child(Select::new(&p.picker)).into_any_element(),
                 None => div().into_any_element(),
             }
         };
@@ -1883,7 +1874,7 @@ impl Shell {
                 }))
                 // The server: in developer mode (or a build with none built in, which needs it).
                 .when(dev_mode() || core::built_in().is_none(), |d| {
-                    d.child(field(tu("set.server"), div().rounded_md().bg(rgb(color::rail())).child(Input::new(&st.server).disabled(core::built_in().is_some())).into_any_element())).child(small(match core::built_in() {
+                    d.child(field(tu("set.server"), Input::new(&st.server).disabled(core::built_in().is_some()).into_any_element())).child(small(match core::built_in() {
                         Some(u) => tf("set.server_fixed", &[("url", &u)]),
                         None => t("set.server_hint"),
                     }))

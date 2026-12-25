@@ -2,8 +2,9 @@
 //! dot, a small heading, a thin line.
 
 use crate::color;
-use gpui_kit::base::{Button, Radio, Switch, SwitchThumb, SwitchTrack, Toggle, ToggleGroup};
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::radio::Radio;
+use gpui_kit::component::{Icon, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -81,123 +82,16 @@ pub fn chevron(icon: &'static str) -> Div {
     div().flex_none().text_color(rgb(color::muted())).child(Icon::default().path(icon).xsmall())
 }
 
-// The library's unstyled controls, drawn our way. They take the keyboard on a click and with
-// Tab; here a click leaves it where it is, so one typing goes on typing.
-
-/// A control that leaves the keyboard where it is when clicked.
-fn quiet<E: InteractiveElement>(e: E) -> E {
-    e.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-}
-
-/// A button without a look of its own. Its text keeps the usual line height (the library's is
-/// as tall as the letters).
-pub fn button(id: impl Into<ElementId>) -> Button {
-    Button::new(id).focusable(false).line_height(phi())
-}
-
-/// One of several, with a dot by the chosen one. Its click comes also when it is chosen
-/// already (it closes the menu).
+/// One of several in a menu, with a dot by the chosen one.
 pub fn radio(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Radio {
-    let label = label.into();
-    quiet(Radio::new(id))
-        .tab_stop(false)
-        .checked(on)
-        .accessibility_label(label.clone())
-        .flex_none()
-        .min_h(px(30.))
-        .px_2()
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .rounded_md()
-        .cursor_pointer()
-        .text_color(rgb(if on { color::bright() } else { color::text() }))
-        .hover(|s| s.bg(rgb(color::hover())).text_color(rgb(color::bright())))
-        .child(
-            div()
-                .flex_none()
-                .size(px(16.))
-                .rounded_full()
-                .border_2()
-                .border_color(rgb(if on { color::accent() } else { color::quiet() }))
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(on, |d| d.child(div().size(px(8.)).rounded_full().bg(rgb(color::accent())))),
-        )
-        .child(div().flex_1().min_w_0().child(label))
+    Radio::new(id).label(label.into()).checked(on).px_2().py_1p5()
 }
 
-/// A setting that is on or off: what it is, what that means, and the switch. The whole row is
-/// clicked.
-pub fn toggle(id: impl Into<ElementId>, label: impl Into<SharedString>, sub: Option<SharedString>, on: bool) -> Switch {
-    let label = label.into();
-    quiet(Switch::new(id))
-        .tab_stop(false)
-        .checked(on)
-        .accessibility_label(label.clone())
-        .flex_none()
-        .min_h(px(44.))
-        .px_2()
-        .py_1p5()
-        .mx(px(-8.))
-        .flex()
-        .items_center()
-        .gap_4()
-        .rounded_md()
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(color::soft())))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(div().text_color(rgb(color::bright())).child(label))
-                .children(sub.map(|s| div().text_xs().text_color(rgb(color::muted())).child(s))),
-        )
-        .child(
-            SwitchTrack::new("track")
-                .checked(on)
-                .flex_none()
-                .w(px(36.))
-                .h(px(20.))
-                .p(px(2.))
-                .rounded_full()
-                .flex()
-                .when(on, |d| d.justify_end())
-                .bg(rgb(if on { color::accent() } else { color::strong() }))
-                .child(SwitchThumb::new(on).size(px(16.)).rounded_full().bg(rgb(if on { 0xffffff } else { color::muted() }))),
-        )
-}
-
-/// A choice shown as a row of buttons on a sunk strip, the chosen one lighter (`seg`).
-pub fn seg_bar(id: &'static str) -> ToggleGroup {
-    ToggleGroup::new(id).flex().gap_1().p_1().rounded_lg().bg(rgb(color::rail()))
-}
-
-/// One of `seg_bar`'s; its size is the caller's.
-pub fn seg(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool, disabled: bool) -> Toggle {
-    chip(id, on)
-        .disabled(disabled)
-        .rounded_md()
-        .when(disabled, |d| d.cursor_default())
-        .when(on, |d| d.bg(rgb(color::select())).text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD))
-        .when(!on && !disabled, |d| d.text_color(rgb(color::muted())).hover(|s| s.text_color(rgb(color::text()))))
-        .when(!on && disabled, |d| d.text_color(rgb(0x5c5f66)))
-        .child(label.into())
-}
-
-/// A small button that is on or off; its look is the caller's.
-pub fn chip(id: impl Into<ElementId>, on: bool) -> Toggle {
-    quiet(Toggle::new(id)).tab_stop(false).pressed(on).line_height(phi()).cursor_pointer()
-}
-
-/// What is behind a field's text: the library draws a dark theme's field see-through; ours has
-/// the darkest colour under that, so it is darker than the card it is on. Not for a field that
-/// can be disabled: all of that one is half clear, this too.
-pub fn field_bg(cx: &App) -> Hsla {
-    Hsla::from(rgb(color::rail())).blend(cx.theme().input_background())
+/// One of a few buttons to choose from, the chosen one in the accent colour. (Not the
+/// library's Toggle: a click on that takes the keyboard, so what is typed next to the chat or
+/// the search would go nowhere.)
+pub fn choice(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Button {
+    Button::new(id).small().cursor_pointer().label(label).selected(on).toggled(on).when(on, |b| b.primary())
 }
 
 /// `b` in the physical pixels of the window's client area (where a video window goes).

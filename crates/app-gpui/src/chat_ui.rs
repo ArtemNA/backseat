@@ -1039,7 +1039,7 @@ impl Shell {
                         .border_color(rgb(color::line()))
                         .child(div().text_color(rgb(color::link())).child(Icon::default().path(if image { "icons/image.svg" } else { "icons/file.svg" }).small()))
                         .child(div().flex_1().min_w_0().flex().flex_col().child(div().truncate().text_xs().text_color(rgb(color::text())).child(name)).child(div().text_xs().text_color(rgb(color::quiet())).child(size_text(size))))
-                        .child(crate::icon_button("pending-x", "icons/close.svg", t("chat.unattach"), color::bright()).on_click(cx.listener(move |s, _, _, cx| {
+                        .child(crate::icon_button("pending-x", "icons/close.svg", t("chat.unattach")).on_click(cx.listener(move |s, _, _, cx| {
                             if i < s.chat.pending.len() {
                                 s.chat.pending.remove(i);
                             }
@@ -1058,7 +1058,7 @@ impl Shell {
                     .items_end()
                     .gap_1()
                     .pr_1()
-                    .child(crate::icon_button("chat-attach", "icons/paperclip.svg", t("chat.attach"), color::bright()).mb_1().ml_1().on_click(cx.listener(|s, _, w, cx| s.pick_files(w, cx))))
+                    .child(crate::icon_button("chat-attach", "icons/paperclip.svg", t("chat.attach")).mb_1().ml_1().on_click(cx.listener(|s, _, w, cx| s.pick_files(w, cx))))
                     .child(div().flex_1().min_w_0().child(Textarea::new(&p.input).appearance(false).on_paste({
                         // Files copied in Explorer, or a picture (a screenshot): they wait over
                         // the box, Enter sends them.
@@ -1072,7 +1072,7 @@ impl Shell {
                             true
                         }
                     })))
-                    .child(crate::icon_button("chat-send", "icons/send.svg", t("chat.send"), color::bright()).mb_1().when(p.sending, |d| d.opacity(0.5)).on_click(cx.listener(|s, _, w, cx| s.send_chat(w, cx)))),
+                    .child(crate::icon_button("chat-send", "icons/send.svg", t("chat.send")).mb_1().when(p.sending, |d| d.opacity(0.5)).on_click(cx.listener(|s, _, w, cx| s.send_chat(w, cx)))),
             )
     }
     fn message(&self, ix: usize, m: &MsgView, head: bool, last_mine: bool, shell: WeakEntity<Shell>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

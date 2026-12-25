@@ -147,8 +147,8 @@ impl Shell {
     }
 
     /// The box in a header.
-    pub fn search_box(&self, cx: &App) -> impl IntoElement {
-        div().w(px(220.)).flex_none().child(Input::new(&self.search.input).small().bg(crate::ui::field_bg(cx)).prefix(Icon::default().path("icons/search.svg").small()))
+    pub fn search_box(&self) -> impl IntoElement {
+        div().w(px(220.)).flex_none().child(Input::new(&self.search.input).small().prefix(Icon::default().path("icons/search.svg").small()))
     }
 
     /// A chat's name for a result: "# room" or "@person".
@@ -181,24 +181,14 @@ impl Shell {
     /// The results column.
     pub fn search_column(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let s = &self.search;
-        let chip = |id: &'static str, label: SharedString, on: bool| {
-            crate::ui::chip(id, on)
-                .h(px(24.))
-                .px_2()
-                .rounded_full()
-                .text_xs()
-                .when(on, |d| d.bg(rgb(color::accent())).text_color(rgb(color::on_accent())))
-                .when(!on, |d| d.bg(rgb(color::hover())).text_color(rgb(color::text())).hover(|s| s.bg(rgb(color::select()))))
-                .child(label)
-        };
         let has = |id: &'static str, key: &'static str, bit: u8| {
-            chip(id, t(key), s.has & bit != 0).on_click(cx.listener(move |s, _, _, cx| {
+            crate::ui::choice(id, t(key), s.has & bit != 0).on_click(cx.listener(move |s, _, _, cx| {
                 s.search.has ^= bit;
                 s.run_search(cx);
             }))
         };
         let period = |id: &'static str, key: &'static str, p: u8| {
-            chip(id, t(key), s.period == p).on_click(cx.listener(move |s, _, _, cx| {
+            crate::ui::choice(id, t(key), s.period == p).on_click(cx.listener(move |s, _, _, cx| {
                 s.search.period = if s.search.period == p { 0 } else { p };
                 s.run_search(cx);
             }))
@@ -247,7 +237,7 @@ impl Shell {
                     .border_b_1()
                     .border_color(rgb(color::line()))
                     .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(if any { tf("search.found", &[("n", &s.found.len())]) } else { t("search.title") }))
-                    .child(crate::icon_button("search-close", "icons/close.svg", t("search.close"), color::bright()).on_click(cx.listener(|s, _, w, cx| s.close_search(w, cx)))),
+                    .child(crate::icon_button("search-close", "icons/close.svg", t("search.close")).on_click(cx.listener(|s, _, w, cx| s.close_search(w, cx)))),
             )
             .child(
                 div()
@@ -259,7 +249,7 @@ impl Shell {
                     .gap_1p5()
                     .border_b_1()
                     .border_color(rgb(color::line()))
-                    .child(chip("search-all", t(if s.all { "search.all" } else { "search.here" }), true).on_click(cx.listener(|s, _, _, cx| {
+                    .child(crate::ui::choice("search-all", t(if s.all { "search.all" } else { "search.here" }), true).on_click(cx.listener(|s, _, _, cx| {
                         s.search.all = !s.search.all;
                         s.run_search(cx);
                     })))

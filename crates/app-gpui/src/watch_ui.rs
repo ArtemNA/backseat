@@ -234,16 +234,7 @@ impl Shell {
                     .child(ui::hr())
                     .child(ui::cap(tf("tile.bitrate", &[("unit", &t("unit.mbit"))])).px_2().pt_1().pb_2())
                     .child(div().px_2().pb_1p5().flex().flex_wrap().gap_1p5().children((0..=PRESETS.len()).map(|i| {
-                        let on = kbit == i;
-                        ui::chip(SharedString::from(format!("quality-kbit-{i}")), on)
-                            .h(px(28.))
-                            .px_2p5()
-                            .rounded_md()
-                            .text_size(px(13.))
-                            .bg(rgb(if on { color::accent() } else { color::hover() }))
-                            .text_color(rgb(if on { color::on_accent() } else { color::text() }))
-                            .hover(|s| s.opacity(0.85))
-                            .child(if i == 0 { t("tile.auto") } else { mbit(PRESETS[i - 1]).into() })
+                        ui::choice(SharedString::from(format!("quality-kbit-{i}")), if i == 0 { t("tile.auto") } else { mbit(PRESETS[i - 1]).into() }, kbit == i)
                             .on_click(cx.listener(move |s, _, _, cx| s.pick_quality(id, None, Some(i), cx)))
                     })))
                     .child(div().px_2().pt_1().pb_1p5().text_xs().text_color(rgb(color::muted())).child(now))

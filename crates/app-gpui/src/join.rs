@@ -4,7 +4,7 @@
 use crate::i18n::{t, tf, tu};
 use crate::{color, settings, set_setting, Room, Shell};
 use backseat_core as core;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{Icon, IndexPath, Sizable as _};
@@ -580,8 +580,7 @@ impl Shell {
         // A test (or a direct connection ending) sets the way itself: its page then.
         let start = self.first_page();
         let server_row = core::built_in().is_none() && mode != Mode::Direct && !start;
-        let field_bg = crate::ui::field_bg(cx);
-        let name = div().flex().flex_col().gap_2().child(label(tu("connect.name"))).child(Input::new(&j.name).bg(field_bg));
+        let name = div().flex().flex_col().gap_2().child(label(tu("connect.name"))).child(Input::new(&j.name));
         let way = |id: &'static str, icon: &'static str, title: &str, about: &str, main: bool| {
             div()
                 .id(id)
@@ -659,10 +658,10 @@ impl Shell {
                 .flex_col()
                 .gap(px(14.))
                 .child(hero(title, about))
-                .when(server_row, |d| d.child(label(tu("connect.server"))).child(Input::new(&j.server).bg(field_bg)))
+                .when(server_row, |d| d.child(label(tu("connect.server"))).child(Input::new(&j.server)))
                 .child(name)
-                .when(mode == Mode::Create, |d| d.child(label(tu("join.room_title"))).child(Input::new(&j.title).bg(field_bg)))
-                .when(mode == Mode::Code && !j.invited, |d| d.child(label(tu("join.code"))).child(Input::new(&j.code).bg(field_bg)))
+                .when(mode == Mode::Create, |d| d.child(label(tu("join.room_title"))).child(Input::new(&j.title)))
+                .when(mode == Mode::Code && !j.invited, |d| d.child(label(tu("join.code"))).child(Input::new(&j.code)))
                 .when(mode == Mode::Direct, |d| d.child(self.render_direct(cx)))
                 .children(error)
                 .children(submit)
@@ -691,7 +690,7 @@ impl Shell {
                             .items_center()
                             .gap_2()
                             .child(Icon::default().path("icons/languages.svg").small().text_color(rgb(color::muted())))
-                            .child(div().w(px(150.)).cursor_pointer().child(Select::new(&self.join.lang).small().bg(field_bg)))
+                            .child(div().w(px(150.)).cursor_pointer().child(Select::new(&self.join.lang).small()))
                             .child(div().flex_1())
                             .child(Button::new("join-settings").cursor_pointer().ghost().small().icon(Icon::default().path("icons/settings.svg")).label(t("set.open")).on_click(cx.listener(|s, _, w, cx| s.open_settings(crate::dialogs::SetTab::General, w, cx)))),
                     ),
@@ -701,7 +700,6 @@ impl Shell {
     }
 
     fn render_direct(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let field_bg = crate::ui::field_bg(cx);
         let j = &self.join;
         let st = &j.step;
         let making = st.making;
@@ -739,7 +737,7 @@ impl Shell {
                 None => {}
             }
             let text = j.outgoing.read(cx).value().to_string();
-            col.child(Textarea::new(&j.outgoing).h(px(90.)).readonly(true).bg(field_bg)).child(div().flex().child(Button::new("copy-text").cursor_pointer().label(t(if j.copied == Some("text") { "direct.copied" } else { "direct.copy" })).on_click(cx.listener(move |s, _, _, cx| {
+            col.child(Textarea::new(&j.outgoing).h(px(90.)).readonly(true)).child(div().flex().child(Button::new("copy-text").cursor_pointer().label(t(if j.copied == Some("text") { "direct.copied" } else { "direct.copy" })).on_click(cx.listener(move |s, _, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                 s.join.copied = Some("text");
                 cx.notify();
@@ -752,10 +750,9 @@ impl Shell {
             .gap_3()
             .child(small(t("direct.about")))
             .child(
-                crate::ui::seg_bar("role")
-                    .w_full()
-                    .child(seg("r-invite", t("direct.role_invite"), role == Role::Invite).on_click(cx.listener(|s, _, w, cx| s.set_role(Role::Invite, w, cx))))
-                    .child(seg("r-answer", t("direct.role_answer"), role == Role::Answer).on_click(cx.listener(|s, _, w, cx| s.set_role(Role::Answer, w, cx)))),
+                ButtonGroup::new("role")
+                    .child(crate::ui::choice("r-invite", t("direct.role_invite"), role == Role::Invite).on_click(cx.listener(|s, _, w, cx| s.set_role(Role::Invite, w, cx))))
+                    .child(crate::ui::choice("r-answer", t("direct.role_answer"), role == Role::Answer).on_click(cx.listener(|s, _, w, cx| s.set_role(Role::Answer, w, cx)))),
             );
         let busy_label = |idle: &str| t(if making { "direct.making" } else { idle });
         match (role, st.invite.is_some(), st.answer.is_some()) {
@@ -766,7 +763,7 @@ impl Shell {
                 col = col
                     .child(outgoing(t("direct.send_invite"), &st.invite_code, cx))
                     .child(bold(t("direct.paste_answer")))
-                    .child(Textarea::new(&j.incoming).h(px(90.)).bg(field_bg))
+                    .child(Textarea::new(&j.incoming).h(px(90.)))
                     .child(
                         Button::new("connect").cursor_pointer()
                             .primary()
@@ -780,7 +777,7 @@ impl Shell {
                 col = col
                     .child(short)
                     .child(bold(t("direct.paste_invite")))
-                    .child(Textarea::new(&j.incoming).h(px(90.)).bg(field_bg))
+                    .child(Textarea::new(&j.incoming).h(px(90.)))
                     .child(Button::new("make-answer").cursor_pointer().primary().disabled(making).label(busy_label("direct.make_answer")).on_click(cx.listener(|s, _, w, cx| s.make_answer(w, cx))));
             }
             (Role::Answer, _, true) => {
@@ -810,12 +807,6 @@ impl Shell {
             (Role::Answer, _, true) => "2. Send this back: ...".into(),
         }
     }
-}
-
-/// The whole width of the form, the options sharing it; a long name (in a translation)
-/// takes a second line instead of pushing out of the card.
-fn seg(id: &'static str, label: SharedString, on: bool) -> gpui_kit::base::Toggle {
-    crate::ui::seg(id, label, on, false).flex_1().min_w_0().px_2().py_1p5().min_h(px(32.)).text_center()
 }
 
 /// Tests only: STREAMER_APP_TEST_DIRECT="invite|answer NAME DIR [code|nocode] [leave]" drives

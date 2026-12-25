@@ -9,7 +9,7 @@ use crate::{avatar, color, icon_button, row, set_setting, settings, voice_avatar
 use backseat_core::{self as core, chats, PeerView};
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -150,20 +150,8 @@ impl Activity {
 }
 
 /// A small text button under the stage (fold the streams, the chat).
-fn fold_button(id: &'static str, label: String, _cx: &mut Context<Shell>) -> gpui_kit::base::Button {
-    crate::ui::button(id)
-        .px_2p5()
-        .py_1()
-        .rounded_md()
-        .cursor_pointer()
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .bg(rgb(color::input()))
-        .border_1()
-        .border_color(rgb(color::line()))
-        .text_color(rgb(color::text()))
-        .hover(|s| s.bg(rgb(color::hover())).text_color(rgb(color::bright())))
-        .child(label)
+fn fold_button(id: &'static str, label: String, _cx: &mut Context<Shell>) -> Button {
+    Button::new(id).small().cursor_pointer().label(label)
 }
 
 fn section(text: String) -> Div {
@@ -486,10 +474,10 @@ impl Shell {
                     })
                     .when_some(open, |d, r| {
                         let (icon, tip) = if copied { ("icons/check.svg", "room.invite_copied") } else { ("icons/user-plus.svg", "room.invite") };
-                        d.child(icon_button("invite", icon, t(tip), color::bright()).when(copied, |b| b.text_color(rgb(color::green()))).on_click(cx.listener(move |this, e: &ClickEvent, _, cx| this.copy_invite_at(&r, e.position(), cx))))
+                        d.child(icon_button("invite", icon, t(tip)).when(copied, |b| b.text_color(rgb(color::green()))).on_click(cx.listener(move |this, e: &ClickEvent, _, cx| this.copy_invite_at(&r, e.position(), cx))))
                     })
                     // A direct connection has no menu: it ends here.
-                    .when(direct && self.snap.connected, |d| d.child(icon_button("leave", "icons/log-out.svg", t("room.leave"), color::live()).on_click(cx.listener(|this, _, _, cx| this.leave(cx))))),
+                    .when(direct && self.snap.connected, |d| d.child(icon_button("leave", "icons/log-out.svg", t("room.leave")).on_click(cx.listener(|this, _, _, cx| this.leave(cx))))),
             )
             .child(
                 div()
@@ -669,7 +657,7 @@ impl Shell {
                         self.snap.connected.then(|| self.link_line(cx).into_any_element())
                     }),
             )
-            .child(icon_button("settings-btn", "icons/settings.svg", t("set.open"), color::bright()).on_click(cx.listener(|s, _, w, cx| s.open_settings(crate::dialogs::SetTab::General, w, cx))))
+            .child(icon_button("settings-btn", "icons/settings.svg", t("set.open")).on_click(cx.listener(|s, _, w, cx| s.open_settings(crate::dialogs::SetTab::General, w, cx))))
     }
 
     /// Home's side panel: every private chat, newest first, then people online in a shared
@@ -750,7 +738,7 @@ impl Shell {
                 )
             })
             .child(div().flex_1())
-            .child(self.search_box(cx));
+            .child(self.search_box());
         let body = if d.is_some() { self.chat_body(window, cx) } else { div().flex_1().flex().items_center().justify_center().text_color(rgb(color::muted())).child(t("lay.no_dms")).into_any_element() };
         div().flex_1().h_full().min_w_0().bg(rgb(color::main())).flex().flex_col().child(header).child(body).into_any_element()
     }
@@ -863,10 +851,10 @@ impl Shell {
             .child(div().flex_1().min_w_0().flex().justify_end().px_2().when_some(live.clone().filter(|_| studio), |d, l| {
                 d.child(div().min_w_0().truncate().text_xs().text_color(rgb(color::muted())).child(format!("{} {} · {}", crate::room::short_quality(&l.ceiling), t("unit.mbit"), l.encoder)))
             }))
-            .child(self.search_box(cx))
+            .child(self.search_box())
             .when(self.snap.direct.is_none(), |d| {
                 let on = self.people_shown();
-                d.child(icon_button("people-toggle", "icons/users.svg", t(if on { "lay.hide_people" } else { "lay.show_people" }), color::bright()).when(on, |b| b.text_color(rgb(color::bright()))).on_click(cx.listener(move |s, _, _, cx| s.set_people(!on, cx))))
+                d.child(icon_button("people-toggle", "icons/users.svg", t(if on { "lay.hide_people" } else { "lay.show_people" })).selected(on).on_click(cx.listener(move |s, _, _, cx| s.set_people(!on, cx))))
             });
         // A narrow window: its tabs in place of the header; the streams and the people tabs.
         let narrow = self.narrow();
@@ -1219,7 +1207,7 @@ impl Shell {
             .child(
                 div()
                     .relative()
-                    .child(icon_button("drawer", "icons/menu.svg", t("lay.menu"), color::bright()).on_click(cx.listener(|s, _, _, cx| {
+                    .child(icon_button("drawer", "icons/menu.svg", t("lay.menu")).on_click(cx.listener(|s, _, _, cx| {
                         s.layout.drawer = !s.layout.drawer;
                         cx.notify();
                     })))
@@ -1227,13 +1215,13 @@ impl Shell {
             )
             .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(title))
             .when(self.snap.connected || self.chat.home, |d| {
-                d.child(icon_button("narrow-search", "icons/search.svg", t("search.title"), color::bright()).when(searching, |b| b.text_color(rgb(color::accent()))).on_click(cx.listener(move |s, _, _, cx| {
+                d.child(icon_button("narrow-search", "icons/search.svg", t("search.title")).selected(searching).on_click(cx.listener(move |s, _, _, cx| {
                     s.search.open = !searching;
                     cx.notify();
                 })))
             });
         let content = if searching && (self.snap.connected || self.chat.home) {
-            div().flex_1().min_h_0().flex().flex_col().child(div().p_2().child(self.search_box(cx))).child(self.search_column(cx).w_full().flex_1().min_h_0()).into_any_element()
+            div().flex_1().min_h_0().flex().flex_col().child(div().p_2().child(self.search_box())).child(self.search_column(cx).w_full().flex_1().min_h_0()).into_any_element()
         } else if self.chat.home {
             self.center_home(window, cx)
         } else if self.snap.connected && !self.joining {

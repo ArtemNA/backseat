@@ -5,6 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod chat_ui;
+mod seek;
 mod seltext;
 mod dialogs;
 mod theme;
@@ -206,6 +207,8 @@ struct Shell {
     over_seen: std::collections::HashMap<String, std::time::Instant>,
     /// Search over the messages (`search_ui`).
     search: search_ui::SearchPanel,
+    /// The bar of the open player.
+    player_seek: Option<seek::Seek>,
 }
 
 /// One value of the state file.
@@ -267,7 +270,7 @@ impl Shell {
         let join = join::Join::new(window, cx);
         let chat = chat_ui::ChatPanel::new(window, cx);
         let search = search_ui::SearchPanel::new(window, cx);
-        let mut shell = Shell { core, watch_menu: None, notice_hold: Default::default(), snap, rooms, current: None, joining: false, asked: None, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, error_again: None, failed: None, copied: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, old_hidden: Default::default(), delay_offer: false, voice_menu: None, link_menu: None, dialog_win: None, dialog_win_busy: false, main_win: Some(window.window_handle()), link_at: None, my_link: Default::default(), game_menu: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), over_seen: Default::default(), search };
+        let mut shell = Shell { core, watch_menu: None, notice_hold: Default::default(), snap, rooms, current: None, joining: false, asked: None, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, error_again: None, failed: None, copied: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, old_hidden: Default::default(), delay_offer: false, voice_menu: None, link_menu: None, dialog_win: None, dialog_win_busy: false, main_win: Some(window.window_handle()), link_at: None, my_link: Default::default(), game_menu: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), over_seen: Default::default(), search, player_seek: None };
         voice_ui::apply_settings(&shell.core);
         delay_ui::apply();
         // Before any room opens: what the app did when it went down moments ago comes back.
@@ -1190,7 +1193,7 @@ impl Shell {
                     }),
             )
             .child(
-                icon_button("voice-mic", if mic_off { "icons/mic-off.svg" } else { "icons/mic.svg" }, t(if mic_off { "voice.unmute" } else { "voice.mute" }), color::bright())
+                icon_button("voice-mic", if mic_off { "icons/mic-off.svg" } else { "icons/mic.svg" }, t(if mic_off { "voice.unmute" } else { "voice.mute" }))
                     .when(mic_off, |d| d.text_color(rgb(color::live())))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         core::set_mic_muted(&s.core, !mic_off);
@@ -1199,7 +1202,7 @@ impl Shell {
                     })),
             )
             .child(
-                icon_button("voice-deaf", if deaf { "icons/headphone-off.svg" } else { "icons/headphones.svg" }, t(if deaf { "voice.undeafen" } else { "voice.deafen" }), color::bright())
+                icon_button("voice-deaf", if deaf { "icons/headphone-off.svg" } else { "icons/headphones.svg" }, t(if deaf { "voice.undeafen" } else { "voice.deafen" }))
                     .when(deaf, |d| d.text_color(rgb(color::live())))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         core::set_deafened(&s.core, !deaf);
@@ -1207,7 +1210,7 @@ impl Shell {
                         cx.notify();
                     })),
             )
-            .child(icon_button("voice-leave", "icons/phone-off.svg", t("voice.leave"), color::live()).text_color(rgb(ui::DANGER_TEXT)).on_click(cx.listener(|s, _, _, cx| {
+            .child(icon_button("voice-leave", "icons/phone-off.svg", t("voice.leave")).text_color(rgb(ui::DANGER_TEXT)).on_click(cx.listener(|s, _, _, cx| {
                 let c = s.core.clone();
                 s.in_order_then_tick(move || core::leave_voice(&c), cx);
             })))
@@ -1371,18 +1374,14 @@ pub(crate) fn beta() -> Div {
     div().ml_1p5().px(px(5.)).py(px(1.)).rounded(px(4.)).bg(rgb(0xb5652a)).text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child("BETA")
 }
 
-/// A small icon button in a header: grey, `hover` colour under the pointer, a tooltip.
-pub(crate) fn icon_button(id: &'static str, icon: &'static str, tip: SharedString, hover: u32) -> gpui_kit::base::Button {
+/// A small icon button with a tooltip.
+pub(crate) fn icon_button(id: &'static str, icon: &'static str, tip: SharedString) -> gpui_kit::component::button::Button {
+    use gpui_kit::component::button::{Button, ButtonVariants as _};
     use gpui_kit::component::{Icon, Sizable as _};
-    ui::button(id)
-        .accessibility_label(tip.clone())
-        .size_7()
-        .rounded_md()
-        .cursor_pointer()
-        .text_color(rgb(color::muted()))
-        .hover(move |s| s.text_color(rgb(hover)).bg(rgb(color::hover())))
-        .tooltip(crate::tip::tip(tip.clone()))
-        .child(Icon::default().path(icon).small())
+    let mut b = Button::new(id).ghost().small().cursor_pointer().icon(Icon::default().path(icon)).accessibility_label(tip.clone());
+    // (Its own tooltip is drawn in the window, under a video.)
+    b.interactivity().tooltip(tip::tip(tip));
+    b
 }
 
 /// A vertical scroll area with its scrollbar on a layer over it, as gpui-kit's own scrollable

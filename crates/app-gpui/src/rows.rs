@@ -31,8 +31,6 @@ pub struct Rows {
     /// Opened at a message (the "new" line): not kept at the end, also when that message and all
     /// after it fit on the screen (review 2026-12-02).
     stay: bool,
-    /// The height of a line of text here, as last drawn (`wheel`).
-    line: Rc<Cell<Pixels>>,
     /// Told where to be since the last draw: laid out there only after the next one.
     placed: bool,
 }
@@ -40,7 +38,7 @@ pub struct Rows {
 impl Rows {
     pub fn new() -> Self {
         // (What is drawn beyond the screen matters little: every row is measured anyway.)
-        Self { list: ListState::new(0, ListAlignment::Bottom, px(200.)).measure_all(), drawn: Rc::default(), held: Rc::default(), pressed: Rc::default(), stay: false, line: Rc::new(Cell::new(px(20.))), placed: false }
+        Self { list: ListState::new(0, ListAlignment::Bottom, px(200.)).measure_all(), drawn: Rc::default(), held: Rc::default(), pressed: Rc::default(), stay: false, placed: false }
     }
 
     /// How far it is scrolled, and how far it can be.
@@ -126,29 +124,7 @@ impl Rows {
             // (Where it is drawn: a row only measured has no place.)
             div().relative().w_full().child(r(ix, window, cx)).on_prepaint(move |at, _, _| drawn.borrow_mut().push((ix, at))).into_any_element()
         });
-        crate::scroll_y(rows, &self.list).on_scroll(self.wheel()).child(self.hold(row))
-    }
-
-    /// The wheel moves the list by 20 px a line; every other scrolled area here goes by the text's
-    /// line height, and sideways (Shift) moves it too. What is missing to that is added after
-    /// the list's own (several turns between two draws count from the same place, as in it).
-    fn wheel(&self) -> impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static {
-        let (list, line, turned) = (self.list.clone(), self.line.clone(), Cell::new(px(0.)));
-        move |e, window, _| {
-            let d = e.delta.pixel_delta(line.get());
-            let asked = if d.y == px(0.) {
-                d.x
-            } else if d.x.abs() > d.y.abs() {
-                px(0.)
-            } else {
-                d.y
-            };
-            turned.set(turned.get() + asked - e.delta.pixel_delta(px(20.)).y);
-            if turned.get() != px(0.) {
-                list.scroll_by(-turned.get());
-                window.refresh();
-            }
-        }
+        crate::scroll_y(rows, &self.list).child(self.hold(row))
     }
 
     /// The messages with selected text that are scrolled out of sight, drawn where they are,
@@ -158,7 +134,6 @@ impl Rows {
     /// STREAMER_DEBUG_CHAT_NO_HOLD: never (the spoiled variant).
     fn hold(&self, row: Row) -> impl IntoElement {
         let (drawn, held, pressed) = (self.drawn.clone(), self.held.clone(), self.pressed.clone());
-        let line = self.line.clone();
         let (drawn_, held_, pressed_) = (drawn.clone(), held.clone(), pressed.clone());
         canvas(
             move |area, window, cx| {
@@ -194,7 +169,6 @@ impl Rows {
                 blocks
             },
             move |area, blocks, window, cx| {
-                line.set(window.line_height());
                 window.on_mouse_event(move |e: &MouseDownEvent, phase, _, _| {
                     if phase != DispatchPhase::Capture || e.button != MouseButton::Left || e.modifiers.shift || !area.contains(&e.position) {
                         return;

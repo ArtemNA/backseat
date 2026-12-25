@@ -75,7 +75,7 @@ impl Shell {
                                 })),
                         )),
                 )
-                .when(connected && !live, |d| d.child(icon_button("game-stream", "icons/screen-share.svg", t("game.stream"), color::bright()).on_click(cx.listener(|s, _, w, cx| s.quick_live(w, cx)))))
+                .when(connected && !live, |d| d.child(icon_button("game-stream", "icons/screen-share.svg", t("game.stream")).on_click(cx.listener(|s, _, w, cx| s.quick_live(w, cx)))))
                 .into_any_element(),
         )
     }

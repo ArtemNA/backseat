@@ -300,17 +300,7 @@ impl Shell {
         // How they share it: over the stage, only with several.
         let picker = (n > 1).then(|| {
             let opt = |a: u8, key: &'static str| {
-                let on = self.layout.arrange == a;
-                crate::ui::chip(SharedString::from(format!("arrange-{a}")), on)
-                    .px_2()
-                    .py(px(3.))
-                    .rounded_sm()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(if on { color::bright() } else { color::muted() }))
-                    .when(on, |d| d.bg(rgb(color::input())))
-                    .hover(|d| d.text_color(rgb(color::bright())))
-                    .child(t(key))
+                crate::ui::choice(SharedString::from(format!("arrange-{a}")), t(key), self.layout.arrange == a)
                     .on_click(cx.listener(move |s, _, _, cx| s.set_arrange(a, cx)))
             };
             div()
@@ -319,7 +309,7 @@ impl Shell {
                 .gap_2()
                 .child(div().flex_1())
                 .child(small_text(t("stage.arrange")))
-                .child(gpui_kit::base::ToggleGroup::new("arrange").flex().gap(px(2.)).p(px(2.)).rounded_md().bg(rgb(color::side())).child(opt(0, "stage.auto")).child(opt(1, "stage.row")).child(opt(2, "stage.big")).child(opt(3, "stage.grid")))
+                .child(gpui_kit::component::button::ButtonGroup::new("arrange").child(opt(0, "stage.auto")).child(opt(1, "stage.row")).child(opt(2, "stage.big")).child(opt(3, "stage.grid")))
         });
         // Watching (stream-first): the streams to the middle's edges, as theater.
         let ye = self.stream_first();
