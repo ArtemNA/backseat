@@ -3583,9 +3583,10 @@ mod voice_room_tests {
     /// STREAMER_TEST_SERVER: a join and a go-live asked in one room, whose turn comes with another
     /// open, do not happen there; the first room is kept until its join is over.
     #[test]
+    #[ignore = "needs STREAMER_TEST_SERVER"]
     fn what_was_asked_in_one_room_does_not_happen_in_another() {
         use crate::queue::{add, Group};
-        let Ok(url) = std::env::var("STREAMER_TEST_SERVER") else { return };
+        let url = std::env::var("STREAMER_TEST_SERVER").expect("STREAMER_TEST_SERVER");
         media::init();
         let _one = one_voice();
         let app = std::sync::Arc::new(super::App::default());
