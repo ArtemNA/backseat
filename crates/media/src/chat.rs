@@ -154,6 +154,19 @@ fn stop_pipeline(p: &gst::Pipeline) {
     stop_pipelines(std::slice::from_ref(p));
 }
 
+/// Ends the webrtcbin's own thread before the elements under it stop. A data channel the other
+/// side had just closed was still being closed there, on an SCTP socket that the stopping
+/// pipeline had freed: the program crashed (0xc0000005). "close" waits for that thread, and
+/// what is still queued in it is dropped.
+fn end_webrtc(p: &gst::Pipeline) {
+    for e in p.children() {
+        // Not started, it has no thread to wait for.
+        if e.factory().is_some_and(|f| f.name() == "webrtcbin") && e.current_state() != gst::State::Null {
+            e.emit_by_name::<()>("close", &[&None::<gst::Promise>]);
+        }
+    }
+}
+
 /// `stop_pipeline` for several at once: all stop side by side, waited for at most STOP_WAIT
 /// in all (one after another, leaving a room with N members waited up to N x 3 s).
 fn stop_pipelines(ps: &[gst::Pipeline]) {
@@ -162,6 +175,7 @@ fn stop_pipelines(ps: &[gst::Pipeline]) {
     for (i, p) in ps.iter().enumerate() {
         let (q, tx) = (p.clone(), tx.clone());
         let spawned = std::thread::Builder::new().name("link-stop".into()).spawn(move || {
+            end_webrtc(&q);
             let _ = q.set_state(gst::State::Null);
             let _ = tx.send(i);
         });
