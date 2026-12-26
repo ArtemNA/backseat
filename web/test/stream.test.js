@@ -127,6 +127,24 @@ test('over the relay one viewer, small, and nobody once it takes no streams', t 
   assert.deepEqual(states(), { 2: 'live', 3: 'relay', 4: 'live', 5: 'live' });
 });
 
+test('who moves off the relay keeps the picture while three watch directly', t => {
+  const { stream, relay, ask, gets, states, link, told, emit } = setup(t);
+  relay.set(2, { kbit: 2000 });
+  stream.start({ video: 'camera' }, MOST);
+  for (const id of [2, 3, 4, 5, 6]) ask(id);
+  assert.deepEqual(states(), { 2: 'live', 3: 'live', 4: 'live', 5: 'live', 6: 'many' });
+  relay.delete(2);
+  link('path', { peer: 2 });
+  assert.deepEqual([states()[2], told(2), gets.get(2).height, gets.get(2).kbit], ['live', ['live'], 720, 4000], 'as small as over the relay: it is one more to encode for');
+  // The place it keeps is the relay's one.
+  relay.set(6, {});
+  link('path', { peer: 6 });
+  assert.deepEqual([states()[2], states()[6]], ['live', 'many']);
+  // A direct place is theirs before those who wait, and the relay's is free again.
+  emit('left', 3);
+  assert.deepEqual([states(), gets.get(2).kbit], [{ 2: 'live', 4: 'live', 5: 'live', 6: 'live' }, 8000]);
+});
+
 test('nothing goes to who is not proven, nor over a link that is not open', t => {
   const { stream, out, down, ask, gets, link, states } = setup(t);
   out.add(2);
