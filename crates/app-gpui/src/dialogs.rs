@@ -305,9 +305,9 @@ impl Shell {
     /// "Hear yourself" on or off; a failure shows under the button.
     pub fn set_mic_test(&mut self, on: bool, cx: &mut Context<Self>) {
         let rx = core::set_mic_test(&self.core, on);
+        let task = background::run(cx, "the microphone test", move || rx.recv().unwrap_or(Ok(())));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
-            let ex = cx.background_executor().clone();
-            let r = ex.spawn(async move { rx.recv() }).await.unwrap_or(Ok(()));
+            let r = task.await;
             let _ = this.update(cx, |s, cx| {
                 if let Some(st) = s.dialogs.settings.as_mut() {
                     st.status = r.err().map(|e| tf("voice.test_failed", &[("e", &e)]).to_string()).unwrap_or_default();
