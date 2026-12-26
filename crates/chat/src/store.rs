@@ -20,7 +20,7 @@ pub struct DaySum {
 /// Where a room's secret is from.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Source {
-    /// From a member nothing speaks for but the server and an earlier meeting. One at most, only
+    /// From a member nothing speaks for but an earlier meeting. One at most, only
     /// while there is no other, and told to no member: whoever has it is known by it. (Our invites
     /// carry it: it is the room's, as far as we know.)
     Heard = 0,

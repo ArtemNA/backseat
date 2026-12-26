@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <b>Try it now:</b> <a href="https://streamer-signaling.onrender.com/j/TWTG-M4VC-THR7?title=Backseat%20testing">Backseat testing</a> is a public room on our public test server, open to everyone.<br>
+  <b>Try it now:</b> <a href="https://streamer-signaling.onrender.com/j/TWTG-M4VC-THR7?title=Backseat%20testing&amp;#k=ZN8STGD6AMKGGAS43K8B5H1JRS">Backseat testing</a> is a public room on our public test server, open to everyone.<br>
   Want a room or a server of your own? <a href="../../issues">Ask for one</a>.
 </p>
 
@@ -38,8 +38,8 @@ good connection) and the picture as sharp as your upload allows.
 
 ## Features
 
-- **Rooms by invite.** Create a room, send the invite link or code. Only people with the
-  invite get in. Your rooms stay in the list on the left.
+- **Rooms by invite.** Create a room, send the invite link. Only people with the invite
+  get in; someone who has just the code waits until you let them in. Your rooms stay in the list on the left.
 - **Voice chat** in every room: echo cancelling and noise suppression (speakers work, no
   headset needed), voice activity or push-to-talk, a volume for each person, mute anyone
   just for yourself, see the delay to each person, your microphone and speakers in the
@@ -326,7 +326,7 @@ with the same secret:
 cargo run --release -p server --bin maketemp -- --hours 24 --title "Friday games" --base https://YOUR-SERVICE-ADDRESS
 ```
 
-It prints a link like `https://YOUR-SERVICE-ADDRESS/t/XXXX-XXXX-XXXX-XXXX-XXXX` that opens
+It prints a link like `https://YOUR-SERVICE-ADDRESS/t/XXXX-XXXX-XXXX-XXXX-XXXX#k=…` that opens
 like any invite. The server keeps no list: the end time and a signature are in the code.
 
 ### Updates without a break

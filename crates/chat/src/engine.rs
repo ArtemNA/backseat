@@ -234,7 +234,7 @@ pub enum CancelError {
     Store(String),
 }
 
-/// What speaks for a member besides the server and an earlier meeting.
+/// What speaks for a member besides an earlier meeting.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Word {
     Nothing,
@@ -1280,7 +1280,7 @@ impl Engine {
         let trusted = own || !name.is_empty()
             && match self.read(|s| s.name_keys(&self.room, &name)) {
                 Ok(keys) if keys.is_empty() => {
-                    // Seen for the first time: the server alone says that they belong here, unless
+                    // Seen for the first time: they wait for the user, unless
                     // they came by an invite, their key was here before under another name or the
                     // user compared it. (A room with no secret yet takes them as it always did.)
                     let known = shown || self.read(|s| Ok::<_, String>(s.secrets(&self.room)?.is_empty() || s.knows_key(&self.room, &key)? || s.verified()?.contains(&key))).unwrap_or(false);
@@ -2664,8 +2664,8 @@ pub(crate) mod tests {
     #[test]
     fn a_secret_goes_no_further_than_the_word_for_who_has_it() {
         // C, there since before A made the secret or come by the code, takes M as rooms always did.
-        for (planted, known) in [(true, true), (true, false), (false, true), (false, false)] {
-            let case = format!("planted: {planted}, C known: {known}");
+        for (told, known) in [(true, true), (true, false), (false, true), (false, false)] {
+            let case = format!("M told one: {told}, C known: {known}");
             let mut n = people(&[(1, "A"), (2, "C"), (3, "M"), (4, "G")]);
             if known {
                 n.link(1, 2);
@@ -2675,7 +2675,7 @@ pub(crate) mod tests {
             n.link(2, 3);
             assert_eq!(came(&n, 2), Some((true, false)));
             let fake = |i: usize| i.to_string().repeat(crate::secret::SECRET_LEN);
-            if planted {
+            if told {
                 n.engines[&2].on_frame(3, &frame(&Frame::Secrets { secrets: (0..8).map(fake).collect() }));
                 assert_eq!(secrets(&n, 2), [fake(0)]);
                 n.engines[&3].came_with_secret(&fake(0));
@@ -2686,7 +2686,7 @@ pub(crate) mod tests {
             n.link(1, 2);
             assert_eq!(came(&n, 1), Some((known, !known)), "{case}");
             trust_each_other(&n, 1, 2);
-            if planted {
+            if told {
                 n.link(1, 4);
                 trust_each_other(&n, 1, 4);
             }

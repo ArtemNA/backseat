@@ -1,5 +1,5 @@
 //! A room's secret and two people's security code: what lets members know each other without
-//! taking the server's word for it.
+//! anyone's word for it.
 //!
 //! The secret is made by whoever makes the room and travels inside the invite link, in the part
 //! after "#" that browsers never send anywhere. A member shows that they know it with their link

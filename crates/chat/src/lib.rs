@@ -20,7 +20,7 @@ pub mod pq;
 #[cfg(all(pq, not(target_arch = "wasm32")))]
 pub mod handover;
 pub mod push;
-/// What lets members know each other without the server's word: a room's secret, a security code.
+/// What members know each other by: a room's secret, a security code.
 pub mod secret;
 /// The post-quantum layer on a chat link (handshake parts, sealed frames and pieces).
 #[cfg(pq)]
