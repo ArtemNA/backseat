@@ -183,11 +183,18 @@ pub struct Files {
     full_up_to: AtomicU64,
     /// The burst budget of our small-file uploads.
     burst: Arc<Burst>,
+    /// Uploads that ended short with the link still there (the file cut, taken away or not
+    /// readable): their askers are told at the next tick (`files_retry`), not by the upload's
+    /// own thread, which has no engine to seal and send through.
+    short: Arc<Mutex<Vec<(PeerId, u64)>>>,
     /// Files are a page's own (`files_page`).
     pub(crate) page: std::sync::OnceLock<Box<dyn Fn(FileCall) + Send + Sync>>,
     /// Each piece of a download takes that much longer to write (a slow disk).
     #[cfg(test)]
     down_write_slow: std::sync::OnceLock<Duration>,
+    /// `download` takes that much longer between its look at the file and its start.
+    #[cfg(test)]
+    down_start_slow: std::sync::OnceLock<Duration>,
     /// Downloads being started (`download`: the part hashed, seconds per GB): a second ask
     /// meanwhile (a double click) does not start it again.
     starting: Mutex<HashSet<String>>,
@@ -888,6 +895,10 @@ impl Engine {
         let msg = self.read(|s| s.file_message(file_id))?.ok_or("no such file")?;
         let file = msg.files.iter().find(|f| f.file_id == file_id).cloned().ok_or("no such file")?;
         let dir = self.files.dir.lock().unwrap().clone().ok_or("no downloads folder")?;
+        #[cfg(test)]
+        if let Some(d) = self.files.down_start_slow.get() {
+            std::thread::sleep(*d);
+        }
         let old_io = {
             let downs = self.files.downs.lock().unwrap();
             if downs.get(file_id).is_some_and(|d| matches!(d.state, FileState::Downloading { .. } | FileState::Waiting { .. })) {
@@ -906,6 +917,10 @@ impl Engine {
             }
         }
         let _starting = Starting(&self.files, file_id.to_string());
+        // It may have ended between the first look and the mark: then it is here.
+        if matches!(self.file_state(file_id), FileState::Done { .. }) {
+            return Ok(());
+        }
         // A failed or cancelled one may still be writing its last piece or its buffer (out of
         // `downs`): that ends first, so the part's length read below is all of it.
         if let Some(io) = old_io {
@@ -950,6 +965,30 @@ impl Engine {
             self.request(file_id);
         }
         Ok(())
+    }
+
+    /// Takes over the downloads that `old`, this room's engine before it was joined again, had
+    /// running or waiting: each goes on here from where its part stopped (its owner back, it
+    /// went back to "Download" and waited for a press). Hashes the parts: seconds per GB.
+    pub fn take_downloads(&self, old: &Engine) {
+        let downs = std::mem::take(&mut *old.files.downs.lock().unwrap());
+        let forced = std::mem::take(&mut *old.files.forced.lock().unwrap());
+        for (id, d) in downs {
+            if !matches!(d.state, FileState::Downloading { .. } | FileState::Waiting { .. }) {
+                continue;
+            }
+            // Its part file closes first, all of it on the disk: opened again here.
+            let out = d.io.lock().unwrap_or_else(|e| e.into_inner()).out.take();
+            if let Some(Err(e)) = out.map(|mut o| o.flush()) {
+                eprintln!("chat: the part of file {} not written whole: {e}", &id[..8.min(id.len())]);
+            }
+            if forced.contains(&id) {
+                self.files.forced.lock().unwrap().insert(id.clone());
+            }
+            if let Err(e) = self.download(&id) {
+                eprintln!("chat: file {} does not go on: {e}", &id[..8.min(id.len())]);
+            }
+        }
     }
 
     /// Asks the owner of a waiting download for the rest, if they are online.
@@ -1132,7 +1171,7 @@ impl Engine {
             let limited = own > 0 || r > 0;
             ([own, r].into_iter().filter(|x| *x > 0).min().unwrap_or(0), limited)
         };
-        let (ups_live, ups) = (self.files.ups_live.clone(), self.files.ups.clone());
+        let (ups_live, ups, short) = (self.files.ups_live.clone(), self.files.ups.clone(), self.files.short.clone());
         eprintln!("chat: sending file {} to {peer} from byte {offset}", &file_id[..8.min(file_id.len())]);
         let ups_gone = self.files.ups.clone();
         // Pieces sealed once the link has the post-quantum layer.
@@ -1159,6 +1198,9 @@ impl Engine {
                 // Over: no longer held under a limit (the "full speed" button stayed on a file
                 // already sent, 2026-12-01).
                 limited.store(false, Ordering::SeqCst);
+                if sent < l.size && !stop.load(Ordering::SeqCst) && link.buffered(peer).is_some() {
+                    short.lock().unwrap().push((peer, xfer));
+                }
                 {
                     let mut u = ups.lock().unwrap();
                     if u.get(&xfer).is_some_and(|x| Arc::ptr_eq(&x.stop, &stop)) {
@@ -1169,6 +1211,7 @@ impl Engine {
             });
         if started.is_err() {
             ups_gone.lock().unwrap().remove(&xfer);
+            self.send_frame(peer, &crate::engine::frame_ferr(xfer, BUSY));
         }
     }
 
@@ -1245,7 +1288,7 @@ impl Engine {
         let body = &data[HEADER..];
         let mut done = None;
         let mut tell = None;
-        let mut stop_peer = None;
+        let mut stop = vec![];
         let mut downs = self.files.downs.lock().unwrap();
         let Some((id, d)) = downs.iter_mut().find(|(_, d)| d.xfer == xfer && d.peer == Some(peer)) else { return };
         // Only the next bytes, in order (an old request's pieces are left).
@@ -1296,14 +1339,15 @@ impl Engine {
         if let Some(why) = failed {
             if let Some(d) = self.files.downs.lock().unwrap().get_mut(&id).filter(|d| Arc::ptr_eq(&d.io, &io)) {
                 d.state = FileState::Failed { why };
-                d.peer = None;
+                // Asked anew while the piece was written: that request ends too.
+                stop.extend(d.peer.take().filter(|_| d.xfer != xfer).map(|p| (p, d.xfer)));
             }
-            stop_peer = Some(xfer);
+            stop.push((peer, xfer));
             done = None;
             tell = Some(id.clone());
         }
-        if let Some(x) = stop_peer {
-            self.send_frame(peer, &crate::engine::frame_fstop(x));
+        for (p, x) in stop {
+            self.send_frame(p, &crate::engine::frame_fstop(x));
         }
         if let Some(id) = done {
             self.finish(&id, &io);
@@ -1398,9 +1442,13 @@ impl Engine {
         }
     }
 
-    /// Downloads whose owner was busy (`BUSY`) and whose wait is over ask again (the engine's
-    /// tick, every few seconds).
+    /// Downloads whose owner was busy (`BUSY`) and whose wait is over ask again, and the askers
+    /// of our uploads that ended short are told (the engine's tick, every few seconds).
     pub(crate) fn files_retry(&self) {
+        let short = std::mem::take(&mut *self.files.short.lock().unwrap());
+        for (peer, xfer) in short {
+            self.send_frame(peer, &crate::engine::frame_ferr(xfer, NOT_THERE[1]));
+        }
         self.files_limits();
         let now = Instant::now();
         let ids: Vec<String> = {
@@ -2011,6 +2059,147 @@ mod tests {
         p.e[1].download(&mc.files[0].file_id).unwrap();
         assert!(p.pump(|| matches!(p.e[1].file_state(&mc.files[0].file_id), FileState::Failed { .. }), || {}));
         let _ = &p.events;
+    }
+
+    /// Engine 2 as `me` with its store on the disk, as the app makes it at each join.
+    fn joined(p: &Pair, me: &Identity) -> Arc<Engine> {
+        std::fs::create_dir_all(&p.dir).unwrap();
+        let store = SqliteStore::open(&p.dir.join("2.db")).unwrap();
+        let t = p.text.clone();
+        let e = Arc::new(Engine::new(me.clone(), "U2", room_conv("r"), Box::new(store), move |to, f| t.lock().unwrap().push_back((2, to, f.to_string())), |_| {}));
+        e.attach_files(Arc::new(Link(2, p.data.clone(), p.up.clone(), p.relay[1].clone())), p.dir.join("dl2"));
+        e
+    }
+
+    /// Cut a third in, then the room is joined anew (a new engine): the bytes that went over
+    /// the wire from then on, and whether the file came without a press.
+    fn joined_again(ask: impl Fn(&Engine, &Engine, &str)) -> (u64, bool) {
+        const SIZE: usize = 3 * 1024 * 1024 + 123;
+        let me = Identity::generate();
+        let mut p = Pair::new();
+        p.e[1] = joined(&p, &me);
+        let (src, id) = shared(&p, SIZE);
+        p.e[1].download(&id).unwrap();
+        assert!(p.pump(|| p.moved.load(Ordering::SeqCst) > SIZE as u64 / 3, || {}));
+        p.cut();
+        let before = p.moved.load(Ordering::SeqCst);
+        let new = joined(&p, &me);
+        let old = std::mem::replace(&mut p.e[1], new);
+        ask(&p.e[1], &old, &id);
+        drop(old);
+        p.link();
+        let t = Instant::now();
+        p.pump(|| done(&p.e[1], &id).is_some() || (p.e[1].file_state(&id) == FileState::Remote && t.elapsed() > Duration::from_secs(1)), || {});
+        let came = done(&p.e[1], &id);
+        if let Some(got) = &came {
+            assert_eq!(std::fs::read(got).unwrap(), std::fs::read(&src).unwrap());
+        }
+        (p.moved.load(Ordering::SeqCst) - before, came.is_some())
+    }
+
+    /// A download goes on by itself, from where it stopped, in a room joined anew.
+    #[test]
+    fn downloads_go_on_in_a_room_joined_again() {
+        assert_eq!(joined_again(|_, _, _| {}), (0, false), "nothing asked for it, and yet it came");
+        let (moved, came) = joined_again(|new, old, _| new.take_downloads(old));
+        assert!(came);
+        assert!(moved < 2 * 1024 * 1024 + 200_000, "{moved} bytes moved for the last two thirds");
+    }
+
+    /// After a restart of the app "Download" goes on from the part that is on the disk.
+    #[test]
+    fn a_download_asked_after_a_restart_goes_on_from_its_part() {
+        // (The old engine's last bytes reach the disk as it goes: the app's end does that.)
+        let (moved, came) = joined_again(|new, old, id| {
+            old.files.downs.lock().unwrap().clear();
+            new.download(id).unwrap();
+        });
+        assert!(came);
+        assert!(moved < 2 * 1024 * 1024 + 200_000, "{moved} bytes moved for the last two thirds");
+    }
+
+    /// A file of `size` shared by engine 1 and known to engine 2: its path and id.
+    fn shared(p: &Pair, size: usize) -> (PathBuf, String) {
+        p.link();
+        assert!(p.pump(|| p.e[0].peers().len() == 1 && p.e[1].peers().len() == 1, || {}));
+        let src = p.file(size);
+        let m = p.e[0].share(&room_conv("r"), "", std::slice::from_ref(&src)).unwrap();
+        assert!(p.pump(|| !p.e[1].history(&room_conv("r"), None, 10).is_empty(), || {}));
+        (src, m.files[0].file_id.clone())
+    }
+
+    /// The owner's file got shorter while it was sent: the asker is told (it stayed
+    /// "downloading" for good, with nothing to press but "cancel").
+    #[test]
+    fn a_file_cut_short_while_sent_is_told() {
+        let p = Pair::new();
+        let (src, id) = shared(&p, 3 * 1024 * 1024);
+        p.e[1].download(&id).unwrap();
+        let cut = AtomicBool::new(false);
+        let told = p.pump(|| matches!(p.e[1].file_state(&id), FileState::Failed { .. }), || {
+            if p.moved.load(Ordering::SeqCst) > 0 && !cut.swap(true, Ordering::SeqCst) {
+                std::fs::OpenOptions::new().write(true).open(&src).unwrap().set_len(1000).unwrap();
+            }
+            p.e[0].tick();
+        });
+        assert!(cut.load(Ordering::SeqCst));
+        assert!(told, "{:?}", p.e[1].file_state(&id));
+        assert_eq!(p.e[1].file_state(&id), FileState::Failed { why: NOT_THERE[1].into() });
+    }
+
+    /// "Download" pressed just as the file's last piece comes: it is not fetched a second time.
+    #[test]
+    fn a_download_that_ends_as_it_is_asked_again_is_not_fetched_twice() {
+        let p = Pair::new();
+        let (_, id) = shared(&p, 100_000);
+        p.e[1].download(&id).unwrap();
+        p.e[1].files.down_start_slow.set(Duration::from_millis(500)).unwrap();
+        let (e, id2) = (p.e[1].clone(), id.clone());
+        let again = std::thread::spawn(move || e.download(&id2).unwrap());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(p.pump(|| done(&p.e[1], &id).is_some(), || {}));
+        assert!(!again.is_finished(), "the second ask was over before the file came");
+        again.join().unwrap();
+        assert!(done(&p.e[1], &id).is_some(), "{:?}", p.e[1].file_state(&id));
+        // (By name: Wine lists the mark `mark_from_internet` leaves as a file of its own.)
+        let second = std::fs::read_dir(p.dir.join("dl2")).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().contains(" (1)"));
+        assert!(!second, "fetched twice");
+    }
+
+    /// A piece that cannot be written ends the request that runs now too, not only the one the
+    /// piece came with: its sender went on to the file's end, every piece dropped here.
+    #[test]
+    fn a_failed_write_stops_the_request_that_runs_now() {
+        let p = Pair::new();
+        let (_, id) = shared(&p, 3 * 1024 * 1024);
+        p.e[1].files.down_write_slow.set(Duration::from_millis(500)).unwrap();
+        p.e[1].download(&id).unwrap();
+        let t = Instant::now();
+        while p.data.lock().unwrap().is_empty() && t.elapsed() < Duration::from_secs(10) {
+            let x = p.text.lock().unwrap().pop_front();
+            match x {
+                Some((from, to, f)) => p.e[to as usize - 1].on_frame(from, &f),
+                None => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        // The part file refuses writes (as a full disk does).
+        {
+            let downs = p.e[1].files.downs.lock().unwrap();
+            let d = &downs[&id];
+            d.io.lock().unwrap().out = Some(std::io::BufWriter::with_capacity(0, std::fs::File::open(&d.part).unwrap()));
+        }
+        let (from, _, b) = p.data.lock().unwrap().pop_front().unwrap();
+        let e = p.e[1].clone();
+        let w = std::thread::spawn(move || e.on_data(from, &b));
+        std::thread::sleep(Duration::from_millis(100));
+        // Asked anew while that piece is being written.
+        p.e[1].request(&id);
+        let xfer = p.e[1].files.downs.lock().unwrap()[&id].xfer;
+        w.join().unwrap();
+        assert!(matches!(p.e[1].file_state(&id), FileState::Failed { .. }));
+        let stop = crate::engine::frame_fstop(xfer);
+        let sent: Vec<String> = p.text.lock().unwrap().iter().filter(|(from, ..)| *from == 2).map(|(.., f)| f.clone()).collect();
+        assert!(sent.contains(&stop), "no {stop} in {sent:?}");
     }
 
     #[test]
