@@ -41,11 +41,13 @@ impl Attaching {
         self.last
     }
 
-    /// The chat `from` turned out to be `to` (`Drafts::goes_on_as`). A message already sent
-    /// goes where it was sent.
+    /// The chat `from` turned out to be `to` (`Drafts::goes_on_as`): what waits goes there.
     pub fn goes_on_as(&mut self, from: &str, to: &str) {
         for (_, c) in self.now.iter_mut().filter(|(_, c)| c == from) {
             *c = to.to_string();
+        }
+        for (s, _) in self.sends.iter_mut().filter(|(s, _)| s.conv == from) {
+            s.conv = to.to_string();
         }
     }
 
@@ -120,9 +122,10 @@ mod tests {
     fn a_chat_that_changes_its_name_keeps_its_files() {
         let mut a = Attaching::default();
         let (one, other) = (a.begin("room:D"), a.begin("room:E"));
+        a.send(send("room:D", "look", &[]));
         a.goes_on_as("room:D", "dm:ann");
         assert!(a.any_for("dm:ann") && !a.any_for("room:D"), "Enter there waits for it");
-        assert_eq!(a.done(one, vec!["a".into()]).conv, "dm:ann");
+        assert_eq!(a.done(one, vec!["a".into()]), Found { conv: "dm:ann".into(), files: vec![], ready: vec![send("dm:ann", "look", &["a"])] });
         assert_eq!(a.done(other, vec!["b".into()]).conv, "room:E");
     }
 }

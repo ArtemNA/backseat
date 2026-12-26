@@ -279,7 +279,8 @@ fn start(s: &Arc<Session>, name: &str, slow: std::time::Duration) -> bool {
                         }
                     }
                     Event::PeerGone { peer } => {
-                        state().lock().unwrap().held.retain(|h| !(h.room == ev_room && h.peer == *peer));
+                        // Of this engine only: the one before it in the room may end late.
+                        state().lock().unwrap().held.retain(|h| !(h.room == ev_room && h.peer == *peer && Weak::ptr_eq(&h.links, &links_for_events)));
                     }
                     Event::InBetween { peer, .. } => l.in_between(*peer),
                     Event::TooOld { peer } => l.too_old(*peer),

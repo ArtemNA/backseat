@@ -96,6 +96,8 @@ pub struct ChatPanel {
     /// The chats of the texts not gone yet, one for each.
     sending: Vec<String>,
     pub error: Option<String>,
+    /// How many rooms were opened, direct connections too (`chat_of_box`).
+    directs: u64,
     /// What is written in the other chats (`box_to_chat`).
     drafts: crate::drafts::Drafts,
     /// Not sent, until its chat is on screen (`give_back_unsent`).
@@ -162,6 +164,16 @@ pub struct ChatPanel {
     _sub: Subscription,
 }
 
+/// The name to keep what is written in chat `conv` under. Every direct connection's chat is called
+/// the same until it is known who is there: with a name of its own, a text for one person is
+/// never given back in the chat with the next. (Nothing can be sent to such a chat.)
+fn chat_of_box(conv: String, nth: u64) -> String {
+    if conv == chat::room_conv("direct") {
+        return format!("{conv}#{nth}");
+    }
+    conv
+}
+
 impl ChatPanel {
     pub fn new(window: &mut Window, cx: &mut Context<Shell>) -> Self {
         let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).submit_on_enter(true));
@@ -171,7 +183,7 @@ impl ChatPanel {
             }
         });
         let open = settings().get("chat.open").and_then(|v| v.as_bool()).unwrap_or(true);
-        ChatPanel { open, room: String::new(), conv: None, input, rows: crate::rows::Rows::new(), code_scroll: Default::default(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), images_gone: vec![], copied: None, sending: vec![], error: None, drafts: Default::default(), unsent: Default::default(), stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), foreign: HashSet::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, history_closed: false, reading: false, read_broke: false, asked_seen: 0, need_full: true, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], attaching: Default::default(), lightbox: None, img_cache: None, looks: Default::default(), looked: None, looking: false, parsed: Default::default(), _sub }
+        ChatPanel { open, room: String::new(), conv: None, input, rows: crate::rows::Rows::new(), code_scroll: Default::default(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), images_gone: vec![], copied: None, sending: vec![], error: None, directs: 0, drafts: Default::default(), unsent: Default::default(), stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), foreign: HashSet::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, history_closed: false, reading: false, read_broke: false, asked_seen: 0, need_full: true, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], attaching: Default::default(), lightbox: None, img_cache: None, looks: Default::default(), looked: None, looking: false, parsed: Default::default(), _sub }
     }
 
     /// The messages with files are measured again: what is known of a file changes its height.
@@ -189,6 +201,12 @@ impl ChatPanel {
 
     pub fn current(&self) -> String {
         self.conv.clone().unwrap_or_else(|| chat::room_conv(&self.room))
+    }
+
+    /// The chat what is written now is for: the one on screen, under a name no other ever has
+    /// (`chat_of_box`).
+    fn to(&self) -> String {
+        chat_of_box(self.current(), self.directs)
     }
 
     /// The room whose chat carries the one on screen: the open room's, or for a private chat
@@ -362,6 +380,7 @@ impl Shell {
         let room_changed = p.room != room;
         if room_changed {
             p.room = room.clone();
+            p.directs += 1;
             if !p.home {
                 p.conv = None;
             }
@@ -373,7 +392,7 @@ impl Shell {
         // A direct connection: its chat is the private one with the other person.
         if self.snap.direct.is_some() && p.conv.is_none() {
             if let Some(dm) = p.peers.first().and_then(|(_, k, _)| chats::chat_dm(k)) {
-                let was = chat::room_conv(&p.room);
+                let was = p.to();
                 p.drafts.goes_on_as(&was, &dm);
                 p.attaching.goes_on_as(&was, &dm);
                 p.unsent.goes_on_as(&was, &dm);
@@ -576,7 +595,7 @@ impl Shell {
     /// The message box holds what was written in the chat on screen: what is in it for another
     /// chat is put aside until that one is back (`drafts`). Called each draw, after `sync_chat`.
     pub fn box_to_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let conv = self.chat.current();
+        let conv = self.chat.to();
         let p = &mut self.chat;
         let Some(new) = p.drafts.turn(&conv, || {
             let i = p.input.read(cx);
@@ -595,13 +614,13 @@ impl Shell {
     /// Sends what is in the box (Enter). A link's preview is fetched first: off the UI thread.
     pub fn send_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The chat changed and is not drawn yet: what is in the box is not for it.
-        if !self.chat.drafts.is_for(&self.chat.current()) {
+        if !self.chat.drafts.is_for(&self.chat.to()) {
             cx.notify();
             return;
         }
         // Files waiting: they go with the text, in one message. Some still looked at: so it goes
         // once they are (`attached`).
-        let conv = self.chat.current();
+        let conv = self.chat.to();
         let more = self.chat.attaching.any_for(&conv);
         if more || !self.chat.pending.is_empty() {
             let files = std::mem::take(&mut self.chat.pending);
@@ -667,7 +686,7 @@ impl Shell {
     /// to the box, unless something new was typed there, and its files. Called each draw.
     pub fn give_back_unsent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let free = self.chat.input.read(cx).value().is_empty();
-        let conv = self.chat.current();
+        let conv = self.chat.to();
         let back = self.chat.unsent.take(&conv, free);
         if back.error.is_some() {
             self.chat.error = back.error;
@@ -690,11 +709,11 @@ impl Shell {
         }
         self.box_to_chat(window, cx);
         let text = self.take_box(window, cx);
-        self.share(self.chat.via(), self.chat.current(), text, paths, cx);
+        self.share(self.chat.via(), self.chat.to(), text, paths, cx);
     }
 
     /// Shares files in chat `conv`, with `text`.
-    fn share(&mut self, room: String, conv: String, text: String, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+    pub(crate) fn share(&mut self, room: String, conv: String, text: String, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
         self.chat.preparing += paths.len();
         self.chat.error = None;
         let n = paths.len();
@@ -775,7 +794,7 @@ impl Shell {
     /// Attaches what `find` gives, looked for off the UI thread, to the chat on screen now; with
     /// nothing found `or_text` goes to its box.
     fn attach(&mut self, find: impl FnOnce() -> Vec<std::path::PathBuf> + Send + 'static, or_text: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.chat.attaching.begin(&self.chat.current());
+        let id = self.chat.attaching.begin(&self.chat.to());
         let task = background::start(cx, "attaching files", move || {
             let files = find();
             let looks = disk::look_at(files.iter().cloned(), &Looks::new());
@@ -1189,7 +1208,7 @@ impl Shell {
     /// Why a message in chat `conv` of room `room` goes to nobody now: nobody is there, or the
     /// connections with those who are there are still being made.
     fn nobody_text(&self, conv: &str, room: &str) -> String {
-        let coming = conv == chat::room_conv(room) && room == self.snap.room && chats::chat_peers(room).is_empty() && {
+        let coming = (conv == chat::room_conv(room) || conv == self.chat.to() && self.chat.conv.is_none()) && room == self.snap.room && chats::chat_peers(room).is_empty() && {
             let held = chats::held_keys();
             self.snap.peers.iter().any(|p| !p.me && p.outdated.is_none() && !p.relay_missed && !held.iter().any(|h| h.room == room && h.peer == p.id))
         };
@@ -1296,7 +1315,7 @@ impl Shell {
                             true
                         }
                     })))
-                    .child(crate::icon_button("chat-send", "icons/send.svg", t("chat.send")).mb_1().when(p.sending.contains(&p.current()), |d| d.opacity(0.5)).on_click(cx.listener(|s, _, w, cx| s.send_chat(w, cx)))),
+                    .child(crate::icon_button("chat-send", "icons/send.svg", t("chat.send")).mb_1().when(p.sending.contains(&p.to()), |d| d.opacity(0.5)).on_click(cx.listener(|s, _, w, cx| s.send_chat(w, cx)))),
             )
     }
     fn message(&self, ix: usize, m: &MsgView, head: bool, last_mine: bool, shell: WeakEntity<Shell>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -2373,4 +2392,18 @@ fn has_files(item: &ClipboardItem) -> bool {
         ClipboardEntry::ExternalPaths(p) => !p.paths().is_empty(),
         e => matches!(e, ClipboardEntry::Image(_)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chat_of_box;
+
+    #[test]
+    fn each_direct_connection_has_a_box_of_its_own() {
+        let direct = || chat::room_conv("direct");
+        assert_ne!(chat_of_box(direct(), 1), chat_of_box(direct(), 2));
+        for same in [chat::room_conv("8TJB5QCWEATF"), "dm:ann".to_string()] {
+            assert_eq!(chat_of_box(same.clone(), 1), same);
+        }
+    }
 }
