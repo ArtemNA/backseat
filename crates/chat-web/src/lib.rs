@@ -530,6 +530,8 @@ fn shown(e: Event) -> Option<Value> {
         Event::KeyChanged { key, name } => json!({ "type": "key-changed", "key": key, "name": name }),
         Event::InBetween { peer, key, name } => json!({ "type": "in-between", "peer": peer, "key": key, "name": name }),
         Event::Busy { peer, since, now } => json!({ "type": "busy", "peer": peer, "since": since, "now": now }),
+        // (Held until now as `uninvited`: the same as one trusted from the start.)
+        Event::Invited { peer, key, name } => json!({ "type": "peer", "peer": peer, "key": key, "name": name, "trusted": true, "uninvited": false }),
         Event::TooOld { peer } => json!({ "type": "too-old", "peer": peer }),
         Event::File { .. } | Event::Upload { .. } | Event::Direct { .. } => return None,
     })

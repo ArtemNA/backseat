@@ -137,10 +137,16 @@ export class RoomChat extends EventTarget {
   signMember(id, to) { return this.#chat.signMember(id, to); }
   signedMember(id, to, name, sig) { return this.#chat.signedMember(id, to, name, sig); }
 
-  /** The user trusts the member on link `peer`, who waits to be let in. */
-  trust(peer) {
+  /** The secret of an invite to this room opened later: kept if there is none yet. */
+  cameWithSecret(secret) {
+    this.#chat.cameWithSecret(secret);
+    this.#later();
+  }
+
+  /** The user trusts the member on link `peer`, who waits to be let in with the key `asked`: a link made anew meanwhile may be someone else's. */
+  trust(peer, asked) {
     const who = this.#waiting.get(peer);
-    if (!who) return;
+    if (who?.key !== asked) return;
     const { key, name } = who, shown = this.#shows?.(peer);
     // Under another name than the room shows: let in for now, the name is not kept for them.
     if (!this.#shows || (shown != null && this.#engine.sameName(shown, name))) this.#chat.trust(name, key);

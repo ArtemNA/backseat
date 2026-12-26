@@ -77,7 +77,9 @@ test('someone new is let in by the room\u2019s secret, else by the user', { skip
   const [ed, flo] = pair(t, { profiles, names: ['ed', 'flo'], room: 'S2', secrets: [secret] });
   await settle();
   assert.deepEqual([met(ed), met(flo)], [[['flo', false, true]], [['ed', true, false]]], 'flo\u2019s room has no secret: she takes who comes, as before');
-  ed.chat.trust(ed.links.peer);
+  ed.chat.trust(ed.links.peer, 'another key');
+  assert.equal(ed.events.filter(([type, d]) => type === 'peer' && d.trusted).length, 0, 'only the one it was said of');
+  ed.chat.trust(ed.links.peer, ed.events.findLast(([type]) => type === 'peer')[1].key);
   await settle();
   assert.equal(flo.chat.inviteSecret(), secret, 'told once let in');
   // The code the two would read to each other.
@@ -140,7 +142,7 @@ test('a member under another name than the room shows waits to be trusted', { sk
   await settle();
   assert.ok(!ann.events.some(e => e[0] === 'message'), 'nothing is taken');
   assert.throws(() => ann.chat.send(ann.chat.room, 'hi'), /nobody/);
-  ann.chat.trust(ann.links.peer);
+  ann.chat.trust(ann.links.peer, ann.events.findLast(([type]) => type === 'peer')[1].key);
   await settle();
   assert.deepEqual(met(), [false, true]);
   assert.equal(ann.events.find(e => e[0] === 'message')[1].message.text, 'hi', 'caught up');

@@ -777,9 +777,11 @@ if(k){
   // Who comes by the code alone has to be let in.
   $("codeline").hidden=true;
 }
-if(web)$("qr").insertAdjacentHTML("afterbegin",qrSvg(decodeURIComponent(web.slice(web.indexOf("#join=")+6))));
+// (None for a link longer than a code holds.)
+var qr=web&&qrSvg(decodeURIComponent(web.slice(web.indexOf("#join=")+6)));
+if(qr)$("qr").insertAdjacentHTML("afterbegin",qr);
 $("qrnote").textContent=l[8];$("getlink").textContent=l[12];$("source").textContent=l[14];
-$("qr").hidden=!web||android||ios;
+$("qr").hidden=!qr||android||ios;
 if(!win){
   $("open").href=web;$("open").hidden=!web||ios;$("open").textContent=android?l[1]:l[9];
   $("manual").textContent=!web?l[2]:ios?l[11]:android?l[10]:l[13];

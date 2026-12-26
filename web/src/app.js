@@ -1376,7 +1376,10 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     if (!read || signal?.aborted) return;
     for (const box of root.querySelectorAll('dialog[open]')) box.close();
     const place = app.places.find(p => p.saved.room === read.room && p.saved.server === read.server);
-    if (place) goRoom(place); else go({ screen: 'add', invite: said });
+    if (place) {
+      if (read.secret) place.chat.cameWithSecret(read.secret);
+      goRoom(place);
+    } else go({ screen: 'add', invite: said });
   };
   /** The camera, until it sees an invite: `take(text)`. */
   const scanInvite = take => {

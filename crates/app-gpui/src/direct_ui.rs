@@ -40,7 +40,7 @@ impl Shell {
         for (i, h) in held.into_iter().enumerate() {
             let (r, p, k) = (h.room.clone(), h.peer, h.key.clone());
             let key = h.key;
-            let (sname, skey, place) = (h.name.clone(), key.clone(), (r.clone(), p));
+            let (sname, skey) = (h.name.clone(), key.clone());
             // Which room (the bar shows them all), and the names as cleaned (round 7).
             let room = self.rooms.iter().find(|x| x.room == h.room).map(|x| x.label()).unwrap_or(h.room);
             let text = match &h.shown {
@@ -58,7 +58,7 @@ impl Shell {
                     .border_b_1()
                     .border_color(rgb(color::line()))
                     .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD).child(text)).child(div().text_xs().text_color(rgb(color::muted())).child(format!("{} · {}", t(if h.uninvited && h.shown.is_none() { "key.uninvited_hint" } else { "key.held_hint" }), key_tag(&key)))))
-                    .child(Button::new(("key-code", i)).cursor_pointer().small().ghost().label(t("security.button")).on_click(cx.listener(move |s, _, _, cx| s.open_security(&skey, &sname, Some(place.clone()), cx))))
+                    .child(Button::new(("key-code", i)).cursor_pointer().small().ghost().label(t("security.button")).on_click(cx.listener(move |s, _, _, cx| s.open_security(&skey, &sname, cx))))
                     .child(Button::new(("key-trust", i)).cursor_pointer().small().label(t("key.trust")).on_click(cx.listener(move |_, _, _, cx| {
                         let (r, k) = (r.clone(), k.clone());
                         cx.background_executor().spawn(async move { core::chats::trust_held(&r, p, &k) }).detach();

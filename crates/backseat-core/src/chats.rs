@@ -271,9 +271,14 @@ fn start(s: &Arc<Session>, name: &str, slow: std::time::Duration) -> bool {
                                 st.held.push(Held { room: ev_room.clone(), peer: *peer, key: key.clone(), name: name.clone(), shown: other, unlisted, trusted: *trusted, uninvited: *uninvited, on, links: Arc::downgrade(&l), session: session.clone() });
                             }
                             drop(st);
+                            // It showed the secret while its name was waited for above.
+                            if *uninvited && admits.upgrade().is_some_and(|e| !e.uninvited(*peer)) {
+                                invited(&ev_room, *peer, key);
+                            }
                             bump();
                         }
                     }
+                    Event::Invited { peer, key, .. } => invited(&ev_room, *peer, key),
                     Event::PeerGone { peer } => {
                         state().lock().unwrap().held.retain(|h| !(h.room == ev_room && h.peer == *peer));
                     }
@@ -586,6 +591,22 @@ fn let_in(h: &Held) {
     }
 }
 
+/// The member held in `room` as one who came without the invite has shown the room's secret since:
+/// let in, unless something else holds it too (the name the room shows).
+fn invited(room: &str, peer: u64, key: &str) {
+    let good = {
+        let mut st = state().lock().unwrap();
+        let Some(i) = st.held.iter().position(|h| h.room == room && h.peer == peer && h.key == key && h.uninvited) else { return };
+        let h = &mut st.held[i];
+        (h.trusted, h.uninvited) = (true, false);
+        (h.shown.is_none()).then(|| st.held.remove(i))
+    };
+    if let Some(h) = good {
+        let_in(&h);
+    }
+    bump();
+}
+
 /// Members whose key is not the one known for their name, or who came without the room's invite.
 /// Their chat, files, voice and stream wait for `trust_held`.
 pub fn held_keys() -> Vec<HeldKey> {
@@ -671,7 +692,8 @@ pub fn verified(key: &str) -> bool {
     state().lock().unwrap().verified.contains(key)
 }
 
-/// Shown at once; kept off the UI's thread.
+/// Shown at once; kept off the UI's thread. Where the person waits to be let in (`held_keys`),
+/// nothing is left to wait for once compared.
 pub fn set_verified(key: &str, on: bool) {
     let mut st = state().lock().unwrap();
     if on {
@@ -679,9 +701,11 @@ pub fn set_verified(key: &str, on: bool) {
     } else {
         st.verified.remove(key);
     }
+    let held: Vec<(String, u64)> = st.held.iter().filter(|h| on && h.key == key).map(|h| (h.room.clone(), h.peer)).collect();
     drop(st);
     let key = key.to_string();
     let _ = crate::in_order(move || {
+        held.iter().for_each(|(room, peer)| trust_held(room, *peer, &key));
         if let Err(e) = store().and_then(|mut s| chat::ChatStore::set_verified(&mut s, &key, on)) {
             eprintln!("chat: cannot keep a compared key: {e}");
         }
@@ -810,7 +834,7 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
         }
         Event::Direct { key, name, what, id, text, .. } => direct_step = Some((key, named.unwrap_or(name), what, id, text)),
         // The links know (`attach`), the UI reads it there.
-        Event::TooOld { .. } => {}
+        Event::TooOld { .. } | Event::Invited { .. } => {}
         Event::InBetween { key, name, .. } => {
             eprintln!("chat: someone is in between on the link with a member ({})", crate::api::loggable(&name));
             st.in_between.insert(key);

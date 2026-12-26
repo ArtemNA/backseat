@@ -193,7 +193,11 @@ export class Backseat extends EventTarget {
   /** Adds a room (or finds it) and joins it; its place. */
   async add({ server, room, title = null, secret = null, name }) {
     const there = this.places.find(p => p.saved.room === room && p.saved.server === server);
-    if (there) return there;
+    if (there) {
+      // Joined by the code before: the link says more.
+      if (secret) there.chat.cameWithSecret(secret);
+      return there;
+    }
     const place = this.#open({ server, room, name, ...title ? { title } : {}, ...secret ? { secret } : {} });
     await this.#keepRooms();
     this.#meet();
@@ -408,8 +412,8 @@ export class Backseat extends EventTarget {
     this.#changed();
   }
 
-  trust(place, { id }) {
-    place.chat.trust(id);
+  trust(place, { id, key }) {
+    place.chat.trust(id, key);
     this.#changed();
   }
 

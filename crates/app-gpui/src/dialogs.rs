@@ -36,8 +36,6 @@ pub struct Security {
     key: String,
     name: String,
     code: String,
-    /// They wait to be let in: the room and their id there (`chats::held_keys`).
-    held: Option<(String, u64)>,
 }
 
 /// What to start here once the person said yes.
@@ -1139,9 +1137,9 @@ impl Shell {
     }
 
     /// The security code with the person whose key is `key`. `held`: they wait to be let in.
-    pub(crate) fn open_security(&mut self, key: &str, name: &str, held: Option<(String, u64)>, cx: &mut Context<Self>) {
+    pub(crate) fn open_security(&mut self, key: &str, name: &str, cx: &mut Context<Self>) {
         let Some(code) = core::chats::security_code(key) else { return };
-        self.dialogs.security = Some(Security { key: key.into(), name: name.into(), code, held });
+        self.dialogs.security = Some(Security { key: key.into(), name: name.into(), code });
         self.dialogs.open = Some(Open::Security);
         cx.notify();
     }
@@ -1188,11 +1186,6 @@ impl Shell {
                         }
                         d.child(Button::new("sec-match").cursor_pointer().primary().label(t("security.match")).on_click(cx.listener(move |this, _, _, cx| {
                             core::chats::set_verified(&key, true);
-                            // Compared with them: nothing to wait for any more.
-                            if let Some((room, peer)) = s.held.clone() {
-                                let key = key.clone();
-                                cx.background_executor().spawn(async move { core::chats::trust_held(&room, peer, &key) }).detach();
-                            }
                             this.close_dialog(cx);
                         })))
                     }),

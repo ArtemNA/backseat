@@ -438,7 +438,7 @@ impl Shell {
                 this.voice_menu = None;
                 cx.notify();
                 let (key, name) = (key.clone(), name.clone());
-                this.in_main_window(window, cx, move |s, _, cx| s.open_security(&key, &name, None, cx));
+                this.in_main_window(window, cx, move |s, _, cx| s.open_security(&key, &name, cx));
             }))
         });
         // A direct connection with them (0.5): as the button in their private chat, which opens

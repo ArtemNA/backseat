@@ -662,15 +662,21 @@ impl Shell {
     fn handle_link(&mut self, link: &str, cx: &mut Context<Self>) {
         let Some(code) = join::parse_code(link) else { return };
         let title = join::parse_title(link);
+        let secret = join::parse_secret(link).map(|s| (code.clone(), s));
         if self.current.as_ref().is_some_and(|c| c.room == code) {
             self.asked = None;
+            // (Joined by the code before: the link says more.)
+            if let Some((room, s)) = secret {
+                cx.background_executor().spawn(async move { core::chats::came_with_secret(&room, &s) }).detach();
+            }
             return;
         }
         if let Some(known) = self.rooms.iter().find(|r| r.room == code).cloned() {
+            self.join.secret = secret;
             self.open_room(known, cx);
             return;
         }
-        self.join.secret = join::parse_secret(link).map(|s| (code.clone(), s));
+        self.join.secret = secret;
         // The link's own server first (the invite page names it), then the settings'.
         let server = core::built_in()
             .map(String::from)
