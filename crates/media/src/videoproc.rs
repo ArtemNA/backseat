@@ -1254,6 +1254,8 @@ struct ChildVideo {
     renderer: crate::present::Renderer,
     src: Option<gst_app::AppSrc>,
     stream: Option<(String, String)>,
+    /// Decoders built so far, for the reporter's `WarmUp`.
+    built: Arc<AtomicU64>,
     out: Arc<Mutex<std::io::BufWriter<std::fs::File>>>,
     /// Frame pts -> host capture time; the newest host-minus-counter offset.
     sent: Arc<Mutex<VecDeque<(u64, u64)>>>,
@@ -1348,6 +1350,30 @@ fn file_do(file: &Arc<Mutex<Option<FilePlay>>>, audio: &Arc<Mutex<(bool, f32)>>,
         _ => {}
     }
 }
+/// The first 3 s of every decoder's picture, left out of the measured delay: a stream that
+/// changed its codec or format mid-way starts anew, as the first one did.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct WarmUp {
+    /// The decoder it counts for (`ChildVideo::built`), and when its first frame was shown.
+    built: u64,
+    first_shown: Option<Instant>,
+}
+
+#[cfg(any(windows, test))]
+impl WarmUp {
+    /// Whether it is over at `now`, with `built` decoders so far and frames `shown` just now.
+    fn over(&mut self, built: u64, shown: bool, now: Instant) -> bool {
+        if built != self.built {
+            *self = Self { built, first_shown: None };
+        }
+        if shown {
+            self.first_shown.get_or_insert(now);
+        }
+        self.first_shown.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(3))
+    }
+}
+
 #[cfg(windows)]
 #[derive(Default)]
 struct Acc {
@@ -1406,6 +1432,7 @@ impl ChildVideo {
             renderer,
             src: None,
             stream: None,
+            built: Arc::default(),
             out,
             sent: Arc::default(),
             offset: Arc::default(),
@@ -1645,6 +1672,7 @@ impl ChildVideo {
         self.pipeline.set_state(gst::State::Playing).map_err(|e| e.to_string())?;
         self.src = Some(src);
         self.stream = Some((caps.into(), decoder.into()));
+        self.built.fetch_add(1, Ordering::SeqCst);
         // A new decoder starts at a keyframe (the stream may change between keyframes).
         self.wait_key = true;
         self.wait_since = None;
@@ -1770,24 +1798,21 @@ impl ChildVideo {
     /// Every 100 ms: what happened, for the app.
     fn reporter(&self) {
         let (out, acc, stats, closed, window, stop) = (self.out.clone(), self.acc.clone(), self.renderer.stats.clone(), self.renderer.closed.clone(), self.renderer.window, self.stop.clone());
-        let (sent, offset) = (self.sent.clone(), self.offset.clone());
+        let (sent, offset, built) = (self.sent.clone(), self.offset.clone(), self.built.clone());
         let (file, file_error) = (self.file.clone(), self.file_error.clone());
         let mut tick = 0u64;
         std::thread::Builder::new()
             .name("video-report".into())
             .spawn(move || {
                 let mut last = (0u64, 0u64, 0u64, 0u64);
-                let mut first_shown: Option<Instant> = None;
+                let mut warm_up = WarmUp::default();
                 while !stop.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(100));
                     let mut a = std::mem::take(&mut *acc.lock().unwrap());
                     let shown = std::mem::take(&mut *stats.shown.lock().unwrap());
                     // Only frames shown, never mixed with the decoder's (a report with none shown has
-                    // none), and not in the first 3 s after the first one (as the decoder's were not).
-                    if first_shown.is_none() && !shown.is_empty() {
-                        first_shown = Some(Instant::now());
-                    }
-                    let warm = first_shown.is_some_and(|t| t.elapsed() >= Duration::from_secs(3));
+                    // none), and not in the first 3 s after a decoder's first one (as the decoder's were not).
+                    let warm = warm_up.over(built.load(Ordering::SeqCst), !shown.is_empty(), Instant::now());
                     let o = offset.load(Ordering::Relaxed);
                     let s = sent.lock().unwrap();
                     a.latencies = shown
@@ -1851,3 +1876,22 @@ impl ChildVideo {
     }
 }
 
+#[cfg(test)]
+mod warm_up_tests {
+    use super::*;
+
+    #[test]
+    fn every_decoder_warms_up_on_its_own() {
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let mut w = WarmUp::default();
+        assert!(!w.over(1, false, at(0)), "nothing shown yet");
+        assert!(!w.over(1, true, at(10)), "the first frame");
+        assert!(!w.over(1, true, at(12)));
+        assert!(w.over(1, true, at(13)));
+        assert!(w.over(1, false, at(14)), "no frame just now: still over");
+        assert!(!w.over(2, true, at(20)), "a new decoder: its first frame");
+        assert!(!w.over(2, true, at(22)));
+        assert!(w.over(2, true, at(23)));
+    }
+}
