@@ -368,8 +368,8 @@ Cloudflare Realtime gives 1000 GB a month for free, then takes $0.05 per GB
    the statistics: *Account API tokens → Create Token → Custom token*, permission *Account →
    Account Analytics → Read* ([more](https://developers.cloudflare.com/analytics/graphql-api/getting-started/authentication/api-token-auth/)). Copy your
    [account ID](https://developers.cloudflare.com/fundamentals/account/find-account-and-zone-ids/) too.
-4. Set the variables and start the server again. For one room (its code is the end of its invite
-   link):
+4. Set the variables and start the server again. For one room (its code is the `XXXX-XXXX-XXXX`
+   after `/j/` in its invite link; what follows the `#` is the room's secret and stays off the server):
 
    ```
    STREAMER_TURN=cloudflare

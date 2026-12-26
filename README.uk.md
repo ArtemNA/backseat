@@ -373,7 +373,8 @@ Cloudflare Realtime дає 1000 ГБ на місяць безкоштовно, �
    читає статистику: *Account API tokens → Create Token → Custom token*, право *Account → Account
    Analytics → Read* ([докладніше](https://developers.cloudflare.com/analytics/graphql-api/getting-started/authentication/api-token-auth/)).
    Скопіюй і [ID акаунта](https://developers.cloudflare.com/fundamentals/account/find-account-and-zone-ids/).
-4. Задай змінні й перезапусти сервер. Для однієї кімнати (її код це кінець посилання-запрошення):
+4. Задай змінні й перезапусти сервер. Для однієї кімнати (її код це `XXXX-XXXX-XXXX` після `/j/`
+   у посиланні-запрошенні; те, що після `#`, це секрет кімнати, на сервері йому не місце):
 
    ```
    STREAMER_TURN=cloudflare
