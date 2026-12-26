@@ -1,6 +1,7 @@
 //! The app's windows: the main one, and what is asked of any of them.
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::Mutex;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -86,16 +87,28 @@ pub fn dragged() -> bool {
 
 /// Notes for `dragged` what the user does with the window: dragging it by its title or edge,
 /// also to the edge of a screen, and its maximize button. Windows' own moves send neither message.
+/// Not a click on the title, which moves nothing, nor bringing it back from the taskbar: with its
+/// monitor gone meanwhile, where it comes back is Windows' choice.
 pub fn watch_drags(h: isize) {
-    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    static FROM: Mutex<RECT> = Mutex::new(RECT { left: 0, top: 0, right: 0, bottom: 0 });
+    fn at(h: HWND) -> RECT {
+        let mut r = RECT::default();
+        let _ = unsafe { GetWindowRect(h, &mut r) };
+        r
+    }
     unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
-        let out = unsafe { DefSubclassProc(h, msg, wp, lp) };
         // The low four bits of a system command are Windows' own.
-        if msg == WM_EXITSIZEMOVE || (msg == WM_SYSCOMMAND && matches!(wp.0 as u32 & 0xfff0, SC_MAXIMIZE | SC_RESTORE)) {
+        let button = msg == WM_SYSCOMMAND && matches!(wp.0 as u32 & 0xfff0, SC_MAXIMIZE | SC_RESTORE) && !unsafe { IsIconic(h) }.as_bool();
+        if msg == WM_ENTERSIZEMOVE {
+            *FROM.lock().unwrap() = at(h);
+        }
+        let moved = msg == WM_EXITSIZEMOVE && *FROM.lock().unwrap() != at(h);
+        if button || moved {
             DRAGGED.store(true, Ordering::SeqCst);
         }
-        out
+        unsafe { DefSubclassProc(h, msg, wp, lp) }
     }
     unsafe {
         let _ = SetWindowSubclass(hwnd(h), Some(proc), 0x5157, 0);
