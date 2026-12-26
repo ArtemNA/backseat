@@ -329,7 +329,7 @@ test('a folded message is not new, and its author has their own name once truste
 test('comparing the code lets in one who is not shown too', () => {
   const app = new Backseat({ engine: null, profile: { public: 'me' }, saved: [], push: null, without: [], names: {} }), letIn = [];
   const known = new Map([[7, { key: 'bob', name: 'Bob', trusted: false }], [8, { key: 'cid', name: 'Cid', trusted: false }]]);
-  app.places.push({ conv: 'room:R', known, ours: new Set(), between: new Map(), old: new Map(), room: { id: 1, peers: new Map([[7, { id: 7, name: 'Bob', hidden: true }], [8, { id: 8, name: 'Cid' }]]) }, chat: { setVerified() {}, trust: (...who) => letIn.push(who) } });
+  app.places.push({ conv: 'room:R', known, ours: new Set(), between: new Map(), old: new Map(), links: { missed: [], limits: () => null }, voice: { members: new Map() }, streams: () => true, away: () => null, room: { id: 1, reaches: () => true, peers: new Map([[7, { id: 7, name: 'Bob', hidden: true }], [8, { id: 8, name: 'Cid' }]]) }, chat: { setVerified() {}, trust: (...who) => letIn.push(who) } });
   app.setVerified('bob', true);
   assert.deepEqual(letIn, [[7, 'bob']]);
 });
