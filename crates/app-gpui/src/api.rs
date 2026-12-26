@@ -308,7 +308,7 @@ fn handle(core: &Arc<Core>, r: &Request) -> Reply {
                 }
                 core::set_peer_volume(&c, id, v / 100.0);
                 // Kept as the voice menu keeps it: it comes back next time.
-                crate::heard::save_volume(core::devices::person(&snap.room, id).as_deref(), &p.name, v as f32);
+                crate::heard::save_volume(core::devices::heard_as(&snap.room, id).as_deref(), &p.name, v as f32);
                 // Their volume menu, if open, shows the old value: closed (it opens again right).
                 if s.voice_menu.as_ref().is_some_and(|m| m.id == id) {
                     s.voice_menu = None;

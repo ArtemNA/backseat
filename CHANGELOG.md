@@ -34,6 +34,10 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **Set how loud someone is before they join voice.** The volume and the mute are on a person's card (right click on them) again also while they are not in voice, as in 0.5.4. They hold once you are in voice together.
 
+**Messages of a chat go in the order you sent them.** A text sent after a file in the same chat waits until the file is ready to go; other chats do not wait.
+
+**The window's place, once more.** The window also opens maximized on the monitor it was dragged to, and a window moved right after the start is remembered.
+
 **Link previews can be turned off.** *Settings → General → Previews of the links I send.* A preview is made on your PC, which asks the link's site for its title and picture as you send. On, as before, unless you turn it off.
 
 ## 0.6.0-beta.4

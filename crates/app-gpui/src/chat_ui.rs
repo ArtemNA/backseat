@@ -390,6 +390,8 @@ impl Shell {
         if room_changed {
             p.room = room.clone();
             p.directs += 1;
+            // Those of the room left: a direct connection would open the chat of the first of them.
+            p.peers.clear();
             if !p.home {
                 p.conv = None;
             }

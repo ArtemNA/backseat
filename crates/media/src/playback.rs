@@ -874,8 +874,6 @@ mod level_tests {
         e.2 += 1000;
     }
 
-    /// The minute's line: nothing when no input was heard; the mark only when the output is
-    /// 10 dB quieter than its loudest input; the counts start over after each line.
     /// The delay shown counts what the sink really waits: its latency and its margin.
     #[test]
     fn the_shown_delay_counts_the_margin() {
@@ -899,6 +897,8 @@ mod level_tests {
         assert_eq!(device_buffer(&sink), gst::ClockTime::ZERO, "no device");
     }
 
+    /// The minute's line: nothing when no input was heard; the mark only when the output is
+    /// 10 dB quieter than its loudest input; the counts start over after each line.
     #[test]
     fn the_level_line_marks_a_mixer_that_drops_sound() {
         let mut l = Levels::default();

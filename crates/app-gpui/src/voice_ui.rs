@@ -152,7 +152,7 @@ pub fn apply_settings(c: &std::sync::Arc<core::App>) {
 pub(crate) fn muted_here(core: &core::App, room: &str, joined: bool, id: u64, name: &str) -> bool {
     // In voice too what is saved counts: while the voice is being made, its mutes are not
     // set yet (a click there saves, and the voice follows what is saved).
-    (joined && core::peer_muted(core, id)) || heard::of(core::devices::person(room, id).as_deref(), name).muted
+    (joined && core::peer_muted(core, id)) || heard::of(core::devices::heard_as(room, id).as_deref(), name).muted
 }
 
 /// The volume (percent) a person's card opens with: in voice with them `now` (0..2), as the voice
@@ -206,9 +206,9 @@ impl Shell {
         self.volumes_for = members;
     }
 
-    /// The chat key of member `id` of the open room, where known.
+    /// The chat key member `id` of the open room is heard by, where known.
     fn person_key(&self, id: u64) -> Option<String> {
-        core::devices::person(&self.snap.room, id)
+        core::devices::heard_as(&self.snap.room, id)
     }
 
     /// Whether member `id` is in voice with us in the open room. (Our voice may be in another

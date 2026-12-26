@@ -8,8 +8,8 @@
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// What an action changes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -64,9 +64,13 @@ struct Queues {
     ids: u64,
     /// The actions still waiting. A group is here as long as its thread runs.
     waiting: HashMap<Group, VecDeque<Action>>,
+    /// The groups whose action running now is a brief one.
+    brief: Vec<Group>,
 }
 
 static QUEUES: Mutex<Option<Queues>> = Mutex::new(None);
+/// A brief action ended.
+static BRIEF_ENDED: Condvar = Condvar::new();
 
 thread_local! {
     static INSIDE: Cell<bool> = const { Cell::new(false) };
@@ -89,8 +93,9 @@ pub fn add_brief<R: Send + 'static>(group: Group, f: impl FnOnce() -> R + Send +
     put(group, Kind::Brief, f).1
 }
 
-/// The app ends: runs the waiting brief actions of every queue now, each queue's in its order.
-/// Waits for them at most `limit`.
+/// The app ends: runs the waiting brief actions of every queue now, each queue's in its order,
+/// after the brief ones already running (for half of `limit` at most: a text whose preview is
+/// slow must not cost the ones behind it). Waits for them at most `limit`.
 pub fn run_brief(limit: Duration) {
     // (A test's own queues are its own to end.)
     #[cfg(test)]
@@ -104,6 +109,7 @@ fn run_brief_of(limit: Duration, of: impl Fn(&Group) -> bool) {
     // Asked twice (the window closed as an update ends the app): the second waits for the first.
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let until = Instant::now() + limit;
     let mut brief = vec![];
     queues(|q| {
         for w in q.waiting.iter_mut().filter(|(g, _)| of(g)).map(|(_, w)| w) {
@@ -113,6 +119,11 @@ fn run_brief_of(limit: Duration, of: impl Fn(&Group) -> bool) {
             *w = stay;
         }
     });
+    let all = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+    let running = |q: &mut Option<Queues>| q.as_ref().is_some_and(|q| q.brief.iter().any(&of));
+    // Nothing behind them: all of the time is theirs.
+    let theirs = if brief.is_empty() { limit } else { limit / 2 };
+    drop(BRIEF_ENDED.wait_timeout_while(all, theirs, running));
     if brief.is_empty() {
         return;
     }
@@ -125,7 +136,7 @@ fn run_brief_of(limit: Duration, of: impl Fn(&Group) -> bool) {
         drop(tx);
     });
     match started {
-        Ok(_) if done.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) => eprintln!("queue: they did not end in {} ms", limit.as_millis()),
+        Ok(_) if done.recv_timeout(until.saturating_duration_since(Instant::now())) == Err(RecvTimeoutError::Timeout) => eprintln!("queue: they did not end in {} ms", limit.as_millis()),
         Ok(_) => {}
         Err(e) => eprintln!("queue: no thread for them: {e}"),
     }
@@ -216,13 +227,20 @@ fn run(group: &Group) {
     loop {
         let next = queues(|q| {
             let next = q.waiting.get_mut(group).and_then(|w| w.pop_front());
-            if next.is_none() {
-                q.waiting.remove(group);
+            match &next {
+                None => drop(q.waiting.remove(group)),
+                Some(a) if a.kind == Kind::Brief => q.brief.push(group.clone()),
+                Some(_) => {}
             }
             next
         });
         let Some(a) = next else { break };
+        let brief = a.kind == Kind::Brief;
         perform(a);
+        if brief {
+            queues(|q| q.brief.retain(|g| g != group));
+            BRIEF_ENDED.notify_all();
+        }
     }
     INSIDE.set(was);
 }
@@ -323,6 +341,41 @@ mod tests {
         settle(Test("brief"), LONG).unwrap();
         assert_eq!(noted(&log), ["two", "three", "long"]);
         assert_eq!(add_brief(Test("brief"), || ending()).recv_timeout(LONG), Ok(false));
+    }
+
+    /// The app ends while a brief one runs: it is waited for, and the next goes after it.
+    #[test]
+    fn a_brief_one_that_runs_is_let_end() {
+        let log = Log::default();
+        let (began, begun) = channel();
+        let slow = |text: &'static str| {
+            let (log, began) = (log.clone(), began.clone());
+            move || {
+                began.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                log.lock().unwrap().push(text.into());
+            }
+        };
+        add_brief(Test("running"), slow("one"));
+        add_brief(Test("running"), note(&log, "two"));
+        begun.recv_timeout(LONG).unwrap();
+        run_brief_of(LONG, |g| *g == Test("running"));
+        assert_eq!(noted(&log), ["one", "two"]);
+        add_brief(Test("running"), slow("alone"));
+        begun.recv_timeout(LONG).unwrap();
+        run_brief_of(LONG, |g| *g == Test("running"));
+        assert_eq!(noted(&log), ["one", "two", "alone"]);
+        // One that does not end takes no more than half of the time from those behind it.
+        let (go, held) = channel::<()>();
+        add_brief(Test("running"), move || {
+            began.send(()).unwrap();
+            let _ = held.recv();
+        });
+        add_brief(Test("running"), note(&log, "behind"));
+        begun.recv_timeout(LONG).unwrap();
+        run_brief_of(Duration::from_millis(600), |g| *g == Test("running"));
+        assert_eq!(noted(&log).last().unwrap(), "behind");
+        drop(go);
     }
 
     #[test]
