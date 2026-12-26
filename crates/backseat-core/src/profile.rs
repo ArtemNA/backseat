@@ -68,6 +68,12 @@ fn chat_dir() -> Result<PathBuf, String> {
 pub(crate) fn for_phone(history: bool) -> Result<Vec<u8>, String> {
     let (mut f, _) = pack(history)?;
     f.rooms = crate::state_load().remove("rooms");
+    // Each with its secret: the phone knows the others there by it, also with no history taken.
+    for r in f.rooms.iter_mut().filter_map(|r| r.as_array_mut()).flatten() {
+        if let Some(s) = r["room"].as_str().and_then(crate::chats::room_secret) {
+            r["secret"] = s.into();
+        }
+    }
     serde_json::to_vec(&f).map_err(|e| e.to_string())
 }
 

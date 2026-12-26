@@ -26,6 +26,16 @@ pub enum Open {
     Rename,
     /// Whether to go on here, when it ends voice or watching on another device of ours.
     TakeOver,
+    /// The security code with someone, to compare.
+    Security,
+}
+
+/// Whose security code is shown.
+#[derive(Clone)]
+pub struct Security {
+    key: String,
+    name: String,
+    code: String,
 }
 
 /// What to start here once the person said yes.
@@ -174,6 +184,7 @@ pub struct Dialogs {
     pub settings: Option<SettingsState>,
     /// The room whose name in it is being changed, and the field.
     pub rename: Option<(crate::Room, Entity<InputState>)>,
+    pub security: Option<Security>,
     pub take_over: Option<(Start, core::devices::Elsewhere)>,
     /// The upload limit field's subscription when the go-live dialog was made in its own
     /// window (`rebuild_dialog_in`).
@@ -1121,6 +1132,63 @@ impl Shell {
                         s.dialogs.open = None;
                         s.rename_room(&r, &v, cx);
                     }))),
+            )
+            .into_any_element()
+    }
+
+    /// The security code with the person whose key is `key`. `held`: they wait to be let in.
+    pub(crate) fn open_security(&mut self, key: &str, name: &str, cx: &mut Context<Self>) {
+        let Some(code) = core::chats::security_code(key) else { return };
+        self.dialogs.security = Some(Security { key: key.into(), name: name.into(), code });
+        self.dialogs.open = Some(Open::Security);
+        cx.notify();
+    }
+
+    fn render_security(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(s) = self.dialogs.security.clone() else { return div().into_any_element() };
+        let compared = core::chats::verified(&s.key);
+        let groups: Vec<SharedString> = s.code.as_bytes().chunks(5).map(|g| String::from_utf8_lossy(g).into_owned().into()).collect();
+        let digits = div()
+            .p_4()
+            .rounded(px(8.))
+            .bg(rgb(color::side()))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(groups.chunks(4).map(|line| div().flex().justify_between().children(line.iter().map(|g| div().w(px(72.)).text_center().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(g.clone())))));
+        div()
+            .w(px(420.))
+            .p_6()
+            .bg(rgb(color::main()))
+            .rounded(px(12.))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(tf("security.title", &[("name", &s.name)])))
+            .child(digits)
+            .child(div().text_size(px(13.)).text_color(rgb(color::muted())).child(t("security.about")))
+            .when(compared, |d| {
+                d.child(div().flex().items_center().gap_2().text_color(rgb(color::green())).child(Icon::default().path("icons/shield-check.svg").small()).child(t("security.compared")))
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(Button::new("sec-close").cursor_pointer().label(t(if compared { "security.close" } else { "security.later" })).on_click(cx.listener(|s, _, _, cx| s.close_dialog(cx))))
+                    .map(|d| {
+                        let key = s.key.clone();
+                        if compared {
+                            return d.child(Button::new("sec-unmark").cursor_pointer().ghost().label(t("security.unmark")).on_click(cx.listener(move |_, _, _, cx| {
+                                core::chats::set_verified(&key, false);
+                                cx.notify();
+                            })));
+                        }
+                        d.child(Button::new("sec-match").cursor_pointer().primary().label(t("security.match")).on_click(cx.listener(move |this, _, _, cx| {
+                            core::chats::set_verified(&key, true);
+                            this.close_dialog(cx);
+                        })))
+                    }),
             )
             .into_any_element()
     }
@@ -2184,6 +2252,7 @@ impl Shell {
             Open::Rename => self.render_rename(cx),
             Open::TakeOver => self.render_take_over(cx),
             Open::Settings => self.render_settings(cx),
+            Open::Security => self.render_security(cx),
         };
         Some(
             div()

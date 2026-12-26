@@ -12,7 +12,7 @@ import { Camera, Card } from './camera.js';
 import { Screen } from './screen.js';
 import { parseQuality } from './stream.js';
 import { isIos } from './install.js';
-import { inviteLink, newCode, readInvite, takeInvite } from './invite.js';
+import { inviteLink, isCode, newCode, newSecret, readInvite, takeInvite } from './invite.js';
 import { BUILD, VERSION } from './build.js';
 import * as kept from './kept.js';
 import { writeProfile } from './profile.js';
@@ -931,8 +931,26 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   const warnings = place => app.members(place).filter(m => m.trusted === false || m.between || m.old);
   const warned = (m, place) => [
     m.between && h('p', { class: 'warn' }, text.between), m.old && h('p', { class: 'warn' }, text.tooOld),
-    m.trusted === false && h('div', { class: 'warn' }, h('p', {}, text.newKey), h('button', { type: 'button', class: 'plain', onclick: () => app.trust(place, m) }, text.trust)),
+    m.trusted === false && h('div', { class: 'warn' }, h('p', {}, whyNot(m)), m.uninvited && h('p', { class: 'sub' }, text.uninvitedHint), h('button', { type: 'button', class: 'plain', onclick: () => openSecurity(m) }, icon('shield', 16), text.security), h('button', { type: 'button', class: 'plain', onclick: () => app.trust(place, m) }, text.trust)),
   ];
+  /** Why one with `trusted` false waits. */
+  const whyNot = m => m.uninvited ? text.uninvited : text.newKey;
+  /** The security code with a member, to be read to each other. */
+  const openSecurity = m => {
+    const code = app.securityCode(m.key), done = app.verified(m.key);
+    if (!code) return;
+    // From the person's card.
+    root.querySelector('dialog.pop[open]')?.close();
+    const box = h('dialog', { class: 'ask security', 'aria-label': text.security, onclose: () => box.remove() }, h('h2', {}, text.securityWith(m.name)),
+      h('div', { class: 'digits' }, code.match(/.{5}/g).map(five => h('span', {}, five))), h('p', { class: 'sub' }, text.securityHow), done && h('p', { class: 'done' }, icon('shielded', 18), text.compared),
+      h('div', { class: 'choices' }, h('button', { type: 'button', class: 'plain', onclick: () => box.close() }, done ? text.close : text.notNow),
+        h('button', { type: 'button', class: done ? 'plain' : 'main', onclick: () => {
+          box.close();
+          app.setVerified(m.key, !done);
+        } }, done ? text.uncompare : text.matches)));
+    root.append(box);
+    box.showModal();
+  };
 
   // ---- The stream: one element over the screens, wherever it shows. A video moved in the page stops.
 
@@ -1128,7 +1146,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     const timed = m => m.time && h('span', { class: 'time' }, m.time);
     const strip = part('div', { class: 'strip' }, () => ({ live: app.members(place).filter(m => m.streaming && m.id !== watched()?.streamer).map(m => ({ ...m, time: lasting(place.times.live(m.id)) })), voice: [...place.voice.members.keys()].map(id => ({ name: place.room.peers.get(id)?.name ?? '', key: place.known.get(id)?.key })), here: app.speaking === place, elsewhere: app.speaking !== null, state: place.state, why: place.why, warnings: warnings(place).length, missed: app.members(place).filter(m => m.missed).map(m => m.name) }), ({ live, voice, here, elsewhere, state, why, warnings: n, missed }) => [
       state !== 'in' && h('p', { class: 'quiet' }, { joining: text.joining, lost: text.lost, refused: text.refused }[state], state === 'refused' && why ? `: ${why}` : ''),
-      n > 0 && h('button', { type: 'button', class: 'warn', onclick: () => go({ screen: 'people', place }) }, icon('people'), warnings(place)[0].trusted === false ? text.newKey : warnings(place)[0].between ? text.between : text.tooOld),
+      n > 0 && h('button', { type: 'button', class: 'warn', onclick: () => go({ screen: 'people', place }) }, icon('people'), warnings(place)[0].trusted === false ? whyNot(warnings(place)[0]) : warnings(place)[0].between ? text.between : text.tooOld),
       missed.length > 0 && h('p', { class: 'quiet' }, icon('server', 20), h('span', {}, h('strong', {}, text.noWay(missed.join(', '))), ` ${text.noWayHint}`)),
       ...live.map(m => !m.trusted ? h('div', { class: 'stream' }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name), linking(m) ? h('span', { class: 'sub' }, text.linking) : timed(m)), linking(m) && h('span', { class: 'spin' }))
         : !m.streams ? h('div', { class: 'stream' }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name), timed(m)), h('button', { type: 'button', class: 'plain', 'aria-label': text.noStream, onclick: () => toast(text.noStream) }, icon('server', 20))) : h('button', { type: 'button', class: 'stream', onclick: () => watch(place, m.id) }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name), timed(m)), h('span', { class: 'main' }, text.watch))),
@@ -1320,6 +1338,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     const people = part('div', { class: 'scroll' }, () => (({ ours, others }) => ({ ours, members: persons(others) }))(byOwner(app.members(place), app.myName)), ({ ours, members }) => [
       h('div', { class: 'member' }, h('div', { class: 'line' }, face(app.myName, app.me, 44), h('div', { class: 'titles' }, h('strong', {}, app.myName), h('div', { class: 'sub' }, text.thisIsYou, ours.some(m => m.streaming) ? ` · ${text.liveElsewhere}` : ours.some(m => m.speaking) && ` · ${text.voiceElsewhere}`)))),
       ...members.map(m => h('div', { class: 'member' }, h('div', { class: 'line' }, h('span', { class: `who${m.away !== null ? ' away' : ''}` }, face(m.name, m.key, 44)), h('div', { class: 'titles' }, h('strong', {}, m.name), h('div', { class: 'sub' }, m.streaming ? text.live(m.name) : m.speaking ? text.speaking : m.away !== null ? text.away(m.away) : m.trusted !== null || m.old ? text.online : text.connecting, (m.streaming || m.speaking) && m.trusted === null && !m.old && !m.between && !m.missed && ` · ${text.connecting}`, m.relayed && overServer())),
+        m.key && m.trusted && m.key !== app.me && iconButton(m.compared ? 'shielded' : 'shield', text.security, () => openSecurity(m)),
         m.key && m.trusted && m.key !== app.me && iconButton('chat', text.write(m.name), () => goPrivate(app.privateWith(m.key)))), warned(m, place))),
       members.some(m => m.relayed) && h('p', { class: 'quiet' }, text.relayed),
       !members.length && h('p', { class: 'quiet' }, text.nobody),
@@ -1333,7 +1352,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   };
 
   const invite = async place => {
-    const url = inviteLink(place.saved);
+    const url = inviteLink({ ...place.saved, secret: isCode(place.saved.room) ? place.chat.inviteSecret() : null });
     if (computer || !navigator.share) return copy(url);
     await navigator.share({ title: place.label, url }).catch(error => { if (error.name !== 'AbortError') copy(url); });
   };
@@ -1355,7 +1374,10 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     if (!read || signal?.aborted) return;
     for (const box of root.querySelectorAll('dialog[open]')) box.close();
     const place = app.places.find(p => p.saved.room === read.room && p.saved.server === read.server);
-    if (place) goRoom(place); else go({ screen: 'add', invite: said });
+    if (place) {
+      if (read.secret) place.chat.cameWithSecret(read.secret);
+      goRoom(place);
+    } else go({ screen: 'add', invite: said });
   };
   /** The camera, until it sees an invite: `take(text)`. */
   const scanInvite = take => {
@@ -1396,7 +1418,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       enter({ ...read, server: read.server ?? known });
     } }, labelled(text.name, name), h('button', { type: 'button', class: 'plain', onclick: () => scanInvite(scanned) }, icon('qr'), text.scan), labelled(text.code, code), to, h('button', { class: 'main' }, text.join));
     const node = h('section', { class: 'room' }, top(text.add), h('div', { class: 'scroll' }, form,
-      known && h('form', { onsubmit: e => { e.preventDefault(); enter({ server: known, room: newCode(), title: title.value.trim() || null }); } }, h('h2', {}, text.make), labelled(text.roomName, title), h('button', { class: 'plain' }, text.make))));
+      known && h('form', { onsubmit: e => { e.preventDefault(); enter({ server: known, room: newCode(), secret: newSecret(), title: title.value.trim() || null }); } }, h('h2', {}, text.make), labelled(text.roomName, title), h('button', { class: 'plain' }, text.make))));
     node.update = () => {};
     return node;
   };
@@ -1532,8 +1554,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   if (computer) {
     pc = desktop(root, app, {
       text, settings, clock, day, placed, nameMax: NAME_MAX, titleMax: TITLE_MAX, about, at: () => at, holding: () => holding, flowing: () => flowing, update: () => update(),
-      goRoom, goPrivate, goHome: () => go({ screen: 'home' }), goAdd: () => go({ screen: 'add' }), back, enter: enterRoom, make: (server, title, name) => enterRoom({ server, room: newCode(), title }, name),
-      invitedTo, invite, copy, toast, warnings, warned, linking, overServer, remove: place => ask(text.removeSure(place.label), () => removeRoom(place)),
+      goRoom, goPrivate, goHome: () => go({ screen: 'home' }), goAdd: () => go({ screen: 'add' }), back, enter: enterRoom, make: (server, title, name) => enterRoom({ server, room: newCode(), secret: newSecret(), title }, name),
+      invitedTo, invite, copy, toast, warnings, warned, whyNot, openSecurity, linking, overServer, remove: place => ask(text.removeSure(place.label), () => removeRoom(place)),
       chat, attachments, undo, lastLine, saidIn, lasting, watch, joinVoice, leave, openVoice, talkButton,
       openQuality, setFull, streamHeard: () => streamSound && settings.streamLoud > 0,
       muteStream: () => { if (!settings.streamLoud) { settings.streamLoud = 100; streamSound = true; setSettings({}); } else streamSound = !streamSound; playStream(); update(); },

@@ -37,7 +37,7 @@ class Place {
   /** 'joining', 'in', 'lost' (tried again) or 'refused' (`why`: the server's words). */
   state = 'joining';
   why = null;
-  /** Members whose key is proven: id to {key, name, trusted}. */
+  /** Members whose key is proven: id to {key, name, trusted, uninvited}. */
   known = new Map();
   /**
    * The members who are us, until they leave: other devices that had proven it, and this one before
@@ -60,7 +60,7 @@ class Place {
       // Who hears our microphone in voice, from this device or another of ours, does not get it twice.
       hears: id => !(this.voice.members.has(id) && (this.voice.on || [...this.ours].some(o => this.voice.members.has(o)))),
     });
-    this.chat = new RoomChat(engine, { profile, name: saved.name, room: saved.room, links: this.links, title: saved.title ?? saved.room, push, sender: sender(saved.server, this.room), shows: id => this.room.peers.get(id)?.name ?? null });
+    this.chat = new RoomChat(engine, { profile, name: saved.name, room: saved.room, links: this.links, title: saved.title ?? saved.room, push, sender: sender(saved.server, this.room), shows: id => this.room.peers.get(id)?.name ?? null, secret: saved.secret });
     this.room.addEventListener('peer', () => this.chat.relist());
     this.signed = new Signed(this.room, this.chat);
   }
@@ -129,7 +129,7 @@ export const persons = members => {
 
 /** Events: `change` (anything shown), `message` {message, live}, `moved` (voice or watching went on on another device), `no-stream` (none comes over the relay), `asked` (`Watch`), `relay-level` (`Links`), `not-kept`. */
 export class Backseat extends EventTarget {
-  #engine; #profile; #push; #without; #names; #others = new Map(); #meetings = new Map(); #devices; #ids; #busy = null; #away = null; #here = !globalThis.document?.hidden; #sound = true; #mic = true; #hold = false; #talks = false; #track = null; #heard = true; #picked;
+  #engine; #profile; #push; #without; #names; #others = new Map(); #meetings = new Map(); #devices; #ids; #busy = null; #away = null; #here = !globalThis.document?.hidden; #sound = true; #mic = true; #hold = false; #talks = false; #track = null; #heard = true; #picked; #compared = null;
 
   places = [];
   /** The room we are in voice in, and the stream we watch: {place, watch}; null: none. */
@@ -191,10 +191,14 @@ export class Backseat extends EventTarget {
   // ---- Rooms
 
   /** Adds a room (or finds it) and joins it; its place. */
-  async add({ server, room, title = null, name }) {
+  async add({ server, room, title = null, secret = null, name }) {
     const there = this.places.find(p => p.saved.room === room && p.saved.server === server);
-    if (there) return there;
-    const place = this.#open({ server, room, name, ...title ? { title } : {} });
+    if (there) {
+      // Joined by the code before: the link says more.
+      if (secret) there.chat.cameWithSecret(secret);
+      return there;
+    }
+    const place = this.#open({ server, room, name, ...title ? { title } : {}, ...secret ? { secret } : {} });
     await this.#keepRooms();
     this.#meet();
     return place;
@@ -257,8 +261,8 @@ export class Backseat extends EventTarget {
     for (const one of [place.idle, place.times]) one.addEventListener('change', () => this.#changed());
     place.signed.addEventListener('change', () => this.#changed());
     chat.addEventListener('peer', e => {
-      const { peer, key, name, trusted } = e.detail;
-      place.known.set(peer, { key, name, trusted });
+      const { peer, key, name, trusted, uninvited = false } = e.detail;
+      place.known.set(peer, { key, name, trusted, uninvited });
       if (key === this.me) place.ours.add(peer); else place.ours.delete(peer);
       if (trusted) links.prove(peer);
       voice.relet();
@@ -361,7 +365,7 @@ export class Backseat extends EventTarget {
     const { links } = place, missed = new Set(links.missed);
     return [...place.room.peers.values()].map(p => {
       const known = place.known.get(p.id), key = place.keyOf(p.id);
-      return { id: p.id, key, mine: key === this.me || (!key && place.ours.has(p.id)), name: p.name, trusted: known?.trusted ?? null, streaming: p.streaming, speaking: place.voice.members.has(p.id), between: place.between.has(p.id), old: place.old.has(p.id), relayed: links.limits(p.id) !== null, streams: place.streams(p.id), missed: missed.has(p.id), away: place.away(p.id) };
+      return { id: p.id, key, mine: key === this.me || (!key && place.ours.has(p.id)), name: p.name, trusted: known?.trusted ?? null, uninvited: known?.uninvited ?? false, compared: key ? this.verified(key) : false, streaming: p.streaming, speaking: place.voice.members.has(p.id), between: place.between.has(p.id), old: place.old.has(p.id), relayed: links.limits(p.id) !== null, streams: place.streams(p.id), missed: missed.has(p.id), away: place.away(p.id) };
     }).filter(m => !m.mine || m.streaming || m.speaking);
   }
 
@@ -396,8 +400,22 @@ export class Backseat extends EventTarget {
   /** The place where the person with `key` is now; null: nowhere. */
   where(key) { return this.places.find(p => [...p.known.values()].some(k => k.key === key && k.trusted)) ?? null; }
 
-  trust(place, { id }) {
-    place.chat.trust(id);
+  /** Our security code with the person whose key is `key`, and whether it was compared with them. */
+  securityCode(key) { return this.#engine.securityCode(this.me, key) ?? null; }
+  verified(key) {
+    if (!this.#compared && this.places[0]) this.#compared = new Set(this.places[0].chat.verified());
+    return this.#compared?.has(key) ?? false;
+  }
+  setVerified(key, on) {
+    this.places[0]?.chat.setVerified(key, on);
+    this.#compared = null;
+    // Compared with them: nothing to wait for any more, in any room.
+    if (on) for (const place of this.places) for (const m of this.members(place)) if (m.key === key && m.trusted === false) place.chat.trust(m.id, key);
+    this.#changed();
+  }
+
+  trust(place, { id, key }) {
+    place.chat.trust(id, key);
     this.#changed();
   }
 

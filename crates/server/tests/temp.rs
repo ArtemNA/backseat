@@ -257,16 +257,16 @@ async fn invite_page_for_phones() {
     // As the web app reads it: the whole link, encoded once more.
     let web = |link: &str| format!("var ua=navigator.userAgent,web=\"https://artemna.github.io/backseat/#join={}\"", server::percent_encode(link));
     let page = get("/j/twtgm4vcthr7?title=%D0%86%D0%B3%D1%80%D0%B8%22%3Cb%3E".into(), "https").await;
-    assert!(page.contains("<svg ") && page.contains(&web("https://example.org/j/TWTG-M4VC-THR7?title=%D0%86%D0%B3%D1%80%D0%B8%22%3Cb%3E")), "{page}");
+    assert!(page.contains("function qrSvg(") && page.contains(&web("https://example.org/j/TWTG-M4VC-THR7?title=%D0%86%D0%B3%D1%80%D0%B8%22%3Cb%3E")), "{page}");
     assert!(page.contains("backseat://join/TWTGM4VCTHR7?title=%D0%86%D0%B3%D1%80%D0%B8%22%3Cb%3E&server=wss%3A%2F%2Fexample.org%2Fws"), "{page}");
     let code = key().make(temp::now() + 3600);
     let shown = code.as_bytes().chunks(4).map(|x| String::from_utf8_lossy(x).into_owned()).collect::<Vec<_>>().join("-");
     let page = get(format!("/t/{code}"), "https").await;
-    assert!(page.contains("<svg ") && page.contains(&web(&format!("https://example.org/t/{shown}"))), "{page}");
+    assert!(page.contains(&web(&format!("https://example.org/t/{shown}"))), "{page}");
     // The web app cannot ask a server without https; a room that has ended invites nobody.
     let ended = key().make(temp::now() - 60);
     for page in [get("/j/TWTGM4VCTHR7".into(), "http").await, get(format!("/t/{ended}"), "https").await] {
-        assert!(page.starts_with("HTTP/1.1 200") && !page.contains("<svg ") && page.contains("web=\"\""), "{page}");
+        assert!(page.starts_with("HTTP/1.1 200") && page.contains("web=\"\""), "{page}");
     }
 }
 

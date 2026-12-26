@@ -410,6 +410,17 @@ impl Shell {
                         .child(choice("person-files-deny", "files.deny", Some(Right::Deny), cx))
                 })
         });
+        // Their security code with us (`chat::secret`), and whether it was compared.
+        let security = person_key.clone().map(|key| {
+            let ok = core::chats::verified(&key);
+            let name = name.clone();
+            ui::item("person-security", if ok { "icons/shield-check.svg" } else { "icons/shield.svg" }, t("security.button"), Some(t(if ok { "security.compared" } else { "security.not_compared" }))).on_click(cx.listener(move |this, _, window, cx| {
+                this.voice_menu = None;
+                cx.notify();
+                let (key, name) = (key.clone(), name.clone());
+                this.in_main_window(window, cx, move |s, _, cx| s.open_security(&key, &name, cx));
+            }))
+        });
         // A direct connection with them (0.5): as the button in their private chat, which opens
         // with it (its bars say what happens).
         let direct = person_key.filter(|_| direct_ok).map(|key| {
@@ -458,6 +469,7 @@ impl Shell {
             .child(mute)
             .when(more, |d| d.child(ui::hr()))
             .children(files)
+            .children(security)
             .children(direct)
             .children(latency);
         Some(
