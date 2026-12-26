@@ -4,22 +4,6 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 ## 0.6.0-beta.5
 
-**Downloads in the chat no longer get stuck.**
-
-- A download that was running or waiting for its owner goes on by itself after you join the room again, from where it stopped. It went back to *Download*.
-- If the owner's file is moved, changed or cut while it is being sent, the download says so and can be tried again. It showed *Downloading* for good.
-- *Download* pressed just as the file arrives no longer fetches it a second time.
-
-**Catching up on a long chat takes less traffic.** When many missed messages were still on their way, they could be asked for again and come twice. Each now comes once.
-
-**A new try for a direct way between two routers starts with fresh addresses.** When a direct connection broke seconds after it was made, the next try could go to the friend's old address and lose 15 seconds.
-
-**The picture of a stream is even again after its sound was turned off.** With the stream's sound kept out of your microphone, the picture kept no reserve against holds on the network until the stream was opened anew, also when the streamer had turned the sound off. And the first 3 seconds after a stream changed its codec no longer count into the delay shown.
-
-**The delay shown in a voice member's menu is nearer to the real one.** It left out the time the sound waits at your speakers for a late piece and counted a device buffer larger than the real one, so it reads some tens of milliseconds more now. The delay itself is the same.
-
-**A draft for each chat.** A text you wrote and did not send stayed in the message box when you opened another chat, and *Enter* sent it there. Each room and each private chat now keeps its own text and attached files, and they are back when you open it again, until Backseat closes.
-
 **An invite link carries a secret of the room.** *Copy invite* now gives a link with a secret in it that is not sent to the server, and the QR code on the invite's page has it too. Whoever joins by such a link is let in at once, as before. Someone new who comes without it, by the bare code or an older link, is shown as such, and chat, files, voice and stream between the two of you wait for your *Trust*. People you already know in a room stay known, and rooms, links and friends on 0.5.4 go on working.
 
 - A room you already have gets its secret when its invite is first copied, and whoever is known there by then gets it from you as you meet. For a room where every member came by a link with a secret, make a new one.
@@ -30,15 +14,33 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **Compare the security code.** *Security code* in a person's card shows 60 digits, the same on both sides. Read them to each other in a call or in person, press *They match*, and the person is marked as compared on this device. If the digits differ, someone may be between you.
 
+**A draft for each chat.** A text you wrote and did not send stayed in the message box when you opened another chat, and *Enter* sent it there. Each room and each private chat now keeps its own text and attached files, and they are back when you open it again, until Backseat closes.
+
+**Messages of a chat go in the order you sent them.** A text sent after a file in the same chat waits until the file is ready to go; other chats do not wait.
+
+**Downloads in the chat no longer get stuck.**
+
+- A download that was running or waiting for its owner goes on by itself after you join the room again, from where it stopped. It went back to *Download*.
+- If the owner's file is moved, changed or cut while it is being sent, the download says so and can be tried again. It showed *Downloading* for good.
+- *Download* pressed just as the file arrives no longer fetches it a second time.
+
+**Catching up on a long chat takes less traffic.** When many missed messages were still on their way, they could be asked for again and come twice. Each now comes once.
+
 **A volume and a mute are a person's, not a name's.** With two people of one name in voice, muting one muted both. Each now has their own, and keeps it under another name. What you have set by name stays until you change it.
 
 **Set how loud someone is before they join voice.** The volume and the mute are on a person's card (right click on them) again also while they are not in voice, as in 0.5.4. They hold once you are in voice together.
 
-**Messages of a chat go in the order you sent them.** A text sent after a file in the same chat waits until the file is ready to go; other chats do not wait.
+**Link previews can be turned off.** *Settings → General → Previews of the links I send.* A preview is made on your PC, which asks the link's site for its title and picture as you send. On, as before, unless you turn it off.
+
+**The window does not wait for the disk.** Reading and writing files now goes on beside the window. With the disk busy, changing settings held the window for about a tenth of a second at a time. And an error in one background task no longer closes the app: it is written to the log, and the rest goes on.
 
 **The window's place, once more.** The window also opens maximized on the monitor it was dragged to, and a window moved right after the start is remembered.
 
-**Link previews can be turned off.** *Settings → General → Previews of the links I send.* A preview is made on your PC, which asks the link's site for its title and picture as you send. On, as before, unless you turn it off.
+**The picture of a stream is even again after its sound was turned off.** With the stream's sound kept out of your microphone, the picture kept no reserve against holds on the network until the stream was opened anew, also when the streamer had turned the sound off. And the first 3 seconds after a stream changed its codec no longer count into the delay shown.
+
+**The delay shown in a voice member's menu is nearer to the real one.** It left out the time the sound waits at your speakers for a late piece and counted a device buffer larger than the real one, so it reads some tens of milliseconds more now. The delay itself is the same.
+
+**A new try for a direct way between two routers starts with fresh addresses.** When a direct connection broke seconds after it was made, the next try could go to the friend's old address and lose 15 seconds.
 
 ## 0.6.0-beta.4
 
