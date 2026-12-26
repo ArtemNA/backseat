@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <b>Try it now:</b> <a href="https://streamer-signaling.onrender.com/j/TWTG-M4VC-THR7?title=Backseat%20testing">Backseat testing</a> is a public room on our public test server, open to everyone.<br>
+  <b>Try it now:</b> <a href="https://streamer-signaling.onrender.com/j/TWTG-M4VC-THR7?title=Backseat%20testing&amp;#k=ZN8STGD6AMKGGAS43K8B5H1JRS">Backseat testing</a> is a public room on our public test server, open to everyone.<br>
   Want a room or a server of your own? <a href="../../issues">Ask for one</a>.
 </p>
 
@@ -38,8 +38,8 @@ good connection) and the picture as sharp as your upload allows.
 
 ## Features
 
-- **Rooms by invite.** Create a room, send the invite link or code. Only people with the
-  invite get in. Your rooms stay in the list on the left.
+- **Rooms by invite.** Create a room, send the invite link. Only people with the invite
+  get in; someone who has just the code waits until you let them in. Your rooms stay in the list on the left.
 - **Voice chat** in every room: echo cancelling and noise suppression (speakers work, no
   headset needed), voice activity or push-to-talk, a volume for each person, mute anyone
   just for yourself, see the delay to each person, your microphone and speakers in the
@@ -81,8 +81,10 @@ good connection) and the picture as sharp as your upload allows.
   Formatting, code blocks with a copy button, link previews, files and pictures, replies,
   private chats and search. History is kept for 30 days on each computer.
 - **Protected:** chat and files are sealed with a post-quantum key exchange (X25519 +
-  ML-KEM-768) and signed keys; every connection checks the other side's certificate, so a
-  server in between gets nothing. Someone new under a name already known in the room (or
+  ML-KEM-768) and signed keys; every connection checks the other side's certificate. An invite
+  link carries a secret that is not sent to the server, and in a room that has one, someone new without
+  it waits for your *Trust*. To be sure who is there, compare the **security code** with them in a call or
+  in person: *Security code* in their card. Someone new under a name already known in the room (or
   one that only looks the same) is marked in red, and chat, files, voice and stream with
   them wait for your *Trust*.
 - **No file comes by itself:** only pictures up to 5 MB from the people or rooms you
@@ -324,7 +326,7 @@ with the same secret:
 cargo run --release -p server --bin maketemp -- --hours 24 --title "Friday games" --base https://YOUR-SERVICE-ADDRESS
 ```
 
-It prints a link like `https://YOUR-SERVICE-ADDRESS/t/XXXX-XXXX-XXXX-XXXX-XXXX` that opens
+It prints a link like `https://YOUR-SERVICE-ADDRESS/t/XXXX-XXXX-XXXX-XXXX-XXXX#k=…` that opens
 like any invite. The server keeps no list: the end time and a signature are in the code.
 
 ### Updates without a break
@@ -366,8 +368,8 @@ Cloudflare Realtime gives 1000 GB a month for free, then takes $0.05 per GB
    the statistics: *Account API tokens → Create Token → Custom token*, permission *Account →
    Account Analytics → Read* ([more](https://developers.cloudflare.com/analytics/graphql-api/getting-started/authentication/api-token-auth/)). Copy your
    [account ID](https://developers.cloudflare.com/fundamentals/account/find-account-and-zone-ids/) too.
-4. Set the variables and start the server again. For one room (its code is the end of its invite
-   link):
+4. Set the variables and start the server again. For one room (its code is the `XXXX-XXXX-XXXX`
+   after `/j/` in its invite link; what follows the `#` is the room's secret and stays off the server):
 
    ```
    STREAMER_TURN=cloudflare
