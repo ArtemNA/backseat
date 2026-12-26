@@ -19,7 +19,6 @@ mod rows;
 mod search_ui;
 mod api_chat;
 mod phone_ui;
-mod picker;
 mod i18n;
 mod join;
 mod room;
@@ -39,6 +38,7 @@ mod player_ui;
 mod tray;
 mod autostart;
 mod place;
+mod system;
 mod api;
 
 use crate::ui::Keyed as _;
@@ -49,13 +49,11 @@ use gpui_kit::*;
 
 actions!(backseat, [VideoBadge, VideoStats, VideoFullscreen, VideoWindowed]);
 use i18n::{t, tf, tu};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use system::window;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::Duration;
-
-/// The main window's HWND, for showing and hiding it from the tray and other threads.
-static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// The current theme's colours (`theme`), read at each draw.
 pub(crate) mod color {
@@ -360,7 +358,7 @@ impl Shell {
                 }
                 // Chat: a message in the chat on screen makes no sound while we are in front; new
                 // unread messages while we are not flash the taskbar button (until we come).
-                let front = in_front(window.is_window_active() || dialog_window::dialog_in_front());
+                let front = in_front(window.is_window_active() || system::dialog::in_front());
                 core::chats::set_focused(front);
                 flash_on_unread(front);
                 if !s.snap.connected {
@@ -1027,7 +1025,7 @@ impl Shell {
             self.snap.connected,
             self.snap.room,
             peers.join(","),
-            window_visible(),
+            window::is_visible(window::main()),
             self.join_shown(),
             self.error.as_deref().unwrap_or("-"),
             self.join.error.as_deref().unwrap_or("-"),
@@ -1354,11 +1352,7 @@ fn flash_on_unread(front: bool) {
         eprintln!("test: chat would flash the taskbar ({total} unread)");
         return;
     }
-    use windows::Win32::UI::WindowsAndMessaging::{FlashWindowEx, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY};
-    let info = FLASHWINFO { cbSize: std::mem::size_of::<FLASHWINFO>() as u32, hwnd: hwnd(), dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG, uCount: 0, dwTimeout: 0 };
-    unsafe {
-        let _ = FlashWindowEx(&info);
-    }
+    window::flash(window::main());
 }
 
 /// The "BETA" badge: small, bold, on orange.
@@ -1591,10 +1585,8 @@ mod icon_tests {
     // `core::prelude`'s: gpui brings its own `test` attribute.
     #[::core::prelude::v1::test]
     fn every_icon_is_there() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut missing = std::collections::BTreeSet::new();
-        for file in std::fs::read_dir(dir).unwrap() {
-            let text = std::fs::read_to_string(file.unwrap().path()).unwrap_or_default();
+        for (_, text) in super::sources() {
             for part in text.split("\"icons/").skip(1) {
                 let path = format!("icons/{}", part.split('"').next().unwrap_or_default());
                 if path.ends_with(".svg") && !matches!(super::AppAssets.load(&path), Ok(Some(_))) {
@@ -1609,11 +1601,8 @@ mod icon_tests {
     /// which has a window of its own.
     #[::core::prelude::v1::test]
     fn no_tooltip_inside_the_window() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mark = concat!(".tool", "tip(");
-        for file in std::fs::read_dir(dir).unwrap() {
-            let path = file.unwrap().path();
-            let text = std::fs::read_to_string(&path).unwrap_or_default();
+        for (path, text) in super::sources() {
             for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with("//")) {
                 for after in line.split(mark).skip(1) {
                     assert!(after.starts_with("tip(") || after.starts_with("tip::tip(") || after.starts_with("crate::tip::tip("), "{}:{}: {line}", path.display(), n + 1);
@@ -1621,6 +1610,24 @@ mod icon_tests {
             }
         }
     }
+}
+
+/// Every source file of the app, for tests of the rules in ARCHITECTURE.md.
+#[cfg(test)]
+fn sources() -> Vec<(std::path::PathBuf, String)> {
+    let (mut dirs, mut out) = (vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")], vec![]);
+    while let Some(dir) = dirs.pop() {
+        for file in std::fs::read_dir(dir).unwrap() { // disk: a test's own
+            let path = file.unwrap().path();
+            if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap(); // disk: a test's own
+                out.push((path, text));
+            } else if path.is_dir() { // disk: a test's own
+                dirs.push(path);
+            }
+        }
+    }
+    out
 }
 
 /// Files are touched in `disk` only, which says so when that is done on the window's thread
@@ -1647,11 +1654,8 @@ mod disk_tests {
 
     #[::core::prelude::v1::test]
     fn files_are_touched_in_one_module() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut seen = 0;
-        for file in std::fs::read_dir(dir).unwrap() {
-            let path = file.unwrap().path();
-            let text = std::fs::read_to_string(&path).unwrap_or_default();
+        for (path, text) in super::sources() {
             if path.ends_with("disk.rs") {
                 assert!(!found(&text).is_empty(), "the search finds nothing where files are touched");
                 continue;
@@ -1688,98 +1692,12 @@ impl AssetSource for AppAssets {
     }
 }
 
-/// GPUI (gpui_platform_windows 0.3.0, `handle_size_msg`) does not resize its drawing surface on the
-/// first WM_SIZE after the window was minimized (it counts on a call that is not there): a window
-/// that came back at another size, moved by Windows to another monitor meanwhile (the user's
-/// monitor turned off, 2026-12-06), drew only its old size, the rest see-through, until dragged.
-/// After that first WM_SIZE, the window's size now goes to GPUI once more, as a plain WM_SIZE
-/// (posted: GPUI is done with the first one by then). STREAMER_DEBUG_NO_RESTORE_RESIZE: not.
-fn resize_after_restore(hwnd: isize) {
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
-    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsZoomed, PostMessageW, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, WM_APP, WM_SIZE};
-    const AGAIN: u32 = WM_APP + 0x51;
-    static MINIMIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
-        unsafe {
-            if msg == AGAIN {
-                let mut r = RECT::default();
-                if GetClientRect(h, &mut r).is_ok() && r.right > 0 && r.bottom > 0 {
-                    let kind = if IsZoomed(h).as_bool() { SIZE_MAXIMIZED } else { SIZE_RESTORED };
-                    let size = ((r.bottom as u32 & 0xffff) << 16) | (r.right as u32 & 0xffff);
-                    eprintln!("window: size {}x{} again after a restore", r.right, r.bottom);
-                    return DefSubclassProc(h, WM_SIZE, WPARAM(kind as usize), LPARAM(size as isize));
-                }
-                return LRESULT(0);
-            }
-            let out = DefSubclassProc(h, msg, wp, lp);
-            if msg == WM_SIZE {
-                if wp.0 == SIZE_MINIMIZED as usize {
-                    MINIMIZED.store(true, Ordering::SeqCst);
-                } else if MINIMIZED.swap(false, Ordering::SeqCst) {
-                    let _ = PostMessageW(Some(h), AGAIN, WPARAM(0), LPARAM(0));
-                }
-            }
-            out
-        }
-    }
-    if std::env::var_os("STREAMER_DEBUG_NO_RESTORE_RESIZE").is_some() {
-        return;
-    }
-    unsafe {
-        let _ = SetWindowSubclass(HWND(hwnd as *mut _), Some(proc), 0x5153, 0);
-    }
-}
-
-/// A click in the main window (the chat's box, a button) takes the keyboard back from a video
-/// window: a click on a picture gives the video the keys (its own process: F11, Esc, T), and
-/// GPUI does not ask for them again, so the chat's box took no typing after it (2026-12-06).
-/// STREAMER_DEBUG_KEYS_STAY_IN_VIDEO: not (the spoiled variant).
-fn keys_back_on_click(hwnd: isize) {
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
-    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
-    use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN};
-    unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
-        unsafe {
-            if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) && GetFocus() != h {
-                if std::env::var_os("STREAMER_APP_TEST_GPUI").is_some() {
-                    eprintln!("window: keys back from a video window");
-                }
-                let _ = SetFocus(Some(h));
-            }
-            DefSubclassProc(h, msg, wp, lp)
-        }
-    }
-    if std::env::var_os("STREAMER_DEBUG_KEYS_STAY_IN_VIDEO").is_some() {
-        return;
-    }
-    unsafe {
-        let _ = SetWindowSubclass(HWND(hwnd as *mut _), Some(proc), 0x5155, 0);
-    }
-}
-
-fn hwnd() -> windows::Win32::Foundation::HWND {
-    windows::Win32::Foundation::HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _)
-}
-
 /// Whether we are in front: GPUI's "active" and, on Windows, also Windows' own foreground
 /// window being ours (or a dialog of ours). GPUI's alone could stay on with another program in
 /// front: a room's chat on screen then made no sound for a new message (2026-12-01; on the hidden
 /// desktop of the tests it is on throughout).
 fn in_front(active: bool) -> bool {
-    #[cfg(windows)]
-    if MAIN_HWND.load(Ordering::SeqCst) != 0 {
-        use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetForegroundWindow, GA_ROOTOWNER};
-        let fg = unsafe { GetForegroundWindow() };
-        let ours = fg == hwnd() || unsafe { GetAncestor(fg, GA_ROOTOWNER) } == hwnd();
-        return active && ours;
-    }
-    active
-}
-
-fn window_visible() -> bool {
-    unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd()).as_bool() }
+    active && (window::main() == 0 || window::is_front(window::main()))
 }
 
 /// The main window was not shown yet: `place::first_show` does it.
@@ -1787,30 +1705,23 @@ static FIRST_SHOW: AtomicBool = AtomicBool::new(true);
 
 /// Brings the main window back (the tray, a later start).
 pub fn show_main_window() {
-    use windows::Win32::UI::WindowsAndMessaging::*;
-    if MAIN_HWND.load(Ordering::SeqCst) == 0 {
+    let h = window::main();
+    if h == 0 {
         return;
     }
-    let first = FIRST_SHOW.swap(false, Ordering::SeqCst);
-    unsafe {
-        let h = hwnd();
-        if first {
-            place::first_show(h);
-        } else {
-            let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
-        }
-        let _ = SetForegroundWindow(h);
+    if FIRST_SHOW.swap(false, Ordering::SeqCst) {
+        place::first_show(h);
+    } else {
+        window::show(h);
     }
+    window::to_front(h);
 }
 
 pub(crate) fn hide_main_window() {
-    use windows::Win32::UI::WindowsAndMessaging::*;
     // A tooltip shown just then stayed on the desktop.
     tip::clear();
-    place::keep(hwnd(), true);
-    unsafe {
-        let _ = ShowWindow(hwnd(), SW_HIDE);
-    }
+    place::keep(window::main(), true);
+    window::hide(window::main());
 }
 
 /// Tests only: STREAMER_APP_TEST_GPUI=close asks the window to close at +8 s (as its X
@@ -1821,10 +1732,7 @@ fn test_actions(cx: &mut Context<Shell>) {
     }
     cx.spawn(async move |_, cx: &mut AsyncApp| {
         cx.background_executor().timer(Duration::from_secs(8)).await;
-        unsafe {
-            use windows::Win32::UI::WindowsAndMessaging::*;
-            let _ = PostMessageW(Some(hwnd()), WM_CLOSE, Default::default(), Default::default());
-        }
+        window::ask_to_close(window::main());
         eprintln!("test: close asked");
         cx.background_executor().timer(Duration::from_secs(4)).await;
         show_main_window();
@@ -1893,13 +1801,13 @@ fn main() {
         };
         let c = core.clone();
         let opened = gpui_kit::open_window(options, cx, move |window, cx| {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            if let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) {
-                MAIN_HWND.store(h.hwnd.get(), Ordering::SeqCst);
-                resize_after_restore(h.hwnd.get());
-                keys_back_on_click(h.hwnd.get());
+            let main = window::of(window);
+            if main != 0 {
+                window::set_main(main);
+                window::resize_after_restore(main);
+                window::keys_back_on_click(main);
                 // Video windows go inside the main window (the UI gives each a place).
-                media::present::set_default_parent(h.hwnd.get());
+                media::present::set_default_parent(main);
             }
             // Closing hides the window in the tray (the default); the tray's Quit ends the app.
             let close = c.clone();
@@ -1947,7 +1855,7 @@ fn main() {
             let opened = opened.await;
             // Outside the update: showing it sends the window messages that need one.
             if opened.is_ok() && !hidden && FIRST_SHOW.swap(false, Ordering::SeqCst) {
-                place::first_show(hwnd());
+                place::first_show(window::main());
             }
             cx.update(|cx| {
                 if let Err(e) = opened {

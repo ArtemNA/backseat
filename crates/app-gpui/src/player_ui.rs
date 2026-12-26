@@ -52,7 +52,7 @@ pub fn test_report() {
 impl Shell {
     /// "Play" on a sound or video file in the chat.
     pub(crate) fn open_player(&mut self, path: std::path::PathBuf, name: String, cx: &mut Context<Self>) {
-        let parent = crate::hwnd().0 as isize;
+        let parent = crate::system::window::main();
         PLACED.with(|p| p.set(None));
         self.player_seek = None;
         VOLUME.with(|v| v.set(1.0));

@@ -95,10 +95,7 @@ const CODE_ABC: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 pub fn new_code() -> String {
     let mut b = [0u8; 12];
-    unsafe {
-        use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
-        let _ = BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-    }
+    crate::system::random(&mut b);
     b.iter().map(|x| CODE_ABC[(x & 31) as usize] as char).collect()
 }
 

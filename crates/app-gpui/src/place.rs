@@ -6,14 +6,11 @@
 //! until the user moves the window, so it goes back once that monitor is on again. Windows' own
 //! moves (a monitor turned off, a game changing the resolution) are not taken for the user's.
 
+use crate::system::screens::{self, monitors, put, Monitor, Rect, Show};
+use crate::system::window;
 use backseat_core as core;
 use serde_json::json;
-use std::sync::atomic::Ordering;
 use std::sync::Mutex;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::HiDpi::*;
-use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// The size of the first start (logical px of what is inside the window).
 const FIRST_SIZE: (i32, i32) = (1280, 800);
@@ -21,14 +18,6 @@ const FIRST_SIZE: (i32, i32) = (1280, 800);
 const GRIP: i32 = 100;
 /// How long after a change of the monitors the window's moves are Windows' own (seconds).
 const SETTLE: u8 = 3;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Rect {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-}
 
 impl Rect {
     fn overlap(&self, o: &Rect) -> (i32, i32) {
@@ -42,22 +31,6 @@ impl Rect {
     fn centered(w: i32, h: i32, o: &Rect) -> Rect {
         Rect { x: o.x + (o.w - w) / 2, y: o.y + (o.h - h) / 2, w, h }.inside(o)
     }
-}
-
-impl From<RECT> for Rect {
-    fn from(r: RECT) -> Rect {
-        Rect { x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct Monitor {
-    name: String,
-    whole: Rect,
-    /// Without the taskbar.
-    work: Rect,
-    dpi: i32,
-    primary: bool,
 }
 
 impl Monitor {
@@ -175,7 +148,7 @@ fn test_size() -> Option<(i32, i32)> {
 /// The window's first showing, where it was left. Only now, not when it is made: started with
 /// Windows it can stay in the tray for hours, and the monitors change meanwhile.
 /// Not from inside a GPUI update: the window's messages come at once and need one of their own.
-pub fn first_show(h: HWND) {
+pub fn first_show(h: isize) {
     let mons = monitors();
     let test = test_size();
     let saved = core::state_load().get("window").and_then(Place::from_json).filter(|_| test.is_none());
@@ -183,19 +156,17 @@ pub fn first_show(h: HWND) {
         Some(p) => p,
         None => {
             let Some(m) = primary(&mons) else {
-                let _ = unsafe { ShowWindow(h, SW_SHOWNORMAL) };
+                screens::show_normal(h);
                 return;
             };
             let (w, hh) = test.unwrap_or(FIRST_SIZE);
-            let mut r = RECT { left: 0, top: 0, right: w * m.dpi / 96, bottom: hh * m.dpi / 96 };
-            let _ = unsafe { AdjustWindowRectExForDpi(&mut r, WINDOW_STYLE(GetWindowLongW(h, GWL_STYLE) as u32), false, WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32), m.dpi as u32) };
-            let r = Rect::from(r);
+            let r = screens::with_frame(h, w * m.dpi / 96, hh * m.dpi / 96, m.dpi);
             (Rect::centered(r.w, r.h, &m.work), false)
         }
     };
-    let show = if maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL };
+    let show = if maximized { Show::Maximized } else { Show::Normal };
     // First hidden: on a monitor of another scale GPUI resizes the window as it gets there.
-    put(h, rect, SW_HIDE);
+    put(h, rect, Show::Hidden);
     put(h, rect, show);
     if read(h).is_some_and(|p| p.rect != rect) {
         put(h, rect, show);
@@ -208,7 +179,7 @@ pub fn first_show(h: HWND) {
 }
 
 /// Saves the window's place if the user changed it (`last`: the window goes off the screen).
-pub fn keep(h: HWND, last: bool) {
+pub fn keep(h: isize, last: bool) {
     let mut keeper = KEEPER.lock().unwrap();
     let Some(k) = keeper.as_mut() else { return };
     let Some(now) = read(h) else { return };
@@ -220,76 +191,16 @@ pub fn keep(h: HWND, last: bool) {
     }
 }
 
-/// A window placement counts from the corner of the monitor's work area, a window's rectangle
-/// from the monitor's: how far apart they are (a taskbar at the top or left).
-fn work_offset(r: &Rect) -> (i32, i32) {
-    let rc = RECT { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h };
-    monitor(unsafe { MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST) }).map_or((0, 0), |m| (m.work.x - m.whole.x, m.work.y - m.whole.y))
-}
-
-/// A placement, not `ShowWindow`: the first of those obeys the shortcut that started the app.
-fn put(h: HWND, r: Rect, show: SHOW_WINDOW_CMD) {
-    let (dx, dy) = work_offset(&r);
-    let rc = RECT { left: r.x - dx, top: r.y - dy, right: r.x - dx + r.w, bottom: r.y - dy + r.h };
-    let p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, showCmd: show.0 as u32, rcNormalPosition: rc, ..Default::default() };
-    if let Err(e) = unsafe { SetWindowPlacement(h, &p) } {
-        eprintln!("window: not placed: {e}");
-    }
-}
-
-/// None while there is nothing to keep: hidden, minimized or full screen (there the way back is
-/// a button that a new start does not show).
-fn read(h: HWND) -> Option<Place> {
-    unsafe {
-        let framed = GetWindowLongW(h, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0;
-        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || !framed {
-            return None;
-        }
-        let maximized = IsZoomed(h).as_bool();
-        let rect: Rect = if maximized {
-            let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-            GetWindowPlacement(h, &mut p).ok()?;
-            let r = Rect::from(p.rcNormalPosition);
-            let (dx, dy) = work_offset(&r);
-            Rect { x: r.x + dx, y: r.y + dy, ..r }
-        } else {
-            // Not its placement: that of a window snapped to a side is from before.
-            let mut r = RECT::default();
-            GetWindowRect(h, &mut r).ok()?;
-            r.into()
-        };
-        let m = monitor(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST))?;
-        Some(Place { rect, maximized, monitor: m.name, on: m.whole, dpi: m.dpi })
-    }
-}
-
-fn monitor(m: HMONITOR) -> Option<Monitor> {
-    let mut i = MONITORINFOEXW::default();
-    i.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    let (mut dpi, mut dpi_y) = (96u32, 96u32);
-    unsafe {
-        GetMonitorInfoW(m, &mut i as *mut _ as *mut MONITORINFO).ok().ok()?;
-        let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
-    }
-    let end = i.szDevice.iter().position(|c| *c == 0).unwrap_or(i.szDevice.len());
-    Some(Monitor { name: String::from_utf16_lossy(&i.szDevice[..end]), whole: i.monitorInfo.rcMonitor.into(), work: i.monitorInfo.rcWork.into(), dpi: dpi as i32, primary: i.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0 })
-}
-
-fn monitors() -> Vec<Monitor> {
-    unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, all: LPARAM) -> windows::core::BOOL {
-        let all = unsafe { &mut *(all.0 as *mut Vec<Monitor>) };
-        all.extend(monitor(m));
-        true.into()
-    }
-    let mut all: Vec<Monitor> = vec![];
-    let _ = unsafe { EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut all as *mut _ as isize)) };
-    all
+/// None while there is nothing to keep (`screens::spot`).
+fn read(h: isize) -> Option<Place> {
+    let s = screens::spot(h)?;
+    Some(Place { rect: s.rect, maximized: s.maximized, monitor: s.monitor.name, on: s.monitor.whole, dpi: s.monitor.dpi })
 }
 
 /// The main window's, once a second.
 pub fn tick() {
-    if crate::MAIN_HWND.load(Ordering::SeqCst) != 0 {
-        keep(crate::hwnd(), false);
+    if window::main() != 0 {
+        keep(window::main(), false);
     }
 }
 

@@ -75,11 +75,10 @@ mod tests {
     /// All background work of this crate goes through this module.
     #[test]
     fn nothing_starts_background_work_past_the_guard() {
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = 0;
-        for f in std::fs::read_dir(src).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "rs")) {
+        for (f, text) in crate::sources() {
             files += 1;
-            let code: String = std::fs::read_to_string(&f).unwrap().split_whitespace().collect();
+            let code: String = text.split_whitespace().collect();
             let own = f.ends_with("background.rs");
             for start in ["background_executor().spawn(", "background_spawn("].map(|s| s.to_string()) {
                 for (at, _) in code.match_indices(&start).filter(|_| !own) {

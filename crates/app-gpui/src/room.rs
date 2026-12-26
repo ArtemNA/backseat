@@ -388,7 +388,7 @@ impl Shell {
         }
         // STREAMER_DEBUG_PREVIEW_ALWAYS: also while the window is behind (the spoiled variant).
         // The settings' own window in front counts as ours (`dialog_window`).
-        let front = window.is_window_active() || crate::dialog_window::dialog_in_front() || std::env::var_os("STREAMER_DEBUG_PREVIEW_ALWAYS").is_some();
+        let front = window.is_window_active() || crate::system::dialog::in_front() || std::env::var_os("STREAMER_DEBUG_PREVIEW_ALWAYS").is_some();
         // With no viewer yet the preview starts the capture itself (`Host::set_preview`).
         // Only while it is on screen (the studio's panel drawn in the last 1.5 s): elsewhere (Home,
         // another room, the chat) nobody sees it, and before the first viewer it alone keeps the
