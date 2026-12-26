@@ -1,6 +1,6 @@
 //! The app's windows: the main one, and what is asked of any of them.
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -75,6 +75,31 @@ pub fn flash(h: isize) {
 /// Physical pixels to a logical one on its monitor.
 pub fn scale(h: isize) -> f32 {
     unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd(h)) }.max(96) as f32 / 96.
+}
+
+static DRAGGED: AtomicBool = AtomicBool::new(false);
+
+/// The user moved or sized the watched window by hand since the last call.
+pub fn dragged() -> bool {
+    DRAGGED.swap(false, Ordering::SeqCst)
+}
+
+/// Notes for `dragged` what the user does with the window: dragging it by its title or edge,
+/// also to the edge of a screen, and its maximize button. Windows' own moves send neither message.
+pub fn watch_drags(h: isize) {
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+        let out = unsafe { DefSubclassProc(h, msg, wp, lp) };
+        // The low four bits of a system command are Windows' own.
+        if msg == WM_EXITSIZEMOVE || (msg == WM_SYSCOMMAND && matches!(wp.0 as u32 & 0xfff0, SC_MAXIMIZE | SC_RESTORE)) {
+            DRAGGED.store(true, Ordering::SeqCst);
+        }
+        out
+    }
+    unsafe {
+        let _ = SetWindowSubclass(hwnd(h), Some(proc), 0x5157, 0);
+    }
 }
 
 /// GPUI (gpui_platform_windows 0.3.0, `handle_size_msg`) does not resize its drawing surface on the
