@@ -196,6 +196,12 @@ pub(crate) fn muted_here(core: &core::App, joined: bool, id: u64, name: &str) ->
     (joined && core::peer_muted(core, id)) || muted_names().iter().any(|n| n == name)
 }
 
+/// The volume (percent) a person's card opens with: in voice with them `now` (0..2), as the voice
+/// has it; else the `saved` one (percent), which they get once we are in voice together.
+fn card_volume(together: bool, now: f64, saved: Option<f64>) -> f32 {
+    if together { (now * 100.0) as f32 } else { saved.unwrap_or(100.0) as f32 }
+}
+
 pub struct VoiceMenu {
     pub(crate) id: u64,
     name: String,
@@ -245,8 +251,22 @@ impl Shell {
         self.volumes_for = members;
     }
 
+    /// Whether member `id` is in voice with us in the open room. (Our voice may be in another
+    /// room, and the ids there are other people's.)
+    fn with_us_in_voice(&self, id: u64) -> bool {
+        self.snap.voice.joined && self.snap.voice.members.contains(&id)
+    }
+
+    /// Member `id` this loud (percent) at once, if we are in voice together; else the saved volume
+    /// does it when we are (`apply_volumes`).
+    fn hear_at(&self, id: u64, percent: f32) {
+        if self.with_us_in_voice(id) {
+            core::set_peer_volume(&self.core, id, percent as f64 / 100.0);
+        }
+    }
+
     pub fn open_voice_menu(&mut self, id: u64, name: String, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let percent = (core::peer_volume(&self.core, id) * 100.0) as f32;
+        let percent = card_volume(self.with_us_in_voice(id), core::peer_volume(&self.core, id), volumes().get(&name).and_then(|v| v.as_f64()));
         let slider = cx.new(|_| SliderState::new().min(0.0).max(200.0).step(5.0).default_value(percent));
         let n = name.clone();
         // Not tied to a window: the menu, and its slider, is drawn in a window of its own
@@ -257,7 +277,7 @@ impl Shell {
                 SliderEvent::Change(v) => (v.start(), false),
                 SliderEvent::Release(v) => (v.start(), true),
             };
-            core::set_peer_volume(&this.core, id, v as f64 / 100.0);
+            this.hear_at(id, v);
             if let Some(m) = this.voice_menu.as_mut() {
                 m.percent = v;
             }
@@ -368,7 +388,7 @@ impl Shell {
                                 .hover(|s| s.underline())
                                 .child(t("voice.reset"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    core::set_peer_volume(&this.core, id, 1.0);
+                                    this.hear_at(id, 100.0);
                                     save_volume(&reset_name, 100.0);
                                     if let Some(m) = this.voice_menu.as_mut() {
                                         m.percent = 100.0;
@@ -471,8 +491,10 @@ impl Shell {
         let card = ui::menu("voice-menu", 272.)
             .child(who)
             .child(write)
-            .when(in_voice, |d| d.child(volume).child(mute))
-            .when(in_voice && more, |d| d.child(ui::hr()))
+            // Also for one not in voice yet: set beforehand, it holds once they are.
+            .child(volume)
+            .child(mute)
+            .when(more, |d| d.child(ui::hr()))
             .children(files)
             .children(direct)
             .children(latency);
@@ -502,6 +524,14 @@ pub fn test_volume(shell: &mut Shell) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_card_shows_the_saved_volume_until_in_voice_together() {
+        assert_eq!(super::card_volume(false, 1.0, Some(40.0)), 40.0);
+        assert_eq!(super::card_volume(false, 1.0, None), 100.0);
+        // In voice as it is now (a slider being moved is not saved yet).
+        assert_eq!(super::card_volume(true, 1.5, Some(40.0)), 150.0);
+    }
+
     #[test]
     fn noise_choice_maps_to_the_denoiser() {
         for v in ["", "rnnoise", "deepfilter", "something-newer"] {
