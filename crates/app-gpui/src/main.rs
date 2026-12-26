@@ -1806,6 +1806,7 @@ fn main() {
                 window::set_main(main);
                 window::resize_after_restore(main);
                 window::keys_back_on_click(main);
+                window::watch_drags(main);
                 // Video windows go inside the main window (the UI gives each a place).
                 media::present::set_default_parent(main);
             }
