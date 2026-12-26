@@ -1623,6 +1623,53 @@ mod icon_tests {
     }
 }
 
+/// Files are touched in `disk` only, which says so when that is done on the window's thread
+/// (`chat::ui_thread`): drawing and clicks must not wait for a slow disk.
+#[cfg(test)]
+mod disk_tests {
+    /// What touches the disk in `text`, but its test modules and lines marked with `KEPT`.
+    fn found(text: &str) -> Vec<(usize, &str)> {
+        // (In two parts: this file is read too.)
+        const DISK: [&str; 11] = [concat!("std::", "fs"), concat!("fs", "::"), concat!("File::", "open"), concat!("File::", "create"), concat!("ImageReader::", "open"), concat!(".is_", "file()"), concat!(".is_", "dir()"), concat!(".exi", "sts()"), concat!(".meta", "data()"), concat!(".read_", "dir()"), concat!("Command::", "new")];
+        const KEPT: &str = "// disk: a test's own";
+        let (mut out, mut test, mut skip) = (vec![], false, false);
+        for (n, line) in text.lines().enumerate() {
+            if skip {
+                skip = line != "}";
+            } else if std::mem::replace(&mut test, line.trim() == "#[cfg(test)]") && line.starts_with("mod ") {
+                skip = !line.ends_with(';');
+            } else if !line.trim_start().starts_with("//") && !line.ends_with(KEPT) && DISK.iter().any(|d| line.contains(d)) {
+                out.push((n + 1, line.trim()));
+            }
+        }
+        out
+    }
+
+    #[::core::prelude::v1::test]
+    fn files_are_touched_in_one_module() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut seen = 0;
+        for file in std::fs::read_dir(dir).unwrap() {
+            let path = file.unwrap().path();
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            if path.ends_with("disk.rs") {
+                assert!(!found(&text).is_empty(), "the search finds nothing where files are touched");
+                continue;
+            }
+            seen += 1;
+            assert_eq!(found(&text), [], "{}: files belong in disk.rs, called off the UI thread", path.display());
+        }
+        assert!(seen > 20);
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_search_sees_code_and_not_its_tests() {
+        let read = concat!("std::", "fs::read(p)");
+        let text = format!("fn a() {{\n    {read};\n}}\n// {read}\n#[cfg(test)]\nmod tests {{\n    {read}\n}}\n{read} // disk: a test's own\nfn b() {{ {read} }}\n");
+        assert_eq!(found(&text).iter().map(|f| f.0).collect::<Vec<_>>(), [2, 10]);
+    }
+}
+
 struct AppAssets;
 
 impl AssetSource for AppAssets {
@@ -1821,6 +1868,7 @@ fn main() {
     // later start) shows it.
     let hidden = autostart::started_by_windows() && !autostart::opens_window();
     gpui_kit::application().with_assets(AppAssets).run(move |cx: &mut App| {
+        chat::ui_thread::starts_here();
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         // The saved colour theme (Graphite unless chosen), for our own drawing and for the

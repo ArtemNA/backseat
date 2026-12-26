@@ -2300,9 +2300,9 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                 // A picture pasted (the clipboard's content built here from the file, through
                 // the same handling as Ctrl+V: the user's clipboard is never touched).
                 "pasteimg" => {
-                    let bytes = std::fs::read(&arg).unwrap_or_default();
-                    let item = ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, bytes));
                     let find = move || {
+                        let bytes = std::fs::read(&arg).unwrap_or_default(); // disk: a test's own
+                        let item = ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, bytes));
                         let paths = disk::pasted_files(&item);
                         eprintln!("test: chat pasted {} file(s)", paths.len());
                         paths

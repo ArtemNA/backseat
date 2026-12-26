@@ -112,6 +112,7 @@ fn identity() -> Option<&'static Identity> {
     static TURN: Mutex<()> = Mutex::new(());
     once_made(&ID, &TURN, || {
         let p = dir()?.join("chat.key");
+        chat::ui_thread::disk("the chat's key");
         Identity::load_or_create(&p).inspect_err(|e| say_new(format!("chat: no key: {e}"))).ok()
     })
 }
@@ -800,6 +801,7 @@ pub fn animation_ok(path: &std::path::Path, w: u32, h: u32) -> Option<bool> {
     type Key = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
     static SEEN: OnceLock<Mutex<HashMap<Key, Option<bool>>>> = OnceLock::new();
     static WORK: OnceLock<Option<std::sync::mpsc::Sender<(Key, u32, u32)>>> = OnceLock::new();
+    chat::ui_thread::disk("an animation");
     let meta = std::fs::metadata(path).ok()?;
     let key: Key = (path.to_path_buf(), meta.len(), meta.modified().ok());
     let seen = SEEN.get_or_init(Default::default);

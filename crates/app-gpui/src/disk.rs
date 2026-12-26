@@ -3,6 +3,7 @@
 //! what was found here before (`ChatPanel::looks`).
 
 use backseat_core::chats;
+use chat::ui_thread;
 use gpui_kit::{ClipboardEntry, ClipboardItem, ImageFormat};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -44,6 +45,7 @@ pub fn look_at(paths: impl IntoIterator<Item = PathBuf>, known: &Looks) -> Looks
 }
 
 fn look(path: &Path, was: Option<&Look>) -> Look {
+    ui_thread::disk("a file in the chat");
     let Ok(m) = std::fs::metadata(path) else {
         // Gone: a picture shown stays drawn, with its card.
         return Look { size: 0, ..was.cloned().unwrap_or_default() };
@@ -93,6 +95,7 @@ fn picture(path: &Path, size: u64) -> Option<((u32, u32), bool)> {
 
 /// Those of `paths` that are files (not folders, not gone).
 pub fn files_of(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    ui_thread::disk("files attached");
     paths.into_iter().filter(|p| p.is_file()).collect()
 }
 
@@ -128,6 +131,7 @@ fn pasted_files_in(item: &ClipboardItem, dir: Option<PathBuf>) -> Vec<PathBuf> {
                     _ => "png",
                 };
                 let Some(dir) = dir.as_ref() else { continue };
+                ui_thread::disk("a picture pasted");
                 let _ = std::fs::create_dir_all(dir);
                 let ms = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
                 let path = dir.join(format!("picture-{ms}.{ext}"));

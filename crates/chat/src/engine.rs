@@ -535,6 +535,7 @@ impl Engine {
     /// Reads the store through a read-only way in (never waiting for a write), else through
     /// the store itself. Never call it from inside `write`.
     pub(crate) fn read<R>(&self, f: impl FnOnce(&dyn ChatStore) -> R) -> R {
+        crate::ui_thread::disk("reading the chat");
         if let Some(open) = &self.reader {
             let idle = self.readers.lock().unwrap().pop();
             match idle.map(Ok).unwrap_or_else(|| open()) {
@@ -554,6 +555,7 @@ impl Engine {
 
     /// Writes to the store (never under `inner`).
     pub(crate) fn write<R>(&self, f: impl FnOnce(&mut dyn ChatStore) -> R) -> R {
+        crate::ui_thread::disk("writing the chat");
         let mut s = self.store.lock().unwrap();
         #[cfg(test)]
         if let Some(d) = self.write_slow {

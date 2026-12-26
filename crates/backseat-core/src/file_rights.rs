@@ -49,7 +49,7 @@ pub enum Right {
     Deny,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct File {
     #[serde(default)]
     rights: BTreeMap<String, Right>,
@@ -65,6 +65,7 @@ fn path() -> Option<std::path::PathBuf> {
 fn store() -> &'static Mutex<File> {
     static S: OnceLock<Mutex<File>> = OnceLock::new();
     S.get_or_init(|| {
+        chat::ui_thread::disk("reading the file rights");
         // A few tries: an antivirus may hold it a moment at the start.
         let read = |p: &std::path::Path| {
             let mut r = std::fs::read(p);
@@ -110,6 +111,7 @@ fn save(f: &File) {
         return;
     }
     let Some(p) = path() else { return };
+    chat::ui_thread::disk("writing the file rights");
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
     }
@@ -144,7 +146,10 @@ fn set(scope: &Scope, right: Option<Right>, name: &str) {
             f.names.remove(&k);
         }
     }
-    save(&f);
+    // Written with the lock let go: menus drawn meanwhile ask for a right. (One writer: `change`.)
+    let now = f.clone();
+    drop(f);
+    save(&now);
     eprintln!("files: {} {}", scope.key().split(':').next().unwrap_or(""), match right {
         Some(Right::Allow) => "allowed",
         Some(Right::Deny) => "denied",
