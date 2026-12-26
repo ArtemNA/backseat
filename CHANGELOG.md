@@ -4,6 +4,12 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 ## 0.6.0-beta.5
 
+**A volume and a mute are a person's, not a name's.** With two people of one name in voice, muting one muted both. Each now has their own, and keeps it under another name. What you have set by name stays until you change it.
+
+**Set how loud someone is before they join voice.** The volume and the mute are on a person's card (right click on them) again also while they are not in voice, as in 0.5.4. They hold once you are in voice together.
+
+**Link previews can be turned off.** *Settings → General → Previews of the links I send.* A preview is made on your PC, which asks the link's site for its title and picture as you send. On, as before, unless you turn it off.
+
 **The picture of a stream is even again after its sound was turned off.** With the stream's sound kept out of your microphone, the picture kept no reserve against holds on the network until the stream was opened anew, also when the streamer had turned the sound off. And the first 3 seconds after a stream changed its codec no longer count into the delay shown.
 
 ## 0.6.0-beta.4

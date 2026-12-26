@@ -283,7 +283,7 @@ in temporary rooms. Replies with the status. No room open and no `room`: `409`.
 { "volume": 150 }
 ```
 
-Percent, 0 to 200 (100: as they speak). Only for you; it is kept by their name, so it
+Percent, 0 to 200 (100: as they speak). Only for you; it is kept for that person, so it
 comes back next time, as the volume set from the app's voice list. You must be in voice in
 the open room (else `409`), and the member in that room and not you. Each call is saved:
 send it when a slider is let go, not on every move.
