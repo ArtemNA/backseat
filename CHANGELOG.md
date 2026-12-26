@@ -16,7 +16,7 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **The picture of a stream is even again after its sound was turned off.** With the stream's sound kept out of your microphone, the picture kept no reserve against holds on the network until the stream was opened anew, also when the streamer had turned the sound off. And the first 3 seconds after a stream changed its codec no longer count into the delay shown.
 
-**The delay shown in a voice member's menu is nearer to the real one.** It left out the time the sound waits at your speakers for a late piece and counted a device buffer larger than the real one, so it reads about 50 ms more now. The delay itself is the same.
+**The delay shown in a voice member's menu is nearer to the real one.** It left out the time the sound waits at your speakers for a late piece and counted a device buffer larger than the real one, so it reads some tens of milliseconds more now. The delay itself is the same.
 
 **A draft for each chat.** A text you wrote and did not send stayed in the message box when you opened another chat, and *Enter* sent it there. Each room and each private chat now keeps its own text and attached files, and they are back when you open it again, until Backseat closes.
 
