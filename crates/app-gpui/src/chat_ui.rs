@@ -3,6 +3,7 @@
 //! bold, italic, struck, spoilers, quotes, links), link previews, files, and the box to write
 //! in (Enter sends, Shift+Enter a new line).
 
+use crate::system::local_time;
 use crate::attach;
 use crate::background;
 use crate::disk::{self, Looks};
@@ -205,23 +206,9 @@ impl ChatPanel {
     }
 }
 
-/// Local time of a message: "14:05", or "29.11 14:05" on another day.
-fn local(ms: i64) -> Option<windows::Win32::Foundation::SYSTEMTIME> {
-    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
-    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-    let ft = (ms as u64 + 11_644_473_600_000) * 10_000;
-    let f = FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 };
-    let (mut utc, mut loc) = (SYSTEMTIME::default(), SYSTEMTIME::default());
-    unsafe {
-        FileTimeToSystemTime(&f, &mut utc).ok()?;
-        SystemTimeToTzSpecificLocalTime(None, &utc, &mut loc).ok()?;
-    }
-    Some(loc)
-}
-
 /// The day of a time here, to tell one day's messages from the next's.
 fn day_of(ts: i64) -> (u16, u16, u16) {
-    local(ts).map(|d| (d.wYear, d.wMonth, d.wDay)).unwrap_or_default()
+    local_time(ts).map(|d| (d.year, d.month, d.day)).unwrap_or_default()
 }
 
 /// "today", "yesterday", "Monday, 21 December" (another year: with it).
@@ -234,19 +221,19 @@ fn day_text(ts: i64) -> SharedString {
     if day == day_of(now - 24 * 3600 * 1000) {
         return t("chat.yesterday");
     }
-    let Some(d) = local(ts) else { return SharedString::default() };
+    let Some(d) = local_time(ts) else { return SharedString::default() };
     let (weekdays, months) = (t("chat.weekdays"), t("chat.months"));
     let pick = |list: &str, i: usize| list.split(',').nth(i).unwrap_or_default().to_string();
-    let text = tf("chat.day", &[("weekday", &pick(&weekdays, d.wDayOfWeek as usize)), ("day", &d.wDay), ("month", &pick(&months, (d.wMonth as usize).saturating_sub(1)))]);
-    if day.0 == day_of(now).0 { text } else { format!("{text} {}", d.wYear).into() }
+    let text = tf("chat.day", &[("weekday", &pick(&weekdays, d.weekday as usize)), ("day", &d.day), ("month", &pick(&months, (d.month as usize).saturating_sub(1)))]);
+    if day.0 == day_of(now).0 { text } else { format!("{text} {}", d.year).into() }
 }
 
 pub(crate) fn when(ts: i64) -> String {
-    let (Some(m), Some(now)) = (local(ts), local(chat::now_ms())) else { return String::new() };
-    if (m.wYear, m.wMonth, m.wDay) == (now.wYear, now.wMonth, now.wDay) {
-        format!("{:02}:{:02}", m.wHour, m.wMinute)
+    let (Some(m), Some(now)) = (local_time(ts), local_time(chat::now_ms())) else { return String::new() };
+    if (m.year, m.month, m.day) == (now.year, now.month, now.day) {
+        format!("{:02}:{:02}", m.hour, m.minute)
     } else {
-        format!("{:02}.{:02} {:02}:{:02}", m.wDay, m.wMonth, m.wHour, m.wMinute)
+        format!("{:02}.{:02} {:02}:{:02}", m.day, m.month, m.hour, m.minute)
     }
 }
 
@@ -810,24 +797,24 @@ impl Shell {
         }
         self.chat.picking_now = true;
         // Ours (`picker`): it opens in Downloads, and one that never shows is closed.
-        let owner = crate::hwnd().0 as isize;
+        let owner = crate::system::window::main();
         let title = t("chat.attach").to_string();
         // On a thread of its own, not the background pool: the picker needs COM single-threaded
         // there, and a pool thread may have been set multithreaded by another task.
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(crate::picker::pick(owner, &title));
+            let _ = tx.send(crate::system::picker::pick(owner, &title));
         });
-        let task = background::run(cx, "choosing files", move || rx.recv().unwrap_or(Ok(crate::picker::Picked::Cancelled)));
+        let task = background::run(cx, "choosing files", move || rx.recv().unwrap_or(Ok(crate::system::picker::Picked::Cancelled)));
         cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
             let r = task.await;
             let _ = this.update_in(cx, |s, window, cx| {
                 s.chat.picking = false;
                 s.chat.picking_now = false;
                 match r {
-                    Ok(crate::picker::Picked::Files(paths)) => s.attach_files(paths, window, cx),
-                    Ok(crate::picker::Picked::NotShown) => s.chat.error = Some(t("chat.picker_stuck").to_string()),
-                    Ok(crate::picker::Picked::Cancelled) => {}
+                    Ok(crate::system::picker::Picked::Files(paths)) => s.attach_files(paths, window, cx),
+                    Ok(crate::system::picker::Picked::NotShown) => s.chat.error = Some(t("chat.picker_stuck").to_string()),
+                    Ok(crate::system::picker::Picked::Cancelled) => {}
                     Err(e) => s.chat.error = Some(tf("chat.failed", &[("e", &e)]).to_string()),
                 }
                 if std::env::var_os("STREAMER_APP_TEST_GPUI").is_some() {

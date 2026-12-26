@@ -1416,21 +1416,21 @@ impl Shell {
         // The picker sits under the video windows: they hide while it is open (as the chat's).
         self.chat.picking = true;
         self.sync_videos_hidden(cx);
-        let owner = crate::hwnd().0 as isize;
+        let owner = crate::system::window::main();
         let title = t(if import { "set.profile_import" } else { "set.profile_export" }).trim_end_matches('…').to_string();
         const EXT: &str = "backseat-profile";
-        let kind = if import { crate::picker::Kind::One(EXT) } else { crate::picker::Kind::Save(format!("backseat.{EXT}"), EXT) };
+        let kind = if import { crate::system::picker::Kind::One(EXT) } else { crate::system::picker::Kind::Save(format!("backseat.{EXT}"), EXT) };
         let stuck = t("chat.picker_stuck").to_string();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let picked = crate::picker::pick_one(owner, &title, kind);
+            let picked = crate::system::picker::pick_one(owner, &title, kind);
             let r: Result<Option<(std::path::PathBuf, core::profile::Info)>, String> = match picked {
-                Ok(crate::picker::Picked::Files(p)) if !p.is_empty() => {
+                Ok(crate::system::picker::Picked::Files(p)) if !p.is_empty() => {
                     let path = p[0].clone();
                     let r = if import { core::profile::check(&path) } else { core::profile::export(&path, history) };
                     r.map(|info| Some((path, info)))
                 }
-                Ok(crate::picker::Picked::NotShown) => Err(stuck),
+                Ok(crate::system::picker::Picked::NotShown) => Err(stuck),
                 Ok(_) => Ok(None),
                 Err(e) => Err(e),
             };
@@ -2201,7 +2201,7 @@ impl Shell {
                 .when(!self.dialog_inline(), |d| {
                     d.on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| {
                         // (Nor one that only brings our window back in front.)
-                        if !gpui_kit::component::GlobalState::is_in_deferred_context(cx) && !crate::dialog_window::click_returns() {
+                        if !gpui_kit::component::GlobalState::is_in_deferred_context(cx) && !crate::system::dialog::click_returns() {
                             s.close_dialog(cx);
                         }
                     }))

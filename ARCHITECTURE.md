@@ -126,8 +126,9 @@ Calls into the operating system sit behind functions that say what they do, in m
 that. The logic around them does not know which system it runs on, so another system can be added
 later without rewriting it.
 
-*Today:* `protocol`, `server` and `nat` are free of Windows calls. In `media`, `backseat-core`
-and `app-gpui` they are still spread over many files.
+*Today:* `protocol`, `server` and `nat` are free of Windows calls. In `app-gpui` they are all in
+`system.rs` and `system/`, and a test refuses them anywhere else. In `media` and `backseat-core`
+they are still spread over many files.
 
 ### Shared controls instead of copies
 

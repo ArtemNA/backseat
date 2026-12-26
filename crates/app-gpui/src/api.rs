@@ -89,11 +89,7 @@ pub fn save(s: &Settings) {
 /// than run with a known token.
 pub fn new_token() -> String {
     let mut b = [0u8; 16];
-    let ok = unsafe {
-        use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
-        BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG).is_ok()
-    };
-    if !ok {
+    if !crate::system::random(&mut b) {
         eprintln!("api: no random numbers for a token");
         return String::new();
     }
