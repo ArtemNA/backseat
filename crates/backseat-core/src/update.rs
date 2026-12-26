@@ -518,17 +518,7 @@ pub fn run_installer(installer: &std::path::Path) -> Result<(), String> {
         return Ok(());
     }
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        std::process::Command::new("cmd")
-            .arg("/c")
-            .raw_arg(&line)
-            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
+    media::platform::process::run_line(&line).map_err(|e| e.to_string())?;
     Ok(())
 }
 

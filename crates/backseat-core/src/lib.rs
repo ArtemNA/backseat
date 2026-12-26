@@ -3791,7 +3791,7 @@ mod state_tests {
     /// Opened so that nobody else can read it, as an antivirus does.
     #[cfg(windows)]
     fn hold(p: &std::path::Path) -> std::fs::File {
-        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::fs::OpenOptionsExt; // windows: a test's own
         std::fs::OpenOptions::new().read(true).share_mode(0).open(p).unwrap()
     }
 
