@@ -487,8 +487,8 @@ export class Backseat extends EventTarget {
   setVerified(key, on) {
     this.places[0]?.chat.setVerified(key, on);
     this.#compared = null;
-    // Compared with them: nothing to wait for any more, in any room.
-    if (on) for (const place of this.places) for (const m of this.members(place)) if (m.key === key && m.trusted === false) place.chat.trust(m.id, key);
+    // Compared with them: nothing to wait for any more, in any room, also where they are not shown.
+    if (on) for (const place of this.places) for (const [id, k] of [...place.known]) if (k.key === key && k.trusted === false) place.chat.trust(id, key);
     this.#changed();
   }
 
