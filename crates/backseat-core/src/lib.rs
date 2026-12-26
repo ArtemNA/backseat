@@ -3477,10 +3477,11 @@ pub fn start(on_message: impl Fn(&Arc<App>, String) + Send + Sync + 'static) -> 
 #[cfg(test)]
 mod switch_tests {
     /// STREAMER_TEST_SERVER=ws://127.0.0.1:PORT/ws (a running server): in room A, a join to an
-    /// unreachable server fails and A stays the open room, still connected. Skipped without it.
+    /// unreachable server fails and A stays the open room, still connected.
     #[test]
+    #[ignore = "needs STREAMER_TEST_SERVER"]
     fn a_failed_join_keeps_the_open_room() {
-        let Ok(url) = std::env::var("STREAMER_TEST_SERVER") else { return };
+        let url = std::env::var("STREAMER_TEST_SERVER").expect("STREAMER_TEST_SERVER");
         let app = std::sync::Arc::new(super::App::default());
         super::connect(&app, &url, "keep-a", "Tester", None).expect("join A");
         assert!(super::connect(&app, "ws://127.0.0.1:9/ws", "keep-b", "Tester", None).is_err());
@@ -3500,8 +3501,9 @@ mod voice_room_tests {
     /// earlier rejoin, or of a failed join, does not close it while a newer rejoin or another
     /// join runs there; the end of that one does.
     #[test]
+    #[ignore = "needs STREAMER_TEST_SERVER"]
     fn a_room_whose_voice_is_coming_is_not_closed() {
-        let Ok(url) = std::env::var("STREAMER_TEST_SERVER") else { return };
+        let url = std::env::var("STREAMER_TEST_SERVER").expect("STREAMER_TEST_SERVER");
         media::init();
         let app = std::sync::Arc::new(super::App::default());
         let put = |room: &str| {
@@ -3527,6 +3529,13 @@ mod voice_room_tests {
         super::close_if_idle(&app, &b);
         assert!(!there(&b));
         super::leave_everything(&app, Duration::from_millis(300));
+    }
+
+    /// The server's address. Asked to run without what it needs, a test fails instead of
+    /// passing with nothing done.
+    fn server_and_voice() -> String {
+        std::env::var("STREAMER_APP_TEST_VOICE").expect("STREAMER_APP_TEST_VOICE");
+        std::env::var("STREAMER_TEST_SERVER").expect("STREAMER_TEST_SERVER")
     }
 
     /// One voice at a time in this process, as in the app: two at once (the test harness
@@ -3606,8 +3615,9 @@ mod voice_room_tests {
     /// STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE: the denoiser's strength changes in
     /// place: the same voice keeps running (no rejoin the others would hear).
     #[test]
+    #[ignore = "needs STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE"]
     fn strength_changes_without_rejoining() {
-        let (Ok(url), Ok(_)) = (std::env::var("STREAMER_TEST_SERVER"), std::env::var("STREAMER_APP_TEST_VOICE")) else { return };
+        let url = server_and_voice();
         let _one = one_voice();
         // The denoiser in the pipeline although the microphone is a test tone.
         std::env::set_var("STREAMER_DEBUG_VOICE_DENOISE_TONE", "1");
@@ -3629,8 +3639,9 @@ mod voice_room_tests {
     /// STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE: leaving voice while a settings change
     /// rejoins it: the voice does not come back (its microphone would stay open, out of reach).
     #[test]
+    #[ignore = "needs STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE"]
     fn leaving_during_a_rejoin_stays_left() {
-        let (Ok(url), Ok(_)) = (std::env::var("STREAMER_TEST_SERVER"), std::env::var("STREAMER_APP_TEST_VOICE")) else { return };
+        let url = server_and_voice();
         let _one = one_voice();
         media::init();
         let app = std::sync::Arc::new(super::App::default());
@@ -3650,8 +3661,9 @@ mod voice_room_tests {
     /// STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE: leave and join again at once while a
     /// settings change rejoins: the voice joined last stays.
     #[test]
+    #[ignore = "needs STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE"]
     fn joining_again_during_a_rejoin_stays_joined() {
-        let (Ok(url), Ok(_)) = (std::env::var("STREAMER_TEST_SERVER"), std::env::var("STREAMER_APP_TEST_VOICE")) else { return };
+        let url = server_and_voice();
         let _one = one_voice();
         media::init();
         let app = std::sync::Arc::new(super::App::default());
@@ -3676,8 +3688,9 @@ mod voice_room_tests {
     /// rejoins the voice keeps the first room in the background with its voice (it was closed: the
     /// voice gone without a word).
     #[test]
+    #[ignore = "needs STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE"]
     fn switching_rooms_during_a_rejoin_keeps_the_voice() {
-        let (Ok(url), Ok(_)) = (std::env::var("STREAMER_TEST_SERVER"), std::env::var("STREAMER_APP_TEST_VOICE")) else { return };
+        let url = server_and_voice();
         let _one = one_voice();
         media::init();
         let app = std::sync::Arc::new(super::App::default());
@@ -3699,8 +3712,9 @@ mod voice_room_tests {
     /// B, A's microphone could not open at all): A's rejoin, no longer the owner, does not open a
     /// microphone in the closed room.
     #[test]
+    #[ignore = "needs STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE"]
     fn a_rejoin_into_a_closed_room_does_not_open_the_microphone() {
-        let (Ok(url), Ok(_)) = (std::env::var("STREAMER_TEST_SERVER"), std::env::var("STREAMER_APP_TEST_VOICE")) else { return };
+        let url = server_and_voice();
         let _one = one_voice();
         media::init();
         let app = std::sync::Arc::new(super::App::default());
@@ -3728,8 +3742,9 @@ mod voice_room_tests {
     /// room A, the user switches to B (A stays in the background for the rejoin) and leaves
     /// voice: A, idle, is closed then instead of staying online.
     #[test]
+    #[ignore = "needs STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE"]
     fn a_room_kept_for_a_dropped_rejoin_closes() {
-        let (Ok(url), Ok(_)) = (std::env::var("STREAMER_TEST_SERVER"), std::env::var("STREAMER_APP_TEST_VOICE")) else { return };
+        let url = server_and_voice();
         let _one = one_voice();
         media::init();
         let app = std::sync::Arc::new(super::App::default());
@@ -3755,8 +3770,9 @@ mod voice_room_tests {
     /// in voice. The second comes while the first rejoins (no voice to rejoin then); the voice
     /// still ends up built with it.
     #[test]
+    #[ignore = "needs STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE"]
     fn quick_second_change_reaches_the_voice() {
-        let (Ok(url), Ok(_)) = (std::env::var("STREAMER_TEST_SERVER"), std::env::var("STREAMER_APP_TEST_VOICE")) else { return };
+        let url = server_and_voice();
         let _one = one_voice();
         media::init();
         let app = std::sync::Arc::new(super::App::default());
@@ -3777,10 +3793,11 @@ mod voice_room_tests {
     /// STREAMER_TEST_SERVER (a running server) and STREAMER_APP_TEST_VOICE (a tone, silent):
     /// in voice in room A, then room B opens (A stays in the background for its voice). A
     /// settings change that joins voice again does it in A, not in B; leaving voice then
-    /// closes A (nothing left to do there). Skipped without them.
+    /// closes A (nothing left to do there).
     #[test]
+    #[ignore = "needs STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE"]
     fn voice_stays_in_its_room() {
-        let (Ok(url), Ok(_)) = (std::env::var("STREAMER_TEST_SERVER"), std::env::var("STREAMER_APP_TEST_VOICE")) else { return };
+        let url = server_and_voice();
         let _one = one_voice();
         media::init();
         let app = std::sync::Arc::new(super::App::default());
