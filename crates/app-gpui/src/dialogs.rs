@@ -1574,7 +1574,9 @@ impl Shell {
             return;
         }
         self.close_dialog(cx);
-        self.open_conv(Some(conv), window, cx);
+        self.open_conv(Some(conv.clone()), window, cx);
+        // Packing takes a while: another chat may be open then. What is written stays in the box.
+        let room = self.chat.via();
         let out = media::paths::reports().join(format!("backseat-logs-{}.tar.gz", chat::now_ms()));
         let task = background::run(cx, "packing the logs", {
             let out = out.clone();
@@ -1582,10 +1584,10 @@ impl Shell {
         });
         cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
             let r = task.await;
-            let _ = this.update_in(cx, |s, window, cx| match r {
+            let _ = this.update(cx, |s, cx| match r {
                 Ok(n) => {
                     eprintln!("logs: packed {n} bytes for a private chat");
-                    s.share_files(vec![out], window, cx);
+                    s.share(room, conv, String::new(), vec![out], cx);
                 }
                 Err(e) => {
                     s.chat.error = Some(e);

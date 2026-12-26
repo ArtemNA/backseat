@@ -13,7 +13,11 @@ pub struct Unsent {
 }
 
 #[derive(Default)]
-pub struct List(Vec<Unsent>);
+pub struct List {
+    all: Vec<Unsent>,
+    /// Chats that changed their name: from, to.
+    renamed: Vec<(String, String)>,
+}
 
 /// What goes back into the chat on screen.
 #[derive(Debug, Default, PartialEq)]
@@ -24,24 +28,29 @@ pub struct Back {
 }
 
 impl List {
-    pub fn add(&mut self, u: Unsent) {
-        self.0.push(u);
+    pub fn add(&mut self, mut u: Unsent) {
+        // Sent before its chat changed its name.
+        if let Some((_, to)) = self.renamed.iter().find(|(from, _)| *from == u.conv) {
+            u.conv = to.clone();
+        }
+        self.all.push(u);
     }
 
     /// The chat `from` turned out to be `to` (`Drafts::goes_on_as`).
     pub fn goes_on_as(&mut self, from: &str, to: &str) {
-        for u in self.0.iter_mut().filter(|u| u.conv == from) {
+        for u in self.all.iter_mut().filter(|u| u.conv == from) {
             u.conv = to.to_string();
         }
+        self.renamed.push((from.to_string(), to.to_string()));
     }
 
     /// Takes out what is for chat `conv`, now on screen. A text waits until the box is free
     /// (something new typed there stays), one at a time.
     pub fn take(&mut self, conv: &str, box_free: bool) -> Back {
         // STREAMER_DEBUG_UNSENT_ANYWHERE: into whatever chat is open, the old way (the spoiled variant).
-        let anywhere = !self.0.is_empty() && std::env::var_os("STREAMER_DEBUG_UNSENT_ANYWHERE").is_some();
+        let anywhere = !self.all.is_empty() && std::env::var_os("STREAMER_DEBUG_UNSENT_ANYWHERE").is_some();
         let mut back = Back::default();
-        for u in self.0.iter_mut().filter(|u| u.conv == conv || anywhere) {
+        for u in self.all.iter_mut().filter(|u| u.conv == conv || anywhere) {
             if !u.error.is_empty() {
                 back.error = Some(std::mem::take(&mut u.error));
             }
@@ -50,7 +59,7 @@ impl List {
                 back.text = Some(std::mem::take(&mut u.text));
             }
         }
-        self.0.retain(|u| !(u.text.is_empty() && u.error.is_empty() && u.files.is_empty()));
+        self.all.retain(|u| !(u.text.is_empty() && u.error.is_empty() && u.files.is_empty()));
         back
     }
 }
@@ -91,5 +100,9 @@ mod tests {
         l.goes_on_as("room:D", "dm:ann");
         assert_eq!(l.take("room:D", true), Back::default());
         assert_eq!(l.take("dm:ann", true).text.as_deref(), Some("hi"));
+        // Failed only after that.
+        l.add(unsent("room:D", "late"));
+        assert_eq!(l.take("room:D", true), Back::default());
+        assert_eq!(l.take("dm:ann", true).text.as_deref(), Some("late"));
     }
 }
