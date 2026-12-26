@@ -354,20 +354,28 @@ fn levels() -> (u64, u64) {
 /// The picture's wait for the sound, as `wait_queue` sets it: ms in the low 32 bits, when it was
 /// set in the high ones (tenths of a second since the first use).
 pub fn pack_wait(ms: u64) -> u64 {
-    (tenths_now() << 32) | ms.min(u32::MAX as u64)
+    (tenths_now() << 32) | ms.min(UNPACED_MS - 1)
 }
 
 /// The wait packed by `pack_wait`, or 0 when it was last set over a second ago: the sound stopped
 /// (its sharing ended, its branch is gone) and nothing would ever bring the picture's wait down,
 /// up to `RESERVE_CAP_MS` late for good (review, 2026-12-05).
 pub fn fresh_wait(v: u64) -> u64 {
-    if tenths_now().saturating_sub(v >> 32) > 10 { 0 } else { v & u32::MAX as u64 }
+    let ms = v & u32::MAX as u64;
+    if tenths_now().saturating_sub(v >> 32) > 10 || ms == UNPACED_MS { 0 } else { ms }
 }
 
-/// Set in place of `pack_wait` by a stream sound that does not go through `wait_queue` (through
-/// the voice's shared output, or tests' paths): the picture waits for nothing, as before, and
-/// keeps no reserve of its own (it would run behind that sound; review, 2026-12-05).
-pub const SOUND_UNPACED: u64 = u64::MAX;
+/// In the low bits of `pack_wait`'s value: the sound does not go through `wait_queue`.
+const UNPACED_MS: u64 = u32::MAX as u64;
+
+/// Set in place of `pack_wait` with every buffer of a stream sound that does not go through
+/// `wait_queue` (through the voice's shared output, or tests' paths): the picture waits for
+/// nothing, as before, and keeps no reserve of its own (it would run behind that sound; review,
+/// 2026-12-05). With the time, as `pack_wait`: once that sound stops, the picture keeps its own
+/// reserve again (set once for good, it kept none until the stream ended).
+pub fn unpaced_wait() -> u64 {
+    (tenths_now() << 32) | UNPACED_MS
+}
 
 /// Whether the sound set the wait packed by `pack_wait` within the last second (it flows).
 pub fn sound_alive(v: u64) -> bool {
@@ -911,5 +919,17 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1250));
         assert_eq!(fresh_wait(v), 0, "a second and more: none");
         assert_eq!(fresh_wait(pack_wait(90)), 90, "set again");
+    }
+
+    /// A sound that sets no wait (through the voice's shared output) holds the picture's own
+    /// reserve back only while it flows.
+    #[test]
+    fn an_unpaced_sound_counts_only_while_it_flows() {
+        let v = unpaced_wait();
+        assert!(sound_alive(v), "it flows");
+        assert_eq!(fresh_wait(v), 0, "the picture waits for nothing");
+        std::thread::sleep(Duration::from_millis(1250));
+        assert!(!sound_alive(v), "it stopped: the picture keeps its own reserve again");
+        assert_ne!(fresh_wait(pack_wait(u64::MAX)), 0, "a long wait is not taken for it");
     }
 }
