@@ -34,6 +34,31 @@ fn flag(key: &str) -> bool {
     settings().get(key).and_then(|v| v.as_bool()) != Some(false)
 }
 
+/// Whether the sounds under `key` are on. Up to 0.6.0-beta.5 "voiceSounds" was the one switch
+/// for messages, voice and streams: who turned it off hears none of them until they choose anew.
+pub fn sound_on(key: &str) -> bool {
+    sound_in(&settings(), key)
+}
+
+const SOUNDS: [&str; 3] = ["messageSounds", "voiceSounds", "streamSounds"];
+
+fn sound_in(st: &serde_json::Map<String, serde_json::Value>, key: &str) -> bool {
+    let of = |k: &str| st.get(k).and_then(|v| v.as_bool());
+    of(key).or_else(|| of("voiceSounds")).unwrap_or(true)
+}
+
+/// Turns the sounds under `key` on or off, and those alone.
+pub fn set_sound(key: &str, on: bool) {
+    for (k, v) in sound_changes(&settings(), key, on) {
+        crate::set_setting(k, serde_json::Value::Bool(v));
+    }
+}
+
+/// What to save for that: every switch, so that none follows "voiceSounds" any more.
+fn sound_changes(st: &serde_json::Map<String, serde_json::Value>, key: &str, on: bool) -> [(&'static str, bool); 3] {
+    SOUNDS.map(|k| (k, if k == key { on } else { sound_in(st, k) }))
+}
+
 /// Whether the saved noise choice means DeepFilterNet: all but "off" and the WebRTC levels.
 pub fn denoiser_on(noise: &str) -> bool {
     noise != "off" && !media::voice::WEBRTC_LEVELS.contains(&noise)
@@ -47,7 +72,9 @@ pub fn saved() -> core::VoiceSettings {
         mic: voice_pref("mic"),
         speakers: voice_pref("out"),
         ptt_key: ptt.then(|| i32::from_str_radix(key.trim_start_matches("0x"), 16).ok()).flatten(),
-        event_sounds: flag("voiceSounds"),
+        message_sounds: sound_on("messageSounds"),
+        voice_sounds: sound_on("voiceSounds"),
+        stream_sounds: sound_on("streamSounds"),
         ptt_sounds: flag("pttSounds"),
         threshold: threshold(),
         // Off unless chosen: the stream's sound stays exactly as without voice chat.
@@ -144,7 +171,7 @@ pub fn apply_settings(c: &std::sync::Arc<core::App>) {
     // is made: at the next start.
     media::playback::set_compatible_output(settings().get("voiceCompatOutput").and_then(|v| v.as_bool()).unwrap_or(false));
     let s = saved();
-    eprintln!("voice settings: mic {} speakers {} push-to-talk {:?} sounds {}/{}", if s.mic.is_some() { "chosen" } else { "default" }, if s.speakers.is_some() { "chosen" } else { "default" }, s.ptt_key, s.event_sounds, s.ptt_sounds);
+    eprintln!("voice settings: mic {} speakers {} push-to-talk {:?} sounds {}/{}/{}/{}", if s.mic.is_some() { "chosen" } else { "default" }, if s.speakers.is_some() { "chosen" } else { "default" }, s.ptt_key, s.message_sounds, s.voice_sounds, s.stream_sounds, s.ptt_sounds);
     core::set_voice_settings(c, s);
 }
 
@@ -522,6 +549,26 @@ mod tests {
         // (0.4 times 100 is not 40 exactly.)
         assert_eq!(heard_otherwise(&[1, 2], |id| (id == 2).then_some(quiet), |_| Heard { volume: 40.000001, muted: true }), []);
         assert_eq!(heard_otherwise(&[2], |_| Some(quiet), |_| as_sent).len(), 1, "our voice made again, with the same members");
+    }
+
+    #[test]
+    fn one_sound_switch_does_not_move_the_others() {
+        let st = |v: serde_json::Value| v.as_object().unwrap().clone();
+        let all = |st: &serde_json::Map<String, serde_json::Value>| super::SOUNDS.map(|k| super::sound_in(st, k));
+        assert_eq!(all(&st(serde_json::json!({}))), [true; 3]);
+        // The one switch of 0.6.0-beta.5, off: silent as before.
+        assert_eq!(all(&st(serde_json::json!({ "voiceSounds": false }))), [false; 3]);
+        for before in [serde_json::json!({}), serde_json::json!({ "voiceSounds": false }), serde_json::json!({ "voiceSounds": true })] {
+            for (i, key) in super::SOUNDS.into_iter().enumerate() {
+                let mut now = st(before.clone());
+                let mut expected = all(&now);
+                expected[i] = !expected[i];
+                for (k, v) in super::sound_changes(&now.clone(), key, expected[i]) {
+                    now.insert(k.into(), v.into());
+                }
+                assert_eq!(all(&now), expected, "{before} {key}");
+            }
+        }
     }
 
     #[test]
