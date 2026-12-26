@@ -1013,8 +1013,9 @@ impl Voice {
             e.wait = wait;
         }
         if let Ok(p) = crate::playback::get() {
-            // The wait before the speakers (the mixer's room included) and their own buffer.
-            self.out_ms.store((p.render_latency() + p.device_buffer()).mseconds(), Ordering::Relaxed);
+            // The wait before the speakers (the mixer's room and our margin included) and the
+            // device's own buffer.
+            self.out_ms.store(p.heard_after().mseconds(), Ordering::Relaxed);
         }
     }
 
