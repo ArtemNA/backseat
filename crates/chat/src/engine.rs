@@ -673,7 +673,7 @@ impl Engine {
     /// what we have.
     fn let_in(&self, peer: PeerId, p: &mut Peer, key: &str, now: i64, out: &mut Vec<(PeerId, String)>) {
         let own = key == self.my_key;
-        p.admitted = true;
+        (p.admitted, p.uninvited) = (true, false);
         if !self.push.here() {
             out.push((peer, frame(&Frame::Here { active: false })));
         }
@@ -769,8 +769,8 @@ impl Engine {
                 Write::Secrets(secrets, word) => {
                     self.with_secrets(|s, room| {
                         // One the user let in may have been told anything by those they met
-                        // before: enough where we are sure of none, and never beside one we are.
-                        let sure = word == Word::Secret || word == Word::User && s.sure_secrets(room)?.is_empty();
+                        // before: enough where there is no other secret here than theirs.
+                        let sure = word == Word::Secret || word == Word::User && s.sure_secrets(room)?.is_empty() && s.secrets(room)?.iter().all(|h| secrets.contains(h));
                         s.keep_secrets(room, &secrets, if sure { Source::Sure } else { Source::Heard })
                     });
                 }
@@ -2706,6 +2706,29 @@ pub(crate) mod tests {
         n.engines[&2].set_verified(n.engines[&1].my_key(), true);
         n.link(1, 2);
         assert!(came(&n, 1) == Some((true, false)) && secrets(&n, 1).is_empty());
+    }
+
+    /// An old member has the room's secret only from another one's word. Someone they trust who made
+    /// a secret of their own does not take its place: guests by the links that are out come in.
+    #[test]
+    fn trust_does_not_push_out_the_rooms_secret() {
+        let mut n = people(&[(1, "A"), (2, "B"), (3, "D"), (4, "G")]);
+        n.link(1, 2);
+        let secret = n.engines[&1].invite_secret().unwrap();
+        n.pump();
+        n.engines[&3].invite_secret().unwrap();
+        n.link(2, 3);
+        trust_each_other(&n, 2, 3);
+        n.unlink(2, 3);
+        n.link(2, 3);
+        assert_eq!(secrets(&n, 2), [secret.clone()]);
+        n.engines[&4].came_with_secret(&secret);
+        n.link(2, 4);
+        assert_eq!(came(&n, 2), Some((true, false)));
+        // Trusting the one it is from makes it sure.
+        n.engines[&2].trust("A", n.engines[&1].my_key());
+        n.engines[&2].on_frame(1, &frame(&Frame::Secrets { secrets: vec![secret.clone()] }));
+        assert_eq!(n.engines[&2].read(|s| s.sure_secrets(n.engines[&2].room())).unwrap(), [secret]);
     }
 
     /// A secret that comes between someone's proof and the end of their handshake counts for them.

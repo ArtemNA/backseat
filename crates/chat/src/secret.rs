@@ -46,14 +46,15 @@ pub fn or_new(store: &mut dyn ChatStore, room: &str) -> Result<Vec<String>, Stri
     if had.is_empty() { store.keep_secrets(room, &[new_secret()], Source::Own) } else { Ok(had) }
 }
 
-/// Keeps `secret`, of the invite we came by, unless we are sure of one for the room already: a link
-/// from anyone else never lets its maker into a room we are in.
+/// Keeps `secret`, of the invite we came by, unless we are sure of one for the room already: from
+/// then on no link lets its maker in with us.
 pub fn first(store: &mut dyn ChatStore, room: &str, secret: &str) -> Result<Vec<String>, String> {
     let had = store.sure_secrets(room)?;
     match parse_secret(secret) {
         // (Who was let in here before it came is not told it by us: `Engine::tells`.)
         Some(s) if had.is_empty() => {
             let how = if store.knows_anyone(room)? { Source::Sure } else { Source::Own };
+            store.forget_heard(room)?;
             store.keep_secrets(room, &[s], how)
         }
         _ => store.secrets(room),

@@ -716,10 +716,10 @@ pub fn set_verified(key: &str, on: bool) {
     drop(st);
     let key = key.to_string();
     let _ = crate::in_order(move || {
-        held.iter().for_each(|(room, peer)| trust_held(room, *peer, &key));
         if let Err(e) = store().and_then(|mut s| chat::ChatStore::set_verified(&mut s, &key, on)) {
             eprintln!("chat: cannot keep a compared key: {e}");
         }
+        held.iter().for_each(|(room, peer)| trust_held(room, *peer, &key));
     });
 }
 

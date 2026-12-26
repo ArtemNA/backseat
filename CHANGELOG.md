@@ -6,7 +6,7 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **An invite link carries a secret of the room.** *Copy invite* now gives a link with a secret in it that is not sent to the server, and the QR code on the invite's page has it too. Whoever joins by such a link is let in at once, as before. Someone new who comes without it, by the bare code or an older link, is shown as such, and chat, files, voice and stream with them wait for your *Trust*. People you already know in a room stay known, and rooms, links and friends on 0.5.4 go on working.
 
-- A room you already have gets its secret when its invite is first copied, and the people you know there on this version get it from you as you meet.
+- A room you already have gets its secret when its invite is first copied, and whoever is known there by then gets it from you as you meet. For a room where every member came by a link with a secret, make a new one.
 - Someone new and someone on 0.5.4 or 0.6.0-beta.4 ask each other's *Trust* once.
 - Came by the code and wait? Open the full link: you are let in at once.
 - The phone and the browser do the same.

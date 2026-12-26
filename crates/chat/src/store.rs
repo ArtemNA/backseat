@@ -21,7 +21,8 @@ pub struct DaySum {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Source {
     /// From a member nothing speaks for but the server and an earlier meeting. One at most, only
-    /// while there is no other, and never told on: whoever has it is known by it, no more.
+    /// while there is no other, and told to no member: whoever has it is known by it. (Our invites
+    /// carry it: it is the room's, as far as we know.)
     Heard = 0,
     /// Of an invite opened after we had met people there, or from a member something speaks for.
     Sure = 1,
@@ -133,8 +134,13 @@ pub trait ChatStore: Send {
         let _ = room;
         Ok(vec![])
     }
+    /// Drops the one that is only `Source::Heard`.
+    fn forget_heard(&mut self, room: &str) -> Result<(), String> {
+        let _ = room;
+        Ok(())
+    }
     /// Keeps these too, as `how` says, and gives all there are then: `secret::MAX_SECRETS` at most
-    /// (one kept never gives way: links with it are out).
+    /// that we are sure of (one kept never gives way: links with it are out).
     fn keep_secrets(&mut self, room: &str, secrets: &[String], how: Source) -> Result<Vec<String>, String> {
         let _ = (room, secrets, how);
         Ok(vec![])
@@ -544,15 +550,19 @@ impl ChatStore for SqliteStore {
         self.secrets_from(room, Source::Sure)
     }
 
+    fn forget_heard(&mut self, room: &str) -> Result<(), String> {
+        self.db.execute("DELETE FROM room_secrets WHERE room = ?1 AND how = ?2", params![room, Source::Heard as i64]).map(|_| ()).map_err(e)
+    }
+
     fn keep_secrets(&mut self, room: &str, secrets: &[String], how: Source) -> Result<Vec<String>, String> {
         let had = self.secrets(room)?;
         if how == Source::Heard && !had.is_empty() || secrets.is_empty() {
             return Ok(had);
         }
         let tx = self.db.transaction().map_err(e)?;
-        tx.execute("DELETE FROM room_secrets WHERE room = ?1 AND how = ?2", params![room, Source::Heard as i64]).map_err(e)?;
         for s in &secrets[..if how == Source::Heard { 1 } else { secrets.len() }] {
-            let sql = "INSERT OR IGNORE INTO room_secrets (room, secret, how) SELECT ?1, ?2, ?3 WHERE (SELECT count(*) FROM room_secrets WHERE room = ?1) < ?4";
+            let sql = "INSERT OR IGNORE INTO room_secrets (room, secret, how) SELECT ?1, ?2, ?3 WHERE (SELECT count(*) FROM room_secrets WHERE room = ?1 AND how > 0) < ?4 \
+                       ON CONFLICT (room, secret) DO UPDATE SET how = max(how, excluded.how)";
             tx.execute(sql, params![room, s, how as i64, crate::secret::MAX_SECRETS as i64]).map_err(e)?;
         }
         tx.commit().map_err(e)?;
@@ -912,11 +922,16 @@ mod tests {
     fn a_room_keeps_no_more_than_so_many_secrets() {
         let mut s = SqliteStore::memory().unwrap();
         let many: Vec<String> = (0..crate::secret::MAX_SECRETS * 3).map(|_| crate::secret::new_secret()).collect();
-        // Only heard of: one, until there is a better one.
+        // Only heard of: one, the first.
         assert_eq!(s.keep_secrets("room:r", &many[..3], Source::Heard).unwrap(), many[..1]);
         assert_eq!(s.keep_secrets("room:r", &many[1..3], Source::Heard).unwrap(), many[..1]);
         assert!(s.sure_secrets("room:r").unwrap().is_empty());
-        assert_eq!(s.keep_secrets("room:r", &many[1..2], Source::Sure).unwrap(), many[1..2]);
+        assert_eq!(s.keep_secrets("room:r", &many[1..2], Source::Sure).unwrap(), [many[1].clone(), many[0].clone()]);
+        assert_eq!(s.keep_secrets("room:q", &many[..1], Source::Heard).unwrap(), many[..1]);
+        assert_eq!(s.keep_secrets("room:q", &many[..1], Source::Sure).unwrap(), s.sure_secrets("room:q").unwrap(), "the same one, sure now");
+        s.forget_heard("room:r").unwrap();
+        s.forget_heard("room:q").unwrap();
+        assert_eq!(s.secrets("room:r").unwrap(), many[1..2]);
         assert!(!s.has_own_secret("room:r").unwrap());
         s.keep_secrets("room:r", &many[2..3], Source::Own).unwrap();
         assert!(s.has_own_secret("room:r").unwrap());
