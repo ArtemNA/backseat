@@ -432,6 +432,12 @@ pub fn nobody_to_stream(s: &Snapshot) -> bool {
     reaches_nobody(s.peers.iter().filter(|p| !p.me).map(|p| p.streams), &s.hidden_waits)
 }
 
+/// The ways of a stream that the user is told of: not of `unseen` members, nor of `ours` (our own
+/// devices) that it cannot reach.
+fn told_ways(ways: impl IntoIterator<Item = (u64, bool)>, ours: &[u64], unseen: &[u64]) -> Vec<Option<bool>> {
+    ways.into_iter().filter(|(id, way)| !unseen.contains(id) && (*way || !ours.contains(id))).map(|(_, way)| Some(way)).collect()
+}
+
 /// `waits`: who has no link with us only because we are hidden (`hidden::waiting`). A stream shows
 /// us, and they may have a direct one.
 fn reaches_nobody(ways: impl IntoIterator<Item = Option<bool>>, waits: &[String]) -> bool {
@@ -3023,9 +3029,10 @@ fn go_live_now(app: &Arc<App>, s: Arc<Session>, req: GoLive) -> Result<(), Strin
     }
     let ways = s.chat().map(|c| c.stream_ways()).unwrap_or_default();
     // Without those of our own devices that it cannot reach: the dialog leaves them out too, and
-    // would not say why.
+    // would not say why. The same for members who are not shown.
     let ours = chats::our_devices(&s.room);
-    if reaches_nobody(ways.into_iter().filter(|(id, way)| *way || !ours.contains(id)).map(|(_, way)| Some(way)), &hidden::waiting(&s)) {
+    let unseen: Vec<u64> = s.peers().iter().filter(|p| p.hidden).map(|p| p.id).collect();
+    if reaches_nobody(told_ways(ways, &ours, &unseen), &hidden::waiting(&s)) {
         return Err(NOBODY_TO_STREAM.into());
     }
     quiet_background(app);
@@ -3148,7 +3155,16 @@ fn own_end(reason: &str) -> bool {
 
 #[cfg(test)]
 mod hidden_stream_tests {
-    use super::reaches_nobody;
+    use super::{reaches_nobody, told_ways};
+
+    /// Alone as far as we see: a stream may start, as with nobody here.
+    #[test]
+    fn one_not_shown_does_not_refuse_our_stream() {
+        assert!(reaches_nobody(told_ways([(7, false)], &[], &[]), &[]));
+        assert!(!reaches_nobody(told_ways([(7, false)], &[], &[7]), &[]));
+        assert!(reaches_nobody(told_ways([(7, true), (8, false)], &[], &[7]), &[]), "as the button says");
+        assert!(!reaches_nobody(told_ways([(7, false)], &[7], &[]), &[]));
+    }
 
     #[test]
     fn one_who_waits_for_us_to_be_shown_may_watch() {
