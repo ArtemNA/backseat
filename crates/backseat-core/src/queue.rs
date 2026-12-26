@@ -7,6 +7,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -71,6 +72,8 @@ struct Queues {
 static QUEUES: Mutex<Option<Queues>> = Mutex::new(None);
 /// A brief action ended.
 static BRIEF_ENDED: Condvar = Condvar::new();
+/// `run_brief` was asked for.
+static APP_ENDS: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static INSIDE: Cell<bool> = const { Cell::new(false) };
@@ -94,9 +97,10 @@ pub fn add_brief<R: Send + 'static>(group: Group, f: impl FnOnce() -> R + Send +
 }
 
 /// The app ends: runs the waiting brief actions of every queue now, each queue's in its order,
-/// after the brief ones already running (for half of `limit` at most: a text whose preview is
-/// slow must not cost the ones behind it). Waits for them at most `limit`.
+/// after the brief ones already running (for half of `limit` at most: one that hangs must not
+/// cost the ones behind it). Waits for them at most `limit`.
 pub fn run_brief(limit: Duration) {
+    APP_ENDS.store(true, Ordering::SeqCst);
     // (A test's own queues are its own to end.)
     #[cfg(test)]
     let of = |g: &Group| !matches!(g, Group::Test(_));
@@ -139,6 +143,25 @@ fn run_brief_of(limit: Duration, of: impl Fn(&Group) -> bool) {
         Ok(_) if done.recv_timeout(until.saturating_duration_since(Instant::now())) == Err(RecvTimeoutError::Timeout) => eprintln!("queue: they did not end in {} ms", limit.as_millis()),
         Ok(_) => {}
         Err(e) => eprintln!("queue: no thread for them: {e}"),
+    }
+}
+
+/// The answer of `f`, which an action can do without: None as soon as the app ends (`f` is left
+/// to itself then), so that the action itself is still done.
+pub fn unless_app_ends<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> Option<R> {
+    unless(|| APP_ENDS.load(Ordering::SeqCst), f)
+}
+
+fn unless<R: Send + 'static>(ends: impl Fn() -> bool, f: impl FnOnce() -> R + Send + 'static) -> Option<R> {
+    let (tx, rx) = channel();
+    let work = std::thread::Builder::new().name("queue-extra".into()).spawn(move || drop(tx.send(f())));
+    work.inspect_err(|e| eprintln!("queue: no thread for an extra: {e}")).ok()?;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(r) => return Some(r),
+            Err(RecvTimeoutError::Timeout) if !ends() => {}
+            Err(_) => return None,
+        }
     }
 }
 
@@ -375,6 +398,17 @@ mod tests {
         begun.recv_timeout(LONG).unwrap();
         run_brief_of(Duration::from_millis(600), |g| *g == Test("running"));
         assert_eq!(noted(&log).last().unwrap(), "behind");
+        drop(go);
+    }
+
+    #[test]
+    fn an_extra_is_done_without_as_the_app_ends() {
+        assert_eq!(unless(|| false, || 7), Some(7));
+        assert_eq!(unless(|| false, || panic!("a test's own")), None::<()>);
+        let (go, held) = channel::<()>();
+        let (ended, end) = channel();
+        std::thread::spawn(move || ended.send(unless(|| true, move || held.recv().is_ok())));
+        assert_eq!(end.recv_timeout(LONG), Ok(None));
         drop(go);
     }
 

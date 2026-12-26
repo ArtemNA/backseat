@@ -105,6 +105,8 @@ pub fn watch_drags(h: isize) {
             *FROM.lock().unwrap() = at(h);
         }
         let moved = msg == WM_EXITSIZEMOVE && *FROM.lock().unwrap() != at(h);
+        // GPUI takes the maximize button's click itself: no system command comes of it.
+        let button = button || (msg == WM_NCLBUTTONUP && wp.0 as u32 == HTMAXBUTTON);
         if button || moved {
             DRAGGED.store(true, Ordering::SeqCst);
         }

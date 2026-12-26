@@ -1381,8 +1381,10 @@ fn chat_send_now(room: &str, conv: &str, text: &str, previews: bool) -> Result<(
     if !alive {
         return Err("offline".into());
     }
-    let embeds = if previews { chat::markup::links(text).into_iter().take(chat::model::MAX_EMBEDS).filter_map(|u| preview_of(&u)).collect() } else { vec![] };
-    e.send_with(conv, text, None, embeds).map(|_| ()).map_err(|e| format!("{e:?}"))
+    let links: Vec<String> = if previews { chat::markup::links(text).into_iter().take(chat::model::MAX_EMBEDS).map(|u| u.to_string()).collect() } else { vec![] };
+    // A slow page must not cost the text as the app ends: it goes without a preview then.
+    let embeds = if links.is_empty() { None } else { queue::unless_app_ends(move || links.iter().filter_map(|u| preview_of(u)).collect()) };
+    e.send_with(conv, text, None, embeds.unwrap_or_default()).map(|_| ()).map_err(|e| format!("{e:?}"))
 }
 
 /// A link's preview; a page that breaks our reading of it has none, the message goes all the same.
