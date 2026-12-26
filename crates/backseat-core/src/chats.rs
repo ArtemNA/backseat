@@ -8,7 +8,7 @@
 use crate::queue;
 use chat::{Embed, Engine, Event, Identity};
 use media::session::Session;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -41,6 +41,24 @@ pub fn set_sounds(on: bool) {
     SOUNDS.store(on, Ordering::Relaxed);
 }
 
+/// Whether messages have a sound (`VoiceSettings::message_sounds`).
+pub(crate) fn sounds() -> bool {
+    SOUNDS.load(Ordering::Relaxed)
+}
+
+/// Where the messages of the chat on screen are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Shown {
+    /// In its history: what comes is read by that.
+    #[default]
+    History,
+    /// The history is closed, and new ones show for a while over the stream watched: seen as they
+    /// come, not read.
+    OverStream,
+    /// Nowhere (our own stream's page, another tab of a narrow window).
+    Nowhere,
+}
+
 struct RoomChat {
     session: Weak<Session>,
     engine: Arc<Engine>,
@@ -54,9 +72,8 @@ struct State {
     unread: HashMap<String, u32>,
     /// The chat on screen (its new messages are read at once).
     viewing: Option<(String, String)>,
-    /// Its messages are not on screen (a stream watched with the chat history closed, our own
-    /// stream's page): what comes is not read by that.
-    history_closed: bool,
+    /// Where its messages are.
+    shown: Shown,
     /// The last name seen for each key.
     names: HashMap<String, String>,
     /// Our uploads: by file, each member's (bytes sent, size).
@@ -810,12 +827,11 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
             }
             // A private chat is one, whichever room it came through (it lives on "Home").
             let dm = msg.conv.starts_with("dm:");
-            let here = st.viewing.as_ref().is_some_and(|(_, c)| *c == msg.conv);
             count_again = msg.author != my;
             // A sound for a new message from someone else, unless it shows in front of us now.
             // (Not for ones caught up on after being away.)
-            let seen_now = here && FOCUSED.load(Ordering::Relaxed);
-            if live && msg.author != my && !seen_now && SOUNDS.load(Ordering::Relaxed) {
+            let seen_now = st.seen_coming(&msg.conv) && FOCUSED.load(Ordering::Relaxed);
+            if live && msg.author != my && !seen_now && sounds() {
                 let mut last = LAST_DING.lock().unwrap();
                 if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2)) {
                     *last = Some(std::time::Instant::now());
@@ -1175,41 +1191,46 @@ fn read_soon(convs: Vec<String>) {
 impl State {
     /// How many messages of `conv` count as unread: of the chat on screen none.
     fn unread_in(&self, conv: &str) -> u32 {
-        if !self.history_closed && self.viewing.as_ref().is_some_and(|(_, c)| c == conv) {
+        if self.shown == Shown::History && self.viewing.as_ref().is_some_and(|(_, c)| c == conv) {
             return 0;
         }
         self.unread.get(conv).copied().unwrap_or(0)
     }
 
+    /// Whether a message that comes to `conv` now shows in the window.
+    fn seen_coming(&self, conv: &str) -> bool {
+        self.shown != Shown::Nowhere && self.viewing.as_ref().is_some_and(|(_, c)| c == conv)
+    }
+
     /// The chat on screen, when some of it is not read.
     fn viewing_unread(&self) -> Option<String> {
-        self.viewing.as_ref().filter(|_| !self.history_closed).map(|(_, c)| c).filter(|c| self.unread.contains_key(*c)).cloned()
+        self.viewing.as_ref().filter(|_| self.shown == Shown::History).map(|(_, c)| c).filter(|c| self.unread.contains_key(*c)).cloned()
     }
 
     /// Puts another chat on screen; gives those read by that: going from one chat to another
     /// is the person's own doing, so both were in front of them. (Its history opening is not
     /// always: a stream that ends brings it back.)
-    fn view(&mut self, v: Option<(String, String)>, history_closed: bool) -> Vec<String> {
+    fn view(&mut self, v: Option<(String, String)>, shown: Shown) -> Vec<String> {
         if self.viewing == v {
-            self.history_closed = history_closed;
+            self.shown = shown;
             return vec![];
         }
         let left = self.viewing_unread();
         let moved = self.viewing.is_some() && v.is_some();
         self.viewing = v;
-        self.history_closed = history_closed;
+        self.shown = shown;
         left.into_iter().chain(self.viewing_unread()).filter(|_| moved).collect()
     }
 }
 
 /// The chat on screen (None: none). It counts as read here at once; for our other devices, and
-/// after a restart, once the person is there to see it. With `history_closed` its messages
-/// are not there: it stays unread until the history opens. Called at every draw.
-pub fn chat_viewing(v: Option<(String, String)>, history_closed: bool) {
+/// after a restart, once the person is there to see it. With its history not shown it stays
+/// unread until that opens. Called at every draw.
+pub fn chat_viewing(v: Option<(String, String)>, shown: Shown) {
     let (read, turned) = {
         let mut st = state().lock().unwrap();
-        let before = st.history_closed;
-        (st.view(v, history_closed), before != history_closed)
+        let before = st.shown;
+        (st.view(v, shown), (before == Shown::History) != (shown == Shown::History))
     };
     if turned {
         GEN.fetch_add(1, Ordering::SeqCst);
@@ -1451,6 +1472,12 @@ pub fn chat_uploads(room: &str, file_id: &str) -> Vec<(String, u64, u64)> {
     st.uploads.get(file_id).map(|m| m.iter().map(|(p, (s, z))| (peers.iter().find(|x| x.0 == *p).map(|x| x.2.clone()).unwrap_or_else(|| "?".into()), *s, *z)).collect()).unwrap_or_default()
 }
 
+/// Our files that someone is still getting.
+pub fn chat_uploading() -> HashSet<String> {
+    let st = state().lock().unwrap();
+    st.uploads.iter().filter(|(_, m)| m.values().any(|(sent, size)| sent < size)).map(|(f, _)| f.clone()).collect()
+}
+
 /// Shows a file in Explorer (selected), never opens it.
 pub fn reveal(path: &std::path::Path) -> Result<(), String> {
     media::platform::process::show_in_folder(path).map_err(|e| e.to_string())
@@ -1521,7 +1548,7 @@ pub fn chat_needs_direct(room: &str, file_id: &str) -> bool {
 
 #[cfg(test)]
 mod unread_tests {
-    use super::State;
+    use super::{Shown, State};
 
     #[test]
     fn a_chat_on_screen_has_nothing_unread_and_is_read_when_left() {
@@ -1529,12 +1556,12 @@ mod unread_tests {
         let at = |c: &str| Some(("R".to_string(), c.to_string()));
         assert_eq!((st.unread_in("dm:a:b"), st.unread_in("room:R"), st.unread_in("room:Q")), (2, 1, 0));
         // The window opened by itself with this chat: maybe nobody is there.
-        assert!(st.view(at("room:R"), false).is_empty());
+        assert!(st.view(at("room:R"), Shown::History).is_empty());
         assert_eq!((st.unread_in("room:R"), st.viewing_unread().as_deref()), (0, Some("room:R")));
-        assert!(st.view(at("room:R"), false).is_empty(), "drawn again");
+        assert!(st.view(at("room:R"), Shown::History).is_empty(), "drawn again");
         // To another one: someone does that.
-        assert_eq!(st.view(at("dm:a:b"), false), ["room:R", "dm:a:b"]);
-        assert!(st.view(None, false).is_empty());
+        assert_eq!(st.view(at("dm:a:b"), Shown::History), ["room:R", "dm:a:b"]);
+        assert!(st.view(None, Shown::History).is_empty());
         assert_eq!(st.unread_in("dm:a:b"), 2, "until it is read in the store");
     }
 
@@ -1543,14 +1570,19 @@ mod unread_tests {
     fn a_chat_with_its_history_closed_stays_unread() {
         let mut st = State { unread: [("dm:a:b".to_string(), 2), ("room:R".to_string(), 1)].into(), ..Default::default() };
         let at = |c: &str| Some(("R".to_string(), c.to_string()));
-        st.view(at("room:R"), true);
+        st.view(at("room:R"), Shown::OverStream);
         assert_eq!((st.unread_in("room:R"), st.viewing_unread()), (1, None));
+        // It shows over the stream as it comes (no sound), not on our own stream's page.
+        assert_eq!((st.seen_coming("room:R"), st.seen_coming("dm:a:b")), (true, false));
+        st.view(at("room:R"), Shown::Nowhere);
+        assert_eq!((st.seen_coming("room:R"), st.unread_in("room:R")), (false, 1));
         // Opened: on screen, read once the person is there.
-        assert!(st.view(at("room:R"), false).is_empty());
+        assert!(st.view(at("room:R"), Shown::History).is_empty());
         assert_eq!((st.unread_in("room:R"), st.viewing_unread().as_deref()), (0, Some("room:R")));
+        assert!(st.seen_coming("room:R"));
         // Closed again, and to another chat's box: neither is read by that.
-        st.view(at("room:R"), true);
-        assert!(st.view(at("dm:a:b"), true).is_empty());
+        st.view(at("room:R"), Shown::OverStream);
+        assert!(st.view(at("dm:a:b"), Shown::OverStream).is_empty());
         assert_eq!((st.unread_in("room:R"), st.unread_in("dm:a:b")), (1, 2));
     }
 }

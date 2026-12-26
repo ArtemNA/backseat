@@ -532,7 +532,7 @@ impl Server {
                 p.tx = tx.clone();
                 p.conn = conn;
                 p.away = false;
-                p.lent |= lends;
+                p.lent |= lent;
                 tx.send(ServerMsg::Welcome { id: r.id, room, peers: others, title, token: Some(r.token), relay });
                 return Ok((r.id, conn));
             }

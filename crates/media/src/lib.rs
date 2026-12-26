@@ -71,6 +71,38 @@ pub fn load_link_plugins() {
     }
 }
 
+/// Keeps GStreamer's SCTP library (usrsctp, under the data channels) up for as long as the
+/// program runs; called before each link is made, works once. gstsctp starts it with the first
+/// association of the process and takes it down with the last one, and its locks went while
+/// another thread of a closing link still used them: the program crashed (0xc0000005) in about
+/// 2 of 100 runs of the chat link tests. An association of our own, never connected, is never
+/// the last. True: it is held.
+pub(crate) fn keep_sctp_up() -> bool {
+    use gst::prelude::ElementExt;
+    static KEPT: std::sync::OnceLock<Option<gst::Element>> = std::sync::OnceLock::new();
+    KEPT.get_or_init(|| {
+        // webrtcbin takes ids from 0 up.
+        let made = gst::ElementFactory::make("sctpdec").property("sctp-association-id", 65535u32).build();
+        let e = made.inspect_err(|e| eprintln!("sctpdec: {e}")).ok()?;
+        if let Err(err) = e.set_state(gst::State::Paused) {
+            eprintln!("sctpdec does not start: {err}");
+            let _ = e.set_state(gst::State::Null);
+            return None;
+        }
+        Some(e)
+    })
+    .is_some()
+}
+
+#[cfg(test)]
+mod sctp_tests {
+    #[test]
+    fn an_association_is_held() {
+        super::init();
+        assert!(super::keep_sctp_up());
+    }
+}
+
 /// An installed copy carries its own plugins in `gstreamer-1.0` next to the executable
 /// (the libraries themselves sit next to it, so Windows finds them first). Point
 /// GStreamer at that folder only, so a GStreamer installed elsewhere on the machine is

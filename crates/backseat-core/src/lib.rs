@@ -519,8 +519,11 @@ pub struct VoiceSettings {
     pub speakers: Option<String>,
     /// Push-to-talk key (a Windows virtual-key code), None for voice activity.
     pub ptt_key: Option<i32>,
-    /// Sounds for events (live, viewers, voice members, microphone) and for push-to-talk.
-    pub event_sounds: bool,
+    /// Sounds for messages; for voice (who joins and leaves, our microphone and sound); for
+    /// streams (one starts or ends, someone watches ours); and for push-to-talk.
+    pub message_sounds: bool,
+    pub voice_sounds: bool,
+    pub stream_sounds: bool,
     pub ptt_sounds: bool,
     /// Voice activity threshold, dBFS; None sends all the time (noise suppression only).
     pub threshold: Option<f64>,
@@ -529,6 +532,19 @@ pub struct VoiceSettings {
     pub stream_echo: bool,
     /// The microphone's processing: echo cancelling, noise suppression, gain.
     pub dsp: media::voice::DspConfig,
+}
+
+impl VoiceSettings {
+    /// Whether the sound `c` is on.
+    fn plays(&self, c: media::sounds::Cue) -> bool {
+        use media::sounds::Cue::*;
+        match c {
+            Message | RoomMessage => self.message_sounds,
+            VoiceJoined | VoiceLeft | MicOff | MicOn => self.voice_sounds,
+            LiveStart | LiveEnd | ViewerJoined | ViewerLeft => self.stream_sounds,
+            TalkOn | TalkOff => self.ptt_sounds,
+        }
+    }
 }
 
 /// Sound above this (dBFS over 100 ms) counts as speaking.
@@ -599,9 +615,7 @@ pub fn voice_view(app: &App) -> VoiceView {
 }
 
 fn cue(app: &App, c: media::sounds::Cue) {
-    use media::sounds::Cue::*;
-    let st = app.voice_settings.lock().unwrap();
-    let on = if matches!(c, TalkOn | TalkOff) { st.ptt_sounds } else { st.event_sounds };
+    let on = app.voice_settings.lock().unwrap().plays(c);
     if on {
         media::sounds::play(c);
     }
@@ -1080,7 +1094,7 @@ pub fn set_voice_settings(app: &Arc<App>, new: VoiceSettings) -> Receiver<()> {
 
 fn set_voice_settings_now(app: &Arc<App>, new: VoiceSettings) {
     let old = std::mem::replace(&mut *app.voice_settings.lock().unwrap(), new.clone());
-    chats::set_sounds(new.event_sounds);
+    chats::set_sounds(new.message_sounds);
     if old.speakers != new.speakers {
         media::playback::set_device(new.speakers.clone());
     }
@@ -1745,9 +1759,10 @@ pub fn state_update(f: impl FnOnce(&mut serde_json::Map<String, serde_json::Valu
     {
         let mut cache = STATE_CACHE.lock().unwrap();
         // There but not read (`state_read`): what it holds is not ours to write over.
-        let unread = cache.as_ref().is_some_and(|c| c.path == path && c.unread);
-        *cache = Some(StateCache { path: path.clone(), map: map.clone(), unread });
-        if unread {
+        let lost = cache.as_ref().filter(|c| c.path == path).and_then(|c| c.lost.clone());
+        let ours = lost != Some(StateLost::NotSaved);
+        *cache = Some(StateCache { path: path.clone(), map: map.clone(), lost });
+        if !ours {
             return;
         }
     }
@@ -1798,25 +1813,39 @@ pub fn state_load() -> serde_json::Map<String, serde_json::Value> {
         }
     }
     let Some(path) = path else { return Default::default() };
-    let (map, unread) = state_read(&path);
-    *cache = Some(StateCache { path, map: map.clone(), unread });
+    let (map, lost) = state_read(&path);
+    *cache = Some(StateCache { path, map: map.clone(), lost });
     map
+}
+
+/// The state file was there at the start and gave nothing: the app has no settings and rooms.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StateLost {
+    /// Damaged: a copy of it is kept under this name beside the new one.
+    Aside(String),
+    /// It does not read, or no copy of the damaged one could be made: it is left as it is and not
+    /// written this run, changes hold until the app quits.
+    NotSaved,
+}
+
+/// What happened to the state file at the start, for the person to know; None: nothing.
+pub fn state_lost() -> Option<StateLost> {
+    state_load();
+    STATE_CACHE.lock().unwrap().as_ref().and_then(|c| c.lost.clone())
 }
 
 /// The state, as `state_load` last read or `state_update` changed it, with its file.
 struct StateCache {
     path: std::path::PathBuf,
     map: serde_json::Map<String, serde_json::Value>,
-    /// The file is there but could not be read: not written this run, changes hold until the
-    /// app quits.
-    unread: bool,
+    lost: Option<StateLost>,
 }
 
 static STATE_CACHE: Mutex<Option<StateCache>> = Mutex::new(None);
 
-/// Reads the state file; true with it when the file must not be written over: it is there but
-/// does not read (another program holds it), or it is damaged and no copy could be put aside.
-fn state_read(path: &std::path::Path) -> (serde_json::Map<String, serde_json::Value>, bool) {
+/// Reads the state file; with it, why it gave nothing though it is there: it does not read
+/// (another program holds it), or it is damaged.
+fn state_read(path: &std::path::Path) -> (serde_json::Map<String, serde_json::Value>, Option<StateLost>) {
     use std::io::ErrorKind::NotFound;
     chat::ui_thread::disk("reading the settings");
     let mut read = std::fs::read(path);
@@ -1833,11 +1862,11 @@ fn state_read(path: &std::path::Path) -> (serde_json::Map<String, serde_json::Va
         Err(e) if e.kind() == NotFound => return Default::default(),
         Err(e) => {
             eprintln!("state: the file does not read ({e}); kept as it is, changes hold until the app quits");
-            return (Default::default(), true);
+            return (Default::default(), Some(StateLost::NotSaved));
         }
     };
     let why = match serde_json::from_slice(&bytes) {
-        Ok(serde_json::Value::Object(m)) => return (m, false),
+        Ok(serde_json::Value::Object(m)) => return (m, None),
         Ok(_) => "not an object".to_string(),
         Err(e) => e.to_string(),
     };
@@ -1848,12 +1877,13 @@ fn state_read(path: &std::path::Path) -> (serde_json::Map<String, serde_json::Va
         .expect("endless");
     match std::fs::copy(path, &aside) {
         Ok(_) => {
-            eprintln!("state: the file is damaged ({why}); a copy is kept as {}, starting empty", aside.file_name().unwrap_or_default().to_string_lossy());
-            (Default::default(), false)
+            let name = aside.file_name().unwrap_or_default().to_string_lossy().to_string();
+            eprintln!("state: the file is damaged ({why}); a copy is kept as {name}, starting empty");
+            (Default::default(), Some(StateLost::Aside(name)))
         }
         Err(e) => {
             eprintln!("state: the file is damaged ({why}) and no copy could be made ({e}); kept as it is, changes hold until the app quits");
-            (Default::default(), true)
+            (Default::default(), Some(StateLost::NotSaved))
         }
     }
 }
@@ -3896,6 +3926,7 @@ mod state_tests {
         // What was changed holds while the app runs.
         let m = super::state_load();
         assert!(m.contains_key("one") && m.contains_key("two"));
+        assert_eq!(super::state_lost(), Some(super::StateLost::NotSaved));
     }
 
     #[test]
@@ -3905,6 +3936,8 @@ mod state_tests {
             let place = Place::new(&format!("damaged{i}"));
             std::fs::write(place.file(), bad).unwrap();
             set("new");
+            // Said to the person, also when something was changed before that.
+            assert_eq!(super::state_lost(), Some(super::StateLost::Aside("state.json.damaged".into())));
             assert_eq!(std::fs::read(place.0.join("state.json.damaged")).unwrap(), bad);
             assert_eq!(std::fs::read_to_string(place.file()).unwrap(), r#"{"new":true}"#);
         }
@@ -3934,6 +3967,7 @@ mod state_tests {
         set("new");
         assert_eq!(std::fs::read_to_string(place.file()).unwrap(), r#"{"new":true}"#);
         assert!(!place.0.join("state.json.damaged").exists());
+        assert_eq!(super::state_lost(), None, "nothing was lost");
     }
 
     /// Two threads change the state file at once (the UI a setting, a room's thread the rooms

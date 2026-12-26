@@ -1,6 +1,7 @@
 //! Voice chat in the UI beyond the side panel: the voice settings applied to the core, and a
 //! member's volume (right click on them in the voice list), kept in the settings (`heard`).
 
+use crate::heard::Heard;
 use crate::i18n::{t, tf};
 use crate::ui::Keyed as _;
 use crate::{color, heard, set_setting, settings, ui, Shell};
@@ -33,6 +34,31 @@ fn flag(key: &str) -> bool {
     settings().get(key).and_then(|v| v.as_bool()) != Some(false)
 }
 
+/// Whether the sounds under `key` are on. Up to 0.6.0-beta.5 "voiceSounds" was the one switch
+/// for messages, voice and streams: who turned it off hears none of them until they choose anew.
+pub fn sound_on(key: &str) -> bool {
+    sound_in(&settings(), key)
+}
+
+const SOUNDS: [&str; 3] = ["messageSounds", "voiceSounds", "streamSounds"];
+
+fn sound_in(st: &serde_json::Map<String, serde_json::Value>, key: &str) -> bool {
+    let of = |k: &str| st.get(k).and_then(|v| v.as_bool());
+    of(key).or_else(|| of("voiceSounds")).unwrap_or(true)
+}
+
+/// Turns the sounds under `key` on or off, and those alone.
+pub fn set_sound(key: &str, on: bool) {
+    for (k, v) in sound_changes(&settings(), key, on) {
+        crate::set_setting(k, serde_json::Value::Bool(v));
+    }
+}
+
+/// What to save for that: every switch, so that none follows "voiceSounds" any more.
+fn sound_changes(st: &serde_json::Map<String, serde_json::Value>, key: &str, on: bool) -> [(&'static str, bool); 3] {
+    SOUNDS.map(|k| (k, if k == key { on } else { sound_in(st, k) }))
+}
+
 /// Whether the saved noise choice means DeepFilterNet: all but "off" and the WebRTC levels.
 pub fn denoiser_on(noise: &str) -> bool {
     noise != "off" && !media::voice::WEBRTC_LEVELS.contains(&noise)
@@ -46,7 +72,9 @@ pub fn saved() -> core::VoiceSettings {
         mic: voice_pref("mic"),
         speakers: voice_pref("out"),
         ptt_key: ptt.then(|| i32::from_str_radix(key.trim_start_matches("0x"), 16).ok()).flatten(),
-        event_sounds: flag("voiceSounds"),
+        message_sounds: sound_on("messageSounds"),
+        voice_sounds: sound_on("voiceSounds"),
+        stream_sounds: sound_on("streamSounds"),
         ptt_sounds: flag("pttSounds"),
         threshold: threshold(),
         // Off unless chosen: the stream's sound stays exactly as without voice chat.
@@ -143,7 +171,7 @@ pub fn apply_settings(c: &std::sync::Arc<core::App>) {
     // is made: at the next start.
     media::playback::set_compatible_output(settings().get("voiceCompatOutput").and_then(|v| v.as_bool()).unwrap_or(false));
     let s = saved();
-    eprintln!("voice settings: mic {} speakers {} push-to-talk {:?} sounds {}/{}", if s.mic.is_some() { "chosen" } else { "default" }, if s.speakers.is_some() { "chosen" } else { "default" }, s.ptt_key, s.event_sounds, s.ptt_sounds);
+    eprintln!("voice settings: mic {} speakers {} push-to-talk {:?} sounds {}/{}/{}/{}", if s.mic.is_some() { "chosen" } else { "default" }, if s.speakers.is_some() { "chosen" } else { "default" }, s.ptt_key, s.message_sounds, s.voice_sounds, s.stream_sounds, s.ptt_sounds);
     core::set_voice_settings(c, s);
 }
 
@@ -161,12 +189,24 @@ fn card_volume(together: bool, now: f64, saved: Option<f64>) -> f32 {
     if together { (now * 100.0) as f32 } else { saved.unwrap_or(100.0) as f32 }
 }
 
+fn as_loud(a: Heard, b: Heard) -> bool {
+    (a.volume - b.volume).abs() < 0.5
+}
+
+/// Those of `members` who are not heard as they should be: (id, how they are, how they should be).
+/// `want`: None for one not known yet (looked at again on the next tick).
+fn heard_otherwise(members: &[u64], want: impl Fn(u64) -> Option<Heard>, now: impl Fn(u64) -> Heard) -> Vec<(u64, Heard, Heard)> {
+    members.iter().filter_map(|&id| Some((id, now(id), want(id)?))).filter(|(_, now, want)| now.muted != want.muted || !as_loud(*now, *want)).collect()
+}
+
 pub struct VoiceMenu {
     pub(crate) id: u64,
     name: String,
     at: Point<Pixels>,
     slider: Entity<SliderState>,
     percent: f32,
+    /// The slider is being moved: `percent` is not saved yet.
+    held: bool,
     /// The voice's delay by its parts, and the choice about their pictures, unfolded.
     lat_open: bool,
     files_open: bool,
@@ -174,36 +214,29 @@ pub struct VoiceMenu {
 }
 
 impl Shell {
-    /// Gives each member in voice the volume saved for them (when the members change).
+    /// Each member in voice is heard as saved for them, or as loud as the slider of their open card
+    /// is held. Looked at on every tick, not when the members change: a member may be known by name
+    /// or key only later, and our voice made again has the same members and none of their volumes.
     pub fn apply_volumes(&mut self) {
-        // With each one's key: once it is known, what is saved for it counts.
-        // (We are among them: as we come into voice they change, and everyone gets their volume.)
-        let members: Vec<(u64, Option<String>)> = self.snap.voice.members.iter().map(|id| (*id, self.person_key(*id))).collect();
-        let saved = |id: u64, key: &Option<String>| {
-            let p = self.snap.peers.iter().find(|p| p.id == id && id != self.snap.me)?;
-            Some(heard::of(key.as_deref(), &p.name))
-        };
-        // Mutes on every call: a member known by name only later, or our voice made again
-        // with the same members, would else be heard.
-        // Only while we are in voice (the members of a room's voice show without us in it):
-        // each member muted or not as saved (a change made from another room is followed).
-        if self.snap.voice.joined {
-            for (id, key) in &members {
-                let Some(want) = saved(*id, key).map(|h| h.muted) else { continue };
-                if core::peer_muted(&self.core, *id) != want {
-                    core::set_peer_muted(&self.core, *id, want);
-                }
-            }
-        }
-        if members == self.volumes_for {
+        // Only while we are in voice (the members of a room's voice show without us in it).
+        if !self.snap.voice.joined {
             return;
         }
-        for (id, key) in &members {
-            if let Some(h) = saved(*id, key) {
-                core::set_peer_volume(&self.core, *id, h.volume / 100.0);
+        let held = self.voice_menu.as_ref().filter(|m| m.held).map(|m| (m.id, m.percent as f64));
+        let want = |id: u64| {
+            let p = self.snap.peers.iter().find(|p| p.id == id && id != self.snap.me)?;
+            let saved = heard::of(self.person_key(id).as_deref(), &p.name);
+            Some(Heard { volume: held.filter(|h| h.0 == id).map_or(saved.volume, |h| h.1), ..saved })
+        };
+        let now = |id: u64| Heard { volume: core::peer_volume(&self.core, id) * 100.0, muted: core::peer_muted(&self.core, id) };
+        for (id, was, h) in heard_otherwise(&self.snap.voice.members, want, now) {
+            if was.muted != h.muted {
+                core::set_peer_muted(&self.core, id, h.muted);
+            }
+            if !as_loud(was, h) {
+                core::set_peer_volume(&self.core, id, h.volume / 100.0);
             }
         }
-        self.volumes_for = members;
     }
 
     /// The chat key member `id` of the open room is heard by, where known.
@@ -240,13 +273,14 @@ impl Shell {
             this.hear_at(id, v);
             if let Some(m) = this.voice_menu.as_mut() {
                 m.percent = v;
+                m.held = !done;
             }
             if done {
                 heard::save_volume(this.person_key(id).as_deref(), &n, v);
             }
             cx.notify();
         });
-        self.voice_menu = Some(VoiceMenu { id, name, at, slider, percent, lat_open: false, files_open: false, _sub: sub });
+        self.voice_menu = Some(VoiceMenu { id, name, at, slider, percent, held: false, lat_open: false, files_open: false, _sub: sub });
         cx.notify();
     }
 
@@ -502,6 +536,39 @@ mod tests {
         assert_eq!(super::card_volume(false, 1.0, None), 100.0);
         // In voice as it is now (a slider being moved is not saved yet).
         assert_eq!(super::card_volume(true, 1.5, Some(40.0)), 150.0);
+    }
+
+    /// A friend whose app crashed is back as someone new: in voice before their name is here.
+    #[test]
+    fn a_volume_waits_for_who_is_not_known_yet() {
+        use super::{heard_otherwise, Heard};
+        let as_sent = Heard { volume: 100.0, muted: false };
+        let quiet = Heard { volume: 40.0, muted: true };
+        assert_eq!(heard_otherwise(&[1, 2], |_| None, |_| as_sent), []);
+        assert_eq!(heard_otherwise(&[1, 2], |id| (id == 2).then_some(quiet), |_| as_sent), [(2, as_sent, quiet)], "known now, the members the same");
+        // (0.4 times 100 is not 40 exactly.)
+        assert_eq!(heard_otherwise(&[1, 2], |id| (id == 2).then_some(quiet), |_| Heard { volume: 40.000001, muted: true }), []);
+        assert_eq!(heard_otherwise(&[2], |_| Some(quiet), |_| as_sent).len(), 1, "our voice made again, with the same members");
+    }
+
+    #[test]
+    fn one_sound_switch_does_not_move_the_others() {
+        let st = |v: serde_json::Value| v.as_object().unwrap().clone();
+        let all = |st: &serde_json::Map<String, serde_json::Value>| super::SOUNDS.map(|k| super::sound_in(st, k));
+        assert_eq!(all(&st(serde_json::json!({}))), [true; 3]);
+        // The one switch of 0.6.0-beta.5, off: silent as before.
+        assert_eq!(all(&st(serde_json::json!({ "voiceSounds": false }))), [false; 3]);
+        for before in [serde_json::json!({}), serde_json::json!({ "voiceSounds": false }), serde_json::json!({ "voiceSounds": true })] {
+            for (i, key) in super::SOUNDS.into_iter().enumerate() {
+                let mut now = st(before.clone());
+                let mut expected = all(&now);
+                expected[i] = !expected[i];
+                for (k, v) in super::sound_changes(&now.clone(), key, expected[i]) {
+                    now.insert(k.into(), v.into());
+                }
+                assert_eq!(all(&now), expected, "{before} {key}");
+            }
+        }
     }
 
     #[test]

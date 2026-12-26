@@ -2034,7 +2034,7 @@ impl Shell {
                 .child(toggle("set-high-latency", t("set.high_latency"), Some(t("set.high_latency_hint")), crate::delay_ui::saved(), cx, |_, v, _| crate::delay_ui::set_saved(v)))
                 .into_any_element(),
             SetTab::Voice => {
-                let (sounds, ptt_sounds) = (settings().get("voiceSounds").and_then(|v| v.as_bool()) != Some(false), settings().get("pttSounds").and_then(|v| v.as_bool()) != Some(false));
+                let ptt_sounds = settings().get("pttSounds").and_then(|v| v.as_bool()) != Some(false);
                 let ptt = pref("voice", "mode") == "ptt";
                 let on = core::mic_test_on(&self.core);
                 // Two columns side by side, each as wide as the other.
@@ -2085,11 +2085,19 @@ impl Shell {
                     .when(crate::voice_ui::denoiser_on(&pref("voice", "noise")), |d| d.child(field(tu("voice.dfn"), pick(Some("voice"), "dfn"))))
                     .child(check("set-voice-echo", t("voice.echo"), "voiceEcho", true, cx))
                     .child(check("set-voice-gain", t("voice.gain"), "voiceGain", true, cx));
+                let sound = |id: &'static str, label: SharedString, key: &'static str, cx: &mut Context<Self>| {
+                    toggle(id, label, None, crate::voice_ui::sound_on(key), cx, move |s, v, _| {
+                        crate::voice_ui::set_sound(key, v);
+                        crate::voice_ui::apply_settings(&s.core);
+                    })
+                };
                 let sounds_col = div()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(check("set-voice-sounds", t("voice.sounds"), "voiceSounds", sounds, cx))
+                    .child(sound("set-message-sounds", t("voice.sounds_messages"), "messageSounds", cx))
+                    .child(sound("set-voice-sounds", t("voice.sounds"), "voiceSounds", cx))
+                    .child(sound("set-stream-sounds", t("voice.sounds_streams"), "streamSounds", cx))
                     .child(check("set-ptt-sounds", t("voice.ptt_sounds"), "pttSounds", ptt_sounds, cx));
                 let echo_col = div()
                     .flex()
