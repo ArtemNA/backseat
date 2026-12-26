@@ -86,6 +86,15 @@ export class Chat {
         }
     }
     /**
+     * The secret of the invite this room was joined by; before any link opens.
+     * @param {string} secret
+     */
+    cameWithSecret(secret) {
+        const ptr0 = passStringToWasm0(secret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.chat_cameWithSecret(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
      * Whether our message `id` can be taken back: nobody else has it.
      * @param {string} id
      * @returns {boolean}
@@ -193,6 +202,19 @@ export class Chat {
         } finally {
             wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
         }
+    }
+    /**
+     * The room's secret for an invite link (`chat::Engine::invite_secret`).
+     * @returns {string | undefined}
+     */
+    inviteSecret() {
+        const ret = wasm.chat_inviteSecret(this.__wbg_ptr);
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getStringFromWasm0(ret[0], ret[1]);
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v1;
     }
     /**
      * `send(peer, text)`: a frame to a member's link. `on_event(json)`: what to show.
@@ -526,6 +548,16 @@ export class Chat {
         wasm.chat_setPusher(this.__wbg_ptr, f);
     }
     /**
+     * @param {string} key
+     * @param {boolean} on
+     */
+    setVerified(key, on) {
+        const val2 = +on;
+        const ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.chat_setVerified(this.__wbg_ptr, ptr0, len0, val2);
+    }
+    /**
      * Sends a message with files, [{name, size, sha256}] (JSON); it (JSON), with their ids. Throws as `send`.
      * @param {string} conv
      * @param {string} text
@@ -730,6 +762,16 @@ export class Chat {
         } finally {
             wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
         }
+    }
+    /**
+     * The keys of the people whose security code (`securityCode`) the user compared.
+     * @returns {string[]}
+     */
+    verified() {
+        const ret = wasm.chat_verified(this.__wbg_ptr);
+        var v1 = getArrayJsValueFromWasm0(ret[0], ret[1]);
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
     }
 }
 if (Symbol.dispose) Chat.prototype[Symbol.dispose] = Chat.prototype.free;
@@ -974,6 +1016,33 @@ export function save() {
     var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
     wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
     return v1;
+}
+
+/**
+ * The security code of two people by their keys, 60 digits; none: not two keys.
+ * @param {string} a
+ * @param {string} b
+ * @returns {string | undefined}
+ */
+export function securityCode(a, b) {
+    let ptr0, len0, ptr1, len1;
+    try {
+        ptr0 = passStringToWasm0(a, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passStringToWasm0(b, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len1 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.securityCode(ptr0, len0, ptr1, len1);
+    let v3;
+    if (ret[0] !== 0) {
+        v3 = getStringFromWasm0(ret[0], ret[1]);
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    }
+    return v3;
 }
 function __wbg_get_imports() {
     const import0 = {
