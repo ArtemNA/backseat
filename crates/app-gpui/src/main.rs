@@ -805,7 +805,13 @@ impl Shell {
                 if core::testing() {
                     eprintln!("test: invite copied {}", if is_code { join::fmt_code(&r.room) } else { r.room.clone() });
                 }
-                tip::flash(&t(if is_code { "room.copied" } else { "room.copied_plain" }), at, cx);
+                // (No secret: the store did not take it, and whoever comes by this link waits.)
+                let said = match (is_code, &secret) {
+                    (true, Some(_)) => "room.copied",
+                    (true, None) => "room.copied_no_secret",
+                    (false, _) => "room.copied_plain",
+                };
+                tip::flash(&t(said), at, cx);
                 cx.notify();
             });
             // The button's check mark goes after a moment.

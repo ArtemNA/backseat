@@ -606,16 +606,22 @@ fn media_goes(h: &Held) {
 fn invited(e: &Engine, peer: u64, key: &str) {
     let good = {
         let mut st = state().lock().unwrap();
-        let Some(i) = st.held.iter().position(|h| chat::room_conv(&h.room) == e.room() && h.peer == peer && h.key == key && h.uninvited) else { return };
-        let h = &mut st.held[i];
-        (h.trusted, h.uninvited) = (true, false);
-        (h.shown.is_none()).then(|| st.held.remove(i))
+        came_invited(&mut st.held, |h| chat::room_conv(&h.room) == e.room() && h.peer == peer && h.key == key)
     };
     if let Some(h) = good {
         e.admit(h.peer, &h.key, &h.name);
         media_goes(&h);
     }
     bump();
+}
+
+/// The one of `held` that `is` says waits no more for an invite: taken off and returned, to be let
+/// in, unless the room shows another name for it. Then it waits on for the user, for that alone.
+fn came_invited(held: &mut Vec<Held>, is: impl Fn(&Held) -> bool) -> Option<Held> {
+    let i = held.iter().position(|h| h.uninvited && is(h))?;
+    let h = &mut held[i];
+    (h.trusted, h.uninvited) = (true, false);
+    h.shown.is_none().then(|| held.remove(i))
 }
 
 /// Members whose key is not the one known for their name, or who came without the room's invite.
@@ -1530,7 +1536,7 @@ mod identity_tests {
 
 #[cfg(test)]
 mod held_tests {
-    use super::{relist, Held};
+    use super::{came_invited, relist, Held};
     use std::sync::Weak;
 
     /// One the server listed late is let in by itself only with its known key and the name it
@@ -1549,6 +1555,19 @@ mod held_tests {
         assert_eq!(good.iter().map(|h| h.peer).collect::<Vec<_>>(), [1]);
         let left: Vec<_> = held.iter().map(|h| (h.peer, h.shown.as_deref(), h.unlisted)).collect();
         assert_eq!(left, [(2, Some("Eve"), false), (3, None, false), (4, Some("?"), true), (5, Some("?"), false)]);
+    }
+
+    /// The room's secret lets in only one who waited for it alone; one the room shows under
+    /// another name waits on, no more as one without an invite.
+    #[test]
+    fn an_invite_does_not_let_in_one_under_another_name() {
+        let h = |peer, shown: Option<&str>, uninvited| Held { room: "R".into(), peer, key: format!("k{peer}"), name: "Bob".into(), shown: shown.map(Into::into), unlisted: false, trusted: false, uninvited, on: None, links: Weak::new(), session: Weak::new() };
+        // 1: waits for an invite only; 2: shown as another too; 3: held for its key.
+        let mut held = vec![h(1, None, true), h(2, Some("Eve"), true), h(3, None, false)];
+        let good: Vec<_> = (1..=4).filter_map(|peer| came_invited(&mut held, |h| h.peer == peer)).map(|h| (h.peer, h.trusted, h.uninvited)).collect();
+        assert_eq!(good, [(1, true, false)]);
+        let left: Vec<_> = held.iter().map(|h| (h.peer, h.trusted, h.uninvited)).collect();
+        assert_eq!(left, [(2, true, false), (3, false, false)]);
     }
 }
 
