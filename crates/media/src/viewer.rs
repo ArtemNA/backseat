@@ -1135,9 +1135,9 @@ impl VideoDelay {
             (false, None) => self.path.lock().unwrap().last_late,
         };
         let raw = self.want.load(Ordering::Relaxed);
-        // With the sound: exactly its wait (picture and sound together). Without: the picture's
+        // With the sound: exactly its wait (picture and sound together; none for `unpaced_wait`). Without: the picture's
         // own reserve, learnt from the holds its frames show (the latest frame of each).
-        let want = if self.off || raw == crate::playout::SOUND_UNPACED {
+        let want = if self.off {
             0.0
         } else if crate::playout::sound_alive(raw) || self.arrival || self.no_own {
             // What it learnt with no sound goes (the start's frames, a stop long ago).
@@ -1441,7 +1441,7 @@ fn add_audio(
         }
     }
     // A sound with no wait before the speakers: the picture waits for nothing and keeps no
-    // reserve of its own (see `playout::SOUND_UNPACED`), once its branch is linked (a branch that
+    // reserve of its own (see `playout::unpaced_wait`), once its branch is linked (a branch that
     // failed to build leaves the picture its own reserve). `wait_queue` sets the wait otherwise.
     let paced = shared_tail.is_none() && !debug_level && crate::playout::on();
     if paced {
@@ -1475,7 +1475,13 @@ fn add_audio(
     };
     link_branch(pipeline, pad, &chain)?;
     if !paced {
-        audio.video_wait.store(crate::playout::SOUND_UNPACED, Ordering::Relaxed);
+        // With every buffer: it holds only while the sound flows.
+        audio.video_wait.store(crate::playout::unpaced_wait(), Ordering::Relaxed);
+        let wait = audio.video_wait.clone();
+        depay.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            wait.store(crate::playout::unpaced_wait(), Ordering::Relaxed);
+            gst::PadProbeReturn::Ok
+        });
     }
     if let (Some(s), true) = (&own_sink, follow) {
         crate::playback::follow_new(s, &set_to);
