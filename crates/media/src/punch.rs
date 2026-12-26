@@ -567,6 +567,8 @@ pub struct Puncher {
     /// What came from each peer: ("info:<slot>" or "done:<slot>") -> (payload, when).
     heard: Mutex<HashMap<(PeerId, String), (String, Instant)>>,
     heard_cv: std::sync::Condvar,
+    /// When the info each peer's last probing went by came (its key as in `heard`).
+    used: Mutex<HashMap<(PeerId, String), Instant>>,
     /// Punches that did not come through, in a row, per peer.
     failed: Mutex<HashMap<PeerId, (u32, Instant)>>,
     /// Punches running now: (peer, slot).
@@ -594,7 +596,7 @@ impl Drop for Running<'_> {
 
 impl Puncher {
     pub fn new(send: Send) -> Arc<Self> {
-        Arc::new(Self { send, heard: Mutex::default(), heard_cv: std::sync::Condvar::new(), failed: Mutex::default(), running: Mutex::default(), early_running: Mutex::default(), join_after: Mutex::default(), probing: Mutex::default(), on_info: Mutex::default() })
+        Arc::new(Self { send, heard: Mutex::default(), heard_cv: std::sync::Condvar::new(), used: Mutex::default(), failed: Mutex::default(), running: Mutex::default(), early_running: Mutex::default(), join_after: Mutex::default(), probing: Mutex::default(), on_info: Mutex::default() })
     }
 
     /// `f(peer)` when a peer's "info" comes while we are not punching with it.
@@ -637,14 +639,14 @@ impl Puncher {
     }
 
     /// The peer's `kind` message that came after `since`, waiting up to `wait` for it.
-    fn wait_for(&self, peer: PeerId, kind: &str, since: Instant, wait: Duration) -> Option<String> {
+    fn wait_for(&self, peer: PeerId, kind: &str, since: Instant, wait: Duration) -> Option<(String, Instant)> {
         let key = (peer, kind.to_string());
         let until = Instant::now() + wait;
         let mut h = self.heard.lock().unwrap();
         loop {
             if let Some((p, at)) = h.get(&key) {
                 if *at >= since {
-                    return Some(p.clone());
+                    return Some((p.clone(), *at));
                 }
             }
             let now = Instant::now();
@@ -799,21 +801,29 @@ impl Puncher {
         }
     }
 
+    /// The other side's info (`kind`: "info:<slot>" or "early:<slot>") for a punch that starts
+    /// now, and when it came. It counts if it came lately: they may have started a moment before
+    /// us. Not one that we probed by already: it named a socket closed since, and a punch right
+    /// after one that ended soon probed that for its whole time.
+    fn their_info(&self, peer: PeerId, kind: &str, wait: Duration) -> Option<(Kind, Instant)> {
+        let lately = Instant::now().checked_sub(INFO_WAIT).unwrap_or_else(Instant::now);
+        let used = self.used.lock().unwrap().get(&(peer, kind.to_string())).map(|t| *t + Duration::from_nanos(1));
+        let (text, at) = self.wait_for(peer, kind, used.map_or(lately, |t| t.max(lately)), wait)?;
+        Some((parse_info(&text)?, at))
+    }
+
     fn punch_once(&self, peer: PeerId, slot: &str, early: bool) -> Punched {
         let mut rng = Rng::new();
-        // Theirs counts if it came lately: they may have started a moment before us. Older
-        // ones are from an earlier round and name a socket long closed.
-        let fresh = Instant::now().checked_sub(INFO_WAIT).unwrap_or_else(Instant::now);
         let Ok(first) = bind() else { return Punched::Unanswered };
         let Some(mine) = kind_of(&first, &mut rng) else {
             eprintln!("punch: {slot} with {peer}: no answer from the STUN servers");
             return Punched::Unanswered;
         };
-        let kind = if early { "early" } else { "info" };
-        (self.send)(peer, &format!("{kind}:{slot}"), &info_text(mine));
+        let kind = format!("{}:{slot}", if early { "early" } else { "info" });
+        (self.send)(peer, &kind, &info_text(mine));
         // Each kind waits for its own: a punch after a failure never takes an early info (it
         // named a socket of an early punch, closed since), nor the other way round.
-        let Some(theirs) = self.wait_for(peer, &format!("{kind}:{slot}"), fresh, INFO_WAIT).and_then(|p| parse_info(&p)) else {
+        let Some((theirs, came)) = self.their_info(peer, &kind, INFO_WAIT) else {
             eprintln!("punch: {slot} with {peer}: the other side did not answer");
             return Punched::Unanswered;
         };
@@ -845,6 +855,7 @@ impl Puncher {
                 return Punched::Unanswered;
             }
         }
+        self.used.lock().unwrap().insert((peer, kind), came);
         let key = (peer, slot.to_string());
         self.probing.lock().unwrap().insert(key.clone());
         struct Probing<'a>(&'a Puncher, (PeerId, String));
@@ -965,6 +976,29 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         p.on_message(7, "info:chat", "hard 5.6.7.8");
         assert!(p.asked_after(7, "chat", met), "a new punch of theirs");
+    }
+
+    /// A punch right after an ended one waits for the other side's new info: the last one, lately
+    /// come as it is, names a socket closed since.
+    #[test]
+    fn an_info_is_probed_by_once() {
+        let p = Puncher::new(Arc::new(|_, _, _| {}));
+        let (short, old, new) = (Duration::from_millis(20), Kind::Hard(Ipv4Addr::new(5, 6, 7, 8)), Kind::Hard(Ipv4Addr::new(5, 6, 7, 9)));
+        p.on_message(7, "info:chat", "hard 5.6.7.8");
+        // Came a moment before us: it counts, also when the punch before did not get to probing.
+        let (got, came) = p.their_info(7, "info:chat", short).unwrap();
+        assert_eq!((got, p.their_info(7, "info:chat", short)), (old, Some((old, came))));
+        p.used.lock().unwrap().insert((7, "info:chat".to_string()), came);
+        assert_eq!(p.their_info(7, "info:chat", short), None);
+        // Each peer and each kind for itself.
+        p.on_message(8, "info:chat", "hard 5.6.7.8");
+        p.on_message(7, "early:chat", "hard 5.6.7.8");
+        assert!(p.their_info(8, "info:chat", short).is_some() && p.their_info(7, "early:chat", short).is_some());
+        // Their next one counts, and "they asked lately" goes by every info as before.
+        assert!(p.asked_lately(7, "chat"));
+        std::thread::sleep(Duration::from_millis(5));
+        p.on_message(7, "info:chat", "hard 5.6.7.9");
+        assert_eq!(p.their_info(7, "info:chat", short).map(|x| x.0), Some(new));
     }
 
     #[test]

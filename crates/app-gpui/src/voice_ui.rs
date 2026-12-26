@@ -1,9 +1,9 @@
 //! Voice chat in the UI beyond the side panel: the voice settings applied to the core, and a
-//! member's volume (right click on them in the voice list), kept by name in the settings.
+//! member's volume (right click on them in the voice list), kept in the settings (`heard`).
 
 use crate::i18n::{t, tf};
 use crate::ui::Keyed as _;
-use crate::{color, set_setting, settings, ui, Shell};
+use crate::{color, heard, set_setting, settings, ui, Shell};
 use backseat_core as core;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::Icon;
@@ -149,53 +149,18 @@ pub fn apply_settings(c: &std::sync::Arc<core::App>) {
     let _ = core::in_order(move || core::set_voice_settings(&c, s));
 }
 
-/// Saved volumes, percent by member name.
-pub(crate) fn volumes() -> serde_json::Map<String, serde_json::Value> {
-    match settings().get("voiceVolumes") {
-        Some(serde_json::Value::Object(m)) => m.clone(),
-        _ => Default::default(),
-    }
-}
-
-pub(crate) fn save_volume(name: &str, percent: f32) {
-    let mut m = volumes();
-    if (percent - 100.0).abs() < 0.5 {
-        m.remove(name);
-    } else {
-        m.insert(name.into(), serde_json::json!(percent.round()));
-    }
-    set_setting("voiceVolumes", serde_json::Value::Object(m));
-}
-
-/// Members muted here, by name (kept like the volumes). Read from the settings once, then
-/// kept here (asked on every refresh tick).
-static MUTED: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
-
-pub(crate) fn muted_names() -> Vec<String> {
-    let mut m = MUTED.lock().unwrap();
-    m.get_or_insert_with(|| match settings().get("voiceMuted") {
-        Some(serde_json::Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
-        _ => vec![],
-    })
-    .clone()
-}
-
-pub(crate) fn save_muted(name: &str, on: bool) {
-    let mut m = muted_names();
-    m.retain(|n| n != name);
-    if on {
-        m.push(name.to_string());
-    }
-    *MUTED.lock().unwrap() = Some(m.clone());
-    set_setting("voiceMuted", serde_json::Value::Array(m.into_iter().map(serde_json::Value::String).collect()));
-}
-
 /// Whether member `id` (named `name`) is muted for us: in voice, as the voice has it; out of
 /// voice, as saved (applied when we join).
-pub(crate) fn muted_here(core: &core::App, joined: bool, id: u64, name: &str) -> bool {
-    // In voice too the saved name counts: while the voice is being made, its mutes are not
-    // set yet (a click there saves, and the voice follows the saved names).
-    (joined && core::peer_muted(core, id)) || muted_names().iter().any(|n| n == name)
+pub(crate) fn muted_here(core: &core::App, room: &str, joined: bool, id: u64, name: &str) -> bool {
+    // In voice too what is saved counts: while the voice is being made, its mutes are not
+    // set yet (a click there saves, and the voice follows what is saved).
+    (joined && core::peer_muted(core, id)) || heard::of(core::devices::person(room, id).as_deref(), name).muted
+}
+
+/// The volume (percent) a person's card opens with: in voice with them `now` (0..2), as the voice
+/// has it; else the `saved` one (percent), which they get once we are in voice together.
+fn card_volume(together: bool, now: f64, saved: Option<f64>) -> f32 {
+    if together { (now * 100.0) as f32 } else { saved.unwrap_or(100.0) as f32 }
 }
 
 pub struct VoiceMenu {
@@ -211,21 +176,22 @@ pub struct VoiceMenu {
 }
 
 impl Shell {
-    /// Gives each member in voice the volume saved for their name (when the members change).
+    /// Gives each member in voice the volume saved for them (when the members change).
     pub fn apply_volumes(&mut self) {
-        let members: Vec<u64> = self.snap.voice.members.clone();
+        // With each one's key: once it is known, what is saved for it counts.
+        // (We are among them: as we come into voice they change, and everyone gets their volume.)
+        let members: Vec<(u64, Option<String>)> = self.snap.voice.members.iter().map(|id| (*id, self.person_key(*id))).collect();
+        let saved = |id: u64, key: &Option<String>| {
+            let p = self.snap.peers.iter().find(|p| p.id == id && id != self.snap.me)?;
+            Some(heard::of(key.as_deref(), &p.name))
+        };
         // Mutes on every call: a member known by name only later, or our voice made again
         // with the same members, would else be heard.
         // Only while we are in voice (the members of a room's voice show without us in it):
         // each member muted or not as saved (a change made from another room is followed).
         if self.snap.voice.joined {
-            let muted = muted_names();
-            for id in &members {
-                if *id == self.snap.me {
-                    continue;
-                }
-                let Some(p) = self.snap.peers.iter().find(|p| p.id == *id) else { continue };
-                let want = muted.contains(&p.name);
+            for (id, key) in &members {
+                let Some(want) = saved(*id, key).map(|h| h.muted) else { continue };
                 if core::peer_muted(&self.core, *id) != want {
                     core::set_peer_muted(&self.core, *id, want);
                 }
@@ -234,21 +200,35 @@ impl Shell {
         if members == self.volumes_for {
             return;
         }
-        let saved = volumes();
-        for id in &members {
-            if *id == self.snap.me {
-                continue;
-            }
-            if let Some(p) = self.snap.peers.iter().find(|p| p.id == *id) {
-                let v = saved.get(&p.name).and_then(|v| v.as_f64()).unwrap_or(100.0);
-                core::set_peer_volume(&self.core, *id, v / 100.0);
+        for (id, key) in &members {
+            if let Some(h) = saved(*id, key) {
+                core::set_peer_volume(&self.core, *id, h.volume / 100.0);
             }
         }
         self.volumes_for = members;
     }
 
+    /// The chat key of member `id` of the open room, where known.
+    fn person_key(&self, id: u64) -> Option<String> {
+        core::devices::person(&self.snap.room, id)
+    }
+
+    /// Whether member `id` is in voice with us in the open room. (Our voice may be in another
+    /// room, and the ids there are other people's.)
+    fn with_us_in_voice(&self, id: u64) -> bool {
+        self.snap.voice.joined && self.snap.voice.members.contains(&id)
+    }
+
+    /// Member `id` this loud (percent) at once, if we are in voice together; else the saved volume
+    /// does it when we are (`apply_volumes`).
+    fn hear_at(&self, id: u64, percent: f32) {
+        if self.with_us_in_voice(id) {
+            core::set_peer_volume(&self.core, id, percent as f64 / 100.0);
+        }
+    }
+
     pub fn open_voice_menu(&mut self, id: u64, name: String, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let percent = (core::peer_volume(&self.core, id) * 100.0) as f32;
+        let percent = card_volume(self.with_us_in_voice(id), core::peer_volume(&self.core, id), Some(heard::of(self.person_key(id).as_deref(), &name).volume));
         let slider = cx.new(|_| SliderState::new().min(0.0).max(200.0).step(5.0).default_value(percent));
         let n = name.clone();
         // Not tied to a window: the menu, and its slider, is drawn in a window of its own
@@ -259,12 +239,12 @@ impl Shell {
                 SliderEvent::Change(v) => (v.start(), false),
                 SliderEvent::Release(v) => (v.start(), true),
             };
-            core::set_peer_volume(&this.core, id, v as f64 / 100.0);
+            this.hear_at(id, v);
             if let Some(m) = this.voice_menu.as_mut() {
                 m.percent = v;
             }
             if done {
-                save_volume(&n, v);
+                heard::save_volume(this.person_key(id).as_deref(), &n, v);
             }
             cx.notify();
         });
@@ -370,8 +350,8 @@ impl Shell {
                                 .hover(|s| s.underline())
                                 .child(t("voice.reset"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    core::set_peer_volume(&this.core, id, 1.0);
-                                    save_volume(&reset_name, 100.0);
+                                    this.hear_at(id, 100.0);
+                                    heard::save_volume(this.person_key(id).as_deref(), &reset_name, 100.0);
                                     if let Some(m) = this.voice_menu.as_mut() {
                                         m.percent = 100.0;
                                         m.slider.update(cx, |s, cx| s.set_value(100.0, window, cx));
@@ -384,17 +364,17 @@ impl Shell {
             )
             .child(div().cursor_pointer().child(Slider::new(&m.slider)));
         // Their sound off for us only; the volume above stays.
-        let off = muted_here(&self.core, self.snap.voice.joined, id, &name);
+        let off = muted_here(&self.core, &self.snap.room, self.snap.voice.joined, id, &name);
         let n = name.clone();
         let mute = ui::item("voice-mute", if off { "icons/volume-x.svg" } else { "icons/volume-2.svg" }, t(if off { "voice.unmute_member" } else { "voice.mute_member" }), None)
             .when(off, |d| d.text_color(rgb(ui::DANGER_TEXT)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 let joined = this.snap.voice.joined;
-                let on = !muted_here(&this.core, joined, id, &n);
+                let on = !muted_here(&this.core, &this.snap.room, joined, id, &n);
                 if joined {
                     core::set_peer_muted(&this.core, id, on);
                 }
-                save_muted(&n, on);
+                heard::save_muted(this.person_key(id).as_deref(), &n, on);
                 cx.notify();
             }));
         // Their pictures (0.5), on every server: a person is their chat key. Only with their key
@@ -484,8 +464,10 @@ impl Shell {
         let card = ui::menu("voice-menu", 272.)
             .child(who)
             .child(write)
-            .when(in_voice, |d| d.child(volume).child(mute))
-            .when(in_voice && more, |d| d.child(ui::hr()))
+            // Also for one not in voice yet: set beforehand, it holds once they are.
+            .child(volume)
+            .child(mute)
+            .when(more, |d| d.child(ui::hr()))
             .children(files)
             .children(security)
             .children(direct)
@@ -509,13 +491,21 @@ pub fn test_volume(shell: &mut Shell) {
     let v: f32 = pct.parse().unwrap_or(100.0);
     if (core::peer_volume(&shell.core, p.id) * 100.0 - v as f64).abs() > 0.5 {
         core::set_peer_volume(&shell.core, p.id, v as f64 / 100.0);
-        save_volume(name, v);
+        heard::save_volume(shell.person_key(p.id).as_deref(), name, v);
         eprintln!("test voice: volume of {name} set to {v}%");
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_card_shows_the_saved_volume_until_in_voice_together() {
+        assert_eq!(super::card_volume(false, 1.0, Some(40.0)), 40.0);
+        assert_eq!(super::card_volume(false, 1.0, None), 100.0);
+        // In voice as it is now (a slider being moved is not saved yet).
+        assert_eq!(super::card_volume(true, 1.5, Some(40.0)), 150.0);
+    }
+
     #[test]
     fn noise_choice_maps_to_the_denoiser() {
         for v in ["", "rnnoise", "deepfilter", "something-newer"] {
