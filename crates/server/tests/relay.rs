@@ -5,7 +5,7 @@ use axum::extract::{Path, State};
 use axum::routing::post;
 use futures_util::{SinkExt, StreamExt};
 use protocol::relay::{Level, NOT_HERE, UNAVAILABLE};
-use protocol::{ClientMsg, ServerMsg};
+use protocol::{ClientMsg, Resume, ServerMsg};
 use server::turn;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -123,11 +123,17 @@ impl Client {
     }
 
     async fn join_with(url: &str, room: &str, pass: &[&str]) -> (Self, Option<protocol::relay::Rules>) {
+        let (c, relay, _) = Self::join_or_back(url, room, pass, None).await;
+        (c, relay)
+    }
+
+    /// With `resume` its place is taken back. Also gives what takes it back the next time.
+    async fn join_or_back(url: &str, room: &str, pass: &[&str], resume: Option<Resume>) -> (Self, Option<protocol::relay::Rules>, Resume) {
         let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
         let mut c = Self(ws);
-        c.send(ClientMsg::Join { room: room.into(), name: "n".into(), title: None, resume: None, pass: pass.iter().map(|p| p.to_string()).collect() }).await;
+        c.send(ClientMsg::Join { room: room.into(), name: "n".into(), title: None, resume, pass: pass.iter().map(|p| p.to_string()).collect() }).await;
         match c.next().await {
-            ServerMsg::Welcome { relay, .. } => (c, relay),
+            ServerMsg::Welcome { relay, id, token, .. } => (c, relay, Resume { id, token: token.unwrap() }),
             m => panic!("{m:?}"),
         }
     }
@@ -357,6 +363,39 @@ async fn a_handover_borrows_the_relay_of_its_maker_s_room() {
     }
     let f = f.lock().unwrap();
     assert_eq!((f.made, f.ttls.as_slice()), (2, &[600, 600][..]));
+}
+
+/// The server is updated while a phone gets its profile: the relay is there for it on the new one,
+/// whichever of the two is back first.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_keeps_the_relay_lent_to_a_handover() {
+    let room = "handover-GT7GSGEHZY96";
+    let up = |api: &str| {
+        let s = server::Server::with_relay(server::Config::default(), server::TempKey::new(b"test-secret-only-for-these-tests"), None, Some(config(api)));
+        async move {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap();
+            tokio::spawn(server::serve(l, s.clone()));
+            (s, format!("http://{addr}"), format!("ws://{addr}/ws"))
+        }
+    };
+    for phone_first in [true, false] {
+        let (api, _f) = provider().await;
+        let ((old, _, was), (_new, to, now)) = (up(&api).await, up(&api).await);
+        let (_pc, _, pc) = Client::join_or_back(&was, room, &["AAAA"], None).await;
+        let (_phone, _, phone) = Client::join_or_back(&was, room, &[], None).await;
+        assert!(old.hand_over(&to, Duration::from_secs(5)).await);
+        // (The PC's app says its rooms again.)
+        let mut before = None;
+        if !phone_first {
+            before = Some(Client::join_or_back(&now, room, &["AAAA"], Some(pc)).await);
+        }
+        let (mut c, rules, me) = Client::join_or_back(&now, room, &[], Some(phone.clone())).await;
+        assert_eq!(me.id, phone.id, "the same place");
+        assert!(rules.expect("the relay is there").allow.chat, "the phone first: {phone_first}");
+        c.ask_login().await;
+        drop(before);
+    }
 }
 
 /// Nobody gets a login through such a room who has none in a room of their own; one person's

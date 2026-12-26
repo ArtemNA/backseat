@@ -19,8 +19,9 @@ pub const INVITE_SECS: u64 = 120;
 const MAKE: Duration = Duration::from_secs(8);
 
 /// How long the other side of an invite may be gone from the room's chat before the invite goes
-/// too: a link made again takes a moment.
-const AWAY: Duration = Duration::from_secs(15);
+/// too. Longer than a broken link takes to be made again: a direct try and a punch take up to 30 s,
+/// and the invite is still good then.
+const AWAY: Duration = Duration::from_secs(45);
 
 // Why a step did not go, for the UI to say in the person's language.
 pub const ALREADY: &str = "already in a direct connection";
@@ -542,10 +543,10 @@ mod tests {
         let mut away = None;
         assert!(!gone(&mut away, true, at(0)));
         assert!(!gone(&mut away, false, at(5)));
-        assert!(!gone(&mut away, false, at(15)));
-        assert!(!gone(&mut away, true, at(18)), "back in time");
-        assert!(!gone(&mut away, false, at(25)), "counted anew");
-        assert!(!gone(&mut away, false, at(39)));
-        assert!(gone(&mut away, false, at(40)));
+        assert!(!gone(&mut away, false, at(36)), "a link is made again for up to 30 s");
+        assert!(!gone(&mut away, true, at(37)), "back in time");
+        assert!(!gone(&mut away, false, at(40)), "counted anew");
+        assert!(!gone(&mut away, false, at(84)));
+        assert!(gone(&mut away, false, at(85)));
     }
 }

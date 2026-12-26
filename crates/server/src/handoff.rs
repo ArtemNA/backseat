@@ -55,6 +55,10 @@ struct Place {
     token: String,
     watching: HashSet<PeerId>,
     relay_told: bool,
+    /// Who brought the relay to a handover's room may come back after the phone (a server before
+    /// 0.6.0-beta.6 does not say it).
+    #[serde(default)]
+    lent: bool,
 }
 
 pub(crate) fn route() -> MethodRouter<Arc<Server>> {
@@ -90,7 +94,7 @@ async fn take(State(server): State<Arc<Server>>, request: Request) -> (StatusCod
 
 impl Rooms {
     fn places(&self, from: &str) -> Places {
-        let place = |p: &Peer| Place { info: p.info.clone(), room: p.room.clone(), token: p.token.clone(), watching: p.watching.clone(), relay_told: p.relay_told };
+        let place = |p: &Peer| Place { info: p.info.clone(), room: p.room.clone(), token: p.token.clone(), watching: p.watching.clone(), relay_told: p.relay_told, lent: p.lent };
         Places { from: from.into(), titles: self.titles.clone(), places: self.peers.values().map(place).collect() }
     }
 }
@@ -115,7 +119,7 @@ impl Server {
                 rooms.broadcast(&p.room, id, &protocol::ServerMsg::PeerJoined { peer: p.info.clone() });
                 rooms.peers.insert(
                     id,
-                    Peer { info: p.info, room: p.room, tx: Outbox::nowhere(), watching: p.watching, token: p.token, conn, away: true, relay: None, lent: false, relay_told: p.relay_told, relay_asked: false },
+                    Peer { info: p.info, room: p.room, tx: Outbox::nowhere(), watching: p.watching, token: p.token, conn, away: true, relay: None, lent: p.lent, relay_told: p.relay_told, relay_asked: false },
                 );
                 taken.push((id, conn));
             }
