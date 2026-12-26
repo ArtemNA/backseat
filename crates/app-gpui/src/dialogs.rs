@@ -1575,8 +1575,7 @@ impl Shell {
         }
         self.close_dialog(cx);
         self.open_conv(Some(conv), window, cx);
-        let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Backseat").join("reports");
-        let out = dir.join(format!("backseat-logs-{}.tar.gz", chat::now_ms()));
+        let out = media::paths::reports().join(format!("backseat-logs-{}.tar.gz", chat::now_ms()));
         let task = background::run(cx, "packing the logs", {
             let out = out.clone();
             move || media::logfile::bundle(&out).map_err(|e| e.to_string())

@@ -10,14 +10,6 @@ pub const KEEP: usize = 5;
 /// Bytes written to one file at most; the rest of that run is dropped.
 pub const MAX_BYTES: u64 = 20 * 1024 * 1024;
 
-pub fn dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Backseat")
-        .join("logs")
-}
-
 /// The newest log files and crash records in one `.tar.gz` at `out`, to send to someone on
 /// purpose (Settings, developer mode): `logs/` (the newest 3) and `crashes/` (the newest 5).
 /// Its size. STREAMER_DEBUG_LOGS_EMPTY: nothing in it (the gate's spoiled variant).
@@ -42,19 +34,19 @@ pub fn bundle(out: &std::path::Path) -> std::io::Result<u64> {
     let gz = flate2::write::GzEncoder::new(std::fs::File::create(out)?, flate2::Compression::default());
     let mut tar = tar::Builder::new(gz);
     if std::env::var_os("STREAMER_DEBUG_LOGS_EMPTY").is_none() {
-        add(&mut tar, dir(), "logs", 3)?;
-        add(&mut tar, crate::crash::dir(), "crashes", 5)?;
+        add(&mut tar, crate::paths::logs(), "logs", 3)?;
+        add(&mut tar, crate::paths::crashes(), "crashes", 5)?;
         // The last diagnostic recording (its files: `diagrec`, which keeps only the newest), only
         // when made within a day: it holds all the speakers played, and older ones went out with
         // any later bundle (review 2026-12-05).
-        let fresh = std::fs::read_dir(crate::diagrec::dir())
+        let fresh = std::fs::read_dir(crate::paths::diagnostics())
             .into_iter()
             .flatten()
             .flatten()
             .filter_map(|e| e.metadata().and_then(|m| m.modified()).ok())
             .any(|t| t.elapsed().is_ok_and(|a| a < std::time::Duration::from_secs(24 * 3600)));
         if fresh {
-            add(&mut tar, crate::diagrec::dir(), "diag", 3)?;
+            add(&mut tar, crate::paths::diagnostics(), "diag", 3)?;
         }
     }
     tar.into_inner()?.finish()?;
@@ -133,7 +125,7 @@ pub fn start() -> Option<PathBuf> {
     if attached && std::env::var_os("STREAMER_LOG_TO_FILE").is_none() {
         return None;
     }
-    let dir = dir();
+    let dir = crate::paths::logs();
     std::fs::create_dir_all(&dir).ok()?;
     rotate(&dir);
     let path = dir.join(format!("backseat-{}.log", file_stamp()));

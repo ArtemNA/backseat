@@ -100,11 +100,10 @@ pub fn files_of(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 /// What a paste holds as files to share: files copied in Explorer as they are; a picture (a
-/// screenshot) saved as a file first, in %LOCALAPPDATA%\Backseat\pasted (it must stay on disk
+/// screenshot) saved as a file first, in `paths::pasted` (it must stay on disk
 /// while others download it).
 pub fn pasted_files(item: &ClipboardItem) -> Vec<PathBuf> {
-    let dir = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Backseat").join("pasted"));
-    pasted_files_in(item, dir)
+    pasted_files_in(item, media::paths::pasted())
 }
 
 /// pasted_files, saving pictures in `dir`. Some screenshot tools put the shot on the

@@ -404,7 +404,7 @@ fn download_at(p: &Places, r: &Release) -> Result<std::path::PathBuf, String> {
         }
     }
     let bytes = found.ok_or_else(|| errors.join("; "))?;
-    let dir = std::env::temp_dir().join("backseat-update");
+    let dir = media::paths::updates();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(&name);
     std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;

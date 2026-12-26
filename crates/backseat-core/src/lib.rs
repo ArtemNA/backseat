@@ -313,19 +313,8 @@ fn resume_key(server: &str, room: &str, name: &str) -> String {
     format!("{server}|{room}|{name}")
 }
 
-fn resume_file() -> Option<std::path::PathBuf> {
-    // Test runs start several apps on purpose; they would take each other's places. The
-    // restart gate turns it on with STREAMER_APP_TEST_RESUME.
-    let testing = std::env::vars().any(|(k, _)| k.starts_with("STREAMER_APP_") && k != "STREAMER_APP_TEST_RESUME");
-    if testing && std::env::var_os("STREAMER_APP_TEST_RESUME").is_none() {
-        return None;
-    }
-    let name = std::env::var("STREAMER_APP_TEST_RESUME").ok().filter(|v| v.ends_with(".json")).unwrap_or_else(|| "places.json".into());
-    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Backseat").join(name))
-}
-
 fn saved_places() -> std::collections::HashMap<String, protocol::Resume> {
-    resume_file().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    media::paths::places().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
 /// Saves (Some) or forgets (None) the place for `key`.
@@ -334,7 +323,7 @@ fn save_place(key: &str, place: Option<protocol::Resume>) {
     // or not at all (a quit while writing left a cut file: every place lost).
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(path) = resume_file() else { return };
+    let Some(path) = media::paths::places() else { return };
     let mut all = saved_places();
     match place {
         Some(r) => all.insert(key.to_string(), r),
@@ -1723,19 +1712,6 @@ pub fn shortcode_get(code: &str) -> Result<String, String> {
     r.inspect_err(|e| eprintln!("shortcode: get failed: {e}"))
 }
 
-/// The UI's saved rooms and settings (%LOCALAPPDATA%\Backseat\state.json).
-pub fn state_file() -> Option<std::path::PathBuf> {
-    // Test runs keep their data apart from the real one, in the folder
-    // WEBVIEW2_USER_DATA_FOLDER names (the gates' name for it): runs that share it share the file.
-    // The state gate (STREAMER_APP_TEST_STATE) uses the real place under its own LOCALAPPDATA.
-    let testing = std::env::vars().any(|(k, _)| k.starts_with("STREAMER_APP_") && k != "STREAMER_APP_TEST_STATE");
-    if testing && std::env::var_os("STREAMER_APP_TEST_STATE").is_none() {
-        let dir = std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("backseat-test-webview"));
-        return Some(dir.join("state.json"));
-    }
-    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Backseat").join("state.json"))
-}
-
 /// Changes the state: what `state_load` gives has the change at once, the file gets it from the
 /// settings queue (`state_written` waits for that). As one step: the UI and the rooms' threads
 /// both change it, and read and changed apart, the later one dropped the other's change.
@@ -1744,7 +1720,7 @@ pub fn state_update(f: impl FnOnce(&mut serde_json::Map<String, serde_json::Valu
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let mut map = state_load();
     f(&mut map);
-    let Some(path) = state_file() else { return };
+    let Some(path) = media::paths::state() else { return };
     {
         let mut cache = STATE_CACHE.lock().unwrap();
         // There but not read (`state_read`): what it holds is not ours to write over.
@@ -1790,7 +1766,7 @@ fn state_write(path: &std::path::Path, map: &serde_json::Map<String, serde_json:
 /// file is left as it is, or a copy of it is: `state_read`).
 /// STREAMER_APP_STATE_FILE reads another file (tests of the GPUI UI).
 pub fn state_load() -> serde_json::Map<String, serde_json::Value> {
-    let path = std::env::var_os("STREAMER_APP_STATE_FILE").map(std::path::PathBuf::from).or_else(state_file);
+    let path = std::env::var_os("STREAMER_APP_STATE_FILE").map(std::path::PathBuf::from).or_else(media::paths::state);
     // Read from the disk once, then kept (saving updates it): the window read and parsed the whole
     // file several times a second (review 2026-12-01).
     // Held over the read: of two threads at once, the later put an older state over a saved one.
@@ -1864,7 +1840,7 @@ fn state_read(path: &std::path::Path) -> (serde_json::Map<String, serde_json::Va
 /// Opens the log folder in Explorer, for sending logs with a bug report.
 pub fn open_logs() -> Result<(), String> {
     chat::ui_thread::disk("the log folder");
-    let dir = media::logfile::dir();
+    let dir = media::paths::logs();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::process::Command::new("explorer").arg(&dir).spawn().map_err(|e| e.to_string())?;
     Ok(())

@@ -117,11 +117,8 @@ these only `state.json` waits for the disk.
 
 ### One place for the app's file paths
 
-Where Backseat keeps its files (settings, chat, logs, crash records) is decided in one module, and
-the rest of the code asks it.
-
-*Today:* several modules still build paths under `%LOCALAPPDATA%\Backseat` on their own. Do not
-add another.
+Where Backseat keeps its files (settings, chat, logs, crash records) is decided in one module,
+`media::paths`, and the rest of the code asks it. A test refuses `LOCALAPPDATA` anywhere else.
 
 ### Windows calls stay in their own modules
 
