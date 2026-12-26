@@ -41,6 +41,11 @@ pub fn set_sounds(on: bool) {
     SOUNDS.store(on, Ordering::Relaxed);
 }
 
+/// Whether messages have a sound (`VoiceSettings::message_sounds`).
+pub(crate) fn sounds() -> bool {
+    SOUNDS.load(Ordering::Relaxed)
+}
+
 struct RoomChat {
     session: Weak<Session>,
     engine: Arc<Engine>,
@@ -815,7 +820,7 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
             // A sound for a new message from someone else, unless it shows in front of us now.
             // (Not for ones caught up on after being away.)
             let seen_now = here && FOCUSED.load(Ordering::Relaxed);
-            if live && msg.author != my && !seen_now && SOUNDS.load(Ordering::Relaxed) {
+            if live && msg.author != my && !seen_now && sounds() {
                 let mut last = LAST_DING.lock().unwrap();
                 if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2)) {
                     *last = Some(std::time::Instant::now());

@@ -2,6 +2,10 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## Unreleased
+
+**Sounds are turned off one kind at a time.** *Settings → Voice → Sounds* has a switch each for messages, voice, streams and push-to-talk. There was one for the first three, and its name did not say that it silences messages too. Who had it off still hears none of them. An invite to a direct connection from a private chat now keeps to the switch for messages; it always had a sound.
+
 ## 0.6.0-beta.5
 
 **An invite link carries a secret of the room.** *Copy invite* now gives a link with a secret in it that is not sent to the server, and the QR code on the invite's page has it too. Whoever joins by such a link is let in at once, as before. Someone new who comes without it, by the bare code or an older link, is shown as such, and chat, files, voice and stream between the two of you wait for your *Trust*. People you already know in a room stay known, and rooms, links and friends on 0.5.4 go on working.

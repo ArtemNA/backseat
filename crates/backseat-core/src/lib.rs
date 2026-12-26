@@ -519,8 +519,11 @@ pub struct VoiceSettings {
     pub speakers: Option<String>,
     /// Push-to-talk key (a Windows virtual-key code), None for voice activity.
     pub ptt_key: Option<i32>,
-    /// Sounds for events (live, viewers, voice members, microphone) and for push-to-talk.
-    pub event_sounds: bool,
+    /// Sounds for messages; for voice (who joins and leaves, our microphone and sound); for
+    /// streams (one starts or ends, someone watches ours); and for push-to-talk.
+    pub message_sounds: bool,
+    pub voice_sounds: bool,
+    pub stream_sounds: bool,
     pub ptt_sounds: bool,
     /// Voice activity threshold, dBFS; None sends all the time (noise suppression only).
     pub threshold: Option<f64>,
@@ -529,6 +532,19 @@ pub struct VoiceSettings {
     pub stream_echo: bool,
     /// The microphone's processing: echo cancelling, noise suppression, gain.
     pub dsp: media::voice::DspConfig,
+}
+
+impl VoiceSettings {
+    /// Whether the sound `c` is on.
+    fn plays(&self, c: media::sounds::Cue) -> bool {
+        use media::sounds::Cue::*;
+        match c {
+            Message | RoomMessage => self.message_sounds,
+            VoiceJoined | VoiceLeft | MicOff | MicOn => self.voice_sounds,
+            LiveStart | LiveEnd | ViewerJoined | ViewerLeft => self.stream_sounds,
+            TalkOn | TalkOff => self.ptt_sounds,
+        }
+    }
 }
 
 /// Sound above this (dBFS over 100 ms) counts as speaking.
@@ -599,9 +615,7 @@ pub fn voice_view(app: &App) -> VoiceView {
 }
 
 fn cue(app: &App, c: media::sounds::Cue) {
-    use media::sounds::Cue::*;
-    let st = app.voice_settings.lock().unwrap();
-    let on = if matches!(c, TalkOn | TalkOff) { st.ptt_sounds } else { st.event_sounds };
+    let on = app.voice_settings.lock().unwrap().plays(c);
     if on {
         media::sounds::play(c);
     }
@@ -1080,7 +1094,7 @@ pub fn set_voice_settings(app: &Arc<App>, new: VoiceSettings) -> Receiver<()> {
 
 fn set_voice_settings_now(app: &Arc<App>, new: VoiceSettings) {
     let old = std::mem::replace(&mut *app.voice_settings.lock().unwrap(), new.clone());
-    chats::set_sounds(new.event_sounds);
+    chats::set_sounds(new.message_sounds);
     if old.speakers != new.speakers {
         media::playback::set_device(new.speakers.clone());
     }

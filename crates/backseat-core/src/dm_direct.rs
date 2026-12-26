@@ -438,7 +438,7 @@ pub(crate) fn on_step(room: &str, key: &str, name: &str, what: &str, id: &str, t
                 close_later(o.control);
             }
             eprintln!("direct: {} invites us from a private chat", crate::api::loggable(&name));
-            if !again {
+            if !again && crate::chats::sounds() {
                 media::sounds::play(media::sounds::Cue::Message);
             }
         }
