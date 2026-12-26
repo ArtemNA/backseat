@@ -3,12 +3,14 @@
 //! others never fetch from the site). The UI reads it through the `chat_*` functions and
 //! redraws when `chat_gen` changes. Where: %LOCALAPPDATA%\Backseat\chat.db and chat.key (this
 //! install's key), or the folder in STREAMER_CHAT_DIR (tests: each app its own); a test run without
-//! it uses its state file's folder (`state_file`), never the real one.
+//! it uses its state file's folder (`media::paths::chat`), never the real one.
 
+use crate::queue;
 use chat::{Embed, Engine, Event, Identity};
 use media::session::Session;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// Bumped on every change the UI shows (a message, a delivery, someone proving who they are).
@@ -74,6 +76,8 @@ struct State {
     held: Vec<Held>,
     /// Members whose link was held by someone in between during this run (`Event::InBetween`).
     in_between: std::collections::HashSet<String>,
+    /// The people whose security code the user compared (as the store has them).
+    verified: std::collections::HashSet<String>,
 }
 
 /// How safe a file from someone else looks: by what is inside, when it came since the start;
@@ -99,19 +103,12 @@ fn state() -> &'static Mutex<State> {
     S.get_or_init(Default::default)
 }
 
-pub(crate) fn dir() -> Option<std::path::PathBuf> {
-    if let Some(d) = std::env::var_os("STREAMER_CHAT_DIR") {
-        return Some(d.into());
-    }
-    // As the state file: a test run keeps its chat (and its key) next to its own state.
-    crate::state_file()?.parent().map(|p| p.to_path_buf())
-}
-
 fn identity() -> Option<&'static Identity> {
     static ID: OnceLock<Identity> = OnceLock::new();
     static TURN: Mutex<()> = Mutex::new(());
     once_made(&ID, &TURN, || {
-        let p = dir()?.join("chat.key");
+        let p = crate::paths::chat()?.join("chat.key");
+        chat::ui_thread::disk("the chat's key");
         Identity::load_or_create(&p).inspect_err(|e| say_new(format!("chat: no key: {e}"))).ok()
     })
 }
@@ -155,7 +152,7 @@ pub fn my_key() -> Option<String> {
 /// files (another program holds them) it is tried again for as long as the room is there: no
 /// chat means no voice and no streams either.
 pub fn attach(s: &Arc<Session>, name: &str) {
-    if start(s, name, std::time::Duration::ZERO) || dir().is_none() {
+    if start(s, name, std::time::Duration::ZERO) || crate::paths::chat().is_none() {
         return;
     }
     eprintln!("chat: its files cannot be had now; trying again");
@@ -179,7 +176,7 @@ pub fn attach(s: &Arc<Session>, name: &str) {
 
 /// False: the key or the store cannot be had now.
 fn start(s: &Arc<Session>, name: &str, slow: std::time::Duration) -> bool {
-    let (Some(id), Some(dir)) = (identity(), dir()) else { return false };
+    let (Some(id), Some(dir)) = (identity(), crate::paths::chat()) else { return false };
     let store = match chat::SqliteStore::open(&dir.join("chat.db")) {
         Ok(s) => s,
         Err(e) => {
@@ -216,7 +213,7 @@ fn start(s: &Arc<Session>, name: &str, slow: std::time::Duration) -> bool {
             // not hold (someone in between: made anew).
             if let Some(l) = links_for_events.upgrade() {
                 match &e {
-                    Event::Peer { peer, key, name, trusted } => {
+                    Event::Peer { peer, key, name, trusted, uninvited } => {
                         // The link this proof came on: what follows is that link's only (one
                         // made anew meanwhile proved nothing: round 11 of the review). None
                         // (not a link's frame): nothing goes.
@@ -266,14 +263,24 @@ fn start(s: &Arc<Session>, name: &str, slow: std::time::Duration) -> bool {
                             // goes from here on is taken off by it: the link is marked dead first.)
                             if on.as_ref().is_none_or(|on| on.alive()) {
                                 st.held.retain(|h| !(h.room == ev_room && h.peer == *peer));
-                                st.held.push(Held { room: ev_room.clone(), peer: *peer, key: key.clone(), name: name.clone(), shown: other, unlisted, trusted: *trusted, on, links: Arc::downgrade(&l), session: session.clone() });
+                                st.held.push(Held { room: ev_room.clone(), peer: *peer, key: key.clone(), name: name.clone(), shown: other, unlisted, trusted: *trusted, uninvited: *uninvited, on, links: Arc::downgrade(&l), session: session.clone() });
                             }
                             drop(st);
+                            // It showed the secret while its name was waited for above.
+                            if let Some(e) = admits.upgrade().filter(|e| *uninvited && !e.uninvited(*peer)) {
+                                invited(&e, *peer, key);
+                            }
                             bump();
                         }
                     }
+                    Event::Invited { peer, key, .. } => {
+                        if let Some(e) = admits.upgrade() {
+                            invited(&e, *peer, key);
+                        }
+                    }
                     Event::PeerGone { peer } => {
-                        state().lock().unwrap().held.retain(|h| !(h.room == ev_room && h.peer == *peer));
+                        // Of this engine only: the one before it in the room may end late.
+                        state().lock().unwrap().held.retain(|h| !(h.room == ev_room && h.peer == *peer && Weak::ptr_eq(&h.links, &links_for_events)));
                     }
                     Event::InBetween { peer, .. } => l.in_between(*peer),
                     Event::TooOld { peer } => l.too_old(*peer),
@@ -316,6 +323,7 @@ fn start(s: &Arc<Session>, name: &str, slow: std::time::Duration) -> bool {
     crate::push::attach(&engine);
     engine.set_here(crate::idle::at_hand());
     engine.attach_files(Arc::new(FileLink(Arc::downgrade(&links))), downloads(&room));
+    let compared = engine.verified();
     let caps = state().lock().unwrap().caps;
     engine.set_file_caps(caps.0, caps.1);
     std::thread::sleep(slow);
@@ -335,6 +343,7 @@ fn start(s: &Arc<Session>, name: &str, slow: std::time::Duration) -> bool {
         if s.direct {
             st.direct_pair = None;
         }
+        st.verified.extend(compared);
         st.rooms.insert(room, RoomChat { session: Arc::downgrade(s), engine: engine.clone() })
     };
     // Its downloads go on in the new one: on a thread of their own, a big part is hashed again
@@ -373,11 +382,9 @@ impl chat::DataLink for FileLink {
     }
 }
 
-/// Where a room's downloads go: Downloads\Backseat\<room> (STREAMER_CHAT_DOWNLOADS instead of
-/// Downloads\Backseat: tests).
+/// Where a room's downloads go: a folder of its own under `paths::downloads`.
 pub fn downloads(room: &str) -> std::path::PathBuf {
-    let base = std::env::var_os("STREAMER_CHAT_DOWNLOADS").map(std::path::PathBuf::from).or_else(|| media::platform::downloads_dir().map(|d| d.join("Backseat"))).or_else(|| dir().map(|d| d.join("Downloads"))).unwrap_or_else(|| ".".into());
-    base.join(chat::files::safe_name(room))
+    media::paths::downloads().join(chat::files::safe_name(room))
 }
 
 /// Chats with something new, for our other devices (`tell_devices`, with the next tick).
@@ -405,7 +412,7 @@ pub(crate) fn our_devices(room: &str) -> Vec<u64> {
 
 /// The room where the devices with our key meet.
 pub(crate) fn devices_room() -> Option<String> {
-    let key = std::fs::read_to_string(dir()?.join("chat.key")).ok()?;
+    let key = std::fs::read_to_string(crate::paths::chat()?.join("chat.key")).ok()?;
     Some(chat::handover::devices_room(&key))
 }
 
@@ -510,6 +517,8 @@ struct Held {
     unlisted: bool,
     /// Its key is the one known for its name (or the first seen).
     trusted: bool,
+    /// Not trusted as someone new who came without the room's invite (`Event::Peer`).
+    uninvited: bool,
     /// The link it proved itself on: trusted, only that one's media goes.
     on: Option<media::chat::LinkToken>,
     links: Weak<media::chat::ChatLinks>,
@@ -573,6 +582,11 @@ fn let_in(h: &Held) {
     if let Some((e, _)) = engine(&h.room) {
         e.admit(h.peer, &h.key, &h.name);
     }
+    media_goes(h);
+}
+
+/// The files and media of a member just admitted (`let_in`) go.
+fn media_goes(h: &Held) {
     if let Some(l) = h.links.upgrade() {
         if let Some(on) = &h.on {
             l.proven_on(h.peer, on);
@@ -584,10 +598,34 @@ fn let_in(h: &Held) {
     }
 }
 
-/// Members whose key is not the one known for their name: (room, key, name). Their chat, files,
-/// voice and stream wait for `trust_held`.
+/// The member held in the room of `e` as one who came without the invite has shown the room's secret since:
+/// let in, unless something else holds it too (the name the room shows).
+/// (`e`: this very engine, which may not be listed yet, or no more.)
+fn invited(e: &Engine, peer: u64, key: &str) {
+    let good = {
+        let mut st = state().lock().unwrap();
+        came_invited(&mut st.held, |h| chat::room_conv(&h.room) == e.room() && h.peer == peer && h.key == key)
+    };
+    if let Some(h) = good {
+        e.admit(h.peer, &h.key, &h.name);
+        media_goes(&h);
+    }
+    bump();
+}
+
+/// The one of `held` that `is` says waits no more for an invite: taken off and returned, to be let
+/// in, unless the room shows another name for it. Then it waits on for the user, for that alone.
+fn came_invited(held: &mut Vec<Held>, is: impl Fn(&Held) -> bool) -> Option<Held> {
+    let i = held.iter().position(|h| h.uninvited && is(h))?;
+    let h = &mut held[i];
+    (h.trusted, h.uninvited) = (true, false);
+    h.shown.is_none().then(|| held.remove(i))
+}
+
+/// Members whose key is not the one known for their name, or who came without the room's invite.
+/// Their chat, files, voice and stream wait for `trust_held`.
 pub fn held_keys() -> Vec<HeldKey> {
-    state().lock().unwrap().held.iter().map(|h| HeldKey { room: h.room.clone(), peer: h.peer, key: h.key.clone(), name: h.name.clone(), shown: h.shown.clone() }).collect()
+    state().lock().unwrap().held.iter().map(|h| HeldKey { room: h.room.clone(), peer: h.peer, key: h.key.clone(), name: h.name.clone(), shown: h.shown.clone(), uninvited: h.uninvited }).collect()
 }
 
 /// A member held (`held_keys`): its room, key, the name it proved itself with and, when the
@@ -598,6 +636,7 @@ pub struct HeldKey {
     pub key: String,
     pub name: String,
     pub shown: Option<String>,
+    pub uninvited: bool,
 }
 
 /// The user trusts the new key of the member held in `room` with `key`: kept for its name, its
@@ -621,6 +660,72 @@ pub fn trust_held(room: &str, peer: u64, key: &str) {
     let_in(&h);
     eprintln!("chat: the user trusted a member's new key ({})", crate::api::loggable(&h.name));
     bump();
+}
+
+/// The chat's store, for what needs no engine (a room not open now).
+fn store() -> Result<chat::SqliteStore, String> {
+    chat::ui_thread::disk("the chat's store");
+    chat::SqliteStore::open(&crate::paths::chat().ok_or("no folder for the chat")?.join("chat.db"))
+}
+
+/// The secret for an invite to `room` (`Engine::invite_secret`), made now if it has none yet.
+/// Off the UI's thread (it writes the store).
+pub fn invite_secret(room: &str) -> Option<String> {
+    if let Some((e, _)) = engine(room) {
+        return e.invite_secret();
+    }
+    let conv = chat::room_conv(room);
+    store().and_then(|mut s| Ok(chat::secret::or_new(&mut s, &conv)?.into_iter().next())).unwrap_or_else(|e| {
+        eprintln!("chat: no secret for an invite: {e}");
+        None
+    })
+}
+
+/// The secret `room` has here for another device of ours, if we are sure of one. Off the UI's thread.
+pub(crate) fn room_secret(room: &str) -> Option<String> {
+    store().and_then(|s| chat::ChatStore::sure_secrets(&s, &chat::room_conv(room))).ok()?.into_iter().next()
+}
+
+/// The invite `room` is joined by (or made with) has `secret`: said before the join, so that the
+/// first ones met there are known by it (`Engine::came_with_secret`). Off the UI's thread.
+pub fn came_with_secret(room: &str, secret: &str) {
+    let done = match engine(room) {
+        Some((e, _)) => return e.came_with_secret(secret),
+        None => store().and_then(|mut s| chat::secret::first(&mut s, &chat::room_conv(room), secret)),
+    };
+    if let Err(e) = done {
+        eprintln!("chat: cannot keep an invite's secret: {e}");
+    }
+}
+
+/// Our security code with the person whose key is `key`: 60 digits, the same on their screen.
+pub fn security_code(key: &str) -> Option<String> {
+    identity()?.security_code(key)
+}
+
+/// The user compared the security code with the person whose key is `key`.
+pub fn verified(key: &str) -> bool {
+    state().lock().unwrap().verified.contains(key)
+}
+
+/// Shown at once; kept off the UI's thread. Where the person waits to be let in (`held_keys`),
+/// nothing is left to wait for once compared.
+pub fn set_verified(key: &str, on: bool) {
+    let mut st = state().lock().unwrap();
+    if on {
+        st.verified.insert(key.into());
+    } else {
+        st.verified.remove(key);
+    }
+    let held: Vec<(String, u64)> = st.held.iter().filter(|h| on && h.key == key).map(|h| (h.room.clone(), h.peer)).collect();
+    drop(st);
+    let key = key.to_string();
+    crate::queue::add(crate::queue::Group::Compared, move || {
+        if let Err(e) = store().and_then(|mut s| chat::ChatStore::set_verified(&mut s, &key, on)) {
+            eprintln!("chat: cannot keep a compared key: {e}");
+        }
+        held.iter().for_each(|(room, peer)| trust_held(room, *peer, &key));
+    });
 }
 
 /// Whether someone was in between on a link with the member with `key` during this run.
@@ -745,7 +850,7 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
         }
         Event::Direct { key, name, what, id, text, .. } => direct_step = Some((key, named.unwrap_or(name), what, id, text)),
         // The links know (`attach`), the UI reads it there.
-        Event::TooOld { .. } => {}
+        Event::TooOld { .. } | Event::Invited { .. } => {}
         Event::InBetween { key, name, .. } => {
             eprintln!("chat: someone is in between on the link with a member ({})", crate::api::loggable(&name));
             st.in_between.insert(key);
@@ -804,6 +909,7 @@ pub fn animation_ok(path: &std::path::Path, w: u32, h: u32) -> Option<bool> {
     type Key = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
     static SEEN: OnceLock<Mutex<HashMap<Key, Option<bool>>>> = OnceLock::new();
     static WORK: OnceLock<Option<std::sync::mpsc::Sender<(Key, u32, u32)>>> = OnceLock::new();
+    chat::ui_thread::disk("an animation");
     let meta = std::fs::metadata(path).ok()?;
     let key: Key = (path.to_path_buf(), meta.len(), meta.modified().ok());
     let seen = SEEN.get_or_init(Default::default);
@@ -1229,15 +1335,56 @@ pub fn chat_any_room() -> Option<String> {
     state().lock().unwrap().rooms.keys().next().cloned()
 }
 
-/// Sends `text` to a room's chat `conv`. Blocks a moment when the text has a link and
-/// `previews` is on (its preview is fetched first, up to a few seconds).
-pub fn chat_send(room: &str, conv: &str, text: &str, previews: bool) -> Result<(), String> {
+/// Sends `text` to a room's chat `conv`, after all we sent there before; the answer comes once
+/// it went. With a link in it and `previews` on, the preview is fetched first (up to a few
+/// seconds). The place in the order is taken here, not when the answer is waited for: a message
+/// gets its time only when it goes, so one asked later could go before it.
+pub fn chat_send(room: &str, conv: &str, text: &str, previews: bool) -> Receiver<Result<(), String>> {
+    let (room, to, text) = (room.to_string(), conv.to_string(), text.to_string());
+    queue::add_brief(queue::Group::Chat(conv.into()), move || chat_send_now(&room, &to, &text, previews && !queue::ending()))
+}
+
+/// Files that were not shared, with their text, and why.
+#[derive(Debug, PartialEq)]
+pub struct NotShared {
+    /// Empty: none of the files was there.
+    pub error: String,
+    pub text: String,
+    pub files: Vec<std::path::PathBuf>,
+}
+
+/// Shares the files `find` gives in a room's chat `conv`, with `text` (which may be empty), after
+/// all we sent there before; the answer comes once they went. They are looked for and hashed
+/// (a second or so a gigabyte) in their turn, so what is sent next waits for them.
+pub fn chat_share(room: &str, conv: &str, text: &str, find: impl FnOnce() -> Vec<std::path::PathBuf> + Send + 'static) -> Receiver<Result<(), NotShared>> {
+    let (room, to, text) = (room.to_string(), conv.to_string(), text.to_string());
+    queue::add(queue::Group::Chat(conv.into()), move || share_in_parts(text, find(), |text, files| chat_share_now(&room, &to, text, files)))
+}
+
+/// At most ten files a message: more go in more messages, the text with the first (the rest
+/// were dropped without a word, review 2026-12-02). What was not sent comes back.
+fn share_in_parts(text: String, files: Vec<std::path::PathBuf>, mut share: impl FnMut(&str, &[std::path::PathBuf]) -> Result<(), String>) -> Result<(), NotShared> {
+    if files.is_empty() {
+        return Err(NotShared { error: String::new(), text, files });
+    }
+    for (i, part) in files.chunks(chat::MAX_FILES).enumerate() {
+        let shared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| share(if i == 0 { &text } else { "" }, part)));
+        if let Err(error) = shared.unwrap_or_else(|_| Err("internal error".into())) {
+            return Err(NotShared { error, text: if i == 0 { text } else { String::new() }, files: files[i * chat::MAX_FILES..].to_vec() });
+        }
+    }
+    Ok(())
+}
+
+fn chat_send_now(room: &str, conv: &str, text: &str, previews: bool) -> Result<(), String> {
     let (e, alive) = engine(room).ok_or("no chat in this room")?;
     if !alive {
         return Err("offline".into());
     }
-    let embeds = if previews { chat::markup::links(text).into_iter().take(chat::model::MAX_EMBEDS).filter_map(|u| preview_of(&u)).collect() } else { vec![] };
-    e.send_with(conv, text, None, embeds).map(|_| ()).map_err(|e| format!("{e:?}"))
+    let links: Vec<String> = if previews { chat::markup::links(text).into_iter().take(chat::model::MAX_EMBEDS).map(|u| u.to_string()).collect() } else { vec![] };
+    // A slow page must not cost the text as the app ends: it goes without a preview then.
+    let embeds = if links.is_empty() { None } else { queue::unless_app_ends(move || links.iter().filter_map(|u| preview_of(u)).collect()) };
+    e.send_with(conv, text, None, embeds.unwrap_or_default()).map(|_| ()).map_err(|e| format!("{e:?}"))
 }
 
 /// A link's preview; a page that breaks our reading of it has none, the message goes all the same.
@@ -1248,9 +1395,7 @@ fn preview_of(url: &str) -> Option<chat::Embed> {
     })
 }
 
-/// Shares files in a room's chat `conv` (with `text`, which may be empty). Blocks while they
-/// are hashed (a second or so a gigabyte).
-pub fn chat_share(room: &str, conv: &str, text: &str, paths: &[std::path::PathBuf]) -> Result<(), String> {
+fn chat_share_now(room: &str, conv: &str, text: &str, paths: &[std::path::PathBuf]) -> Result<(), String> {
     let (e, alive) = engine(room).ok_or("no chat in this room")?;
     if !alive {
         return Err("offline".into());
@@ -1287,24 +1432,9 @@ pub fn chat_uploads(room: &str, file_id: &str) -> Vec<(String, u64, u64)> {
 
 /// Shows a file in Explorer (selected), never opens it.
 pub fn reveal(path: &std::path::Path) -> Result<(), String> {
-    let mut cmd = std::process::Command::new("explorer.exe");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.raw_arg(select_arg(path));
-    }
-    #[cfg(not(windows))]
-    cmd.arg(path);
-    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+    media::platform::process::show_in_folder(path).map_err(|e| e.to_string())
 }
 
-/// Explorer's argument to show `path` selected: `/select,"<path>"`, the quotes around the path
-/// only. Given as one argument with a space in the path, it was quoted whole
-/// (`"/select,...Recording 2026...mp3"`), which Explorer does not take: it opened Documents
-/// instead (2026-12-05).
-fn select_arg(path: &std::path::Path) -> String {
-    format!("/select,\"{}\"", path.display())
-}
 /// File limits while streaming, watching or in voice, so files never crowd out the sound and
 /// the picture: `up` for all uploads together, `down` for each download (bytes a second, 0:
 /// none). The app works them out once a second (`file_caps`).
@@ -1430,14 +1560,14 @@ mod identity_tests {
 
 #[cfg(test)]
 mod held_tests {
-    use super::{relist, Held};
+    use super::{came_invited, relist, Held};
     use std::sync::Weak;
 
     /// One the server listed late is let in by itself only with its known key and the name it
     /// proved; the others go on waiting for the user.
     #[test]
     fn one_listed_late_is_let_in_only_as_itself() {
-        let h = |peer, unlisted, trusted| Held { room: "R".into(), peer, key: format!("k{peer}"), name: "Bob".into(), shown: Some("?".into()), unlisted, trusted, on: None, links: Weak::new(), session: Weak::new() };
+        let h = |peer, unlisted, trusted| Held { room: "R".into(), peer, key: format!("k{peer}"), name: "Bob".into(), shown: Some("?".into()), unlisted, trusted, uninvited: false, on: None, links: Weak::new(), session: Weak::new() };
         // 1: itself; 2: another name; 3: another key; 4: still not listed; 5: held as shown
         // under another name, not as unlisted.
         let mut held = vec![h(1, true, true), h(2, true, true), h(3, true, false), h(4, true, true), h(5, false, true)];
@@ -1450,15 +1580,18 @@ mod held_tests {
         let left: Vec<_> = held.iter().map(|h| (h.peer, h.shown.as_deref(), h.unlisted)).collect();
         assert_eq!(left, [(2, Some("Eve"), false), (3, None, false), (4, Some("?"), true), (5, Some("?"), false)]);
     }
-}
 
-#[cfg(test)]
-mod reveal_tests {
-    /// The quotes go around the path only, so a name with spaces is selected, not Documents.
+    /// The room's secret lets in only one who waited for it alone; one the room shows under
+    /// another name waits on, no more as one without an invite.
     #[test]
-    fn select_quotes_the_path_only() {
-        let p = std::path::Path::new(r"C:\Users\x\Downloads\Backseat\ROOM\My clip 01.mp3");
-        assert_eq!(super::select_arg(p), r#"/select,"C:\Users\x\Downloads\Backseat\ROOM\My clip 01.mp3""#);
+    fn an_invite_does_not_let_in_one_under_another_name() {
+        let h = |peer, shown: Option<&str>, uninvited| Held { room: "R".into(), peer, key: format!("k{peer}"), name: "Bob".into(), shown: shown.map(Into::into), unlisted: false, trusted: false, uninvited, on: None, links: Weak::new(), session: Weak::new() };
+        // 1: waits for an invite only; 2: shown as another too; 3: held for its key.
+        let mut held = vec![h(1, None, true), h(2, Some("Eve"), true), h(3, None, false)];
+        let good: Vec<_> = (1..=4).filter_map(|peer| came_invited(&mut held, |h| h.peer == peer)).map(|h| (h.peer, h.trusted, h.uninvited)).collect();
+        assert_eq!(good, [(1, true, false)]);
+        let left: Vec<_> = held.iter().map(|h| (h.peer, h.trusted, h.uninvited)).collect();
+        assert_eq!(left, [(2, true, false), (3, false, false)]);
     }
 }
 
@@ -1481,6 +1614,72 @@ mod caps_tests {
         assert_eq!(file_caps(Some(8.0), true, true, 40.0, true), (0, 0), "full speed set");
     }
 }
+#[cfg(test)]
+mod order_tests {
+    use super::{chat_send, chat_share, share_in_parts, NotShared};
+    use crate::queue::{add, Group};
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    const LONG: Duration = Duration::from_secs(20);
+
+    /// The app's end lets nothing wait, in any chat.
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// While something slow is being sent to a chat, what is sent there next waits for it, in the
+    /// order asked; other chats do not.
+    #[test]
+    fn a_chat_keeps_the_order_and_holds_up_no_other() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let conv = "room:order-a";
+        let (looking, looked) = std::sync::mpsc::channel();
+        let (go, slow) = std::sync::mpsc::channel::<()>();
+        let share = chat_share("no-such-room", conv, "see", move || {
+            looking.send(()).unwrap();
+            let _ = slow.recv();
+            vec!["a".into()]
+        });
+        // Nobody waits for an answer yet: the places are taken all the same.
+        let text = chat_send("no-such-room", conv, "after", false);
+        let after = add(Group::Chat(conv.into()), || ());
+        looked.recv_timeout(LONG).expect("looked for in its turn");
+        let no_room = "no chat in this room".to_string();
+        assert_eq!(chat_send("no-such-room", "room:order-b", "hi", false).recv_timeout(LONG), Ok(Err(no_room.clone())));
+        assert!(share.try_recv().is_err() && text.try_recv().is_err());
+        drop(go);
+        after.recv_timeout(LONG).unwrap();
+        assert_eq!(share.try_recv(), Ok(Err(NotShared { error: no_room.clone(), text: "see".into(), files: vec!["a".into()] })));
+        assert_eq!(text.try_recv(), Ok(Err(no_room)));
+    }
+
+    /// The app quits while a file is on its way: the text behind it goes, it is nowhere else.
+    #[test]
+    fn a_text_behind_a_file_goes_as_the_app_ends() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let conv = "room:order-end";
+        let (_go, slow) = std::sync::mpsc::channel::<()>();
+        add(Group::Chat(conv.into()), move || slow.recv());
+        let text = chat_send("no-such-room", conv, "after", false);
+        crate::leave_everything(&std::sync::Arc::new(crate::App::default()), Duration::ZERO);
+        assert_eq!(text.try_recv(), Ok(Err("no chat in this room".into())));
+    }
+
+    #[test]
+    fn many_files_go_in_more_messages_and_the_rest_comes_back() {
+        let files: Vec<PathBuf> = (0..25).map(|i| i.to_string().into()).collect();
+        let mut went = vec![];
+        assert_eq!(share_in_parts("see".into(), files.clone(), |t, f| Ok(went.push((t.to_string(), f.len())))), Ok(()));
+        assert_eq!(went, [("see".to_string(), 10), (String::new(), 10), (String::new(), 5)]);
+        let mut n = 0;
+        let second_fails = |_: &str, _: &[PathBuf]| {
+            n += 1;
+            if n == 2 { panic!("a test's own") } else { Ok(()) }
+        };
+        assert_eq!(share_in_parts("see".into(), files.clone(), second_fails), Err(NotShared { error: "internal error".into(), text: String::new(), files: files[10..].to_vec() }));
+        assert_eq!(share_in_parts("see".into(), vec![], |_, _| Ok(())), Err(NotShared { error: String::new(), text: "see".into(), files: vec![] }));
+    }
+}
+
 #[cfg(test)]
 mod auto_tests {
     use super::auto_picture;

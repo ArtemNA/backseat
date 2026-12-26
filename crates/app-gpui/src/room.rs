@@ -3,7 +3,7 @@
 
 use crate::i18n::{num, t, tf};
 use crate::ui::Keyed as _;
-use crate::{color, settings, Shell};
+use crate::{background, color, settings, Shell};
 use backseat_core::{self as core, sampler::{LiveStats, WatchStats}, PeerView};
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::Button;
@@ -119,7 +119,7 @@ impl Shell {
     pub fn watch_stream_then(&mut self, id: u64, quality: Option<String>, cx: &mut Context<Self>, done: Option<crate::api::Done>) {
         let core = self.core.clone();
         let quality = quality.or_else(watch_request);
-        let task = cx.background_executor().spawn(async move { core::watch(&core, id, quality) });
+        let task = background::run(cx, "watching", move || core::watch(&core, id, quality));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let result = task.await;
             // A second click while the first is being set up: nothing went wrong.
@@ -388,7 +388,7 @@ impl Shell {
         }
         // STREAMER_DEBUG_PREVIEW_ALWAYS: also while the window is behind (the spoiled variant).
         // The settings' own window in front counts as ours (`dialog_window`).
-        let front = window.is_window_active() || crate::dialog_window::dialog_in_front() || std::env::var_os("STREAMER_DEBUG_PREVIEW_ALWAYS").is_some();
+        let front = window.is_window_active() || crate::system::dialog::in_front() || std::env::var_os("STREAMER_DEBUG_PREVIEW_ALWAYS").is_some();
         // With no viewer yet the preview starts the capture itself (`Host::set_preview`).
         // Only while it is on screen (the studio's panel drawn in the last 1.5 s): elsewhere (Home,
         // another room, the chat) nobody sees it, and before the first viewer it alone keeps the

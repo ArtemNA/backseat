@@ -5,8 +5,18 @@
 //!   maketemp [--hours 24] [--minutes N] [--title "Friday games"] [--base https://host]
 //!   maketemp --forever [--title ...]: a lasting room instead (no end), for a server with
 //!   owner-only rooms on (STREAMER_OWNER_ROOMS): its link is /j/, as any room's.
+//!
+//! The link ends with a secret of the room, as the app's invites do (`chat::secret`): made here,
+//! it is not known to the server, and who comes without it waits to be let in.
 
 const DEFAULT_BASE: &str = "https://streamer-signaling.onrender.com";
+
+/// 26 signs of the room codes' alphabet: 130 bits.
+fn secret() -> String {
+    let mut b = [0u8; 26];
+    getrandom::getrandom(&mut b).expect("the system's random");
+    b.iter().map(|x| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ"[(x & 31) as usize] as char).collect()
+}
 
 fn usage() -> ! {
     eprintln!("usage: maketemp [--hours H] [--minutes M] [--forever] [--title TEXT] [--base URL]");
@@ -48,6 +58,8 @@ fn main() {
     let shown = code.as_bytes().chunks(4).map(|x| String::from_utf8_lossy(x).into_owned()).collect::<Vec<_>>().join("-");
     let title = title.map(|t| t.trim().chars().take(protocol::MAX_TITLE_LEN).collect::<String>()).filter(|t| !t.is_empty());
     let query = title.as_deref().map(|t| format!("?title={}", server::percent_encode(t))).unwrap_or_default();
+    // ("&" before it: the title ends there also for apps that do not know of it.)
+    let query = format!("{query}{}#k={}", if query.is_empty() { "" } else { "&" }, secret());
     if forever {
         println!("{base}/j/{shown}{query}");
         eprintln!("code {shown}, a lasting room (no end)");

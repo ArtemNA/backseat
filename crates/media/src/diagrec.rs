@@ -1,13 +1,12 @@
 //! A diagnostic recording of what we play, for a crackle heard on one machine (2026-12-05: a
 //! listener heard ~2 ms of near silence every 10 ms; our path did not show it on another
-//! machine). Three taps at once, `SECS` long, mono 48 kHz WAVs in `dir()`:
+//! machine). Three taps at once, `SECS` long, mono 48 kHz WAVs in `paths::diagnostics()`:
 //!   mixer   what our mixer hands to the speakers' branch (before conversion and the device),
 //!   process what this process gave Windows (process loopback),
 //!   device  what the speakers' device plays in all (endpoint loopback: every program's sound).
 //! The first tap with the holes shows where they come from. Each file's 10 ms fold (`fold`)
 //! is said in the log too, so the log alone tells it.
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,11 +14,6 @@ use gst::prelude::*;
 
 pub const SECS: u64 = 30;
 const RATE: u32 = 48_000;
-
-/// Where the recordings go: next to the logs, in `diag` (sent with them: `logfile::bundle`).
-pub fn dir() -> PathBuf {
-    crate::logfile::dir().parent().map(|p| p.join("diag")).unwrap_or_else(|| PathBuf::from("diag"))
-}
 
 static RUNNING: Mutex<Option<Instant>> = Mutex::new(None);
 static LAST: Mutex<Option<Result<String, String>>> = Mutex::new(None);
@@ -61,7 +55,7 @@ pub fn start(done: impl FnOnce(Result<String, String>) + Send + 'static) -> Resu
         Err(e)
     };
     let stamp = chrono_stamp();
-    let d = dir();
+    let d = crate::paths::diagnostics();
     if let Err(e) = std::fs::create_dir_all(&d) {
         return failed(e.to_string());
     }

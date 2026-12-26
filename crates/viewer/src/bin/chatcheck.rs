@@ -270,6 +270,7 @@ fn main() {
                             l.proven_on(peer, &on);
                         }
                     }
+                    chat::Event::Invited { peer, name, .. } => println!("chatinvited {peer} {name}"),
                     chat::Event::PeerGone { peer } => println!("chatpeergone {peer}"),
                     chat::Event::File { file_id, state } => match state {
                         chat::FileState::Done { path } => println!("chatfile {} done {}", &file_id[..8], path.display()),

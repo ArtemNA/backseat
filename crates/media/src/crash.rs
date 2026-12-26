@@ -15,17 +15,10 @@
 //! its line first); nor do the C runtime's own fast fails (`/GS`, CFG, heap corruption).
 //! Reading a dump needs the PDB of that exact build.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Dumps kept, the newest.
 pub const KEEP: usize = 3;
-
-pub fn dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("STREAMER_CRASH_DIR") {
-        return PathBuf::from(d);
-    }
-    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Backseat").join("crashes")
-}
 
 /// Starts the records: `log` the log file (None: stderr), `who` names the dumps.
 /// STREAMER_DEBUG_NO_CRASH_RECORD (the spoiled variant): none. STREAMER_DEBUG_CRASH_AFTER=SECS
@@ -165,7 +158,7 @@ mod imp {
     }
 
     pub fn install(log: Option<&Path>, who: &'static str) {
-        let dumps = super::dir();
+        let dumps = crate::paths::crashes();
         let _ = std::fs::create_dir_all(&dumps);
         rotate(&dumps);
         let log = log.and_then(|p| std::fs::OpenOptions::new().append(true).open(p).ok()).map(Mutex::new);

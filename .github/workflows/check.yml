@@ -83,8 +83,7 @@ jobs:
         run: cargo test --release --locked --workspace --no-run
 
       # One at a time: two noise models in one process crash. Silent, and no Wi-Fi mode asked.
-      # Not run: the tests marked #[ignore] (the log names them), and opens_a_wss_server,
-      # which needs a server's address and passes without doing anything.
+      # Not run: the tests marked #[ignore] (the log names them and says what they need).
       - name: Unit tests
         id: tests
         env:
@@ -92,7 +91,7 @@ jobs:
           STREAMER_NO_WIFI_STREAMING_MODE: '1'
         run: cargo test --release --locked --workspace --no-fail-fast -- --test-threads=1
 
-      # These pass without doing anything unless they are given a server: ours, on this machine.
+      # Marked #[ignore], as they need a server: ours, on this machine.
       - name: Room and voice tests against a local server
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
         timeout-minutes: 10
@@ -105,7 +104,7 @@ jobs:
           $server = Start-Process target\release\server.exe '127.0.0.1:9123' -PassThru -NoNewWindow
           for ($i = 0; $i -lt 50 -and -not (Test-NetConnection 127.0.0.1 -Port 9123 -InformationLevel Quiet -WarningAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 200 }
           # The whole workspace, filtered: -p alone picks other features and builds all again.
-          cargo test --release --locked --workspace --lib -- --test-threads=1 switch_tests:: voice_room_tests::
+          cargo test --release --locked --workspace --lib -- --test-threads=1 --include-ignored switch_tests:: voice_room_tests::
           $code = $LASTEXITCODE
           Stop-Process -Id $server.Id
           exit $code

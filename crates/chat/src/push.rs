@@ -54,7 +54,7 @@ pub const PRIVATE: &str = "private";
 pub const STREAM: &str = "stream";
 pub const VOICE: &str = "voice";
 
-fn hmac(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
+pub(crate) fn hmac(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
     let (mut inner, mut outer) = ([0x36u8; 64], [0x5cu8; 64]);
     for i in 0..32 {
         inner[i] ^= key[i];

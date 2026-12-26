@@ -103,7 +103,7 @@ const app = (...places) => Object.assign(new Backseat({ engine: {}, profile: { p
 /** A room as `Backseat` sees it, with `people`: id to {key, trusted, streaming, speaks, ours}. */
 const place = people => {
   const all = Object.entries(people).map(([id, p]) => [Number(id), p]), of = has => new Set(all.filter(([, p]) => p[has]).map(([id]) => id));
-  return { keyOf(id) { return this.known.get(id)?.key ?? people[id]?.signed ?? null; }, room: { peers: new Map(all.map(([id, p]) => [id, { id, name: `n${id}`, streaming: !!p.streaming }])) }, known: new Map(all.filter(([, p]) => p.key).map(([id, p]) => [id, { key: p.key, trusted: p.trusted ?? true }])),
+  return { chat: { verified: () => [] }, keyOf(id) { return this.known.get(id)?.key ?? people[id]?.signed ?? null; }, room: { peers: new Map(all.map(([id, p]) => [id, { id, name: `n${id}`, streaming: !!p.streaming }])) }, known: new Map(all.filter(([, p]) => p.key).map(([id, p]) => [id, { key: p.key, trusted: p.trusted ?? true }])),
     voice: { members: of('speaks') }, ours: of('ours'), between: new Set(), old: new Set(), links: { missed: [], limits: () => null }, streams: () => true, away: () => null };
 };
 

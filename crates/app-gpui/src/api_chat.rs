@@ -121,7 +121,7 @@ fn send(r: &Request) -> Reply {
     if std::env::var_os("STREAMER_DEBUG_API_CHAT_NO_SEND").is_some() {
         return Reply::ok(json!({ "sent": true }));
     }
-    match chats::chat_send(&room, &conv, &text, previews) {
+    match chats::chat_send(&room, &conv, &text, previews).recv().unwrap_or_else(|_| Err("internal error".into())) {
         Ok(()) => Reply::ok(json!({ "sent": true })),
         Err(e) => Reply::err(409, e),
     }

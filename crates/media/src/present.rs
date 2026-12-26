@@ -1248,7 +1248,7 @@ pub struct RenderStats {
     pub max_lock_us: AtomicU64,
     /// Turns of the loop: stands still while it hangs (the app's watchdog reads it).
     pub loops: AtomicU64,
-    /// Frames shown since the last report: (pts, `videolink::qpc_ns` when Present returned),
+    /// Frames shown since the last report: (pts, `platform::qpc_ns` when Present returned),
     /// for the delay from capture to the screen. At most `SHOWN_KEPT`.
     pub shown: Mutex<Vec<(u64, u64)>>,
     /// Clicks on the picture inside the app's window (the app highlights that stream).
@@ -2100,7 +2100,7 @@ unsafe fn run(
             if let Some(p) = shown_pts {
                 let mut s = stats.shown.lock().unwrap();
                 if s.len() < SHOWN_KEPT {
-                    s.push((p, crate::videolink::qpc_ns()));
+                    s.push((p, crate::platform::qpc_ns()));
                 }
             }
             debug_crash(n);

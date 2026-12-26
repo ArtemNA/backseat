@@ -14,6 +14,7 @@ pub mod logfile;
 pub mod playout;
 pub mod marker;
 pub mod netsim;
+pub mod paths;
 pub mod platform;
 pub mod playback;
 pub mod server_client;
@@ -80,11 +81,7 @@ fn use_bundled_plugins() {
     if !dir.is_dir() {
         return;
     }
-    let registry = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Backseat")
-        .join(format!("gst-registry-{}.bin", env!("CARGO_PKG_VERSION")));
+    let registry = paths::gst_registry();
     if let Some(parent) = registry.parent() {
         let _ = std::fs::create_dir_all(parent);
     }

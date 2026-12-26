@@ -144,9 +144,7 @@ pub fn apply_settings(c: &std::sync::Arc<core::App>) {
     media::playback::set_compatible_output(settings().get("voiceCompatOutput").and_then(|v| v.as_bool()).unwrap_or(false));
     let s = saved();
     eprintln!("voice settings: mic {} speakers {} push-to-talk {:?} sounds {}/{}", if s.mic.is_some() { "chosen" } else { "default" }, if s.speakers.is_some() { "chosen" } else { "default" }, s.ptt_key, s.event_sounds, s.ptt_sounds);
-    // A new microphone rejoins the voice, the microphone test starts again: off the UI thread.
-    let c = c.clone();
-    let _ = core::in_order(move || core::set_voice_settings(&c, s));
+    core::set_voice_settings(c, s);
 }
 
 /// Whether member `id` (named `name`) is muted for us: in voice, as the voice has it; out of
@@ -154,7 +152,7 @@ pub fn apply_settings(c: &std::sync::Arc<core::App>) {
 pub(crate) fn muted_here(core: &core::App, room: &str, joined: bool, id: u64, name: &str) -> bool {
     // In voice too what is saved counts: while the voice is being made, its mutes are not
     // set yet (a click there saves, and the voice follows what is saved).
-    (joined && core::peer_muted(core, id)) || heard::of(core::devices::person(room, id).as_deref(), name).muted
+    (joined && core::peer_muted(core, id)) || heard::of(core::devices::heard_as(room, id).as_deref(), name).muted
 }
 
 /// The volume (percent) a person's card opens with: in voice with them `now` (0..2), as the voice
@@ -208,9 +206,9 @@ impl Shell {
         self.volumes_for = members;
     }
 
-    /// The chat key of member `id` of the open room, where known.
+    /// The chat key member `id` of the open room is heard by, where known.
     fn person_key(&self, id: u64) -> Option<String> {
-        core::devices::person(&self.snap.room, id)
+        core::devices::heard_as(&self.snap.room, id)
     }
 
     /// Whether member `id` is in voice with us in the open room. (Our voice may be in another
@@ -257,7 +255,7 @@ impl Shell {
     /// kept (the spoiled variant of `person-menu-gate`).
     pub(crate) fn person_files(&mut self, scope: core::file_rights::Scope, right: Option<core::file_rights::Right>, name: String, cx: &mut Context<Self>) {
         if std::env::var_os("STREAMER_DEBUG_PERSON_FILES_NOOP").is_none() {
-            cx.background_executor().spawn(async move { core::file_rights::set(&scope, right, &name) }).detach();
+            core::file_rights::change(scope, right, name);
         }
         cx.notify();
     }
@@ -410,6 +408,17 @@ impl Shell {
                         .child(choice("person-files-deny", "files.deny", Some(Right::Deny), cx))
                 })
         });
+        // Their security code with us (`chat::secret`), and whether it was compared.
+        let security = person_key.clone().map(|key| {
+            let ok = core::chats::verified(&key);
+            let name = name.clone();
+            ui::item("person-security", if ok { "icons/shield-check.svg" } else { "icons/shield.svg" }, t("security.button"), Some(t(if ok { "security.compared" } else { "security.not_compared" }))).on_click(cx.listener(move |this, _, window, cx| {
+                this.voice_menu = None;
+                cx.notify();
+                let (key, name) = (key.clone(), name.clone());
+                this.in_main_window(window, cx, move |s, _, cx| s.open_security(&key, &name, cx));
+            }))
+        });
         // A direct connection with them (0.5): as the button in their private chat, which opens
         // with it (its bars say what happens).
         let direct = person_key.filter(|_| direct_ok).map(|key| {
@@ -458,6 +467,7 @@ impl Shell {
             .child(mute)
             .when(more, |d| d.child(ui::hr()))
             .children(files)
+            .children(security)
             .children(direct)
             .children(latency);
         Some(

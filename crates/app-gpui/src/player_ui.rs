@@ -5,7 +5,7 @@
 
 use crate::i18n::{t, tf};
 use crate::seek::Seek;
-use crate::{color, Shell};
+use crate::{background, color, Shell};
 use backseat_core as core;
 use gpui_kit::base::{ElementExt as _, FocusTrapElement as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -52,11 +52,11 @@ pub fn test_report() {
 impl Shell {
     /// "Play" on a sound or video file in the chat.
     pub(crate) fn open_player(&mut self, path: std::path::PathBuf, name: String, cx: &mut Context<Self>) {
-        let parent = crate::hwnd().0 as isize;
+        let parent = crate::system::window::main();
         PLACED.with(|p| p.set(None));
         self.player_seek = None;
         VOLUME.with(|v| v.set(1.0));
-        let task = cx.background_executor().spawn(async move { core::player::open(parent, &path, &name) });
+        let task = background::run(cx, "the player", move || core::player::open(parent, &path, &name));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             if let Err(e) = task.await {
                 eprintln!("player: not opened: {e}");

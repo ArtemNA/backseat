@@ -35,6 +35,7 @@ What is here:
   where the browser leaves the page's own out of it (`restrictOwnAudio`): the room would hear itself.
 - `src/invite.js`: invites, as the app reads and makes them, and one the page is opened with (`#join=` and the
   invite's link, from the button on the server's page); it waits up to an hour for a profile.
+  The room's secret stands after the `#` of the link (`#k=`), which a browser does not send to the server.
 - `src/room.js`: a place in a room on the signaling server, taken back after a break.
 - `src/links.js`: the one connection with each member, as `crates/media` makes it.
 - `src/loudness.js`: voice and the stream each as loud as set, on an iPhone too.

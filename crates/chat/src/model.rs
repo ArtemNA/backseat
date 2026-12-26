@@ -436,8 +436,7 @@ mod tests {
     /// A damaged key file is kept aside, never written over; one that cannot be read is an error.
     #[test]
     fn a_key_that_cannot_be_read_is_kept() {
-        let dir = std::env::temp_dir().join(format!("chat-key-{}", random_hex(4)));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_folder::Folder::new("key");
         let p = dir.join("chat.key");
         std::fs::write(&p, "not a key").unwrap();
         let a = Identity::load_or_create(&p).unwrap();
@@ -448,7 +447,6 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         assert!(Identity::load_or_create(&d).is_err());
         assert!(d.is_dir());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The ML-DSA key is made beside the key file once and read back the same; its binding holds
@@ -456,7 +454,7 @@ mod tests {
     #[cfg(pq)]
     #[test]
     fn pq_key_kept_and_bound() {
-        let dir = std::env::temp_dir().join(format!("chat-pq-{}", random_hex(4)));
+        let dir = crate::test_folder::Folder::new("pq");
         let p = dir.join("chat.key");
         let a = Identity::load_or_create(&p).unwrap();
         let pa = a.pq_public().expect("a pq key");
@@ -473,7 +471,6 @@ mod tests {
         assert!(!verify_pq_binding(&a.public(), &wrong, &b), "another pq key");
         let sig = a.pq_sign(b"transcript").unwrap();
         assert!(crate::pq::verify(&pa, b"transcript", &sig));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -533,11 +530,10 @@ mod tests {
 
     #[test]
     fn identity_is_kept() {
-        let dir = std::env::temp_dir().join(format!("chat-id-{}", random_hex(4)));
+        let dir = crate::test_folder::Folder::new("id");
         let p = dir.join("key");
         let a = Identity::load_or_create(&p).unwrap().public();
         let b = Identity::load_or_create(&p).unwrap().public();
         assert_eq!(a, b);
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

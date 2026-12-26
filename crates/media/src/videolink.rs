@@ -249,31 +249,6 @@ pub fn av1_has_sequence_header(mut data: &[u8]) -> bool {
     false
 }
 
-/// A clock both processes share: the performance counter, in ns.
-#[cfg(windows)]
-pub fn qpc_ns() -> u64 {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn QueryPerformanceCounter(c: *mut i64) -> i32;
-        fn QueryPerformanceFrequency(f: *mut i64) -> i32;
-    }
-    static FREQ: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    let f = *FREQ.get_or_init(|| {
-        let mut f = 0;
-        unsafe { QueryPerformanceFrequency(&mut f) };
-        f.max(1)
-    });
-    let mut c = 0;
-    unsafe { QueryPerformanceCounter(&mut c) };
-    (c as i128 * 1_000_000_000 / f as i128) as u64
-}
-
-#[cfg(not(windows))]
-pub fn qpc_ns() -> u64 {
-    static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    BASE.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,7 +332,7 @@ mod tests {
                 let size = if i % 120 == 0 { 400_000 } else { 100_000 };
                 let mut f = frame(i, i % 120 != 0);
                 f.data = vec![i as u8; size];
-                f.sent_host = Some(qpc_ns());
+                f.sent_host = Some(crate::platform::qpc_ns());
                 write_frame(&mut w, &f).unwrap();
                 // 60 fps.
                 let due = t0 + std::time::Duration::from_micros(16_667 * (i as u64 + 1));
@@ -367,7 +342,7 @@ mod tests {
         let mut delays = Vec::new();
         let mut bytes = 0usize;
         while let Some(Msg::Frame(f)) = read::<ToVideo>(&mut r).unwrap() {
-            delays.push(qpc_ns() - f.sent_host.unwrap());
+            delays.push(crate::platform::qpc_ns() - f.sent_host.unwrap());
             bytes += f.data.len();
             if delays.len() == n {
                 break;

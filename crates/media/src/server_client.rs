@@ -500,11 +500,11 @@ mod tests {
 
 #[cfg(test)]
 mod wss {
-    /// STREAMER_TEST_WSS=wss://host/ws: the TLS handshake through `open` (no join). Skipped
-    /// without it.
+    /// STREAMER_TEST_WSS=wss://host/ws: the TLS handshake through `open` (no join).
     #[test]
+    #[ignore = "needs STREAMER_TEST_WSS"]
     fn opens_a_wss_server() {
-        let Ok(url) = std::env::var("STREAMER_TEST_WSS") else { return };
+        let url = std::env::var("STREAMER_TEST_WSS").expect("STREAMER_TEST_WSS");
         let t = std::time::Instant::now();
         let mut ws = super::open(&url).expect("wss handshake");
         eprintln!("wss open in {:?}", t.elapsed());

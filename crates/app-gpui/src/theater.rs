@@ -48,7 +48,7 @@ impl Shell {
     /// room, whose messages show over the picture, so a private chat open before goes back to
     /// the room's. Only then: one opened in theater stays (a person's "Write", the search).
     /// Not in a direct connection (its chat is the private one); not with something typed in
-    /// the box (the box is shared: a private draft would go to the room on Enter); not while
+    /// the box (its person is still writing it, and would find the box empty); not while
     /// files are being sent (on a failure they come back only to the chat they were for). Those
     /// skip it for this time in theater. Theater off (not a narrow window, where it only does
     /// not show) lets it run again next time.
@@ -66,7 +66,7 @@ impl Shell {
             return;
         }
         self.layout.theater_chat_done = true;
-        // Something typed, or files attached and not sent yet (a change of chat drops those).
+        // Something typed, or files attached and not sent yet (they would leave the box with their chat).
         let draft = (!self.chat.input.read(cx).value().trim().is_empty() || !self.chat.pending.is_empty()) && std::env::var_os("STREAMER_DEBUG_THEATER_IGNORES_DRAFT").is_none();
         let private = self.chat.home || self.chat.conv.is_some();
         if private && (draft || self.chat.preparing > 0) {

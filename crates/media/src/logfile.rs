@@ -10,14 +10,6 @@ pub const KEEP: usize = 5;
 /// Bytes written to one file at most; the rest of that run is dropped.
 pub const MAX_BYTES: u64 = 20 * 1024 * 1024;
 
-pub fn dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Backseat")
-        .join("logs")
-}
-
 /// The newest log files and crash records in one `.tar.gz` at `out`, to send to someone on
 /// purpose (Settings, developer mode): `logs/` (the newest 3) and `crashes/` (the newest 5).
 /// Its size. STREAMER_DEBUG_LOGS_EMPTY: nothing in it (the gate's spoiled variant).
@@ -42,19 +34,19 @@ pub fn bundle(out: &std::path::Path) -> std::io::Result<u64> {
     let gz = flate2::write::GzEncoder::new(std::fs::File::create(out)?, flate2::Compression::default());
     let mut tar = tar::Builder::new(gz);
     if std::env::var_os("STREAMER_DEBUG_LOGS_EMPTY").is_none() {
-        add(&mut tar, dir(), "logs", 3)?;
-        add(&mut tar, crate::crash::dir(), "crashes", 5)?;
+        add(&mut tar, crate::paths::logs(), "logs", 3)?;
+        add(&mut tar, crate::paths::crashes(), "crashes", 5)?;
         // The last diagnostic recording (its files: `diagrec`, which keeps only the newest), only
         // when made within a day: it holds all the speakers played, and older ones went out with
         // any later bundle (review 2026-12-05).
-        let fresh = std::fs::read_dir(crate::diagrec::dir())
+        let fresh = std::fs::read_dir(crate::paths::diagnostics())
             .into_iter()
             .flatten()
             .flatten()
             .filter_map(|e| e.metadata().and_then(|m| m.modified()).ok())
             .any(|t| t.elapsed().is_ok_and(|a| a < std::time::Duration::from_secs(24 * 3600)));
         if fresh {
-            add(&mut tar, crate::diagrec::dir(), "diag", 3)?;
+            add(&mut tar, crate::paths::diagnostics(), "diag", 3)?;
         }
     }
     tar.into_inner()?.finish()?;
@@ -124,28 +116,18 @@ fn rotate(dir: &std::path::Path) {
 #[cfg(windows)]
 pub fn start() -> Option<PathBuf> {
     use std::io::{Read, Write};
-    use std::os::windows::io::FromRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
-    use windows::Win32::System::Pipes::CreatePipe;
+    use crate::platform::process;
 
-    let attached = unsafe { GetStdHandle(STD_ERROR_HANDLE) }.is_ok_and(|h| !h.is_invalid() && !h.0.is_null());
-    if attached && std::env::var_os("STREAMER_LOG_TO_FILE").is_none() {
+    if process::has_stderr() && std::env::var_os("STREAMER_LOG_TO_FILE").is_none() {
         return None;
     }
-    let dir = dir();
+    let dir = crate::paths::logs();
     std::fs::create_dir_all(&dir).ok()?;
     rotate(&dir);
     let path = dir.join(format!("backseat-{}.log", file_stamp()));
     // Appending: a crash record (`crash`) writes to the end through its own handle.
     let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok()?;
-    let (mut r, mut w) = (HANDLE::default(), HANDLE::default());
-    unsafe { CreatePipe(&mut r, &mut w, None, 64 * 1024) }.ok()?;
-    unsafe {
-        SetStdHandle(STD_ERROR_HANDLE, w).ok()?;
-        let _ = SetStdHandle(STD_OUTPUT_HANDLE, w);
-    }
-    let mut pipe = unsafe { std::fs::File::from_raw_handle(r.0) };
+    let mut pipe = process::output_to_pipe()?;
     let _ = writeln!(file, "Backseat {} log, times UTC, started {}", env!("CARGO_PKG_VERSION"), file_stamp());
     std::thread::Builder::new()
         .name("logfile".into())

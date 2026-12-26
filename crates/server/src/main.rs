@@ -7,6 +7,15 @@ use std::time::Duration;
 /// Empty: off. STREAMER_KEEP_ALIVE_URL overrides it.
 const KEEP_ALIVE_URL: &str = "";
 const KEEP_ALIVE_EVERY: Duration = Duration::from_secs(4 * 60);
+/// A request that has no answer by then is given up, and the next one comes in its time.
+const KEEP_ALIVE_WITHIN: Duration = Duration::from_secs(30);
+
+/// One keep-alive request: the answer's status, or why there is none. The whole of it, from the
+/// name lookup to the answer, takes at most `within`.
+fn keep_alive_once(url: &str, within: Duration) -> Result<u16, String> {
+    let config = ureq::Agent::config_builder().timeout_global(Some(within)).http_status_as_error(false).build();
+    ureq::Agent::new_with_config(config).get(url).call().map(|r| r.status().as_u16()).map_err(|e| e.to_string())
+}
 
 fn keep_alive() {
     let url = std::env::var("STREAMER_KEEP_ALIVE_URL").unwrap_or_else(|_| KEEP_ALIVE_URL.to_string());
@@ -18,9 +27,9 @@ fn keep_alive() {
     println!("server: keep-alive request to {url} every {} s", every.as_secs());
     std::thread::spawn(move || loop {
         std::thread::sleep(every);
-        match ureq::get(&url).call() {
-            Ok(r) if r.status().is_success() => println!("server: keep-alive ok"),
-            Ok(r) => eprintln!("server: keep-alive got {}", r.status()),
+        match keep_alive_once(&url, KEEP_ALIVE_WITHIN) {
+            Ok(200..=299) => println!("server: keep-alive ok"),
+            Ok(status) => eprintln!("server: keep-alive got {status}"),
             Err(e) => eprintln!("server: keep-alive failed: {e}"),
         }
     });
@@ -122,4 +131,21 @@ async fn main() {
     }
     // Not a return: that would wait for requests still running.
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without a limit the thread waits for good and asks no more.
+    #[test]
+    fn a_keep_alive_request_that_hangs_is_given_up() {
+        // Takes the connection (the system does, before accept) and never answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", silent.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(keep_alive_once(&url, Duration::from_millis(300))));
+        let answer = rx.recv_timeout(Duration::from_secs(10)).expect("still waiting after 10 s");
+        assert!(answer.is_err(), "{answer:?}");
+    }
 }

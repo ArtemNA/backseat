@@ -3,7 +3,9 @@
 //! tray with the setting "autostart_window" false. Only the installed app (backseat.exe)
 //! writes it: dev builds and test runs never touch the registry, they log what they would do.
 
-const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+use crate::system::startup;
+
+/// The value's name.
 const VALUE: &str = "Backseat";
 /// The argument the Run value passes: this start is Windows', not the user's.
 pub const ARG: &str = "--autostart";
@@ -42,57 +44,11 @@ pub fn sync() {
         eprintln!("autostart: {} (not written: {})", if on { command(&exe) } else { "off".into() }, if installed { "test run" } else { "not the installed app" });
         return;
     }
-    let r = if on { write(&command(&exe)) } else { delete() };
+    let r = if on { startup::set(VALUE, &command(&exe)) } else { startup::remove(VALUE) };
     match r {
         Ok(()) => eprintln!("autostart: {}", if on { "on" } else { "off" }),
         Err(e) => eprintln!("autostart: {e}"),
     }
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn open() -> Result<windows::Win32::System::Registry::HKEY, String> {
-    use windows::Win32::System::Registry::*;
-    let key = wide(RUN_KEY);
-    let mut h = HKEY::default();
-    let e = unsafe { RegCreateKeyExW(HKEY_CURRENT_USER, windows::core::PCWSTR(key.as_ptr()), None, None, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None, &mut h, None) };
-    if e.is_err() {
-        return Err(format!("open Run: {e:?}"));
-    }
-    Ok(h)
-}
-
-fn write(cmd: &str) -> Result<(), String> {
-    use windows::Win32::System::Registry::*;
-    let h = open()?;
-    let name = wide(VALUE);
-    let data = wide(cmd);
-    let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2) };
-    let e = unsafe { RegSetValueExW(h, windows::core::PCWSTR(name.as_ptr()), None, REG_SZ, Some(bytes)) };
-    unsafe {
-        let _ = RegCloseKey(h);
-    }
-    if e.is_err() {
-        return Err(format!("write: {e:?}"));
-    }
-    Ok(())
-}
-
-fn delete() -> Result<(), String> {
-    use windows::Win32::System::Registry::*;
-    let h = open()?;
-    let name = wide(VALUE);
-    let e = unsafe { RegDeleteValueW(h, windows::core::PCWSTR(name.as_ptr())) };
-    unsafe {
-        let _ = RegCloseKey(h);
-    }
-    // Already gone is fine.
-    if e.is_err() && e != windows::Win32::Foundation::ERROR_FILE_NOT_FOUND {
-        return Err(format!("delete: {e:?}"));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

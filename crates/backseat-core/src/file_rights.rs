@@ -49,7 +49,7 @@ pub enum Right {
     Deny,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct File {
     #[serde(default)]
     rights: BTreeMap<String, Right>,
@@ -58,13 +58,10 @@ struct File {
     names: BTreeMap<String, String>,
 }
 
-fn path() -> Option<std::path::PathBuf> {
-    Some(crate::state_file()?.parent()?.join("file-rights.json"))
-}
-
 fn store() -> &'static Mutex<File> {
     static S: OnceLock<Mutex<File>> = OnceLock::new();
     S.get_or_init(|| {
+        chat::ui_thread::disk("reading the file rights");
         // A few tries: an antivirus may hold it a moment at the start.
         let read = |p: &std::path::Path| {
             let mut r = std::fs::read(p);
@@ -79,7 +76,7 @@ fn store() -> &'static Mutex<File> {
             }
             r
         };
-        let f = match path().and_then(|p| match read(&p) {
+        let f = match crate::paths::file_rights().and_then(|p| match read(&p) {
             Ok(b) => Some((p, b)),
             // There but not readable now (locked): never written over this run, its "no"s with
             // it (round 2 of the 0.5 review).
@@ -109,7 +106,8 @@ fn save(f: &File) {
     if NO_SAVE.load(std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    let Some(p) = path() else { return };
+    let Some(p) = crate::paths::file_rights() else { return };
+    chat::ui_thread::disk("writing the file rights");
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
     }
@@ -123,8 +121,13 @@ fn save(f: &File) {
     }
 }
 
+/// `set` off this thread, after those asked before: two quick clicks end as the last one.
+pub fn change(scope: Scope, right: Option<Right>, name: String) -> std::sync::mpsc::Receiver<()> {
+    crate::queue::add(crate::queue::Group::FileRights, move || set(&scope, right, &name))
+}
+
 /// Sets (or with None, takes away) a right; `name` is shown with it in the list.
-pub fn set(scope: &Scope, right: Option<Right>, name: &str) {
+fn set(scope: &Scope, right: Option<Right>, name: &str) {
     let mut f = store().lock().unwrap();
     let k = scope.key();
     match right {
@@ -139,7 +142,10 @@ pub fn set(scope: &Scope, right: Option<Right>, name: &str) {
             f.names.remove(&k);
         }
     }
-    save(&f);
+    // Written with the lock let go: menus drawn meanwhile ask for a right. (One writer: `change`.)
+    let now = f.clone();
+    drop(f);
+    save(&now);
     eprintln!("files: {} {}", scope.key().split(':').next().unwrap_or(""), match right {
         Some(Right::Allow) => "allowed",
         Some(Right::Deny) => "denied",

@@ -9,6 +9,7 @@ pub mod come_back;
 pub mod games;
 pub mod idle;
 pub mod profile;
+pub mod queue;
 pub mod dm_direct;
 pub mod file_rights;
 pub mod player;
@@ -23,11 +24,17 @@ pub const NOBODY_TO_STREAM: &str = "nobody here has a direct connection with you
 pub use preview::{is_youtube, link_host};
 pub mod sampler;
 pub mod update;
+#[cfg(not(test))]
+use media::paths;
+#[cfg(test)]
+#[path = "test_paths.rs"]
+mod paths;
 
 use media::config::{Codec, HostConfig, IceConfig, Quality, Source, VideoMode, ViewerConfig};
 use media::session::{Event, Session};
 use media::since::Began;
 use serde::{Deserialize, Serialize};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
@@ -143,13 +150,10 @@ fn set_left(app: &App, key: &str, left: bool) {
         }
     }
     // The list as it is once ours is the turn to write: of two at once the last has both.
-    let saved = state_update(|st| {
+    state_update(|st| {
         let keys = app.left_rooms.lock().unwrap().iter().cloned().map(serde_json::Value::String).collect();
         st.insert("leftRooms".into(), serde_json::Value::Array(keys));
     });
-    if let Err(e) = saved {
-        eprintln!("state: {e}");
-    }
 }
 
 /// Takes `key` for a join (one per place at a time); false when one runs.
@@ -314,19 +318,8 @@ fn resume_key(server: &str, room: &str, name: &str) -> String {
     format!("{server}|{room}|{name}")
 }
 
-fn resume_file() -> Option<std::path::PathBuf> {
-    // Test runs start several apps on purpose; they would take each other's places. The
-    // restart gate turns it on with STREAMER_APP_TEST_RESUME.
-    let testing = std::env::vars().any(|(k, _)| k.starts_with("STREAMER_APP_") && k != "STREAMER_APP_TEST_RESUME");
-    if testing && std::env::var_os("STREAMER_APP_TEST_RESUME").is_none() {
-        return None;
-    }
-    let name = std::env::var("STREAMER_APP_TEST_RESUME").ok().filter(|v| v.ends_with(".json")).unwrap_or_else(|| "places.json".into());
-    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Backseat").join(name))
-}
-
 fn saved_places() -> std::collections::HashMap<String, protocol::Resume> {
-    resume_file().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    paths::places().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
 /// Saves (Some) or forgets (None) the place for `key`.
@@ -335,7 +328,7 @@ fn save_place(key: &str, place: Option<protocol::Resume>) {
     // or not at all (a quit while writing left a cut file: every place lost).
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(path) = resume_file() else { return };
+    let Some(path) = paths::places() else { return };
     let mut all = saved_places();
     match place {
         Some(r) => all.insert(key.to_string(), r),
@@ -614,11 +607,49 @@ fn cue(app: &App, c: media::sounds::Cue) {
     }
 }
 
-/// Joins the open room's voice chat. Opens the microphone: run it off the UI thread.
+/// Joins the voice chat of the room open now, after what was asked of the voice before. Blocks
+/// (it opens the microphone): off the UI thread.
 pub fn join_voice(app: &Arc<App>) -> Result<(), String> {
-    // A Leave of the voice asked just before (`in_order`) is done first.
-    settle()?;
     let s = app.session.lock().unwrap().clone().ok_or("not in a room")?;
+    // Its turn may come with another room open: this one is kept meanwhile, as while the
+    // microphone opens.
+    let coming = Joining::new(app, &s);
+    let app = app.clone();
+    in_queue(queue::Group::Voice, move || {
+        let _coming = coming;
+        join_voice_now(&app, s)
+    })
+}
+
+/// A room whose voice the user is joining (`voice_joining`), until dropped. Kept in the
+/// background only for this join (switched away from meanwhile), it then closes, if idle: a
+/// join that failed leaves it so (nothing if it has its voice, is open, or is saved).
+struct Joining(Arc<App>, Arc<Session>);
+
+impl Joining {
+    fn new(app: &Arc<App>, s: &Arc<Session>) -> Joining {
+        app.voice_joining.lock().unwrap().push(s.clone());
+        Joining(app.clone(), s.clone())
+    }
+}
+
+impl Drop for Joining {
+    fn drop(&mut self) {
+        {
+            let mut j = self.0.voice_joining.lock().unwrap();
+            if let Some(i) = j.iter().position(|x| Arc::ptr_eq(x, &self.1)) {
+                j.remove(i);
+            }
+        }
+        close_if_idle(&self.0, &self.1);
+    }
+}
+
+fn join_voice_now(app: &Arc<App>, s: Arc<Session>) -> Result<(), String> {
+    if !room_alive(app, &s) {
+        eprintln!("voice: {} was left before its voice could be joined", s.room);
+        return Ok(());
+    }
     let first = s.voice().is_none() && s.voice_members().is_empty();
     // Moved here from another device of ours: the same person goes on (it leaves voice once we
     // are in it, `devices`).
@@ -641,23 +672,7 @@ fn join_voice_of(app: &Arc<App>, s: Arc<Session>, began: Option<Began>) -> Resul
         *r = (r.0 + 1, false);
         r.0
     };
-    struct Joining<'a>(&'a App, Arc<Session>);
-    impl Drop for Joining<'_> {
-        fn drop(&mut self) {
-            {
-                let mut j = self.0.voice_joining.lock().unwrap();
-                if let Some(i) = j.iter().position(|x| Arc::ptr_eq(x, &self.1)) {
-                    j.remove(i);
-                }
-            }
-            // Kept in the background only for this join (switched away from meanwhile): a
-            // join that failed leaves it idle, so it closes (nothing if it has its voice, is
-            // open, or is saved).
-            close_if_idle(self.0, &self.1);
-        }
-    }
-    app.voice_joining.lock().unwrap().push(s.clone());
-    let joining = Joining(app, s.clone());
+    let joining = Joining::new(app, &s);
     join_voice_in(app, s.clone(), began)?;
     drop(joining);
     // The user's last voice action wins, not the join that ended last. `rejoin` holds the
@@ -748,6 +763,10 @@ fn rebuild_key(mic: &Option<String>, dsp: &media::voice::DspConfig) -> (Option<S
 /// closed keeping its place, as `leave_voice` does. Not while its voice is being joined, or
 /// joined again: whoever does that closes it at its end.
 fn close_if_idle(app: &App, s: &Arc<Session>) {
+    close_if_idle_after(app, s, "its voice went");
+}
+
+fn close_if_idle_after(app: &App, s: &Arc<Session>, what: &str) {
     let idle = {
         let rejoining = app.voice_rejoining.lock().unwrap();
         let joining = app.voice_joining.lock().unwrap();
@@ -758,7 +777,7 @@ fn close_if_idle(app: &App, s: &Arc<Session>) {
         bg.iter().position(|(k, b)| Arc::ptr_eq(b, s) && !is_kept(app, k)).map(|i| bg.remove(i))
     };
     if let Some((k, b)) = idle {
-        eprintln!("rooms: {} closed after its voice went, place kept", b.room);
+        eprintln!("rooms: {} closed after {what}, place kept", b.room);
         leave_off_thread(Some(&k.clone()), move || b.close_keeping_place());
     }
 }
@@ -790,7 +809,16 @@ fn room_alive(app: &App, s: &Arc<Session>) -> bool {
     app.session.lock().unwrap().as_ref().is_some_and(|o| Arc::ptr_eq(o, s)) || app.background.lock().unwrap().iter().any(|(_, b)| Arc::ptr_eq(b, s))
 }
 
-pub fn leave_voice(app: &App) {
+/// Leaves the voice, after what was asked of it before; the answer comes once it is left.
+pub fn leave_voice(app: &Arc<App>) -> Receiver<()> {
+    // A join (or a rejoin) still opening the microphone gives up at once; one that waits before
+    // this in the queue takes the mark off as it begins, and is left in its turn.
+    app.rejoin.lock().unwrap().1 = true;
+    let app = app.clone();
+    queue::add(queue::Group::Voice, move || leave_voice_now(&app))
+}
+
+fn leave_voice_now(app: &App) {
     // Nor must `come_back`: told before (stopping takes a moment) and after the voice went (it
     // notes what runs).
     come_back::voice_left(app);
@@ -812,16 +840,7 @@ pub fn leave_voice(app: &App) {
             eprintln!("voice: left");
             // A room kept in the background only for its voice has nothing left to do there:
             // it closes keeping its place, as one switched away from idle does.
-            if !s.busy() {
-                let idle = {
-                    let mut bg = app.background.lock().unwrap();
-                    bg.iter().position(|(k, b)| Arc::ptr_eq(b, &s) && !is_kept(app, k)).map(|i| bg.remove(i))
-                };
-                if let Some((k, b)) = idle {
-                    eprintln!("rooms: {} closed after leaving its voice, place kept", b.room);
-                    leave_off_thread(Some(&k.clone()), move || b.close_keeping_place());
-                }
-            }
+            close_if_idle_after(app, &s, "leaving its voice");
         }
     }
 }
@@ -870,9 +889,14 @@ pub fn mic_input_db(app: &App) -> Option<f64> {
 }
 
 /// "Hear yourself": the microphone, processed as in voice, to the speakers. Starts it with the
-/// settings as they are now (again, if on), or stops it. Opens the microphone: off the UI
-/// thread. Tests: STREAMER_APP_TEST_VOICE=<Hz> uses a tone and plays nothing.
-pub fn set_mic_test(app: &App, on: bool) -> Result<(), String> {
+/// settings as they are now (again, if on), or stops it; no answer when asked again before it ran.
+/// Tests: STREAMER_APP_TEST_VOICE=<Hz> uses a tone and plays nothing.
+pub fn set_mic_test(app: &Arc<App>, on: bool) -> Receiver<Result<(), String>> {
+    let app = app.clone();
+    queue::latest(queue::Group::Voice, "mic test", move || set_mic_test_now(&app, on))
+}
+
+fn set_mic_test_now(app: &App, on: bool) -> Result<(), String> {
     let old = app.mic_test.lock().unwrap().take();
     drop(old);
     if !on {
@@ -905,11 +929,6 @@ pub fn sounding_programs() -> Vec<String> {
     }
     #[cfg(not(windows))]
     vec![]
-}
-
-/// The settings closed (or the window went to the tray): the microphone test stops.
-pub fn stop_mic_test(app: &App) {
-    let _ = set_mic_test(app, false);
 }
 
 pub fn mic_test_on(app: &App) -> bool {
@@ -1053,8 +1072,13 @@ pub fn refresh_audio_devices() {
 }
 
 /// Applies the voice settings: speakers at once, a new microphone by rejoining voice,
-/// push-to-talk from the next key poll.
-pub fn set_voice_settings(app: &Arc<App>, new: VoiceSettings) {
+/// push-to-talk from the next key poll. In the voice's queue; only the latest settings count.
+pub fn set_voice_settings(app: &Arc<App>, new: VoiceSettings) -> Receiver<()> {
+    let app = app.clone();
+    queue::latest(queue::Group::Voice, "settings", move || set_voice_settings_now(&app, new))
+}
+
+fn set_voice_settings_now(app: &Arc<App>, new: VoiceSettings) {
     let old = std::mem::replace(&mut *app.voice_settings.lock().unwrap(), new.clone());
     chats::set_sounds(new.event_sounds);
     if old.speakers != new.speakers {
@@ -1065,7 +1089,7 @@ pub fn set_voice_settings(app: &Arc<App>, new: VoiceSettings) {
     let rebuild = rebuild_key(&old.mic, &old.dsp) != rebuild_key(&new.mic, &new.dsp);
     // The microphone test hears the settings as they are now.
     if mic_test_on(app) && (rebuild || old.speakers != new.speakers) {
-        if let Err(e) = set_mic_test(app, true) {
+        if let Err(e) = set_mic_test_now(app, true) {
             eprintln!("mic test: {e}");
         }
     }
@@ -1709,67 +1733,61 @@ pub fn shortcode_get(code: &str) -> Result<String, String> {
     r.inspect_err(|e| eprintln!("shortcode: get failed: {e}"))
 }
 
-/// The UI's saved rooms and settings (%LOCALAPPDATA%\Backseat\state.json).
-pub fn state_file() -> Option<std::path::PathBuf> {
-    // Test runs keep their data apart from the real one, in the folder
-    // WEBVIEW2_USER_DATA_FOLDER names (the gates' name for it): runs that share it share the file.
-    // The state gate (STREAMER_APP_TEST_STATE) uses the real place under its own LOCALAPPDATA.
-    let testing = std::env::vars().any(|(k, _)| k.starts_with("STREAMER_APP_") && k != "STREAMER_APP_TEST_STATE");
-    if testing && std::env::var_os("STREAMER_APP_TEST_STATE").is_none() {
-        let dir = std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("backseat-test-webview"));
-        return Some(dir.join("state.json"));
-    }
-    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Backseat").join("state.json"))
-}
-
-/// Changes the state file: read, changed by `f` and written as one step. The UI and the rooms'
-/// threads both change it: read and written apart, the later write dropped the other's change.
-pub fn state_update(f: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) -> Result<(), String> {
+/// Changes the state: what `state_load` gives has the change at once, the file gets it from the
+/// settings queue (`state_written` waits for that). As one step: the UI and the rooms' threads
+/// both change it, and read and changed apart, the later one dropped the other's change.
+pub fn state_update(f: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) {
     static TURN: Mutex<()> = Mutex::new(());
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-    let mut m = state_load();
-    f(&mut m);
-    state_save(&serde_json::Value::Object(m).to_string())
-}
-
-/// Writes the state file whole: a temporary file first, then a rename over the old one.
-/// `json` must be a JSON object; it is written as given, so keys keep their order.
-fn state_save(json: &str) -> Result<(), String> {
-    let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
-    if !value.is_object() {
-        return Err("the state is not a JSON object".into());
-    }
-    let Some(path) = state_file() else { return Ok(()) };
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    // One writer at a time (the UI and room threads both save): the cache and the file end
-    // the same.
-    static ONE: Mutex<()> = Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    // What is read back from now on (the file is ours alone).
-    if let serde_json::Value::Object(m) = &value {
+    let mut map = state_load();
+    f(&mut map);
+    let Some(path) = paths::state() else { return };
+    {
         let mut cache = STATE_CACHE.lock().unwrap();
         // There but not read (`state_read`): what it holds is not ours to write over.
         let unread = cache.as_ref().is_some_and(|c| c.path == path && c.unread);
-        *cache = Some(StateCache { path: path.clone(), map: m.clone(), unread });
+        *cache = Some(StateCache { path: path.clone(), map: map.clone(), unread });
         if unread {
-            return Ok(());
+            return;
         }
     }
-    std::fs::write(&tmp, json.as_bytes()).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| {
-        eprintln!("state: save failed: {e}");
-        e.to_string()
-    })
+    // Asked while it is our turn, so the last one asked has every change. A slider changes a
+    // setting many times a second: only the latest state is written.
+    queue::latest(queue::Group::Settings, "state", move || {
+        if let Err(e) = state_write(&path, &map) {
+            eprintln!("state: save failed: {e}");
+        }
+    });
+}
+
+/// Waits (at most 3 s) until every change of the state is in its file: before the app ends.
+pub fn state_written() {
+    if queue::settle(queue::Group::Settings, std::time::Duration::from_secs(3)).is_err() {
+        eprintln!("state: the last changes are not in the file yet");
+    }
+}
+
+/// Writes the state file whole: a temporary file first, then a rename over the old one. On the
+/// disk before the rename: with the power gone in between, the new name had an empty file.
+fn state_write(path: &std::path::Path, map: &serde_json::Map<String, serde_json::Value>) -> std::io::Result<()> {
+    use std::io::Write;
+    chat::ui_thread::disk("writing the settings");
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(&serde_json::to_vec(map)?)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)
 }
 
 /// The state file's object, or an empty one when there is none or it cannot be read (then the
 /// file is left as it is, or a copy of it is: `state_read`).
 /// STREAMER_APP_STATE_FILE reads another file (tests of the GPUI UI).
 pub fn state_load() -> serde_json::Map<String, serde_json::Value> {
-    let path = std::env::var_os("STREAMER_APP_STATE_FILE").map(std::path::PathBuf::from).or_else(state_file);
+    let path = std::env::var_os("STREAMER_APP_STATE_FILE").map(std::path::PathBuf::from).or_else(paths::state);
     // Read from the disk once, then kept (saving updates it): the window read and parsed the whole
     // file several times a second (review 2026-12-01).
     // Held over the read: of two threads at once, the later put an older state over a saved one.
@@ -1785,7 +1803,7 @@ pub fn state_load() -> serde_json::Map<String, serde_json::Value> {
     map
 }
 
-/// The state, as `state_load` last read or `state_save` saved it, with its file.
+/// The state, as `state_load` last read or `state_update` changed it, with its file.
 struct StateCache {
     path: std::path::PathBuf,
     map: serde_json::Map<String, serde_json::Value>,
@@ -1800,6 +1818,7 @@ static STATE_CACHE: Mutex<Option<StateCache>> = Mutex::new(None);
 /// does not read (another program holds it), or it is damaged and no copy could be put aside.
 fn state_read(path: &std::path::Path) -> (serde_json::Map<String, serde_json::Value>, bool) {
     use std::io::ErrorKind::NotFound;
+    chat::ui_thread::disk("reading the settings");
     let mut read = std::fs::read(path);
     // A few tries: an antivirus may hold it a moment at the start.
     for _ in 0..3 {
@@ -1841,7 +1860,8 @@ fn state_read(path: &std::path::Path) -> (serde_json::Map<String, serde_json::Va
 
 /// Opens the log folder in Explorer, for sending logs with a bug report.
 pub fn open_logs() -> Result<(), String> {
-    let dir = media::logfile::dir();
+    chat::ui_thread::disk("the log folder");
+    let dir = media::paths::logs();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::process::Command::new("explorer").arg(&dir).spawn().map_err(|e| e.to_string())?;
     Ok(())
@@ -2022,65 +2042,17 @@ fn wait_all_left(limit: std::time::Duration) {
     }
 }
 
-/// One thread that runs the UI's slower calls (voice settings, the microphone test, ending
-/// our stream or a voice) in the order they were asked, off the UI thread. The answer comes
-/// back on the returned channel. STREAMER_DEBUG_IN_ORDER_SYNC: run on the calling thread, as
-/// before (the spoiled variant).
-pub fn in_order<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> std::sync::mpsc::Receiver<R> {
-    type Job = Box<dyn FnOnce() + Send>;
-    static TX: Mutex<Option<std::sync::mpsc::Sender<Job>>> = Mutex::new(None);
-    let (tx, rx) = std::sync::mpsc::channel();
-    let job: Job = Box::new(move || {
-        // STREAMER_DEBUG_IN_ORDER_SLOW_MS=<ms>: each call takes that much longer (tests).
-        if let Some(ms) = std::env::var("STREAMER_DEBUG_IN_ORDER_SLOW_MS").ok().and_then(|v| v.parse().ok()) {
-            std::thread::sleep(std::time::Duration::from_millis(ms));
-        }
-        let _ = tx.send(f());
-    });
-    if std::env::var_os("STREAMER_DEBUG_IN_ORDER_SYNC").is_some() {
-        job();
-        return rx;
-    }
-    let mut q = TX.lock().unwrap();
-    if q.is_none() {
-        let (jtx, jrx) = std::sync::mpsc::channel::<Job>();
-        let spawned = std::thread::Builder::new().name("core-ops".into()).spawn(move || {
-            for j in jrx {
-                // A call that panics ends only itself: the thread (and the order) goes on.
-                // Dead, every later call ran on its caller's thread, the UI's.
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(j)).is_err() {
-                    eprintln!("core: an ordered call panicked; going on");
-                }
-            }
-        });
-        match spawned {
-            Ok(_) => *q = Some(jtx),
-            Err(e) => {
-                eprintln!("core: no thread for ordered calls: {e}");
-                drop(q);
-                job();
-                return rx;
-            }
-        }
-    }
-    if let Err(std::sync::mpsc::SendError(job)) = q.as_ref().unwrap().send(job) {
-        drop(q);
-        job();
-    }
-    rx
-}
+/// The answer when the actions before one did not end in time: it does not go ahead.
+pub const QUEUE_BUSY: &str = "busy: the last action is still running; try again in a moment";
 
-/// Waits until everything `in_order` was given before this call has run (a go-live after an
-/// End: the old stream is down first).
-/// `settle`'s answer when the calls before it did not end in time.
-pub const SETTLE_BUSY: &str = "busy: the last action is still running; try again in a moment";
-
-pub fn settle() -> Result<(), String> {
-    // Bounded: a call stuck in the queue holds up the go-live or the voice at most this long,
-    // and then they do not go ahead (an End still queued would end the new stream).
-    in_order(|| ()).recv_timeout(std::time::Duration::from_secs(10)).map_err(|_| {
-        eprintln!("core: the ordered calls before this one did not end in 10 s");
-        SETTLE_BUSY.to_string()
+/// Runs `f` in the queue of `group` and waits for its answer. One stuck there before it holds
+/// it up at most 10 s, then it does not run (a join asked long ago would only surprise). Blocks.
+fn in_queue<R: Send + 'static>(group: queue::Group, f: impl FnOnce() -> Result<R, String> + Send + 'static) -> Result<R, String> {
+    queue::wait(group, std::time::Duration::from_secs(10), f).unwrap_or_else(|e| {
+        Err(match e {
+            queue::Refused::Busy => QUEUE_BUSY.into(),
+            queue::Refused::Broke | queue::Refused::Inside => "internal error".into(),
+        })
     })
 }
 
@@ -2563,7 +2535,10 @@ pub fn leave_background(app: &App, room: &str) {
 /// The app quits: every room is left, the open one and those in the background.
 pub fn leave_everything(app: &App, wait: std::time::Duration) {
     app.quitting.store(true, std::sync::atomic::Ordering::SeqCst);
+    // First: an update's installer ends the app soon.
     come_back::quit(app);
+    // Texts waiting for a file sent before them: the box is empty, they were nowhere else.
+    queue::run_brief(std::time::Duration::from_secs(2));
     devices::leave();
     let rooms: Vec<(String, Arc<Session>)> = std::mem::take(&mut *app.background.lock().unwrap());
     // All at once, each on its own thread; then waited for (the app ends after this).
@@ -2575,6 +2550,7 @@ pub fn leave_everything(app: &App, wait: std::time::Duration) {
     }
     leave_for_good(app, wait);
     wait_all_left(wait + std::time::Duration::from_secs(4));
+    state_written();
 }
 
 /// `is_open_session`, for a lost connection: a room taken out of the background a moment ago
@@ -2985,11 +2961,18 @@ fn live_config(req: &GoLive) -> Result<HostConfig, String> {
 /// `go_live`: no hardware encoder works.
 pub const NO_ENCODER: &str = "No video encoder works on this computer now. If the graphics card or its driver was changed, restart Backseat.";
 
-/// Starts streaming in the open room. Blocks.
+/// Starts streaming in the room open now, after what was asked of the stream before. Blocks.
 pub fn go_live(app: &Arc<App>, req: GoLive) -> Result<(), String> {
-    // An End asked just before (`in_order`) is done first.
-    settle()?;
     let s = app.session.lock().unwrap().clone().ok_or("not in a room")?;
+    let app = app.clone();
+    in_queue(queue::Group::Stream, move || go_live_now(&app, s, req))
+}
+
+fn go_live_now(app: &Arc<App>, s: Arc<Session>, req: GoLive) -> Result<(), String> {
+    // Another room opened before its turn came: it must not start there.
+    if !app.session.lock().unwrap().as_ref().is_some_and(|o| Arc::ptr_eq(o, &s)) {
+        return Err("not in a room".into());
+    }
     let ways = s.chat().map(|c| c.stream_ways()).unwrap_or_default();
     // Without those of our own devices that it cannot reach: the dialog leaves them out too, and
     // would not say why.
@@ -3014,10 +2997,12 @@ pub fn go_live(app: &Arc<App>, req: GoLive) -> Result<(), String> {
 }
 
 /// Changes the running stream (source, quality, which program's sound); viewers stay. Blocks.
-pub fn update_live(app: &App, req: GoLive) -> Result<(), String> {
-    // An End asked just before (`in_order`) is done first.
-    settle()?;
+pub fn update_live(app: &Arc<App>, req: GoLive) -> Result<(), String> {
     let s = app.session.lock().unwrap().clone().ok_or("not in a room")?;
+    in_queue(queue::Group::Stream, move || update_live_now(s, req))
+}
+
+fn update_live_now(s: Arc<Session>, req: GoLive) -> Result<(), String> {
     let h = s.host().ok_or("not live")?;
     let cfg = live_config(&req)?;
     h.reconfigure(cfg).inspect_err(|e| eprintln!("update_live failed: {e}"))
@@ -3051,23 +3036,20 @@ pub fn live_anywhere(app: &App) -> Option<(String, GoLive)> {
 }
 
 /// Stops our stream wherever it runs. A room in the background kept only for it has nothing
-/// left to do there: it closes keeping its place, as one switched away from idle does.
-pub fn end_live_anywhere(app: &App) {
+/// left to do there: it closes keeping its place, as one switched away from idle does. After
+/// what was asked of the stream before; the answer comes once it has stopped.
+pub fn end_live_anywhere(app: &Arc<App>) -> Receiver<()> {
+    let app = app.clone();
+    queue::add(queue::Group::Stream, move || end_live_now(&app))
+}
+
+fn end_live_now(app: &App) {
     let Some(s) = live_session(app) else { return come_back::live_ended(app) };
     // Before too: stopping takes a moment, and it must not start again meanwhile.
     come_back::live_ended(app);
     s.stop_streaming();
     come_back::live_ended(app);
-    if !s.busy() {
-        let idle = {
-            let mut bg = app.background.lock().unwrap();
-            bg.iter().position(|(k, b)| Arc::ptr_eq(b, &s) && !is_kept(app, k)).map(|i| bg.remove(i))
-        };
-        if let Some((k, b)) = idle {
-            eprintln!("rooms: {} closed after its stream stopped, place kept", b.room);
-            leave_off_thread(Some(&k.clone()), move || b.close_keeping_place());
-        }
-    }
+    close_if_idle_after(app, &s, "its stream stopped");
 }
 
 fn golive_of(s: &Session) -> Option<GoLive> {
@@ -3495,10 +3477,11 @@ pub fn start(on_message: impl Fn(&Arc<App>, String) + Send + Sync + 'static) -> 
 #[cfg(test)]
 mod switch_tests {
     /// STREAMER_TEST_SERVER=ws://127.0.0.1:PORT/ws (a running server): in room A, a join to an
-    /// unreachable server fails and A stays the open room, still connected. Skipped without it.
+    /// unreachable server fails and A stays the open room, still connected.
     #[test]
+    #[ignore = "needs STREAMER_TEST_SERVER"]
     fn a_failed_join_keeps_the_open_room() {
-        let Ok(url) = std::env::var("STREAMER_TEST_SERVER") else { return };
+        let url = std::env::var("STREAMER_TEST_SERVER").expect("STREAMER_TEST_SERVER");
         let app = std::sync::Arc::new(super::App::default());
         super::connect(&app, &url, "keep-a", "Tester", None).expect("join A");
         assert!(super::connect(&app, "ws://127.0.0.1:9/ws", "keep-b", "Tester", None).is_err());
@@ -3518,8 +3501,9 @@ mod voice_room_tests {
     /// earlier rejoin, or of a failed join, does not close it while a newer rejoin or another
     /// join runs there; the end of that one does.
     #[test]
+    #[ignore = "needs STREAMER_TEST_SERVER"]
     fn a_room_whose_voice_is_coming_is_not_closed() {
-        let Ok(url) = std::env::var("STREAMER_TEST_SERVER") else { return };
+        let url = std::env::var("STREAMER_TEST_SERVER").expect("STREAMER_TEST_SERVER");
         media::init();
         let app = std::sync::Arc::new(super::App::default());
         let put = |room: &str| {
@@ -3547,6 +3531,13 @@ mod voice_room_tests {
         super::leave_everything(&app, Duration::from_millis(300));
     }
 
+    /// The server's address. Asked to run without what it needs, a test fails instead of
+    /// passing with nothing done.
+    fn server_and_voice() -> String {
+        std::env::var("STREAMER_APP_TEST_VOICE").expect("STREAMER_APP_TEST_VOICE");
+        std::env::var("STREAMER_TEST_SERVER").expect("STREAMER_TEST_SERVER")
+    }
+
     /// One voice at a time in this process, as in the app: two at once (the test harness
     /// runs tests in parallel) share the echo probe and the sound output and crashed.
     fn one_voice() -> std::sync::MutexGuard<'static, ()> {
@@ -3564,11 +3555,70 @@ mod voice_room_tests {
         panic!("{what}: not within 10 s");
     }
 
+    /// Something slow with the voice: ending a stream does not wait for it, a leave does, and of
+    /// the settings changed meanwhile only the last are applied.
+    #[test]
+    fn a_slow_voice_holds_up_only_the_voice() {
+        use crate::queue::{add, Group};
+        let _one = one_voice();
+        let app = std::sync::Arc::new(super::App::default());
+        let (go, slow) = std::sync::mpsc::channel::<()>();
+        add(Group::Voice, move || slow.recv());
+        let settings = |threshold| super::VoiceSettings { threshold: Some(threshold), ..Default::default() };
+        let first = super::set_voice_settings(&app, settings(-60.0));
+        let last = super::set_voice_settings(&app, settings(-40.0));
+        let left = super::leave_voice(&app);
+        assert!(app.rejoin.lock().unwrap().1, "a join running now is told at once");
+        super::end_live_anywhere(&app).recv_timeout(Duration::from_secs(5)).expect("the stream does not wait");
+        assert!(first.recv_timeout(Duration::from_secs(5)).is_err(), "replaced by the later settings");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(left.try_recv().is_err());
+        assert_eq!(app.voice_settings.lock().unwrap().threshold, None);
+        drop(go);
+        last.recv_timeout(Duration::from_secs(5)).expect("applied");
+        left.recv_timeout(Duration::from_secs(5)).expect("left");
+        assert_eq!(app.voice_settings.lock().unwrap().threshold, Some(-40.0));
+    }
+
+    /// STREAMER_TEST_SERVER: a join and a go-live asked in one room, whose turn comes with another
+    /// open, do not happen there; the first room is kept until its join is over.
+    #[test]
+    #[ignore = "needs STREAMER_TEST_SERVER"]
+    fn what_was_asked_in_one_room_does_not_happen_in_another() {
+        use crate::queue::{add, Group};
+        let url = std::env::var("STREAMER_TEST_SERVER").expect("STREAMER_TEST_SERVER");
+        media::init();
+        let _one = one_voice();
+        let app = std::sync::Arc::new(super::App::default());
+        let (go, slow) = std::sync::mpsc::channel::<()>();
+        let (go_too, slow_too) = std::sync::mpsc::channel::<()>();
+        add(Group::Voice, move || slow.recv());
+        add(Group::Stream, move || slow_too.recv());
+        super::connect(&app, &url, "vroom-w1", "Tester", None).expect("join A");
+        let a = app.session.lock().unwrap().clone().expect("session");
+        let (one, two) = (app.clone(), app.clone());
+        let join = std::thread::spawn(move || super::join_voice(&one));
+        let live = std::thread::spawn(move || super::go_live(&two, super::GoLive { kind: "monitor".into(), id: 0, audio: "none".into(), audio_pid: None, audio_exclude: vec![], mode: "720p30".into(), kbit: 1000, codec: None }));
+        wait_for("both asked", || crate::queue::waiting(&Group::Voice) == 1 && crate::queue::waiting(&Group::Stream) == 1);
+        super::connect(&app, &url, "vroom-w2", "Tester", None).expect("join B");
+        let b = app.session.lock().unwrap().clone().expect("session");
+        assert!(super::room_alive(&app, &a), "closed while its voice was waited for");
+        drop((go, go_too));
+        assert_eq!(live.join().unwrap(), Err("not in a room".into()));
+        // (Without a microphone it fails, and the room closes.)
+        let joined = join.join().unwrap();
+        assert!(b.voice().is_none(), "joined in the room open now");
+        assert_eq!(joined.is_ok(), super::room_alive(&app, &a));
+        assert!(app.voice_joining.lock().unwrap().is_empty());
+        super::leave_everything(&app, Duration::from_millis(300));
+    }
+
     /// STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE: the denoiser's strength changes in
     /// place: the same voice keeps running (no rejoin the others would hear).
     #[test]
+    #[ignore = "needs STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE"]
     fn strength_changes_without_rejoining() {
-        let (Ok(url), Ok(_)) = (std::env::var("STREAMER_TEST_SERVER"), std::env::var("STREAMER_APP_TEST_VOICE")) else { return };
+        let url = server_and_voice();
         let _one = one_voice();
         // The denoiser in the pipeline although the microphone is a test tone.
         std::env::set_var("STREAMER_DEBUG_VOICE_DENOISE_TONE", "1");
@@ -3579,7 +3629,7 @@ mod voice_room_tests {
         let before = super::voice_session(&app).and_then(|s| s.voice()).expect("voice running");
         let mut st = app.voice_settings.lock().unwrap().clone();
         st.dsp.deepfilter_strength = (st.dsp.deepfilter_strength + 1) % 3;
-        super::set_voice_settings(&app, st);
+        super::set_voice_settings(&app, st).recv().unwrap();
         std::thread::sleep(Duration::from_millis(1500));
         let after = super::voice_session(&app).and_then(|s| s.voice());
         std::env::remove_var("STREAMER_DEBUG_VOICE_DENOISE_TONE");
@@ -3590,8 +3640,9 @@ mod voice_room_tests {
     /// STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE: leaving voice while a settings change
     /// rejoins it: the voice does not come back (its microphone would stay open, out of reach).
     #[test]
+    #[ignore = "needs STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE"]
     fn leaving_during_a_rejoin_stays_left() {
-        let (Ok(url), Ok(_)) = (std::env::var("STREAMER_TEST_SERVER"), std::env::var("STREAMER_APP_TEST_VOICE")) else { return };
+        let url = server_and_voice();
         let _one = one_voice();
         media::init();
         let app = std::sync::Arc::new(super::App::default());
@@ -3600,9 +3651,9 @@ mod voice_room_tests {
         let s = super::voice_session(&app).expect("session");
         let mut st = app.voice_settings.lock().unwrap().clone();
         st.dsp.auto_gain = !st.dsp.auto_gain;
-        super::set_voice_settings(&app, st);
+        super::set_voice_settings(&app, st).recv().unwrap();
         // Leave at once, while the rejoin thread is still starting.
-        super::leave_voice(&app);
+        super::leave_voice(&app).recv().unwrap();
         std::thread::sleep(Duration::from_millis(2000));
         assert!(s.voice().is_none(), "the voice came back after leaving");
         super::leave_everything(&app, Duration::from_millis(300));
@@ -3611,8 +3662,9 @@ mod voice_room_tests {
     /// STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE: leave and join again at once while a
     /// settings change rejoins: the voice joined last stays.
     #[test]
+    #[ignore = "needs STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE"]
     fn joining_again_during_a_rejoin_stays_joined() {
-        let (Ok(url), Ok(_)) = (std::env::var("STREAMER_TEST_SERVER"), std::env::var("STREAMER_APP_TEST_VOICE")) else { return };
+        let url = server_and_voice();
         let _one = one_voice();
         media::init();
         let app = std::sync::Arc::new(super::App::default());
@@ -3623,9 +3675,9 @@ mod voice_room_tests {
         st.dsp.auto_gain = !st.dsp.auto_gain;
         // The rejoin opens the microphone slowly: the user leaves and joins meanwhile.
         std::env::set_var("STREAMER_DEBUG_REJOIN_SLOW", "500");
-        super::set_voice_settings(&app, st);
+        super::set_voice_settings(&app, st).recv().unwrap();
         std::thread::sleep(Duration::from_millis(100));
-        super::leave_voice(&app);
+        super::leave_voice(&app).recv().unwrap();
         super::join_voice(&app).expect("voice again");
         std::env::remove_var("STREAMER_DEBUG_REJOIN_SLOW");
         std::thread::sleep(Duration::from_millis(2000));
@@ -3637,8 +3689,9 @@ mod voice_room_tests {
     /// rejoins the voice keeps the first room in the background with its voice (it was closed: the
     /// voice gone without a word).
     #[test]
+    #[ignore = "needs STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE"]
     fn switching_rooms_during_a_rejoin_keeps_the_voice() {
-        let (Ok(url), Ok(_)) = (std::env::var("STREAMER_TEST_SERVER"), std::env::var("STREAMER_APP_TEST_VOICE")) else { return };
+        let url = server_and_voice();
         let _one = one_voice();
         media::init();
         let app = std::sync::Arc::new(super::App::default());
@@ -3647,7 +3700,7 @@ mod voice_room_tests {
         let a = super::voice_session(&app).expect("session");
         let mut st = app.voice_settings.lock().unwrap().clone();
         st.dsp.auto_gain = !st.dsp.auto_gain;
-        super::set_voice_settings(&app, st);
+        super::set_voice_settings(&app, st).recv().unwrap();
         super::connect(&app, &url, "vroom-r2", "Tester", None).expect("join B");
         wait_for("voice back in A", || a.voice().is_some());
         std::thread::sleep(Duration::from_millis(500));
@@ -3660,8 +3713,9 @@ mod voice_room_tests {
     /// B, A's microphone could not open at all): A's rejoin, no longer the owner, does not open a
     /// microphone in the closed room.
     #[test]
+    #[ignore = "needs STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE"]
     fn a_rejoin_into_a_closed_room_does_not_open_the_microphone() {
-        let (Ok(url), Ok(_)) = (std::env::var("STREAMER_TEST_SERVER"), std::env::var("STREAMER_APP_TEST_VOICE")) else { return };
+        let url = server_and_voice();
         let _one = one_voice();
         media::init();
         let app = std::sync::Arc::new(super::App::default());
@@ -3671,10 +3725,10 @@ mod voice_room_tests {
         let mut st = app.voice_settings.lock().unwrap().clone();
         st.dsp.auto_gain = !st.dsp.auto_gain;
         std::env::set_var("STREAMER_DEBUG_REJOIN_SLOW", "800");
-        super::set_voice_settings(&app, st);
+        super::set_voice_settings(&app, st).recv().unwrap();
         super::connect(&app, &url, "vroom-o2", "Tester", None).expect("join B");
         super::join_voice(&app).expect("voice in B");
-        super::leave_voice(&app);
+        super::leave_voice(&app).recv().unwrap();
         std::thread::sleep(Duration::from_millis(1800));
         std::env::remove_var("STREAMER_DEBUG_REJOIN_SLOW");
         let orphan = a.voice().is_some();
@@ -3689,8 +3743,9 @@ mod voice_room_tests {
     /// room A, the user switches to B (A stays in the background for the rejoin) and leaves
     /// voice: A, idle, is closed then instead of staying online.
     #[test]
+    #[ignore = "needs STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE"]
     fn a_room_kept_for_a_dropped_rejoin_closes() {
-        let (Ok(url), Ok(_)) = (std::env::var("STREAMER_TEST_SERVER"), std::env::var("STREAMER_APP_TEST_VOICE")) else { return };
+        let url = server_and_voice();
         let _one = one_voice();
         media::init();
         let app = std::sync::Arc::new(super::App::default());
@@ -3700,10 +3755,10 @@ mod voice_room_tests {
         let mut st = app.voice_settings.lock().unwrap().clone();
         st.dsp.auto_gain = !st.dsp.auto_gain;
         std::env::set_var("STREAMER_DEBUG_REJOIN_SLOW", "800");
-        super::set_voice_settings(&app, st);
+        super::set_voice_settings(&app, st).recv().unwrap();
         super::connect(&app, &url, "vroom-c2", "Tester", None).expect("join B");
         let kept = app.background.lock().unwrap().iter().any(|(_, b)| std::sync::Arc::ptr_eq(b, &a));
-        super::leave_voice(&app);
+        super::leave_voice(&app).recv().unwrap();
         std::thread::sleep(Duration::from_millis(1800));
         std::env::remove_var("STREAMER_DEBUG_REJOIN_SLOW");
         let still_there = app.background.lock().unwrap().iter().any(|(_, b)| std::sync::Arc::ptr_eq(b, &a));
@@ -3716,8 +3771,9 @@ mod voice_room_tests {
     /// in voice. The second comes while the first rejoins (no voice to rejoin then); the voice
     /// still ends up built with it.
     #[test]
+    #[ignore = "needs STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE"]
     fn quick_second_change_reaches_the_voice() {
-        let (Ok(url), Ok(_)) = (std::env::var("STREAMER_TEST_SERVER"), std::env::var("STREAMER_APP_TEST_VOICE")) else { return };
+        let url = server_and_voice();
         let _one = one_voice();
         media::init();
         let app = std::sync::Arc::new(super::App::default());
@@ -3725,9 +3781,9 @@ mod voice_room_tests {
         super::join_voice(&app).expect("voice");
         let mut st = app.voice_settings.lock().unwrap().clone();
         st.dsp.auto_gain = !st.dsp.auto_gain;
-        super::set_voice_settings(&app, st.clone());
+        super::set_voice_settings(&app, st.clone()).recv().unwrap();
         st.dsp.echo_cancel = !st.dsp.echo_cancel;
-        super::set_voice_settings(&app, st.clone());
+        super::set_voice_settings(&app, st.clone()).recv().unwrap();
         let want = super::rebuild_key(&st.mic, &st.dsp);
         wait_for("the voice built with the second change", || app.voice_built.lock().unwrap().as_ref() == Some(&want));
         std::thread::sleep(Duration::from_millis(500));
@@ -3738,10 +3794,11 @@ mod voice_room_tests {
     /// STREAMER_TEST_SERVER (a running server) and STREAMER_APP_TEST_VOICE (a tone, silent):
     /// in voice in room A, then room B opens (A stays in the background for its voice). A
     /// settings change that joins voice again does it in A, not in B; leaving voice then
-    /// closes A (nothing left to do there). Skipped without them.
+    /// closes A (nothing left to do there).
     #[test]
+    #[ignore = "needs STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE"]
     fn voice_stays_in_its_room() {
-        let (Ok(url), Ok(_)) = (std::env::var("STREAMER_TEST_SERVER"), std::env::var("STREAMER_APP_TEST_VOICE")) else { return };
+        let url = server_and_voice();
         let _one = one_voice();
         media::init();
         let app = std::sync::Arc::new(super::App::default());
@@ -3752,7 +3809,7 @@ mod voice_room_tests {
         assert!(in_bg("vroom-a"), "A was not kept in the background for its voice");
         let mut st = app.voice_settings.lock().unwrap().clone();
         st.dsp.auto_gain = !st.dsp.auto_gain;
-        super::set_voice_settings(&app, st);
+        super::set_voice_settings(&app, st).recv().unwrap();
         let voice_in = |room: &str| -> bool {
             let open = app.session.lock().unwrap().clone().filter(|s| s.room == room);
             let bg = app.background.lock().unwrap().iter().find(|(_, s)| s.room == room).map(|(_, s)| s.clone());
@@ -3760,7 +3817,7 @@ mod voice_room_tests {
         };
         wait_for("voice back in A", || voice_in("vroom-a"));
         assert!(!voice_in("vroom-b"), "the voice moved to the open room B");
-        super::leave_voice(&app);
+        super::leave_voice(&app).recv().unwrap();
         assert!(!in_bg("vroom-a"), "A stayed in the background with nothing to do");
         super::leave_everything(&app, Duration::from_millis(300));
     }
@@ -3769,21 +3826,21 @@ mod voice_room_tests {
 
 #[cfg(test)]
 mod state_tests {
+    use chat::test_folder::Folder;
     use std::path::PathBuf;
     use std::sync::{Mutex, MutexGuard};
 
     /// The state file in a folder of its own, removed at the end. One test at a time: the
     /// folder is named by the environment.
-    struct Place(PathBuf, #[allow(dead_code)] MutexGuard<'static, ()>);
+    struct Place(Folder, #[allow(dead_code)] MutexGuard<'static, ()>);
 
     impl Place {
         fn new(name: &str) -> Self {
             static ONE: Mutex<()> = Mutex::new(());
             let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-            let dir = std::env::temp_dir().join(format!("bs-state-{name}-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
+            let dir = Folder::new(&format!("state-{name}"));
             std::env::set_var("STREAMER_APP_TEST_STATE_FILE", "1");
-            std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &dir);
+            std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &*dir);
             Place(dir, one)
         }
 
@@ -3792,16 +3849,10 @@ mod state_tests {
         }
     }
 
-    impl Drop for Place {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     /// Opened so that nobody else can read it, as an antivirus does.
     #[cfg(windows)]
     fn hold(p: &std::path::Path) -> std::fs::File {
-        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::fs::OpenOptionsExt; // windows: a test's own
         std::fs::OpenOptions::new().read(true).share_mode(0).open(p).unwrap()
     }
 
@@ -3810,8 +3861,8 @@ mod state_tests {
     fn set(k: &str) {
         super::state_update(|m| {
             m.insert(k.into(), true.into());
-        })
-        .unwrap();
+        });
+        super::state_written();
     }
 
     #[cfg(windows)]
@@ -3889,15 +3940,14 @@ mod state_tests {
     /// left): nothing of either is lost.
     #[test]
     fn changes_at_once_are_all_kept() {
-        let _place = Place::new("at-once");
+        let place = Place::new("at-once");
         let threads: Vec<_> = (0..4)
             .map(|t| {
                 std::thread::spawn(move || {
                     for i in 0..25 {
                         super::state_update(|m| {
                             m.insert(format!("{t}-{i}"), true.into());
-                        })
-                        .unwrap();
+                        });
                     }
                 })
             })
@@ -3905,8 +3955,38 @@ mod state_tests {
         for t in threads {
             t.join().unwrap();
         }
-        let m = super::state_load();
+        super::state_written();
+        let m: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&std::fs::read(place.file()).unwrap()).unwrap();
+        assert_eq!(m, super::state_load());
         let lost: Vec<String> = (0..4).flat_map(|t| (0..25).map(move |i| format!("{t}-{i}"))).filter(|k| !m.contains_key(k)).collect();
         assert!(lost.is_empty(), "lost: {lost:?}");
+    }
+
+    /// A slow disk: who changes a setting does not wait for it, and sees the change at once.
+    /// Of many changes meanwhile only the last state is written.
+    #[test]
+    fn a_change_does_not_wait_for_the_disk() {
+        use crate::queue::{add, waiting, Group};
+        let place = Place::new("slow");
+        set("old");
+        let (disk, slow) = std::sync::mpsc::channel::<()>();
+        let (began, begun) = std::sync::mpsc::channel();
+        add(Group::Settings, move || {
+            let _ = began.send(());
+            let _ = slow.recv();
+        });
+        begun.recv().unwrap();
+        for i in 0..50 {
+            super::state_update(|m| {
+                m.insert("threshold".into(), i.into());
+            });
+        }
+        assert_eq!(super::state_load()["threshold"], 49);
+        assert_eq!(std::fs::read_to_string(place.file()).unwrap(), r#"{"old":true}"#);
+        assert_eq!(waiting(&Group::Settings), 1);
+        drop(disk);
+        super::state_written();
+        assert_eq!(std::fs::read_to_string(place.file()).unwrap(), r#"{"old":true,"threshold":49}"#);
+        assert!(!place.0.join("state.json.tmp").exists());
     }
 }

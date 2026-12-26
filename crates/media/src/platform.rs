@@ -2,6 +2,8 @@
 
 use crate::config::Codec;
 
+pub mod process;
+
 /// Windows timers tick at ~15.6 ms by default; receive timers then fire late, which in
 /// stage 0 cost +4.5 ms of latency, 31 ms frame gaps and hundreds of false NACKs.
 pub fn init_timer() {
@@ -234,6 +236,50 @@ pub fn audio_sink() -> &'static str {
     } else {
         "autoaudiosink"
     }
+}
+
+/// The output device with this id is there and switched on.
+#[cfg(windows)]
+pub fn speaker_active(id: &str) -> bool {
+    use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        // Cannot ask: trust the choice.
+        let Ok(e) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return true };
+        let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+        e.GetDevice(windows::core::PCWSTR(wide.as_ptr())).and_then(|d| d.GetState()).is_ok_and(|s| s == DEVICE_STATE_ACTIVE)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn speaker_active(_: &str) -> bool {
+    true
+}
+
+/// A clock both processes share: the performance counter, in ns.
+#[cfg(windows)]
+pub fn qpc_ns() -> u64 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn QueryPerformanceCounter(c: *mut i64) -> i32;
+        fn QueryPerformanceFrequency(f: *mut i64) -> i32;
+    }
+    static FREQ: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let f = *FREQ.get_or_init(|| {
+        let mut f = 0;
+        unsafe { QueryPerformanceFrequency(&mut f) };
+        f.max(1)
+    });
+    let mut c = 0;
+    unsafe { QueryPerformanceCounter(&mut c) };
+    (c as i128 * 1_000_000_000 / f as i128) as u64
+}
+
+#[cfg(not(windows))]
+pub fn qpc_ns() -> u64 {
+    static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    BASE.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
 }
 
 /// Whether a key or mouse button (a Windows virtual-key code) is held down now, whichever
@@ -1045,5 +1091,43 @@ mod encoder_tests {
         assert!(!to_try_again(Some((false, at)), at + TRY_AGAIN / 2));
         assert!(!to_try_again(Some((true, at)), later));
         assert!(!to_try_again(None, later));
+    }
+}
+
+#[cfg(test)]
+mod calls_tests {
+    /// The modules made for calls into Windows: asking it for things, and drawing the video.
+    const MADE_FOR_IT: [&str; 13] = ["platform.rs", "process.rs", "audio_apps.rs", "crash.rs", "instance.rs", "thumbs.rs", "present.rs", "overlay.rs", "badge.rs", "chatover.rs", "controls.rs", "loader.rs", "scaler.rs"];
+
+    /// What calls Windows in `text`, but comments and lines marked as a test's own.
+    fn found(text: &str) -> Vec<&str> {
+        let calls = [concat!("windows", "::"), concat!("extern ", "\"system\"")];
+        text.lines().filter(|l| !l.trim_start().starts_with("//") && !l.ends_with("// windows: a test's own") && calls.iter().any(|c| l.contains(c))).collect()
+    }
+
+    #[test]
+    fn windows_is_called_in_its_own_modules_only() {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        // (`app-gpui` has a test of its own.)
+        let mut look: Vec<_> = std::fs::read_dir(crates).unwrap().map(|e| e.unwrap().path().join("src")).filter(|p| p.is_dir() && !p.starts_with(crates.join("app-gpui"))).collect();
+        let (mut others, mut made) = (0, 0);
+        while let Some(dir) = look.pop() {
+            for p in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+                if p.is_dir() {
+                    look.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    if p.starts_with(crates.join("media")) && MADE_FOR_IT.iter().any(|m| p.ends_with(m)) {
+                        made += 1;
+                        assert!(!found(&text).is_empty(), "{} calls Windows no more: off the list", p.display());
+                    } else {
+                        others += 1;
+                        assert_eq!(found(&text), Vec::<&str>::new(), "{}: ask through media::platform", p.display());
+                    }
+                }
+            }
+        }
+        assert_eq!(made, MADE_FOR_IT.len());
+        assert!(others > 40);
     }
 }
