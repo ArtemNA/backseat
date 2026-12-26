@@ -193,6 +193,7 @@ No token needed. Use it to check that the address is right.
 | `members[].watching` | You are watching them. |
 | `members[].game` | The game they play (0.4), `null` when none or when they do not share it in this room. For you: only while it is shared here. |
 | `members[].away` | Connected here with another room open (the app shows *In another room*). |
+| `members[].hidden` | True for you while the others do not see you here (*Invisible here* in the room's menu, 0.6). Others who are hidden are not listed at all. |
 | `members[].in_voice`, `speaking`, `mic_muted`, `deafened` | Voice chat state. `speaking` is true while their sound is above the speaking threshold. |
 | `members[].voice_secs`, `live_secs` | For how many seconds they have been in voice and streaming (0.6), as they say themselves; `null` when they are not. Also `null` when it is not known: someone with a version before 0.6.0-beta.4 who began before you came. |
 | `members[].voice_link` | Our voice connection with them, while we are both in voice (else null): `connecting`, `punching` (no direct connection, a hole is being punched in the NAT), `punched` (connected through that hole), `relayed` (over the server's TURN relay: nothing direct worked, or the server puts the relay first) or `direct`. While `relayed`, streams go between you only if the server's owner allowed them on the relay (by default not). |
@@ -226,7 +227,7 @@ Member lists come from the open room only; for a background room you only get it
 `background`: in the background with something going on there (voice, a stream, a watch).
 `temporary`: a room with an end time. Every saved room stays connected (since 0.2.28): in
 the ones you have not opened, the others see you as *In another room*. A room you left
-(Leave) stays offline until you open it again.
+(*Go offline here*, or `/room/leave`) stays offline until you open it again.
 
 Rooms are added in the app itself (Join / invite link). The API opens saved rooms only.
 

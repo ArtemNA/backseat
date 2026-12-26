@@ -112,9 +112,24 @@ enum Frame {
     Unread { ids: Vec<String> },
     /// These of ours are taken back (`Engine::cancel`).
     Cancel { ids: Vec<String> },
+    /// Rooms where the person chose to be hidden or not, for all their devices
+    /// (`Engine::set_hidden_rooms`). One older than 0.6.0-beta.6 ignores it.
+    Hidden { rooms: Vec<HiddenRoom> },
     /// This one is not: the members with the keys `by` have it, or a phone was `told` of it.
     Kept { id: String, by: Vec<String>, #[serde(default)] told: bool },
 }
+
+/// A choice of the person: whether they are hidden in room `room`, made at `at` (ms). Of two for
+/// one room the later holds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HiddenRoom {
+    pub room: String,
+    pub on: bool,
+    pub at: i64,
+}
+
+/// Of these in one frame and kept.
+pub const MAX_HIDDEN_ROOMS: usize = 200;
 
 /// The longest invite or answer text of a direct connection taken from a member.
 const MAX_DIRECT_TEXT: usize = 16_000;
@@ -216,6 +231,8 @@ pub enum Event {
     /// Another device of ours (`Engine::devices`) is in voice or watching since then (`now`: just
     /// started), or no more.
     Busy { peer: PeerId, since: Option<i64>, now: bool },
+    /// Where the person is hidden, by another device of ours (`Engine::set_hidden_rooms`).
+    Hidden { rooms: Vec<HiddenRoom> },
     /// A member (proven `key`) sent a direct connection's step (`Frame::Direct`).
     Direct { peer: PeerId, key: String, name: String, what: String, id: String, text: String },
 }
@@ -354,6 +371,10 @@ pub struct Engine {
     pub(crate) push: crate::push::Push,
     /// Since when this device is in voice or watching (`set_busy`).
     busy: Mutex<Option<i64>>,
+    /// Members who asked not to be shown (`set_hidden`).
+    hidden: Mutex<std::collections::HashSet<PeerId>>,
+    /// Where we are hidden ourselves (`set_hidden_rooms`).
+    hidden_rooms: Mutex<Vec<HiddenRoom>>,
     /// Tests only: STREAMER_DEBUG_CHAT_NO_SYNC: nothing is caught up on.
     no_sync: bool,
     /// Tests only: STREAMER_DEBUG_CHAT_LEAK_DM: private messages go to everyone and are taken
@@ -454,6 +475,8 @@ impl Engine {
             files: Default::default(),
             push: Default::default(),
             busy: Mutex::default(),
+            hidden: Mutex::default(),
+            hidden_rooms: Mutex::default(),
             now: Box::new(now),
             no_sync: std::env::var_os("STREAMER_DEBUG_CHAT_NO_SYNC").is_some(),
             leak_dm: std::env::var_os("STREAMER_DEBUG_CHAT_LEAK_DM").is_some(),
@@ -707,6 +730,10 @@ impl Engine {
         if let Some(since) = self.busy.lock().unwrap().filter(|_| own) {
             out.push((peer, frame(&Frame::Busy { since: Some(since), now: false })));
         }
+        let rooms = if own { self.hidden_rooms.lock().unwrap().clone() } else { vec![] };
+        if !rooms.is_empty() {
+            out.push((peer, frame(&Frame::Hidden { rooms })));
+        }
         let secrets = self.read(|s| s.sure_secrets(&self.room)).unwrap_or_default();
         if !secrets.is_empty() && self.tells(p) {
             out.push((peer, frame(&Frame::Secrets { secrets })));
@@ -774,19 +801,32 @@ impl Engine {
                     if key != self.my_key && self.taken_back(&id).is_some_and(|m| self.allowed(&m.conv, &key)) {
                         self.restore(&id, &[], false, events);
                     }
+                    let hidden = self.is_hidden(&key);
                     let count = self.write(|s| {
                         let mine = s.get(std::slice::from_ref(&id)).ok().and_then(|v| v.into_iter().next()).is_some_and(|m| m.author == self.my_key && self.allowed(&m.conv, &key));
+                        if mine && hidden {
+                            s.quiet(&id, &key).ok()?;
+                        }
                         (mine && s.ack(&id, &key).is_ok()).then_some(())
                     });
                     if count.is_some() {
                         events.push(Event::Delivered { count: self.delivered(&id), id });
                     }
                 }
-                Write::AckDay(conv, day, key) => match self.write(|s| s.ack_day(&conv, day, &self.my_key, &key)) {
-                    Ok(Some(id)) => events.push(Event::Delivered { count: self.delivered(&id), id }),
-                    Ok(None) => {}
-                    Err(e) => eprintln!("chat: cannot keep what came to a member: {e}"),
-                },
+                Write::AckDay(conv, day, key) => {
+                    let hidden = self.is_hidden(&key);
+                    let kept = self.write(|s| {
+                        if hidden {
+                            s.quiet_day(&conv, day, &self.my_key, &key)?;
+                        }
+                        s.ack_day(&conv, day, &self.my_key, &key)
+                    });
+                    match kept {
+                        Ok(Some(id)) => events.push(Event::Delivered { count: self.delivered(&id), id }),
+                        Ok(None) => {}
+                        Err(e) => eprintln!("chat: cannot keep what came to a member: {e}"),
+                    }
+                }
                 Write::NameKey(name, key) => {
                     if let Err(e) = self.write(|s| s.add_name_key(&self.room, &name, &key)) {
                         eprintln!("chat: cannot keep a name's key: {e}");
@@ -902,6 +942,49 @@ impl Engine {
                 self.send_frame(peer, &frame(&Frame::Busy { since, now }));
             }
         }
+    }
+
+    /// Where the person is hidden, for our other devices: a phone goes the way of the PC. All of
+    /// it each time; told on a change and to a device that comes.
+    pub fn set_hidden_rooms(&self, rooms: &[HiddenRoom]) {
+        let rooms = &rooms[..rooms.len().min(MAX_HIDDEN_ROOMS)];
+        {
+            let mut now = self.hidden_rooms.lock().unwrap();
+            if *now == rooms {
+                return;
+            }
+            *now = rooms.to_vec();
+        }
+        for peer in self.devices() {
+            self.send_frame(peer, &frame(&Frame::Hidden { rooms: rooms.to_vec() }));
+        }
+    }
+
+    /// The members the room does not show, as the server says (`protocol::PeerInfo::hidden`): what
+    /// they get is not counted in `delivered` until they are seen here again. Called again now and
+    /// then, not only on a change: one may be seen in another room.
+    pub fn set_hidden(&self, ids: std::collections::HashSet<PeerId>) {
+        *self.hidden.lock().unwrap() = ids;
+        let quiet = self.read(|s| s.quiet_keys()).unwrap_or_default();
+        if quiet.is_empty() {
+            return;
+        }
+        let here = self.proven();
+        for key in quiet.iter().filter(|k| here.iter().any(|(_, h, _)| h == *k) && !self.is_hidden(k)) {
+            let convs = [self.room.clone(), crate::dm_conv(&self.my_key, key)];
+            match self.write(|s| s.unquiet(key, &convs)) {
+                Ok(ids) => ids.into_iter().for_each(|id| (self.events)(Event::Delivered { count: self.delivered(&id), id })),
+                Err(e) => eprintln!("chat: cannot count what came to a member: {e}"),
+            }
+        }
+    }
+
+    /// Whether the person with `key` is here only hidden (none of their devices is shown).
+    pub fn is_hidden(&self, key: &str) -> bool {
+        let here = self.proven();
+        let hidden = self.hidden.lock().unwrap();
+        let mut theirs = here.iter().filter(|(_, k, _)| k == key).peekable();
+        theirs.peek().is_some() && theirs.all(|(id, ..)| hidden.contains(id))
     }
 
     /// Something came to chat `conv` here: our other devices look whether they lack it.
@@ -1051,7 +1134,7 @@ impl Engine {
 
     /// How many others have our message `id`.
     pub fn delivered(&self, id: &str) -> usize {
-        self.read(|s| Ok::<_, String>(s.acks(id)?.saturating_sub(s.acked_by(id, &self.my_key)? as usize))).unwrap_or(0)
+        self.read(|s| Ok::<_, String>(s.acks(id)?.saturating_sub(s.acked_by(id, &self.my_key)? as usize).saturating_sub(s.quiet_acks(id)?))).unwrap_or(0)
     }
 
     /// Whether another device of ours has our message `id`: it gives it to whoever it meets.
@@ -1632,7 +1715,7 @@ impl Engine {
             return;
         }
         if !p.admitted {
-            if matches!(f, Frame::Here { .. } | Frame::Push { .. } | Frame::Secrets { .. } | Frame::Busy { .. } | Frame::Read { .. } | Frame::Unread { .. } | Frame::Cancel { .. } | Frame::Kept { .. }) {
+            if matches!(f, Frame::Here { .. } | Frame::Push { .. } | Frame::Secrets { .. } | Frame::Busy { .. } | Frame::Hidden { .. } | Frame::Read { .. } | Frame::Unread { .. } | Frame::Cancel { .. } | Frame::Kept { .. }) {
                 if p.proven && p.early.len() < MAX_EARLY {
                     p.early.push(f);
                 }
@@ -1669,7 +1752,12 @@ impl Engine {
                 }
             }
             // Only our own devices say these.
-            Frame::Read { .. } | Frame::Unread { .. } | Frame::Cancel { .. } | Frame::Kept { .. } if key != self.my_key => {}
+            Frame::Hidden { .. } | Frame::Read { .. } | Frame::Unread { .. } | Frame::Cancel { .. } | Frame::Kept { .. } if key != self.my_key => {}
+            Frame::Hidden { mut rooms } => {
+                rooms.truncate(MAX_HIDDEN_ROOMS);
+                rooms.retain(|r| !r.room.is_empty() && r.room.len() <= 256);
+                events.push(Event::Hidden { rooms });
+            }
             Frame::Read { mut ids } => {
                 ids.truncate(IDS_PER_FRAME);
                 ids.retain(|id| id.len() == 32);
@@ -2158,6 +2246,65 @@ pub(crate) mod tests {
         n.add(2, "Bob", "r", SqliteStore::memory().unwrap(), Identity::generate());
         n.add(3, "Ann", "r", SqliteStore::memory().unwrap(), me);
         n
+    }
+
+    /// What a hidden member gets is not counted until they are seen, neither at once nor caught up
+    /// on; what was counted before stays.
+    #[test]
+    fn delivered_does_not_tell_of_a_hidden_member() {
+        let mut n = Net::new();
+        for (id, name) in [(1, "Ann"), (2, "Bob"), (3, "Cid")] {
+            n.add(id, name, "r", SqliteStore::memory().unwrap(), Identity::generate());
+        }
+        let (ann, bob) = (n.engines[&1].clone(), n.engines[&2].clone());
+        let (room, dm) = (room_conv("r"), dm_conv(ann.my_key(), bob.my_key()));
+        n.link(1, 2);
+        let before = ann.send(&room, "before", None).unwrap();
+        n.pump();
+        ann.set_hidden(HashSet::from([2]));
+        assert!(ann.is_hidden(bob.my_key()));
+        let said = [ann.send(&room, "in the room", None).unwrap(), ann.send(&dm, "to him", None).unwrap()];
+        n.pump();
+        assert_eq!((n.texts(2, &room).len(), n.texts(2, &dm).len()), (2, 1), "he has them");
+        let count = |m: &Message| ann.delivered(&m.id);
+        assert_eq!((count(&before), said.each_ref().map(count)), (1, [0, 0]));
+        assert!(!ann.can_cancel(&said[0].id), "and it is not taken back from him");
+        // Away while something is written to another, back hidden: it comes with the day.
+        ann.link_closed(2);
+        bob.link_closed(1);
+        n.link(1, 3);
+        let missed = ann.send(&room, "missed", None).unwrap();
+        n.pump();
+        n.link(1, 2);
+        n.pump();
+        ann.set_hidden(HashSet::from([2]));
+        assert_eq!((n.texts(2, &room).len(), count(&missed)), (3, 1), "by the other one");
+        // Seen in the room again.
+        ann.set_hidden(HashSet::new());
+        assert_eq!((count(&before), said.each_ref().map(count), count(&missed)), (2, [2, 1], 2), "the third one had them too");
+        assert!(n.events[&1].lock().unwrap().iter().any(|e| *e == Event::Delivered { id: said[0].id.clone(), count: 2 }), "drawn again");
+    }
+
+    #[test]
+    fn our_devices_hear_where_we_are_hidden() {
+        let mut n = ann_twice(Identity::generate());
+        let (pc, bob, phone) = (n.engines[&1].clone(), n.engines[&2].clone(), n.engines[&3].clone());
+        let rooms = |on, at| vec![HiddenRoom { room: "r".into(), on, at }];
+        let heard = |n: &Net, id: PeerId| n.events[&id].lock().unwrap().iter().filter_map(|e| if let Event::Hidden { rooms } = e { Some(rooms.clone()) } else { None }).collect::<Vec<_>>();
+        pc.set_hidden_rooms(&rooms(true, 5));
+        for (a, b) in [(1, 2), (1, 3), (2, 3)] {
+            n.link(a, b);
+        }
+        assert_eq!(heard(&n, 3), [rooms(true, 5)], "one that comes");
+        phone.set_hidden_rooms(&rooms(false, 7));
+        phone.set_hidden_rooms(&rooms(false, 7));
+        n.pump();
+        assert_eq!(heard(&n, 1), [rooms(false, 7)], "a change, once");
+        assert!(heard(&n, 2).is_empty(), "nobody else's matter");
+        pc.on_frame(2, &frame(&Frame::Hidden { rooms: rooms(true, 9) }));
+        bob.set_hidden_rooms(&rooms(true, 9));
+        n.pump();
+        assert_eq!(heard(&n, 1).len(), 1, "nor anybody else's to say");
     }
 
     fn two_devices(me: Identity) {

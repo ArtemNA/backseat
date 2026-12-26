@@ -2,6 +2,19 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## Unreleased
+
+**Invisible here.** A room's menu has *Invisible here*: you stay connected, chat and notifications go on, and the others do not see you in the room, nor your game or that you are away, and a message you got does not count for its *Delivered*. Your own name has a mark while it is so. It holds after a restart and on your other devices.
+
+- In voice, streaming or watching a stream you are shown in that room, and hidden again ten seconds after it ends.
+- What you write is seen as always, with your name. You do not come into the list by it.
+- **Someone on 0.6.0-beta.5 or older** does not see you either, but the chat between the two of you waits while you are hidden, and catches up once you are shown. The chat says whose waits.
+- It hides you from people's lists, not from everyone: the room's server knows that you are there, and so do the members' apps, which only do not show you.
+- A server of your own needs an update. On an older one everybody sees you, and the menu says so.
+- The phone and the browser do the same: the room's menu, on a phone its list of people.
+
+**One way out of a room.** *Leave room* is gone from a room's menu: it did the same as *Go offline here*, and its hint, that chat and notifications stay, was wrong. *Go offline here* now says that neither comes until you open the room. A direct connection still ends with its own button.
+
 ## 0.6.0-beta.5
 
 **An invite link carries a secret of the room.** *Copy invite* now gives a link with a secret in it that is not sent to the server, and the QR code on the invite's page has it too. Whoever joins by such a link is let in at once, as before. Someone new who comes without it, by the bare code or an older link, is shown as such, and chat, files, voice and stream between the two of you wait for your *Trust*. People you already know in a room stay known, and rooms, links and friends on 0.5.4 go on working.

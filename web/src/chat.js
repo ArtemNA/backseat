@@ -162,6 +162,12 @@ export class RoomChat extends EventTarget {
   /** Since when this device is in voice or watching (ms), or null: for the person's others. */
   setBusy(since) { this.#chat.setBusy(since ?? undefined); }
 
+  /** The members (ids) who are not shown: `delivered` does not count them. */
+  setHidden(ids) { this.#chat.setHidden(ids); }
+
+  /** Where the person is hidden, [{room, on, at}]: for their others. */
+  setHiddenRooms(rooms) { this.#chat.setHiddenRooms(JSON.stringify(rooms)); }
+
   /** The person's other devices look whether they lack something of chat `conv`. */
   tellDevices(conv) { this.#chat.tellDevices(conv); }
 

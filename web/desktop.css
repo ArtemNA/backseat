@@ -199,6 +199,10 @@
 #app.pc .item { width: 100%; min-height: 34px; padding: 0 8px; display: flex; align-items: center; gap: 10px; border-radius: 6px; }
 #app.pc .item:is(:hover, :focus-visible) { outline: none; background: var(--hover); }
 .pc .item .icon { color: var(--muted); }
+.pc .item .two { padding: 5px 0; text-align: left; }
+.pc .item .two > * { white-space: normal; }
+.pc .item .two .sub { font-size: 12px; color: var(--muted); }
+#app.pc .item:is(:hover, :focus-visible) .sub { color: inherit; }
 #app.pc .danger, .pc .danger .icon { color: var(--danger); }
 #app.pc .danger:is(:hover, :focus-visible) { background: #3b2326; }
 .pc .pop hr { height: 1px; margin: 6px 8px; border: 0; background: var(--line); }

@@ -501,6 +501,21 @@ impl Chat {
         self.engine.set_busy(since.map(|t| t as i64), true);
     }
 
+    /// The members the page does not show: nothing the engine says tells of them.
+    #[wasm_bindgen(js_name = setHidden)]
+    pub fn set_hidden(&self, members: Vec<f64>) {
+        self.engine.set_hidden(members.into_iter().map(|id| id as u64).collect());
+        self.tell();
+    }
+
+    /// Where the person is hidden, for their other devices: [{room, on, at}] as JSON.
+    #[wasm_bindgen(js_name = setHiddenRooms)]
+    pub fn set_hidden_rooms(&self, rooms: &str) -> Result<(), JsValue> {
+        self.engine.set_hidden_rooms(&serde_json::from_str::<Vec<chat::HiddenRoom>>(rooms).map_err(error)?);
+        self.tell();
+        Ok(())
+    }
+
     /// Our other devices look whether they lack something of chat `conv`.
     #[wasm_bindgen(js_name = tellDevices)]
     pub fn tell_devices(&self, conv: &str) {
@@ -533,6 +548,7 @@ fn shown(e: Event) -> Option<Value> {
         Event::KeyChanged { key, name } => json!({ "type": "key-changed", "key": key, "name": name }),
         Event::InBetween { peer, key, name } => json!({ "type": "in-between", "peer": peer, "key": key, "name": name }),
         Event::Busy { peer, since, now } => json!({ "type": "busy", "peer": peer, "since": since, "now": now }),
+        Event::Hidden { rooms } => json!({ "type": "hidden", "rooms": rooms }),
         // (Held until now as `uninvited`: the same as one trusted from the start.)
         Event::Invited { peer, key, name } => json!({ "type": "peer", "peer": peer, "key": key, "name": name, "trusted": true, "uninvited": false }),
         Event::TooOld { peer } => json!({ "type": "too-old", "peer": peer }),

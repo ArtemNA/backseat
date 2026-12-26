@@ -804,6 +804,8 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .child(div().truncate().text_color(rgb(if me { color::bright() } else { color::text() })).child(if me { format!("{} ({})", p.name, t("room.you")) } else { p.name.clone() }))
+                        // Us, not shown to the others here.
+                        .when(p.hidden, |d| d.child(div().id("me-hidden").flex().items_center().gap_1().text_xs().text_color(rgb(color::muted())).child(Icon::default().path("icons/eye-off.svg").xsmall()).child(div().truncate().child(t("room.me_hidden")))))
                         .when(p.away && !me, |d| d.child(div().id(SharedString::from(format!("away-{id}"))).truncate().text_xs().text_color(rgb(color::muted())).child(t(if p.direct { "room.in_direct" } else { "room.away" }))))
                         .when(p.connecting && !p.away, |d| d.child(div().id(SharedString::from(format!("connecting-{id}"))).truncate().text_xs().text_color(rgb(color::muted())).child(t("room.connecting"))))
                         // The game they play (they share it here), as Discord's "Playing".

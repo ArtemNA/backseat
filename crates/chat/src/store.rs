@@ -57,6 +57,17 @@ pub trait ChatStore: Send {
         let _ = (conv, day, author, by);
         Ok(None)
     }
+    /// `by`, hidden in the room, comes to have message `id`: not to be counted for now
+    /// (`Engine::set_hidden`). Before `ack`: one counted already stays so.
+    fn quiet(&mut self, id: &str, by: &str) -> Result<(), String>;
+    /// `quiet` for what `ack_day` is about to mark.
+    fn quiet_day(&mut self, conv: &str, day: i64, author: &str, by: &str) -> Result<(), String>;
+    /// How many of `acks` are not to be counted.
+    fn quiet_acks(&self, id: &str) -> Result<usize, String>;
+    /// Whose there are, in any chat.
+    fn quiet_keys(&self) -> Result<Vec<String>, String>;
+    /// Those of `by` in the chats `convs` count from now on: the messages it is about.
+    fn unquiet(&mut self, by: &str, convs: &[String]) -> Result<Vec<String>, String>;
     /// Everyone who wrote a kept message, with the name on their last one: (key, name).
     fn authors(&self) -> Result<Vec<(String, String)>, String> {
         Ok(vec![])
@@ -451,6 +462,7 @@ impl SqliteStore {
              CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, conv TEXT NOT NULL, ts INTEGER NOT NULL, day INTEGER NOT NULL, json TEXT NOT NULL);
              CREATE INDEX IF NOT EXISTS messages_conv ON messages (conv, day, ts);
              CREATE TABLE IF NOT EXISTS acks (id TEXT NOT NULL, by_key TEXT NOT NULL, PRIMARY KEY (id, by_key));
+             CREATE TABLE IF NOT EXISTS quiet (id TEXT NOT NULL, by_key TEXT NOT NULL, PRIMARY KEY (id, by_key));
              CREATE TABLE IF NOT EXISTS files (file_id TEXT PRIMARY KEY, msg_id TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS file_clash (file_id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS pq_keys (key TEXT PRIMARY KEY, pq BLOB NOT NULL, since INTEGER NOT NULL);
@@ -664,7 +676,9 @@ impl ChatStore for SqliteStore {
 
     fn prune(&mut self, before_ts: i64) -> Result<usize, String> {
         let tx = self.db.transaction().map_err(e)?;
-        tx.execute("DELETE FROM acks WHERE id IN (SELECT id FROM messages WHERE ts < ?1)", params![before_ts]).map_err(e)?;
+        for table in ["acks", "quiet"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE id IN (SELECT id FROM messages WHERE ts < ?1)"), params![before_ts]).map_err(e)?;
+        }
         tx.execute("DELETE FROM local_files WHERE file_id IN (SELECT file_id FROM files WHERE msg_id IN (SELECT id FROM messages WHERE ts < ?1))", params![before_ts]).map_err(e)?;
         tx.execute("DELETE FROM files WHERE msg_id IN (SELECT id FROM messages WHERE ts < ?1)", params![before_ts]).map_err(e)?;
         tx.execute("DELETE FROM local_files WHERE file_id IN (SELECT file_id FROM files WHERE msg_id IN (SELECT id FROM cancelled WHERE ts < ?1))", params![before_ts]).map_err(e)?;
@@ -690,6 +704,35 @@ impl ChatStore for SqliteStore {
         let mut st = self.db.prepare_cached("INSERT OR IGNORE INTO acks (id, by_key) SELECT id, ?4 FROM messages WHERE conv = ?1 AND day = ?2 AND json_extract(json, '$.author') = ?3 ORDER BY ts RETURNING id").map_err(e)?;
         let rows = st.query_map(params![conv, day, author, by], |r| r.get(0)).map_err(e)?;
         Ok(rows.collect::<Result<Vec<String>, _>>().map_err(e)?.pop())
+    }
+
+    fn quiet(&mut self, id: &str, by: &str) -> Result<(), String> {
+        self.db.execute("INSERT OR IGNORE INTO quiet (id, by_key) SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM acks WHERE id = ?1 AND by_key = ?2)", params![id, by]).map(|_| ()).map_err(e)
+    }
+
+    fn quiet_day(&mut self, conv: &str, day: i64, author: &str, by: &str) -> Result<(), String> {
+        let sql = "INSERT OR IGNORE INTO quiet (id, by_key) SELECT id, ?4 FROM messages m WHERE conv = ?1 AND day = ?2 AND json_extract(json, '$.author') = ?3 AND NOT EXISTS (SELECT 1 FROM acks a WHERE a.id = m.id AND a.by_key = ?4)";
+        self.db.execute(sql, params![conv, day, author, by]).map(|_| ()).map_err(e)
+    }
+
+    fn quiet_acks(&self, id: &str) -> Result<usize, String> {
+        self.db.query_row("SELECT COUNT(*) FROM quiet JOIN acks USING (id, by_key) WHERE id = ?1", params![id], |r| r.get::<_, i64>(0)).map(|n| n as usize).map_err(e)
+    }
+
+    fn quiet_keys(&self) -> Result<Vec<String>, String> {
+        let mut st = self.db.prepare_cached("SELECT DISTINCT by_key FROM quiet").map_err(e)?;
+        let rows = st.query_map([], |r| r.get(0)).map_err(e)?;
+        rows.collect::<Result<_, _>>().map_err(e)
+    }
+
+    fn unquiet(&mut self, by: &str, convs: &[String]) -> Result<Vec<String>, String> {
+        let mut out = vec![];
+        for conv in convs {
+            let mut st = self.db.prepare_cached("DELETE FROM quiet WHERE by_key = ?1 AND id IN (SELECT id FROM messages WHERE conv = ?2) RETURNING id").map_err(e)?;
+            let rows = st.query_map(params![by, conv], |r| r.get(0)).map_err(e)?;
+            out.extend(rows.collect::<Result<Vec<String>, _>>().map_err(e)?);
+        }
+        Ok(out)
     }
 
     fn authors(&self) -> Result<Vec<(String, String)>, String> {

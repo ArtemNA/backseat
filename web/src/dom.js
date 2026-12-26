@@ -24,6 +24,7 @@ const PATHS = {
   next: '<path d="M9 6l6 6-6 6"/>',
   search: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l5 5"/>',
   headoff: '<path d="M4 14v-2a8 8 0 0116 0v2"/><rect x="3" y="14" width="4" height="6" rx="1.5"/><rect x="17" y="14" width="4" height="6" rx="1.5"/><path d="M3 3l18 18"/>',
+  unseen: '<path d="M10.7 5.1a10.7 10.7 0 0 1 11.2 6.9 10.7 10.7 0 0 1-1.4 2.5M14.1 14.2a3 3 0 0 1-4.3-4.3M17.5 17.5A10.7 10.7 0 0 1 2.1 12a10.7 10.7 0 0 1 4.4-5.1M3 3l18 18"/>',
   voloff: '<path d="M4 10v4h4l5 4V6L8 10zM17 10l4 4M21 10l-4 4"/>',
   server: '<rect x="3" y="3" width="18" height="7.500" rx="2"/><rect x="3" y="13.500" width="18" height="7.500" rx="2"/><path d="M7 6.750h.01M7 17.250h.01"/>',
   copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 00-2-2H6a2 2 0 00-2 2v8a2 2 0 002 2h2"/>',

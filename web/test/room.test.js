@@ -33,7 +33,7 @@ test('joins, says it is alive each second, and follows who is here', t => {
   const { room, events, socket } = setup(t);
   assert.equal(room.signal(2, 'm/v', '2'), false, 'nothing goes before the connection is up');
   socket().open();
-  assert.deepEqual(socket().sent, [{ type: 'join', room: 'R', name: 'phone' }]);
+  assert.deepEqual(socket().sent, [{ type: 'join', room: 'R', name: 'phone', hidden: false }]);
   t.mock.timers.tick(2000);
   assert.deepEqual(socket().sent.slice(1), [{ type: 'alive' }, { type: 'alive' }]);
   socket().say({ type: 'welcome', id: 5, room: 'R', peers: [peer(2), peer(5)], token: 'x' });
@@ -70,13 +70,13 @@ test('a room only the apps use: our rooms of now are named each time', t => {
   const room = new Room('ws://server/ws', { room: 'devices-X', name: 'device', pass: () => ours });
   const socket = () => FakeSocket.made.at(-1);
   socket().open();
-  assert.deepEqual(socket().sent[0], { type: 'join', room: 'devices-X', name: 'device', pass: ['A'] });
+  assert.deepEqual(socket().sent[0], { type: 'join', room: 'devices-X', name: 'device', hidden: false, pass: ['A'] });
   socket().say({ type: 'welcome', id: 5, room: 'devices-X', peers: [], token: 't' });
   ours = ['B'];
   socket().close();
   t.mock.timers.tick(500);
   socket().open();
-  assert.deepEqual(socket().sent[0], { type: 'join', room: 'devices-X', name: 'device', resume: { id: 5, token: 't' }, pass: ['B'] });
+  assert.deepEqual(socket().sent[0], { type: 'join', room: 'devices-X', name: 'device', hidden: false, resume: { id: 5, token: 't' }, pass: ['B'] });
   room.leave();
 });
 
@@ -125,7 +125,7 @@ test('left with the page and come back to: in as someone new, once', t => {
   t.mock.timers.tick(500);
   assert.equal(FakeSocket.made.length, 2);
   socket().open();
-  assert.deepEqual(socket().sent, [{ type: 'join', room: 'R', name: 'phone' }], 'not to the place it gave up');
+  assert.deepEqual(socket().sent, [{ type: 'join', room: 'R', name: 'phone', hidden: false }], 'not to the place it gave up');
   socket().say({ type: 'welcome', id: 9, room: 'R', peers: [peer(2)], token: 'new' });
   assert.deepEqual(events.slice(-2).map(e => e[0]), ['left', 'welcome']);
   t.mock.timers.tick(60_000);
@@ -167,5 +167,46 @@ test('who asks for our stream, and who no more', t => {
   socket().say({ type: 'subscribe_request', viewer: 8 });
   socket().say({ type: 'unsubscribe_request', viewer: 7 });
   assert.deepEqual(asked, [['subscribe', { viewer: 7, quality: '720p30 2000' }], ['subscribe', { viewer: 8, quality: null }], ['unsubscribe', { viewer: 7 }]]);
+  room.leave();
+});
+
+test('hidden, it is gone for an older app and there for the others', t => {
+  const { room, events, socket } = setup(t), knows = id => ({ ...peer(id), meets_hidden: true });
+  socket().open();
+  socket().say({ type: 'welcome', id: 5, room: 'R', peers: [peer(2), knows(3)], token: 'x', can_hide: true });
+  room.setHidden(true);
+  assert.deepEqual(socket().sent.at(-1), { type: 'set_hidden', hidden: true });
+  assert.deepEqual(events.at(-1), ['left', 2]);
+  assert.deepEqual([...room.peers.keys()], [2, 3], 'still in the list for us');
+  assert.deepEqual([room.signal(2, 'm/v'), room.signal(3, 'm/v')], [false, true]);
+  const before = events.length;
+  socket().say({ type: 'peer_joined', peer: peer(7) });
+  assert.equal(events.length, before, 'nothing to greet');
+  socket().say({ type: 'peer_joined', peer: knows(8) });
+  assert.deepEqual(events.at(-1)[1].id, 8);
+  // Taken back after a break: still hidden, and nobody is greeted who may not know of us.
+  socket().close();
+  t.mock.timers.tick(500);
+  socket().open();
+  assert.equal(socket().sent[0].hidden, true);
+  socket().say({ type: 'welcome', id: 5, room: 'R', peers: [peer(2), knows(3)], token: 'x', can_hide: true });
+  assert.deepEqual(events.at(-1)[1].peers.map(p => p.id), [3]);
+  room.setHidden(false);
+  assert.deepEqual(events.filter(e => e[0] === 'peer').at(-1)[1].id, 2, 'as if they had just come');
+  room.leave();
+});
+
+test('on a server that cannot hide, one is seen, and hides once it can', t => {
+  const { room, socket } = setup(t);
+  socket().open();
+  socket().say({ type: 'welcome', id: 5, room: 'R', peers: [peer(2)], token: 'x' });
+  room.setHidden(true);
+  assert.deepEqual([room.hidden, room.canHide, room.signal(2, 'm/v')], [false, false, true]);
+  assert.ok(!socket().sent.some(m => m.type === 'set_hidden'));
+  socket().close();
+  t.mock.timers.tick(500);
+  socket().open();
+  socket().say({ type: 'welcome', id: 5, room: 'R', peers: [peer(2)], token: 'x', can_hide: true });
+  assert.equal(room.hidden, true);
   room.leave();
 });

@@ -405,6 +405,23 @@ pub(crate) fn set_busy(since: Option<i64>, now: bool) {
     engines().iter().for_each(|e| e.set_busy(since, now));
 }
 
+/// The members of `room` it does not show (`hidden`).
+pub(crate) fn set_hidden(room: &str, ids: std::collections::HashSet<u64>) {
+    if let Some((e, _)) = engine(room) {
+        e.set_hidden(ids);
+    }
+}
+
+/// Where we are hidden, for our other devices.
+pub(crate) fn set_hidden_rooms(rooms: &[chat::HiddenRoom]) {
+    engines().iter().for_each(|e| e.set_hidden_rooms(rooms));
+}
+
+/// Whether the person with `key` is in `room` without being shown there.
+pub fn is_hidden(room: &str, key: &str) -> bool {
+    engine(room).is_some_and(|(e, _)| e.is_hidden(key))
+}
+
 /// The members of `room` with our key that we have a link with now: our other devices.
 pub(crate) fn our_devices(room: &str) -> Vec<u64> {
     engine(room).map(|(e, _)| e.devices()).unwrap_or_default()
@@ -746,6 +763,9 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
         crate::devices::heard(room, peer, since.is_some());
         return crate::devices::on_busy(since, now);
     }
+    if let Event::Hidden { rooms } = e {
+        return crate::hidden::heard(rooms);
+    }
     if let Event::Message { msg, .. } = &e {
         *NEW_IN.lock().unwrap().entry(msg.conv.clone()).or_default() |= msg.author == my;
     }
@@ -859,7 +879,7 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
             eprintln!("chat: the security key of a member changed ({})", crate::api::loggable(&name));
             st.key_changed.insert(key);
         }
-        Event::Delivered { .. } | Event::PeerGone { .. } | Event::File { .. } | Event::Busy { .. } | Event::Read | Event::Cancelled { .. } => {}
+        Event::Delivered { .. } | Event::PeerGone { .. } | Event::File { .. } | Event::Busy { .. } | Event::Hidden { .. } | Event::Read | Event::Cancelled { .. } => {}
     }
     drop(st);
     if count_again {
@@ -1052,7 +1072,7 @@ fn msg_view(e: &Engine, m: chat::Message) -> MsgView {
 pub fn chat_convs(room: &str) -> Vec<ChatConv> {
     let Some((e, alive)) = engine(room) else { return vec![] };
     let me = e.my_key().to_string();
-    let peers = if alive { e.peers() } else { vec![] };
+    let peers = if alive { shown(&e) } else { vec![] };
     let history = e.history_convs();
     name_from_history(&e, &history, &me);
     let st = state().lock().unwrap();
@@ -1072,9 +1092,19 @@ pub fn chat_convs(room: &str) -> Vec<ChatConv> {
     out
 }
 
-/// The members online in a room's chat (proven and let in): (session id, key, name).
+/// The members online in a room's chat (proven and let in): (session id, key, name). Without
+/// those not shown there (`hidden`): they are offline for the user.
 pub fn chat_peers(room: &str) -> Vec<(u64, String, String)> {
+    engine(room).filter(|(_, alive)| *alive).map(|(e, _)| shown(&e)).unwrap_or_default()
+}
+
+/// The same with those not shown: who a message really goes to. Not for the user's eyes.
+pub(crate) fn chat_linked(room: &str) -> Vec<(u64, String, String)> {
     engine(room).filter(|(_, alive)| *alive).map(|(e, _)| e.peers()).unwrap_or_default()
+}
+
+fn shown(e: &Engine) -> Vec<(u64, String, String)> {
+    e.peers().into_iter().filter(|(_, k, _)| !e.is_hidden(k)).collect()
 }
 
 /// The private chat with `key`.
@@ -1231,6 +1261,9 @@ pub struct DmItem {
     pub via: Option<String>,
     /// The room whose chat tells their phone while they are away, if one does.
     pub phone: Option<String>,
+    /// A room they are in without being shown there: a message reaches them, and they are offline
+    /// for the user as anywhere else.
+    pub quietly: Option<String>,
     /// Has messages (else: someone online in a shared room, no chat yet).
     pub history: bool,
 }
@@ -1239,7 +1272,7 @@ impl DmItem {
     /// The room whose chat takes a message to this person, if one does: where they are online,
     /// else the one that tells their phone.
     pub fn carrier(&self) -> Option<String> {
-        self.via.clone().or_else(|| self.phone.clone())
+        self.via.clone().or_else(|| self.quietly.clone()).or_else(|| self.phone.clone())
     }
 }
 
@@ -1275,9 +1308,14 @@ pub fn chat_dms() -> Vec<DmItem> {
     let engines: Vec<(String, Arc<Engine>, bool)> = state().lock().unwrap().rooms.iter().map(|(r, x)| (r.clone(), x.engine.clone(), x.session.upgrade().is_some())).collect();
     // Who is online where: key -> (room, name).
     let mut online: HashMap<String, (String, String)> = HashMap::new();
+    let mut quietly: HashMap<String, String> = HashMap::new();
     for (r, e, alive) in &engines {
         if *alive {
             for (_, k, n) in e.peers() {
+                if e.is_hidden(&k) {
+                    quietly.entry(k).or_insert(r.clone());
+                    continue;
+                }
                 let n = e.person_name(&n, &k);
                 online.entry(k).or_insert((r.clone(), n));
             }
@@ -1296,9 +1334,9 @@ pub fn chat_dms() -> Vec<DmItem> {
         let other = if a == me { b } else { a }.to_string();
         listed.insert(other.clone());
         let on = online.get(&other);
-        out.push(DmItem { unread: st.unread_in(&c), name: st.names.get(&other).cloned().or_else(|| on.map(|o| o.1.clone())).unwrap_or_else(|| other.chars().take(8).collect::<String>()), via: on.map(|o| o.0.clone()), phone: phones.remove(&c), conv: c, key: other, history: true });
+        out.push(DmItem { unread: st.unread_in(&c), name: st.names.get(&other).cloned().or_else(|| on.map(|o| o.1.clone())).unwrap_or_else(|| other.chars().take(8).collect::<String>()), via: on.map(|o| o.0.clone()), phone: phones.remove(&c), quietly: quietly.remove(&other), conv: c, key: other, history: true });
     }
-    let mut extra: Vec<DmItem> = online.iter().filter(|(k, _)| !listed.contains(*k)).map(|(k, (r, n))| DmItem { conv: chat::dm_conv(&me, k), key: k.clone(), name: n.clone(), unread: 0, via: Some(r.clone()), phone: None, history: false }).collect();
+    let mut extra: Vec<DmItem> = online.iter().filter(|(k, _)| !listed.contains(*k)).map(|(k, (r, n))| DmItem { conv: chat::dm_conv(&me, k), key: k.clone(), name: n.clone(), unread: 0, via: Some(r.clone()), phone: None, quietly: None, history: false }).collect();
     extra.sort_by(|a, b| a.name.cmp(&b.name));
     out.extend(extra);
     out
@@ -1423,11 +1461,12 @@ pub fn chat_cancel(room: &str, file_id: &str) {
     }
 }
 
-/// Our upload of a file: each member's (name, bytes sent, size).
+/// Our upload of a file: each member's (name, bytes sent, size), but those not shown (`hidden`).
 pub fn chat_uploads(room: &str, file_id: &str) -> Vec<(String, u64, u64)> {
-    let peers = chat_peers(room);
+    let (peers, linked) = (chat_peers(room), chat_linked(room));
+    let quiet = |p: &u64| linked.iter().any(|x| x.0 == *p) && !peers.iter().any(|x| x.0 == *p);
     let st = state().lock().unwrap();
-    st.uploads.get(file_id).map(|m| m.iter().map(|(p, (s, z))| (peers.iter().find(|x| x.0 == *p).map(|x| x.2.clone()).unwrap_or_else(|| "?".into()), *s, *z)).collect()).unwrap_or_default()
+    st.uploads.get(file_id).map(|m| m.iter().filter(|(p, _)| !quiet(p)).map(|(p, (s, z))| (peers.iter().find(|x| x.0 == *p).map(|x| x.2.clone()).unwrap_or_else(|| "?".into()), *s, *z)).collect()).unwrap_or_default()
 }
 
 /// Shows a file in Explorer (selected), never opens it.

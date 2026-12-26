@@ -709,7 +709,8 @@ impl Shell {
     }
 
     /// A room's menu (the right click on the rail, the room's name over its panel): go there
-    /// or its invite, my name in it; its pictures; leaving it, for now or for good.
+    /// or its invite, my name in it; its pictures; hiding or going offline there,
+    /// taking it off the list.
     pub(crate) fn render_room_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         use core::file_rights::{self, Right, Scope};
         let (r, at) = self.room_menu.clone()?;
@@ -733,7 +734,7 @@ impl Shell {
                 cx.notify();
             }))
         };
-        let (r1, r2, r3, r4, r5) = (r.clone(), r.clone(), r.clone(), r.clone(), r.clone());
+        let (r1, r2, r3, r4, r5, r6) = (r.clone(), r.clone(), r.clone(), r.clone(), r.clone(), r.clone());
         let card = ui::menu("room-menu", 264.)
             .when(!is_current, |d| {
                 d.child(ui::item("rm-open", "icons/log-in.svg", t("rooms.open"), None).on_click(cx.listener(move |this, _, _, cx| {
@@ -759,20 +760,27 @@ impl Shell {
             .child(choice("rm-files-allow", "files.allow", Some(Right::Allow), cx))
             .child(choice("rm-files-deny", "files.deny", Some(Right::Deny), cx))
             .child(ui::hr())
-            .when(is_current, |d| {
-                d.child(ui::item("rm-leave", "icons/log-out.svg", t("room.leave"), Some(t("rooms.leave_hint"))).on_click(cx.listener(|this, _, _, cx| {
-                    this.room_menu = None;
-                    this.leave(cx);
-                })))
-            })
-            // Offline here: no connection at all (not even the chat) until opened.
             .when(!offline, |d| {
-                d.child(ui::item("rm-offline", "icons/power.svg", t("rooms.offline"), Some(t("rooms.offline_hint"))).on_click(cx.listener(move |this, _, _, cx| {
+                // Invisible here: connected as before, and not shown to the others. The hint
+                // says how it is now, not only what was chosen.
+                let (hide, now) = (core::hidden::wanted(&r.room), core::hidden::state(&self.core, &r.room));
+                let hint = match (hide, now) {
+                    (_, Some(h)) if !h.can => "rooms.hidden_old_server",
+                    (true, Some(h)) if !h.now => "rooms.hidden_shown",
+                    _ => "rooms.hidden_hint",
+                };
+                d.child(ui::item("rm-hidden", "icons/eye-off.svg", t("rooms.hidden"), Some(t(hint))).when(hide, |d| d.child(div().flex_none().text_color(rgb(color::green())).child(gpui_kit::component::Icon::default().path("icons/check.svg").small()))).on_click(cx.listener(move |this, _, _, cx| {
+                    this.room_menu = None;
+                    core::hidden::set(&this.core, &r6.room, !hide);
+                    cx.notify();
+                })))
+                // Offline here: no connection at all (not even the chat) until opened.
+                .child(ui::item("rm-offline", "icons/power.svg", t("rooms.offline"), Some(t("rooms.offline_hint"))).on_click(cx.listener(move |this, _, _, cx| {
                     this.room_menu = None;
                     this.go_offline(&r5, cx);
                 })))
+                .child(ui::hr())
             })
-            .when(is_current || !offline, |d| d.child(ui::hr()))
             .child(ui::item_danger("rm-remove", "icons/minus.svg", t("rooms.remove")).on_click(cx.listener(move |this, _, _, cx| {
                 this.room_menu = None;
                 this.forget_room(&r4);

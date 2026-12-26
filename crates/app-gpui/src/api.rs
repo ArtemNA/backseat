@@ -706,6 +706,8 @@ fn status(core: &Arc<Core>) -> Value {
                     "streaming": if p.me { live_now } else { p.streaming },
                     "watching": watched.contains(&p.id),
                     "away": p.away && !p.me,
+                    // Us only: the others are not shown that we are here.
+                    "hidden": p.hidden,
                     "game": p.game,
                     // Away from the computer for this many seconds, null while here.
                     "idle": p.idle,

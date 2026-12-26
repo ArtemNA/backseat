@@ -193,7 +193,7 @@ mod tests {
 
     #[test]
     fn a_private_message_goes_by_the_phone_of_who_is_away() {
-        let dm = |conv: &str, via: Option<&str>, phone: Option<&str>| chats::DmItem { conv: conv.into(), key: "k".into(), name: "n".into(), unread: 0, via: via.map(Into::into), phone: phone.map(Into::into), history: true };
+        let dm = |conv: &str, via: Option<&str>, phone: Option<&str>| chats::DmItem { conv: conv.into(), key: "k".into(), name: "n".into(), unread: 0, via: via.map(Into::into), phone: phone.map(Into::into), quietly: None, history: true };
         let dms = [dm("dm:a:b", None, Some("PHONE")), dm("dm:a:c", Some("HERE"), Some("PHONE")), dm("dm:a:d", None, None)];
         assert_eq!(carrier(&dms, "dm:a:b").as_deref(), Some("PHONE"), "away, their phone is told");
         assert_eq!(carrier(&dms, "dm:a:c").as_deref(), Some("HERE"), "online first");
