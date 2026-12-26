@@ -1867,6 +1867,7 @@ impl Shell {
                     set_setting("idle_status", serde_json::Value::Bool(v));
                     s.tick(cx);
                 }))
+                .child(toggle("set-link-previews", t("set.previews"), Some(t("set.previews_hint")), crate::chat_ui::link_previews(&settings()), cx, |_, v, _| set_setting(crate::chat_ui::PREVIEWS, serde_json::Value::Bool(v))))
                 .into_any_element(),
             SetTab::Profile => self.profile_section(cx).into_any_element(),
             SetTab::Dev => div()
