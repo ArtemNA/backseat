@@ -1504,7 +1504,7 @@ impl Shell {
     /// records to someone, privately, after a warning (they hold personal things).
     fn dev_section(&self, cx: &mut Context<Self>) -> Div {
         let asked = self.dialogs.settings.as_ref().is_some_and(|s| s.send_logs);
-        let online: Vec<core::chats::DmItem> = core::chats::chat_dms().into_iter().filter(|d| d.via.is_some()).collect();
+        let online: Vec<core::chats::DmItem> = self.chat.dms.iter().filter(|d| d.via.is_some()).cloned().collect();
         div()
             .flex()
             .flex_col()
@@ -1514,11 +1514,17 @@ impl Shell {
                 div()
                     .flex()
                     .gap_2()
-                    .child(Button::new("set-logs").cursor_pointer().label(t("set.open_logs")).on_click(cx.listener(|s, _, _, cx| {
-                        if let Err(e) = core::open_logs() {
-                            s.problem(e, None);
-                        }
-                        cx.notify();
+                    .child(Button::new("set-logs").cursor_pointer().label(t("set.open_logs")).on_click(cx.listener(|_, _, _, cx| {
+                        let task = cx.background_executor().spawn(async { core::open_logs() });
+                        cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+                            if let Err(e) = task.await {
+                                let _ = this.update(cx, |s, cx| {
+                                    s.problem(e, None);
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .detach();
                     })))
                     .when(true, |d| {
                         d.child(Button::new("set-send-logs").cursor_pointer().label(t("set.send_logs")).on_click(cx.listener(|s, _, _, cx| {
