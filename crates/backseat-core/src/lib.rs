@@ -656,7 +656,8 @@ fn join_voice_now(app: &Arc<App>, s: Arc<Session>) -> Result<(), String> {
         eprintln!("voice: {} was left before its voice could be joined", s.room);
         return Ok(());
     }
-    let first = s.voice().is_none() && s.voice_members().is_empty();
+    // (Hidden, we do not hear whether someone with an older app is in it: `hidden::waiting`.)
+    let first = s.voice().is_none() && s.voice_members().is_empty() && hidden::waiting(&s).is_empty();
     // Moved here from another device of ours: the same person goes on (it leaves voice once we
     // are in it, `devices`).
     let ours = chats::our_devices(&s.room);

@@ -210,3 +210,13 @@ test('on a server that cannot hide, one is seen, and hides once it can', t => {
   assert.equal(room.hidden, true);
   room.leave();
 });
+
+test('asked to hide before the server answered, it is not taken for hidden', t => {
+  const { room, socket } = setup(t);
+  socket().open();
+  room.setHidden(true);
+  socket().say({ type: 'welcome', id: 5, room: 'R', peers: [peer(2)], token: 'x', can_hide: true });
+  assert.deepEqual(socket().sent.filter(m => 'hidden' in m).map(m => m.hidden), [false, true], 'the server is told');
+  assert.equal(room.hidden, true);
+  room.leave();
+});

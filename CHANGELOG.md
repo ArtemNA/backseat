@@ -4,12 +4,12 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 ## Unreleased
 
-**Invisible here.** A room's menu has *Invisible here*: you stay connected, chat and notifications go on, and the others do not see you in the room, nor your game or that you are away, and a message you got does not count for its *Delivered*. Your own name has a mark while it is so. It holds after a restart and on your other devices.
+**Invisible here.** A room's menu has *Invisible here*: you stay connected, chat and notifications go on, and the others do not see you in the room, nor your game or that you are away, and a message you got does not count for its *Delivered*. Your own name has a mark while it is so. It holds after a restart, and your other devices take it over as soon as they are online together.
 
 - In voice, streaming or watching a stream you are shown in that room, and hidden again ten seconds after it ends.
 - What you write is seen as always, with your name. You do not come into the list by it.
-- **Someone on 0.6.0-beta.5 or older** does not see you either, but the chat between the two of you waits while you are hidden, and catches up once you are shown. The chat says whose waits.
-- It hides you from people's lists, not from everyone: the room's server knows that you are there, and so do the members' apps, which only do not show you.
+- **Someone on 0.6.0-beta.5 or older** does not see you either, but the chat between the two of you waits while you are hidden, and catches up once you are shown, and you do not see whether they are in voice, away or in a game. The chat says whose waits.
+- It hides you from people's lists, not from everyone: the room's server knows that you are there, and so do the members' apps, which only do not show you. Someone can also guess: a message you have can no longer be taken back by its author.
 - A server of your own needs an update. On an older one everybody sees you, and the menu says so.
 - The phone and the browser do the same: the room's menu, on a phone its list of people.
 

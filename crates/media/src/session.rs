@@ -1094,6 +1094,10 @@ impl Session {
         let _one = self.hiding.lock().unwrap_or_else(|e| e.into_inner());
         let hidden = {
             let mut st = self.state.lock().unwrap();
+            if st.active() {
+                // Also when it ends before the next look (`tend_hidden`).
+                st.quiet_since = None;
+            }
             let want = st.hide && !st.active() && self.client.can_hide.load(Ordering::SeqCst);
             if want == self.client.hidden() || want && !hide_now {
                 return;
@@ -1478,6 +1482,8 @@ impl Session {
             }
             ServerMsg::SubscribeRequest { viewer, quality } => self.host_op(HostOp::Subscribe { viewer, quality, wait: None }),
             ServerMsg::UnsubscribeRequest { viewer } => self.host_op(HostOp::Drop { viewer }),
+            // On its way as we hid from them: what we had with them is over (`forget`).
+            ServerMsg::Signal { from, .. } if self.client.hidden() && !self.others().contains(&from) => {}
             ServerMsg::Signal { from, kind, payload } => {
                 if let Some(k) = kind.strip_prefix(TO_STREAMER) {
                     // In order with subscribing and unsubscribing.
@@ -1933,10 +1939,9 @@ mod tests {
     #[test]
     fn a_hidden_one_is_gone_for_older_apps_and_shown_while_doing_something() {
         let peer = |id, meets_hidden| PeerInfo { id, name: format!("P{id}"), streaming: false, hidden: false, meets_hidden };
-        let me = PeerInfo { id: 1, name: "Ann".into(), streaming: false, hidden: false, meets_hidden: true };
-        let (client, out) = ServerClient::local(1, vec![me, peer(2, true), peer(3, false)]);
+        let (client, out) = ServerClient::local(1, vec![peer(2, true), peer(3, false)]);
         client.can_hide.store(true, Ordering::SeqCst);
-        let (_server, rx) = mpsc::channel();
+        let (server, rx) = mpsc::channel();
         let (s, _events) = Session::run(client, rx, "room", "Ann", false).unwrap();
         // What went out until now: whether we are hidden, and who got something.
         let sent = || {
@@ -1967,6 +1972,24 @@ mod tests {
         s.state.lock().unwrap().quiet_since = Instant::now().checked_sub(HIDE_AFTER);
         s.tend_hidden();
         assert_eq!((sent().0, s.hiding().now), (vec![true], true));
+        // Something short, begun and over between two looks: a while is counted from its end.
+        s.state.lock().unwrap().starting.insert(3);
+        s.sync_hidden(false);
+        s.state.lock().unwrap().starting.clear();
+        s.tend_hidden();
+        assert_eq!(sent().0, [false]);
+        s.set_hide(true);
+        // A word of the older app that was on its way.
+        for (from, kind) in [(3, "c/hi"), (2, "c/hi")] {
+            server.send(ServerMsg::Signal { from, kind: kind.into(), payload: String::new() }).unwrap();
+        }
+        let wait = Instant::now();
+        while s.voice_members().is_empty() {
+            assert!(wait.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(s.voice_members(), [2]);
+        sent();
         s.set_hide(false);
         assert_eq!(sent(), (vec![false], vec![3]));
     }

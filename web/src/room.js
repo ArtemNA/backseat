@@ -12,7 +12,7 @@ const GOOD_MS = 30_000;
  * `relay` {rules, login} (crates/protocol, `relay`), `subscribe` {viewer, quality} and `unsubscribe` {viewer} (to our stream), `left` (an id), `signal` {from, kind, payload}, `error` (text), `down` (ms until the next try).
  */
 export class Room extends EventTarget {
-  #url; #join; #pass; #ws; #alive; #retry; #resume = null; #tries = 0; #since = null; #closed = false; #away = false; #hide;
+  #url; #join; #pass; #ws; #alive; #retry; #resume = null; #tries = 0; #since = null; #closed = false; #away = false; #hide; #came = false;
 
   /** This member's id; null before the first `welcome`. */
   id = null;
@@ -102,7 +102,8 @@ export class Room extends EventTarget {
       return;
     }
     ws.onopen = () => {
-      this.send({ ...this.#join, hidden: this.#hide, ...this.#resume && { resume: this.#resume }, ...this.#pass && { pass: this.#pass() } });
+      this.#came = this.#hide;
+      this.send({ ...this.#join, hidden: this.#came, ...this.#resume && { resume: this.#resume }, ...this.#pass && { pass: this.#pass() } });
       this.#alive = setInterval(() => this.send({ type: 'alive' }), ALIVE_MS);
     };
     ws.onmessage = event => this.#take(event.data);
@@ -133,7 +134,7 @@ export class Room extends EventTarget {
       const resumed = m.id === this.id;
       const before = [...this.peers.keys()];
       this.canHide = m.can_hide === true;
-      this.hidden = this.canHide && this.#hide;
+      this.hidden = this.canHide && this.#came;
       this.id = m.id;
       this.#since = Date.now();
       this.#resume = m.token ? { id: m.id, token: m.token } : null;
@@ -141,6 +142,8 @@ export class Room extends EventTarget {
       const gone = before.filter(id => !resumed || !this.peers.has(id) || !this.reaches(id));
       for (const id of gone) this.#emit('left', id);
       this.#emit('welcome', { id: m.id, peers: [...this.peers.values()].filter(p => this.reaches(p.id)), title: m.title ?? null, resumed, relay: m.relay ?? null });
+      // Asked for while the answer was on its way.
+      this.setHidden(this.#hide);
     } else if (m.type === 'peer_joined' || m.type === 'peer_updated') {
       this.peers.set(m.peer.id, m.peer);
       if (this.reaches(m.peer.id)) this.#emit('peer', m.peer);

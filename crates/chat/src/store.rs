@@ -63,7 +63,7 @@ pub trait ChatStore: Send {
     /// `quiet` for what `ack_day` is about to mark.
     fn quiet_day(&mut self, conv: &str, day: i64, author: &str, by: &str) -> Result<(), String>;
     /// How many of `acks` are not to be counted.
-    fn quiet_acks(&self, id: &str) -> Result<usize, String>;
+    fn quiet_acks(&self, id: &str, me: &str) -> Result<usize, String>;
     /// Whose there are, in any chat.
     fn quiet_keys(&self) -> Result<Vec<String>, String>;
     /// Those of `by` in the chats `convs` count from now on: the messages it is about.
@@ -715,8 +715,8 @@ impl ChatStore for SqliteStore {
         self.db.execute(sql, params![conv, day, author, by]).map(|_| ()).map_err(e)
     }
 
-    fn quiet_acks(&self, id: &str) -> Result<usize, String> {
-        self.db.query_row("SELECT COUNT(*) FROM quiet JOIN acks USING (id, by_key) WHERE id = ?1", params![id], |r| r.get::<_, i64>(0)).map(|n| n as usize).map_err(e)
+    fn quiet_acks(&self, id: &str, me: &str) -> Result<usize, String> {
+        self.db.query_row("SELECT COUNT(*) FROM quiet JOIN acks USING (id, by_key) WHERE id = ?1 AND by_key <> ?2", params![id, me], |r| r.get::<_, i64>(0)).map(|n| n as usize).map_err(e)
     }
 
     fn quiet_keys(&self) -> Result<Vec<String>, String> {

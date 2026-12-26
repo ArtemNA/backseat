@@ -84,7 +84,10 @@ class Place {
     });
     this.chat = new RoomChat(engine, { profile, name: saved.name, room: saved.room, links: this.links, title: saved.title ?? saved.room, push, sender: sender(saved.server, this.room), shows: id => this.room.peers.get(id)?.name ?? null, secret: saved.secret });
     this.room.addEventListener('peer', () => this.chat.relist());
-    for (const type of ['welcome', 'peer', 'list', 'left']) this.room.addEventListener(type, () => this.chat.setHidden([...this.room.peers.values()].filter(p => p.hidden).map(p => p.id)));
+    const tell = () => this.chat.setHidden([...this.room.peers.values()].filter(p => p.hidden).map(p => p.id));
+    for (const type of ['welcome', 'peer', 'list', 'left']) this.room.addEventListener(type, tell);
+    // Shown again before their key was proven: what came to them counts from then on.
+    this.chat.addEventListener('peer', tell);
     this.signed = new Signed(this.room, this.chat);
   }
 
@@ -609,7 +612,8 @@ export class Backseat extends EventTarget {
   joinVoice(place, track) {
     if (this.speaking !== place) this.leaveVoice();
     this.#take(track);
-    if (!place.voice.members.size) place.chat.firstInVoice();
+    // (Hidden, we do not hear whether someone with an older app is in it.)
+    if (!place.voice.members.size && !this.members(place).some(m => m.waits)) place.chat.firstInVoice();
     this.speaking = place;
     this.#hide();
     place.voice.setState(this.mic, this.sound);

@@ -125,7 +125,7 @@ export function desktop(root, app, ui) {
     caption(own.live(now.live.length + (now.ours ? 1 : 0))),
     now.ours && h('div', { class: 'live-row' }, face(now.ours.name, app.me, 28), h('span', { class: 'two' }, h('strong', {}, now.ours.name), time(now.ours.time)), h('span', { class: 'red-dot' })),
     ...now.live.map(m => h('div', { class: 'live-row' }, face(m.name, m.key, 28), h('span', { class: 'two' }, h('strong', {}, m.name), time(m.time)), h('span', { class: 'red-dot' }), h('span', { class: 'space' }),
-      m.on ? h('span', { class: 'sub' }, own.watching) : !m.trusted ? m.linking && h('span', { class: 'sub' }, text.linking) : !m.streams ? small('server', text.noStream, () => ui.toast(text.noStream)) : h('button', { type: 'button', class: 'main tiny', onclick: () => ui.watch(place(), m.id) }, text.watch))),
+      m.on ? h('span', { class: 'sub' }, own.watching) : !m.trusted && !m.waits ? m.linking && h('span', { class: 'sub' }, text.linking) : !m.streams ? small('server', text.noStream, () => ui.toast(text.noStream)) : h('button', { type: 'button', class: 'main tiny', onclick: () => ui.watch(place(), m.id) }, text.watch))),
     !now.live.length && !now.ours && h('p', { class: 'none' }, own.nobodyLive),
     caption(own.voice(now.voice.length + (now.mine ? 1 : 0)), now.time),
     now.mine && h('div', { class: 'voice-row', 'data-who': 'me' }, face(now.mine.name, null, 24), h('span', { class: 'space' }, now.mine.name), micOff(now.mine.mic, now.mine.sound), time(now.mine.time)),

@@ -373,6 +373,8 @@ pub struct Engine {
     busy: Mutex<Option<i64>>,
     /// Members who asked not to be shown (`set_hidden`).
     hidden: Mutex<std::collections::HashSet<PeerId>>,
+    /// Chats with people who are here and may not know of us now (`set_waiting`).
+    waiting: Mutex<std::collections::HashSet<String>>,
     /// Where we are hidden ourselves (`set_hidden_rooms`).
     hidden_rooms: Mutex<Vec<HiddenRoom>>,
     /// Tests only: STREAMER_DEBUG_CHAT_NO_SYNC: nothing is caught up on.
@@ -476,6 +478,7 @@ impl Engine {
             push: Default::default(),
             busy: Mutex::default(),
             hidden: Mutex::default(),
+            waiting: Mutex::default(),
             hidden_rooms: Mutex::default(),
             now: Box::new(now),
             no_sync: std::env::var_os("STREAMER_DEBUG_CHAT_NO_SYNC").is_some(),
@@ -801,7 +804,8 @@ impl Engine {
                     if key != self.my_key && self.taken_back(&id).is_some_and(|m| self.allowed(&m.conv, &key)) {
                         self.restore(&id, &[], false, events);
                     }
-                    let hidden = self.is_hidden(&key);
+                    // (Our own other device counts for nobody anyway: `delivered`.)
+                    let hidden = key != self.my_key && self.is_hidden(&key);
                     let count = self.write(|s| {
                         let mine = s.get(std::slice::from_ref(&id)).ok().and_then(|v| v.into_iter().next()).is_some_and(|m| m.author == self.my_key && self.allowed(&m.conv, &key));
                         if mine && hidden {
@@ -814,7 +818,8 @@ impl Engine {
                     }
                 }
                 Write::AckDay(conv, day, key) => {
-                    let hidden = self.is_hidden(&key);
+                    // (Our own other device counts for nobody anyway: `delivered`.)
+                    let hidden = key != self.my_key && self.is_hidden(&key);
                     let kept = self.write(|s| {
                         if hidden {
                             s.quiet_day(&conv, day, &self.my_key, &key)?;
@@ -987,6 +992,17 @@ impl Engine {
         theirs.peek().is_some() && theirs.all(|(id, ..)| hidden.contains(id))
     }
 
+    /// Whether member `id` is not shown (`set_hidden`); also one who is not let in yet.
+    pub fn hides(&self, id: PeerId) -> bool {
+        self.hidden.lock().unwrap().contains(&id)
+    }
+
+    /// The chats with people who have no link with us only because we are hidden from them: what
+    /// is written there is kept, and they fetch it once we are shown.
+    pub fn set_waiting(&self, convs: std::collections::HashSet<String>) {
+        *self.waiting.lock().unwrap() = convs;
+    }
+
     /// Something came to chat `conv` here: our other devices look whether they lack it.
     pub fn tell_devices(&self, conv: &str) {
         let now = (self.now)();
@@ -1134,7 +1150,7 @@ impl Engine {
 
     /// How many others have our message `id`.
     pub fn delivered(&self, id: &str) -> usize {
-        self.read(|s| Ok::<_, String>(s.acks(id)?.saturating_sub(s.acked_by(id, &self.my_key)? as usize).saturating_sub(s.quiet_acks(id)?))).unwrap_or(0)
+        self.read(|s| Ok::<_, String>(s.acks(id)?.saturating_sub(s.acked_by(id, &self.my_key)? as usize).saturating_sub(s.quiet_acks(id, &self.my_key)?))).unwrap_or(0)
     }
 
     /// Whether another device of ours has our message `id`: it gives it to whoever it meets.
@@ -1513,7 +1529,7 @@ impl Engine {
         // after that: one let in meanwhile either is among them or its catch-up (`haves`,
         // read after it was let in) already has it.
         // Nobody here: for the phones of who is away, when they told where to notify them.
-        if !later && nobody(&self.inner.lock().unwrap()) && !self.push_reaches(conv) {
+        if !later && nobody(&self.inner.lock().unwrap()) && !self.push_reaches(conv) && !self.waiting.lock().unwrap().contains(conv) {
             return Err(SendError::NobodyOnline);
         }
         self.write(|s| s.add(&msg)).map_err(SendError::Store)?;
@@ -2283,6 +2299,37 @@ pub(crate) mod tests {
         ann.set_hidden(HashSet::new());
         assert_eq!((count(&before), said.each_ref().map(count), count(&missed)), (2, [2, 1], 2), "the third one had them too");
         assert!(n.events[&1].lock().unwrap().iter().any(|e| *e == Event::Delivered { id: said[0].id.clone(), count: 2 }), "drawn again");
+    }
+
+    #[test]
+    fn our_own_hidden_device_takes_nothing_off_the_count() {
+        let mut n = ann_twice(Identity::generate());
+        for (a, b) in [(1, 2), (1, 3), (2, 3)] {
+            n.link(a, b);
+        }
+        // Both devices of hers are hidden, as she wants it; Bob is not.
+        let pc = n.engines[&1].clone();
+        pc.set_hidden(HashSet::from([3]));
+        let said = pc.send(&room_conv("r"), "hi", None).unwrap();
+        n.pump();
+        assert!(pc.on_our_device(&said.id));
+        assert_eq!(pc.delivered(&said.id), 1);
+    }
+
+    #[test]
+    fn what_is_written_to_who_may_not_know_of_us_waits() {
+        let mut n = Net::new();
+        for (id, name) in [(1, "Ann"), (2, "Bob")] {
+            n.add(id, name, "r", SqliteStore::memory().unwrap(), Identity::generate());
+        }
+        let (ann, bob) = (n.engines[&1].clone(), n.engines[&2].clone());
+        let (room, dm) = (room_conv("r"), dm_conv(ann.my_key(), bob.my_key()));
+        ann.set_waiting(HashSet::from([room.clone()]));
+        ann.send(&room, "later", None).unwrap();
+        assert_eq!(ann.send(&dm, "to him", None), Err(SendError::NobodyOnline), "only where someone waits");
+        n.link(1, 2);
+        n.pump();
+        assert_eq!(n.texts(2, &room), ["later"]);
     }
 
     #[test]

@@ -417,6 +417,18 @@ pub(crate) fn set_hidden_rooms(rooms: &[chat::HiddenRoom]) {
     engines().iter().for_each(|e| e.set_hidden_rooms(rooms));
 }
 
+/// Who waits in which room of ours until we are shown (`hidden::waiting`): what is written to
+/// them, or to the room, is kept for them.
+pub(crate) fn set_waiting(rooms: &[(String, Vec<String>)]) {
+    let mut convs: std::collections::HashSet<String> = rooms.iter().map(|(room, _)| chat::room_conv(room)).collect();
+    if let (false, Some(me)) = (rooms.is_empty(), my_key()) {
+        // By the name they are known under: they proved no key to us now.
+        let st = state().lock().unwrap();
+        convs.extend(st.names.iter().filter(|(_, name)| rooms.iter().any(|(_, w)| w.contains(name))).map(|(key, _)| chat::dm_conv(&me, key)));
+    }
+    engines().iter().for_each(|e| e.set_waiting(convs.clone()));
+}
+
 /// Whether the person with `key` is in `room` without being shown there.
 pub fn is_hidden(room: &str, key: &str) -> bool {
     engine(room).is_some_and(|(e, _)| e.is_hidden(key))
@@ -641,8 +653,10 @@ fn came_invited(held: &mut Vec<Held>, is: impl Fn(&Held) -> bool) -> Option<Held
 
 /// Members whose key is not the one known for their name, or who came without the room's invite.
 /// Their chat, files, voice and stream wait for `trust_held`.
+/// Not those who are not shown (`hidden`): asked about once they are.
 pub fn held_keys() -> Vec<HeldKey> {
-    state().lock().unwrap().held.iter().map(|h| HeldKey { room: h.room.clone(), peer: h.peer, key: h.key.clone(), name: h.name.clone(), shown: h.shown.clone(), uninvited: h.uninvited }).collect()
+    let all: Vec<HeldKey> = state().lock().unwrap().held.iter().map(|h| HeldKey { room: h.room.clone(), peer: h.peer, key: h.key.clone(), name: h.name.clone(), shown: h.shown.clone(), uninvited: h.uninvited }).collect();
+    all.into_iter().filter(|h| !engine(&h.room).is_some_and(|(e, _)| e.hides(h.peer))).collect()
 }
 
 /// A member held (`held_keys`): its room, key, the name it proved itself with and, when the

@@ -78,6 +78,7 @@ fn take_up(app: Arc<App>) {
 
 /// Every room as the user wants it, and the chats as the rooms are. Every second (`devices`).
 pub(crate) fn tend(app: &App) {
+    let mut waits = vec![];
     for s in crate::devices::sessions(app) {
         let want = wanted(&s.room);
         if s.hiding().wanted != want {
@@ -85,7 +86,12 @@ pub(crate) fn tend(app: &App) {
         }
         s.tend_hidden();
         look(&s);
+        let names = waiting(&s);
+        if !names.is_empty() {
+            waits.push((s.room.clone(), names));
+        }
     }
+    chats::set_waiting(&waits);
     chats::set_hidden_rooms(&with(|r| r.clone()));
 }
 
@@ -100,12 +106,15 @@ pub fn state(app: &App, room: &str) -> Option<Hiding> {
 }
 
 /// Who in the room of `s` has an app that knows of no hidden members: the chat with them waits
-/// while we are hidden. Empty when we are not.
+/// while we are hidden, and we hear nothing of their voice or game. Empty when we are not.
 pub(crate) fn waiting(s: &Session) -> Vec<String> {
     if !s.hiding().now {
         return vec![];
     }
-    s.peers().into_iter().filter(|p| p.id != s.id && !p.meets_hidden).map(|p| p.name).collect()
+    let peers = s.peers();
+    // (Under our own name: most likely a device of ours that is not updated yet.)
+    let me = peers.iter().find(|p| p.id == s.id).map(|p| p.name.clone());
+    peers.into_iter().filter(|p| p.id != s.id && !p.meets_hidden && Some(&p.name) != me.as_ref()).map(|p| p.name).collect()
 }
 
 #[cfg(test)]
