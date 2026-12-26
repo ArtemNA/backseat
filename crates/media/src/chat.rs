@@ -1150,6 +1150,7 @@ impl ChatLinks {
     fn build(&self, id: PeerId, trial: Option<Option<Pinned>>) -> Result<(Link, bool), String> {
         let offerer = self.me < id;
         let pipeline = gst::Pipeline::with_name(&format!("link-{id}"));
+        crate::keep_sctp_up();
         let webrtc = gst::ElementFactory::make("webrtcbin").build().map_err(|e| format!("webrtcbin: {e}"))?;
         crate::netsim::dark_all(&webrtc);
         webrtc.set_property_from_str("bundle-policy", "max-bundle");
