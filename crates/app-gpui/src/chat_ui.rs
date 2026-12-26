@@ -274,6 +274,15 @@ struct ChatRead {
     foreign: HashSet<(String, String)>,
 }
 
+/// The setting: whether links in what we send get a preview.
+pub(crate) const PREVIEWS: &str = "chat.previews";
+
+/// Whether links in what we send get a preview (unless turned off). It is made here, by asking the
+/// link's site, before the message goes.
+pub(crate) fn link_previews(settings: &serde_json::Map<String, serde_json::Value>) -> bool {
+    settings.get(PREVIEWS).and_then(|v| v.as_bool()).unwrap_or(true)
+}
+
 /// Reads the chat (off the UI thread). STREAMER_DEBUG_CHAT_READ_SLOW_MS=<ms>: it takes that
 /// much longer (tests).
 fn read_chat(ask: ChatAsk) -> ChatRead {
@@ -492,7 +501,7 @@ impl Shell {
         // Answering: what was new is read (as Discord drops the line).
         self.chat.new_from = None;
         self.chat.error = None;
-        let previews = settings().get("chat.previews").and_then(|v| v.as_bool()).unwrap_or(true);
+        let previews = link_previews(&settings());
         let send_text = text.clone();
         let (room_was, conv_was) = (room.clone(), conv.clone());
         let task = cx.background_executor().spawn(async move { caught("sending", async { chats::chat_send(&room, &conv, &send_text, previews) }).await.and_then(|r| r) });
@@ -2287,6 +2296,12 @@ fn pasted_files_in(item: &ClipboardItem, dir: Option<std::path::PathBuf>) -> Vec
 }
 #[cfg(test)]
 mod paste_tests {
+    #[test]
+    fn links_have_previews_unless_turned_off() {
+        let with = |v: serde_json::Value| super::link_previews(serde_json::json!({ super::PREVIEWS: v }).as_object().unwrap());
+        assert!(super::link_previews(&Default::default()) && with(true.into()) && !with(false.into()));
+    }
+
     use super::pasted_files_in;
     use gpui_kit::{ClipboardEntry, ClipboardItem, ExternalPaths, Image, ImageFormat};
 
