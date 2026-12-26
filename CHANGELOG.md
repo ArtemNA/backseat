@@ -16,6 +16,8 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **The picture of a stream is even again after its sound was turned off.** With the stream's sound kept out of your microphone, the picture kept no reserve against holds on the network until the stream was opened anew, also when the streamer had turned the sound off. And the first 3 seconds after a stream changed its codec no longer count into the delay shown.
 
+**The delay shown in a voice member's menu is nearer to the real one.** It left out the time the sound waits at your speakers for a late piece and counted a device buffer larger than the real one, so it reads about 50 ms more now. The delay itself is the same.
+
 ## 0.6.0-beta.4
 
 **How long in voice, how long live.** Beside everyone in voice you now see for how long they have been there, beside *Voice* for how long there has been someone at all, and under a stream for how long it goes on: in the Windows app, on the phone and in the browser. The time goes on over a lost connection, a restart or update of the app that brings the voice back, and a move from the PC to the phone; it starts again after leaving voice or ending the stream. For someone on an older version it shows only when they began while you were there. The server needs no update. The app's API has the times too.
