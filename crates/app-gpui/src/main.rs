@@ -666,7 +666,7 @@ impl Shell {
             self.asked = None;
             // (Joined by the code before: the link says more.)
             if let Some((room, s)) = secret {
-                cx.background_executor().spawn(async move { core::chats::came_with_secret(&room, &s) }).detach();
+                background::start(cx, "keeping an invite's secret", move || core::chats::came_with_secret(&room, &s)).detach();
             }
             return;
         }
@@ -792,9 +792,9 @@ impl Shell {
         let (r, is_code) = (r.clone(), join::is_code(&r.room));
         // The room's secret is in the store. (An older room's name is no link: it carries none.)
         let room = r.room.clone();
-        let secret = cx.background_executor().spawn(async move { is_code.then(|| core::chats::invite_secret(&room)).flatten() });
+        let secret = background::start(cx, "an invite's secret", move || is_code.then(|| core::chats::invite_secret(&room)).flatten());
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
-            let secret = secret.await;
+            let secret = secret.await.ok().flatten();
             let _ = this.update(cx, |s, cx| {
                 let text = if is_code { tf("invite.text", &[("title", &r.label()), ("link", &join::invite_link(&r, secret.as_deref()))]).to_string() } else { r.room.clone() };
                 cx.write_to_clipboard(ClipboardItem::new_string(text));

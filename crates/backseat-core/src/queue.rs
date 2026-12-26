@@ -24,6 +24,8 @@ pub enum Group {
     Chat(String),
     /// Whose files come by themselves (`file_rights`).
     FileRights,
+    /// Whose security code was compared (`chats::set_verified`).
+    Compared,
     /// A test's own.
     #[cfg(test)]
     Test(&'static str),

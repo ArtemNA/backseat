@@ -657,7 +657,8 @@ pub fn trust_held(room: &str, peer: u64, key: &str) {
 
 /// The chat's store, for what needs no engine (a room not open now).
 fn store() -> Result<chat::SqliteStore, String> {
-    chat::SqliteStore::open(&dir().ok_or("no folder for the chat")?.join("chat.db"))
+    chat::ui_thread::disk("the chat's store");
+    chat::SqliteStore::open(&crate::paths::chat().ok_or("no folder for the chat")?.join("chat.db"))
 }
 
 /// The secret for an invite to `room` (`Engine::invite_secret`), made now if it has none yet.
@@ -712,7 +713,7 @@ pub fn set_verified(key: &str, on: bool) {
     let held: Vec<(String, u64)> = st.held.iter().filter(|h| on && h.key == key).map(|h| (h.room.clone(), h.peer)).collect();
     drop(st);
     let key = key.to_string();
-    let _ = crate::in_order(move || {
+    crate::queue::add(crate::queue::Group::Compared, move || {
         if let Err(e) = store().and_then(|mut s| chat::ChatStore::set_verified(&mut s, &key, on)) {
             eprintln!("chat: cannot keep a compared key: {e}");
         }
