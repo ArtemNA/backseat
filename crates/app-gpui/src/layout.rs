@@ -1372,22 +1372,26 @@ impl Shell {
             && std::env::var_os("STREAMER_DEBUG_OLD_LAYOUT").is_none()
     }
 
-    /// The chat over the main stream (the stream-first layout with its history closed): the
-    /// room's messages that came in the last `OVER_SECS`, three at most, oldest first, and the
-    /// streamer whose video shows them (the highlighted one). Timed by when each showed here, not
-    /// by its author's clock; ones written over two minutes ago (history loaded) never show.
-    /// From the chat as it is: no lock or wait here. STREAMER_DEBUG_NO_CHAT_OVER: none.
-    pub fn overlay_chat(&mut self) -> (Option<u64>, Vec<(String, String)>) {
-        const OVER_SECS: u64 = 10;
-        let now = std::time::Instant::now();
-        let room = chat::room_conv(&self.chat.room);
+    /// The room's new messages show over the main stream (`overlay_chat`).
+    /// STREAMER_DEBUG_NO_CHAT_OVER: never.
+    pub fn chat_over(&self) -> bool {
         // In theater too, the history column kept open or not (theater has none: what is written
         // shows only over the picture). STREAMER_DEBUG_THEATER_NO_CHAT_OVER: not in theater with the
         // history kept open, as before (the spoiled variant).
         let theater = self.layout.theater && !self.narrow() && (!self.layout.history || std::env::var_os("STREAMER_DEBUG_THEATER_NO_CHAT_OVER").is_none());
         // Theater shows them whatever the layout under it (a folded stage too).
-        let theater_on = self.layout.theater && !self.narrow() && self.snap.connected;
-        let shown = ((theater_on && theater) || (self.stream_first() && !self.layout.history)) && self.chat.current() == room && std::env::var_os("STREAMER_DEBUG_NO_CHAT_OVER").is_none();
+        ((theater && self.snap.connected) || (self.stream_first() && !self.layout.history)) && self.chat.current() == chat::room_conv(&self.chat.room) && std::env::var_os("STREAMER_DEBUG_NO_CHAT_OVER").is_none()
+    }
+
+    /// The chat over the main stream (the stream-first layout with its history closed): the
+    /// room's messages that came in the last `OVER_SECS`, three at most, oldest first, and the
+    /// streamer whose video shows them (the highlighted one). Timed by when each showed here, not
+    /// by its author's clock; ones written over two minutes ago (history loaded) never show.
+    /// From the chat as it is: no lock or wait here.
+    pub fn overlay_chat(&mut self) -> (Option<u64>, Vec<(String, String)>) {
+        const OVER_SECS: u64 = 10;
+        let now = std::time::Instant::now();
+        let shown = self.chat_over();
         // Every message of the open conversation, shown over the stream or not (seen in the
         // history column, it is not new when the column closes).
         for m in &self.chat.msgs {

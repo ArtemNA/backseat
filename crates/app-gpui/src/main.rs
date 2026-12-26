@@ -190,8 +190,6 @@ struct Shell {
     pub(crate) main_win: Option<AnyWindowHandle>,
     link_at: Option<std::time::Instant>,
     my_link: core::MyLink,
-    /// The voice members the saved volumes were last given to.
-    volumes_for: Vec<(u64, Option<String>)>,
     /// A newer release found by the update check.
     update: Option<core::update::Release>,
     /// The version being downloaded and installed now (the bar at the top says so).
@@ -247,6 +245,14 @@ pub(crate) fn set_setting(key: &str, value: serde_json::Value) {
     });
 }
 
+/// What to say of a state file that gave nothing.
+fn state_lost_text(lost: &core::StateLost) -> SharedString {
+    match lost {
+        core::StateLost::Aside(name) => tf("notice.state_damaged", &[("file", name)]),
+        core::StateLost::NotSaved => t("notice.state_not_read"),
+    }
+}
+
 /// Shows the game we play to the others in `room` or not (`core::games::shared_in`).
 pub(crate) fn set_game_shared(room: &str, on: bool) {
     let mut m = match settings().remove("game_share") {
@@ -258,6 +264,15 @@ pub(crate) fn set_game_shared(room: &str, on: bool) {
 }
 
 impl Shell {
+    /// The rooms and settings of before are not here: said over the room an invite link opens, and
+    /// with no room, where the join form covers the window, on its first page.
+    fn say_state_lost(&mut self) {
+        let Some(lost) = core::state_lost() else { return };
+        let text = state_lost_text(&lost);
+        self.join.note = Some(text.clone());
+        self.problem(text, None);
+    }
+
     fn new(core: Arc<Core>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = core::state_load();
         let mut rooms: Vec<Room> = state.get("rooms").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(Room::from_json).collect()).unwrap_or_default();
@@ -279,7 +294,7 @@ impl Shell {
         let join = join::Join::new(window, cx);
         let chat = chat_ui::ChatPanel::new(window, cx);
         let search = search_ui::SearchPanel::new(window, cx);
-        let mut shell = Shell { core, watch_menu: None, notice_hold: Default::default(), snap, rooms, current: None, joining: false, asked: None, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, error_again: None, failed: None, copied: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, old_hidden: Default::default(), delay_offer: false, voice_menu: None, link_menu: None, dialog_win: None, dialog_win_busy: false, main_win: Some(window.window_handle()), link_at: None, my_link: Default::default(), game_menu: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), over_seen: Default::default(), search, player_seek: None, player_from: None, player_focus: cx.focus_handle() };
+        let mut shell = Shell { core, watch_menu: None, notice_hold: Default::default(), snap, rooms, current: None, joining: false, asked: None, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, error_again: None, failed: None, copied: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, old_hidden: Default::default(), delay_offer: false, voice_menu: None, link_menu: None, dialog_win: None, dialog_win_busy: false, main_win: Some(window.window_handle()), link_at: None, my_link: Default::default(), game_menu: None, ended: vec![], chat, layout: Default::default(), act: Default::default(), over_seen: Default::default(), search, player_seek: None, player_from: None, player_focus: cx.focus_handle() };
         voice_ui::apply_settings(&shell.core);
         delay_ui::apply();
         // Before any room opens: what the app did when it went down moments ago comes back.
@@ -314,6 +329,8 @@ impl Shell {
                 shell.open_room(r, cx);
             }
         }
+        // After that: a room being opened clears what was said before.
+        shell.say_state_lost();
         cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let alive = this.update_in(cx, |s, window, cx| {

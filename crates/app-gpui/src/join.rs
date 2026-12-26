@@ -67,6 +67,8 @@ pub struct Join {
     /// Our text to send, read only.
     pub outgoing: Entity<TextareaState>,
     pub error: Option<String>,
+    /// Said on the first page while there is no room (`Shell::say_state_lost`).
+    pub note: Option<SharedString>,
     pub busy: bool,
     pub step: Step,
     /// The direct connection is ours to close the form for once it connects.
@@ -309,6 +311,7 @@ impl Join {
             incoming: cx.new(|cx| TextareaState::new(window, cx).rows(4)),
             outgoing: cx.new(|cx| TextareaState::new(window, cx).rows(4)),
             error: None,
+            note: None,
             busy: false,
             step: Step::default(),
             direct_open: false,
@@ -632,13 +635,16 @@ impl Shell {
                 .child(crate::ui::chevron("icons/chevron-right.svg"))
         };
         let hero = |title: SharedString, about: Option<SharedString>| div().flex().flex_col().gap_1p5().child(div().text_size(px(22.)).font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(title)).children(about.map(|a| div().text_color(rgb(color::muted())).child(a)));
-        let error = j.error.clone().map(|e| div().p_2().rounded_md().bg(rgb(0x3b2326)).text_color(rgb(0xffb4b4)).child(e));
+        let red = |e: SharedString| div().p_2().rounded_md().bg(rgb(0x3b2326)).text_color(rgb(0xffb4b4)).child(e);
+        let error = j.error.clone().map(|e| red(e.into()));
+        let note = j.note.clone().filter(|_| self.rooms.is_empty()).map(red);
         let page = if start {
             div()
                 .flex()
                 .flex_col()
                 .gap(px(18.))
                 .child(hero("Backseat".into(), Some(t("join.about"))))
+                .children(note)
                 .child(name)
                 .child(
                     div()
