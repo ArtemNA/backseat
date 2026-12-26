@@ -90,6 +90,9 @@ static COMPAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 pub const OUTPUT_MARGIN_MS: u64 = 30;
 /// How much later the compatible output plays the mix (`sink_for_inner`).
 pub const COMPAT_EXTRA_MS: u64 = 60;
+/// The device buffer that wasapi2sink gets in shared mode whatever it asks for: 1056 frames at
+/// 48 kHz (PRO X 2 and Steam Speakers, 2026-12-09).
+const WASAPI2_BUFFER_US: u64 = 22_000;
 
 pub fn set_compatible_output(on: bool) {
     COMPAT.store(on, Ordering::SeqCst);
@@ -370,6 +373,29 @@ fn sink_for(silent: bool, device: &Option<String>) -> Result<gst::Element, Strin
     Ok(s)
 }
 
+/// How long after its running time `sink` hands a buffer over: the pipeline's latency as it was
+/// given to it (the mixer's room, the sink's 20 ms to process and its own two periods included) and its `ts-offset`
+/// (`OUTPUT_MARGIN_MS`, `COMPAT_EXTRA_MS`).
+fn sink_wait(sink: &gst::Element) -> gst::ClockTime {
+    use gst_app::gst_base::{self, prelude::*};
+    let Some(s) = sink.downcast_ref::<gst_base::BaseSink>() else { return gst::ClockTime::ZERO };
+    let wait = s.latency().nseconds() as i64 + s.ts_offset();
+    gst::ClockTime::from_nseconds(wait.max(0) as u64)
+}
+
+/// The device's own buffer after `sink`, kept full. wasapi2sink takes the size the system gives,
+/// not its `buffer-time`, and tells it only in its log: `WASAPI2_BUFFER_US`. Another sink's is its
+/// `buffer-time`; none for one without a device, as in tests.
+fn device_buffer(sink: &gst::Element) -> gst::ClockTime {
+    if sink.factory().is_some_and(|f| f.name() == "wasapi2sink") {
+        return gst::ClockTime::from_useconds(WASAPI2_BUFFER_US);
+    }
+    if !sink.has_property("buffer-time") {
+        return gst::ClockTime::ZERO;
+    }
+    gst::ClockTime::from_useconds(sink.property::<i64>("buffer-time").max(0) as u64)
+}
+
 fn sink_for_inner(silent: bool, device: &Option<String>) -> Result<gst::Element, String> {
     if silent {
         return Ok(gst::ElementFactory::make("fakesink").name("pout").property("sync", true).build().unwrap());
@@ -593,14 +619,10 @@ impl Playback {
             .unwrap_or(gst::ClockTime::ZERO)
     }
 
-    /// The speakers' own buffer (their sink's buffer-time; 0 for a sink without one, as in
-    /// tests): after `render_latency`, before the sound is heard.
-    pub fn device_buffer(&self) -> gst::ClockTime {
-        self.pipeline
-            .by_name("pout")
-            .filter(|s| s.has_property("buffer-time"))
-            .map(|s| gst::ClockTime::from_useconds(s.property::<i64>("buffer-time").max(0) as u64))
-            .unwrap_or(gst::ClockTime::ZERO)
+    /// How long after its running time a buffer is heard, for the delay shown in the member's
+    /// menu: what the speakers' sink waits, and then the device's own buffer.
+    pub fn heard_after(&self) -> gst::ClockTime {
+        self.pipeline.by_name("pout").map(|s| sink_wait(&s) + device_buffer(&s)).unwrap_or(gst::ClockTime::ZERO)
     }
 
     /// The mixer before the echo probe and the speakers.
@@ -872,6 +894,29 @@ mod level_tests {
 
     /// The minute's line: nothing when no input was heard; the mark only when the output is
     /// 10 dB quieter than its loudest input; the counts start over after each line.
+    /// The delay shown counts what the sink really waits: its latency and its margin.
+    #[test]
+    fn the_shown_delay_counts_the_margin() {
+        gst::init().unwrap();
+        let p = gst::parse::launch("audiotestsrc is-live=true num-buffers=50 ! audiomixer latency=20000000 ! fakesink name=pout sync=true ts-offset=30000000").unwrap();
+        let p = p.downcast::<gst::Pipeline>().unwrap();
+        p.set_state(gst::State::Playing).unwrap();
+        let _ = p.state(gst::ClockTime::from_seconds(5));
+        let sink = p.by_name("pout").unwrap();
+        let upstream = {
+            let mut q = gst::query::Latency::new();
+            assert!(sink.static_pad("sink").unwrap().peer_query(&mut q));
+            q.result().1
+        };
+        let wait = sink_wait(&sink);
+        p.set_state(gst::State::Null).unwrap();
+        assert!(upstream >= gst::ClockTime::from_mseconds(20), "the mixer's room: {upstream}");
+        // A fakesink adds its processing deadline (20 ms) as a real one does.
+        let more = wait.saturating_sub(upstream).mseconds();
+        assert!((30..=50).contains(&more), "the margin after {upstream}: {more} ms");
+        assert_eq!(device_buffer(&sink), gst::ClockTime::ZERO, "no device");
+    }
+
     #[test]
     fn the_level_line_marks_a_mixer_that_drops_sound() {
         let mut l = Levels::default();

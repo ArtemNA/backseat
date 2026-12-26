@@ -10,6 +10,14 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **Link previews can be turned off.** *Settings → General → Previews of the links I send.* A preview is made on your PC, which asks the link's site for its title and picture as you send. On, as before, unless you turn it off.
 
+**A new try for a direct way between two routers starts with fresh addresses.** When a direct connection broke seconds after it was made, the next try could go to the friend's old address and lose 15 seconds.
+
+**The picture of a stream is even again after its sound was turned off.** With the stream's sound kept out of your microphone, the picture kept no reserve against holds on the network until the stream was opened anew, also when the streamer had turned the sound off. And the first 3 seconds after a stream changed its codec no longer count into the delay shown.
+
+**The delay shown in a voice member's menu is nearer to the real one.** It left out the time the sound waits at your speakers for a late piece and counted a device buffer larger than the real one, so it reads about 50 ms more now. The delay itself is the same.
+
+**Catching up on a long chat takes less traffic.** When many missed messages were still on their way, they could be asked for again and come twice. Each now comes once.
+
 **Downloads in the chat no longer get stuck.**
 
 - A download that was running or waiting for its owner goes on by itself after you join the room again, from where it stopped. It went back to *Download*.
