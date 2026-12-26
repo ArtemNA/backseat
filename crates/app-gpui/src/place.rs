@@ -71,7 +71,21 @@ impl Place {
     }
 
     /// Where to open on the monitors there are now; None without any.
+    ///
+    /// Windows maximizes a window on the monitor its normal place is on. That of a window
+    /// dragged to the top of another monitor stays on the one it came from, so it is moved over.
     fn fit(&self, monitors: &[Monitor]) -> Option<Rect> {
+        let (r, on) = self.normal(monitors)?;
+        let area = |m: &Monitor| {
+            let (w, h) = r.overlap(&m.whole);
+            w.max(0) as i64 * h.max(0) as i64
+        };
+        let elsewhere = area(on) == 0 || monitors.iter().any(|m| area(m) > area(on));
+        Some(if self.maximized && elsewhere { Rect::centered(r.w, r.h, &on.work) } else { r })
+    }
+
+    /// Its place when not maximized, and the monitor it opens on.
+    fn normal<'a>(&self, monitors: &'a [Monitor]) -> Option<(Rect, &'a Monitor)> {
         // Windows may number the monitors anew: the one in the same spot first.
         let same_spot = |m: &&Monitor| m.whole == self.on && m.dpi == self.dpi;
         if let Some(m) = monitors.iter().find(|m| same_spot(m) && m.name == self.monitor).or_else(|| monitors.iter().find(same_spot)) {
@@ -81,16 +95,16 @@ impl Place {
                 let (w, h) = title.overlap(&m.work);
                 w >= GRIP && h >= title.h / 2
             });
-            return Some(if reachable { self.rect } else { self.rect.inside(&m.work) });
+            return Some((if reachable { self.rect } else { self.rect.inside(&m.work) }, m));
         }
         let scaled = |v: i32, m: &Monitor| (v as i64 * m.dpi as i64 / self.dpi as i64) as i32;
         // The same one, at another resolution, scale or spot.
         if let Some(m) = monitors.iter().find(|m| m.name == self.monitor) {
             let r = Rect { x: m.whole.x + scaled(self.rect.x - self.on.x, m), y: m.whole.y + scaled(self.rect.y - self.on.y, m), w: scaled(self.rect.w, m), h: scaled(self.rect.h, m) };
-            return Some(r.inside(&m.work));
+            return Some((r.inside(&m.work), m));
         }
         let m = primary(monitors)?;
-        Some(Rect::centered(scaled(self.rect.w, m), scaled(self.rect.h, m), &m.work))
+        Some((Rect::centered(scaled(self.rect.w, m), scaled(self.rect.h, m), &m.work), m))
     }
 }
 
@@ -105,29 +119,43 @@ struct Keeper {
     kept: Place,
     seen: Place,
     settle: u8,
+    /// The user moved it by hand and that is not saved yet.
+    by_hand: bool,
 }
 
 impl Keeper {
     fn new(monitors: Vec<Monitor>, at: Place) -> Keeper {
-        Keeper { monitors, kept: at.clone(), seen: at, settle: 0 }
+        Keeper { monitors, kept: at.clone(), seen: at, settle: 0, by_hand: false }
     }
 
     /// Once a second, and with `last` as the window goes: the place to save, if any.
-    fn look(&mut self, monitors: Vec<Monitor>, now: Place, last: bool) -> Option<Place> {
+    /// `by_hand`: the user dragged it since the last look. That counts also while the monitors
+    /// change: right after a start of the PC they do, and the window is dragged at once.
+    fn look(&mut self, monitors: Vec<Monitor>, now: Place, by_hand: bool, last: bool) -> Option<Place> {
+        self.by_hand |= by_hand;
         if !same_monitors(&self.monitors, &monitors) {
+            eprintln!("window: monitors changed, {} before, {} now", self.monitors.len(), monitors.len());
             self.monitors = monitors;
             self.settle = SETTLE;
         }
+        // Not while it is being dragged.
+        let still = self.seen == now || last;
+        self.seen = now.clone();
         if self.settle > 0 {
             self.settle -= 1;
-            self.kept = now.clone();
-            self.seen = now;
+            if !self.by_hand {
+                if self.kept != now {
+                    eprintln!("window: moved by Windows to {:?}, not saved", now.rect);
+                }
+                self.kept = now;
+                return None;
+            }
+        }
+        if !still {
             return None;
         }
-        // Not while it is being dragged.
-        let still = self.seen == now;
-        self.seen = now.clone();
-        if (!still && !last) || self.kept == now {
+        self.by_hand = false;
+        if self.kept == now {
             return None;
         }
         self.kept = now.clone();
@@ -183,11 +211,11 @@ pub fn keep(h: isize, last: bool) {
     let mut keeper = KEEPER.lock().unwrap();
     let Some(k) = keeper.as_mut() else { return };
     let Some(now) = read(h) else { return };
-    if let Some(p) = k.look(monitors(), now, last) {
+    if let Some(p) = k.look(monitors(), now, window::dragged(), last) {
         core::state_update(|s| {
             s.insert("window".into(), p.to_json());
         });
-        eprintln!("window: place saved {:?}", p.rect);
+        eprintln!("window: place saved {:?}{} on {}", p.rect, if p.maximized { " maximized" } else { "" }, p.monitor);
     }
 }
 
@@ -252,6 +280,22 @@ mod tests {
         assert_eq!(p.fit(&[m[0].clone(), mon(5, 2560, 0, 1920, 1080, 96)]), Some(p.rect));
     }
 
+    /// Dragged from the first monitor to the top of another: its normal place is still on the first.
+    #[::core::prelude::v1::test]
+    fn maximized_opens_on_the_monitor_it_was_maximized_on() {
+        let m = three();
+        let rect = Rect { x: 1072, y: 300, w: 1296, h: 839 };
+        let p = |on: &Monitor, rect| Place { rect, maximized: true, monitor: on.name.clone(), on: on.whole, dpi: on.dpi };
+        assert_eq!(p(&m[1], rect).fit(&m), Some(Rect { x: 2872, y: 96, w: 1296, h: 839 }));
+        assert_eq!(p(&m[2], rect).fit(&m), Some(Rect { x: -2568, y: 624, w: 1296, h: 839 }));
+        // On the same one, also partly on the next: as it was.
+        assert_eq!(p(&m[0], rect).fit(&m), Some(rect));
+        let over = Rect { x: 1700, ..rect };
+        assert_eq!(p(&m[0], over).fit(&m), Some(over));
+        // Not maximized: where it was.
+        assert_eq!(Place { maximized: false, ..p(&m[1], rect) }.fit(&m), Some(rect));
+    }
+
     #[::core::prelude::v1::test]
     fn a_title_bar_out_of_reach_comes_back() {
         let m = [mon(1, 0, 0, 1920, 1080, 96)];
@@ -265,28 +309,49 @@ mod tests {
         let m = three();
         let (a, b, c) = (at(&m[2], -3000, 200, 1500, 900), at(&m[0], 100, 100, 1000, 600), at(&m[0], 300, 100, 1000, 600));
         let mut k = Keeper::new(m.clone(), a.clone());
-        assert_eq!(k.look(m.clone(), a.clone(), false), None);
+        assert_eq!(k.look(m.clone(), a.clone(), false, false), None);
         // Dragged: saved once it stands still, and once.
-        assert_eq!(k.look(m.clone(), b.clone(), false), None);
-        assert_eq!(k.look(m.clone(), b.clone(), false), Some(b.clone()));
-        assert_eq!(k.look(m.clone(), b.clone(), false), None);
+        assert_eq!(k.look(m.clone(), b.clone(), false, false), None);
+        assert_eq!(k.look(m.clone(), b.clone(), false, false), Some(b.clone()));
+        assert_eq!(k.look(m.clone(), b.clone(), false, false), None);
         // Closed right after a move, and right after only maximizing.
-        assert_eq!(k.look(m.clone(), c.clone(), true), Some(c.clone()));
+        assert_eq!(k.look(m.clone(), c.clone(), false, true), Some(c.clone()));
         let max = Place { maximized: true, ..c };
-        assert_eq!(k.look(m.clone(), max.clone(), true), Some(max));
+        assert_eq!(k.look(m.clone(), max.clone(), false, true), Some(max));
 
         // The third monitor off: Windows moves the window, a little later; that is not saved.
         let mut k = Keeper::new(m.clone(), a.clone());
         let two = m[..2].to_vec();
-        assert_eq!(k.look(two.clone(), a.clone(), false), None);
+        assert_eq!(k.look(two.clone(), a.clone(), false, false), None);
         for _ in 0..6 {
-            assert_eq!(k.look(two.clone(), b.clone(), false), None);
+            assert_eq!(k.look(two.clone(), b.clone(), false, false), None);
         }
-        assert_eq!(k.look(two.clone(), b.clone(), true), None);
+        assert_eq!(k.look(two.clone(), b.clone(), false, true), None);
         // The user moves it there: saved.
         let d = at(&m[0], 500, 100, 1000, 600);
-        assert_eq!(k.look(two.clone(), d.clone(), false), None);
-        assert_eq!(k.look(two, d.clone(), false), Some(d));
+        assert_eq!(k.look(two.clone(), d.clone(), false, false), None);
+        assert_eq!(k.look(two, d.clone(), false, false), Some(d));
+    }
+
+    /// The PC starts, the monitors come up one by one, the window is dragged at once.
+    #[::core::prelude::v1::test]
+    fn dragged_while_the_monitors_change_is_saved() {
+        let m = three();
+        let (a, b, c) = (at(&m[0], 1072, 300, 1296, 839), at(&m[1], 2700, 50, 1000, 700), at(&m[1], 2900, 50, 1000, 700));
+        let mut k = Keeper::new(m[..1].to_vec(), a.clone());
+        assert_eq!(k.look(m[..2].to_vec(), a.clone(), false, false), None);
+        assert_eq!(k.look(m[..2].to_vec(), b.clone(), true, false), None);
+        // The third one comes up before it was seen standing still.
+        assert_eq!(k.look(m.clone(), b.clone(), false, false), Some(b.clone()));
+        assert_eq!(k.look(m.clone(), b.clone(), false, false), None);
+        // Then Windows moves it: not saved.
+        assert_eq!(k.look(m.clone(), c.clone(), false, false), None);
+        assert_eq!(k.look(m.clone(), c, false, false), None);
+        // A click on the title bar moves nothing, and stands for no later move.
+        let mut k = Keeper::new(m.clone(), a.clone());
+        assert_eq!(k.look(m.clone(), a.clone(), true, false), None);
+        assert_eq!(k.look(m[..2].to_vec(), b.clone(), false, false), None);
+        assert_eq!(k.look(m[..2].to_vec(), b, false, false), None);
     }
 
     #[::core::prelude::v1::test]

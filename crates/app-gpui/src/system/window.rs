@@ -1,6 +1,7 @@
 //! The app's windows: the main one, and what is asked of any of them.
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::Mutex;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -75,6 +76,43 @@ pub fn flash(h: isize) {
 /// Physical pixels to a logical one on its monitor.
 pub fn scale(h: isize) -> f32 {
     unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd(h)) }.max(96) as f32 / 96.
+}
+
+static DRAGGED: AtomicBool = AtomicBool::new(false);
+
+/// The user moved or sized the watched window by hand since the last call.
+pub fn dragged() -> bool {
+    DRAGGED.swap(false, Ordering::SeqCst)
+}
+
+/// Notes for `dragged` what the user does with the window: dragging it by its title or edge,
+/// also to the edge of a screen, and its maximize button. Windows' own moves send neither message.
+/// Not a click on the title, which moves nothing, nor bringing it back from the taskbar: with its
+/// monitor gone meanwhile, where it comes back is Windows' choice.
+pub fn watch_drags(h: isize) {
+    use windows::Win32::Foundation::{LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    static FROM: Mutex<RECT> = Mutex::new(RECT { left: 0, top: 0, right: 0, bottom: 0 });
+    fn at(h: HWND) -> RECT {
+        let mut r = RECT::default();
+        let _ = unsafe { GetWindowRect(h, &mut r) };
+        r
+    }
+    unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+        // The low four bits of a system command are Windows' own.
+        let button = msg == WM_SYSCOMMAND && matches!(wp.0 as u32 & 0xfff0, SC_MAXIMIZE | SC_RESTORE) && !unsafe { IsIconic(h) }.as_bool();
+        if msg == WM_ENTERSIZEMOVE {
+            *FROM.lock().unwrap() = at(h);
+        }
+        let moved = msg == WM_EXITSIZEMOVE && *FROM.lock().unwrap() != at(h);
+        if button || moved {
+            DRAGGED.store(true, Ordering::SeqCst);
+        }
+        unsafe { DefSubclassProc(h, msg, wp, lp) }
+    }
+    unsafe {
+        let _ = SetWindowSubclass(hwnd(h), Some(proc), 0x5157, 0);
+    }
 }
 
 /// GPUI (gpui_platform_windows 0.3.0, `handle_size_msg`) does not resize its drawing surface on the
