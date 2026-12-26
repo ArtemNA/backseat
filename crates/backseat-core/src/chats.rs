@@ -1168,7 +1168,9 @@ pub fn looked_at(room: &str, ids: &[String]) {
 pub fn trust_author(room: &str, id: &str) {
     let Some((name, key)) = engine(room).and_then(|(e, _)| e.trust_author(id)) else { return };
     eprintln!("chat: the user trusted the author of a message ({})", crate::api::loggable(&name));
-    held_keys().iter().filter(|h| h.room == room && h.key == key).for_each(|h| trust_held(room, h.peer, &key));
+    // (Also while they are not shown: `held_keys` leaves those out.)
+    let held: Vec<u64> = state().lock().unwrap().held.iter().filter(|h| h.room == room && h.key == key).map(|h| h.peer).collect();
+    held.into_iter().for_each(|peer| trust_held(room, peer, &key));
     bump();
 }
 
@@ -1811,8 +1813,9 @@ mod auto_tests {
 
 #[cfg(test)]
 mod kept_name_tests {
-    use super::{name_from_history, state};
+    use super::{held_keys, name_from_history, state, trust_author, Held, RoomChat};
     use chat::{dm_conv, ChatStore, Engine, Identity, SqliteStore};
+    use std::sync::Weak;
 
     /// After a restart nobody's name is known; a private chat's other person gets theirs from
     /// their last kept message (the newest of theirs), not their key.
@@ -1830,5 +1833,30 @@ mod kept_name_tests {
         state().lock().unwrap().names.remove(&them.public());
         name_from_history(&e, &[conv], &key);
         assert_eq!(state().lock().unwrap().names.get(&them.public()).map(String::as_str), Some("Olena K"), "the newest name of theirs");
+    }
+
+    /// Trusted by their message while they are here without being shown: let in, not asked about
+    /// once they are shown.
+    #[test]
+    fn one_not_shown_is_let_in_by_their_message() {
+        let (me, them) = (Identity::generate(), Identity::generate());
+        let (room, conv, key) = ("trusted-unseen", chat::room_conv("trusted-unseen"), them.public());
+        let m = them.write(&conv, "Eve", chat::now_ms(), "hi", None, vec![]);
+        let mut store = SqliteStore::memory().unwrap();
+        store.add_folded(&m).unwrap();
+        let e = std::sync::Arc::new(Engine::new(me, "Me", conv.clone(), Box::new(store), |_, _| {}, |_| {}));
+        {
+            let mut st = state().lock().unwrap();
+            st.rooms.insert(room.into(), RoomChat { session: Weak::new(), engine: e.clone() });
+            st.held.push(Held { room: room.into(), peer: 7, key: key.clone(), name: "Eve".into(), shown: None, unlisted: false, trusted: false, uninvited: true, on: None, links: Weak::new(), session: Weak::new() });
+        }
+        let ids = std::collections::HashSet::from([7]);
+        e.set_hidden(ids.clone(), &ids);
+        assert!(!held_keys().iter().any(|h| h.room == room), "not asked about while not shown");
+        trust_author(room, &m.id);
+        e.set_hidden(Default::default(), &ids);
+        let asked = held_keys().iter().any(|h| h.room == room);
+        state().lock().unwrap().rooms.remove(room);
+        assert!(!asked && !e.history(&conv, None, 9).is_empty());
     }
 }
