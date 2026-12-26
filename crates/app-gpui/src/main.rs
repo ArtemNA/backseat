@@ -803,7 +803,7 @@ impl Shell {
                 if core::testing() {
                     eprintln!("test: invite copied {}", if is_code { join::fmt_code(&r.room) } else { r.room.clone() });
                 }
-                // (No secret: the store did not take it, and whoever comes by this link waits.)
+                // (No secret: the store did not take it.)
                 let said = match (is_code, &secret) {
                     (true, Some(_)) => "room.copied",
                     (true, None) => "room.copied_no_secret",
