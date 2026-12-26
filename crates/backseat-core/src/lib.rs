@@ -24,6 +24,11 @@ pub const NOBODY_TO_STREAM: &str = "nobody here has a direct connection with you
 pub use preview::{is_youtube, link_host};
 pub mod sampler;
 pub mod update;
+#[cfg(not(test))]
+use media::paths;
+#[cfg(test)]
+#[path = "test_paths.rs"]
+mod paths;
 
 use media::config::{Codec, HostConfig, IceConfig, Quality, Source, VideoMode, ViewerConfig};
 use media::session::{Event, Session};
@@ -314,7 +319,7 @@ fn resume_key(server: &str, room: &str, name: &str) -> String {
 }
 
 fn saved_places() -> std::collections::HashMap<String, protocol::Resume> {
-    media::paths::places().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    paths::places().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
 /// Saves (Some) or forgets (None) the place for `key`.
@@ -323,7 +328,7 @@ fn save_place(key: &str, place: Option<protocol::Resume>) {
     // or not at all (a quit while writing left a cut file: every place lost).
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(path) = media::paths::places() else { return };
+    let Some(path) = paths::places() else { return };
     let mut all = saved_places();
     match place {
         Some(r) => all.insert(key.to_string(), r),
@@ -1720,7 +1725,7 @@ pub fn state_update(f: impl FnOnce(&mut serde_json::Map<String, serde_json::Valu
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let mut map = state_load();
     f(&mut map);
-    let Some(path) = media::paths::state() else { return };
+    let Some(path) = paths::state() else { return };
     {
         let mut cache = STATE_CACHE.lock().unwrap();
         // There but not read (`state_read`): what it holds is not ours to write over.
@@ -1766,7 +1771,7 @@ fn state_write(path: &std::path::Path, map: &serde_json::Map<String, serde_json:
 /// file is left as it is, or a copy of it is: `state_read`).
 /// STREAMER_APP_STATE_FILE reads another file (tests of the GPUI UI).
 pub fn state_load() -> serde_json::Map<String, serde_json::Value> {
-    let path = std::env::var_os("STREAMER_APP_STATE_FILE").map(std::path::PathBuf::from).or_else(media::paths::state);
+    let path = std::env::var_os("STREAMER_APP_STATE_FILE").map(std::path::PathBuf::from).or_else(paths::state);
     // Read from the disk once, then kept (saving updates it): the window read and parsed the whole
     // file several times a second (review 2026-12-01).
     // Held over the read: of two threads at once, the later put an older state over a saved one.
@@ -3760,32 +3765,26 @@ mod voice_room_tests {
 
 #[cfg(test)]
 mod state_tests {
+    use chat::test_folder::Folder;
     use std::path::PathBuf;
     use std::sync::{Mutex, MutexGuard};
 
     /// The state file in a folder of its own, removed at the end. One test at a time: the
     /// folder is named by the environment.
-    struct Place(PathBuf, #[allow(dead_code)] MutexGuard<'static, ()>);
+    struct Place(Folder, #[allow(dead_code)] MutexGuard<'static, ()>);
 
     impl Place {
         fn new(name: &str) -> Self {
             static ONE: Mutex<()> = Mutex::new(());
             let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-            let dir = std::env::temp_dir().join(format!("bs-state-{name}-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
+            let dir = Folder::new(&format!("state-{name}"));
             std::env::set_var("STREAMER_APP_TEST_STATE_FILE", "1");
-            std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &dir);
+            std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &*dir);
             Place(dir, one)
         }
 
         fn file(&self) -> PathBuf {
             self.0.join("state.json")
-        }
-    }
-
-    impl Drop for Place {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 

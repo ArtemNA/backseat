@@ -142,5 +142,5 @@ needs it.
 A test never touches the real profile, chat or settings of the person who runs it. It works in a
 temporary folder of its own, which is removed at the end, also when the test fails.
 
-*Today:* tests already use the system's temporary folder, but many clean up by hand, so a
-failed one leaves files behind.
+*Today:* `chat::test_folder::Folder` is such a folder: it goes with the test. The tests of
+`backseat-core` cannot reach the person's own files even by mistake (`test_paths.rs`).

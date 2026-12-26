@@ -192,7 +192,7 @@ pub fn start(app: &Arc<App>) {
     if off() {
         return;
     }
-    if let Some(path) = media::paths::come_back() {
+    if let Some(path) = crate::paths::come_back() {
         let saved = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Saved>(&t).ok());
         let _ = std::fs::remove_file(&path);
         if let Some(s) = saved {
@@ -459,7 +459,7 @@ fn window_pid(req: &GoLive) -> Option<u32> {
 
 /// Saves what we do for a next start, when it changed or the last time is old.
 fn write(st: &mut State, prefs: (bool, bool), force: bool) {
-    let Some(path) = media::paths::come_back() else { return };
+    let Some(path) = crate::paths::come_back() else { return };
     let doing = Doing { place: st.place.clone(), voice: st.voice.is_some(), mic_off: prefs.0, sound_off: prefs.1, watches: st.watches.iter().map(|w| w.what.who.clone()).collect() };
     if !doing.voice && doing.watches.is_empty() {
         if st.written.take().is_some() {
@@ -561,7 +561,7 @@ pub(crate) fn quit(app: &App) {
     let mut st = app.come_back.state.lock().unwrap();
     if app.come_back.updating.load(Ordering::SeqCst) {
         write(&mut st, prefs, true);
-    } else if let Some(path) = media::paths::come_back() {
+    } else if let Some(path) = crate::paths::come_back() {
         let _ = std::fs::remove_file(path);
         st.written = None;
     }
@@ -646,7 +646,8 @@ mod tests {
     /// An update quits as Quit does, but what went on is kept for the new version.
     #[test]
     fn an_update_keeps_it_a_quit_does_not() {
-        let path = std::env::temp_dir().join(format!("backseat-come-back-{}.json", std::process::id()));
+        let dir = chat::test_folder::Folder::new("come-back");
+        let path = dir.join("comeback.json");
         std::env::set_var("STREAMER_APP_TEST_COME_BACK", &path);
         for update in [true, false] {
             let app = App::default();

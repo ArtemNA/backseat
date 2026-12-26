@@ -1554,8 +1554,7 @@ mod tests {
 
     #[test]
     fn animation_frames_counted() {
-        let d = std::env::temp_dir().join(format!("chat-anim-{}", crate::model::random_hex(4)));
-        std::fs::create_dir_all(&d).unwrap();
+        let d = crate::test_folder::Folder::new("anim");
         let mut gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
         for _ in 0..500 {
             gif.extend_from_slice(&[0x21, 0xF9, 4, 0, 0, 0, 0, 0]);
@@ -1634,7 +1633,6 @@ mod tests {
         assert_eq!(animation_frames(&d.join("f.webp")), None, "lossless");
         std::fs::write(d.join("a.png"), b"\x89PNG\r\n\x1a\nrest").unwrap();
         assert_eq!(animation_frames(&d.join("a.png")), None);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     use crate::files_page::Asked;
@@ -1698,13 +1696,11 @@ mod tests {
         assert_eq!(sniff_bytes(b"PK\x03\x04"), Sniff::Other);
         assert_eq!(sniff_bytes(b""), Sniff::Other);
         // A program named as a picture: dangerous and not what its name says.
-        let d = std::env::temp_dir().join(format!("backseat-sniff-{}", crate::model::random_id()));
-        std::fs::create_dir_all(&d).unwrap();
+        let d = crate::test_folder::Folder::new("sniff");
         std::fs::write(d.join("cat.png"), b"MZ\x90\x00\x03\x00\x00\x00").unwrap();
         assert_eq!(assess("cat.png", &d.join("cat.png")), Assessment { dangerous: true, mismatch: true });
         std::fs::write(d.join("real.png"), b"\x89PNG\r\n\x1a\nrest").unwrap();
         assert_eq!(assess("real.png", &d.join("real.png")), Assessment::default());
-        let _ = std::fs::remove_dir_all(d);
     }
 
     use crate::engine::Engine;
@@ -1724,7 +1720,7 @@ mod tests {
         /// Each side's relay limit plus one (0: a direct link; 1: no files and no messages).
         relay: [Arc<AtomicU64>; 2],
         events: [Arc<Mutex<Vec<Event>>>; 2],
-        dir: PathBuf,
+        dir: crate::test_folder::Folder,
         /// File bytes delivered so far.
         moved: AtomicU64,
     }
@@ -1754,7 +1750,7 @@ mod tests {
 
     impl Pair {
         fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!("chat-files-{}", random_hex(4)));
+            let dir = crate::test_folder::Folder::new("files");
             let (text, data): (Q<String>, Q<Vec<u8>>) = (Arc::default(), Arc::default());
             let up = Arc::new(AtomicBool::new(false));
             let events = [Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![]))];
@@ -1819,12 +1815,6 @@ mod tests {
             }).collect();
             std::fs::write(&p, v).unwrap();
             p
-        }
-    }
-
-    impl Drop for Pair {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 
@@ -2179,13 +2169,11 @@ mod tests {
 
     #[test]
     fn unique_names() {
-        let dir = std::env::temp_dir().join(format!("chat-unique-{}", random_hex(4)));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_folder::Folder::new("unique");
         std::fs::write(dir.join("a.txt"), b"1").unwrap();
         std::fs::write(dir.join("a (1).txt"), b"1").unwrap();
         assert_eq!(unique(&dir, "a.txt"), dir.join("a (2).txt"));
         assert_eq!(unique(&dir, "b.txt"), dir.join("b.txt"));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// While a piece is written (slowed to 500 ms, as a slow disk), the download's state is read

@@ -76,7 +76,7 @@ fn store() -> &'static Mutex<File> {
             }
             r
         };
-        let f = match media::paths::file_rights().and_then(|p| match read(&p) {
+        let f = match crate::paths::file_rights().and_then(|p| match read(&p) {
             Ok(b) => Some((p, b)),
             // There but not readable now (locked): never written over this run, its "no"s with
             // it (round 2 of the 0.5 review).
@@ -106,7 +106,7 @@ fn save(f: &File) {
     if NO_SAVE.load(std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    let Some(p) = media::paths::file_rights() else { return };
+    let Some(p) = crate::paths::file_rights() else { return };
     chat::ui_thread::disk("writing the file rights");
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);

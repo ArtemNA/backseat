@@ -153,9 +153,7 @@ mod paste_tests {
     /// one file is shared, not the same shot twice under two names.
     #[test]
     fn file_and_picture_of_one_shot_share_once() {
-        let dir = std::env::temp_dir().join(format!("backseat-paste-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = chat::test_folder::Folder::new("paste");
         let shot = dir.join("{3DBA9178}.png");
         std::fs::write(&shot, b"png").unwrap();
         let item = ClipboardItem {
@@ -165,19 +163,16 @@ mod paste_tests {
             ],
         };
         let got = pasted_files_in(&item, Some(dir.join("pasted")));
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(got, vec![shot]);
     }
 
     /// A picture alone (a screenshot copied as a picture only) is still saved and shared.
     #[test]
     fn picture_alone_is_saved() {
-        let dir = std::env::temp_dir().join(format!("backseat-paste-test-img-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = chat::test_folder::Folder::new("paste-picture");
         let item = ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, b"png".to_vec()));
-        let got = pasted_files_in(&item, Some(dir.clone()));
-        let ok = got.len() == 1 && got[0].starts_with(&dir) && std::fs::read(&got[0]).ok().as_deref() == Some(&b"png"[..]);
-        let _ = std::fs::remove_dir_all(&dir);
+        let got = pasted_files_in(&item, Some(dir.join("pasted")));
+        let ok = got.len() == 1 && got[0].starts_with(dir.join("pasted")) && std::fs::read(&got[0]).ok().as_deref() == Some(&b"png"[..]);
         assert!(ok, "{got:?}");
     }
 }
@@ -190,9 +185,7 @@ mod look_tests {
     /// what was drawn, and has no size.
     #[test]
     fn a_file_is_looked_at_again_only_when_it_changed() {
-        let dir = std::env::temp_dir().join(format!("backseat-look-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = chat::test_folder::Folder::new("look");
         let p = dir.join("a.png");
         let look = |known: &Looks| look_at([p.clone()], known);
         image::RgbaImage::new(3, 2).save(&p).unwrap();
@@ -208,7 +201,6 @@ mod look_tests {
         std::fs::remove_file(&p).unwrap();
         let gone = look(&changed);
         let never = look(&Looks::new());
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(first[&p].picture, Some((3, 2)));
         assert!(first[&p].size > 0);
         assert_eq!(same, marked);
