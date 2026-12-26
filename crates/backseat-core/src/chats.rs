@@ -5,10 +5,12 @@
 //! install's key), or the folder in STREAMER_CHAT_DIR (tests: each app its own); a test run without
 //! it uses its state file's folder (`media::paths::chat`), never the real one.
 
+use crate::queue;
 use chat::{Embed, Engine, Event, Identity};
 use media::session::Session;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// Bumped on every change the UI shows (a message, a delivery, someone proving who they are).
@@ -1217,18 +1219,45 @@ pub fn chat_any_room() -> Option<String> {
     state().lock().unwrap().rooms.keys().next().cloned()
 }
 
-/// Sends `text` to a room's chat `conv`. Blocks a moment when the text has a link and
-/// `previews` is on (its preview is fetched first, up to a few seconds).
-pub fn chat_send(room: &str, conv: &str, text: &str, previews: bool) -> Result<(), String> {
+/// Sends `text` to a room's chat `conv`, after all we sent there before; the answer comes once
+/// it went. With a link in it and `previews` on, the preview is fetched first (up to a few
+/// seconds). The place in the order is taken here, not when the answer is waited for: a message
+/// gets its time only when it goes, so one asked later could go before it.
+pub fn chat_send(room: &str, conv: &str, text: &str, previews: bool) -> Receiver<Result<(), String>> {
     let (room, to, text) = (room.to_string(), conv.to_string(), text.to_string());
-    in_turn(conv, move || chat_send_now(&room, &to, &text, previews))
+    queue::add_brief(queue::Group::Chat(conv.into()), move || chat_send_now(&room, &to, &text, previews && !queue::ending()))
 }
 
-/// Runs `f` after all we sent to chat `conv` before, and waits for its answer, however long:
-/// nothing asked to be sent is dropped. A message gets its time when it goes, after its
-/// links' previews are fetched or its files hashed: one asked later went before it.
-fn in_turn(conv: &str, f: impl FnOnce() -> Result<(), String> + Send + 'static) -> Result<(), String> {
-    crate::queue::add(crate::queue::Group::Chat(conv.into()), f).recv().unwrap_or_else(|_| Err("internal error".into()))
+/// Files that were not shared, with their text, and why.
+#[derive(Debug, PartialEq)]
+pub struct NotShared {
+    /// Empty: none of the files was there.
+    pub error: String,
+    pub text: String,
+    pub files: Vec<std::path::PathBuf>,
+}
+
+/// Shares the files `find` gives in a room's chat `conv`, with `text` (which may be empty), after
+/// all we sent there before; the answer comes once they went. They are looked for and hashed
+/// (a second or so a gigabyte) in their turn, so what is sent next waits for them.
+pub fn chat_share(room: &str, conv: &str, text: &str, find: impl FnOnce() -> Vec<std::path::PathBuf> + Send + 'static) -> Receiver<Result<(), NotShared>> {
+    let (room, to, text) = (room.to_string(), conv.to_string(), text.to_string());
+    queue::add(queue::Group::Chat(conv.into()), move || share_in_parts(text, find(), |text, files| chat_share_now(&room, &to, text, files)))
+}
+
+/// At most ten files a message: more go in more messages, the text with the first (the rest
+/// were dropped without a word, review 2026-12-02). What was not sent comes back.
+fn share_in_parts(text: String, files: Vec<std::path::PathBuf>, mut share: impl FnMut(&str, &[std::path::PathBuf]) -> Result<(), String>) -> Result<(), NotShared> {
+    if files.is_empty() {
+        return Err(NotShared { error: String::new(), text, files });
+    }
+    for (i, part) in files.chunks(chat::MAX_FILES).enumerate() {
+        let shared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| share(if i == 0 { &text } else { "" }, part)));
+        if let Err(error) = shared.unwrap_or_else(|_| Err("internal error".into())) {
+            return Err(NotShared { error, text: if i == 0 { text } else { String::new() }, files: files[i * chat::MAX_FILES..].to_vec() });
+        }
+    }
+    Ok(())
 }
 
 fn chat_send_now(room: &str, conv: &str, text: &str, previews: bool) -> Result<(), String> {
@@ -1246,13 +1275,6 @@ fn preview_of(url: &str) -> Option<chat::Embed> {
         eprintln!("chat: reading a link for its preview broke; sent without it");
         None
     })
-}
-
-/// Shares files in a room's chat `conv` (with `text`, which may be empty). Blocks while they
-/// are hashed (a second or so a gigabyte).
-pub fn chat_share(room: &str, conv: &str, text: &str, paths: &[std::path::PathBuf]) -> Result<(), String> {
-    let (room, to, text, paths) = (room.to_string(), conv.to_string(), text.to_string(), paths.to_vec());
-    in_turn(conv, move || chat_share_now(&room, &to, &text, &paths))
 }
 
 fn chat_share_now(room: &str, conv: &str, text: &str, paths: &[std::path::PathBuf]) -> Result<(), String> {
@@ -1463,25 +1485,51 @@ mod caps_tests {
 }
 #[cfg(test)]
 mod order_tests {
+    use super::{chat_send, chat_share, share_in_parts, NotShared};
     use crate::queue::{add, Group};
+    use std::path::PathBuf;
     use std::time::Duration;
 
-    /// While something slow is being sent to a chat, what is sent there next waits for it; other
-    /// chats do not.
+    const LONG: Duration = Duration::from_secs(20);
+
+    /// While something slow is being sent to a chat, what is sent there next waits for it, in the
+    /// order asked; other chats do not.
     #[test]
     fn a_chat_keeps_the_order_and_holds_up_no_other() {
+        let conv = "room:order-a";
+        let (looking, looked) = std::sync::mpsc::channel();
         let (go, slow) = std::sync::mpsc::channel::<()>();
-        add(Group::Chat("room:order-a".into()), move || slow.recv());
-        let send = |conv: &'static str| std::thread::spawn(move || super::chat_send("no-such-room", conv, "hi", false));
-        let share = std::thread::spawn(|| super::chat_share("no-such-room", "room:order-a", "", &[]));
-        let text = send("room:order-a");
-        let no_room = Err("no chat in this room".to_string());
-        assert_eq!(send("room:order-b").join().unwrap(), no_room);
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(!share.is_finished() && !text.is_finished());
+        let share = chat_share("no-such-room", conv, "see", move || {
+            looking.send(()).unwrap();
+            let _ = slow.recv();
+            vec!["a".into()]
+        });
+        // Nobody waits for an answer yet: the places are taken all the same.
+        let text = chat_send("no-such-room", conv, "after", false);
+        let after = add(Group::Chat(conv.into()), || ());
+        looked.recv_timeout(LONG).expect("looked for in its turn");
+        let no_room = "no chat in this room".to_string();
+        assert_eq!(chat_send("no-such-room", "room:order-b", "hi", false).recv_timeout(LONG), Ok(Err(no_room.clone())));
+        assert!(share.try_recv().is_err() && text.try_recv().is_err());
         drop(go);
-        assert_eq!(share.join().unwrap(), no_room);
-        assert_eq!(text.join().unwrap(), no_room);
+        after.recv_timeout(LONG).unwrap();
+        assert_eq!(share.try_recv(), Ok(Err(NotShared { error: no_room.clone(), text: "see".into(), files: vec!["a".into()] })));
+        assert_eq!(text.try_recv(), Ok(Err(no_room)));
+    }
+
+    #[test]
+    fn many_files_go_in_more_messages_and_the_rest_comes_back() {
+        let files: Vec<PathBuf> = (0..25).map(|i| i.to_string().into()).collect();
+        let mut went = vec![];
+        assert_eq!(share_in_parts("see".into(), files.clone(), |t, f| Ok(went.push((t.to_string(), f.len())))), Ok(()));
+        assert_eq!(went, [("see".to_string(), 10), (String::new(), 10), (String::new(), 5)]);
+        let mut n = 0;
+        let second_fails = |_: &str, _: &[PathBuf]| {
+            n += 1;
+            if n == 2 { panic!("a test's own") } else { Ok(()) }
+        };
+        assert_eq!(share_in_parts("see".into(), files.clone(), second_fails), Err(NotShared { error: "internal error".into(), text: String::new(), files: files[10..].to_vec() }));
+        assert_eq!(share_in_parts("see".into(), vec![], |_, _| Ok(())), Err(NotShared { error: String::new(), text: "see".into(), files: vec![] }));
     }
 }
 

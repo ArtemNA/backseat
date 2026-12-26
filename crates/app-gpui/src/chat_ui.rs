@@ -10,7 +10,7 @@ use crate::disk::{self, Looks};
 use crate::i18n::{t, tf};
 use crate::unsent::Unsent;
 use crate::{color, settings, Shell};
-use backseat_core::chats::{self, ChatConv, MsgView};
+use backseat_core::chats::{self, ChatConv, MsgView, NotShared};
 use chat::markup::{self, Block, Span};
 use chat::FileState;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -93,7 +93,8 @@ pub struct ChatPanel {
     images_gone: Vec<Arc<Image>>,
     /// What was copied last, and when (the button says "Copied" a moment).
     copied: Option<(String, Instant)>,
-    pub sending: bool,
+    /// The chats of the texts not gone yet, one for each.
+    sending: Vec<String>,
     pub error: Option<String>,
     /// Not sent, until its chat is on screen (`give_back_unsent`).
     unsent: crate::unsent::List,
@@ -168,7 +169,7 @@ impl ChatPanel {
             }
         });
         let open = settings().get("chat.open").and_then(|v| v.as_bool()).unwrap_or(true);
-        ChatPanel { open, room: String::new(), conv: None, input, rows: crate::rows::Rows::new(), code_scroll: Default::default(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), images_gone: vec![], copied: None, sending: false, error: None, unsent: Default::default(), stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), foreign: HashSet::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, history_closed: false, reading: false, read_broke: false, asked_seen: 0, need_full: true, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], attaching: Default::default(), lightbox: None, img_cache: None, looks: Default::default(), looked: None, looking: false, parsed: Default::default(), _sub }
+        ChatPanel { open, room: String::new(), conv: None, input, rows: crate::rows::Rows::new(), code_scroll: Default::default(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), images_gone: vec![], copied: None, sending: vec![], error: None, unsent: Default::default(), stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), foreign: HashSet::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, history_closed: false, reading: false, read_broke: false, asked_seen: 0, need_full: true, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], attaching: Default::default(), lightbox: None, img_cache: None, looks: Default::default(), looked: None, looking: false, parsed: Default::default(), _sub }
     }
 
     /// The messages with files are measured again: what is known of a file changes its height.
@@ -588,7 +589,7 @@ impl Shell {
         }
         let text = self.chat.input.read(cx).value().to_string();
         let text = text.trim_end_matches(['\n', '\r']).to_string();
-        if text.trim().is_empty() || self.chat.sending {
+        if text.trim().is_empty() {
             return;
         }
         self.chat.input.update(cx, |i, cx| i.set_value("", window, cx));
@@ -606,16 +607,19 @@ impl Shell {
 
     /// Sends `text`, off the UI thread.
     fn send_text(&mut self, room: String, conv: String, text: String, cx: &mut Context<Self>) {
-        self.chat.sending = true;
+        self.chat.sending.push(conv.clone());
         self.chat.error = None;
         let previews = settings().get("chat.previews").and_then(|v| v.as_bool()).unwrap_or(true);
-        let send_text = text.clone();
-        let (room_was, conv_was) = (room.clone(), conv.clone());
-        let task = background::run(cx, "sending", move || chats::chat_send(&room, &conv, &send_text, previews));
+        // Asked here, not in the task: two tasks could change places.
+        let sent = chats::chat_send(&room, &conv, &text, previews);
+        let (room_was, conv_was) = (room, conv);
+        let task = background::run(cx, "sending", move || sent.recv().unwrap_or_else(|_| Err("internal error".into())));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let r = task.await;
             let _ = this.update(cx, |s, cx| {
-                s.chat.sending = false;
+                if let Some(i) = s.chat.sending.iter().position(|c| *c == conv_was) {
+                    s.chat.sending.swap_remove(i);
+                }
                 if let Err(e) = r {
                     eprintln!("chat: not sent: {e}");
                     let error = if e.contains("NobodyOnline") || e == "offline" { s.nobody_text(&conv_was, &room_was) } else if e.contains("TooBig") { t("chat.too_big").to_string() } else { tf("chat.failed", &[("e", &e)]).to_string() };
@@ -632,7 +636,7 @@ impl Shell {
     /// What was not sent comes back to the chat it was for, once that is on screen: its text
     /// to the box, unless something new was typed there, and its files. Called each draw.
     pub fn give_back_unsent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let free = !self.chat.sending && self.chat.input.read(cx).value().is_empty();
+        let free = self.chat.input.read(cx).value().is_empty();
         let conv = self.chat.current();
         let back = self.chat.unsent.take(&conv, free);
         if back.error.is_some() {
@@ -663,28 +667,17 @@ impl Shell {
         self.chat.preparing += paths.len();
         self.chat.error = None;
         let n = paths.len();
-        let (back_room, back_conv) = (room.clone(), conv.clone());
-        // At most ten files a message: more go in more messages, the text with the first (the
-        // rest were dropped without a word, review 2026-12-02). What was not sent comes back.
-        let task = background::start(cx, "sharing files", move || {
-            // (Gone since they were attached: the rest go; with none left the text comes back.)
-            let paths = disk::files_of(paths);
-            if paths.is_empty() {
-                return Err((String::new(), text, vec![]));
-            }
-            for (i, chunk) in paths.chunks(chat::MAX_FILES).enumerate() {
-                let shared = background::guarded("sharing files", || chats::chat_share(&room, &conv, if i == 0 { &text } else { "" }, chunk));
-                if let Err(e) = shared.and_then(|r| r) {
-                    return Err((e, if i == 0 { text } else { String::new() }, paths[i * chat::MAX_FILES..].to_vec()));
-                }
-            }
-            Ok(())
-        });
+        // Asked here, not in the task (`send_text`). (Gone since they were attached: the rest go;
+        // with none left the text comes back.)
+        let (back_text, back_paths) = (text.clone(), paths.clone());
+        let shared = chats::chat_share(&room, &conv, &text, move || disk::files_of(paths));
+        let (back_room, back_conv) = (room, conv);
+        let task = background::run(cx, "sharing files", move || Ok(shared.recv().unwrap_or_else(|_| Err(NotShared { error: "internal error".into(), text: back_text, files: back_paths }))));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
-            let r = task.await.unwrap_or_else(|e| Err((e, String::new(), vec![])));
+            let r = task.await.unwrap_or_else(|e| Err(NotShared { error: e, text: String::new(), files: vec![] }));
             let _ = this.update(cx, |s, cx| {
                 s.chat.preparing = s.chat.preparing.saturating_sub(n);
-                if let Err((e, back_text, back_paths)) = r {
+                if let Err(NotShared { error: e, text: back_text, files: back_paths }) = r {
                     eprintln!("chat: files not shared: {}", if e.is_empty() { "none is there" } else { &e });
                     let error = if e.is_empty() { String::new() } else if e.contains("NobodyOnline") || e == "offline" { s.nobody_text(&back_conv, &back_room) } else { tf("chat.failed", &[("e", &e)]).to_string() };
                     // Not sent: the text and the files come back, as for a message without
@@ -1273,7 +1266,7 @@ impl Shell {
                             true
                         }
                     })))
-                    .child(crate::icon_button("chat-send", "icons/send.svg", t("chat.send")).mb_1().when(p.sending, |d| d.opacity(0.5)).on_click(cx.listener(|s, _, w, cx| s.send_chat(w, cx)))),
+                    .child(crate::icon_button("chat-send", "icons/send.svg", t("chat.send")).mb_1().when(p.sending.contains(&p.current()), |d| d.opacity(0.5)).on_click(cx.listener(|s, _, w, cx| s.send_chat(w, cx)))),
             )
     }
     fn message(&self, ix: usize, m: &MsgView, head: bool, last_mine: bool, shell: WeakEntity<Shell>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1987,7 +1980,7 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                                 reply.push_str(&format!("\nКачаю `{}` ({} байт), напишу, коли дійде.", f.name, f.size));
                             }
                             let (r2, c2) = (room.clone(), conv.clone());
-                            let _ = std::thread::spawn(move || chats::chat_send(&r2, &c2, reply.trim(), false));
+                            let _ = chats::chat_send(&r2, &c2, reply.trim(), false);
                             // Tell when each file is here and its hash matched.
                             for f in m.files.clone() {
                                 let (r3, c3) = (room.clone(), conv.clone());

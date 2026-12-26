@@ -908,7 +908,7 @@ impl Shell {
             let mut first = true;
             loop {
                 let Ok(core) = this.update(cx, |s, _| s.core.clone()) else { return };
-                let r = ex.spawn(async move { core::check_update(&core) }).await;
+                let r = cx.update(|cx| background::run(cx, "looking for an update", move || core::check_update(&core))).await;
                 let install = first && settings().get("autoUpdate").and_then(|v| v.as_bool()) != Some(false);
                 let newer = r.as_ref().is_ok_and(|r| r.newer);
                 let _ = this.update(cx, |s, cx| {
@@ -928,7 +928,7 @@ impl Shell {
                         return;
                     };
                     if let Some(core) = core {
-                        let quit = ex.spawn(async move { core::install_update(&core) }).await;
+                        let quit = cx.update(|cx| background::run(cx, "the update", move || core::install_update(&core))).await;
                         match quit {
                             Ok(true) => {
                                 let _ = cx.update(|cx| cx.quit());
@@ -952,9 +952,9 @@ impl Shell {
 
     /// Draws again once an action in a queue (`core::queue`) is done.
     pub(crate) fn tick_after(&mut self, done: Receiver<()>, cx: &mut Context<Self>) {
+        let done = background::start(cx, "an action", move || done.recv());
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
-            let ex = cx.background_executor().clone();
-            let _ = ex.spawn(async move { done.recv() }).await;
+            let _ = done.await;
             let _ = this.update(cx, |s, cx| {
                 s.snap.voice = core::voice_view(&s.core);
                 s.tick(cx);

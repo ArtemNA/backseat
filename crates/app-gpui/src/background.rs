@@ -80,7 +80,7 @@ mod tests {
             files += 1;
             let code: String = text.split_whitespace().collect();
             let own = f.ends_with("background.rs");
-            for start in ["background_executor().spawn(", "background_spawn("].map(|s| s.to_string()) {
+            for start in ["background_executor().spawn(", "background_spawn(", "ex.spawn(", "executor.spawn("].map(|s| s.to_string()) {
                 for (at, _) in code.match_indices(&start).filter(|_| !own) {
                     // The one kind allowed: the work itself in `caught`.
                     let end = code[at..].find(".detach()").map_or(code.len(), |e| at + e);

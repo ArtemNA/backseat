@@ -7,7 +7,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -44,9 +44,17 @@ type Job = Box<dyn FnOnce() + Send>;
 
 struct Action {
     id: u64,
-    /// `latest`: what a newer one of the same kind replaces.
-    kind: Option<&'static str>,
+    kind: Kind,
     job: Job,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Plain,
+    /// `latest`: a newer one of the same name replaces it.
+    Latest(&'static str),
+    /// `add_brief`.
+    Brief,
 }
 
 #[derive(Default)]
@@ -60,6 +68,7 @@ static QUEUES: Mutex<Option<Queues>> = Mutex::new(None);
 
 thread_local! {
     static INSIDE: Cell<bool> = const { Cell::new(false) };
+    static ENDING: Cell<bool> = const { Cell::new(false) };
 }
 
 fn queues<R>(f: impl FnOnce(&mut Queues) -> R) -> R {
@@ -69,13 +78,55 @@ fn queues<R>(f: impl FnOnce(&mut Queues) -> R) -> R {
 /// Runs `f` after everything asked of `group` before. The answer comes on the channel, or an
 /// error if `f` panicked.
 pub fn add<R: Send + 'static>(group: Group, f: impl FnOnce() -> R + Send + 'static) -> Receiver<R> {
-    put(group, None, f).1
+    put(group, Kind::Plain, f).1
 }
 
-/// As `add`, for an action that says the state wanted ("on", never "the other one"): one of the
-/// same `kind` still waiting is dropped (its channel gives an error), those of other kinds stay.
+/// As `add`, for an action that as the app ends must not be lost to a long one before it: then
+/// it goes without waiting for those (`run_brief`).
+pub fn add_brief<R: Send + 'static>(group: Group, f: impl FnOnce() -> R + Send + 'static) -> Receiver<R> {
+    put(group, Kind::Brief, f).1
+}
+
+/// The app ends: runs the waiting brief actions of every queue now, each queue's in its order.
+/// Waits for them at most `limit`.
+pub fn run_brief(limit: Duration) {
+    let mut brief = vec![];
+    queues(|q| {
+        for w in q.waiting.values_mut() {
+            let (now, stay) = std::mem::take(w).into_iter().partition(|a| a.kind == Kind::Brief);
+            let now: VecDeque<Action> = now;
+            brief.extend(now);
+            *w = stay;
+        }
+    });
+    if brief.is_empty() {
+        return;
+    }
+    eprintln!("queue: {} waiting go now, the app ends", brief.len());
+    let (tx, done) = channel::<()>();
+    let started = std::thread::Builder::new().name("queue-end".into()).spawn(move || {
+        INSIDE.set(true);
+        ENDING.set(true);
+        brief.into_iter().for_each(perform);
+        drop(tx);
+    });
+    match started {
+        Ok(_) if done.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) => eprintln!("queue: they did not end in {} ms", limit.as_millis()),
+        Ok(_) => {}
+        Err(e) => eprintln!("queue: no thread for them: {e}"),
+    }
+}
+
+/// Inside an action run by `run_brief`: only what cannot be left out.
+pub fn ending() -> bool {
+    ENDING.get()
+}
+
+/// As `add`, for an action that says the state wanted ("on", never "the other one"): when the
+/// last one still waiting is of the same `kind`, it is dropped (its channel gives an error).
+/// One further back stays: what was asked after it counts on it.
 pub fn latest<R: Send + 'static>(group: Group, kind: &'static str, f: impl FnOnce() -> R + Send + 'static) -> Receiver<R> {
-    put(group, Some(kind), f).1
+    put(group, Kind::Latest(kind), f).1
 }
 
 /// As `add`, and waits for the answer. An action that could not begin within `limit` is taken
@@ -85,7 +136,7 @@ pub fn wait<R: Send + 'static>(group: Group, limit: Duration, f: impl FnOnce() -
         eprintln!("queue: {group:?} was to be waited for inside a queue; refused");
         return Err(Refused::Inside);
     }
-    let (id, rx) = put(group.clone(), None, f);
+    let (id, rx) = put(group.clone(), Kind::Plain, f);
     if let Ok(r) = rx.recv_timeout(limit) {
         return Ok(r);
     }
@@ -109,7 +160,7 @@ pub fn settle(group: Group, limit: Duration) -> Result<(), Refused> {
     wait(group, limit, || ())
 }
 
-fn put<R: Send + 'static>(group: Group, kind: Option<&'static str>, f: impl FnOnce() -> R + Send + 'static) -> (u64, Receiver<R>) {
+fn put<R: Send + 'static>(group: Group, kind: Kind, f: impl FnOnce() -> R + Send + 'static) -> (u64, Receiver<R>) {
     let (tx, rx) = channel();
     // STREAMER_DEBUG_IN_ORDER_SLOW_MS=<ms>: each action takes that much longer (tests), but not
     // the settings', which every test's end would wait for.
@@ -131,7 +182,7 @@ fn put<R: Send + 'static>(group: Group, kind: Option<&'static str>, f: impl FnOn
         let id = q.ids;
         let start = !q.waiting.contains_key(&group);
         let w = q.waiting.entry(group.clone()).or_default();
-        let old = kind.and_then(|k| w.iter().position(|a| a.kind == Some(k))).and_then(|i| w.remove(i));
+        let old = matches!(kind, Kind::Latest(_)).then(|| w.pop_back_if(|a| a.kind == kind)).flatten();
         w.push_back(Action { id, kind, job });
         (id, start, old)
     });
@@ -157,12 +208,16 @@ fn run(group: &Group) {
             next
         });
         let Some(a) = next else { break };
-        // One that panics ends only itself: the queue goes on.
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(a.job)).is_err() {
-            eprintln!("queue: an action of {group:?} panicked; going on");
-        }
+        perform(a);
     }
     INSIDE.set(was);
+}
+
+/// Runs one action. One that panics ends only itself: its queue goes on.
+fn perform(a: Action) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(a.job)).is_err() {
+        eprintln!("queue: an action panicked; going on");
+    }
 }
 
 /// How many actions wait in `group`, the running one not counted.
@@ -221,18 +276,39 @@ mod tests {
     }
 
     #[test]
-    fn the_latest_replaces_only_its_own_kind() {
+    fn the_latest_replaces_only_the_one_right_before_it() {
         let log = Log::default();
         let held = hold(Test("latest"));
+        latest(Test("latest"), "settings", note(&log, "settings 1"));
+        // It counts on those settings.
         add(Test("latest"), note(&log, "join"));
-        let old = latest(Test("latest"), "settings", note(&log, "settings 1"));
-        latest(Test("latest"), "test", note(&log, "test on"));
-        latest(Test("latest"), "settings", note(&log, "settings 2"));
+        let old = latest(Test("latest"), "settings", note(&log, "settings 2"));
         latest(Test("latest"), "settings", note(&log, "settings 3"));
+        latest(Test("latest"), "test", note(&log, "test on"));
         assert!(old.recv_timeout(LONG).is_err(), "told that it will not run");
         drop(held);
         settle(Test("latest"), LONG).unwrap();
-        assert_eq!(noted(&log), ["join", "test on", "settings 3"]);
+        assert_eq!(noted(&log), ["settings 1", "join", "settings 3", "test on"]);
+    }
+
+    /// The app ends while something long runs: the brief ones behind it go all the same, in
+    /// their order, and only once.
+    #[test]
+    fn brief_ones_do_not_wait_at_the_end() {
+        let log = Log::default();
+        let held = hold(Test("brief"));
+        let one = add_brief(Test("brief"), || ending());
+        add(Test("brief"), note(&log, "long"));
+        add_brief(Test("brief"), || panic!("a test's own"));
+        add_brief(Test("brief"), note(&log, "two"));
+        add_brief(Test("brief"), note(&log, "three"));
+        run_brief(LONG);
+        assert_eq!(noted(&log), ["two", "three"]);
+        assert_eq!(one.try_recv(), Ok(true));
+        drop(held);
+        settle(Test("brief"), LONG).unwrap();
+        assert_eq!(noted(&log), ["two", "three", "long"]);
+        assert_eq!(add_brief(Test("brief"), || ending()).recv_timeout(LONG), Ok(false));
     }
 
     #[test]
