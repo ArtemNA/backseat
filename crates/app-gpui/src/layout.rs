@@ -584,7 +584,7 @@ impl Shell {
                                     .when_some(p.idle, |d, secs| d.tooltip(crate::tip::tip(crate::idle_text(secs))))
                                     .child(div().flex_1().min_w_0().truncate().text_color(rgb(if v.speaking.contains(&p.id) { color::bright() } else { color::text() })).child(p.name.clone()))
                                     .children(crate::link_badge(format!("voice-link-{id}"), voice_link(v, id)))
-                                    .when(!me && crate::voice_ui::muted_here(&app_core, v.joined, id, &p.name), |d| d.child(div().id(SharedString::from(format!("muted-here-{id}"))).text_color(rgb(color::muted())).child(Icon::default().path("icons/volume-x.svg").small())))
+                                    .when(!me && crate::voice_ui::muted_here(&app_core, &self.snap.room, v.joined, id, &p.name), |d| d.child(div().id(SharedString::from(format!("muted-here-{id}"))).text_color(rgb(color::muted())).child(Icon::default().path("icons/volume-x.svg").small())))
                                     .when(muted, |d| d.child(div().text_color(rgb(color::live())).child(Icon::default().path("icons/mic-off.svg").small())))
                                     .when(deaf, |d| d.child(div().text_color(rgb(color::live())).child(Icon::default().path("icons/headphone-off.svg").small())))
                                     .children(p.voice_secs.map(|s| div().flex_none().text_xs().text_color(rgb(color::muted())).child(crate::how_long(s))))
