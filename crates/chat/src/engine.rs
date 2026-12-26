@@ -52,6 +52,9 @@ const RESYNC_MS: i64 = 5 * 60_000;
 /// More changes than this of the secrets a member shows on one link are not looked at: no app
 /// comes near it, with `MAX_SECRETS` a room.
 const MAX_SHOWN: usize = 4 * crate::secret::MAX_SECRETS;
+/// What was asked of a member is still on its way until none of it came for this long; only then
+/// is it let go of, and asked for again.
+const ASK_AGAIN_MS: i64 = 60_000;
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "k", rename_all = "lowercase")]
@@ -289,12 +292,24 @@ struct Peer {
     their_digest: String,
     /// Ids we asked them for.
     asked: HashSet<String>,
+    /// When any of `asked` was last asked for or came.
+    asked_at: i64,
     /// Live messages from them this second: (second, count).
     rate: (i64, u32),
     /// The post-quantum handshake (`seal`): our one-time keys and hello part, theirs, and the
     /// encapsulation we made to them (its secret, and what we sent).
     #[cfg(pq)]
     pq: PeerPq,
+}
+
+impl Peer {
+    /// What was asked and never came (pruned there) is let go of, so it is asked again if still
+    /// missing. Not while it comes: it would be refused as unasked, and sent a second time.
+    fn let_go(&mut self, now: i64) {
+        if now - self.asked_at >= ASK_AGAIN_MS {
+            self.asked.clear();
+        }
+    }
 }
 
 #[cfg(pq)]
@@ -1087,10 +1102,8 @@ impl Engine {
                 i.last_resync = now;
                 let keys: Vec<(PeerId, String)> = i.peers.iter().filter(|(_, p)| p.admitted).filter_map(|(id, p)| Some((*id, p.key.clone()?))).collect();
                 for (id, key) in keys {
-                    // What was asked and never came (pruned there) is let go of: what is still
-                    // missing is asked again now.
                     if let Some(p) = i.peers.get_mut(&id) {
-                        p.asked.clear();
+                        p.let_go(now);
                     }
                     self.haves(id, &key, now, true, &mut out);
                 }
@@ -1175,6 +1188,7 @@ impl Engine {
                 my_digest,
                 their_digest: String::new(),
                 asked: HashSet::new(),
+                asked_at: 0,
                 rate: (0, 0),
                 #[cfg(pq)]
                 pq: match pq {
@@ -1676,6 +1690,7 @@ impl Engine {
                     // Never here itself: fetched from there.
                     if self.taken_back(&id).is_none() && p.asked.len() < MAX_ASKED {
                         p.asked.insert(id.clone());
+                        p.asked_at = now;
                         out.push((peer, frame(&Frame::Get { ids: vec![id.clone()] })));
                     }
                     writes.push(Write::Restore(id, by, told));
@@ -1693,6 +1708,8 @@ impl Engine {
                     }
                 } else if !p.asked.remove(&m.id) {
                     return;
+                } else {
+                    p.asked_at = now;
                 }
                 if !self.allowed(&m.conv, &key) || m.ts < now - KEEP_DAYS * DAY_MS || m.ts > now + AHEAD_MS {
                     return;
@@ -1772,16 +1789,19 @@ impl Engine {
                 let p = i.peers.get_mut(&peer).expect("ensured");
                 // Bounded: a member could send "ids" frames without end, each adding up to a
                 // thousand made-up ids here (review 2026-12-02).
-                // At the bound nothing more is asked now (the rest at the next resync); never
-                // cleared here, or what was asked and is on its way was refused as unasked.
+                // At the bound nothing more is asked now (the rest at the next resync).
+                p.let_go(now);
                 if p.asked.len() >= MAX_ASKED {
                     return;
                 }
                 // Another device of ours may have had them, and read them. (Only what is new, and
                 // within the bound: a member's made-up ids are not passed on without end.)
-                let new: Vec<String> = missing.iter().filter(|id| !p.asked.contains(*id)).cloned().collect();
-                if !new.is_empty() {
-                    out.extend(ours.into_iter().map(|p| (p, frame(&Frame::Unread { ids: new.clone() }))));
+                // What is on its way is not asked for again (each message of a big catch-up came
+                // twice when a "have" came meanwhile).
+                missing.retain(|id| !p.asked.contains(id));
+                if !missing.is_empty() {
+                    out.extend(ours.into_iter().map(|p| (p, frame(&Frame::Unread { ids: missing.clone() }))));
+                    p.asked_at = now;
                 }
                 for chunk in missing.chunks(GET_PER_FRAME) {
                     p.asked.extend(chunk.iter().cloned());
@@ -2917,6 +2937,44 @@ pub(crate) mod tests {
             assert_eq!(n.texts(3, &room).len(), 5);
             let msgs = n.log.lock().unwrap().iter().filter(|t| t.contains("\"k\":\"msg\"")).count();
             assert_eq!(msgs, 5, "held first: {held}");
+        }
+    }
+
+    /// A catch-up still on its way as everyone's "have" is asked again: what is coming is not
+    /// asked for again (each message of a big one was sent twice), and what never came is.
+    #[test]
+    fn a_resync_does_not_ask_for_what_is_on_its_way() {
+        let room = room_conv("r");
+        let is = |f: &str, k: &str| f.contains(&format!("\"k\":\"{k}\""));
+        for lost in [false, true] {
+            let mut n = Net::new();
+            for (id, name) in [(1, "A"), (2, "B"), (3, "C")] {
+                n.add(id, name, "r", SqliteStore::memory().unwrap(), Identity::generate());
+            }
+            n.link(1, 2);
+            for i in 0..5 {
+                n.engines[&1].send(&room, &format!("m{i}"), None).unwrap();
+            }
+            n.pump();
+            n.clock.fetch_add(RESYNC_MS - 1000, Ordering::SeqCst);
+            // C comes; delivered until the messages wait on A's side of the link.
+            n.links.insert((1, 3));
+            n.engines[&1].link_open(3);
+            n.engines[&3].link_open(1);
+            while !n.queue.lock().unwrap().iter().any(|(_, _, f)| is(f, "msg")) {
+                let (from, to, f) = n.queue.lock().unwrap().pop_front().expect("no message was sent");
+                n.engines[&to].on_frame(from, &f);
+            }
+            if lost {
+                n.queue.lock().unwrap().clear();
+                n.clock.fetch_add(ASK_AGAIN_MS, Ordering::SeqCst);
+            }
+            n.clock.fetch_add(1000, Ordering::SeqCst);
+            n.engines[&3].tick();
+            n.pump();
+            assert_eq!(n.texts(3, &room).len(), 5, "lost: {lost}");
+            let msgs = n.log.lock().unwrap().iter().filter(|f| is(f, "msg") && f.contains("\"live\":false")).count();
+            assert_eq!(msgs, 5, "lost: {lost}");
         }
     }
 
