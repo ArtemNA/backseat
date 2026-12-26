@@ -741,7 +741,7 @@ pub fn test_theater_dm(window: &mut Window, cx: &mut Context<Shell>) {
         }
         let Some(id) = who else { return };
         let _ = this.update_in(cx, |s, window, cx| s.message_person(id, window, cx));
-        // Once that chat is on screen (opening it drops what was attached before): its key read.
+        // Once that chat is on screen (the box then holds that chat's draft): its key read.
         for _ in 0..50 {
             ex.timer(Duration::from_millis(100)).await;
             if this.update(cx, |s, _| s.chat.conv.is_some() && s.chat.shown_key_is_current()).unwrap_or(false) {

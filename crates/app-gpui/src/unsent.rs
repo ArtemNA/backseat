@@ -1,5 +1,5 @@
-//! What could not be sent, kept until the chat it was for is on screen: the message box is one
-//! for every chat, and sending takes a while (a link's preview, files hashed), so another chat
+//! What could not be sent, kept until the chat it was for is on screen: the message box holds
+//! the open chat's text (`drafts`), and sending takes a while (a link's preview, files hashed), so another chat
 //! may be open when it fails. A text for one person must not land in the box of another chat.
 
 use std::path::PathBuf;

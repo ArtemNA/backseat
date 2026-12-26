@@ -96,6 +96,8 @@ pub struct ChatPanel {
     /// The chats of the texts not gone yet, one for each.
     sending: Vec<String>,
     pub error: Option<String>,
+    /// What is written in the other chats (`box_to_chat`).
+    drafts: crate::drafts::Drafts,
     /// Not sent, until its chat is on screen (`give_back_unsent`).
     unsent: crate::unsent::List,
     /// Scroll to the end at the next draw (a new message, a chat opened).
@@ -169,7 +171,7 @@ impl ChatPanel {
             }
         });
         let open = settings().get("chat.open").and_then(|v| v.as_bool()).unwrap_or(true);
-        ChatPanel { open, room: String::new(), conv: None, input, rows: crate::rows::Rows::new(), code_scroll: Default::default(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), images_gone: vec![], copied: None, sending: vec![], error: None, unsent: Default::default(), stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), foreign: HashSet::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, history_closed: false, reading: false, read_broke: false, asked_seen: 0, need_full: true, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], attaching: Default::default(), lightbox: None, img_cache: None, looks: Default::default(), looked: None, looking: false, parsed: Default::default(), _sub }
+        ChatPanel { open, room: String::new(), conv: None, input, rows: crate::rows::Rows::new(), code_scroll: Default::default(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), images_gone: vec![], copied: None, sending: vec![], error: None, drafts: Default::default(), unsent: Default::default(), stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), foreign: HashSet::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, history_closed: false, reading: false, read_broke: false, asked_seen: 0, need_full: true, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], attaching: Default::default(), lightbox: None, img_cache: None, looks: Default::default(), looked: None, looking: false, parsed: Default::default(), _sub }
     }
 
     /// The messages with files are measured again: what is known of a file changes its height.
@@ -371,6 +373,7 @@ impl Shell {
         // A direct connection: its chat is the private one with the other person.
         if self.snap.direct.is_some() && p.conv.is_none() {
             if let Some(dm) = p.peers.first().and_then(|(_, k, _)| chats::chat_dm(k)) {
+                p.drafts.goes_on_as(&chat::room_conv(&p.room), &dm);
                 p.conv = Some(dm);
                 p.stick = true;
                 p.seen = u64::MAX;
@@ -387,7 +390,6 @@ impl Shell {
             p.new_from = None;
             // Said about the chat left.
             p.error = None;
-            p.pending.clear();
             p.need_full = true;
         }
         // Its history opens again: at the first of what came meanwhile, as a chat just opened.
@@ -556,6 +558,7 @@ impl Shell {
         self.chat.stick = true;
         self.chat.seen = u64::MAX;
         self.chat.error = None;
+        self.box_to_chat(window, cx);
         self.chat.input.update(cx, |i, cx| i.focus(window, cx));
         cx.notify();
     }
@@ -567,8 +570,32 @@ impl Shell {
         cx.notify();
     }
 
+    /// The message box holds what was written in the chat on screen: what is in it for another
+    /// chat is put aside until that one is back (`drafts`). Called each draw, after `sync_chat`.
+    pub fn box_to_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let conv = self.chat.current();
+        let p = &mut self.chat;
+        let Some(new) = p.drafts.turn(&conv, || {
+            let i = p.input.read(cx);
+            crate::drafts::Draft { text: i.value().to_string(), cursor: i.cursor(), files: p.pending.clone() }
+        }) else {
+            return;
+        };
+        p.pending = new.files;
+        // (Setting the value also forgets what Ctrl+Z would bring back: the other chat's text.)
+        p.input.update(cx, |i, cx| {
+            i.set_value(new.text, window, cx);
+            i.set_selected_range(new.cursor..new.cursor, cx);
+        });
+    }
+
     /// Sends what is in the box (Enter). A link's preview is fetched first: off the UI thread.
     pub fn send_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The chat changed and is not drawn yet: what is in the box is not for it.
+        if !self.chat.drafts.is_for(&self.chat.current()) {
+            cx.notify();
+            return;
+        }
         // Files waiting: they go with the text, in one message. Some still looked at: so it goes
         // once they are (`attached`).
         let conv = self.chat.current();
@@ -658,6 +685,7 @@ impl Shell {
         if paths.is_empty() {
             return;
         }
+        self.box_to_chat(window, cx);
         let text = self.take_box(window, cx);
         self.share(self.chat.via(), self.chat.current(), text, paths, cx);
     }
