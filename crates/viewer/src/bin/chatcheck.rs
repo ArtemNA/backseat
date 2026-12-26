@@ -286,6 +286,7 @@ fn main() {
                     }
                     chat::Event::Cancelled { id } => println!("chatcancelled {id}"),
                     chat::Event::Read => println!("chatread"),
+                    chat::Event::Folded { .. } => println!("chatfolded"),
                     chat::Event::Busy { peer, since, now } => println!("chatbusy {peer} {since:?} {now}"),
                     chat::Event::Hidden { rooms } => println!("chathidden {}", rooms.iter().filter(|r| r.on).count()),
                     chat::Event::Direct { name, what, .. } => println!("chatdirect {what} from {name}"),

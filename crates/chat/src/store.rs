@@ -256,6 +256,31 @@ pub trait ChatStore: Send {
         let _ = (id, me);
         Ok((vec![], false))
     }
+    /// Keeps `m`, new here, folded: it was passed on by someone else and nothing speaks here for who
+    /// wrote it. Not counted, found or listed (`list`) until `unfold`. False: it was here already.
+    fn add_folded(&mut self, m: &Message) -> Result<bool, String> {
+        self.add(m)
+    }
+    /// Which of these are folded.
+    fn folded(&self, ids: &[String]) -> Result<Vec<String>, String> {
+        let _ = ids;
+        Ok(vec![])
+    }
+    /// What the member with `key` wrote in `conv` is a message like any other from now on: the ones
+    /// that were folded, oldest first, not read unless they were looked at.
+    fn unfold(&mut self, conv: &str, key: &str) -> Result<Vec<Message>, String> {
+        let _ = (conv, key);
+        Ok(vec![])
+    }
+    /// As `list`, the folded ones too, each with whether it is.
+    fn list_all(&self, conv: &str, before: Option<i64>, limit: usize) -> Result<Vec<(Message, bool)>, String> {
+        Ok(self.list(conv, before, limit)?.into_iter().map(|m| (m, false)).collect())
+    }
+    /// When the first name was kept in `scope` (`add_name_key`): since then we meet people there.
+    fn first_met(&self, scope: &str) -> Result<Option<i64>, String> {
+        let _ = scope;
+        Ok(None)
+    }
     /// Whether the member with `key` has message `id`.
     fn acked_by(&self, id: &str, key: &str) -> Result<bool, String> {
         let _ = (id, key);
@@ -474,6 +499,8 @@ impl SqliteStore {
              CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY, conv TEXT NOT NULL, ts INTEGER NOT NULL, read INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS seen_unread ON seen (conv, id) WHERE read = 0;
              CREATE TABLE IF NOT EXISTS cancelled (id TEXT PRIMARY KEY, ts INTEGER NOT NULL, json TEXT);
+             CREATE TABLE IF NOT EXISTS folded (id TEXT PRIMARY KEY, conv TEXT NOT NULL, author TEXT NOT NULL, ts INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS folded_author ON folded (conv, author);
              CREATE TABLE IF NOT EXISTS told (id TEXT PRIMARY KEY, ts INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS room_secrets (n INTEGER PRIMARY KEY, room TEXT NOT NULL, secret TEXT NOT NULL, how INTEGER NOT NULL, UNIQUE (room, secret));
              CREATE TABLE IF NOT EXISTS verified (key TEXT PRIMARY KEY, since INTEGER NOT NULL);";
@@ -525,6 +552,36 @@ impl SqliteStore {
         let mut q = self.db.prepare_cached("SELECT secret FROM room_secrets WHERE room = ?1 AND how >= ?2 ORDER BY how DESC, n").map_err(e)?;
         let rows = q.query_map(params![room, from as i64], |r| r.get(0)).map_err(e)?;
         rows.collect::<Result<_, _>>().map_err(e)
+    }
+
+    fn keep(&mut self, m: &Message, unread: bool, folded: bool) -> Result<bool, String> {
+        let json = serde_json::to_string(m).map_err(|x| x.to_string())?;
+        // One transaction: readers (their own connections) see the message with its files and
+        // search entry or not at all, and it is one write to the disk, not three or more.
+        let tx = self.db.transaction().map_err(e)?;
+        let n = tx.execute("INSERT OR IGNORE INTO messages (id, conv, ts, day, json) SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (SELECT 1 FROM cancelled WHERE id = ?1)", params![m.id, m.conv, m.ts, m.day(), json]).map_err(e)?;
+        if n == 1 {
+            if unread {
+                tx.execute("INSERT OR IGNORE INTO seen (id, conv, ts, read) VALUES (?1, ?2, ?3, 0)", params![m.id, m.conv, m.ts]).map_err(e)?;
+            }
+            if folded {
+                tx.execute("INSERT OR IGNORE INTO folded (id, conv, author, ts) VALUES (?1, ?2, ?3, ?4)", params![m.id, m.conv, m.author, m.ts]).map_err(e)?;
+            }
+            index(&tx, m)?;
+            for f in &m.files {
+                // The first message with a file id keeps it (another cannot take it over); one
+                // with it for another file marks the id as a clash (`file_clash`).
+                use rusqlite::OptionalExtension;
+                let first: Option<String> = tx.query_row("SELECT m.json FROM files f JOIN messages m ON m.id = f.msg_id WHERE f.file_id = ?1", params![f.file_id], |r| r.get(0)).optional().map_err(e)?;
+                let other = first.and_then(parse).and_then(|o| o.files.into_iter().find(|x| x.file_id == f.file_id));
+                if other.is_some_and(|o| o.owner == f.owner && (o.sha256 != f.sha256 || o.size != f.size || o.name != f.name || o.mime != f.mime)) {
+                    tx.execute("INSERT OR IGNORE INTO file_clash (file_id) VALUES (?1)", params![f.file_id]).map_err(e)?;
+                }
+                tx.execute("INSERT OR IGNORE INTO files (file_id, msg_id) VALUES (?1, ?2)", params![f.file_id, m.id]).map_err(e)?;
+            }
+        }
+        tx.commit().map_err(e)?;
+        Ok(n == 1)
     }
 }
 
@@ -609,34 +666,11 @@ impl ChatStore for SqliteStore {
     }
 
     fn add_new(&mut self, m: &Message, unread: bool) -> Result<bool, String> {
-        let json = serde_json::to_string(m).map_err(|x| x.to_string())?;
-        // One transaction: readers (their own connections) see the message with its files and
-        // search entry or not at all, and it is one write to the disk, not three or more.
-        let tx = self.db.transaction().map_err(e)?;
-        let n = tx.execute("INSERT OR IGNORE INTO messages (id, conv, ts, day, json) SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (SELECT 1 FROM cancelled WHERE id = ?1)", params![m.id, m.conv, m.ts, m.day(), json]).map_err(e)?;
-        if n == 1 {
-            if unread {
-                tx.execute("INSERT OR IGNORE INTO seen (id, conv, ts, read) VALUES (?1, ?2, ?3, 0)", params![m.id, m.conv, m.ts]).map_err(e)?;
-            }
-            index(&tx, m)?;
-            for f in &m.files {
-                // The first message with a file id keeps it (another cannot take it over); one
-                // with it for another file marks the id as a clash (`file_clash`).
-                use rusqlite::OptionalExtension;
-                let first: Option<String> = tx.query_row("SELECT m.json FROM files f JOIN messages m ON m.id = f.msg_id WHERE f.file_id = ?1", params![f.file_id], |r| r.get(0)).optional().map_err(e)?;
-                let other = first.and_then(parse).and_then(|o| o.files.into_iter().find(|x| x.file_id == f.file_id));
-                if other.is_some_and(|o| o.owner == f.owner && (o.sha256 != f.sha256 || o.size != f.size || o.name != f.name || o.mime != f.mime)) {
-                    tx.execute("INSERT OR IGNORE INTO file_clash (file_id) VALUES (?1)", params![f.file_id]).map_err(e)?;
-                }
-                tx.execute("INSERT OR IGNORE INTO files (file_id, msg_id) VALUES (?1, ?2)", params![f.file_id, m.id]).map_err(e)?;
-            }
-        }
-        tx.commit().map_err(e)?;
-        Ok(n == 1)
+        self.keep(m, unread, false)
     }
 
     fn list(&self, conv: &str, before: Option<i64>, limit: usize) -> Result<Vec<Message>, String> {
-        let mut st = self.db.prepare("SELECT json FROM messages WHERE conv = ?1 AND ts < ?2 ORDER BY ts DESC, id DESC LIMIT ?3").map_err(e)?;
+        let mut st = self.db.prepare("SELECT json FROM messages WHERE conv = ?1 AND ts < ?2 AND id NOT IN (SELECT id FROM folded) ORDER BY ts DESC, id DESC LIMIT ?3").map_err(e)?;
         let rows = st.query_map(params![conv, before.unwrap_or(i64::MAX), limit as i64], |r| r.get::<_, String>(0)).map_err(e)?;
         let mut v: Vec<Message> = rows.filter_map(|r| r.ok()).filter_map(parse).collect();
         v.reverse();
@@ -683,7 +717,7 @@ impl ChatStore for SqliteStore {
         tx.execute("DELETE FROM files WHERE msg_id IN (SELECT id FROM messages WHERE ts < ?1)", params![before_ts]).map_err(e)?;
         tx.execute("DELETE FROM local_files WHERE file_id IN (SELECT file_id FROM files WHERE msg_id IN (SELECT id FROM cancelled WHERE ts < ?1))", params![before_ts]).map_err(e)?;
         tx.execute("DELETE FROM files WHERE msg_id IN (SELECT id FROM cancelled WHERE ts < ?1)", params![before_ts]).map_err(e)?;
-        for table in ["search", "seen", "cancelled", "told"] {
+        for table in ["search", "seen", "cancelled", "told", "folded"] {
             tx.execute(&format!("DELETE FROM {table} WHERE ts < ?1"), params![before_ts]).map_err(e)?;
         }
         let n = tx.execute("DELETE FROM messages WHERE ts < ?1", params![before_ts]).map_err(e)?;
@@ -789,7 +823,7 @@ impl ChatStore for SqliteStore {
     }
 
     fn read_of(&self, ids: &[String]) -> Result<Vec<String>, String> {
-        let mut st = self.db.prepare_cached("SELECT COALESCE((SELECT read FROM seen WHERE id = ?1), EXISTS (SELECT 1 FROM messages WHERE id = ?1))").map_err(e)?;
+        let mut st = self.db.prepare_cached("SELECT COALESCE((SELECT read FROM seen WHERE id = ?1), EXISTS (SELECT 1 FROM messages WHERE id = ?1) AND NOT EXISTS (SELECT 1 FROM folded WHERE id = ?1))").map_err(e)?;
         let mut out = vec![];
         for id in ids {
             if st.query_row(params![id], |r| r.get(0)).map_err(e)? {
@@ -800,7 +834,7 @@ impl ChatStore for SqliteStore {
     }
 
     fn unread_last(&mut self, conv: &str, me: &str, n: usize) -> Result<(), String> {
-        self.db.execute("INSERT OR IGNORE INTO seen (id, conv, ts, read) SELECT id, conv, ts, 0 FROM messages WHERE conv = ?1 AND json_extract(json, '$.author') <> ?2 ORDER BY ts DESC, id DESC LIMIT ?3", params![conv, me, n as i64]).map(|_| ()).map_err(e)
+        self.db.execute("INSERT OR IGNORE INTO seen (id, conv, ts, read) SELECT id, conv, ts, 0 FROM messages WHERE conv = ?1 AND json_extract(json, '$.author') <> ?2 AND id NOT IN (SELECT id FROM folded) ORDER BY ts DESC, id DESC LIMIT ?3", params![conv, me, n as i64]).map(|_| ()).map_err(e)
     }
 
     fn cancel(&mut self, id: &str, me: &str) -> Result<Cancel, String> {
@@ -870,6 +904,51 @@ impl ChatStore for SqliteStore {
         Ok((by, self.db.query_row("SELECT EXISTS (SELECT 1 FROM told WHERE id = ?1)", params![id], |r| r.get(0)).map_err(e)?))
     }
 
+    fn add_folded(&mut self, m: &Message) -> Result<bool, String> {
+        self.keep(m, false, true)
+    }
+
+    fn folded(&self, ids: &[String]) -> Result<Vec<String>, String> {
+        let mut st = self.db.prepare_cached("SELECT EXISTS (SELECT 1 FROM folded WHERE id = ?1)").map_err(e)?;
+        let mut out = vec![];
+        for id in ids {
+            if st.query_row(params![id], |r| r.get(0)).map_err(e)? {
+                out.push(id.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    fn unfold(&mut self, conv: &str, key: &str) -> Result<Vec<Message>, String> {
+        // Looked at first without a write: this is asked each time anyone comes.
+        let any: bool = self.db.query_row("SELECT EXISTS (SELECT 1 FROM folded WHERE conv = ?1 AND author = ?2)", params![conv, key], |r| r.get(0)).map_err(e)?;
+        if !any {
+            return Ok(vec![]);
+        }
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(e)?;
+        let out: Vec<Message> = {
+            let mut st = tx.prepare("SELECT m.json FROM folded f JOIN messages m ON m.id = f.id WHERE f.conv = ?1 AND f.author = ?2 ORDER BY m.ts, m.id").map_err(e)?;
+            let rows = st.query_map(params![conv, key], |r| r.get::<_, String>(0)).map_err(e)?;
+            rows.filter_map(|r| r.ok()).filter_map(parse).collect()
+        };
+        tx.execute("INSERT OR IGNORE INTO seen (id, conv, ts, read) SELECT id, conv, ts, 0 FROM folded WHERE conv = ?1 AND author = ?2", params![conv, key]).map_err(e)?;
+        tx.execute("DELETE FROM folded WHERE conv = ?1 AND author = ?2", params![conv, key]).map_err(e)?;
+        tx.commit().map_err(e)?;
+        Ok(out)
+    }
+
+    fn list_all(&self, conv: &str, before: Option<i64>, limit: usize) -> Result<Vec<(Message, bool)>, String> {
+        let mut st = self.db.prepare("SELECT json, EXISTS (SELECT 1 FROM folded f WHERE f.id = messages.id) FROM messages WHERE conv = ?1 AND ts < ?2 ORDER BY ts DESC, id DESC LIMIT ?3").map_err(e)?;
+        let rows = st.query_map(params![conv, before.unwrap_or(i64::MAX), limit as i64], |r| Ok((r.get::<_, String>(0)?, r.get(1)?))).map_err(e)?;
+        let mut v: Vec<(Message, bool)> = rows.filter_map(|r| r.ok()).filter_map(|(json, folded)| Some((parse(json)?, folded))).collect();
+        v.reverse();
+        Ok(v)
+    }
+
+    fn first_met(&self, scope: &str) -> Result<Option<i64>, String> {
+        self.db.query_row("SELECT MIN(since) FROM known_names WHERE scope = ?1", [scope], |r| r.get(0)).map_err(e)
+    }
+
     fn acked_by(&self, id: &str, key: &str) -> Result<bool, String> {
         Ok(self.db.query_row("SELECT 1 FROM acks WHERE id = ?1 AND by_key = ?2", params![id, key], |_| Ok(())).optional().map_err(e)?.is_some())
     }
@@ -907,7 +986,7 @@ impl ChatStore for SqliteStore {
     }
 
     fn search(&self, q: &Search, limit: usize) -> Result<Vec<Message>, String> {
-        let mut sql = String::from("SELECT m.json FROM search s JOIN messages m ON m.id = s.id WHERE 1");
+        let mut sql = String::from("SELECT m.json FROM search s JOIN messages m ON m.id = s.id WHERE s.id NOT IN (SELECT id FROM folded)");
         let mut args: Vec<rusqlite::types::Value> = vec![];
         for w in q.text.to_lowercase().split_whitespace() {
             sql.push_str(" AND s.body LIKE ? ESCAPE '\\'");

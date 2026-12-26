@@ -91,6 +91,7 @@ fn link_key(inviter: &str, answerer: &str) -> Option<crate::udplink::Key> {
 impl Control {
     pub fn new(ice: &IceConfig) -> Result<Arc<Self>, String> {
         let pipeline = gst::Pipeline::with_name("direct-control");
+        crate::keep_sctp_up();
         let webrtc = gst::ElementFactory::make("webrtcbin").build().map_err(|e| format!("webrtcbin: {e}"))?;
         webrtc.set_property_from_str("bundle-policy", "max-bundle");
         crate::ice::configure(&webrtc, ice);

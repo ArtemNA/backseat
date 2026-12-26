@@ -444,7 +444,8 @@ private one. A message:
 
 `ts` is ms since 1970 (UTC). `text` is as written (Markdown-like: `**bold**`, `` `code` ``,
 code blocks, links). `delivered`: for your own messages, how many others have it. Messages
-are kept 30 days.
+are kept 30 days. Those the app shows folded (of a person you do not trust in that room) are in
+none of these answers until you trust the person.
 
 ### GET /api/v1/chats
 

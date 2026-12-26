@@ -574,7 +574,7 @@ impl Server {
                 p.tx = tx.clone();
                 p.conn = conn;
                 p.away = false;
-                p.lent |= lends;
+                p.lent |= lent;
                 // The place may come from a server that did not know of this (`handoff`).
                 let learned = hidden.is_some() && !std::mem::replace(&mut p.info.meets_hidden, hidden.is_some());
                 let info = p.info.clone();

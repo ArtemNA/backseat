@@ -2,7 +2,30 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
-## Unreleased
+## 0.6.0-beta.6
+
+**Someone's volume holds after their app restarts.** When a friend's app crashed or restarted while you were in voice, the volume you had set for them could come back only some 17 seconds later. It now does as soon as their name is known.
+
+**An invite to a direct connection outlives a short break.** It went away after 15 seconds without the other person, while a broken connection can take up to 30 to be made again. It now waits 45.
+
+**A stream from a browser goes on when your connection becomes direct.** With three people already watching directly, a viewer who moved from the server's relay to a direct connection lost the picture. They now keep it, as small as it was, until a direct place is free.
+
+**Adding a phone goes on through an update of the server.** The phone could be left without the server's relay, and so without a connection where only the relay works. A server of your own needs this update for it.
+
+**A message makes a sound on your own stream's page.** Messages are not shown there, and in the chat you had open they came in silence. The same on the other tabs of a narrow window, and in a private chat under a stream with the history closed.
+
+**A damaged settings file is no longer passed over in silence.** If your rooms and settings cannot be read at the start, Backseat says so, and where it kept the damaged file.
+
+**Less work while a file is being sent.** The chat measured every message with a file several times a second during a transfer. It now does so only for one whose card changes.
+
+**Sounds are turned off one kind at a time.** *Settings → Voice → Sounds* has a switch each for messages, voice, streams and push-to-talk. There was one for the first three, and its name did not say that it silences messages too. Who had it off still hears none of them. An invite to a direct connection from a private chat now keeps to the switch for messages; it always had a sound.
+
+**Messages of people you do not trust are folded.** In a room's chat one grey line stands for them, *Message from …, whom you do not trust*, with *Show* and *Trust*. They are not counted as unread or found by search, and their pictures do not come by themselves.
+
+- Nothing is lost: once you trust the person, their messages are in the chat like any other.
+- A friend who came by the full invite link and wrote while you were away is folded until the two of you are in the room together, then all of it opens by itself.
+- What was written before you came to the room is shown as before, and so is everyone new in a room without a secret in its invite.
+- The phone and the browser do the same. Friends on older versions see their chat as before.
 
 **Invisible here.** A room's menu has *Invisible here*: you stay connected, chat and notifications go on, and the others do not see you in the room, nor your game or that you are away, and a message you got does not count for its *Delivered*. Your own name has a mark while it is so. It holds after a restart, and your other devices take it over as soon as they are online together. Update them all: one with an older version is still seen.
 

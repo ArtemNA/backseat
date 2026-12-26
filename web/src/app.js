@@ -840,18 +840,35 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   /** A chat's messages and the field to write in: [log, composer]. */
   const chat = (conv, to) => {
     let limit = PAGE, reply = null;
+    // Whose folded messages are shown, by key.
+    const unfolded = new Set();
+    const unfold = (key, ids) => {
+      if (!unfolded.delete(key)) {
+        unfolded.add(key);
+        app.lookedAt(ids);
+      }
+      update();
+    };
+    /** The line for the folded messages of one author in a row. */
+    const foldedLine = some => h('div', { class: 'folded' }, icon('shield', 16), h('span', { class: 'whose', title: text.foldedHint }, text.folded(app.name(some[0].author), some.length)),
+      h('div', {}, h('button', { type: 'button', class: 'plain', onclick: () => unfold(some[0].author, some.map(m => m.id)) }, unfolded.has(some[0].author) ? text.fold : text.unfold),
+      h('button', { type: 'button', class: 'plain', onclick: () => app.trustAuthor(some[0]) }, text.trust)));
     const answer = m => { reply = m; answering.update(); field.focus(); };
     const log = h('div', { class: 'log', role: 'log', tabindex: 0 }, part('div', { class: 'messages' }, () => {
-      const all = app.history(conv, { limit });
-      return { all, people: [...new Set(all.map(m => m.author))].map(k => app.name(k)), sent: sentStates(all, app), cancel: all.filter(m => m.author === app.me && app.canCancel(m.id)).map(m => m.id) };
+      const all = app.historyAll(conv, { limit });
+      return { all, unfolded: [...unfolded], people: [...new Set(all.map(m => m.author))].map(k => app.name(k)), sent: sentStates(all, app), cancel: all.filter(m => m.author === app.me && app.canCancel(m.id)).map(m => m.id) };
     }, ({ all, sent, cancel }) => {
       let today = null;
       if (!all.length) return h('p', { class: 'quiet' }, text.empty);
       return all.flatMap((m, i) => {
         const date = day.format(m.ts), next = date !== today;
         today = date;
-        const how = { said: all.find(x => x.id === m.reply_to), sent: sent[m.id], cancel: cancel.includes(m.id), head: startsGroup(all[i - 1], m, !next) };
-        return [next && h('h2', { class: 'day' }, date), (pc?.message ?? message)(m, conv, answer, how)];
+        const seen = x => x && (!x.folded || unfolded.has(x.author)), same = x => x?.folded && x.author === m.author && day.format(x.ts) === date;
+        const from = m.folded && !same(all[i - 1]) && all.slice(i), end = from && from.findIndex(x => !same(x));
+        const line = from && foldedLine(end < 0 ? from : from.slice(0, end));
+        if (!seen(m)) return [next && h('h2', { class: 'day' }, date), line];
+        const how = { said: [all.find(x => x.id === m.reply_to)].find(seen), sent: sent[m.id], cancel: cancel.includes(m.id), head: startsGroup(all[i - 1], m, !next) };
+        return [next && h('h2', { class: 'day' }, date), line, (pc?.message ?? message)(m, conv, answer, how)];
       });
     }));
     log.update = () => {
@@ -861,7 +878,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     };
     // The newest is at the bottom (app.css): the way up is negative.
     log.addEventListener('scroll', () => {
-      if (-log.scrollTop + log.clientHeight < log.scrollHeight - 200 || app.history(conv, { limit: limit + 1 }).length <= limit) return;
+      if (-log.scrollTop + log.clientHeight < log.scrollHeight - 200 || app.historyAll(conv, { limit: limit + 1 }).length <= limit) return;
       limit += PAGE;
       update();
     });

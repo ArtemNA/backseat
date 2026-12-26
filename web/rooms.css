@@ -214,6 +214,11 @@ body.in #page { display: none; }
 /* From the bottom: the newest stays in sight whatever changes above or below. */
 .log { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column-reverse; padding: 8px 16px; }
 .messages { display: flex; flex-direction: column; gap: 14px; }
+/* Messages of someone not trusted here, passed on by another member. */
+.folded { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 6px 12px; border-radius: 10px; background: var(--select); color: var(--muted); font-size: 14px; }
+.folded .whose { flex: 1; min-width: 160px; }
+.folded div { display: flex; }
+#app .folded button { padding: 4px 8px; font-size: 14px; }
 .day { align-self: center; font-size: 13px; font-weight: 600; color: var(--muted); }
 .message { display: flex; gap: 10px; }
 .body { flex: 1; min-width: 0; }
