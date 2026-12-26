@@ -5,7 +5,7 @@
 use crate::room::PRESETS;
 use crate::i18n::{num, t, tf, tu, LANGS};
 use crate::ui::Keyed as _;
-use crate::{color, set_setting, settings, state_value, ui, Shell};
+use crate::{background, color, set_setting, settings, state_value, ui, Shell};
 use backseat_core::{self as core, GoLive, Sources};
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -26,6 +26,16 @@ pub enum Open {
     Rename,
     /// Whether to go on here, when it ends voice or watching on another device of ours.
     TakeOver,
+    /// The security code with someone, to compare.
+    Security,
+}
+
+/// Whose security code is shown.
+#[derive(Clone)]
+pub struct Security {
+    key: String,
+    name: String,
+    code: String,
 }
 
 /// What to start here once the person said yes.
@@ -174,6 +184,7 @@ pub struct Dialogs {
     pub settings: Option<SettingsState>,
     /// The room whose name in it is being changed, and the field.
     pub rename: Option<(crate::Room, Entity<InputState>)>,
+    pub security: Option<Security>,
     pub take_over: Option<(Start, core::devices::Elsewhere)>,
     /// The upload limit field's subscription when the go-live dialog was made in its own
     /// window (`rebuild_dialog_in`).
@@ -200,7 +211,7 @@ pub fn upload_limit() -> f64 {
 }
 
 fn set_upload_limit(v: f64) {
-    let _ = core::state_update(|state| {
+    core::state_update(|state| {
         if v > 0.0 {
             state.insert("uploadLimit".into(), serde_json::json!(v));
         } else {
@@ -302,14 +313,12 @@ impl Shell {
         self.dialogs.open.is_some()
     }
 
-    /// "Hear yourself" on or off. Opens the microphone and the noise filter: off the UI
-    /// thread (`core::in_order`); a failure shows under the button.
+    /// "Hear yourself" on or off; a failure shows under the button.
     pub fn set_mic_test(&mut self, on: bool, cx: &mut Context<Self>) {
-        let c = self.core.clone();
-        let rx = core::in_order(move || core::set_mic_test(&c, on));
+        let rx = core::set_mic_test(&self.core, on);
+        let task = background::run(cx, "the microphone test", move || rx.recv().unwrap_or(Ok(())));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
-            let ex = cx.background_executor().clone();
-            let r = ex.spawn(async move { rx.recv() }).await.unwrap_or(Ok(()));
+            let r = task.await;
             let _ = this.update(cx, |s, cx| {
                 if let Some(st) = s.dialogs.settings.as_mut() {
                     st.status = r.err().map(|e| tf("voice.test_failed", &[("e", &e)]).to_string()).unwrap_or_default();
@@ -328,9 +337,8 @@ impl Shell {
         if let Some(st) = self.dialogs.settings.take() {
             self.dialogs.last_update = st.update;
         }
-        // The microphone test lives only while the settings are open (stopped off the UI thread).
-        let c = self.core.clone();
-        let _ = core::in_order(move || core::stop_mic_test(&c));
+        // The microphone test lives only while the settings are open.
+        core::set_mic_test(&self.core, false);
         cx.notify();
     }
 
@@ -492,12 +500,13 @@ impl Shell {
             eprintln!("test: change dialog shows {} {:?} {}p{} {} {} {}", if g.screen { "monitor" } else { "window" }, g.pick, g.res, g.fps, g.kbit, g.codec, g.audio.key());
         }
         if self.dialogs.golive.as_ref().is_some_and(|g| g.codecs.is_none()) {
-            let task = cx.background_executor().spawn(async move { core::codecs() });
+            let task = background::start(cx, "the video formats", core::codecs);
             cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
                 let codecs = task.await;
                 let _ = this.update(cx, |s, cx| {
                     if let Some(g) = s.dialogs.golive.as_mut() {
-                        g.codecs = Some(codecs);
+                        // Not found out (it panicked): asked again at the next opening.
+                        g.codecs = codecs.ok();
                     }
                     s.golive_fixups();
                     cx.notify();
@@ -623,11 +632,11 @@ impl Shell {
         if let Some(g) = self.dialogs.golive.as_mut() {
             g.thumbs_busy[screen as usize] = true;
         }
-        let task = cx.background_executor().spawn(async move {
+        let task = background::start(cx, "pictures of the windows", move || {
             core::thumbnails(if screen { "monitor" } else { "window" }, ids).into_iter().map(|t| (t.id, t.image.as_deref().and_then(decode_data_url), t.icon.as_deref().and_then(decode_data_url))).collect::<Vec<_>>()
         });
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
-            let shots = task.await;
+            let shots = task.await.unwrap_or_default();
             let _ = this.update(cx, |s, cx| {
                 if let Some(g) = s.dialogs.golive.as_mut() {
                     g.thumbs_busy[screen as usize] = false;
@@ -665,10 +674,10 @@ impl Shell {
             g.opened
         });
         let known = self.dialogs.golive.as_ref().is_some_and(|g| g.codecs.is_some());
-        let codecs = (!known).then(|| cx.background_executor().spawn(async move { core::codecs() }));
+        let codecs = (!known).then(|| background::start(cx, "the video formats", core::codecs));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let codecs = match codecs {
-                Some(t) => Some(t.await),
+                Some(t) => t.await.ok(),
                 None => None,
             };
             let _ = this.update(cx, |s, cx| {
@@ -709,7 +718,7 @@ impl Shell {
         let core = self.core.clone();
         // STREAMER_DEBUG_NO_CHANGE: Apply sends nothing (the spoiled variant for the gate).
         let no_change = std::env::var_os("STREAMER_DEBUG_NO_CHANGE").is_some();
-        let task = cx.background_executor().spawn(async move {
+        let task = background::run(cx, "the stream", move || {
             if editing && no_change {
                 Ok(())
             } else if editing {
@@ -736,7 +745,7 @@ impl Shell {
                         }
                         Err(e) => {
                             g.error = match e.as_str() {
-                                core::SETTLE_BUSY => Some(t("notice.last_action_busy").to_string()),
+                                core::QUEUE_BUSY => Some(t("notice.last_action_busy").to_string()),
                                 // The dialog says so itself, for as long as it is so.
                                 core::NOBODY_TO_STREAM => None,
                                 core::NO_ENCODER => Some(t("golive.no_encoder").to_string()),
@@ -1125,6 +1134,63 @@ impl Shell {
             .into_any_element()
     }
 
+    /// The security code with the person whose key is `key`. `held`: they wait to be let in.
+    pub(crate) fn open_security(&mut self, key: &str, name: &str, cx: &mut Context<Self>) {
+        let Some(code) = core::chats::security_code(key) else { return };
+        self.dialogs.security = Some(Security { key: key.into(), name: name.into(), code });
+        self.dialogs.open = Some(Open::Security);
+        cx.notify();
+    }
+
+    fn render_security(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(s) = self.dialogs.security.clone() else { return div().into_any_element() };
+        let compared = core::chats::verified(&s.key);
+        let groups: Vec<SharedString> = s.code.as_bytes().chunks(5).map(|g| String::from_utf8_lossy(g).into_owned().into()).collect();
+        let digits = div()
+            .p_4()
+            .rounded(px(8.))
+            .bg(rgb(color::side()))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(groups.chunks(4).map(|line| div().flex().justify_between().children(line.iter().map(|g| div().w(px(72.)).text_center().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(g.clone())))));
+        div()
+            .w(px(420.))
+            .p_6()
+            .bg(rgb(color::main()))
+            .rounded(px(12.))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(tf("security.title", &[("name", &s.name)])))
+            .child(digits)
+            .child(div().text_size(px(13.)).text_color(rgb(color::muted())).child(t("security.about")))
+            .when(compared, |d| {
+                d.child(div().flex().items_center().gap_2().text_color(rgb(color::green())).child(Icon::default().path("icons/shield-check.svg").small()).child(t("security.compared")))
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(Button::new("sec-close").cursor_pointer().label(t(if compared { "security.close" } else { "security.later" })).on_click(cx.listener(|s, _, _, cx| s.close_dialog(cx))))
+                    .map(|d| {
+                        let key = s.key.clone();
+                        if compared {
+                            return d.child(Button::new("sec-unmark").cursor_pointer().ghost().label(t("security.unmark")).on_click(cx.listener(move |_, _, _, cx| {
+                                core::chats::set_verified(&key, false);
+                                cx.notify();
+                            })));
+                        }
+                        d.child(Button::new("sec-match").cursor_pointer().primary().label(t("security.match")).on_click(cx.listener(move |this, _, _, cx| {
+                            core::chats::set_verified(&key, true);
+                            this.close_dialog(cx);
+                        })))
+                    }),
+            )
+            .into_any_element()
+    }
+
     /// Voice or watching, by the person's hand: asked first if it ends the same on another device
     /// of theirs. Coming back by itself (`come_back`) gives way to it; the local API does not ask.
     pub(crate) fn start_here(&mut self, what: Start, cx: &mut Context<Self>) {
@@ -1262,9 +1328,9 @@ impl Shell {
             std::thread::spawn(move || {
                 let _ = tx.send(core::sounding_programs());
             });
-            let task = cx.background_executor().spawn(async move { rx.recv().unwrap_or_default() });
+            let task = background::start(cx, "programs with sound", move || rx.recv().unwrap_or_default());
             cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
-                let list = task.await;
+                let list = task.await.unwrap_or_default();
                 let _ = this.update(cx, |s, cx| {
                     if let Some(st) = s.dialogs.settings.as_mut() {
                         st.sounding = list;
@@ -1321,8 +1387,7 @@ impl Shell {
                 .child(div().flex_1().min_w_0().truncate().text_color(rgb(color::bright())).child(what))
                 .child(div().flex_none().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(if deny { 0xff8a8f } else { 0x7ad18f })).child(t(if deny { "set.files_deny" } else { "set.files_allow" })))
                 .child(Button::new(("file-right-remove", i)).cursor_pointer().small().ghost().label(t("set.files_remove")).on_click(cx.listener(move |_, _, _, cx| {
-                    let scope = scope.clone();
-                    cx.background_executor().spawn(async move { core::file_rights::set(&scope, None, "") }).detach();
+                    core::file_rights::change(scope.clone(), None, String::new());
                     cx.notify();
                 })))
         });
@@ -1336,9 +1401,8 @@ impl Shell {
             .child({
                 let server = Scope::Server(core::built_in().map(String::from).unwrap_or_else(|| self.current.as_ref().map(|r| r.server.clone()).unwrap_or_else(|| self.join.server.read(cx).value().trim().to_string())));
                 let never = core::file_rights::get(&server) == Some(Right::Deny);
-                toggle("set-files-never", t("set.files_never"), Some(t("set.files_never_hint")), never, cx, move |_, v, cx| {
-                    let server = server.clone();
-                    cx.background_executor().spawn(async move { core::file_rights::set(&server, v.then_some(Right::Deny), "") }).detach();
+                toggle("set-files-never", t("set.files_never"), Some(t("set.files_never_hint")), never, cx, move |_, v, _| {
+                    core::file_rights::change(server.clone(), v.then_some(Right::Deny), String::new());
                 })
             })
             .child(crate::ui::cap(tu("set.files_rights")).pt_2())
@@ -1420,27 +1484,27 @@ impl Shell {
         // The picker sits under the video windows: they hide while it is open (as the chat's).
         self.chat.picking = true;
         self.sync_videos_hidden(cx);
-        let owner = crate::hwnd().0 as isize;
+        let owner = crate::system::window::main();
         let title = t(if import { "set.profile_import" } else { "set.profile_export" }).trim_end_matches('…').to_string();
         const EXT: &str = "backseat-profile";
-        let kind = if import { crate::picker::Kind::One(EXT) } else { crate::picker::Kind::Save(format!("backseat.{EXT}"), EXT) };
+        let kind = if import { crate::system::picker::Kind::One(EXT) } else { crate::system::picker::Kind::Save(format!("backseat.{EXT}"), EXT) };
         let stuck = t("chat.picker_stuck").to_string();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let picked = crate::picker::pick_one(owner, &title, kind);
+            let picked = crate::system::picker::pick_one(owner, &title, kind);
             let r: Result<Option<(std::path::PathBuf, core::profile::Info)>, String> = match picked {
-                Ok(crate::picker::Picked::Files(p)) if !p.is_empty() => {
+                Ok(crate::system::picker::Picked::Files(p)) if !p.is_empty() => {
                     let path = p[0].clone();
                     let r = if import { core::profile::check(&path) } else { core::profile::export(&path, history) };
                     r.map(|info| Some((path, info)))
                 }
-                Ok(crate::picker::Picked::NotShown) => Err(stuck),
+                Ok(crate::system::picker::Picked::NotShown) => Err(stuck),
                 Ok(_) => Ok(None),
                 Err(e) => Err(e),
             };
             let _ = tx.send(r);
         });
-        let task = cx.background_executor().spawn(async move { rx.recv().unwrap_or(Ok(None)) });
+        let task = background::run(cx, "the profile", move || rx.recv().unwrap_or(Ok(None)));
         cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
             let r = task.await;
             let _ = this.update_in(cx, |s, _, cx| {
@@ -1475,9 +1539,9 @@ impl Shell {
         st.profile_busy = true;
         // Seconds for a big history: said, not a panel that just went.
         st.profile_status = t("set.profile_importing").to_string();
-        let task = cx.background_executor().spawn(async move {
+        let task = background::run(cx, "the import", move || {
             // A half-made import leaves nothing behind (`import` takes its own files away).
-            core::profile::import(&path)?;
+            background::guarded("the import", || core::profile::import(&path)).inspect_err(|_| core::profile::unstage()).and_then(|r| r)?;
             core::profile::restart().inspect_err(|_| core::profile::unstage())
         });
         let app = self.core.clone();
@@ -1509,7 +1573,7 @@ impl Shell {
     /// records to someone, privately, after a warning (they hold personal things).
     fn dev_section(&self, cx: &mut Context<Self>) -> Div {
         let asked = self.dialogs.settings.as_ref().is_some_and(|s| s.send_logs);
-        let online: Vec<core::chats::DmItem> = core::chats::chat_dms().into_iter().filter(|d| d.via.is_some()).collect();
+        let online: Vec<core::chats::DmItem> = self.chat.dms.iter().filter(|d| d.via.is_some()).cloned().collect();
         div()
             .flex()
             .flex_col()
@@ -1519,11 +1583,17 @@ impl Shell {
                 div()
                     .flex()
                     .gap_2()
-                    .child(Button::new("set-logs").cursor_pointer().label(t("set.open_logs")).on_click(cx.listener(|s, _, _, cx| {
-                        if let Err(e) = core::open_logs() {
-                            s.problem(e, None);
-                        }
-                        cx.notify();
+                    .child(Button::new("set-logs").cursor_pointer().label(t("set.open_logs")).on_click(cx.listener(|_, _, _, cx| {
+                        let task = background::run(cx, "the logs", core::open_logs);
+                        cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+                            if let Err(e) = task.await {
+                                let _ = this.update(cx, |s, cx| {
+                                    s.problem(e, None);
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .detach();
                     })))
                     .when(true, |d| {
                         d.child(Button::new("set-send-logs").cursor_pointer().label(t("set.send_logs")).on_click(cx.listener(|s, _, _, cx| {
@@ -1572,22 +1642,23 @@ impl Shell {
             return;
         }
         self.close_dialog(cx);
-        self.open_conv(Some(conv), window, cx);
-        let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Backseat").join("reports");
-        let out = dir.join(format!("backseat-logs-{}.tar.gz", chat::now_ms()));
-        let task = cx.background_executor().spawn({
+        self.open_conv(Some(conv.clone()), window, cx);
+        // Packing takes a while: another chat may be open then. What is written stays in the box.
+        let room = self.chat.via();
+        let out = media::paths::reports().join(format!("backseat-logs-{}.tar.gz", chat::now_ms()));
+        let task = background::run(cx, "packing the logs", {
             let out = out.clone();
-            async move { media::logfile::bundle(&out) }
+            move || media::logfile::bundle(&out).map_err(|e| e.to_string())
         });
         cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
             let r = task.await;
-            let _ = this.update_in(cx, |s, window, cx| match r {
+            let _ = this.update(cx, |s, cx| match r {
                 Ok(n) => {
                     eprintln!("logs: packed {n} bytes for a private chat");
-                    s.share_files(vec![out], window, cx);
+                    s.share(room, conv, String::new(), vec![out], cx);
                 }
                 Err(e) => {
-                    s.chat.error = Some(e.to_string());
+                    s.chat.error = Some(e);
                     cx.notify();
                 }
             });
@@ -1622,7 +1693,7 @@ impl Shell {
             s.status = t("set.checking").to_string();
         }
         let core = self.core.clone();
-        let task = cx.background_executor().spawn(async move { core::check_update(&core) });
+        let task = background::run(cx, "looking for an update", move || core::check_update(&core));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let r = task.await;
             let _ = this.update(cx, |s, cx| {
@@ -1654,7 +1725,7 @@ impl Shell {
             self.installing = s.update.as_ref().map(|u| u.latest.clone());
         }
         let core = self.core.clone();
-        let task = cx.background_executor().spawn(async move { core::install_update(&core) });
+        let task = background::run(cx, "the update", move || core::install_update(&core));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let r = task.await;
             let _ = this.update(cx, |s, cx| {
@@ -2184,6 +2255,7 @@ impl Shell {
             Open::Rename => self.render_rename(cx),
             Open::TakeOver => self.render_take_over(cx),
             Open::Settings => self.render_settings(cx),
+            Open::Security => self.render_security(cx),
         };
         Some(
             div()
@@ -2201,7 +2273,7 @@ impl Shell {
                 .when(!self.dialog_inline(), |d| {
                     d.on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| {
                         // (Nor one that only brings our window back in front.)
-                        if !gpui_kit::component::GlobalState::is_in_deferred_context(cx) && !crate::dialog_window::click_returns() {
+                        if !gpui_kit::component::GlobalState::is_in_deferred_context(cx) && !crate::system::dialog::click_returns() {
                             s.close_dialog(cx);
                         }
                     }))
@@ -2343,9 +2415,7 @@ pub fn test_dialogs(window: &mut Window, cx: &mut Context<Shell>) {
                 s.open_settings(tab, window, cx);
                 // "voicetest": the microphone test on (a tone with STREAMER_APP_TEST_VOICE).
                 if test {
-                    if let Err(e) = core::set_mic_test(&s.core, true) {
-                        eprintln!("test: mic test failed: {e}");
-                    }
+                    s.set_mic_test(true, cx);
                 }
             });
             if test {

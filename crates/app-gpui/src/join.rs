@@ -3,7 +3,7 @@
 
 use crate::i18n::{t, tf, tu};
 use crate::ui::Keyed as _;
-use crate::{color, settings, set_setting, Room, Shell};
+use crate::{background, color, settings, set_setting, Room, Shell};
 use backseat_core as core;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -75,6 +75,9 @@ pub struct Join {
     pub copied: Option<&'static str>,
     /// An invite code to put in the code field at the next draw (it needs the window).
     pub pending_code: Option<String>,
+    /// The secret of the invite we go by, and its room (`invite_secret`): kept with the room before
+    /// the join, which takes it.
+    pub secret: Option<(String, String)>,
     /// A server to put in the server field at the next draw (an invite's unknown server).
     pub pending_server: Option<String>,
     /// The page's scroll, so a tall form (the direct texts) scrolls inside the window.
@@ -95,10 +98,7 @@ const CODE_ABC: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 pub fn new_code() -> String {
     let mut b = [0u8; 12];
-    unsafe {
-        use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
-        let _ = BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-    }
+    crate::system::random(&mut b);
     b.iter().map(|x| CODE_ABC[(x & 31) as usize] as char).collect()
 }
 
@@ -108,17 +108,29 @@ pub fn is_code(room: &str) -> bool {
 }
 
 /// The https page for a room's invite, on the room's own server (ws -> http, wss -> https).
-/// A temporary room's page (`/t/`) also shows when it ends, and names it.
-pub fn invite_link(r: &Room) -> String {
+/// A temporary room's page (`/t/`) also shows when it ends, and names it. The room's `secret`
+/// (`chat::secret`) comes after "#", which no browser sends to a server.
+pub fn invite_link(r: &Room, secret: Option<&str>) -> String {
     let rest = r.server.strip_prefix("ws").unwrap_or(&r.server);
     let host = rest.split("://").nth(1).unwrap_or_default().split('/').next().unwrap_or_default();
     let proto = rest.split("://").next().unwrap_or_default();
     // A temporary room's link (/t/, with its end); a lasting signed one is an ordinary room's.
+    let secret = secret.map(|s| format!("#k={s}")).unwrap_or_default();
     if protocol::temp::ends(&r.room).is_some() {
-        let title = r.title.as_deref().map(|t| format!("?title={}", percent_encode(t))).unwrap_or_default();
-        return format!("http{proto}://{host}/t/{}{title}", fmt_code(&r.room));
+        // The "&" ends the name for a version before 0.6.0-beta.5, which reads on past the "#".
+        let title = r.title.as_deref().map(|t| format!("?title={}{}", percent_encode(t), if secret.is_empty() { "" } else { "&" })).unwrap_or_default();
+        return format!("http{proto}://{host}/t/{}{title}{secret}", fmt_code(&r.room));
     }
-    format!("http{proto}://{host}/j/{}", fmt_code(&r.room))
+    format!("http{proto}://{host}/j/{}{secret}", fmt_code(&r.room))
+}
+
+/// The secret a link carries (`invite_link`; the app's own link has it as `&k=`), also in the
+/// middle of a pasted message.
+pub fn parse_secret(link: &str) -> Option<String> {
+    link.rmatch_indices("k=").filter(|(i, _)| link[..*i].ends_with(['#', '&', '?'])).find_map(|(i, _)| {
+        let v: String = link[i + 2..].chars().take_while(char::is_ascii_alphanumeric).collect();
+        chat::secret::parse_secret(&v)
+    })
 }
 
 fn percent_encode(s: &str) -> String {
@@ -302,6 +314,7 @@ impl Join {
             direct_open: false,
             copied: None,
             pending_code: None,
+            secret: None,
             pending_server: None,
             scroll: ScrollHandle::new(),
             lang,
@@ -395,13 +408,19 @@ impl Shell {
                     cx.notify();
                     return;
                 }
-                Room { server, room: new_code(), name, title: Some(title) }
+                let room = new_code();
+                self.join.secret = Some((room.clone(), chat::secret::new_secret()));
+                Room { server, room, name, title: Some(title) }
             }
             Mode::Code => match parse_code(&self.field(&self.join.code.clone(), cx)) {
                 // A pasted link names its server: the room is on that one.
                 Some(code) => {
                     let pasted = self.field(&self.join.code.clone(), cx);
                     let server = core::built_in().map(String::from).or_else(|| parse_server(&pasted)).unwrap_or(server);
+                    // (None in the field: it may be the code of the link that opened this form.)
+                    if let Some(s) = parse_secret(&pasted) {
+                        self.join.secret = Some((code.clone(), s));
+                    }
                     Room { server, room: code, name, title: parse_title(&pasted) }
                 }
                 None => {
@@ -419,12 +438,23 @@ impl Shell {
         self.join_room(room, cx);
     }
 
+    /// The secret of the invite that brought us to `r`, taken for its join.
+    pub(crate) fn secret_for(&mut self, r: &Room) -> Option<String> {
+        self.join.secret.take_if(|(room, _)| *room == r.room).map(|(_, s)| s)
+    }
+
     /// Joins from the form; on success the form closes and the room is saved.
     fn join_room(&mut self, r: Room, cx: &mut Context<Self>) {
         self.join.busy = true;
         let core = self.core.clone();
         let room = r.clone();
-        let task = cx.background_executor().spawn(async move { core::connect(&core, &room.server, &room.room, &room.name, room.title.as_deref()) });
+        let secret = self.secret_for(&r);
+        let task = background::run(cx, "joining", move || {
+            if let Some(s) = secret {
+                core::chats::came_with_secret(&room.room, &s);
+            }
+            core::connect(&core, &room.server, &room.room, &room.name, room.title.as_deref())
+        });
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
@@ -433,7 +463,7 @@ impl Shell {
                     Ok(()) => {
                         s.current = Some(r.clone());
                         s.remember(&r);
-                        let _ = core::state_update(|state| {
+                        core::state_update(|state| {
                             state.insert("join".into(), r.to_json());
                         });
                         s.join.open = false;
@@ -460,10 +490,10 @@ impl Shell {
         self.join.error = None;
         self.join.step.making = true;
         let core = self.core.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = background::run(cx, "the invite", move || {
             let text = core::direct_invite(&core, &name)?;
             let code = short_code_for(&text);
-            Ok::<_, String>((text, code))
+            Ok((text, code))
         });
         cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
             let result = task.await;
@@ -491,7 +521,7 @@ impl Shell {
         self.join.error = None;
         self.join.step.making = true;
         let core = self.core.clone();
-        let task = cx.background_executor().spawn(async move { core::direct_accept(&core, &pasted_text(&pasted)?) });
+        let task = background::run(cx, "connecting", move || core::direct_accept(&core, &pasted_text(&pasted)?));
         cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
             let result = task.await;
             let _ = this.update_in(cx, |s, _, cx| {
@@ -522,10 +552,10 @@ impl Shell {
         self.join.error = None;
         self.join.step.making = true;
         let core = self.core.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = background::run(cx, "the answer", move || {
             let text = core::direct_answer(&core, &pasted_text(&pasted)?, &name)?;
             let code = short_code_for(&text);
-            Ok::<_, String>((text, code))
+            Ok((text, code))
         });
         cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
             let result = task.await;
@@ -874,15 +904,15 @@ pub fn test_direct(window: &mut Window, cx: &mut Context<Shell>) {
             } else {
                 text.clone()
             };
-            let _ = std::fs::write(file("invite.txt"), &send);
+            let _ = std::fs::write(file("invite.txt"), &send); // disk: a test's own
             report(format!("direct invite {} chars", send.len()));
-            let Some(answer) = until!(60000, |_, _| std::fs::read_to_string(file("answer.txt")).ok()) else { return };
+            let Some(answer) = until!(60000, |_, _| std::fs::read_to_string(file("answer.txt")).ok()) else { return }; // disk: a test's own
             let _ = this.update_in(cx, |s, window, cx| {
                 s.join.incoming.update(cx, |i, cx| i.set_value(answer.clone(), window, cx));
                 s.accept_answer(window, cx);
             });
         } else {
-            let Some(invite) = until!(60000, |_, _| std::fs::read_to_string(file("invite.txt")).ok()) else { return };
+            let Some(invite) = until!(60000, |_, _| std::fs::read_to_string(file("invite.txt")).ok()) else { return }; // disk: a test's own
             let _ = this.update_in(cx, |s, window, cx| {
                 s.join.incoming.update(cx, |i, cx| i.set_value(invite.clone(), window, cx));
                 s.make_answer(window, cx);
@@ -898,7 +928,7 @@ pub fn test_direct(window: &mut Window, cx: &mut Context<Shell>) {
             } else {
                 text.clone()
             };
-            let _ = std::fs::write(file("answer.txt"), &send);
+            let _ = std::fs::write(file("answer.txt"), &send); // disk: a test's own
             report(format!("direct answer {} chars", send.len()));
         }
         let _ = until!(30000, |s: &mut Shell, _| (s.snap.direct == Some("connected")).then_some(()));
@@ -1012,7 +1042,7 @@ fn test_filled(window: &mut Window, cx: &mut Context<Shell>, len: usize, name: S
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui's prelude brings its own `test` attribute.
-    use super::{invite_link, is_code, parse_code, parse_server, parse_title, temp_over};
+    use super::{invite_link, is_code, parse_code, parse_secret, parse_server, parse_title, temp_over};
     use crate::Room;
 
     #[test]
@@ -1034,10 +1064,36 @@ mod tests {
         assert_eq!(parse_server("backseat://join/8TJB5QCWEATF"), None);
         assert_eq!(parse_code("8TJB-5QCW-EATF-0000"), None);
         let r = Room { server: "wss://example.org/ws".into(), room: code.into(), name: "n".into(), title: Some("Fri Ігри".into()) };
-        let link = invite_link(&r);
+        let link = invite_link(&r, None);
         assert_eq!(link, "https://example.org/t/0H4N-1NFB-KRKK-RY8Z-3HVT?title=Fri%20%D0%86%D0%B3%D1%80%D0%B8");
         assert_eq!(parse_title(&link).as_deref(), Some("Fri Ігри"));
         assert!(!temp_over(code) || protocol::temp::ends(code).unwrap() <= protocol::temp::now());
+    }
+
+    /// The secret comes with every link the app makes or opens and never becomes a part of what
+    /// goes to the server: the code, the name, the server's address.
+    #[test]
+    fn links_carry_the_secret_apart() {
+        let s = "0123456789ABCDEFGHJKMNPQRS";
+        let room = |code: &str, title: Option<&str>| Room { server: "wss://example.org/ws".into(), room: code.into(), name: "n".into(), title: title.map(String::from) };
+        let (temp, plain) = ("0H4N1NFBKRKKRY8Z3HVT", "8TJB5QCWEATF");
+        for (link, want, code, title, server) in [
+            (invite_link(&room(plain, Some("Games")), Some(s)), format!("https://example.org/j/8TJB-5QCW-EATF#k={s}"), plain, None, true),
+            (invite_link(&room(temp, None), Some(s)), format!("https://example.org/t/0H4N-1NFB-KRKK-RY8Z-3HVT#k={s}"), temp, None, true),
+            (invite_link(&room(temp, Some("a&k=b #k=c")), Some(s)), format!("https://example.org/t/0H4N-1NFB-KRKK-RY8Z-3HVT?title=a%26k%3Db%20%23k%3Dc&#k={s}"), temp, Some("a&k=b #k=c"), true),
+            (format!("backseat://join/{plain}?server=wss%3A%2F%2Fexample.org%2Fws&k={s}"), String::new(), plain, None, true),
+            (format!("backseat://join/{temp}?title=Fri&server=wss%3A%2F%2Fexample.org%2Fws&k={s}"), String::new(), temp, Some("Fri"), true),
+            (format!("Join me in “x#k=y”: https://example.org/j/8TJB-5QCW-EATF#k={} .", s.to_lowercase()), String::new(), plain, None, false),
+        ] {
+            assert!(want.is_empty() || link == want, "{link}");
+            assert_eq!(parse_secret(&link).as_deref(), Some(s), "{link}");
+            assert_eq!(parse_code(&link).as_deref(), Some(code), "{link}");
+            assert_eq!(parse_title(&link).as_deref(), title, "{link}");
+            assert_eq!(parse_server(&link).as_deref(), Some("wss://example.org/ws").filter(|_| server), "{link}");
+        }
+        for none in ["8TJB-5QCW-EATF", "https://example.org/j/8TJB-5QCW-EATF", "https://example.org/j/8TJB-5QCW-EATF#k=short", "https://example.org/j/8TJB-5QCW-EATF#mark=0123456789ABCDEFGHJKMNPQRS", "k=0123456789ABCDEFGHJKMNPQRS"] {
+            assert_eq!(parse_secret(none), None, "{none}");
+        }
     }
 }
 

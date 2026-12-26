@@ -10,14 +10,16 @@ mod seltext;
 mod dialogs;
 mod theme;
 mod thumbs;
+mod attach;
 mod background;
+mod disk;
 mod unsent;
+mod drafts;
 mod layout;
 mod rows;
 mod search_ui;
 mod api_chat;
 mod phone_ui;
-mod picker;
 mod i18n;
 mod join;
 mod room;
@@ -38,6 +40,7 @@ mod player_ui;
 mod tray;
 mod autostart;
 mod place;
+mod system;
 mod api;
 
 use crate::ui::Keyed as _;
@@ -48,12 +51,11 @@ use gpui_kit::*;
 
 actions!(backseat, [VideoBadge, VideoStats, VideoFullscreen, VideoWindowed]);
 use i18n::{t, tf, tu};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use system::window;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::Duration;
-
-/// The main window's HWND, for showing and hiding it from the tray and other threads.
-static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// The current theme's colours (`theme`), read at each draw.
 pub(crate) mod color {
@@ -235,7 +237,7 @@ pub(crate) fn settings() -> serde_json::Map<String, serde_json::Value> {
 }
 
 pub(crate) fn set_setting(key: &str, value: serde_json::Value) {
-    let saved = core::state_update(|state| {
+    core::state_update(|state| {
         let mut s = match state.remove("settings") {
             Some(serde_json::Value::Object(m)) => m,
             _ => Default::default(),
@@ -243,9 +245,6 @@ pub(crate) fn set_setting(key: &str, value: serde_json::Value) {
         s.insert(key.into(), value);
         state.insert("settings".into(), serde_json::Value::Object(s));
     });
-    if let Err(e) = saved {
-        eprintln!("state: {e}");
-    }
 }
 
 /// Shows the game we play to the others in `room` or not (`core::games::shared_in`).
@@ -271,7 +270,7 @@ impl Shell {
         rooms.retain(|r| !copies(r, &all));
         if rooms.len() != before {
             eprintln!("rooms: {} copies with no server dropped", before - rooms.len());
-            let _ = core::state_update(|st| {
+            core::state_update(|st| {
                 st.insert("rooms".into(), serde_json::Value::Array(rooms.iter().map(Room::to_json).collect()));
             });
         }
@@ -361,7 +360,7 @@ impl Shell {
                 }
                 // Chat: a message in the chat on screen makes no sound while we are in front; new
                 // unread messages while we are not flash the taskbar button (until we come).
-                let front = in_front(window.is_window_active() || dialog_window::dialog_in_front());
+                let front = in_front(window.is_window_active() || system::dialog::in_front());
                 core::chats::set_focused(front);
                 flash_on_unread(front);
                 if !s.snap.connected {
@@ -596,7 +595,13 @@ impl Shell {
         self.remember(&r);
         let core = self.core.clone();
         let (r_room, wanted) = (r.room.clone(), r.clone());
-        let task = cx.background_executor().spawn(async move { core::connect(&core, &r.server, &r.room, &r.name, r.title.as_deref()) });
+        let secret = self.secret_for(&r);
+        let task = background::run(cx, "joining", move || {
+            if let Some(s) = secret {
+                core::chats::came_with_secret(&r.room, &s);
+            }
+            core::connect(&core, &r.server, &r.room, &r.name, r.title.as_deref())
+        });
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let mut result = task.await;
             let _ = this.update(cx, |s, cx| {
@@ -657,14 +662,21 @@ impl Shell {
     fn handle_link(&mut self, link: &str, cx: &mut Context<Self>) {
         let Some(code) = join::parse_code(link) else { return };
         let title = join::parse_title(link);
+        let secret = join::parse_secret(link).map(|s| (code.clone(), s));
         if self.current.as_ref().is_some_and(|c| c.room == code) {
             self.asked = None;
+            // (Joined by the code before: the link says more.)
+            if let Some((room, s)) = secret {
+                background::start(cx, "keeping an invite's secret", move || core::chats::came_with_secret(&room, &s)).detach();
+            }
             return;
         }
         if let Some(known) = self.rooms.iter().find(|r| r.room == code).cloned() {
+            self.join.secret = secret;
             self.open_room(known, cx);
             return;
         }
+        self.join.secret = secret;
         // The link's own server first (the invite page names it), then the settings'.
         let server = core::built_in()
             .map(String::from)
@@ -717,8 +729,7 @@ impl Shell {
             let (scope, name) = (scope.clone(), r.label());
             ui::radio(id, t(key), right == want).when(server_deny, |d| d.opacity(0.5)).on_click(cx.listener(move |this, _, _, cx| {
                 this.room_menu = None;
-                let (scope, name) = (scope.clone(), name.clone());
-                cx.background_executor().spawn(async move { file_rights::set(&scope, want, &name) }).detach();
+                file_rights::change(scope.clone(), want, name.clone());
                 cx.notify();
             }))
         };
@@ -732,7 +743,7 @@ impl Shell {
             })
             .child(ui::item("rm-invite", "icons/user-plus.svg", t("rooms.copy_invite"), None).on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                 this.room_menu = None;
-                this.copy_invite_at(&r2, e.position(), cx);
+                this.copy_invite(&r2, e.position(), cx);
             })))
             .child(ui::item("rm-rename", "icons/pencil.svg", t("rooms.rename"), None).on_click(cx.listener(move |this, _, w, cx| this.rename_from_menu(r3.clone(), w, cx))))
             .child(ui::hr())
@@ -776,28 +787,36 @@ impl Shell {
         )
     }
 
-    /// Copies a room's invite (a code room: text with the link and code; an older room: its name).
-    pub(crate) fn copy_invite(&mut self, r: &Room, cx: &mut Context<Self>) {
-        let code = if join::is_code(&r.room) { join::fmt_code(&r.room) } else { r.room.clone() };
-        let text = if join::is_code(&r.room) { tf("invite.text", &[("title", &r.label()), ("code", &code), ("link", &join::invite_link(r))]).to_string() } else { code.clone() };
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.copied = Some((r.room.clone(), std::time::Instant::now()));
-        if core::testing() {
-            eprintln!("test: invite copied {code}");
-        }
-        cx.notify();
-        // The button's check mark goes after a moment.
+    /// Copies a room's invite (a code room: text with its link; an older room: its name) from a
+    /// click at `at`: "Copied" shows there.
+    pub(crate) fn copy_invite(&mut self, r: &Room, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let (r, is_code) = (r.clone(), join::is_code(&r.room));
+        // The room's secret is in the store. (An older room's name is no link: it carries none.)
+        let room = r.room.clone();
+        let secret = background::start(cx, "an invite's secret", move || is_code.then(|| core::chats::invite_secret(&room)).flatten());
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+            let secret = secret.await.ok().flatten();
+            let _ = this.update(cx, |s, cx| {
+                let text = if is_code { tf("invite.text", &[("title", &r.label()), ("link", &join::invite_link(&r, secret.as_deref()))]).to_string() } else { r.room.clone() };
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                s.copied = Some((r.room.clone(), std::time::Instant::now()));
+                if core::testing() {
+                    eprintln!("test: invite copied {}", if is_code { join::fmt_code(&r.room) } else { r.room.clone() });
+                }
+                // (No secret: the store did not take it.)
+                let said = match (is_code, &secret) {
+                    (true, Some(_)) => "room.copied",
+                    (true, None) => "room.copied_no_secret",
+                    (false, _) => "room.copied_plain",
+                };
+                tip::flash(&t(said), at, cx);
+                cx.notify();
+            });
+            // The button's check mark goes after a moment.
             cx.background_executor().timer(notice::COPIED).await;
             let _ = this.update(cx, |_, cx| cx.notify());
         })
         .detach();
-    }
-
-    /// The same from a click at `at`: "Copied" shows there at once.
-    pub(crate) fn copy_invite_at(&mut self, r: &Room, at: Point<Pixels>, cx: &mut Context<Self>) {
-        self.copy_invite(r, cx);
-        tip::flash(&t(if join::is_code(&r.room) { "room.copied" } else { "room.copied_plain" }), at, cx);
     }
 
     /// This room's invite was copied a moment ago.
@@ -855,7 +874,7 @@ impl Shell {
             self.current.take_if(|c| c.same(r));
         }
         core::leave_background(&self.core, &r.room);
-        let _ = core::state_update(|state| {
+        core::state_update(|state| {
             state.insert("rooms".into(), serde_json::Value::Array(self.rooms.iter().map(Room::to_json).collect()));
         });
         self.keep_rooms();
@@ -880,7 +899,7 @@ impl Shell {
         for x in self.rooms.iter_mut().filter(|x| x.same(r)) {
             *x = next.clone();
         }
-        let _ = core::state_update(|state| {
+        core::state_update(|state| {
             state.insert("rooms".into(), serde_json::Value::Array(self.rooms.iter().map(Room::to_json).collect()));
         });
         // Joining again after a lost connection counts too: that rejoin is under the old name.
@@ -912,7 +931,7 @@ impl Shell {
             let mut first = true;
             loop {
                 let Ok(core) = this.update(cx, |s, _| s.core.clone()) else { return };
-                let r = ex.spawn(async move { core::check_update(&core) }).await;
+                let r = cx.update(|cx| background::run(cx, "looking for an update", move || core::check_update(&core))).await;
                 let install = first && settings().get("autoUpdate").and_then(|v| v.as_bool()) != Some(false);
                 let newer = r.as_ref().is_ok_and(|r| r.newer);
                 let _ = this.update(cx, |s, cx| {
@@ -932,7 +951,7 @@ impl Shell {
                         return;
                     };
                     if let Some(core) = core {
-                        let quit = ex.spawn(async move { core::install_update(&core) }).await;
+                        let quit = cx.update(|cx| background::run(cx, "the update", move || core::install_update(&core))).await;
                         match quit {
                             Ok(true) => {
                                 let _ = cx.update(|cx| cx.quit());
@@ -954,13 +973,11 @@ impl Shell {
         .detach();
     }
 
-    /// Runs a slower core call (`core::in_order`: in the order asked, off the UI thread) and
-    /// draws again once it is done.
-    pub(crate) fn in_order_then_tick(&mut self, f: impl FnOnce() + Send + 'static, cx: &mut Context<Self>) {
-        let rx = core::in_order(f);
+    /// Draws again once an action in a queue (`core::queue`) is done.
+    pub(crate) fn tick_after(&mut self, done: Receiver<()>, cx: &mut Context<Self>) {
+        let done = background::start(cx, "an action", move || done.recv());
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
-            let ex = cx.background_executor().clone();
-            let _ = ex.spawn(async move { rx.recv() }).await;
+            let _ = done.await;
             let _ = this.update(cx, |s, cx| {
                 s.snap.voice = core::voice_view(&s.core);
                 s.tick(cx);
@@ -999,13 +1016,10 @@ impl Shell {
             Some(x) => *x = r.clone(),
             None => self.rooms.push(r.clone()),
         }
-        let saved = core::state_update(|state| {
+        core::state_update(|state| {
             state.insert("rooms".into(), serde_json::Value::Array(self.rooms.iter().map(Room::to_json).collect()));
             state.insert("lastRoom".into(), r.to_json());
         });
-        if let Err(e) = saved {
-            eprintln!("state: {e}");
-        }
         self.keep_rooms();
     }
 
@@ -1034,7 +1048,7 @@ impl Shell {
             self.snap.connected,
             self.snap.room,
             peers.join(","),
-            window_visible(),
+            window::is_visible(window::main()),
             self.join_shown(),
             self.error.as_deref().unwrap_or("-"),
             self.join.error.as_deref().unwrap_or("-"),
@@ -1226,8 +1240,7 @@ impl Shell {
                     })),
             )
             .child(icon_button("voice-leave", "icons/phone-off.svg", t("voice.leave")).text_color(rgb(ui::DANGER_TEXT)).on_click(cx.listener(|s, _, _, cx| {
-                let c = s.core.clone();
-                s.in_order_then_tick(move || core::leave_voice(&c), cx);
+                s.tick_after(core::leave_voice(&s.core), cx);
             })))
     }
 
@@ -1239,12 +1252,12 @@ impl Shell {
     /// Opening the microphone may take a moment: off the UI thread.
     pub(crate) fn join_voice_then(&mut self, cx: &mut Context<Self>, done: Option<api::Done>) {
         let core = self.core.clone();
-        let task = cx.background_executor().spawn(async move { core::join_voice(&core) });
+        let task = background::run(cx, "joining voice", move || core::join_voice(&core));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
                 if let Err(e) = &result {
-                    let text = if e == core::SETTLE_BUSY { t("notice.last_action_busy") } else { tf("voice.failed", &[("e", e)]) };
+                    let text = if e == core::QUEUE_BUSY { t("notice.last_action_busy") } else { tf("voice.failed", &[("e", e)]) };
                     s.problem(text, Some(notice::Again::Voice));
                 }
                 s.snap.voice = core::voice_view(&s.core);
@@ -1327,7 +1340,7 @@ impl Shell {
         }
         self.installing = self.update.as_ref().map(|u| u.latest.clone());
         let core = self.core.clone();
-        let task = cx.background_executor().spawn(async move { core::install_update(&core) });
+        let task = background::run(cx, "the update", move || core::install_update(&core));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let r = task.await;
             let _ = this.update(cx, |s, cx| {
@@ -1362,11 +1375,7 @@ fn flash_on_unread(front: bool) {
         eprintln!("test: chat would flash the taskbar ({total} unread)");
         return;
     }
-    use windows::Win32::UI::WindowsAndMessaging::{FlashWindowEx, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY};
-    let info = FLASHWINFO { cbSize: std::mem::size_of::<FLASHWINFO>() as u32, hwnd: hwnd(), dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG, uCount: 0, dwTimeout: 0 };
-    unsafe {
-        let _ = FlashWindowEx(&info);
-    }
+    window::flash(window::main());
 }
 
 /// The "BETA" badge: small, bold, on orange.
@@ -1503,7 +1512,9 @@ impl Render for Shell {
         self.sync_tiles(window, cx);
         self.theater_chat_to_room(window, cx);
         self.sync_chat(cx);
+        self.box_to_chat(window, cx);
         self.give_back_unsent(window, cx);
+        self.look_at_files(cx);
         self.chat_images(cx);
         self.sync_dialog_window(cx);
         // In its own window (`dialog_window`) unless it is one drawn here.
@@ -1588,7 +1599,7 @@ impl Render for Shell {
 
 // Icons (lucide): gpui-kit's default set for its components, plus the few this app uses that
 // the default set leaves out. Only these are in the exe, not the whole catalog.
-gpui_kit::assets::icon_assets!(ExtraIcons, [Server, Link, Volume1, Clock, UserPlus, LogOut, Volume2, VolumeX, SquareArrowOutUpRight, PictureInPicture, Maximize, Plus, Settings, Monitor, Mic, MicOff, Headphones, HeadphoneOff, PhoneOff, Zap, Link2, MessageSquare, Send, AtSign, Play, Paperclip, File, Image, Users, SlidersHorizontal, MonitorOff, Activity, Gamepad2, ScreenShare, FolderOpen, TvMinimalPlay, Minimize, WifiOff, RefreshCw, TriangleAlert, X, Power, Pencil, LogIn, EyeOff, Reply, Ticket, Languages, User, Eye, Code]);
+gpui_kit::assets::icon_assets!(ExtraIcons, [Server, Link, Volume1, Clock, UserPlus, LogOut, Volume2, VolumeX, SquareArrowOutUpRight, PictureInPicture, Maximize, Plus, Settings, Monitor, Mic, MicOff, Headphones, HeadphoneOff, PhoneOff, Zap, Link2, MessageSquare, Send, AtSign, Play, Paperclip, File, Image, Users, SlidersHorizontal, MonitorOff, Activity, Gamepad2, ScreenShare, FolderOpen, TvMinimalPlay, Minimize, WifiOff, RefreshCw, TriangleAlert, X, Power, Pencil, LogIn, EyeOff, Reply, Ticket, Languages, User, Eye, Code, Shield, ShieldCheck]);
 
 /// Every icon the code names is in the exe: one that is not shows as nothing.
 #[cfg(test)]
@@ -1598,10 +1609,8 @@ mod icon_tests {
     // `core::prelude`'s: gpui brings its own `test` attribute.
     #[::core::prelude::v1::test]
     fn every_icon_is_there() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut missing = std::collections::BTreeSet::new();
-        for file in std::fs::read_dir(dir).unwrap() {
-            let text = std::fs::read_to_string(file.unwrap().path()).unwrap_or_default();
+        for (_, text) in super::sources() {
             for part in text.split("\"icons/").skip(1) {
                 let path = format!("icons/{}", part.split('"').next().unwrap_or_default());
                 if path.ends_with(".svg") && !matches!(super::AppAssets.load(&path), Ok(Some(_))) {
@@ -1616,17 +1625,76 @@ mod icon_tests {
     /// which has a window of its own.
     #[::core::prelude::v1::test]
     fn no_tooltip_inside_the_window() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mark = concat!(".tool", "tip(");
-        for file in std::fs::read_dir(dir).unwrap() {
-            let path = file.unwrap().path();
-            let text = std::fs::read_to_string(&path).unwrap_or_default();
+        for (path, text) in super::sources() {
             for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with("//")) {
                 for after in line.split(mark).skip(1) {
                     assert!(after.starts_with("tip(") || after.starts_with("tip::tip(") || after.starts_with("crate::tip::tip("), "{}:{}: {line}", path.display(), n + 1);
                 }
             }
         }
+    }
+}
+
+/// Every source file of the app, for tests of the rules in ARCHITECTURE.md.
+#[cfg(test)]
+fn sources() -> Vec<(std::path::PathBuf, String)> {
+    let (mut dirs, mut out) = (vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")], vec![]);
+    while let Some(dir) = dirs.pop() {
+        for file in std::fs::read_dir(dir).unwrap() { // disk: a test's own
+            let path = file.unwrap().path();
+            if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap(); // disk: a test's own
+                out.push((path, text));
+            } else if path.is_dir() { // disk: a test's own
+                dirs.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// Files are touched in `disk` only, which says so when that is done on the window's thread
+/// (`chat::ui_thread`): drawing and clicks must not wait for a slow disk.
+#[cfg(test)]
+mod disk_tests {
+    /// What touches the disk in `text`, but its test modules and lines marked with `KEPT`.
+    fn found(text: &str) -> Vec<(usize, &str)> {
+        // (In two parts: this file is read too.)
+        const DISK: [&str; 11] = [concat!("std::", "fs"), concat!("fs", "::"), concat!("File::", "open"), concat!("File::", "create"), concat!("ImageReader::", "open"), concat!(".is_", "file()"), concat!(".is_", "dir()"), concat!(".exi", "sts()"), concat!(".meta", "data()"), concat!(".read_", "dir()"), concat!("Command::", "new")];
+        const KEPT: &str = "// disk: a test's own";
+        let (mut out, mut test, mut skip) = (vec![], false, false);
+        for (n, line) in text.lines().enumerate() {
+            if skip {
+                skip = line != "}";
+            } else if std::mem::replace(&mut test, line.trim() == "#[cfg(test)]") && line.starts_with("mod ") {
+                skip = !line.ends_with(';');
+            } else if !line.trim_start().starts_with("//") && !line.ends_with(KEPT) && DISK.iter().any(|d| line.contains(d)) {
+                out.push((n + 1, line.trim()));
+            }
+        }
+        out
+    }
+
+    #[::core::prelude::v1::test]
+    fn files_are_touched_in_one_module() {
+        let mut seen = 0;
+        for (path, text) in super::sources() {
+            if path.ends_with("disk.rs") {
+                assert!(!found(&text).is_empty(), "the search finds nothing where files are touched");
+                continue;
+            }
+            seen += 1;
+            assert_eq!(found(&text), [], "{}: files belong in disk.rs, called off the UI thread", path.display());
+        }
+        assert!(seen > 20);
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_search_sees_code_and_not_its_tests() {
+        let read = concat!("std::", "fs::read(p)");
+        let text = format!("fn a() {{\n    {read};\n}}\n// {read}\n#[cfg(test)]\nmod tests {{\n    {read}\n}}\n{read} // disk: a test's own\nfn b() {{ {read} }}\n");
+        assert_eq!(found(&text).iter().map(|f| f.0).collect::<Vec<_>>(), [2, 10]);
     }
 }
 
@@ -1648,98 +1716,12 @@ impl AssetSource for AppAssets {
     }
 }
 
-/// GPUI (gpui_platform_windows 0.3.0, `handle_size_msg`) does not resize its drawing surface on the
-/// first WM_SIZE after the window was minimized (it counts on a call that is not there): a window
-/// that came back at another size, moved by Windows to another monitor meanwhile (the user's
-/// monitor turned off, 2026-12-06), drew only its old size, the rest see-through, until dragged.
-/// After that first WM_SIZE, the window's size now goes to GPUI once more, as a plain WM_SIZE
-/// (posted: GPUI is done with the first one by then). STREAMER_DEBUG_NO_RESTORE_RESIZE: not.
-fn resize_after_restore(hwnd: isize) {
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
-    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsZoomed, PostMessageW, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, WM_APP, WM_SIZE};
-    const AGAIN: u32 = WM_APP + 0x51;
-    static MINIMIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
-        unsafe {
-            if msg == AGAIN {
-                let mut r = RECT::default();
-                if GetClientRect(h, &mut r).is_ok() && r.right > 0 && r.bottom > 0 {
-                    let kind = if IsZoomed(h).as_bool() { SIZE_MAXIMIZED } else { SIZE_RESTORED };
-                    let size = ((r.bottom as u32 & 0xffff) << 16) | (r.right as u32 & 0xffff);
-                    eprintln!("window: size {}x{} again after a restore", r.right, r.bottom);
-                    return DefSubclassProc(h, WM_SIZE, WPARAM(kind as usize), LPARAM(size as isize));
-                }
-                return LRESULT(0);
-            }
-            let out = DefSubclassProc(h, msg, wp, lp);
-            if msg == WM_SIZE {
-                if wp.0 == SIZE_MINIMIZED as usize {
-                    MINIMIZED.store(true, Ordering::SeqCst);
-                } else if MINIMIZED.swap(false, Ordering::SeqCst) {
-                    let _ = PostMessageW(Some(h), AGAIN, WPARAM(0), LPARAM(0));
-                }
-            }
-            out
-        }
-    }
-    if std::env::var_os("STREAMER_DEBUG_NO_RESTORE_RESIZE").is_some() {
-        return;
-    }
-    unsafe {
-        let _ = SetWindowSubclass(HWND(hwnd as *mut _), Some(proc), 0x5153, 0);
-    }
-}
-
-/// A click in the main window (the chat's box, a button) takes the keyboard back from a video
-/// window: a click on a picture gives the video the keys (its own process: F11, Esc, T), and
-/// GPUI does not ask for them again, so the chat's box took no typing after it (2026-12-06).
-/// STREAMER_DEBUG_KEYS_STAY_IN_VIDEO: not (the spoiled variant).
-fn keys_back_on_click(hwnd: isize) {
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
-    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
-    use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN};
-    unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
-        unsafe {
-            if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) && GetFocus() != h {
-                if std::env::var_os("STREAMER_APP_TEST_GPUI").is_some() {
-                    eprintln!("window: keys back from a video window");
-                }
-                let _ = SetFocus(Some(h));
-            }
-            DefSubclassProc(h, msg, wp, lp)
-        }
-    }
-    if std::env::var_os("STREAMER_DEBUG_KEYS_STAY_IN_VIDEO").is_some() {
-        return;
-    }
-    unsafe {
-        let _ = SetWindowSubclass(HWND(hwnd as *mut _), Some(proc), 0x5155, 0);
-    }
-}
-
-fn hwnd() -> windows::Win32::Foundation::HWND {
-    windows::Win32::Foundation::HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _)
-}
-
 /// Whether we are in front: GPUI's "active" and, on Windows, also Windows' own foreground
 /// window being ours (or a dialog of ours). GPUI's alone could stay on with another program in
 /// front: a room's chat on screen then made no sound for a new message (2026-12-01; on the hidden
 /// desktop of the tests it is on throughout).
 fn in_front(active: bool) -> bool {
-    #[cfg(windows)]
-    if MAIN_HWND.load(Ordering::SeqCst) != 0 {
-        use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetForegroundWindow, GA_ROOTOWNER};
-        let fg = unsafe { GetForegroundWindow() };
-        let ours = fg == hwnd() || unsafe { GetAncestor(fg, GA_ROOTOWNER) } == hwnd();
-        return active && ours;
-    }
-    active
-}
-
-fn window_visible() -> bool {
-    unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd()).as_bool() }
+    active && (window::main() == 0 || window::is_front(window::main()))
 }
 
 /// The main window was not shown yet: `place::first_show` does it.
@@ -1747,30 +1729,23 @@ static FIRST_SHOW: AtomicBool = AtomicBool::new(true);
 
 /// Brings the main window back (the tray, a later start).
 pub fn show_main_window() {
-    use windows::Win32::UI::WindowsAndMessaging::*;
-    if MAIN_HWND.load(Ordering::SeqCst) == 0 {
+    let h = window::main();
+    if h == 0 {
         return;
     }
-    let first = FIRST_SHOW.swap(false, Ordering::SeqCst);
-    unsafe {
-        let h = hwnd();
-        if first {
-            place::first_show(h);
-        } else {
-            let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
-        }
-        let _ = SetForegroundWindow(h);
+    if FIRST_SHOW.swap(false, Ordering::SeqCst) {
+        place::first_show(h);
+    } else {
+        window::show(h);
     }
+    window::to_front(h);
 }
 
 pub(crate) fn hide_main_window() {
-    use windows::Win32::UI::WindowsAndMessaging::*;
     // A tooltip shown just then stayed on the desktop.
     tip::clear();
-    place::keep(hwnd(), true);
-    unsafe {
-        let _ = ShowWindow(hwnd(), SW_HIDE);
-    }
+    place::keep(window::main(), true);
+    window::hide(window::main());
 }
 
 /// Tests only: STREAMER_APP_TEST_GPUI=close asks the window to close at +8 s (as its X
@@ -1781,10 +1756,7 @@ fn test_actions(cx: &mut Context<Shell>) {
     }
     cx.spawn(async move |_, cx: &mut AsyncApp| {
         cx.background_executor().timer(Duration::from_secs(8)).await;
-        unsafe {
-            use windows::Win32::UI::WindowsAndMessaging::*;
-            let _ = PostMessageW(Some(hwnd()), WM_CLOSE, Default::default(), Default::default());
-        }
+        window::ask_to_close(window::main());
         eprintln!("test: close asked");
         cx.background_executor().timer(Duration::from_secs(4)).await;
         show_main_window();
@@ -1828,6 +1800,7 @@ fn main() {
     // later start) shows it.
     let hidden = autostart::started_by_windows() && !autostart::opens_window();
     gpui_kit::application().with_assets(AppAssets).run(move |cx: &mut App| {
+        chat::ui_thread::starts_here();
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         // The saved colour theme (Graphite unless chosen), for our own drawing and for the
@@ -1852,21 +1825,21 @@ fn main() {
         };
         let c = core.clone();
         let opened = gpui_kit::open_window(options, cx, move |window, cx| {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            if let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) {
-                MAIN_HWND.store(h.hwnd.get(), Ordering::SeqCst);
-                resize_after_restore(h.hwnd.get());
-                keys_back_on_click(h.hwnd.get());
+            let main = window::of(window);
+            if main != 0 {
+                window::set_main(main);
+                window::resize_after_restore(main);
+                window::keys_back_on_click(main);
+                window::watch_drags(main);
                 // Video windows go inside the main window (the UI gives each a place).
-                media::present::set_default_parent(h.hwnd.get());
+                media::present::set_default_parent(main);
             }
             // Closing hides the window in the tray (the default); the tray's Quit ends the app.
             let close = c.clone();
             window.on_window_should_close(cx, move |_, cx| {
                 if close.close_to_tray.load(Ordering::SeqCst) {
                     // The window goes, and the microphone test with it.
-                    let c = close.clone();
-                    let _ = core::in_order(move || core::stop_mic_test(&c));
+                    core::set_mic_test(&close, false);
                     hide_main_window();
                     eprintln!("window: hidden in the tray");
                     return false;
@@ -1907,7 +1880,7 @@ fn main() {
             let opened = opened.await;
             // Outside the update: showing it sends the window messages that need one.
             if opened.is_ok() && !hidden && FIRST_SHOW.swap(false, Ordering::SeqCst) {
-                place::first_show(hwnd());
+                place::first_show(window::main());
             }
             cx.update(|cx| {
                 if let Err(e) = opened {
@@ -1928,4 +1901,6 @@ fn main() {
         })
         .detach();
     });
+    // What changed after the rooms were left (`leave_everything` waits for the rest).
+    core::state_written();
 }

@@ -6,14 +6,11 @@
 //! until the user moves the window, so it goes back once that monitor is on again. Windows' own
 //! moves (a monitor turned off, a game changing the resolution) are not taken for the user's.
 
+use crate::system::screens::{self, monitors, put, Monitor, Rect, Show};
+use crate::system::window;
 use backseat_core as core;
 use serde_json::json;
-use std::sync::atomic::Ordering;
 use std::sync::Mutex;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::HiDpi::*;
-use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// The size of the first start (logical px of what is inside the window).
 const FIRST_SIZE: (i32, i32) = (1280, 800);
@@ -21,14 +18,6 @@ const FIRST_SIZE: (i32, i32) = (1280, 800);
 const GRIP: i32 = 100;
 /// How long after a change of the monitors the window's moves are Windows' own (seconds).
 const SETTLE: u8 = 3;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Rect {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-}
 
 impl Rect {
     fn overlap(&self, o: &Rect) -> (i32, i32) {
@@ -42,22 +31,6 @@ impl Rect {
     fn centered(w: i32, h: i32, o: &Rect) -> Rect {
         Rect { x: o.x + (o.w - w) / 2, y: o.y + (o.h - h) / 2, w, h }.inside(o)
     }
-}
-
-impl From<RECT> for Rect {
-    fn from(r: RECT) -> Rect {
-        Rect { x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct Monitor {
-    name: String,
-    whole: Rect,
-    /// Without the taskbar.
-    work: Rect,
-    dpi: i32,
-    primary: bool,
 }
 
 impl Monitor {
@@ -98,7 +71,21 @@ impl Place {
     }
 
     /// Where to open on the monitors there are now; None without any.
+    ///
+    /// Windows maximizes a window on the monitor its normal place is on. That of a window
+    /// dragged to the top of another monitor stays on the one it came from, so it is moved over.
     fn fit(&self, monitors: &[Monitor]) -> Option<Rect> {
+        let (r, on) = self.normal(monitors)?;
+        let area = |m: &Monitor| {
+            let (w, h) = r.overlap(&m.whole);
+            w.max(0) as i64 * h.max(0) as i64
+        };
+        let elsewhere = area(on) == 0 || monitors.iter().any(|m| area(m) > area(on));
+        Some(if self.maximized && elsewhere { Rect::centered(r.w, r.h, &on.work) } else { r })
+    }
+
+    /// Its place when not maximized, and the monitor it opens on.
+    fn normal<'a>(&self, monitors: &'a [Monitor]) -> Option<(Rect, &'a Monitor)> {
         // Windows may number the monitors anew: the one in the same spot first.
         let same_spot = |m: &&Monitor| m.whole == self.on && m.dpi == self.dpi;
         if let Some(m) = monitors.iter().find(|m| same_spot(m) && m.name == self.monitor).or_else(|| monitors.iter().find(same_spot)) {
@@ -108,16 +95,16 @@ impl Place {
                 let (w, h) = title.overlap(&m.work);
                 w >= GRIP && h >= title.h / 2
             });
-            return Some(if reachable { self.rect } else { self.rect.inside(&m.work) });
+            return Some((if reachable { self.rect } else { self.rect.inside(&m.work) }, m));
         }
         let scaled = |v: i32, m: &Monitor| (v as i64 * m.dpi as i64 / self.dpi as i64) as i32;
         // The same one, at another resolution, scale or spot.
         if let Some(m) = monitors.iter().find(|m| m.name == self.monitor) {
             let r = Rect { x: m.whole.x + scaled(self.rect.x - self.on.x, m), y: m.whole.y + scaled(self.rect.y - self.on.y, m), w: scaled(self.rect.w, m), h: scaled(self.rect.h, m) };
-            return Some(r.inside(&m.work));
+            return Some((r.inside(&m.work), m));
         }
         let m = primary(monitors)?;
-        Some(Rect::centered(scaled(self.rect.w, m), scaled(self.rect.h, m), &m.work))
+        Some((Rect::centered(scaled(self.rect.w, m), scaled(self.rect.h, m), &m.work), m))
     }
 }
 
@@ -132,29 +119,43 @@ struct Keeper {
     kept: Place,
     seen: Place,
     settle: u8,
+    /// The user moved it by hand and that is not saved yet.
+    by_hand: bool,
 }
 
 impl Keeper {
     fn new(monitors: Vec<Monitor>, at: Place) -> Keeper {
-        Keeper { monitors, kept: at.clone(), seen: at, settle: 0 }
+        Keeper { monitors, kept: at.clone(), seen: at, settle: 0, by_hand: false }
     }
 
     /// Once a second, and with `last` as the window goes: the place to save, if any.
-    fn look(&mut self, monitors: Vec<Monitor>, now: Place, last: bool) -> Option<Place> {
+    /// `by_hand`: the user dragged it since the last look. That counts also while the monitors
+    /// change: right after a start of the PC they do, and the window is dragged at once.
+    fn look(&mut self, monitors: Vec<Monitor>, now: Place, by_hand: bool, last: bool) -> Option<Place> {
+        self.by_hand |= by_hand;
         if !same_monitors(&self.monitors, &monitors) {
+            eprintln!("window: monitors changed, {} before, {} now", self.monitors.len(), monitors.len());
             self.monitors = monitors;
             self.settle = SETTLE;
         }
+        // Not while it is being dragged.
+        let still = self.seen == now || last;
+        self.seen = now.clone();
         if self.settle > 0 {
             self.settle -= 1;
-            self.kept = now.clone();
-            self.seen = now;
+            if !self.by_hand {
+                if self.kept != now {
+                    eprintln!("window: moved by Windows to {:?}, not saved", now.rect);
+                }
+                self.kept = now;
+                return None;
+            }
+        }
+        if !still {
             return None;
         }
-        // Not while it is being dragged.
-        let still = self.seen == now;
-        self.seen = now.clone();
-        if (!still && !last) || self.kept == now {
+        self.by_hand = false;
+        if self.kept == now {
             return None;
         }
         self.kept = now.clone();
@@ -175,7 +176,7 @@ fn test_size() -> Option<(i32, i32)> {
 /// The window's first showing, where it was left. Only now, not when it is made: started with
 /// Windows it can stay in the tray for hours, and the monitors change meanwhile.
 /// Not from inside a GPUI update: the window's messages come at once and need one of their own.
-pub fn first_show(h: HWND) {
+pub fn first_show(h: isize) {
     let mons = monitors();
     let test = test_size();
     let saved = core::state_load().get("window").and_then(Place::from_json).filter(|_| test.is_none());
@@ -183,19 +184,17 @@ pub fn first_show(h: HWND) {
         Some(p) => p,
         None => {
             let Some(m) = primary(&mons) else {
-                let _ = unsafe { ShowWindow(h, SW_SHOWNORMAL) };
+                screens::show_normal(h);
                 return;
             };
             let (w, hh) = test.unwrap_or(FIRST_SIZE);
-            let mut r = RECT { left: 0, top: 0, right: w * m.dpi / 96, bottom: hh * m.dpi / 96 };
-            let _ = unsafe { AdjustWindowRectExForDpi(&mut r, WINDOW_STYLE(GetWindowLongW(h, GWL_STYLE) as u32), false, WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32), m.dpi as u32) };
-            let r = Rect::from(r);
+            let r = screens::with_frame(h, w * m.dpi / 96, hh * m.dpi / 96, m.dpi);
             (Rect::centered(r.w, r.h, &m.work), false)
         }
     };
-    let show = if maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL };
+    let show = if maximized { Show::Maximized } else { Show::Normal };
     // First hidden: on a monitor of another scale GPUI resizes the window as it gets there.
-    put(h, rect, SW_HIDE);
+    put(h, rect, Show::Hidden);
     put(h, rect, show);
     if read(h).is_some_and(|p| p.rect != rect) {
         put(h, rect, show);
@@ -208,88 +207,28 @@ pub fn first_show(h: HWND) {
 }
 
 /// Saves the window's place if the user changed it (`last`: the window goes off the screen).
-pub fn keep(h: HWND, last: bool) {
+pub fn keep(h: isize, last: bool) {
     let mut keeper = KEEPER.lock().unwrap();
     let Some(k) = keeper.as_mut() else { return };
     let Some(now) = read(h) else { return };
-    if let Some(p) = k.look(monitors(), now, last) {
-        let saved = core::state_update(|s| {
+    if let Some(p) = k.look(monitors(), now, window::dragged(), last) {
+        core::state_update(|s| {
             s.insert("window".into(), p.to_json());
         });
-        eprintln!("window: place saved {:?}{}", p.rect, saved.err().map(|e| format!(" failed: {e}")).unwrap_or_default());
+        eprintln!("window: place saved {:?}{} on {}", p.rect, if p.maximized { " maximized" } else { "" }, p.monitor);
     }
 }
 
-/// A window placement counts from the corner of the monitor's work area, a window's rectangle
-/// from the monitor's: how far apart they are (a taskbar at the top or left).
-fn work_offset(r: &Rect) -> (i32, i32) {
-    let rc = RECT { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h };
-    monitor(unsafe { MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST) }).map_or((0, 0), |m| (m.work.x - m.whole.x, m.work.y - m.whole.y))
-}
-
-/// A placement, not `ShowWindow`: the first of those obeys the shortcut that started the app.
-fn put(h: HWND, r: Rect, show: SHOW_WINDOW_CMD) {
-    let (dx, dy) = work_offset(&r);
-    let rc = RECT { left: r.x - dx, top: r.y - dy, right: r.x - dx + r.w, bottom: r.y - dy + r.h };
-    let p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, showCmd: show.0 as u32, rcNormalPosition: rc, ..Default::default() };
-    if let Err(e) = unsafe { SetWindowPlacement(h, &p) } {
-        eprintln!("window: not placed: {e}");
-    }
-}
-
-/// None while there is nothing to keep: hidden, minimized or full screen (there the way back is
-/// a button that a new start does not show).
-fn read(h: HWND) -> Option<Place> {
-    unsafe {
-        let framed = GetWindowLongW(h, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0;
-        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || !framed {
-            return None;
-        }
-        let maximized = IsZoomed(h).as_bool();
-        let rect: Rect = if maximized {
-            let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-            GetWindowPlacement(h, &mut p).ok()?;
-            let r = Rect::from(p.rcNormalPosition);
-            let (dx, dy) = work_offset(&r);
-            Rect { x: r.x + dx, y: r.y + dy, ..r }
-        } else {
-            // Not its placement: that of a window snapped to a side is from before.
-            let mut r = RECT::default();
-            GetWindowRect(h, &mut r).ok()?;
-            r.into()
-        };
-        let m = monitor(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST))?;
-        Some(Place { rect, maximized, monitor: m.name, on: m.whole, dpi: m.dpi })
-    }
-}
-
-fn monitor(m: HMONITOR) -> Option<Monitor> {
-    let mut i = MONITORINFOEXW::default();
-    i.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    let (mut dpi, mut dpi_y) = (96u32, 96u32);
-    unsafe {
-        GetMonitorInfoW(m, &mut i as *mut _ as *mut MONITORINFO).ok().ok()?;
-        let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
-    }
-    let end = i.szDevice.iter().position(|c| *c == 0).unwrap_or(i.szDevice.len());
-    Some(Monitor { name: String::from_utf16_lossy(&i.szDevice[..end]), whole: i.monitorInfo.rcMonitor.into(), work: i.monitorInfo.rcWork.into(), dpi: dpi as i32, primary: i.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0 })
-}
-
-fn monitors() -> Vec<Monitor> {
-    unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, all: LPARAM) -> windows::core::BOOL {
-        let all = unsafe { &mut *(all.0 as *mut Vec<Monitor>) };
-        all.extend(monitor(m));
-        true.into()
-    }
-    let mut all: Vec<Monitor> = vec![];
-    let _ = unsafe { EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut all as *mut _ as isize)) };
-    all
+/// None while there is nothing to keep (`screens::spot`).
+fn read(h: isize) -> Option<Place> {
+    let s = screens::spot(h)?;
+    Some(Place { rect: s.rect, maximized: s.maximized, monitor: s.monitor.name, on: s.monitor.whole, dpi: s.monitor.dpi })
 }
 
 /// The main window's, once a second.
 pub fn tick() {
-    if crate::MAIN_HWND.load(Ordering::SeqCst) != 0 {
-        keep(crate::hwnd(), false);
+    if window::main() != 0 {
+        keep(window::main(), false);
     }
 }
 
@@ -341,6 +280,22 @@ mod tests {
         assert_eq!(p.fit(&[m[0].clone(), mon(5, 2560, 0, 1920, 1080, 96)]), Some(p.rect));
     }
 
+    /// Dragged from the first monitor to the top of another: its normal place is still on the first.
+    #[::core::prelude::v1::test]
+    fn maximized_opens_on_the_monitor_it_was_maximized_on() {
+        let m = three();
+        let rect = Rect { x: 1072, y: 300, w: 1296, h: 839 };
+        let p = |on: &Monitor, rect| Place { rect, maximized: true, monitor: on.name.clone(), on: on.whole, dpi: on.dpi };
+        assert_eq!(p(&m[1], rect).fit(&m), Some(Rect { x: 2872, y: 96, w: 1296, h: 839 }));
+        assert_eq!(p(&m[2], rect).fit(&m), Some(Rect { x: -2568, y: 624, w: 1296, h: 839 }));
+        // On the same one, also partly on the next: as it was.
+        assert_eq!(p(&m[0], rect).fit(&m), Some(rect));
+        let over = Rect { x: 1700, ..rect };
+        assert_eq!(p(&m[0], over).fit(&m), Some(over));
+        // Not maximized: where it was.
+        assert_eq!(Place { maximized: false, ..p(&m[1], rect) }.fit(&m), Some(rect));
+    }
+
     #[::core::prelude::v1::test]
     fn a_title_bar_out_of_reach_comes_back() {
         let m = [mon(1, 0, 0, 1920, 1080, 96)];
@@ -354,28 +309,49 @@ mod tests {
         let m = three();
         let (a, b, c) = (at(&m[2], -3000, 200, 1500, 900), at(&m[0], 100, 100, 1000, 600), at(&m[0], 300, 100, 1000, 600));
         let mut k = Keeper::new(m.clone(), a.clone());
-        assert_eq!(k.look(m.clone(), a.clone(), false), None);
+        assert_eq!(k.look(m.clone(), a.clone(), false, false), None);
         // Dragged: saved once it stands still, and once.
-        assert_eq!(k.look(m.clone(), b.clone(), false), None);
-        assert_eq!(k.look(m.clone(), b.clone(), false), Some(b.clone()));
-        assert_eq!(k.look(m.clone(), b.clone(), false), None);
+        assert_eq!(k.look(m.clone(), b.clone(), false, false), None);
+        assert_eq!(k.look(m.clone(), b.clone(), false, false), Some(b.clone()));
+        assert_eq!(k.look(m.clone(), b.clone(), false, false), None);
         // Closed right after a move, and right after only maximizing.
-        assert_eq!(k.look(m.clone(), c.clone(), true), Some(c.clone()));
+        assert_eq!(k.look(m.clone(), c.clone(), false, true), Some(c.clone()));
         let max = Place { maximized: true, ..c };
-        assert_eq!(k.look(m.clone(), max.clone(), true), Some(max));
+        assert_eq!(k.look(m.clone(), max.clone(), false, true), Some(max));
 
         // The third monitor off: Windows moves the window, a little later; that is not saved.
         let mut k = Keeper::new(m.clone(), a.clone());
         let two = m[..2].to_vec();
-        assert_eq!(k.look(two.clone(), a.clone(), false), None);
+        assert_eq!(k.look(two.clone(), a.clone(), false, false), None);
         for _ in 0..6 {
-            assert_eq!(k.look(two.clone(), b.clone(), false), None);
+            assert_eq!(k.look(two.clone(), b.clone(), false, false), None);
         }
-        assert_eq!(k.look(two.clone(), b.clone(), true), None);
+        assert_eq!(k.look(two.clone(), b.clone(), false, true), None);
         // The user moves it there: saved.
         let d = at(&m[0], 500, 100, 1000, 600);
-        assert_eq!(k.look(two.clone(), d.clone(), false), None);
-        assert_eq!(k.look(two, d.clone(), false), Some(d));
+        assert_eq!(k.look(two.clone(), d.clone(), false, false), None);
+        assert_eq!(k.look(two, d.clone(), false, false), Some(d));
+    }
+
+    /// The PC starts, the monitors come up one by one, the window is dragged at once.
+    #[::core::prelude::v1::test]
+    fn dragged_while_the_monitors_change_is_saved() {
+        let m = three();
+        let (a, b, c) = (at(&m[0], 1072, 300, 1296, 839), at(&m[1], 2700, 50, 1000, 700), at(&m[1], 2900, 50, 1000, 700));
+        let mut k = Keeper::new(m[..1].to_vec(), a.clone());
+        assert_eq!(k.look(m[..2].to_vec(), a.clone(), false, false), None);
+        assert_eq!(k.look(m[..2].to_vec(), b.clone(), true, false), None);
+        // The third one comes up before it was seen standing still.
+        assert_eq!(k.look(m.clone(), b.clone(), false, false), Some(b.clone()));
+        assert_eq!(k.look(m.clone(), b.clone(), false, false), None);
+        // Then Windows moves it: not saved.
+        assert_eq!(k.look(m.clone(), c.clone(), false, false), None);
+        assert_eq!(k.look(m.clone(), c, false, false), None);
+        // A click on the title bar moves nothing, and stands for no later move.
+        let mut k = Keeper::new(m.clone(), a.clone());
+        assert_eq!(k.look(m.clone(), a.clone(), true, false), None);
+        assert_eq!(k.look(m[..2].to_vec(), b.clone(), false, false), None);
+        assert_eq!(k.look(m[..2].to_vec(), b, false, false), None);
     }
 
     #[::core::prelude::v1::test]

@@ -89,11 +89,7 @@ pub fn save(s: &Settings) {
 /// than run with a known token.
 pub fn new_token() -> String {
     let mut b = [0u8; 16];
-    let ok = unsafe {
-        use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
-        BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG).is_ok()
-    };
-    if !ok {
+    if !crate::system::random(&mut b) {
         eprintln!("api: no random numbers for a token");
         return String::new();
     }
@@ -270,12 +266,10 @@ fn handle(core: &Arc<Core>, r: &Request) -> Reply {
             }
         }
         (_, true, ["voice", "leave"]) => {
-            // In order with the app's own voice calls (a microphone change rejoining meanwhile
-            // would bring the voice back), waited for here (this connection's own thread).
-            let c = core.clone();
-            match core::in_order(move || core::leave_voice(&c)).recv_timeout(Duration::from_secs(10)) {
+            // Waited for here: this connection's own thread.
+            match core::leave_voice(core).recv_timeout(Duration::from_secs(10)) {
                 Ok(()) => Reply::ok(status(core)),
-                Err(_) => conflict(core::SETTLE_BUSY.to_string()),
+                Err(_) => conflict(core::QUEUE_BUSY.to_string()),
             }
         }
         (_, true, ["voice", "mute"]) => {
@@ -314,7 +308,7 @@ fn handle(core: &Arc<Core>, r: &Request) -> Reply {
                 }
                 core::set_peer_volume(&c, id, v / 100.0);
                 // Kept as the voice menu keeps it: it comes back next time.
-                crate::heard::save_volume(core::devices::person(&snap.room, id).as_deref(), &p.name, v as f32);
+                crate::heard::save_volume(core::devices::heard_as(&snap.room, id).as_deref(), &p.name, v as f32);
                 // Their volume menu, if open, shows the old value: closed (it opens again right).
                 if s.voice_menu.as_ref().is_some_and(|m| m.id == id) {
                     s.voice_menu = None;
@@ -347,8 +341,10 @@ fn handle(core: &Arc<Core>, r: &Request) -> Reply {
         (_, true, ["live", "start"]) => live(core, r, false),
         (_, true, ["live", "update"]) => live(core, r, true),
         (_, true, ["live", "stop"]) => {
-            core::end_live_anywhere(core);
-            Reply::ok(status(core))
+            match core::end_live_anywhere(core).recv_timeout(Duration::from_secs(10)) {
+                Ok(()) => Reply::ok(status(core)),
+                Err(_) => conflict(core::QUEUE_BUSY.to_string()),
+            }
         }
         (_, true, ["watch", id, rest @ ..]) => {
             let Ok(id) = id.parse::<u64>() else { return Reply::err(400, "the streamer id is a number (\"id\" of a member)") };

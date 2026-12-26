@@ -506,7 +506,7 @@ impl Shell {
                     })
                     .when_some(open, |d, r| {
                         let (icon, tip) = if copied { ("icons/check.svg", "room.invite_copied") } else { ("icons/user-plus.svg", "room.invite") };
-                        d.child(icon_button("invite", icon, t(tip)).when(copied, |b| b.text_color(rgb(color::green()))).on_click(cx.listener(move |this, e: &ClickEvent, _, cx| this.copy_invite_at(&r, e.position(), cx))))
+                        d.child(icon_button("invite", icon, t(tip)).when(copied, |b| b.text_color(rgb(color::green()))).on_click(cx.listener(move |this, e: &ClickEvent, _, cx| this.copy_invite(&r, e.position(), cx))))
                     })
                     // A direct connection has no menu: it ends here.
                     .when(direct && self.snap.connected, |d| d.child(icon_button("leave", "icons/log-out.svg", t("room.leave")).on_click(cx.listener(|this, _, _, cx| this.leave(cx))))),
@@ -657,8 +657,7 @@ impl Shell {
                     .gap_2()
                     .child(div().flex_1().min_w_0().child(Button::new("change-live").cursor_pointer().w_full().label(t("live.change")).on_click(cx.listener(|s, _, w, cx| s.open_golive(true, w, cx)))))
                     .child(div().flex_1().min_w_0().child(Button::new("end-live").cursor_pointer().danger().w_full().label(t("live.finish")).on_click(cx.listener(|s, _, _, cx| {
-                        let c = s.core.clone();
-                        s.in_order_then_tick(move || core::end_live_anywhere(&c), cx);
+                        s.tick_after(core::end_live_anywhere(&s.core), cx);
                     })))),
             ),
         )
@@ -930,9 +929,8 @@ impl Shell {
                     .gap_2()
                     .child(Button::new("change-live").cursor_pointer().small().label(t("live.change")).on_click(cx.listener(|s, _, w, cx| s.open_golive(true, w, cx))))
                     .child(Button::new("end-live").cursor_pointer().danger().small().label(t("live.end")).on_click(cx.listener(|s, _, _, cx| {
-                        let c = s.core.clone();
                         // Wherever it runs when its turn comes: the open room may have changed by then.
-                        s.in_order_then_tick(move || core::end_live_anywhere(&c), cx);
+                        s.tick_after(core::end_live_anywhere(&s.core), cx);
                     })))
             });
             let body = crate::scroll_y(div().id("below").overflow_y_scroll().track_scroll(&self.room.below).child(div().px_4().py_4().flex().flex_col().gap_4().children(buttons).children(row).child(self.live_panel(&l, cx))), &self.room.below).flex_1().min_h_0();

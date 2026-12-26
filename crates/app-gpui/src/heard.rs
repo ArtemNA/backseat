@@ -68,7 +68,7 @@ impl People {
 /// Read from the settings once, then kept here (asked on every refresh tick).
 static PEOPLE: Mutex<Option<People>> = Mutex::new(None);
 
-/// How a person is heard; `key`: their chat key, where known (`core::devices::person`).
+/// How a person is heard; `key`: their chat key, where known (`core::devices::heard_as`).
 pub(crate) fn of(key: Option<&str>, name: &str) -> Heard {
     PEOPLE.lock().unwrap().get_or_insert_with(|| People::read(&settings())).of(key, name)
 }

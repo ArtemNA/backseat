@@ -22,11 +22,9 @@ pub fn mark() {
     if on() {
         return;
     }
-    if let Err(e) = state_update(|st| {
+    state_update(|st| {
         st.insert(STATE.into(), true.into());
-    }) {
-        eprintln!("devices: {e}");
-    }
+    });
 }
 
 fn on() -> bool {
@@ -157,7 +155,7 @@ fn leave_here(app: Arc<App>) {
             crate::come_back::unwatched(&app, id);
             s.unwatch(id);
         }
-        crate::leave_voice(&app);
+        let _ = crate::leave_voice(&app).recv();
         {
             let (mut b, mut lost) = (BUSY.lock().unwrap(), LOST.lock().unwrap());
             // Something else may still be coming back (`come_back`), or just did: it gives way too.
@@ -397,6 +395,15 @@ fn check(s: &Session) {
 /// The key of a member of `room` who is not another device of ours (`keys`).
 pub fn person(room: &str, id: u64) -> Option<String> {
     KNOWN.lock().unwrap().get(room)?.keys().remove(&id).filter(|k| chats::my_key().as_ref() != Some(k))
+}
+
+/// As `person`, for how they are heard here: also one held for the user (`chats::held_keys`) and
+/// one whose link has just proven the key. Without it, a volume or mute set for someone held
+/// would be kept under a name they may share with a friend.
+pub fn heard_as(room: &str, id: u64) -> Option<String> {
+    let just_proven = || chats::keys_in(room).remove(&id);
+    let held = || chats::held_keys().into_iter().find(|h| h.room == room && h.peer == id).map(|h| h.key);
+    person(room, id).or_else(just_proven).or_else(held).filter(|k| chats::my_key().as_ref() != Some(k))
 }
 
 /// Keeps `keys` of every room we are in, the ones in the background too.

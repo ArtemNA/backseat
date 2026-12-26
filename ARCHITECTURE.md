@@ -52,8 +52,10 @@ the work in the background, and the answer comes back to the UI when it is ready
 - Hold no lock during a call that sends a message to a window (`SetParent`, `GetWindowTextW` on
   our own window). From another thread it waits for the UI thread, which may want that lock.
 
-*Today:* slower calls already run in the background (`core::in_order`, GPUI's background
-executor). Some file reads are still on the UI thread, see the next rule.
+*Today:* slower calls already run in the background (`core::queue`, GPUI's background
+executor). In `app-gpui`, files are read and written in `disk`, called from the background only;
+a test refuses them anywhere else. What goes to the disk says so (`chat::ui_thread::disk`), and
+on the window's thread that puts "ui: disk work on the window's thread" in the log.
 
 ### Drawing only draws
 
@@ -61,8 +63,8 @@ executor). Some file reads are still on the UI thread, see the next rule.
 ask the system for nothing and start no actions. What a frame needs (a file's size, a picture's
 dimensions) is found out beforehand, in the background, and kept in the state.
 
-*Today:* the chat still looks at files while it draws, for the sizes and dimensions of
-pictures and attachments.
+*Today:* so in the chat: what it draws of files is in `ChatPanel::looks`, found with the messages
+and again every two seconds while it is drawn.
 
 ### Actions wait in a queue by what they change
 
@@ -79,8 +81,13 @@ pictures and attachments.
 - **A failed action stops nobody else.** After an error or a panic the queue goes on, and the
   screen shows what is really so.
 
-*Today:* `core::in_order` is a single queue for voice settings, the microphone test,
-leaving voice and ending a stream, so a slow call there holds up the others.
+*Today:* the queues are in `core::queue`: `add` for every action in order, `latest` for only the
+latest of a kind, `wait` for a caller that needs the answer. The voice, our stream, the settings
+file, the file rights and what we send to each chat have theirs, inside the calls that change
+them (`core::leave_voice`, `go_live`, `state_update`, `chat_send`), so a caller cannot go around
+them. What comes back by itself after a lost connection (`come_back`) and the rejoin after a
+microphone change still run beside the voice's queue, and check for themselves that they are
+still wanted.
 
 ### A failure stays small
 
@@ -91,9 +98,10 @@ leaving voice and ending a stream, so a slow call there holds up the others.
 - **Every network call has a time limit**, and every background thread something that ends it.
 - **Errors are seen**: on the screen when the person can do something about it, in the log always.
 
-*Today:* partly so. Pictures from others, link previews and sending go through
-`background::caught`, which makes a panic an error; most other background work does not yet. New
-background work follows this from the start.
+*Today:* so in `app-gpui`: its background tasks start with `background::run` or
+`background::start`, which make a panic an error, and a test refuses one that does not. A
+panic with a lock held is still felt later, by whoever locks it next, and one on the UI thread
+closes the app.
 
 ### Saved files survive a bad moment
 
@@ -102,15 +110,15 @@ that is there but cannot be read (locked, damaged) is never written over with de
 read again, or a copy is put aside first. A field it does not know is skipped, a missing one has a
 default.
 
-*Today:* so for the chat's key, the file rights, and the settings and rooms (`state.json`).
+The new file is on the disk (`sync_all`) before the rename, or a power cut leaves an empty one.
+
+*Today:* so for the chat's key, the file rights, and the settings and rooms (`state.json`); of
+these only `state.json` waits for the disk.
 
 ### One place for the app's file paths
 
-Where Backseat keeps its files (settings, chat, logs, crash records) is decided in one module, and
-the rest of the code asks it.
-
-*Today:* several modules still build paths under `%LOCALAPPDATA%\Backseat` on their own. Do not
-add another.
+Where Backseat keeps its files (settings, chat, logs, crash records) is decided in one module,
+`media::paths`, and the rest of the code asks it. A test refuses `LOCALAPPDATA` anywhere else.
 
 ### Windows calls stay in their own modules
 
@@ -118,8 +126,10 @@ Calls into the operating system sit behind functions that say what they do, in m
 that. The logic around them does not know which system it runs on, so another system can be added
 later without rewriting it.
 
-*Today:* `protocol`, `server` and `nat` are free of Windows calls. In `media`, `backseat-core`
-and `app-gpui` they are still spread over many files.
+*Today:* `protocol`, `server` and `nat` are free of Windows calls. In `app-gpui` they are all in
+`system.rs` and `system/`; everything under the window asks `media::platform`, apart from the
+modules of `media` made for one such job (drawing the video, crash records, other apps' sound).
+Tests refuse them anywhere else.
 
 ### Shared controls instead of copies
 
@@ -134,5 +144,5 @@ needs it.
 A test never touches the real profile, chat or settings of the person who runs it. It works in a
 temporary folder of its own, which is removed at the end, also when the test fails.
 
-*Today:* tests already use the system's temporary folder, but many clean up by hand, so a
-failed one leaves files behind.
+*Today:* `chat::test_folder::Folder` is such a folder: it goes with the test. The tests of
+`backseat-core` cannot reach the person's own files even by mistake (`test_paths.rs`).

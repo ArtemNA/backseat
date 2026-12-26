@@ -8,6 +8,7 @@
 //! frames and window commands over `crate::videolink`; the video process (`run_if_asked`, the
 //! same executable with `--video-process`) decodes, shows and reports back.
 
+use crate::platform::process;
 use crate::present::{AudioHandler, RenderStats, WindowState};
 use crate::videolink::{self, FromVideo, Msg, ToVideo, WindowStateMsg};
 use gst::prelude::*;
@@ -560,7 +561,7 @@ impl Remote {
     /// foreground (it is not the active process, so Windows would refuse it otherwise).
     fn command_foreground(&self, m: ToVideo) {
         if let Some(pid) = self.child.lock().unwrap().as_ref().map(|c| c.proc.id()) {
-            allow_foreground(pid);
+            process::allow_foreground(pid);
         }
         self.command(m);
     }
@@ -616,12 +617,7 @@ impl Remote {
         let mut cmd = std::process::Command::new(exe);
         cmd.env("STREAMER_VIDEO_RUN", self.runs.fetch_add(1, Ordering::SeqCst).to_string());
         cmd.arg(SWITCH).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            // No console of its own.
-            cmd.creation_flags(0x0800_0000);
-        }
+        process::no_console(&mut cmd);
         let mut proc = match cmd.spawn() {
             Ok(p) => p,
             Err(e) => {
@@ -631,8 +627,11 @@ impl Remote {
                 return;
             }
         };
-        #[cfg(windows)]
-        end_with_app(&proc);
+        // If the app dies (or is ended) while its video process hangs, Windows ends that too
+        // (review 2026-11-22).
+        if let Err(e) = process::end_with_us(&proc) {
+            eprintln!("video process: not tied to the app's life: {e}");
+        }
         let (stdin, stdout) = (proc.stdin.take().unwrap(), proc.stdout.take().unwrap());
         let (tx, rx) = mpsc::channel::<Out>();
         let want_key = Arc::new(AtomicBool::new(true));
@@ -701,11 +700,11 @@ impl Remote {
         }
         first.push(ToVideo::Place { rect: d.place, under: d.place_under });
         if d.popped {
-            allow_foreground(pid);
+            process::allow_foreground(pid);
             first.push(ToVideo::Popped { on: true });
         }
         if d.fullscreen {
-            allow_foreground(pid);
+            process::allow_foreground(pid);
             first.push(ToVideo::Fullscreen { on: true });
         }
         // The stream last: building its decoder takes a while, and the window should be where
@@ -1038,7 +1037,7 @@ impl Remote {
                     let embedded = { let st = me.state.lock().unwrap(); st.embedded && !st.fullscreen };
                     // Counted apart from loops_moved, which the excuse itself sets anew (fifth review).
                     let long = me.health.lock().unwrap().excused_since.is_some_and(|t| t.elapsed() > Duration::from_secs(6));
-                    if why.is_some() && stood_still && embedded && !long && parent_busy(me.parent) {
+                    if why.is_some() && stood_still && embedded && !long && process::window_busy(me.parent) {
                         let mut h = me.health.lock().unwrap();
                         h.loops_moved = Instant::now();
                         h.excused_since.get_or_insert_with(Instant::now);
@@ -1072,59 +1071,6 @@ impl Drop for Remote {
     }
 }
 
-/// The app's own window (`hwnd`) does not answer within 300 ms: its thread is busy, and a
-/// video window inside it may wait for it. 0 (no parent): never.
-#[cfg(windows)]
-fn parent_busy(hwnd: isize) -> bool {
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, SMTO_ABORTIFHUNG};
-    if hwnd == 0 || !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(HWND(hwnd as *mut std::ffi::c_void))) }.as_bool() {
-        return false;
-    }
-    let mut r = 0usize;
-    let ok = unsafe { SendMessageTimeoutW(HWND(hwnd as *mut std::ffi::c_void), 0, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 300, Some(&mut r)) };
-    ok.0 == 0
-}
-
-#[cfg(not(windows))]
-fn parent_busy(_hwnd: isize) -> bool {
-    false
-}
-
-/// Puts a video process in a job that ends with the app: if the app dies (or is ended) while
-/// its video process hangs, Windows ends that too (review 2026-11-22). The job's handle is
-/// never closed by us; the app's end closes it.
-#[cfg(windows)]
-fn end_with_app(proc: &std::process::Child) {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::JobObjects::*;
-    static JOB: std::sync::OnceLock<Option<isize>> = std::sync::OnceLock::new();
-    let job = *JOB.get_or_init(|| unsafe {
-        let j = CreateJobObjectW(None, None).ok()?;
-        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(j, JobObjectExtendedLimitInformation, &info as *const _ as *const std::ffi::c_void, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32).ok()?;
-        Some(j.0 as isize)
-    });
-    match job {
-        Some(j) => {
-            if let Err(e) = unsafe { AssignProcessToJobObject(HANDLE(j as *mut std::ffi::c_void), HANDLE(proc.as_raw_handle())) } {
-                eprintln!("video process: not tied to the app's life: {e}");
-            }
-        }
-        None => eprintln!("video process: no job to tie it to the app's life"),
-    }
-}
-
-#[cfg(windows)]
-fn allow_foreground(pid: u32) {
-    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid) };
-}
-
-#[cfg(not(windows))]
-fn allow_foreground(_pid: u32) {}
-
 // ---------------------------------------------------------------------------------------
 // The video process.
 
@@ -1151,10 +1097,8 @@ pub fn run_if_asked() {
 /// STREAMER_DEBUG_VIDEO_NORMAL_PRIORITY: always normal (the comparison).
 #[cfg(windows)]
 fn set_priority(cpu_decode: bool) {
-    use windows::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS};
     let above = !cpu_decode && std::env::var_os("STREAMER_DEBUG_VIDEO_NORMAL_PRIORITY").is_none();
-    let class = if above { ABOVE_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS };
-    match unsafe { SetPriorityClass(GetCurrentProcess(), class) } {
+    match process::above_normal(above) {
         Ok(()) if cpu_decode => eprintln!("video process: decoding on the CPU; normal priority"),
         Ok(()) => {}
         Err(e) => eprintln!("video process: priority not set: {e}"),
@@ -1167,34 +1111,11 @@ fn set_priority(_cpu_decode: bool) {}
 
 #[cfg(windows)]
 fn child_main() -> i32 {
-    use std::os::windows::io::FromRawHandle;
-    use windows::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn SetErrorMode(mode: u32) -> u32;
-    }
     // A fault here ends this process quietly: no "stopped working" box (the app restarts it).
-    unsafe { SetErrorMode(0x0001 | 0x0002) };
+    process::no_fault_box();
     set_priority(false);
     // The link to the app is our stdout; anything else printed goes to stderr (the log).
-    // C code (GStreamer, plugins, drivers) prints through the C runtime's descriptor 1, which
-    // still is the pipe: the link takes a copy of it, and descriptor 1 becomes stderr
-    // (review 2026-11-22: a stray printf would have broken the link).
-    extern "C" {
-        fn _dup(fd: i32) -> i32;
-        fn _dup2(from: i32, to: i32) -> i32;
-        fn _get_osfhandle(fd: i32) -> isize;
-    }
-    let link_out = unsafe {
-        let own = _dup(1);
-        let h = if own >= 0 { _get_osfhandle(own) } else { -1 };
-        let h = if h != -1 && h != -2 { windows::Win32::Foundation::HANDLE(h as *mut std::ffi::c_void) } else { GetStdHandle(STD_OUTPUT_HANDLE).expect("stdout") };
-        let _ = _dup2(2, 1);
-        if let Ok(e) = GetStdHandle(STD_ERROR_HANDLE) {
-            let _ = SetStdHandle(STD_OUTPUT_HANDLE, e);
-        }
-        std::fs::File::from_raw_handle(h.0)
-    };
+    let link_out = process::take_stdout();
     crate::init();
     crate::logfile::gst_warnings();
     // Its stderr is the app's log, which outlives this process.
@@ -1655,7 +1576,7 @@ impl ChildVideo {
                 }
             }
             if let (true, Some(pts)) = (warm, b.pts().map(|p| p.nseconds())) {
-                let host = videolink::qpc_ns() as i64 + offset.load(Ordering::Relaxed);
+                let host = crate::platform::qpc_ns() as i64 + offset.load(Ordering::Relaxed);
                 // The frame it was, by its time: the same, or within 2 ms (frames are 16 ms
                 // apart at most 60 fps): over the one connection a frame's time is when its
                 // first packet came, and the decoder gave it back 0.1-0.3 ms later (why is not

@@ -17,6 +17,19 @@ pub struct DaySum {
     pub hash: String,
 }
 
+/// Where a room's secret is from.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Source {
+    /// From a member nothing speaks for but an earlier meeting. One at most, only
+    /// while there is no other, and told to no member: whoever has it is known by it. (Our invites
+    /// carry it: it is the room's, as far as we know.)
+    Heard = 0,
+    /// Of an invite opened after we had met people there, or from a member something speaks for.
+    Sure = 1,
+    /// Made here, or of the invite we came by.
+    Own = 2,
+}
+
 pub trait ChatStore: Send {
     /// Keeps `m` (already verified); false when it was there, or is cancelled (`cancel`).
     fn add(&mut self, m: &Message) -> Result<bool, String> {
@@ -104,6 +117,50 @@ pub trait ChatStore: Send {
     /// Keeps `key` as one for `name` in `scope` (the first seen, or one the user trusted).
     fn add_name_key(&mut self, scope: &str, name: &str, key: &str) -> Result<(), String> {
         let _ = (scope, name, key);
+        Ok(())
+    }
+    /// Whether `key` is known in `scope`, under whatever name.
+    fn knows_key(&self, scope: &str, key: &str) -> Result<bool, String> {
+        let _ = (scope, key);
+        Ok(false)
+    }
+    /// The secrets of `room` known here (`secret`), the first one goes into invites.
+    fn secrets(&self, room: &str) -> Result<Vec<String>, String> {
+        let _ = room;
+        Ok(vec![])
+    }
+    /// The ones of them that are not only `Source::Heard`.
+    fn sure_secrets(&self, room: &str) -> Result<Vec<String>, String> {
+        let _ = room;
+        Ok(vec![])
+    }
+    /// Drops the one that is only `Source::Heard`.
+    fn forget_heard(&mut self, room: &str) -> Result<(), String> {
+        let _ = room;
+        Ok(())
+    }
+    /// Keeps these too, as `how` says, and gives all there are then: `secret::MAX_SECRETS` at most
+    /// that we are sure of (one kept never gives way: links with it are out).
+    fn keep_secrets(&mut self, room: &str, secrets: &[String], how: Source) -> Result<Vec<String>, String> {
+        let _ = (room, secrets, how);
+        Ok(vec![])
+    }
+    /// Whether one of the secrets of `room` is `Source::Own`.
+    fn has_own_secret(&self, room: &str) -> Result<bool, String> {
+        let _ = room;
+        Ok(false)
+    }
+    /// Whether any name is known in `scope`.
+    fn knows_anyone(&self, scope: &str) -> Result<bool, String> {
+        let _ = scope;
+        Ok(false)
+    }
+    /// The keys whose security code the user compared with their owner.
+    fn verified(&self) -> Result<Vec<String>, String> {
+        Ok(vec![])
+    }
+    fn set_verified(&mut self, key: &str, on: bool) -> Result<(), String> {
+        let _ = (key, on);
         Ok(())
     }
     /// The phones to notify in `room` (a member's told their address there in the kept days):
@@ -405,7 +462,9 @@ impl SqliteStore {
              CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY, conv TEXT NOT NULL, ts INTEGER NOT NULL, read INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS seen_unread ON seen (conv, id) WHERE read = 0;
              CREATE TABLE IF NOT EXISTS cancelled (id TEXT PRIMARY KEY, ts INTEGER NOT NULL, json TEXT);
-             CREATE TABLE IF NOT EXISTS told (id TEXT PRIMARY KEY, ts INTEGER NOT NULL);";
+             CREATE TABLE IF NOT EXISTS told (id TEXT PRIMARY KEY, ts INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS room_secrets (n INTEGER PRIMARY KEY, room TEXT NOT NULL, secret TEXT NOT NULL, how INTEGER NOT NULL, UNIQUE (room, secret));
+             CREATE TABLE IF NOT EXISTS verified (key TEXT PRIMARY KEY, since INTEGER NOT NULL);";
         // The first change to WAL does not wait for others (SQLite gives up at once there): of
         // several rooms on a new profile one got "database is locked" and had no chat.
         let since = crate::time::Instant::now();
@@ -449,6 +508,14 @@ fn parse(json: String) -> Option<Message> {
     serde_json::from_str(&json).ok()
 }
 
+impl SqliteStore {
+    fn secrets_from(&self, room: &str, from: Source) -> Result<Vec<String>, String> {
+        let mut q = self.db.prepare_cached("SELECT secret FROM room_secrets WHERE room = ?1 AND how >= ?2 ORDER BY how DESC, n").map_err(e)?;
+        let rows = q.query_map(params![room, from as i64], |r| r.get(0)).map_err(e)?;
+        rows.collect::<Result<_, _>>().map_err(e)
+    }
+}
+
 impl ChatStore for SqliteStore {
     fn pinned_pq(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
         use rusqlite::OptionalExtension;
@@ -469,6 +536,60 @@ impl ChatStore for SqliteStore {
 
     fn add_name_key(&mut self, scope: &str, name: &str, key: &str) -> Result<(), String> {
         self.db.execute("INSERT OR IGNORE INTO known_names (scope, name, key, since) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![scope, name, key, crate::now_ms()]).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    fn knows_key(&self, scope: &str, key: &str) -> Result<bool, String> {
+        self.db.query_row("SELECT EXISTS (SELECT 1 FROM known_names WHERE scope = ?1 AND key = ?2)", params![scope, key], |r| r.get(0)).map_err(e)
+    }
+
+    fn secrets(&self, room: &str) -> Result<Vec<String>, String> {
+        self.secrets_from(room, Source::Heard)
+    }
+
+    fn sure_secrets(&self, room: &str) -> Result<Vec<String>, String> {
+        self.secrets_from(room, Source::Sure)
+    }
+
+    fn forget_heard(&mut self, room: &str) -> Result<(), String> {
+        self.db.execute("DELETE FROM room_secrets WHERE room = ?1 AND how = ?2", params![room, Source::Heard as i64]).map(|_| ()).map_err(e)
+    }
+
+    fn keep_secrets(&mut self, room: &str, secrets: &[String], how: Source) -> Result<Vec<String>, String> {
+        let had = self.secrets(room)?;
+        if how == Source::Heard && !had.is_empty() || secrets.is_empty() {
+            return Ok(had);
+        }
+        let tx = self.db.transaction().map_err(e)?;
+        for s in &secrets[..if how == Source::Heard { 1 } else { secrets.len() }] {
+            let sql = "INSERT OR IGNORE INTO room_secrets (room, secret, how) SELECT ?1, ?2, ?3 WHERE (SELECT count(*) FROM room_secrets WHERE room = ?1 AND how > 0) < ?4 \
+                       ON CONFLICT (room, secret) DO UPDATE SET how = max(how, excluded.how)";
+            tx.execute(sql, params![room, s, how as i64, crate::secret::MAX_SECRETS as i64]).map_err(e)?;
+        }
+        tx.commit().map_err(e)?;
+        self.secrets(room)
+    }
+
+    fn has_own_secret(&self, room: &str) -> Result<bool, String> {
+        self.db.query_row("SELECT EXISTS (SELECT 1 FROM room_secrets WHERE room = ?1 AND how = ?2)", params![room, Source::Own as i64], |r| r.get(0)).map_err(e)
+    }
+
+    fn knows_anyone(&self, scope: &str) -> Result<bool, String> {
+        self.db.query_row("SELECT EXISTS (SELECT 1 FROM known_names WHERE scope = ?1)", [scope], |r| r.get(0)).map_err(e)
+    }
+
+    fn verified(&self) -> Result<Vec<String>, String> {
+        let mut q = self.db.prepare_cached("SELECT key FROM verified").map_err(e)?;
+        let rows = q.query_map([], |r| r.get(0)).map_err(e)?;
+        rows.collect::<Result<_, _>>().map_err(e)
+    }
+
+    fn set_verified(&mut self, key: &str, on: bool) -> Result<(), String> {
+        let done = if on {
+            self.db.execute("INSERT OR IGNORE INTO verified (key, since) VALUES (?1, ?2)", params![key, crate::now_ms()])
+        } else {
+            self.db.execute("DELETE FROM verified WHERE key = ?1", [key])
+        };
+        done.map(|_| ()).map_err(e)
     }
 
     fn pin_pq(&mut self, key: &str, pq: &[u8]) -> Result<(), String> {
@@ -798,6 +919,31 @@ mod tests {
     use crate::DAY_MS;
 
     #[test]
+    fn a_room_keeps_no_more_than_so_many_secrets() {
+        let mut s = SqliteStore::memory().unwrap();
+        let many: Vec<String> = (0..crate::secret::MAX_SECRETS * 3).map(|_| crate::secret::new_secret()).collect();
+        // Only heard of: one, the first.
+        assert_eq!(s.keep_secrets("room:r", &many[..3], Source::Heard).unwrap(), many[..1]);
+        assert_eq!(s.keep_secrets("room:r", &many[1..3], Source::Heard).unwrap(), many[..1]);
+        assert!(s.sure_secrets("room:r").unwrap().is_empty());
+        assert_eq!(s.keep_secrets("room:r", &many[1..2], Source::Sure).unwrap(), [many[1].clone(), many[0].clone()]);
+        assert_eq!(s.keep_secrets("room:q", &many[..1], Source::Heard).unwrap(), many[..1]);
+        assert_eq!(s.keep_secrets("room:q", &many[..1], Source::Sure).unwrap(), s.sure_secrets("room:q").unwrap(), "the same one, sure now");
+        s.forget_heard("room:r").unwrap();
+        s.forget_heard("room:q").unwrap();
+        assert_eq!(s.secrets("room:r").unwrap(), many[1..2]);
+        assert!(!s.has_own_secret("room:r").unwrap());
+        s.keep_secrets("room:r", &many[2..3], Source::Own).unwrap();
+        assert!(s.has_own_secret("room:r").unwrap());
+        // Our own goes into invites; the ones there stay, whatever comes.
+        let kept = s.keep_secrets("room:r", &many[3..], Source::Sure).unwrap();
+        assert_eq!(kept, s.sure_secrets("room:r").unwrap());
+        assert_eq!(kept, [&many[2..3], &many[1..2], &many[3..crate::secret::MAX_SECRETS + 1]].concat());
+        s.keep_secrets("room:q", &many[..1], Source::Own).unwrap();
+        assert_eq!(s.db.query_row("SELECT count(*) FROM room_secrets", [], |r| r.get::<_, i64>(0)).unwrap(), crate::secret::MAX_SECRETS as i64 + 1);
+    }
+
+    #[test]
     fn add_list_days_prune() {
         let mut s = SqliteStore::memory().unwrap();
         let a = Identity::generate();
@@ -849,35 +995,29 @@ mod tests {
 
     #[test]
     fn pq_key_pinned_latest() {
-        let p = std::env::temp_dir().join(format!("chat-pin-{}.db", crate::model::random_hex(4)));
+        let dir = crate::test_folder::Folder::new("store");
+        let p = dir.join("chat.db");
         let mut s = SqliteStore::open(&p).unwrap();
         assert_eq!(s.pinned_pq("k1").unwrap(), None);
         s.pin_pq("k1", b"first").unwrap();
         s.pin_pq("k1", b"second").unwrap();
         drop(s);
         assert_eq!(SqliteStore::open(&p).unwrap().pinned_pq("k1").unwrap().as_deref(), Some(&b"second"[..]));
-        for ext in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{ext}", p.display()));
-        }
     }
 
     #[test]
     fn kept_across_reopen() {
-        let p = std::env::temp_dir().join(format!("chat-store-{}.db", crate::model::random_hex(4)));
+        let dir = crate::test_folder::Folder::new("store");
+        let p = dir.join("chat.db");
         let a = Identity::generate();
         let m = a.write("room:x", "A", 5, "kept", None, vec![]);
         SqliteStore::open(&p).unwrap().add(&m).unwrap();
         assert_eq!(SqliteStore::open(&p).unwrap().get(&[m.id.clone()]).unwrap(), vec![m]);
-        for ext in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{ext}", p.display()));
-        }
     }
 
     #[test]
     fn a_cancel_waits_for_another_rooms_write() {
-        let dir = std::env::temp_dir().join(format!("chat-cancel-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_folder::Folder::new("cancel");
         let p = dir.join("chat.db");
         let me = Identity::generate();
         let m = me.write("r", "A", 1, "late", None, vec![]);
@@ -891,8 +1031,6 @@ mod tests {
         });
         assert!(matches!(st.cancel(&m.id, &m.author), Ok(Cancel::Done)));
         t.join().unwrap();
-        drop(st);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn file(name: &str, mime: &str) -> crate::FileRef {
@@ -941,7 +1079,8 @@ mod tests {
 
     #[test]
     fn search_finds_messages_kept_before_it() {
-        let p = std::env::temp_dir().join(format!("chat-store-{}.db", crate::model::random_hex(4)));
+        let dir = crate::test_folder::Folder::new("store");
+        let p = dir.join("chat.db");
         let a = Identity::generate();
         let m = a.write("room:x", "A", 5, "old words", None, vec![]);
         {
@@ -952,9 +1091,6 @@ mod tests {
             assert_eq!(st.search(&Search { text: "old".into(), ..Default::default() }, 10).unwrap().len(), 0);
         }
         assert_eq!(SqliteStore::open(&p).unwrap().search(&Search { text: "old".into(), ..Default::default() }, 10).unwrap(), vec![m]);
-        for ext in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{ext}", p.display()));
-        }
     }
 
     /// Several rooms open the store of a new profile at once: all get it (one was refused as
@@ -962,15 +1098,13 @@ mod tests {
     #[test]
     fn a_new_store_opens_for_all_at_once() {
         for _ in 0..20 {
-            let p = std::env::temp_dir().join(format!("chat-store-{}.db", crate::model::random_hex(4)));
+            let dir = crate::test_folder::Folder::new("store");
+            let p = dir.join("chat.db");
             let start = std::sync::Barrier::new(3);
             let failed: Vec<String> = std::thread::scope(|s| {
                 let all: Vec<_> = (0..3).map(|_| s.spawn(|| { start.wait(); SqliteStore::open(&p).err() })).collect();
                 all.into_iter().filter_map(|t| t.join().unwrap()).collect()
             });
-            for ext in ["", "-wal", "-shm"] {
-                let _ = std::fs::remove_file(format!("{}{ext}", p.display()));
-            }
             assert!(failed.is_empty(), "{failed:?}");
         }
     }
