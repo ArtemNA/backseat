@@ -138,9 +138,10 @@ impl Rooms {
         }
     }
 
-    fn broadcast(&self, room: &str, except: PeerId, msg: &ServerMsg) {
+    /// Tells everyone else in `room` about `who`, except those who may not know of them.
+    fn tell_of(&self, room: &str, who: &PeerInfo, msg: &ServerMsg) {
         for (id, p) in &self.peers {
-            if *id != except && p.room == room {
+            if *id != who.id && p.room == room && p.info.sees(who) {
                 p.tx.send(msg.clone());
             }
         }
@@ -148,6 +149,41 @@ impl Rooms {
 
     fn same_room(&self, a: PeerId, b: PeerId) -> bool {
         matches!((self.room_of(a), self.room_of(b)), (Some(x), Some(y)) if x == y)
+    }
+
+    /// In one room, and knowing of each other.
+    fn meet(&self, a: PeerId, b: PeerId) -> bool {
+        self.same_room(a, b) && self.peers[&a].info.meets(&self.peers[&b].info)
+    }
+
+    /// The others in `room` as `who` may know of them.
+    fn others(&self, room: &str, who: &PeerInfo) -> Vec<PeerInfo> {
+        self.peers.iter().filter(|(id, p)| **id != who.id && p.room == room && who.sees(&p.info)).map(|(_, p)| p.info.clone()).collect()
+    }
+
+    /// `id` hides or shows itself. To an app that knows of no hidden members it leaves the room
+    /// or comes into it, and what they watched of each other ends.
+    fn set_hidden(&mut self, id: PeerId, hidden: bool) {
+        let Some(p) = self.peers.get_mut(&id).filter(|p| p.info.hidden != hidden) else { return };
+        p.info.hidden = hidden;
+        let (room, info) = (p.room.clone(), p.info.clone());
+        let others: Vec<(PeerId, bool)> = self.peers.iter().filter(|(k, q)| **k != id && q.room == room).map(|(k, q)| (*k, q.info.meets_hidden)).collect();
+        for (o, knows) in others {
+            if knows {
+                self.send(o, ServerMsg::PeerUpdated { peer: info.clone() });
+                continue;
+            }
+            if !hidden {
+                self.send(o, ServerMsg::PeerJoined { peer: info.clone() });
+                continue;
+            }
+            for (viewer, streamer) in [(o, id), (id, o)] {
+                if self.peers.get_mut(&viewer).is_some_and(|v| v.watching.remove(&streamer)) {
+                    self.send(streamer, ServerMsg::UnsubscribeRequest { viewer });
+                }
+            }
+            self.send(o, ServerMsg::PeerLeft { id });
+        }
     }
 
     fn remove(&mut self, id: PeerId) {
@@ -159,7 +195,7 @@ impl Rooms {
         for p in self.peers.values_mut() {
             p.watching.remove(&id);
         }
-        self.broadcast(&peer.room, id, &ServerMsg::PeerLeft { id });
+        self.tell_of(&peer.room, &peer.info, &ServerMsg::PeerLeft { id });
         if !self.peers.values().any(|p| p.room == peer.room) {
             self.titles.remove(&peer.room);
         }
@@ -397,11 +433,18 @@ impl Server {
                         q.watching.remove(&id);
                     }
                 }
-                rooms.broadcast(&room, id, &ServerMsg::PeerUpdated { peer: info });
+                rooms.tell_of(&room, &info, &ServerMsg::PeerUpdated { peer: info.clone() });
+                None
+            }
+            ClientMsg::SetHidden { hidden } => {
+                if !rooms.peers.get(&id)?.info.meets_hidden {
+                    return Some("joined as an app that knows of no hidden members".into());
+                }
+                rooms.set_hidden(id, hidden);
                 None
             }
             ClientMsg::Subscribe { streamer, quality } => {
-                if streamer == id || !rooms.same_room(id, streamer) {
+                if streamer == id || !rooms.meet(id, streamer) {
                     return Some(protocol::no_peer(streamer));
                 }
                 if !rooms.peers[&streamer].info.streaming {
@@ -422,7 +465,7 @@ impl Server {
                 if payload.len() > if service { service::MAX_PAYLOAD_LEN } else { MAX_PAYLOAD_LEN } {
                     return Some("payload too large".into());
                 }
-                if !rooms.same_room(id, to) {
+                if !rooms.meet(id, to) {
                     return Some(protocol::no_peer(to));
                 }
                 rooms.send(to, ServerMsg::Signal { from: id, kind, payload });
@@ -433,7 +476,7 @@ impl Server {
 
     /// Joins `room`, or takes back a kept place with `resume`. Returns the peer id and the
     /// connection number that now holds it.
-    fn join(self: &Arc<Self>, room: String, name: String, title: Option<String>, resume: Option<Resume>, pass: &[String], tx: Outbox) -> Result<(PeerId, u64), String> {
+    fn join(self: &Arc<Self>, room: String, name: String, title: Option<String>, resume: Option<Resume>, pass: &[String], hidden: Option<bool>, tx: Outbox) -> Result<(PeerId, u64), String> {
         // Counted in characters, not bytes: a Cyrillic letter is two bytes, so a 17-letter
         // Ukrainian name was refused as too long.
         if room.is_empty() || room.chars().count() > MAX_ROOM_LEN || name.is_empty() || name.chars().count() > MAX_NAME_LEN {
@@ -444,7 +487,7 @@ impl Server {
             None => (self.temp_ends(&room)?, title),
         };
         let lends = self.lends(&room, pass);
-        let joined = self.join_checked(room.clone(), name, title, resume, lends, tx)?;
+        let joined = self.join_checked(room.clone(), name, title, resume, lends, hidden, tx)?;
         if let Some(ends) = ends {
             self.schedule_end(room, ends);
         }
@@ -519,39 +562,47 @@ impl Server {
         println!("server: a temporary room ended");
     }
 
-    fn join_checked(&self, room: String, name: String, title: Option<String>, resume: Option<Resume>, lends: bool, tx: Outbox) -> Result<(PeerId, u64), String> {
+    fn join_checked(&self, room: String, name: String, title: Option<String>, resume: Option<Resume>, lends: bool, hidden: Option<bool>, tx: Outbox) -> Result<(PeerId, u64), String> {
         let conn = self.next_conn.fetch_add(1, Ordering::Relaxed);
         let mut rooms = self.rooms.lock().unwrap();
         // The phone names no room: the relay is here for it when the PC it comes to brought it.
         let lent = lends || rooms.peers.values().any(|p| p.room == room && p.lent);
         let relay = self.relay_for(&room, lent).map(|r| self.relay_rules(r, &r.rules(), &room));
         if let Some(r) = resume {
-            let others: Vec<PeerInfo> = rooms.peers.iter().filter(|(k, p)| **k != r.id && p.room == room).map(|(_, p)| p.info.clone()).collect();
             let title = rooms.titles.get(&room).cloned();
             if let Some(p) = rooms.peers.get_mut(&r.id).filter(|p| p.token == r.token && p.room == room) {
                 p.tx = tx.clone();
                 p.conn = conn;
                 p.away = false;
                 p.lent |= lent;
-                tx.send(ServerMsg::Welcome { id: r.id, room, peers: others, title, token: Some(r.token), relay });
+                // The place may come from a server that did not know of this (`handoff`).
+                let learned = hidden.is_some() && !std::mem::replace(&mut p.info.meets_hidden, hidden.is_some());
+                let info = p.info.clone();
+                if learned {
+                    rooms.tell_of(&room, &info, &ServerMsg::PeerUpdated { peer: info.clone() });
+                }
+                let peers = rooms.others(&room, &info);
+                tx.send(ServerMsg::Welcome { id: r.id, room, peers, title, token: Some(r.token), relay, can_hide: true });
+                // Changed while the connection was broken.
+                if info.meets_hidden {
+                    rooms.set_hidden(r.id, hidden == Some(true));
+                }
                 return Ok((r.id, conn));
             }
             // Too late or unknown: an ordinary join below, with a new id.
         }
-        let members: Vec<PeerInfo> =
-            rooms.peers.values().filter(|p| p.room == room).map(|p| p.info.clone()).collect();
-        if members.len() >= service::kind(&room).map_or(self.cfg.max_room_size, |k| k.max_members()) {
+        if rooms.peers.values().filter(|p| p.room == room).count() >= service::kind(&room).map_or(self.cfg.max_room_size, |k| k.max_members()) {
             return Err("room is full".into());
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let info = PeerInfo { id, name, streaming: false };
+        let info = PeerInfo { id, name, streaming: false, hidden: hidden == Some(true), meets_hidden: hidden.is_some() };
         if let Some(t) = title.map(|t| t.trim().chars().take(MAX_TITLE_LEN).collect::<String>()).filter(|t| !t.is_empty()) {
             rooms.titles.entry(room.clone()).or_insert(t);
         }
         let title = rooms.titles.get(&room).cloned();
         let token = new_token(id);
-        tx.send(ServerMsg::Welcome { id, room: room.clone(), peers: members, title, token: Some(token.clone()), relay });
-        rooms.broadcast(&room, id, &ServerMsg::PeerJoined { peer: info.clone() });
+        tx.send(ServerMsg::Welcome { id, room: room.clone(), peers: rooms.others(&room, &info), title, token: Some(token.clone()), relay, can_hide: true });
+        rooms.tell_of(&room, &info, &ServerMsg::PeerJoined { peer: info.clone() });
         rooms.peers.insert(id, Peer { info, room, tx, watching: HashSet::new(), token, conn, away: false, relay: None, lent, relay_told: false, relay_asked: false });
         Ok((id, conn))
     }
@@ -912,7 +963,7 @@ async fn session(server: Arc<Server>, socket: WebSocket) {
                 left = true;
                 break;
             }
-            (None, ClientMsg::Join { room, name, title, resume, pass }) => match server.join(room.clone(), name, title, resume, &pass, tx.clone()) {
+            (None, ClientMsg::Join { room, name, title, resume, pass, hidden }) => match server.join(room.clone(), name, title, resume, &pass, hidden, tx.clone()) {
                 Ok((new_id, c)) => {
                     if service::kind(&room).is_some() {
                         max_msgs = service::MAX_MSGS_PER_SEC;

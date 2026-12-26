@@ -163,7 +163,7 @@ pub(crate) fn prune() {
     if sides.is_empty() {
         return;
     }
-    let there: Vec<_> = sides.into_iter().filter(|(room, key)| crate::chats::chat_peers(room).iter().any(|(_, k, _)| k == key)).collect();
+    let there: Vec<_> = sides.into_iter().filter(|(room, key)| crate::chats::chat_linked(room).iter().any(|(_, k, _)| k == key)).collect();
     let here = |room: &str, key: &str| there.iter().any(|(r, k)| r == room && k == key);
     let now = Instant::now();
     let (out, dropped) = {

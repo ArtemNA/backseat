@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { sentStates, smallOnes, wanted } from '../src/app.js';
-import { Backseat, byOwner, heads, maybeHere, persons, privateKeys, yields } from '../src/backseat.js';
+import { Backseat, byOwner, heads, maybeHere, persons, privateKeys, yields, laterHidden } from '../src/backseat.js';
 import { initials } from '../src/dom.js';
 import { ALL, USUAL, toAsk, usual } from '../src/push.js';
 import { shown } from '../src/pushed.js';
@@ -103,8 +103,8 @@ const app = (...places) => Object.assign(new Backseat({ engine: {}, profile: { p
 /** A room as `Backseat` sees it, with `people`: id to {key, trusted, streaming, speaks, ours}. */
 const place = people => {
   const all = Object.entries(people).map(([id, p]) => [Number(id), p]), of = has => new Set(all.filter(([, p]) => p[has]).map(([id]) => id));
-  return { chat: { verified: () => [] }, keyOf(id) { return this.known.get(id)?.key ?? people[id]?.signed ?? null; }, room: { peers: new Map(all.map(([id, p]) => [id, { id, name: `n${id}`, streaming: !!p.streaming }])) }, known: new Map(all.filter(([, p]) => p.key).map(([id, p]) => [id, { key: p.key, trusted: p.trusted ?? true }])),
-    voice: { members: of('speaks') }, ours: of('ours'), between: new Set(), old: new Set(), links: { missed: [], limits: () => null }, streams: () => true, away: () => null };
+  return { saved: { room: 'R' }, chat: { verified: () => [] }, keyOf(id) { return this.known.get(id)?.key ?? people[id]?.signed ?? null; }, room: { peers: new Map(all.map(([id, p]) => [id, { id, name: `n${id}`, streaming: !!p.streaming }])), reaches: () => true }, known: new Map(all.filter(([, p]) => p.key).map(([id, p]) => [id, { key: p.key, trusted: p.trusted ?? true }])),
+    voice: { members: of('speaks') }, ours: of('ours'), between: new Set(), old: new Set(), links: { missed: [], limits: () => null }, streams: () => true, away: () => null, hide() {} };
 };
 
 test('a person in two rooms is one, with what they do in either', () => {
@@ -231,7 +231,7 @@ test('no one is listed twice while the links are still being made', () => {
 test('a message is read once the person is back, also in a chat left open', t => {
   const real = globalThis.WebSocket, unread = [];
   globalThis.WebSocket = class { send() {} close() {} };
-  const chat = { room: () => 'room:R', setLimits() {}, setPusher() {}, setHere(here) { this.here = here; }, setBusy() {}, tick() {}, free() {}, personName: name => name, tellRead() {}, unread: () => JSON.stringify(unread.length ? { 'room:R': unread.length } : {}), readChat: () => unread.splice(0) };
+  const chat = { room: () => 'room:R', setLimits() {}, setPusher() {}, setHere(here) { this.here = here; }, setBusy() {}, setHidden() {}, setHiddenRooms() {}, tick() {}, free() {}, personName: name => name, tellRead() {}, unread: () => JSON.stringify(unread.length ? { 'room:R': unread.length } : {}), readChat: () => unread.splice(0) };
   let say;
   const engine = { Chat: function (...all) { say = m => all[5](JSON.stringify(m)); return chat; } };
   const a = new Backseat({ engine, profile: { public: ME }, saved: [], push: null, without: [], names: {} });
@@ -252,7 +252,7 @@ test('a message is read once the person is back, also in a chat left open', t =>
 test('the places this phone had before it was closed are its own', t => {
   const [real, sockets] = [globalThis.WebSocket, []];
   globalThis.WebSocket = class { static OPEN = 1; readyState = 1; sent = []; constructor() { sockets.push(this); } send(text) { this.sent.push(JSON.parse(text)); } close() {} };
-  const chat = { room: () => 'room:R', setLimits() {}, setPusher() {}, setHere(here) { this.here = here; }, setBusy() {}, tick() {}, free() {}, signMember: () => 'mine', signedMember: () => undefined };
+  const chat = { room: () => 'room:R', setLimits() {}, setPusher() {}, setHere(here) { this.here = here; }, setBusy() {}, setHidden() {}, setHiddenRooms() {}, tick() {}, free() {}, signMember: () => 'mine', signedMember: () => undefined };
   const engine = { Chat: function () { return chat; }, sameName: (a, b) => a === b };
   const a = new Backseat({ engine, profile: { public: ME }, saved: [{ server: 'wss://s/ws', room: 'R', name: 'Me' }], push: null, without: [], names: {}, unread: {}, ids: { 'wss://s/ws|R': [3, 4, 5, 9] } });
   t.after(async () => { await a.stop().catch(() => {}); globalThis.WebSocket = real; });
@@ -265,4 +265,53 @@ test('the places this phone had before it was closed are its own', t => {
   say({ type: 'peer_joined', peer: member(4, 'Me') });
   assert.deepEqual(a.members(place).map(m => m.id), [5, 6, 4], 'gone is gone');
   assert.deepEqual(sockets[0].sent.filter(m => m.kind === 'k/member').map(m => m.to), [4, 5, 6, 9, 4]);
+});
+
+test('of two choices to hide in a room the later holds, on every device', () => {
+  const r = (room, on, at) => ({ room, on, at });
+  assert.equal(laterHidden([r('A', true, 5)], [r('A', false, 4), r('A', true, 5)]), null, 'nothing new: it is not told on and on');
+  assert.deepEqual(laterHidden([r('A', true, 5)], [r('A', false, 7), r('B', true, 1)]), [r('A', false, 7), r('B', true, 1)]);
+  assert.deepEqual(laterHidden([r('A', false, 9)], [r('A', true, 9)]), [r('A', true, 9)], 'at once: hidden');
+  assert.equal(laterHidden([r('A', true, 9)], [r('A', false, 9)]), null);
+  assert.equal(laterHidden([], Array.from({ length: 500 }, (_, i) => r(`${i}`, true, i))).length, 200);
+});
+
+test('hidden, one is shown while in voice, streaming or watching, and a while after', t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  const [real, sockets] = [globalThis.WebSocket, []];
+  globalThis.WebSocket = class { static OPEN = 1; readyState = 1; sent = []; constructor() { sockets.push(this); } send(text) { this.sent.push(JSON.parse(text)); } close() {} };
+  const chat = { room: () => 'room:R', setLimits() {}, setPusher() {}, setHere() {}, setBusy() {}, setHidden(ids) { this.hidden = ids; }, setHiddenRooms(all) { this.rooms = JSON.parse(all); }, tick() {}, free() {}, signMember: () => 'mine', signedMember: () => undefined, firstInVoice() {} };
+  let tell;
+  const engine = { Chat: function (...all) { tell = m => all[5](JSON.stringify(m)); return chat; }, sameName: (a, b) => a === b };
+  const a = new Backseat({ engine, profile: { public: ME }, saved: [{ server: 'wss://s/ws', room: 'R', name: 'Me' }], push: null, without: [], names: {}, hiddenRooms: [{ room: 'R', on: true, at: 5 }] });
+  t.after(async () => { await a.stop().catch(() => {}); globalThis.WebSocket = real; });
+  const [place] = a.places, [socket] = sockets, member = (id, more) => ({ id, name: `n${id}`, streaming: false, ...more });
+  socket.onopen();
+  assert.equal(socket.sent[0].hidden, true, 'comes in hidden');
+  const say = m => socket.onmessage({ data: JSON.stringify(m) }), told = () => socket.sent.filter(m => m.type === 'set_hidden').map(m => m.hidden);
+  say({ type: 'welcome', id: 10, token: 't', can_hide: true, peers: [member(1), member(2, { meets_hidden: true }), member(3, { meets_hidden: true, hidden: true }), member(10, { meets_hidden: true, hidden: true })] });
+  assert.deepEqual(a.members(place).map(m => [m.id, m.waits]), [[1, true], [2, false]], 'who hides is not listed, and an older app waits');
+  assert.equal(a.headcount(place), 3);
+  assert.deepEqual(chat.hidden, [3], 'nor counted by the chat');
+  assert.ok(!socket.sent.some(m => m.to === 1), 'an older app hears nothing of us');
+  const track = { stop() {} };
+  socket.sent.length = 0;
+  a.joinVoice(place, track);
+  assert.deepEqual(socket.sent.filter(m => m.type === 'set_hidden' || m.kind === 'c/hi' && m.to === 1).map(m => m.type)[0], 'set_hidden', 'shown before the first word');
+  assert.ok(socket.sent.some(m => m.kind === 'c/hi' && m.to === 1));
+  assert.deepEqual(told(), [false]);
+  a.leaveVoice();
+  t.mock.timers.tick(9000);
+  assert.deepEqual(told(), [false], 'not at once: another microphone, or voice again');
+  a.joinVoice(place, track);
+  t.mock.timers.tick(20_000);
+  assert.deepEqual(told(), [false], 'in voice');
+  a.leaveVoice();
+  t.mock.timers.tick(10_000);
+  assert.deepEqual(told(), [false, true]);
+  // The PC says: shown again. And back here.
+  tell({ type: 'hidden', rooms: [{ room: 'R', on: false, at: Date.now() + 60_000 }] });
+  assert.deepEqual([told().at(-1), a.hides('R')], [false, false]);
+  a.setHides(place, true);
+  assert.deepEqual([told().at(-1), a.hides('R'), chat.rooms.length], [true, true, 1], 'later than the PC, whatever its clock says');
 });

@@ -64,7 +64,8 @@ fn via(conv: &str, must_reach: bool) -> Result<String, Reply> {
     }
     match carrier(&chats::chat_dms(), conv) {
         Some(room) => Ok(room),
-        None if must_reach => Err(Reply::err(409, "that person is not online in any of your rooms now, and no phone of theirs takes notifications from you")),
+        // (Kept for them until we are shown: `chats::chat_waits`.)
+        None if must_reach && !chats::chat_waits(conv) => Err(Reply::err(409, "that person is not online in any of your rooms now, and no phone of theirs takes notifications from you")),
         None => chats::chat_any_room().ok_or_else(|| Reply::err(409, "no room is connected")),
     }
 }
@@ -193,7 +194,7 @@ mod tests {
 
     #[test]
     fn a_private_message_goes_by_the_phone_of_who_is_away() {
-        let dm = |conv: &str, via: Option<&str>, phone: Option<&str>| chats::DmItem { conv: conv.into(), key: "k".into(), name: "n".into(), unread: 0, via: via.map(Into::into), phone: phone.map(Into::into), history: true };
+        let dm = |conv: &str, via: Option<&str>, phone: Option<&str>| chats::DmItem { conv: conv.into(), key: "k".into(), name: "n".into(), unread: 0, via: via.map(Into::into), phone: phone.map(Into::into), quietly: None, history: true };
         let dms = [dm("dm:a:b", None, Some("PHONE")), dm("dm:a:c", Some("HERE"), Some("PHONE")), dm("dm:a:d", None, None)];
         assert_eq!(carrier(&dms, "dm:a:b").as_deref(), Some("PHONE"), "away, their phone is told");
         assert_eq!(carrier(&dms, "dm:a:c").as_deref(), Some("HERE"), "online first");

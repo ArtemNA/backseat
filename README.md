@@ -55,6 +55,11 @@ good connection) and the picture as sharp as your upload allows.
   were when you come back. Such a room has a green dot on the left. Every room in your
   list stays connected, so switching is instant; there the others see you as
   *In another room*.
+- **Invisible in a room, or offline there.** The room's menu (a right click on it) has both.
+  *Invisible here*: chat and notifications go on, and the others do not see you in the list,
+  until you join voice, stream or watch. *Go offline here*: no connection at all, until you
+  open the room. The server and the members' apps still know that an invisible one is there;
+  with someone on 0.6.0-beta.5 or older the chat waits until you are visible.
 - **Comes back by itself.** After a lost connection (up to 10 minutes) you are back in the
   room, in voice and at the stream you watched, and your own stream goes on. After a crash
   or an update (up to 5 minutes) too, except your own stream.

@@ -87,8 +87,12 @@ struct Client {
 
 impl Client {
     async fn join(port: u16, name: &str, title: Option<&str>, resume: Option<Resume>) -> Self {
+        Self::join_hidden(port, name, title, resume, None).await
+    }
+
+    async fn join_hidden(port: u16, name: &str, title: Option<&str>, resume: Option<Resume>, hidden: Option<bool>) -> Self {
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws")).await.unwrap();
-        let join = ClientMsg::Join { room: ROOM.into(), name: name.into(), title: title.map(String::from), resume, pass: vec![] };
+        let join = ClientMsg::Join { room: ROOM.into(), name: name.into(), title: title.map(String::from), resume, pass: vec![], hidden };
         ws.send(Message::Text(join.to_json().into())).await.unwrap();
         match next(&mut ws).await {
             Some(ServerMsg::Welcome { id, token, peers, title, .. }) => Self { ws, id, token: token.unwrap(), peers, title },
@@ -132,7 +136,7 @@ async fn next(ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) -> Option<Ser
 }
 
 fn peer(c: &Client, name: &str, streaming: bool) -> PeerInfo {
-    PeerInfo { id: c.id, name: name.into(), streaming }
+    PeerInfo { id: c.id, name: name.into(), streaming, hidden: false, meets_hidden: false }
 }
 
 /// A streamer and a viewer in a named room.
@@ -188,6 +192,29 @@ async fn an_update_keeps_everyones_place() {
     // The watch is known too.
     viewer2.send(ClientMsg::Unsubscribe { streamer: host.id }).await;
     assert_eq!(host2.next().await, ServerMsg::UnsubscribeRequest { viewer: viewer.id });
+}
+
+/// An update of the server shows nobody a hidden member, before they come back or after.
+#[tokio::test]
+async fn an_update_keeps_the_hidden_hidden() {
+    let address = Address::new(0).await;
+    let old = Process::start(Some(address.port), SECRET).await;
+    *address.to.lock().unwrap() = old.1;
+    let mut seen = Client::join(address.port, "seen", None, None).await;
+    let mut hidden = Client::join_hidden(address.port, "hidden", None, None, Some(true)).await;
+    let new = Process::start(Some(address.port), SECRET).await;
+    old.ask_to_stop();
+    *address.to.lock().unwrap() = new.1;
+    let mut early = Client::join(address.port, "early", None, None).await;
+    seen.broken().await;
+    hidden.broken().await;
+    if early.peers.is_empty() {
+        assert_eq!(early.next().await, ServerMsg::PeerJoined { peer: peer(&seen, "seen", false) });
+    }
+    assert!(early.peers.iter().all(|p| p.name == "seen"), "{:?}", early.peers);
+    let back = Client::join_hidden(address.port, "hidden", None, Some(Resume { id: hidden.id, token: hidden.token.clone() }), Some(true)).await;
+    assert_eq!((back.id, back.peers.len()), (hidden.id, 2));
+    early.quiet().await;
 }
 
 /// Another secret at the address, or an unsigned request: no places, and the old one still ends.

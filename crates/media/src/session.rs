@@ -172,6 +172,39 @@ struct State {
     signed_peers: HashMap<PeerId, String>,
     /// Since when who is in voice or streams.
     times: Times,
+    /// The user wants to be hidden here (`set_hide`).
+    hide: bool,
+    /// Since when nothing is going on here that others see (`Session::tend_hidden`).
+    quiet_since: Option<Instant>,
+}
+
+impl State {
+    /// The others that what we send reaches: not those who may not know of us while we are hidden.
+    fn reached(&self, me: PeerId) -> Vec<PeerId> {
+        let Some(mine) = self.peers.iter().find(|p| p.id == me) else { return vec![] };
+        self.peers.iter().filter(|p| p.id != me && p.meets(mine)).map(|p| p.id).collect()
+    }
+
+    /// What is said and seen of us here: voice, our stream, a stream we watch or are about to.
+    fn active(&self) -> bool {
+        self.voice.is_some() || self.host.is_some() || !self.watches.is_empty() || !self.starting.is_empty()
+    }
+}
+
+/// After voice, a stream or a watch ends, who wants to be hidden stays shown this long: changing
+/// the microphone ends the voice and starts it again, and the links with members who may not
+/// know of a hidden one go with every hiding.
+const HIDE_AFTER: Duration = Duration::from_secs(10);
+
+/// How it is with hiding in a room (`Session::hiding`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Hiding {
+    /// The user wants it here.
+    pub wanted: bool,
+    /// We are hidden now: not while in voice, streaming or watching, nor on a server that cannot.
+    pub now: bool,
+    /// The server can.
+    pub can: bool,
 }
 
 /// Work for our stream that may take seconds (a viewer's branch made or torn down, the first
@@ -250,6 +283,8 @@ pub struct Session {
     pub title: Option<String>,
     state: Mutex<State>,
     events: mpsc::Sender<Event>,
+    /// Held while we hide or show up (`sync_hidden`).
+    hiding: Mutex<()>,
     /// Held while joining voice: two joins at once (a double click) opened two voices.
     voice_join: Mutex<()>,
     /// Punches holes to members whose direct connection failed (`crate::chat`).
@@ -272,7 +307,7 @@ impl Session {
 
     /// Like `join`; `title` names the room if it is new.
     pub fn join_titled(url: &str, room: &str, name: &str, title: Option<&str>) -> Result<(Arc<Self>, mpsc::Receiver<Event>), String> {
-        Self::join_resuming(url, room, name, title, None)
+        Self::join_resuming(url, room, name, title, None, false)
     }
 
     /// Like `join_titled`; `resume` is the place an earlier start of the app kept (it closed with
@@ -281,15 +316,17 @@ impl Session {
     /// were not told: they held on to its links (the voice hung at "connecting"), and never said
     /// again that they are away, idle, in a direct connection or what they play, which they tell
     /// a newcomer only (2026-12-24). Every version does all that by itself for one who left and
-    /// joined.
-    pub fn join_resuming(url: &str, room: &str, name: &str, title: Option<&str>, resume: Option<Resume>) -> Result<(Arc<Self>, mpsc::Receiver<Event>), String> {
-        let (mut client, mut rx) = ServerClient::join_resuming(url, room, name, title, resume)?;
+    /// joined. `hide`: as `set_hide`, from the first moment on.
+    pub fn join_resuming(url: &str, room: &str, name: &str, title: Option<&str>, resume: Option<Resume>, hide: bool) -> Result<(Arc<Self>, mpsc::Receiver<Event>), String> {
+        let (mut client, mut rx) = ServerClient::join_resuming(url, room, name, title, resume, hide)?;
         if client.resumed {
             eprintln!("session: left the place {} of an earlier start, joining anew", client.id);
             client.leave_and_wait(Duration::from_secs(1));
-            (client, rx) = ServerClient::join_titled(url, room, name, title)?;
+            (client, rx) = ServerClient::join_resuming(url, room, name, title, None, hide)?;
         }
-        Self::run(client, rx, room, name, false)
+        let (s, events) = Self::run(client, rx, room, name, false)?;
+        s.state.lock().unwrap().hide = hide;
+        Ok((s, events))
     }
 
     /// Joins a room the apps make for themselves (`protocol::service`); `pass`: the codes of our
@@ -302,7 +339,7 @@ impl Session {
     /// A session over `client`, with server messages arriving on `rx`.
     fn run(client: Arc<ServerClient>, rx: mpsc::Receiver<ServerMsg>, room: &str, name: &str, direct: bool) -> Result<(Arc<Self>, mpsc::Receiver<Event>), String> {
         let (tx, events) = mpsc::channel();
-        let me = PeerInfo { id: client.id, name: name.into(), streaming: false };
+        let me = PeerInfo { id: client.id, name: name.into(), streaming: false, hidden: client.hidden(), meets_hidden: true };
         // Names as shown: cleaned (`shown_name`), from the first list on (round 10 of the review).
         let mut peers: Vec<PeerInfo> = client.peers.iter().cloned().map(|mut p| {
             p.name = shown_name(&p.name, p.id);
@@ -325,6 +362,7 @@ impl Session {
             client,
             state: Mutex::new(State { peers: peers.clone(), ..Default::default() }),
             events: tx,
+            hiding: Mutex::new(()),
             voice_join: Mutex::new(()),
             me: Default::default(),
             chat: Default::default(),
@@ -405,7 +443,7 @@ impl Session {
     /// ways. Ends (Event::Lost) when the control connection closes.
     pub fn direct(control: Arc<crate::direct::Control>, name: &str, other_name: &str, inviter: bool) -> Result<(Arc<Self>, mpsc::Receiver<Event>), String> {
         let (me, other) = if inviter { (DIRECT_INVITER, DIRECT_INVITED) } else { (DIRECT_INVITED, DIRECT_INVITER) };
-        let (client, out) = ServerClient::local(me, vec![PeerInfo { id: other, name: shown_name(other_name, other), streaming: false }]);
+        let (client, out) = ServerClient::local(me, vec![PeerInfo { id: other, name: shown_name(other_name, other), streaming: false, hidden: false, meets_hidden: true }]);
         let (tx, rx) = mpsc::channel::<ServerMsg>();
         // Ours to them, as the server's protocol.
         let c = control.clone();
@@ -423,7 +461,7 @@ impl Session {
         control.on_message(move |text| {
             let Ok(m) = protocol::parse_client(&text) else { return };
             let msg = match m {
-                ClientMsg::SetStreaming { streaming } => ServerMsg::PeerUpdated { peer: PeerInfo { id: other, name: other_name.clone(), streaming } },
+                ClientMsg::SetStreaming { streaming } => ServerMsg::PeerUpdated { peer: PeerInfo { id: other, name: other_name.clone(), streaming, hidden: false, meets_hidden: true } },
                 ClientMsg::Subscribe { streamer, quality } if streamer == me => ServerMsg::SubscribeRequest { viewer: other, quality },
                 ClientMsg::Unsubscribe { streamer } if streamer == me => ServerMsg::UnsubscribeRequest { viewer: other },
                 ClientMsg::Signal { to, kind, payload } if to == me => ServerMsg::Signal { from: other, kind, payload },
@@ -527,6 +565,7 @@ impl Session {
             st.host = Some(host.clone());
             st.times.stream(Some(began.unwrap_or_else(since::now)));
         }
+        self.sync_hidden(false);
         self.client.send(ClientMsg::SetStreaming { streaming: true });
         for id in self.others() {
             self.tell_live(id);
@@ -609,6 +648,8 @@ impl Session {
             }
         }
         let _started = Started(self, streamer);
+        // First: the pair may have no link while we are hidden.
+        self.sync_hidden(false);
         self.watch_new(streamer, cfg, quality)
     }
 
@@ -876,7 +917,7 @@ impl Session {
                 }
                 None
             });
-            for id in self.peers().iter().map(|p| p.id) {
+            for id in self.others() {
                 chat.hello(id);
             }
             // Voice joined before the links (they started late: the chat's files were locked).
@@ -906,7 +947,7 @@ impl Session {
                 return;
             }
             st.away = away;
-            st.peers.iter().map(|p| p.id).filter(|id| *id != self.id).collect::<Vec<_>>()
+            st.reached(self.id)
         };
         for id in others {
             self.tell_away(id);
@@ -923,7 +964,7 @@ impl Session {
                 return;
             }
             st.in_direct = on;
-            st.peers.iter().map(|p| p.id).filter(|id| *id != self.id).collect::<Vec<_>>()
+            st.reached(self.id)
         };
         for id in others {
             self.tell_in_direct(id);
@@ -954,7 +995,7 @@ impl Session {
                 return;
             }
             st.game = game;
-            st.peers.iter().map(|p| p.id).filter(|id| *id != self.id).collect::<Vec<_>>()
+            st.reached(self.id)
         };
         for id in others {
             self.tell_game(id);
@@ -975,7 +1016,7 @@ impl Session {
                 return;
             }
             st.idle = idle.map(|d| Instant::now().checked_sub(d).unwrap_or_else(Instant::now));
-            st.peers.iter().map(|p| p.id).filter(|id| *id != self.id).collect::<Vec<_>>()
+            st.reached(self.id)
         };
         for id in others {
             self.tell_idle(id);
@@ -1002,7 +1043,7 @@ impl Session {
         let others = {
             let mut st = self.state.lock().unwrap();
             st.signer = Some(Arc::new(sign));
-            st.peers.iter().map(|p| p.id).filter(|id| *id != self.id).collect::<Vec<_>>()
+            st.reached(self.id)
         };
         for id in others {
             self.tell_member(id);
@@ -1018,7 +1059,105 @@ impl Session {
     }
 
     fn others(&self) -> Vec<PeerId> {
-        self.state.lock().unwrap().peers.iter().map(|p| p.id).filter(|id| *id != self.id).collect()
+        self.state.lock().unwrap().reached(self.id)
+    }
+
+    /// The user wants to be hidden here or not (`protocol::PeerInfo::hidden`). It holds while
+    /// nothing goes on here that others see: in voice, streaming or watching we are shown.
+    /// Blocks while links close: not for the UI's thread.
+    pub fn set_hide(&self, on: bool) {
+        self.state.lock().unwrap().hide = on;
+        self.sync_hidden(true);
+    }
+
+    pub fn hiding(&self) -> Hiding {
+        Hiding { wanted: self.state.lock().unwrap().hide, now: self.client.hidden(), can: self.client.can_hide.load(Ordering::SeqCst) }
+    }
+
+    /// Hides us again a while after what we were shown for ended (`HIDE_AFTER`). Every second or so.
+    pub fn tend_hidden(&self) {
+        let quiet = {
+            let mut st = self.state.lock().unwrap();
+            if st.active() {
+                st.quiet_since = None;
+                return;
+            }
+            st.quiet_since.get_or_insert_with(Instant::now).elapsed() >= HIDE_AFTER
+        };
+        self.sync_hidden(quiet);
+    }
+
+    /// Makes it so on the server: shown at once when we must be, hidden only if `hide_now`.
+    fn sync_hidden(&self, hide_now: bool) {
+        // One at a time, and each looks at what goes on once it is its turn: who starts voice
+        // while we hide shows us again right after.
+        let _one = self.hiding.lock().unwrap_or_else(|e| e.into_inner());
+        let hidden = {
+            let mut st = self.state.lock().unwrap();
+            if st.active() {
+                // Also when it ends before the next look (`tend_hidden`).
+                st.quiet_since = None;
+            }
+            let want = st.hide && !st.active() && self.client.can_hide.load(Ordering::SeqCst);
+            if want == self.client.hidden() || want && !hide_now {
+                return;
+            }
+            if let Some(me) = st.peers.iter_mut().find(|p| p.id == self.id) {
+                me.hidden = want;
+            }
+            want
+        };
+        eprintln!("session: {} in {}", if hidden { "hidden" } else { "shown again" }, self.room);
+        self.client.set_hidden(hidden);
+        let peers = self.peers();
+        // To an app that knows of no hidden members we have just left, or come.
+        for id in peers.iter().filter(|p| p.id != self.id && !p.meets_hidden).map(|p| p.id) {
+            if hidden {
+                self.forget(id);
+            } else {
+                self.greet(id);
+            }
+        }
+        let _ = self.events.send(Event::Peers(peers));
+    }
+
+    /// What we had with `id` ends: they left, or may not know of us from now on.
+    fn forget(&self, id: PeerId) {
+        self.voice_gone(id);
+        if let Some(c) = self.chat() {
+            c.gone(id);
+        }
+        let mut st = self.state.lock().unwrap();
+        st.away_peers.remove(&id);
+        st.direct_peers.remove(&id);
+        st.game_peers.remove(&id);
+        st.idle_peers.remove(&id);
+        st.signed_peers.remove(&id);
+    }
+
+    /// Tells `id`, who has just come to know of us, all that members are told, and starts the link.
+    fn greet(&self, id: PeerId) {
+        // Newcomers learn who is in voice from those in it.
+        if self.voice().is_some() {
+            self.tell_voice(id, "");
+        }
+        self.tell_live(id);
+        if let Some(c) = self.chat() {
+            c.hello(id);
+        }
+        if self.state.lock().unwrap().away {
+            self.tell_away(id);
+        }
+        if self.state.lock().unwrap().in_direct {
+            self.tell_in_direct(id);
+        }
+        if self.state.lock().unwrap().game.is_some() {
+            self.tell_game(id);
+        }
+        if self.state.lock().unwrap().idle.is_some() {
+            self.tell_idle(id);
+        }
+        self.tell_member(id);
     }
 
     fn tell_live(&self, id: PeerId) {
@@ -1085,11 +1224,16 @@ impl Session {
         voice.on_mic_error(move |e| {
             let _ = events.send(Event::Error(format!("microphone: {e}")));
         });
-        let (others, members) = {
+        {
             let mut st = self.state.lock().unwrap();
             st.voice = Some(voice.clone());
             st.times.joined(began, since::now());
-            (st.peers.iter().map(|p| p.id).filter(|id| *id != self.id).collect::<Vec<_>>(), st.voice_members.clone())
+        }
+        // Before anyone is told: some may not know of us yet.
+        self.sync_hidden(false);
+        let (others, members) = {
+            let st = self.state.lock().unwrap();
+            (st.reached(self.id), st.voice_members.clone())
         };
         for id in others {
             self.tell_voice(id, crate::voice::JOIN);
@@ -1307,32 +1451,19 @@ impl Session {
             ServerMsg::PeerJoined { peer } => {
                 let id = peer.id;
                 self.update_peer(peer);
-                // Newcomers learn who is in voice from those in it.
-                if self.voice().is_some() {
-                    self.tell_voice(id, "");
+                if self.others().contains(&id) {
+                    self.greet(id);
                 }
-                self.tell_live(id);
-                if let Some(c) = self.chat() {
-                    c.hello(id);
-                }
-                if self.state.lock().unwrap().away {
-                    self.tell_away(id);
-                }
-                if self.state.lock().unwrap().in_direct {
-                    self.tell_in_direct(id);
-                }
-                if self.state.lock().unwrap().game.is_some() {
-                    self.tell_game(id);
-                }
-                if self.state.lock().unwrap().idle.is_some() {
-                    self.tell_idle(id);
-                }
-                self.tell_member(id);
             }
             ServerMsg::PeerUpdated { peer } => {
                 let stopped = !peer.streaming;
                 let id = peer.id;
+                let before = self.others().contains(&id);
                 self.update_peer(peer);
+                // Their app was updated in place, or so the server says.
+                if !before && self.others().contains(&id) {
+                    self.greet(id);
+                }
                 if stopped {
                     self.end_watch(id, "the streamer stopped", false);
                 }
@@ -1346,19 +1477,13 @@ impl Session {
                 let _ = self.events.send(Event::Peers(peers));
                 self.end_watch(id, "the streamer left", false);
                 self.host_op(HostOp::Drop { viewer: id });
-                self.voice_gone(id);
-                if let Some(c) = self.chat() {
-                    c.gone(id);
-                }
-                self.state.lock().unwrap().away_peers.remove(&id);
-                self.state.lock().unwrap().direct_peers.remove(&id);
-                self.state.lock().unwrap().game_peers.remove(&id);
-                self.state.lock().unwrap().idle_peers.remove(&id);
-                self.state.lock().unwrap().signed_peers.remove(&id);
+                self.forget(id);
                 self.state.lock().unwrap().times.streams(id, false, true, since::now());
             }
             ServerMsg::SubscribeRequest { viewer, quality } => self.host_op(HostOp::Subscribe { viewer, quality, wait: None }),
             ServerMsg::UnsubscribeRequest { viewer } => self.host_op(HostOp::Drop { viewer }),
+            // On its way as we hid from them: what we had with them is over (`forget`).
+            ServerMsg::Signal { from, .. } if self.client.hidden() && !self.others().contains(&from) => {}
             ServerMsg::Signal { from, kind, payload } => {
                 if let Some(k) = kind.strip_prefix(TO_STREAMER) {
                     // In order with subscribing and unsubscribing.
@@ -1465,13 +1590,17 @@ impl Session {
             },
             // The connection broke and we took our place back (see ServerClient): the room
             // may have changed meanwhile, and messages about it were lost.
-            ServerMsg::Welcome { peers: others, relay, .. } => {
+            ServerMsg::Welcome { peers: others, relay, can_hide, .. } => {
+                // Another server, one that cannot hide us: we are seen, and say so.
+                if !can_hide {
+                    self.client.set_hidden_lost();
+                }
                 if let Some(c) = self.chat() {
                     c.relay_told(relay, None);
                 }
                 let (peers, gone_watches, renamed) = {
                     let mut st = self.state.lock().unwrap();
-                    let me = st.peers.iter().find(|p| p.id == self.id).cloned();
+                    let me = st.peers.iter().find(|p| p.id == self.id).cloned().map(|p| PeerInfo { hidden: self.client.hidden(), ..p });
                     // Names cleaned. An id under another name than before is someone else (a
                     // server that restarted gives ids again, or one renaming in place): all we
                     // had with it goes, and it proves itself anew (round 10 of the review).
@@ -1499,20 +1628,9 @@ impl Session {
                 eprintln!("session: back on the server; {} watches gone meanwhile", gone_watches.len());
                 for id in renamed {
                     eprintln!("session: {id} is under another name now; taken as someone new");
-                    {
-                        let mut st = self.state.lock().unwrap();
-                        st.away_peers.remove(&id);
-                        st.direct_peers.remove(&id);
-                        st.game_peers.remove(&id);
-                        st.idle_peers.remove(&id);
-                        st.signed_peers.remove(&id);
-                    }
                     self.end_watch(id, "the streamer left", false);
                     self.host_op(HostOp::Drop { viewer: id });
-                    self.voice_gone(id);
-                    if let Some(c) = self.chat() {
-                        c.gone(id);
-                    }
+                    self.forget(id);
                 }
                 let _ = self.events.send(Event::Peers(peers.clone()));
                 for id in gone_watches {
@@ -1531,7 +1649,8 @@ impl Session {
                     st.idle_peers.retain(|id, _| peers.iter().any(|p| p.id == *id));
                     st.signed_peers.retain(|id, _| peers.iter().any(|p| p.id == *id));
                 }
-                for id in peers.iter().map(|p| p.id).filter(|id| *id != self.id) {
+                let reached = self.others();
+                for id in reached.iter().copied() {
                     self.tell_away(id);
                     self.tell_in_direct(id);
                     self.tell_game(id);
@@ -1543,8 +1662,7 @@ impl Session {
                 // that was being made is looked after (`ChatLinks::back`), one that broke
                 // meanwhile is made anew by its keepalive.
                 if let Some(c) = self.chat() {
-                    let here: Vec<PeerId> = peers.iter().map(|p| p.id).collect();
-                    c.back(&here);
+                    c.back(&reached);
                 }
                 // Voice: who left meanwhile is gone; the others hear "hi" again, so whoever
                 // joined meanwhile (their "hi" to us was lost) connects with us now, and whoever
@@ -1555,7 +1673,7 @@ impl Session {
                     for id in members.into_iter().filter(|id| !here.contains(id)) {
                         self.voice_gone(id);
                     }
-                    for id in here.into_iter().filter(|id| *id != self.id) {
+                    for id in reached {
                         self.tell_voice(id, "");
                     }
                 }
@@ -1762,7 +1880,7 @@ mod tests {
     /// of it is not shown, and what is really wrong is.
     #[test]
     fn a_message_to_who_just_left_is_no_error_to_show() {
-        let phone = PeerInfo { id: 2, name: "Ann".into(), streaming: false };
+        let phone = PeerInfo { id: 2, name: "Ann".into(), streaming: false, hidden: false, meets_hidden: true };
         let (client, _out) = ServerClient::local(1, vec![phone]);
         let (server, rx) = mpsc::channel();
         let (_s, events) = Session::run(client, rx, "room", "Ann", false).unwrap();
@@ -1788,7 +1906,7 @@ mod tests {
     /// A friend on this version and one on 0.5.4, both in voice and one streaming before we came.
     #[test]
     fn times_are_taken_from_who_tells_them() {
-        let peer = |id, streaming| PeerInfo { id, name: format!("P{id}"), streaming };
+        let peer = |id, streaming| PeerInfo { id, name: format!("P{id}"), streaming, hidden: false, meets_hidden: true };
         let (client, _out) = ServerClient::local(1, vec![peer(2, true), peer(3, true)]);
         let (server, rx) = mpsc::channel();
         let (s, _events) = Session::run(client, rx, "room", "Ann", false).unwrap();
@@ -1815,5 +1933,64 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!((mins(s.live_since(3)), s.voice_since(2)), (Some(0), None), "its stream began while we were here");
+    }
+
+    /// A friend whose app knows of hidden members and one on 0.5.4 (`protocol::PeerInfo`).
+    #[test]
+    fn a_hidden_one_is_gone_for_older_apps_and_shown_while_doing_something() {
+        let peer = |id, meets_hidden| PeerInfo { id, name: format!("P{id}"), streaming: false, hidden: false, meets_hidden };
+        let (client, out) = ServerClient::local(1, vec![peer(2, true), peer(3, false)]);
+        client.can_hide.store(true, Ordering::SeqCst);
+        let (server, rx) = mpsc::channel();
+        let (s, _events) = Session::run(client, rx, "room", "Ann", false).unwrap();
+        // What went out until now: whether we are hidden, and who got something.
+        let sent = || {
+            let (mut hidden, mut to) = (vec![], std::collections::BTreeSet::new());
+            while let Ok(m) = out.try_recv() {
+                match m {
+                    ClientMsg::SetHidden { hidden: h } => hidden.push(h),
+                    ClientMsg::Signal { to: id, .. } => drop(to.insert(id)),
+                    _ => {}
+                }
+            }
+            (hidden, to.into_iter().collect::<Vec<_>>())
+        };
+        s.set_game(Some("Quake".into()));
+        assert_eq!(sent(), (vec![], vec![2, 3]));
+        s.set_hide(true);
+        assert_eq!((sent().0, s.hiding()), (vec![true], Hiding { wanted: true, now: true, can: true }));
+        s.set_game(Some("Doom".into()));
+        assert_eq!(sent(), (vec![], vec![2]), "the older app hears nothing of us");
+        // About to watch: shown at once, and the older app is told what it missed.
+        s.state.lock().unwrap().starting.insert(3);
+        s.sync_hidden(false);
+        assert_eq!((sent(), s.hiding().now), ((vec![false], vec![3]), false));
+        s.tend_hidden();
+        s.state.lock().unwrap().starting.clear();
+        s.tend_hidden();
+        assert_eq!(sent().0, [] as [bool; 0], "not at once after it");
+        s.state.lock().unwrap().quiet_since = Instant::now().checked_sub(HIDE_AFTER);
+        s.tend_hidden();
+        assert_eq!((sent().0, s.hiding().now), (vec![true], true));
+        // Something short, begun and over between two looks: a while is counted from its end.
+        s.state.lock().unwrap().starting.insert(3);
+        s.sync_hidden(false);
+        s.state.lock().unwrap().starting.clear();
+        s.tend_hidden();
+        assert_eq!(sent().0, [false]);
+        s.set_hide(true);
+        // A word of the older app that was on its way.
+        for (from, kind) in [(3, "c/hi"), (2, "c/hi")] {
+            server.send(ServerMsg::Signal { from, kind: kind.into(), payload: String::new() }).unwrap();
+        }
+        let wait = Instant::now();
+        while s.voice_members().is_empty() {
+            assert!(wait.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(s.voice_members(), [2]);
+        sent();
+        s.set_hide(false);
+        assert_eq!(sent(), (vec![false], vec![3]));
     }
 }

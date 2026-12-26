@@ -66,7 +66,7 @@ export function desktop(root, app, ui) {
   };
   /** `items`: [icon, label, act, class], or null for a line between. */
   const menu = (point, label, items) => {
-    const box = pop(point, label, ...items.filter(i => i !== false).map(i => i === null ? h('hr') : h('button', { type: 'button', class: `item ${i[3] ?? ''}`, onclick: () => { box.close(); i[2](); } }, icon(i[0], 16), i[1])));
+    const box = pop(point, label, ...items.filter(i => i !== false).map(i => i === null ? h('hr') : h('button', { type: 'button', class: `item ${i[3] ?? ''}`, ...i[3] === 'on' && { 'aria-pressed': 'true' }, onclick: () => { box.close(); i[2](); } }, icon(i[0], 16), i[1], i[3] === 'on' && h('span', { class: 'dot' }))));
     return box;
   };
   const under = node => { const r = node.getBoundingClientRect(); return [r.left, r.bottom + 4]; };
@@ -75,10 +75,12 @@ export function desktop(root, app, ui) {
   const roomMenu = (point, place) => menu(point, own.roomMenu, [
     ['invite', own.copyInvite, () => ui.invite(place)],
     null,
+    ['unseen', h('span', { class: 'two' }, h('span', {}, text.hidden.here), h('span', { class: 'sub' }, ui.hiddenHint(place))), () => app.setHides(place, !app.hides(place.saved.room)), app.hides(place.saved.room) ? 'on' : ''],
+    null,
     ['close', own.removeRoom, () => ui.remove(place), 'danger'],
   ]);
 
-  const stateOf = m => m.streaming ? text.isLive : m.speaking ? text.speaking : m.away !== null ? text.away(m.away) : m.trusted !== null || m.old ? text.online : text.connecting;
+  const stateOf = m => m.streaming ? text.isLive : m.speaking ? text.speaking : m.away !== null ? text.away(m.away) : m.trusted !== null || m.old || m.waits ? text.online : text.connecting;
   const personCard = (point, m, place) => {
     const box = pop(point, m.name, h('div', { class: 'who-card' }, face(m.name, m.key, 40), h('div', {}, h('strong', {}, m.name), h('div', { class: 'sub' }, stateOf(m), m.relayed && ui.overServer()))),
       ...ui.warned(m, place),
@@ -123,7 +125,7 @@ export function desktop(root, app, ui) {
     caption(own.live(now.live.length + (now.ours ? 1 : 0))),
     now.ours && h('div', { class: 'live-row' }, face(now.ours.name, app.me, 28), h('span', { class: 'two' }, h('strong', {}, now.ours.name), time(now.ours.time)), h('span', { class: 'red-dot' })),
     ...now.live.map(m => h('div', { class: 'live-row' }, face(m.name, m.key, 28), h('span', { class: 'two' }, h('strong', {}, m.name), time(m.time)), h('span', { class: 'red-dot' }), h('span', { class: 'space' }),
-      m.on ? h('span', { class: 'sub' }, own.watching) : !m.trusted ? m.linking && h('span', { class: 'sub' }, text.linking) : !m.streams ? small('server', text.noStream, () => ui.toast(text.noStream)) : h('button', { type: 'button', class: 'main tiny', onclick: () => ui.watch(place(), m.id) }, text.watch))),
+      m.on ? h('span', { class: 'sub' }, own.watching) : !m.trusted && !m.waits ? m.linking && h('span', { class: 'sub' }, text.linking) : !m.streams ? small('server', text.noStream, () => ui.toast(text.noStream)) : h('button', { type: 'button', class: 'main tiny', onclick: () => ui.watch(place(), m.id) }, text.watch))),
     !now.live.length && !now.ours && h('p', { class: 'none' }, own.nobodyLive),
     caption(own.voice(now.voice.length + (now.mine ? 1 : 0)), now.time),
     now.mine && h('div', { class: 'voice-row', 'data-who': 'me' }, face(now.mine.name, null, 24), h('span', { class: 'space' }, now.mine.name), micOff(now.mine.mic, now.mine.sound), time(now.mine.time)),
@@ -170,20 +172,21 @@ export function desktop(root, app, ui) {
   ]);
 
   const folkShown = here => watching(here) && !only ? folkBeside && !open.history : open.folk;
-  const folkColumn = here => part('div', { class: 'column folk' }, () => !looking && folkShown(here) && { all: persons(byOwner(app.members(here), app.myName).others), me: app.myName }, now => now && [
+  const folkColumn = here => part('div', { class: 'column folk' }, () => !looking && folkShown(here) && { all: persons(byOwner(app.members(here), app.myName).others), me: app.myName, hidden: here.room.hidden }, now => now && [
     caption(own.online(app.headcount(here))),
     h('div', { class: 'side-scroll' },
-      h('div', { class: 'person' }, face(now.me, app.me, 32), h('span', { class: 'two' }, h('span', { class: 'name' }, own.you(now.me)))),
+      h('div', { class: 'person' }, face(now.me, app.me, 32), h('span', { class: 'two' }, h('span', { class: 'name' }, own.you(now.me)), now.hidden && h('span', { class: 'sub' }, text.hidden.mark))),
       now.all.map(m => h('button', { type: 'button', class: 'person', onclick: e => m.key && m.trusted && m.key !== app.me ? ui.goPrivate(app.privateWith(m.key), true) : personCard(pointer(e), m, here), oncontextmenu: e => { e.preventDefault(); personCard(pointer(e), m, here); } },
         h('span', { class: `who${m.away !== null ? ' away' : m.trusted !== null ? ' online' : ''}` }, face(m.name, m.key, 32)),
-        h('span', { class: 'two' }, h('span', { class: 'name' }, m.name), (m.away !== null || m.trusted === null && !m.old) && h('span', { class: 'sub' }, stateOf(m))),
+        h('span', { class: 'two' }, h('span', { class: 'name' }, m.name), (m.away !== null || m.trusted === null && !m.old && !m.waits) && h('span', { class: 'sub' }, stateOf(m))),
         m.relayed && h('span', { class: 'relay', title: text.relayed }, icon('server', 14)), (m.trusted === false || m.between || m.old) && h('span', { class: 'alarm' }, '!'), m.streaming && h('span', { class: 'live-badge' }, 'LIVE')))),
   ]);
 
-  const notes = here => part('div', { class: 'notes' }, () => ({ state: here.state, why: here.why, bad: ui.warnings(here).map(m => m.id), missed: app.members(here).filter(m => m.missed).map(m => m.name) }), ({ state, why, bad, missed }) => [
+  const notes = here => part('div', { class: 'notes' }, () => ({ state: here.state, why: here.why, bad: ui.warnings(here).map(m => m.id), missed: app.members(here).filter(m => m.missed).map(m => m.name), waits: app.members(here).filter(m => m.waits).map(m => m.name) }), ({ state, why, bad, missed, waits }) => [
     state !== 'in' && h('p', {}, { joining: text.joining, lost: text.lost, refused: text.refused }[state], state === 'refused' && why ? `: ${why}` : ''),
     ...bad.map(id => { const m = app.members(here).find(o => o.id === id); return m && h('button', { type: 'button', onclick: e => personCard(pointer(e), m, here) }, h('strong', {}, `${m.name}: `), m.trusted === false ? ui.whyNot(m) : m.between ? text.between : text.tooOld); }),
     missed.length > 0 && h('p', {}, h('strong', {}, text.noWay(missed.join(', '))), ` ${text.noWayHint}`),
+    waits.length > 0 && h('p', {}, text.hidden.waits(waits.join(', '))),
   ]);
 
   /** The bar over the picture: whose it is, its quality, its sound, how big. */
@@ -215,7 +218,7 @@ export function desktop(root, app, ui) {
     const [log, composer] = ui.chat(conv, to);
     const hole = h('div', { class: 'hole' });
     ui.placed.observe(hole);
-    const tabs = part('div', { class: 'heads' }, () => here ? { on: watching(here), only } : { name: app.name(app.other(conv) ?? app.me), live: app.where(app.other(conv)) !== null }, now => !here ? [face(now.name, null, 24), h('h1', {}, now.name), h('span', { class: 'sub' }, now.live ? text.online : own.offline)]
+    const tabs = part('div', { class: 'heads' }, () => here ? { on: watching(here), only } : { name: app.name(app.other(conv) ?? app.me), live: app.where(app.other(conv)) !== null, waits: app.waitsFor(app.other(conv) ?? app.me) }, now => !here ? [face(now.name, null, 24), h('h1', {}, now.name), h('span', { class: 'sub' }, now.waits ? text.hidden.waitsOne : now.live ? text.online : own.offline)]
       : now.on ? [[false, 'play', own.stream], [true, 'chat', own.only]].map(([is, name, said]) => h('button', { type: 'button', class: 'tab', 'aria-current': is === now.only && 'page', onclick: () => setOnly(is) }, icon(name, 14), said))
         : h('span', { class: 'tab', 'aria-current': 'page' }, `# ${own.chat}`));
     const folkButton = here && part('span', {}, () => folkShown(here), on => small('people', on ? own.hidePeople : own.showPeople, () => {

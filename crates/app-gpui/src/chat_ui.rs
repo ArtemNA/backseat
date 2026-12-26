@@ -1279,7 +1279,10 @@ impl Shell {
         let other = if private { chat::dm_keys(&cur).and_then(|(a, b)| chats::my_key().map(|me| if a == me { b.to_string() } else { a.to_string() })) } else { None };
         let changed = other.as_deref().is_some_and(chats::key_changed);
         let between = other.as_deref().is_some_and(chats::in_between);
-        let notice = p.error.clone().or_else(|| between.then(|| tf("chat.in_between", &[("name", &dm_name)]).to_string())).or_else(|| changed.then(|| tf("chat.key_changed", &[("name", &dm_name)]).to_string())).or_else(|| (!can_send).then(|| self.nobody_text(&cur, &p.via())));
+        // We are hidden, and some here have an app that knows of no hidden members.
+        let waits = if private { if !can_send && chats::chat_waits(&cur) { vec![dm_name.clone()] } else { vec![] } } else if p.room == self.snap.room { self.snap.hidden_waits.clone() } else { vec![] };
+        let waits = (!waits.is_empty()).then(|| tf("chat.hidden_waits", &[("names", &waits.join(", "))]).to_string());
+        let notice = p.error.clone().or_else(|| between.then(|| tf("chat.in_between", &[("name", &dm_name)]).to_string())).or_else(|| changed.then(|| tf("chat.key_changed", &[("name", &dm_name)]).to_string())).or(waits).or_else(|| (!can_send).then(|| self.nobody_text(&cur, &p.via())));
         let placeholder = tf("chat.write", &[("to", &title)]).to_string();
         // The placeholder follows the chat (a value set each draw only when it changed).
         let changed = p.placeholder != placeholder;
@@ -2288,7 +2291,7 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                 // Files (0.5), as their buttons: "Download" on every file from others still
                 // remote; a picture's "Always from <arg>" / "Always in this room" (the newest one
                 // from them waiting); the room menu's rights for the open room ("deny", "server",
-                // "allowroom"); "offline": the room menu's "Go offline here".
+                // "allowroom"); "offline": the room menu's "Go offline here"; "hidden", "hidden off": its "Invisible here".
                 // The player (0.5), as its buttons: "Play" on the file named <arg>, its pause,
                 // play, a click on its bar at <arg> ms, close.
                 // Whoever wrote the first folded message: shown or hidden, or trusted.
@@ -2352,6 +2355,11 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                 },
                 "offline" => match s.current.clone() {
                     Some(r) => s.go_offline(&r, cx),
+                    None => eprintln!("test: chat no room open"),
+                },
+                // The room menu's "Invisible here", on or ("hidden off") off.
+                "hidden" => match s.current.clone() {
+                    Some(r) => backseat_core::hidden::set(&s.core, &r.room, arg != "off"),
                     None => eprintln!("test: chat no room open"),
                 },
                 // The logs, packed, to someone's private chat (Settings, developer mode).

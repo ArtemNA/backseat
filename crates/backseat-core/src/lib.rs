@@ -7,6 +7,7 @@ pub mod api;
 pub mod chats;
 pub mod come_back;
 pub mod games;
+pub mod hidden;
 pub mod idle;
 pub mod profile;
 pub mod queue;
@@ -261,7 +262,7 @@ fn join_background(app: &Arc<App>, r: KeptRoom, after: std::time::Duration) {
             // STREAMER_DEBUG_BG_JOIN_LOCKED: the attempt holds the one-join lock, as at first
             // (the spoiled variant: a slow server held up opening any other room).
             let _all = std::env::var_os("STREAMER_DEBUG_BG_JOIN_LOCKED").map(|_| JOINING.lock().unwrap_or_else(|e| e.into_inner()));
-            match Session::join_resuming(&server, &r.room, &r.name, r.title.as_deref(), saved_places().remove(&key)) {
+            match Session::join_resuming(&server, &r.room, &r.name, r.title.as_deref(), saved_places().remove(&key), hidden::wanted(&r.room)) {
                 Ok((s, events)) => {
                     // Still wanted (not removed, renamed or the app quitting meanwhile): kept.
                     let kept = is_kept(&a, &key) && !present(&a);
@@ -400,6 +401,8 @@ pub struct PeerView {
     pub streaming: bool,
     pub me: bool,
     pub watching: bool,
+    /// Us only: the others are not shown that we are here (`hidden`).
+    pub hidden: bool,
     /// Connected here, with another room open ("in another room").
     pub away: bool,
     /// In a direct connection, this room kept in the background ("in a direct connection").
@@ -474,6 +477,9 @@ pub struct Snapshot {
     pub game: Option<GameNow>,
     /// Someone has been in the room's voice for this many seconds; None: nobody, or not known.
     pub voice_secs: Option<u64>,
+    /// We are hidden here, and these members' apps know of no hidden ones: the chat with them
+    /// waits until we are shown (`hidden`).
+    pub hidden_waits: Vec<String>,
 }
 
 /// Seconds since `at` (`Session::voice_since` and the like).
@@ -664,7 +670,8 @@ fn join_voice_now(app: &Arc<App>, s: Arc<Session>) -> Result<(), String> {
         eprintln!("voice: {} was left before its voice could be joined", s.room);
         return Ok(());
     }
-    let first = s.voice().is_none() && s.voice_members().is_empty();
+    // (Hidden, we do not hear whether someone with an older app is in it: `hidden::waiting`.)
+    let first = s.voice().is_none() && s.voice_members().is_empty() && hidden::waiting(&s).is_empty();
     // Moved here from another device of ours: the same person goes on (it leaves voice once we
     // are in it, `devices`).
     let ours = chats::our_devices(&s.room);
@@ -1458,7 +1465,7 @@ fn snapshot_with(app: &App, take: bool) -> Snapshot {
     let s = app.session.lock().unwrap().clone();
     let (notice, link) = if take { (app.notice.lock().unwrap().take(), app.link.lock().unwrap().take()) } else { (None, None) };
     let Some(s) = s else {
-        return Snapshot { connected: false, room: String::new(), title: None, me: 0, peers: vec![], watches: vec![], live: None, notice, link, direct: None, voice: voice_view(app), reconnecting: app.rejoining.load(std::sync::atomic::Ordering::SeqCst), background: background_rooms(app), game, voice_secs: None };
+        return Snapshot { connected: false, room: String::new(), title: None, me: 0, peers: vec![], watches: vec![], live: None, notice, link, direct: None, voice: voice_view(app), reconnecting: app.rejoining.load(std::sync::atomic::Ordering::SeqCst), background: background_rooms(app), game, voice_secs: None, hidden_waits: vec![] };
     };
     let watching: Vec<u64> = s.watching().iter().map(|w| w.streamer).collect();
     let away = s.away_peers();
@@ -1471,21 +1478,23 @@ fn snapshot_with(app: &App, take: bool) -> Snapshot {
     let mine = game.as_ref().filter(|g| g.shared).map(|g| g.name.clone());
     // Someone with a PC and a phone here is one person (`devices`).
     let speaking = s.voice_members();
-    let here: Vec<(u64, bool, bool)> = s.peers().iter().map(|p| (p.id, p.id == s.id || p.streaming || speaking.contains(&p.id), !away.contains(&p.id) && !idle.contains_key(&p.id))).collect();
+    // Who asked not to be shown is not (`hidden`): nor told of in any other way.
+    let members: Vec<protocol::PeerInfo> = s.peers().into_iter().filter(|p| !p.hidden || p.id == s.id).collect();
+    let here: Vec<(u64, bool, bool)> = members.iter().map(|p| (p.id, p.id == s.id || p.streaming || speaking.contains(&p.id), !away.contains(&p.id) && !idle.contains_key(&p.id))).collect();
     let (mut keys, linked) = devices::keys(&s);
     keys.extend(chats::my_key().map(|k| (s.id, k)));
     let doubles = devices::doubles(&here, &keys, &linked);
     let at_hand = devices::at_hand(&here.iter().filter(|(id, _, _)| *id != s.id).copied().collect::<Vec<_>>(), &keys);
-    let my_name = s.peers().into_iter().find(|p| p.id == s.id).map(|p| p.name).unwrap_or_default();
+    let my_name = members.iter().find(|p| p.id == s.id).map(|p| p.name.clone()).unwrap_or_default();
     let connecting = |p: &protocol::PeerInfo| p.id != s.id && devices::may_be_ours(&my_name, p.id, &p.name, &keys, !ways.contains_key(&p.id) && !outdated.contains_key(&p.id));
-    let peers = s
-        .peers()
+    let peers = members
         .into_iter()
         .filter(|p| !doubles.contains(&p.id))
-        .map(|p| PeerView { voice_secs: s.voice_since(p.id).map(secs_since), live_secs: s.live_since(p.id).map(secs_since), connecting: connecting(&p), me: p.id == s.id, watching: watching.contains(&p.id), away: away.contains(&p.id) && !at_hand.contains(&p.id), direct: in_direct.contains(&p.id), game: if p.id == s.id { mine.clone() } else { games.get(&p.id).cloned() }, idle: if p.id == s.id { my_idle } else { idle.get(&p.id).filter(|_| !at_hand.contains(&p.id)).map(|d| d.as_secs()) }, outdated: outdated.get(&p.id).copied(), relay_missed: relay_missed.contains(&p.id), streams: ways.get(&p.id).copied(), id: p.id, name: p.name, streaming: p.streaming })
+        .map(|p| PeerView { hidden: p.hidden, voice_secs: s.voice_since(p.id).map(secs_since), live_secs: s.live_since(p.id).map(secs_since), connecting: connecting(&p), me: p.id == s.id, watching: watching.contains(&p.id), away: away.contains(&p.id) && !at_hand.contains(&p.id), direct: in_direct.contains(&p.id), game: if p.id == s.id { mine.clone() } else { games.get(&p.id).cloned() }, idle: if p.id == s.id { my_idle } else { idle.get(&p.id).filter(|_| !at_hand.contains(&p.id)).map(|d| d.as_secs()) }, outdated: outdated.get(&p.id).copied(), relay_missed: relay_missed.contains(&p.id), streams: ways.get(&p.id).copied(), id: p.id, name: p.name, streaming: p.streaming })
         .collect();
     Snapshot {
         connected: true,
+        hidden_waits: hidden::waiting(&s),
         room: s.room.clone(),
         title: s.title.clone(),
         me: s.id,
@@ -2160,7 +2169,7 @@ fn do_connect_unless(app: &Arc<App>, server: &str, room: &str, name: &str, title
     if let Some(r) = open_kept(app, &key, t_join, room) {
         return r;
     }
-    let (s, events) = Session::join_resuming(server, room, name, title, saved_places().remove(&key))?;
+    let (s, events) = Session::join_resuming(server, room, name, title, saved_places().remove(&key), hidden::wanted(room))?;
     eprintln!("rooms: joined {room} in {} ms", t_join.elapsed().as_millis());
     chats::attach(&s, name);
     // Tests only: STREAMER_DEBUG_REJOIN_SLOW_JOIN=ms makes a rejoin's join take that much
@@ -2245,6 +2254,9 @@ fn watch_events(app: &Arc<App>, s: &Arc<Session>, events: std::sync::mpsc::Recei
             let here = is_open_session(&a, &mine) || mine.upgrade().is_some_and(|s| s.busy());
             // What changed is noted either way (no stale sound on coming back), heard only here.
             event_cue(&a, &e, &mut heard, here);
+            if let (Event::Peers(_), Some(s)) = (&e, mine.upgrade()) {
+                hidden::look(&s);
+            }
             match &e {
                 Event::WatchEnded { streamer, reason } => come_back::watch_ended(&a, mine.upgrade().as_deref(), *streamer, reason),
                 Event::LiveEnded { .. } => come_back::live_ended(&a),

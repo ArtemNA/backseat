@@ -85,6 +85,7 @@ fn run(app: Weak<App>) {
         let Some(app) = app.upgrade() else { return };
         tell_busy(&app);
         look(&app);
+        crate::hidden::tend(&app);
         // The state file is read now and then only.
         if n % 10 == 0 {
             used = used || on();
@@ -96,7 +97,7 @@ fn run(app: Weak<App>) {
     }
 }
 
-fn sessions(app: &App) -> Vec<Arc<Session>> {
+pub(crate) fn sessions(app: &App) -> Vec<Arc<Session>> {
     let mut all: Vec<Arc<Session>> = app.background.lock().unwrap().iter().map(|(_, s)| s.clone()).collect();
     all.extend(app.session.lock().unwrap().clone());
     all

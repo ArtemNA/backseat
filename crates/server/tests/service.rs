@@ -50,7 +50,7 @@ async fn say(ws: &mut Ws, m: ClientMsg) {
 async fn join(url: &str, room: &str, pass: &[&str]) -> (Ws, Result<u64, String>) {
     let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
     let pass = pass.iter().map(|p| p.to_string()).collect();
-    say(&mut ws, ClientMsg::Join { room: room.into(), name: "a".into(), title: Some("Mine".into()), resume: None, pass }).await;
+    say(&mut ws, ClientMsg::Join { room: room.into(), name: "a".into(), title: Some("Mine".into()), resume: None, pass, hidden: None }).await;
     let r = match next(&mut ws).await {
         Some(ServerMsg::Welcome { id, title, .. }) => {
             assert_eq!(title, None, "no name to show for such a room");

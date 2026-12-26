@@ -288,6 +288,7 @@ fn main() {
                     chat::Event::Read => println!("chatread"),
                     chat::Event::Folded { .. } => println!("chatfolded"),
                     chat::Event::Busy { peer, since, now } => println!("chatbusy {peer} {since:?} {now}"),
+                    chat::Event::Hidden { rooms } => println!("chathidden {}", rooms.iter().filter(|r| r.on).count()),
                     chat::Event::Direct { name, what, .. } => println!("chatdirect {what} from {name}"),
                     chat::Event::KeyChanged { name, .. } => println!("chatkeychanged {name}"),
                     chat::Event::TooOld { peer } => println!("chattooold {peer}"),

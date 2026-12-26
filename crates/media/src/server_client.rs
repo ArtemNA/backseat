@@ -51,6 +51,7 @@ struct Welcomed {
     title: Option<String>,
     token: Option<String>,
     relay: Option<protocol::relay::Rules>,
+    can_hide: bool,
 }
 
 /// Connects and sends `join`; returns the socket and the server's Welcome.
@@ -96,7 +97,7 @@ fn connect(url: &str, join: &ClientMsg) -> Result<(Ws, Welcomed), String> {
         }
         match ws.read().map_err(|e| e.to_string())? {
             Message::Text(t) => match protocol::parse_server(&t)? {
-                ServerMsg::Welcome { id, peers, title, token, relay, .. } => break Welcomed { id, peers, title, token, relay },
+                ServerMsg::Welcome { id, peers, title, token, relay, can_hide, .. } => break Welcomed { id, peers, title, token, relay, can_hide },
                 ServerMsg::Error { message } => return Err(format!("server refused join: {message}")),
                 _ => continue,
             },
@@ -289,6 +290,10 @@ pub struct ServerClient {
     pub resume: Option<Resume>,
     /// The join took back a place kept from an earlier start (`join_resuming`).
     pub resumed: bool,
+    /// The server lets members hide (`ServerMsg::Welcome::can_hide`), as it said last.
+    pub can_hide: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether we are to be hidden in the room, for when the place is taken back (`set_hidden`).
+    hidden: Arc<std::sync::atomic::AtomicBool>,
     /// The connection broke and is being made again.
     pub reconnecting: Arc<std::sync::atomic::AtomicBool>,
     /// The latest round trip to the server (ms; 0 before one), for the UI.
@@ -308,19 +313,20 @@ impl ServerClient {
 
     /// Like `join`; `title` names the room if it is new.
     pub fn join_titled(url: &str, room: &str, name: &str, title: Option<&str>) -> Result<(Arc<Self>, mpsc::Receiver<ServerMsg>), String> {
-        Self::join_resuming(url, room, name, title, None)
+        Self::join_resuming(url, room, name, title, None, false)
     }
 
     /// Like `join_titled`; `resume` takes back the place an earlier start of the app held
     /// (it closed without leaving: an update, a crash), so the room does not see us twice.
     /// The server gives a new place when that one is gone.
-    pub fn join_resuming(url: &str, room: &str, name: &str, title: Option<&str>, resume: Option<Resume>) -> Result<(Arc<Self>, mpsc::Receiver<ServerMsg>), String> {
-        Self::join_as(url, ClientMsg::Join { room: room.into(), name: name.into(), title: title.map(String::from), resume, pass: vec![] })
+    /// `hidden`: we come in hidden (`protocol::PeerInfo::hidden`), where the server can do that.
+    pub fn join_resuming(url: &str, room: &str, name: &str, title: Option<&str>, resume: Option<Resume>, hidden: bool) -> Result<(Arc<Self>, mpsc::Receiver<ServerMsg>), String> {
+        Self::join_as(url, ClientMsg::Join { room: room.into(), name: name.into(), title: title.map(String::from), resume, pass: vec![], hidden: Some(hidden) })
     }
 
     /// Joins a room of `protocol::service`; `pass`: the codes of our rooms on this server.
     pub fn join_service(url: &str, room: &str, name: &str, pass: Vec<String>) -> Result<(Arc<Self>, mpsc::Receiver<ServerMsg>), String> {
-        Self::join_as(url, ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume: None, pass })
+        Self::join_as(url, ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume: None, pass, hidden: None })
     }
 
     /// `join`: a `ClientMsg::Join`.
@@ -331,6 +337,9 @@ impl ServerClient {
             _ => None,
         };
         let (id, token) = (w.id, w.token.clone());
+        let can_hide = Arc::new(std::sync::atomic::AtomicBool::new(w.can_hide));
+        let hidden = Arc::new(std::sync::atomic::AtomicBool::new(w.can_hide && matches!(join, ClientMsg::Join { hidden: Some(true), .. })));
+        let (can, hide) = (can_hide.clone(), hidden.clone());
         let resumed = wanted == Some(id);
         let (out_tx, out_rx) = mpsc::channel::<ClientMsg>();
         let (in_tx, in_rx) = mpsc::channel::<ServerMsg>();
@@ -366,8 +375,8 @@ impl ServerClient {
                 }
                 // A server older than 0.1.6 gives no token: nothing to resume.
                 let Some(token) = token.clone() else { return };
-                let ClientMsg::Join { room, name, title, pass, .. } = join.clone() else { return };
-                let again = ClientMsg::Join { room, name, title, resume: Some(Resume { id, token }), pass };
+                let ClientMsg::Join { room, name, title, pass, hidden: knows, .. } = join.clone() else { return };
+                let mut again = ClientMsg::Join { room, name, title, resume: Some(Resume { id, token }), pass, hidden: knows };
                 let until = Instant::now() + RESUME_FOR;
                 again_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 let resumed = loop {
@@ -375,6 +384,10 @@ impl ServerClient {
                         break None;
                     }
                     std::thread::sleep(Duration::from_millis(700));
+                    // As it is by now.
+                    if let ClientMsg::Join { hidden: Some(h), .. } = &mut again {
+                        *h = hide.load(std::sync::atomic::Ordering::SeqCst);
+                    }
                     match connect(&url, &again) {
                         Ok((s, w)) if w.id == id => break Some((s, w)),
                         Ok((mut s, w)) => {
@@ -391,21 +404,22 @@ impl ServerClient {
                 let Some((s, w)) = resumed else { return };
                 eprintln!("signaling: reconnected, still peer {id}");
                 ws = s;
-                let welcome = ServerMsg::Welcome { id, room: String::new(), peers: w.peers, title: w.title, token: w.token, relay: w.relay };
+                can.store(w.can_hide, std::sync::atomic::Ordering::SeqCst);
+                let welcome = ServerMsg::Welcome { id, room: String::new(), peers: w.peers, title: w.title, token: w.token, relay: w.relay, can_hide: w.can_hide };
                 if in_tx.send(welcome).is_err() {
                     return;
                 }
             })
             .unwrap();
         let resume = w.token.clone().map(|token| Resume { id, token });
-        Ok((Arc::new(Self { out: out_tx, id, peers: w.peers, title: w.title, relay: w.relay, resume, resumed, reconnecting, rtt_ms, keep_place, thread: std::sync::Mutex::new(Some(thread)) }), in_rx))
+        Ok((Arc::new(Self { out: out_tx, id, peers: w.peers, title: w.title, relay: w.relay, resume, resumed, can_hide, hidden, reconnecting, rtt_ms, keep_place, thread: std::sync::Mutex::new(Some(thread)) }), in_rx))
     }
 
     /// A client with no server, for a direct session: what it is asked to send comes out of
     /// the returned receiver, for the direct link to carry.
     pub fn local(id: PeerId, peers: Vec<PeerInfo>) -> (Arc<Self>, mpsc::Receiver<ClientMsg>) {
         let (out, rx) = mpsc::channel();
-        (Arc::new(Self { out, id, peers, title: None, relay: None, resume: None, resumed: false, reconnecting: Arc::default(), rtt_ms: Arc::default(), keep_place: Arc::default(), thread: std::sync::Mutex::new(None) }), rx)
+        (Arc::new(Self { out, id, peers, title: None, relay: None, resume: None, resumed: false, can_hide: Arc::default(), hidden: Arc::default(), reconnecting: Arc::default(), rtt_ms: Arc::default(), keep_place: Arc::default(), thread: std::sync::Mutex::new(None) }), rx)
     }
 
     /// Closes the connection with no Leave: the server keeps our place for a while, and we
@@ -416,6 +430,21 @@ impl ServerClient {
 
     pub fn send(&self, m: ClientMsg) {
         let _ = self.out.send(m);
+    }
+
+    /// Hides us in the room or shows us again, now and when the connection is made again.
+    pub fn set_hidden(&self, hidden: bool) {
+        self.hidden.store(hidden, std::sync::atomic::Ordering::SeqCst);
+        self.send(ClientMsg::SetHidden { hidden });
+    }
+
+    /// The server cannot hide us after all.
+    pub fn set_hidden_lost(&self) {
+        self.hidden.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn hidden(&self) -> bool {
+        self.hidden.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Leaves and waits up to `wait` for the message to go out: the app is about to exit,
@@ -461,7 +490,7 @@ mod tests {
         });
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let join = protocol::ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None, pass: vec![] };
+            let join = protocol::ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None, pass: vec![], hidden: None };
             let _ = tx.send(super::connect(&format!("ws://{addr}/ws"), &join).map(|_| ()));
         });
         let r = rx.recv_timeout(std::time::Duration::from_secs(15)).expect("the join still hangs after 15 s");
@@ -479,7 +508,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let mut ws = tungstenite::accept(l.accept().unwrap().0).unwrap();
             ws.read().unwrap();
-            let welcome = ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: None, token: None, relay: None };
+            let welcome = ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: None, token: None, relay: None, can_hide: false };
             for _ in 0..100 {
                 let _ = ws.send(Message::Text(welcome.to_json().into()));
             }

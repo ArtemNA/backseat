@@ -21,6 +21,30 @@ pub struct PeerInfo {
     pub id: PeerId,
     pub name: String,
     pub streaming: bool,
+    /// The member asked not to be shown (`ClientMsg::SetHidden`). Told only to apps that know of
+    /// this; to others such a member is not in the room at all.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
+    /// The member's app knows of hidden members (`Join::hidden` was there), so it and they can
+    /// reach each other.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub meets_hidden: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !b
+}
+
+impl PeerInfo {
+    /// Whether the server tells this member of `other`. A hidden one is told of everybody.
+    pub fn sees(&self, other: &PeerInfo) -> bool {
+        !other.hidden || self.meets_hidden
+    }
+
+    /// Whether the server passes on what the two send each other.
+    pub fn meets(&self, other: &PeerInfo) -> bool {
+        self.sees(other) && other.sees(self)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,12 +64,19 @@ pub enum ClientMsg {
         /// opens only its owner's rooms opens these for who has one of them.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pass: Vec<String>,
+        /// Whether we come in hidden (`PeerInfo::hidden`), and that this app knows of hidden
+        /// members; None: an app from before them, which is told of none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hidden: Option<bool>,
     },
     /// Leaving on purpose: the server drops us at once instead of keeping our place for a
     /// reconnect.
     Leave,
     /// Announces whether this peer offers a stream others can watch.
     SetStreaming { streaming: bool },
+    /// Hides us in the room, or shows us again. Only to a server whose Welcome says
+    /// `can_hide`: an older one answers with an error.
+    SetHidden { hidden: bool },
     /// Asks a streamer to start sending to us, optionally at a lower quality ("720p30 2000"),
     /// so the stream starts there instead of at the host's own quality first.
     Subscribe {
@@ -89,6 +120,9 @@ pub enum ServerMsg {
         /// that knows of none).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         relay: Option<relay::Rules>,
+        /// The server takes `Join::hidden` and `SetHidden`. Without it everyone sees us.
+        #[serde(default, skip_serializing_if = "is_false")]
+        can_hide: bool,
     },
     PeerJoined { peer: PeerInfo },
     PeerUpdated { peer: PeerInfo },
@@ -439,7 +473,7 @@ mod tests {
     fn round_trip() {
         let m = ClientMsg::Signal { to: 3, kind: "offer".into(), payload: "v=0\r\n".into() };
         assert_eq!(parse_client(&m.to_json()).unwrap(), m);
-        let s = ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: Some("Friends".into()), token: Some("t".into()), relay: None };
+        let s = ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: Some("Friends".into()), token: Some("t".into()), relay: None, can_hide: false };
         assert_eq!(parse_server(&s.to_json()).unwrap(), s);
     }
 
@@ -453,9 +487,21 @@ mod tests {
         assert_eq!(parse_client(r#"{"type":"subscribe","streamer":7}"#).unwrap(), m);
         assert_eq!(
             parse_client(r#"{"type":"join","room":"r","name":"n"}"#).unwrap(),
-            ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None, pass: vec![] }
+            ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None, pass: vec![], hidden: None }
         );
         assert!(matches!(parse_server(r#"{"type":"welcome","id":1,"room":"r","peers":[]}"#).unwrap(), ServerMsg::Welcome { title: None, .. }));
+    }
+
+    #[test]
+    fn who_does_not_hide_writes_what_older_ones_know() {
+        let p = |hidden, meets_hidden| PeerInfo { id: 1, name: "n".into(), streaming: false, hidden, meets_hidden };
+        assert_eq!(ServerMsg::PeerJoined { peer: p(false, false) }.to_json(), r#"{"type":"peer_joined","peer":{"id":1,"name":"n","streaming":false}}"#);
+        assert_eq!(serde_json::from_str::<PeerInfo>(r#"{"id":1,"name":"n","streaming":false}"#).unwrap(), p(false, false));
+        assert_eq!(serde_json::from_str::<PeerInfo>(&serde_json::to_string(&p(true, true)).unwrap()).unwrap(), p(true, true));
+        // Only a hidden one and an app that knows of none are kept apart.
+        for (a, b, meet) in [(p(false, false), p(false, false), true), (p(true, true), p(false, true), true), (p(true, true), p(true, true), true), (p(true, true), p(false, false), false)] {
+            assert_eq!((a.meets(&b), b.meets(&a)), (meet, meet), "{a:?} {b:?}");
+        }
     }
 
     #[test]
@@ -469,7 +515,7 @@ mod tests {
         let shown = format!("{m:?}");
         assert!(!shown.contains("s3cret") && !shown.contains("user-name"), "{shown}");
         // A server without a relay writes the Welcome older clients know.
-        let w = |relay| ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: None, token: None, relay };
+        let w = |relay| ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: None, token: None, relay, can_hide: false };
         assert_eq!(w(None).to_json(), r#"{"type":"welcome","id":1,"room":"r","peers":[]}"#);
         assert_eq!(parse_server(&w(Some(rules.clone())).to_json()).unwrap(), w(Some(rules)));
         // An app from before a new rule passes it over, and keeps to those it knows.

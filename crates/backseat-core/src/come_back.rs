@@ -260,7 +260,7 @@ fn tick(app: &Arc<App>) {
     let mut start_live = None;
     {
         // The keys are read before the lock below is taken.
-        let keys: Vec<Vec<(u64, String, String)>> = all.iter().map(|(_, s)| super::chats::chat_peers(&s.room)).collect();
+        let keys: Vec<Vec<(u64, String, String)>> = all.iter().map(|(_, s)| super::chats::chat_linked(&s.room)).collect();
         let mut st = cb.state.lock().unwrap();
         // Set before `quit` takes the lock: nothing is noted or written after it.
         if app.quitting.load(Ordering::SeqCst) {

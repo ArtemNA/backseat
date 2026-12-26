@@ -422,6 +422,40 @@ pub(crate) fn set_busy(since: Option<i64>, now: bool) {
     engines().iter().for_each(|e| e.set_busy(since, now));
 }
 
+/// The members of `room` it does not show (`hidden`), and all it has.
+pub(crate) fn set_hidden(room: &str, ids: std::collections::HashSet<u64>, listed: &std::collections::HashSet<u64>) {
+    if let Some((e, _)) = engine(room) {
+        e.set_hidden(ids, listed);
+    }
+}
+
+/// Where we are hidden, for our other devices.
+pub(crate) fn set_hidden_rooms(rooms: &[chat::HiddenRoom]) {
+    engines().iter().for_each(|e| e.set_hidden_rooms(rooms));
+}
+
+/// Who waits in which room of ours until we are shown (`hidden::waiting`): what is written to
+/// them, or to the room, is kept for them.
+pub(crate) fn set_waiting(rooms: &[(String, Vec<String>)]) {
+    let mut convs: std::collections::HashSet<String> = rooms.iter().map(|(room, _)| chat::room_conv(room)).collect();
+    if let (false, Some(me)) = (rooms.is_empty(), my_key()) {
+        // By the name they are known under: they proved no key to us now.
+        let st = state().lock().unwrap();
+        convs.extend(st.names.iter().filter(|(_, name)| rooms.iter().any(|(_, w)| w.contains(name))).map(|(key, _)| chat::dm_conv(&me, key)));
+    }
+    engines().iter().for_each(|e| e.set_waiting(convs.clone()));
+}
+
+/// Whether what is written to `conv` is kept for someone who may not know of us now.
+pub fn chat_waits(conv: &str) -> bool {
+    engines().first().is_some_and(|e| e.waits(conv))
+}
+
+/// Whether the person with `key` is in `room` without being shown there.
+pub fn is_hidden(room: &str, key: &str) -> bool {
+    engine(room).is_some_and(|(e, _)| e.is_hidden(key))
+}
+
 /// The members of `room` with our key that we have a link with now: our other devices.
 pub(crate) fn our_devices(room: &str) -> Vec<u64> {
     engine(room).map(|(e, _)| e.devices()).unwrap_or_default()
@@ -641,8 +675,10 @@ fn came_invited(held: &mut Vec<Held>, is: impl Fn(&Held) -> bool) -> Option<Held
 
 /// Members whose key is not the one known for their name, or who came without the room's invite.
 /// Their chat, files, voice and stream wait for `trust_held`.
+/// Not those who are not shown (`hidden`): asked about once they are.
 pub fn held_keys() -> Vec<HeldKey> {
-    state().lock().unwrap().held.iter().map(|h| HeldKey { room: h.room.clone(), peer: h.peer, key: h.key.clone(), name: h.name.clone(), shown: h.shown.clone(), uninvited: h.uninvited }).collect()
+    let all: Vec<HeldKey> = state().lock().unwrap().held.iter().map(|h| HeldKey { room: h.room.clone(), peer: h.peer, key: h.key.clone(), name: h.name.clone(), shown: h.shown.clone(), uninvited: h.uninvited }).collect();
+    all.into_iter().filter(|h| !engine(&h.room).is_some_and(|(e, _)| e.hides(h.peer))).collect()
 }
 
 /// A member held (`held_keys`): its room, key, the name it proved itself with and, when the
@@ -763,6 +799,9 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
         crate::devices::heard(room, peer, since.is_some());
         return crate::devices::on_busy(since, now);
     }
+    if let Event::Hidden { rooms } = e {
+        return crate::hidden::heard(rooms);
+    }
     if let Event::Message { msg, .. } = &e {
         *NEW_IN.lock().unwrap().entry(msg.conv.clone()).or_default() |= msg.author == my;
     }
@@ -875,7 +914,7 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
             eprintln!("chat: the security key of a member changed ({})", crate::api::loggable(&name));
             st.key_changed.insert(key);
         }
-        Event::Delivered { .. } | Event::PeerGone { .. } | Event::File { .. } | Event::Busy { .. } | Event::Read | Event::Folded { .. } | Event::Cancelled { .. } => {}
+        Event::Delivered { .. } | Event::PeerGone { .. } | Event::File { .. } | Event::Busy { .. } | Event::Hidden { .. } | Event::Read | Event::Folded { .. } | Event::Cancelled { .. } => {}
     }
     drop(st);
     if count_again {
@@ -1070,7 +1109,7 @@ fn msg_view(e: &Engine, m: chat::Message) -> MsgView {
 pub fn chat_convs(room: &str) -> Vec<ChatConv> {
     let Some((e, alive)) = engine(room) else { return vec![] };
     let me = e.my_key().to_string();
-    let peers = if alive { e.peers() } else { vec![] };
+    let peers = if alive { shown(&e) } else { vec![] };
     let history = e.history_convs();
     name_from_history(&e, &history, &me);
     let st = state().lock().unwrap();
@@ -1090,9 +1129,19 @@ pub fn chat_convs(room: &str) -> Vec<ChatConv> {
     out
 }
 
-/// The members online in a room's chat (proven and let in): (session id, key, name).
+/// The members online in a room's chat (proven and let in): (session id, key, name). Without
+/// those not shown there (`hidden`): they are offline for the user.
 pub fn chat_peers(room: &str) -> Vec<(u64, String, String)> {
+    engine(room).filter(|(_, alive)| *alive).map(|(e, _)| shown(&e)).unwrap_or_default()
+}
+
+/// The same with those not shown: who a message really goes to. Not for the user's eyes.
+pub(crate) fn chat_linked(room: &str) -> Vec<(u64, String, String)> {
     engine(room).filter(|(_, alive)| *alive).map(|(e, _)| e.peers()).unwrap_or_default()
+}
+
+fn shown(e: &Engine) -> Vec<(u64, String, String)> {
+    e.peers().into_iter().filter(|(_, k, _)| !e.is_hidden(k)).collect()
 }
 
 /// The private chat with `key`.
@@ -1119,7 +1168,9 @@ pub fn looked_at(room: &str, ids: &[String]) {
 pub fn trust_author(room: &str, id: &str) {
     let Some((name, key)) = engine(room).and_then(|(e, _)| e.trust_author(id)) else { return };
     eprintln!("chat: the user trusted the author of a message ({})", crate::api::loggable(&name));
-    held_keys().iter().filter(|h| h.room == room && h.key == key).for_each(|h| trust_held(room, h.peer, &key));
+    // (Also while they are not shown: `held_keys` leaves those out.)
+    let held: Vec<u64> = state().lock().unwrap().held.iter().filter(|h| h.room == room && h.key == key).map(|h| h.peer).collect();
+    held.into_iter().for_each(|peer| trust_held(room, peer, &key));
     bump();
 }
 
@@ -1273,6 +1324,9 @@ pub struct DmItem {
     pub via: Option<String>,
     /// The room whose chat tells their phone while they are away, if one does.
     pub phone: Option<String>,
+    /// A room they are in without being shown there: a message reaches them, and they are offline
+    /// for the user as anywhere else.
+    pub quietly: Option<String>,
     /// Has messages (else: someone online in a shared room, no chat yet).
     pub history: bool,
 }
@@ -1281,7 +1335,7 @@ impl DmItem {
     /// The room whose chat takes a message to this person, if one does: where they are online,
     /// else the one that tells their phone.
     pub fn carrier(&self) -> Option<String> {
-        self.via.clone().or_else(|| self.phone.clone())
+        self.via.clone().or_else(|| self.quietly.clone()).or_else(|| self.phone.clone())
     }
 }
 
@@ -1317,9 +1371,14 @@ pub fn chat_dms() -> Vec<DmItem> {
     let engines: Vec<(String, Arc<Engine>, bool)> = state().lock().unwrap().rooms.iter().map(|(r, x)| (r.clone(), x.engine.clone(), x.session.upgrade().is_some())).collect();
     // Who is online where: key -> (room, name).
     let mut online: HashMap<String, (String, String)> = HashMap::new();
+    let mut quietly: HashMap<String, String> = HashMap::new();
     for (r, e, alive) in &engines {
         if *alive {
             for (_, k, n) in e.peers() {
+                if e.is_hidden(&k) {
+                    quietly.entry(k).or_insert(r.clone());
+                    continue;
+                }
                 let n = e.person_name(&n, &k);
                 online.entry(k).or_insert((r.clone(), n));
             }
@@ -1338,9 +1397,9 @@ pub fn chat_dms() -> Vec<DmItem> {
         let other = if a == me { b } else { a }.to_string();
         listed.insert(other.clone());
         let on = online.get(&other);
-        out.push(DmItem { unread: st.unread_in(&c), name: st.names.get(&other).cloned().or_else(|| on.map(|o| o.1.clone())).unwrap_or_else(|| other.chars().take(8).collect::<String>()), via: on.map(|o| o.0.clone()), phone: phones.remove(&c), conv: c, key: other, history: true });
+        out.push(DmItem { unread: st.unread_in(&c), name: st.names.get(&other).cloned().or_else(|| on.map(|o| o.1.clone())).unwrap_or_else(|| other.chars().take(8).collect::<String>()), via: on.map(|o| o.0.clone()), phone: phones.remove(&c), quietly: quietly.remove(&other), conv: c, key: other, history: true });
     }
-    let mut extra: Vec<DmItem> = online.iter().filter(|(k, _)| !listed.contains(*k)).map(|(k, (r, n))| DmItem { conv: chat::dm_conv(&me, k), key: k.clone(), name: n.clone(), unread: 0, via: Some(r.clone()), phone: None, history: false }).collect();
+    let mut extra: Vec<DmItem> = online.iter().filter(|(k, _)| !listed.contains(*k)).map(|(k, (r, n))| DmItem { conv: chat::dm_conv(&me, k), key: k.clone(), name: n.clone(), unread: 0, via: Some(r.clone()), phone: None, quietly: None, history: false }).collect();
     extra.sort_by(|a, b| a.name.cmp(&b.name));
     out.extend(extra);
     out
@@ -1373,8 +1432,11 @@ pub fn chat_search(mut q: chat::Search, limit: usize) -> Vec<Found> {
     e.search(&q, limit).into_iter().map(|m| Found { conv: m.conv.clone(), msg: msg_view(&e, m) }).collect()
 }
 
+/// A room whose engine reads every private chat: one we are connected to, if there is one, as
+/// only that takes a message (`chat_waits`).
 pub fn chat_any_room() -> Option<String> {
-    state().lock().unwrap().rooms.keys().next().cloned()
+    let st = state().lock().unwrap();
+    st.rooms.iter().find(|(_, r)| r.session.upgrade().is_some()).or_else(|| st.rooms.iter().next()).map(|(room, _)| room.clone())
 }
 
 /// Sends `text` to a room's chat `conv`, after all we sent there before; the answer comes once
@@ -1465,11 +1527,12 @@ pub fn chat_cancel(room: &str, file_id: &str) {
     }
 }
 
-/// Our upload of a file: each member's (name, bytes sent, size).
+/// Our upload of a file: each member's (name, bytes sent, size), but those not shown (`hidden`).
 pub fn chat_uploads(room: &str, file_id: &str) -> Vec<(String, u64, u64)> {
-    let peers = chat_peers(room);
+    let (peers, linked) = (chat_peers(room), chat_linked(room));
+    let quiet = |p: &u64| linked.iter().any(|x| x.0 == *p) && !peers.iter().any(|x| x.0 == *p);
     let st = state().lock().unwrap();
-    st.uploads.get(file_id).map(|m| m.iter().map(|(p, (s, z))| (peers.iter().find(|x| x.0 == *p).map(|x| x.2.clone()).unwrap_or_else(|| "?".into()), *s, *z)).collect()).unwrap_or_default()
+    st.uploads.get(file_id).map(|m| m.iter().filter(|(p, _)| !quiet(p)).map(|(p, (s, z))| (peers.iter().find(|x| x.0 == *p).map(|x| x.2.clone()).unwrap_or_else(|| "?".into()), *s, *z)).collect()).unwrap_or_default()
 }
 
 /// Our files that someone is still getting.
@@ -1750,8 +1813,9 @@ mod auto_tests {
 
 #[cfg(test)]
 mod kept_name_tests {
-    use super::{name_from_history, state};
+    use super::{held_keys, name_from_history, state, trust_author, Held, RoomChat};
     use chat::{dm_conv, ChatStore, Engine, Identity, SqliteStore};
+    use std::sync::Weak;
 
     /// After a restart nobody's name is known; a private chat's other person gets theirs from
     /// their last kept message (the newest of theirs), not their key.
@@ -1769,5 +1833,30 @@ mod kept_name_tests {
         state().lock().unwrap().names.remove(&them.public());
         name_from_history(&e, &[conv], &key);
         assert_eq!(state().lock().unwrap().names.get(&them.public()).map(String::as_str), Some("Olena K"), "the newest name of theirs");
+    }
+
+    /// Trusted by their message while they are here without being shown: let in, not asked about
+    /// once they are shown.
+    #[test]
+    fn one_not_shown_is_let_in_by_their_message() {
+        let (me, them) = (Identity::generate(), Identity::generate());
+        let (room, conv, key) = ("trusted-unseen", chat::room_conv("trusted-unseen"), them.public());
+        let m = them.write(&conv, "Eve", chat::now_ms(), "hi", None, vec![]);
+        let mut store = SqliteStore::memory().unwrap();
+        store.add_folded(&m).unwrap();
+        let e = std::sync::Arc::new(Engine::new(me, "Me", conv.clone(), Box::new(store), |_, _| {}, |_| {}));
+        {
+            let mut st = state().lock().unwrap();
+            st.rooms.insert(room.into(), RoomChat { session: Weak::new(), engine: e.clone() });
+            st.held.push(Held { room: room.into(), peer: 7, key: key.clone(), name: "Eve".into(), shown: None, unlisted: false, trusted: false, uninvited: true, on: None, links: Weak::new(), session: Weak::new() });
+        }
+        let ids = std::collections::HashSet::from([7]);
+        e.set_hidden(ids.clone(), &ids);
+        assert!(!held_keys().iter().any(|h| h.room == room), "not asked about while not shown");
+        trust_author(room, &m.id);
+        e.set_hidden(Default::default(), &ids);
+        let asked = held_keys().iter().any(|h| h.room == room);
+        state().lock().unwrap().rooms.remove(room);
+        assert!(!asked && !e.history(&conv, None, 9).is_empty());
     }
 }
