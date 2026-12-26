@@ -25,6 +25,8 @@ pub struct Attaching {
 /// What came of files looked at.
 #[derive(Debug, Default, PartialEq)]
 pub struct Found {
+    /// The chat they are for, as it is called now.
+    pub conv: String,
     /// For the box: no message waited for them.
     pub files: Vec<PathBuf>,
     /// Messages that waited only for them.
@@ -37,6 +39,14 @@ impl Attaching {
         self.last += 1;
         self.now.push((self.last, conv.to_string()));
         self.last
+    }
+
+    /// The chat `from` turned out to be `to` (`Drafts::goes_on_as`). A message already sent
+    /// goes where it was sent.
+    pub fn goes_on_as(&mut self, from: &str, to: &str) {
+        for (_, c) in self.now.iter_mut().filter(|(_, c)| c == from) {
+            *c = to.to_string();
+        }
     }
 
     pub fn any_for(&self, conv: &str) -> bool {
@@ -52,7 +62,7 @@ impl Attaching {
     /// `files` are what `id` turned out to be (none: nothing to attach). They go with the first
     /// message that waited for them.
     pub fn done(&mut self, id: u64, mut files: Vec<PathBuf>) -> Found {
-        self.now.retain(|(i, _)| *i != id);
+        let conv = self.now.iter().position(|(i, _)| *i == id).map(|i| self.now.remove(i).1).unwrap_or_default();
         for (s, waits) in self.sends.iter_mut().filter(|(_, w)| w.contains(&id)) {
             waits.retain(|i| *i != id);
             for f in std::mem::take(&mut files) {
@@ -62,7 +72,7 @@ impl Attaching {
             }
         }
         let ready = self.sends.extract_if(.., |(_, waits)| waits.is_empty()).map(|(s, _)| s).collect();
-        Found { files, ready }
+        Found { conv, files, ready }
     }
 }
 
@@ -79,7 +89,7 @@ mod tests {
         let mut a = Attaching::default();
         let id = a.begin("ann");
         assert!(a.any_for("ann") && !a.any_for("bob"));
-        assert_eq!(a.done(id, vec!["a".into()]), Found { files: vec!["a".into()], ready: vec![] });
+        assert_eq!(a.done(id, vec!["a".into()]), Found { conv: "ann".into(), files: vec!["a".into()], ready: vec![] });
         assert!(!a.any_for("ann"));
     }
 
@@ -90,7 +100,7 @@ mod tests {
         let (one, bob, two) = (a.begin("ann"), a.begin("bob"), a.begin("ann"));
         a.send(send("ann", "look", &["was"]));
         let late = a.begin("ann");
-        assert_eq!(a.done(two, vec!["b".into()]), Found::default(), "the first is not known yet");
+        assert_eq!(a.done(two, vec!["b".into()]), Found { conv: "ann".into(), ..Default::default() }, "the first is not known yet");
         assert_eq!(a.done(late, vec!["c".into()]).files, [PathBuf::from("c")], "attached after Enter: for the next message");
         assert_eq!(a.done(bob, vec!["d".into()]).files, [PathBuf::from("d")], "another chat's");
         assert_eq!(a.done(one, vec!["a".into(), "was".into()]).ready, [send("ann", "look", &["was", "b", "a"])]);
@@ -103,5 +113,16 @@ mod tests {
         a.send(send("ann", "one", &[]));
         a.send(send("ann", "two", &[]));
         assert_eq!(a.done(id, vec!["a".into()]).ready, [send("ann", "one", &["a"]), send("ann", "two", &[])]);
+    }
+
+    /// A direct connection's chat gets its person's name while a file is still looked at.
+    #[test]
+    fn a_chat_that_changes_its_name_keeps_its_files() {
+        let mut a = Attaching::default();
+        let (one, other) = (a.begin("room:D"), a.begin("room:E"));
+        a.goes_on_as("room:D", "dm:ann");
+        assert!(a.any_for("dm:ann") && !a.any_for("room:D"), "Enter there waits for it");
+        assert_eq!(a.done(one, vec!["a".into()]).conv, "dm:ann");
+        assert_eq!(a.done(other, vec!["b".into()]).conv, "room:E");
     }
 }

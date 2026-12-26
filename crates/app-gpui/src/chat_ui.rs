@@ -373,7 +373,10 @@ impl Shell {
         // A direct connection: its chat is the private one with the other person.
         if self.snap.direct.is_some() && p.conv.is_none() {
             if let Some(dm) = p.peers.first().and_then(|(_, k, _)| chats::chat_dm(k)) {
-                p.drafts.goes_on_as(&chat::room_conv(&p.room), &dm);
+                let was = chat::room_conv(&p.room);
+                p.drafts.goes_on_as(&was, &dm);
+                p.attaching.goes_on_as(&was, &dm);
+                p.unsent.goes_on_as(&was, &dm);
                 p.conv = Some(dm);
                 p.stick = true;
                 p.seen = u64::MAX;
@@ -772,8 +775,7 @@ impl Shell {
     /// Attaches what `find` gives, looked for off the UI thread, to the chat on screen now; with
     /// nothing found `or_text` goes to its box.
     fn attach(&mut self, find: impl FnOnce() -> Vec<std::path::PathBuf> + Send + 'static, or_text: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let conv = self.chat.current();
-        let id = self.chat.attaching.begin(&conv);
+        let id = self.chat.attaching.begin(&self.chat.current());
         let task = background::start(cx, "attaching files", move || {
             let files = find();
             let looks = disk::look_at(files.iter().cloned(), &Looks::new());
@@ -789,7 +791,7 @@ impl Shell {
                     s.share_files(found.files, window, cx);
                 } else if !found.files.is_empty() {
                     // To the box of its chat, by the next draw (`give_back_unsent`).
-                    s.chat.unsent.add(Unsent { conv: conv.clone(), text: String::new(), files: found.files, error: String::new() });
+                    s.chat.unsent.add(Unsent { conv: found.conv.clone(), text: String::new(), files: found.files, error: String::new() });
                 }
                 for m in found.ready {
                     if !m.files.is_empty() {
@@ -798,7 +800,7 @@ impl Shell {
                         s.send_text(m.room, m.conv, m.text, cx);
                     }
                 }
-                if let Some(text) = or_text.filter(|_| nothing && s.chat.current() == conv) {
+                if let Some(text) = or_text.filter(|_| nothing && s.chat.drafts.is_for(&found.conv)) {
                     s.chat.input.update(cx, |i, cx| i.replace(text, window, cx));
                 }
                 cx.notify();

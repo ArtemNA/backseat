@@ -28,6 +28,13 @@ impl List {
         self.0.push(u);
     }
 
+    /// The chat `from` turned out to be `to` (`Drafts::goes_on_as`).
+    pub fn goes_on_as(&mut self, from: &str, to: &str) {
+        for u in self.0.iter_mut().filter(|u| u.conv == from) {
+            u.conv = to.to_string();
+        }
+    }
+
     /// Takes out what is for chat `conv`, now on screen. A text waits until the box is free
     /// (something new typed there stays), one at a time.
     pub fn take(&mut self, conv: &str, box_free: bool) -> Back {
@@ -75,5 +82,14 @@ mod tests {
         assert_eq!(l.take("ann", true).text.as_deref(), Some("one"));
         assert_eq!(l.take("ann", false), Back::default());
         assert_eq!(l.take("ann", true).text.as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn it_follows_its_chat_to_a_new_name() {
+        let mut l = List::default();
+        l.add(unsent("room:D", "hi"));
+        l.goes_on_as("room:D", "dm:ann");
+        assert_eq!(l.take("room:D", true), Back::default());
+        assert_eq!(l.take("dm:ann", true).text.as_deref(), Some("hi"));
     }
 }
