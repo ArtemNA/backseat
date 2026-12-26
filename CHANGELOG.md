@@ -40,6 +40,19 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **A new try for a direct way between two routers starts with fresh addresses.** When a direct connection broke seconds after it was made, the next try could go to the friend's old address and lose 15 seconds.
 
+
+**The picture of a stream is even again after its sound was turned off.** With the stream's sound kept out of your microphone, the picture kept no reserve against holds on the network until the stream was opened anew, also when the streamer had turned the sound off. And the first 3 seconds after a stream changed its codec no longer count into the delay shown.
+
+**The delay shown in a voice member's menu is nearer to the real one.** It left out the time the sound waits at your speakers for a late piece and counted a device buffer larger than the real one, so it reads about 50 ms more now. The delay itself is the same.
+
+**Catching up on a long chat takes less traffic.** When many missed messages were still on their way, they could be asked for again and come twice. Each now comes once.
+
+**Downloads in the chat no longer get stuck.**
+
+- A download that was running or waiting for its owner goes on by itself after you join the room again, from where it stopped. It went back to *Download*.
+- If the owner's file is moved, changed or cut while it is being sent, the download says so and can be tried again. It showed *Downloading* for good.
+- *Download* pressed just as the file arrives no longer fetches it a second time.
+
 ## 0.6.0-beta.4
 
 **How long in voice, how long live.** Beside everyone in voice you now see for how long they have been there, beside *Voice* for how long there has been someone at all, and under a stream for how long it goes on: in the Windows app, on the phone and in the browser. The time goes on over a lost connection, a restart or update of the app that brings the voice back, and a move from the PC to the phone; it starts again after leaving voice or ending the stream. For someone on an older version it shows only when they began while you were there. The server needs no update. The app's API has the times too.
