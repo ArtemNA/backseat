@@ -90,9 +90,21 @@ pub fn add_brief<R: Send + 'static>(group: Group, f: impl FnOnce() -> R + Send +
 /// The app ends: runs the waiting brief actions of every queue now, each queue's in its order.
 /// Waits for them at most `limit`.
 pub fn run_brief(limit: Duration) {
+    // (A test's own queues are its own to end.)
+    #[cfg(test)]
+    let of = |g: &Group| !matches!(g, Group::Test(_));
+    #[cfg(not(test))]
+    let of = |_: &Group| true;
+    run_brief_of(limit, of);
+}
+
+fn run_brief_of(limit: Duration, of: impl Fn(&Group) -> bool) {
+    // Asked twice (the window closed as an update ends the app): the second waits for the first.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let mut brief = vec![];
     queues(|q| {
-        for w in q.waiting.values_mut() {
+        for w in q.waiting.iter_mut().filter(|(g, _)| of(g)).map(|(_, w)| w) {
             let (now, stay) = std::mem::take(w).into_iter().partition(|a| a.kind == Kind::Brief);
             let now: VecDeque<Action> = now;
             brief.extend(now);
@@ -302,7 +314,7 @@ mod tests {
         add_brief(Test("brief"), || panic!("a test's own"));
         add_brief(Test("brief"), note(&log, "two"));
         add_brief(Test("brief"), note(&log, "three"));
-        run_brief(LONG);
+        run_brief_of(LONG, |g| *g == Test("brief"));
         assert_eq!(noted(&log), ["two", "three"]);
         assert_eq!(one.try_recv(), Ok(true));
         drop(held);

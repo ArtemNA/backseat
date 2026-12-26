@@ -763,6 +763,10 @@ fn rebuild_key(mic: &Option<String>, dsp: &media::voice::DspConfig) -> (Option<S
 /// closed keeping its place, as `leave_voice` does. Not while its voice is being joined, or
 /// joined again: whoever does that closes it at its end.
 fn close_if_idle(app: &App, s: &Arc<Session>) {
+    close_if_idle_after(app, s, "its voice went");
+}
+
+fn close_if_idle_after(app: &App, s: &Arc<Session>, what: &str) {
     let idle = {
         let rejoining = app.voice_rejoining.lock().unwrap();
         let joining = app.voice_joining.lock().unwrap();
@@ -773,7 +777,7 @@ fn close_if_idle(app: &App, s: &Arc<Session>) {
         bg.iter().position(|(k, b)| Arc::ptr_eq(b, s) && !is_kept(app, k)).map(|i| bg.remove(i))
     };
     if let Some((k, b)) = idle {
-        eprintln!("rooms: {} closed after its voice went, place kept", b.room);
+        eprintln!("rooms: {} closed after {what}, place kept", b.room);
         leave_off_thread(Some(&k.clone()), move || b.close_keeping_place());
     }
 }
@@ -807,6 +811,9 @@ fn room_alive(app: &App, s: &Arc<Session>) -> bool {
 
 /// Leaves the voice, after what was asked of it before; the answer comes once it is left.
 pub fn leave_voice(app: &Arc<App>) -> Receiver<()> {
+    // A join (or a rejoin) still opening the microphone gives up at once; one that waits before
+    // this in the queue takes the mark off as it begins, and is left in its turn.
+    app.rejoin.lock().unwrap().1 = true;
     let app = app.clone();
     queue::add(queue::Group::Voice, move || leave_voice_now(&app))
 }
@@ -833,16 +840,7 @@ fn leave_voice_now(app: &App) {
             eprintln!("voice: left");
             // A room kept in the background only for its voice has nothing left to do there:
             // it closes keeping its place, as one switched away from idle does.
-            if !s.busy() {
-                let idle = {
-                    let mut bg = app.background.lock().unwrap();
-                    bg.iter().position(|(k, b)| Arc::ptr_eq(b, &s) && !is_kept(app, k)).map(|i| bg.remove(i))
-                };
-                if let Some((k, b)) = idle {
-                    eprintln!("rooms: {} closed after leaving its voice, place kept", b.room);
-                    leave_off_thread(Some(&k.clone()), move || b.close_keeping_place());
-                }
-            }
+            close_if_idle_after(app, &s, "leaving its voice");
         }
     }
 }
@@ -2537,9 +2535,10 @@ pub fn leave_background(app: &App, room: &str) {
 /// The app quits: every room is left, the open one and those in the background.
 pub fn leave_everything(app: &App, wait: std::time::Duration) {
     app.quitting.store(true, std::sync::atomic::Ordering::SeqCst);
-    // Texts waiting for a file sent before them: the box is empty, they were nowhere else.
-    queue::run_brief(std::time::Duration::from_secs(3));
+    // First: an update's installer ends the app soon.
     come_back::quit(app);
+    // Texts waiting for a file sent before them: the box is empty, they were nowhere else.
+    queue::run_brief(std::time::Duration::from_secs(2));
     devices::leave();
     let rooms: Vec<(String, Arc<Session>)> = std::mem::take(&mut *app.background.lock().unwrap());
     // All at once, each on its own thread; then waited for (the app ends after this).
@@ -3050,16 +3049,7 @@ fn end_live_now(app: &App) {
     come_back::live_ended(app);
     s.stop_streaming();
     come_back::live_ended(app);
-    if !s.busy() {
-        let idle = {
-            let mut bg = app.background.lock().unwrap();
-            bg.iter().position(|(k, b)| Arc::ptr_eq(b, &s) && !is_kept(app, k)).map(|i| bg.remove(i))
-        };
-        if let Some((k, b)) = idle {
-            eprintln!("rooms: {} closed after its stream stopped, place kept", b.room);
-            leave_off_thread(Some(&k.clone()), move || b.close_keeping_place());
-        }
-    }
+    close_if_idle_after(app, &s, "its stream stopped");
 }
 
 fn golive_of(s: &Session) -> Option<GoLive> {
@@ -3569,6 +3559,7 @@ mod voice_room_tests {
         let first = super::set_voice_settings(&app, settings(-60.0));
         let last = super::set_voice_settings(&app, settings(-40.0));
         let left = super::leave_voice(&app);
+        assert!(app.rejoin.lock().unwrap().1, "a join running now is told at once");
         super::end_live_anywhere(&app).recv_timeout(Duration::from_secs(5)).expect("the stream does not wait");
         assert!(first.recv_timeout(Duration::from_secs(5)).is_err(), "replaced by the later settings");
         std::thread::sleep(Duration::from_millis(200));

@@ -1492,10 +1492,14 @@ mod order_tests {
 
     const LONG: Duration = Duration::from_secs(20);
 
+    /// The app's end lets nothing wait, in any chat.
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// While something slow is being sent to a chat, what is sent there next waits for it, in the
     /// order asked; other chats do not.
     #[test]
     fn a_chat_keeps_the_order_and_holds_up_no_other() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         let conv = "room:order-a";
         let (looking, looked) = std::sync::mpsc::channel();
         let (go, slow) = std::sync::mpsc::channel::<()>();
@@ -1515,6 +1519,18 @@ mod order_tests {
         after.recv_timeout(LONG).unwrap();
         assert_eq!(share.try_recv(), Ok(Err(NotShared { error: no_room.clone(), text: "see".into(), files: vec!["a".into()] })));
         assert_eq!(text.try_recv(), Ok(Err(no_room)));
+    }
+
+    /// The app quits while a file is on its way: the text behind it goes, it is nowhere else.
+    #[test]
+    fn a_text_behind_a_file_goes_as_the_app_ends() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let conv = "room:order-end";
+        let (_go, slow) = std::sync::mpsc::channel::<()>();
+        add(Group::Chat(conv.into()), move || slow.recv());
+        let text = chat_send("no-such-room", conv, "after", false);
+        crate::leave_everything(&std::sync::Arc::new(crate::App::default()), Duration::ZERO);
+        assert_eq!(text.try_recv(), Ok(Err("no chat in this room".into())));
     }
 
     #[test]
