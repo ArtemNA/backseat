@@ -315,3 +315,12 @@ test('hidden, one is shown while in voice, streaming or watching, and a while af
   a.setHides(place, true);
   assert.deepEqual([told().at(-1), a.hides('R'), chat.rooms.length], [true, true, 1], 'later than the PC, whatever its clock says');
 });
+
+test('a folded message is not new, and its author has their own name once trusted', () => {
+  const app = new Backseat({ engine: null, profile: { public: 'me' }, saved: [], push: null, without: [], names: { eve: 'Cat \u00b7 eve' } });
+  const m = { id: '1', conv: 'room:R', author: 'eve', name: 'Cat', ts: Date.now() + 1000, folded: true }, trusted = [];
+  app.places.push({ conv: 'room:R', chat: { trustAuthor: id => trusted.push(id), personName: name => name } });
+  assert.deepEqual([app.isNew(m), app.isNew({ ...m, folded: undefined })], [false, true], 'its pictures wait');
+  app.trustAuthor(m);
+  assert.deepEqual([trusted, app.name('eve')], [['1'], 'Cat']);
+});

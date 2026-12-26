@@ -424,8 +424,9 @@ pub(crate) fn set_busy(since: Option<i64>, now: bool) {
 
 /// The members of `room` it does not show (`hidden`), and all it has.
 pub(crate) fn set_hidden(room: &str, ids: std::collections::HashSet<u64>, listed: &std::collections::HashSet<u64>) {
-    if let Some((e, _)) = engine(room) {
-        e.set_hidden(ids, listed);
+    // (The lists of who is online are read again only then.)
+    if engine(room).is_some_and(|(e, _)| e.set_hidden(ids, listed)) {
+        bump();
     }
 }
 
@@ -1337,6 +1338,12 @@ impl DmItem {
     pub fn carrier(&self) -> Option<String> {
         self.via.clone().or_else(|| self.quietly.clone()).or_else(|| self.phone.clone())
     }
+
+    /// Whether the user is told that a message reaches them. Not of one who is in a room without
+    /// being shown: that would tell of them.
+    pub fn reached(&self) -> bool {
+        self.via.is_some() || self.phone.is_some()
+    }
 }
 
 /// Names for the other person of private chats not yet named in this run, from their last kept
@@ -1813,7 +1820,7 @@ mod auto_tests {
 
 #[cfg(test)]
 mod kept_name_tests {
-    use super::{held_keys, name_from_history, state, trust_author, Held, RoomChat};
+    use super::{chat_gen, held_keys, name_from_history, set_hidden, state, trust_author, DmItem, Held, RoomChat};
     use chat::{dm_conv, ChatStore, Engine, Identity, SqliteStore};
     use std::sync::Weak;
 
@@ -1833,6 +1840,27 @@ mod kept_name_tests {
         state().lock().unwrap().names.remove(&them.public());
         name_from_history(&e, &[conv], &key);
         assert_eq!(state().lock().unwrap().names.get(&them.public()).map(String::as_str), Some("Olena K"), "the newest name of theirs");
+    }
+
+    /// One who is hidden looks like one who is not there, also in the private chat with them.
+    #[test]
+    fn the_box_does_not_tell_of_one_not_shown() {
+        let dm = |via: Option<&str>, quietly: Option<&str>, phone: Option<&str>| DmItem { conv: "c".into(), key: "k".into(), name: "n".into(), unread: 0, via: via.map(Into::into), phone: phone.map(Into::into), quietly: quietly.map(Into::into), history: true };
+        let (hidden, away) = (dm(None, Some("R"), None), dm(None, None, None));
+        assert_eq!((hidden.reached(), hidden.carrier().as_deref()), (away.reached(), Some("R")), "yet it goes");
+        assert!(dm(Some("R"), None, None).reached() && dm(None, Some("R"), Some("P")).reached());
+    }
+
+    /// The lists are read again when someone is hidden or shown, and not each second for nothing.
+    #[test]
+    fn the_lists_are_read_again_when_one_hides() {
+        let e = std::sync::Arc::new(Engine::new(Identity::generate(), "Me", chat::room_conv("hides-now"), Box::new(SqliteStore::memory().unwrap()), |_, _| {}, |_| {}));
+        state().lock().unwrap().rooms.insert("hides-now".into(), RoomChat { session: Weak::new(), engine: e });
+        let ids = std::collections::HashSet::from([7]);
+        let was = chat_gen();
+        set_hidden("hides-now", ids.clone(), &ids);
+        assert_ne!(chat_gen(), was);
+        state().lock().unwrap().rooms.remove("hides-now");
     }
 
     /// Trusted by their message while they are here without being shown: let in, not asked about

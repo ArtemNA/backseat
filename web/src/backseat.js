@@ -547,7 +547,11 @@ export class Backseat extends EventTarget {
   }
   /** The user trusts whoever wrote the folded message `m`. */
   trustAuthor(m) {
-    this.places.find(p => p.conv === m.conv)?.chat.trustAuthor(m.id);
+    const chat = this.places.find(p => p.conv === m.conv)?.chat;
+    if (!chat) return;
+    chat.trustAuthor(m.id);
+    // Named until now as one who is not known.
+    this.#names[m.author] = chat.personName(m.name, m.author);
     this.#changed();
   }
   search(text) { return this.places[0]?.chat.search(text) ?? []; }
@@ -561,7 +565,7 @@ export class Backseat extends EventTarget {
     return done;
   }
   /** Whether a message came while we are here: its pictures come by themselves. */
-  isNew(message) { return this.#fresh.has(message.id) || message.ts >= this.#since; }
+  isNew(message) { return !message.folded && (this.#fresh.has(message.id) || message.ts >= this.#since); }
 
   /** The chats by which a file may be had: our other devices are in any, its owner in those the engine knows. */
   #carriers() { return this.#chats(); }

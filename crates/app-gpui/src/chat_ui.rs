@@ -224,10 +224,10 @@ impl ChatPanel {
         self.dms.iter().find(|d| d.conv == cur).and_then(|d| d.carrier()).or_else(chats::chat_any_room).unwrap_or_default()
     }
 
-    /// The private chat on screen can reach its person now.
+    /// The private chat on screen can reach its person now, as far as the user is told (`DmItem::reached`).
     pub fn dm_reaches(&self) -> bool {
         let cur = self.current();
-        self.dms.iter().any(|d| d.conv == cur && d.carrier().is_some())
+        self.dms.iter().any(|d| d.conv == cur && d.reached())
     }
 }
 

@@ -1025,17 +1025,19 @@ impl Engine {
     /// they get is not counted in `delivered` until they are seen here again. Called again now and
     /// then, not only on a change: one may be seen in another room. `listed`: every member the
     /// room has now. One who is not in it any more has left, and was not seen by that: hidden for
-    /// as long as their link is still closing.
-    pub fn set_hidden(&self, mut ids: std::collections::HashSet<PeerId>, listed: &std::collections::HashSet<PeerId>) {
+    /// as long as their link is still closing. True when others are hidden now than before.
+    pub fn set_hidden(&self, mut ids: std::collections::HashSet<PeerId>, listed: &std::collections::HashSet<PeerId>) -> bool {
         let linked: Vec<PeerId> = self.inner.lock().unwrap().peers.keys().copied().collect();
-        {
+        let changed = {
             let mut hidden = self.hidden.lock().unwrap();
             ids.extend(linked.into_iter().filter(|id| hidden.contains(id) && !listed.contains(id)));
+            let changed = *hidden != ids;
             *hidden = ids;
-        }
+            changed
+        };
         let quiet = self.read(|s| s.quiet_keys()).unwrap_or_default();
         if quiet.is_empty() {
-            return;
+            return changed;
         }
         let here = self.proven();
         for key in quiet.iter().filter(|k| here.iter().any(|(_, h, _)| h == *k) && !self.is_hidden(k)) {
@@ -1045,6 +1047,7 @@ impl Engine {
                 Err(e) => eprintln!("chat: cannot count what came to a member: {e}"),
             }
         }
+        changed
     }
 
     /// Whether the person with `key` is here only hidden (none of their devices is shown).
@@ -2371,7 +2374,8 @@ pub(crate) mod tests {
         n.link(1, 2);
         let before = ann.send(&room, "before", None).unwrap();
         n.pump();
-        ann.set_hidden(HashSet::from([2]), &HashSet::from([2, 3]));
+        assert!(ann.set_hidden(HashSet::from([2]), &HashSet::from([2, 3])), "drawn again");
+        assert!(!ann.set_hidden(HashSet::from([2]), &HashSet::from([2, 3])), "each second, for nothing");
         assert!(ann.is_hidden(bob.my_key()));
         let said = [ann.send(&room, "in the room", None).unwrap(), ann.send(&dm, "to him", None).unwrap()];
         n.pump();
