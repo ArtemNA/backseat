@@ -52,6 +52,9 @@ const RESYNC_MS: i64 = 5 * 60_000;
 /// What was asked of a member is still on its way until none of it came for this long; only then
 /// is it let go of, and asked for again.
 const ASK_AGAIN_MS: i64 = 60_000;
+/// More changes than this of the secrets a member shows on one link are not looked at: no app
+/// comes near it, with `MAX_SECRETS` a room.
+const MAX_SHOWN: usize = 4 * crate::secret::MAX_SECRETS;
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "k", rename_all = "lowercase")]
@@ -263,6 +266,8 @@ struct Peer {
     /// text): looked at again when we come to know another secret.
     tags: Vec<String>,
     their_said: String,
+    /// How often they showed other secrets on this link (`MAX_SHOWN`).
+    showed: usize,
     /// Our own link proof's text, and the secrets we showed on this link.
     said: String,
     shown: Vec<String>,
@@ -1171,6 +1176,7 @@ impl Engine {
                 sure: false,
                 tags: vec![],
                 their_said: String::new(),
+                showed: 0,
                 said: String::new(),
                 shown: vec![],
                 uninvited: false,
@@ -1616,8 +1622,11 @@ impl Engine {
             return;
         }
         if let Frame::Invited { room } = f {
-            if p.proven {
-                p.tags = room.into_iter().take(crate::secret::MAX_SECRETS).collect();
+            let tags: Vec<String> = room.into_iter().take(crate::secret::MAX_SECRETS).collect();
+            // (Each is looked up in the store, and anyone with the code may send them.)
+            if p.proven && p.tags != tags && p.showed < MAX_SHOWN {
+                p.showed += 1;
+                p.tags = tags;
                 later.push(Later::LookAgain(peer));
             }
             return;
@@ -2845,6 +2854,24 @@ pub(crate) mod tests {
         assert!(n.engines[&1].uninvited(2));
         n.engines[&1].with_secrets(|s, room| s.keep_secrets(room, std::slice::from_ref(&other), Source::Sure));
         assert!(!n.engines[&1].uninvited(2));
+    }
+
+    /// Who waits cannot keep us busy: the same tags again are passed over, and other ones are
+    /// looked at a set number of times on one link.
+    #[test]
+    fn secrets_shown_without_end_are_not_looked_at() {
+        for (same, waits) in [(true, false), (false, true)] {
+            let mut n = people(&[(1, "A"), (2, "N")]);
+            let secret = n.engines[&1].invite_secret().unwrap();
+            n.link(1, 2);
+            assert!(n.engines[&1].uninvited(2));
+            for i in 0..=MAX_SHOWN {
+                n.engines[&1].on_frame(2, &frame(&Frame::Invited { room: vec![if same { "x".into() } else { format!("x{i}") }] }));
+            }
+            n.engines[&2].came_with_secret(&secret);
+            n.pump();
+            assert_eq!(n.engines[&1].uninvited(2), waits, "the same: {same}");
+        }
     }
 
     /// A direct connection is no room: it has no secret, and takes none.

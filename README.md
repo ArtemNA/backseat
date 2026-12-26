@@ -85,8 +85,8 @@ good connection) and the picture as sharp as your upload allows.
   link carries a secret that is not sent to the server, and in a room that has one, someone new without
   it waits for your *Trust*. To be sure who is there, compare the **security code** with them in a call or
   in person: *Security code* in their card. Someone new under a name already known in the room (or
-  one that only looks the same) is marked in red, and chat, files, voice and stream with
-  them wait for your *Trust*.
+  one that only looks the same) is marked in red, and chat, files, voice and stream between
+  you wait for your *Trust*.
 - **No file comes by itself:** only pictures up to 5 MB from the people or rooms you
   allowed; anything else waits for your click. Received sound and video play in the app's
   own player.

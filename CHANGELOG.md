@@ -20,11 +20,11 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **A draft for each chat.** A text you wrote and did not send stayed in the message box when you opened another chat, and *Enter* sent it there. Each room and each private chat now keeps its own text and attached files, and they are back when you open it again, until Backseat closes.
 
-**An invite link carries a secret of the room.** *Copy invite* now gives a link with a secret in it that is not sent to the server, and the QR code on the invite's page has it too. Whoever joins by such a link is let in at once, as before. Someone new who comes without it, by the bare code or an older link, is shown as such, and chat, files, voice and stream with them wait for your *Trust*. People you already know in a room stay known, and rooms, links and friends on 0.5.4 go on working.
+**An invite link carries a secret of the room.** *Copy invite* now gives a link with a secret in it that is not sent to the server, and the QR code on the invite's page has it too. Whoever joins by such a link is let in at once, as before. Someone new who comes without it, by the bare code or an older link, is shown as such, and chat, files, voice and stream between the two of you wait for your *Trust*. People you already know in a room stay known, and rooms, links and friends on 0.5.4 go on working.
 
 - A room you already have gets its secret when its invite is first copied, and whoever is known there by then gets it from you as you meet. For a room where every member came by a link with a secret, make a new one.
-- Someone new and someone on 0.5.4 or 0.6.0-beta.4 ask each other's *Trust* once.
-- Came by the code and wait? Open the full link: you are let in at once.
+- You are asked for your *Trust* once for someone on 0.5.4 or 0.6.0-beta.4 whom you meet for the first time in a room with a secret.
+- Came by the code and wait? Open the full link, and nobody who has the secret needs to press anything. It does not help once you have copied an invite of that room yourself: then ask for *Trust*.
 - The phone and the browser do the same.
 - A server of your own needs an update for the button and the QR code of the invite's page to pass the secret on; a link pasted in the app has it without one.
 
