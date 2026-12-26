@@ -125,7 +125,7 @@ impl Client {
     async fn join_with(url: &str, room: &str, pass: &[&str]) -> (Self, Option<protocol::relay::Rules>) {
         let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
         let mut c = Self(ws);
-        c.send(ClientMsg::Join { room: room.into(), name: "n".into(), title: None, resume: None, pass: pass.iter().map(|p| p.to_string()).collect() }).await;
+        c.send(ClientMsg::Join { room: room.into(), name: "n".into(), title: None, resume: None, pass: pass.iter().map(|p| p.to_string()).collect(), hidden: None }).await;
         match c.next().await {
             ServerMsg::Welcome { relay, .. } => (c, relay),
             m => panic!("{m:?}"),

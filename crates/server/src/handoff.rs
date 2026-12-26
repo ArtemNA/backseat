@@ -112,7 +112,7 @@ impl Server {
                 if let Some(t) = given.titles.get(&p.room) {
                     rooms.titles.entry(p.room.clone()).or_insert_with(|| t.clone());
                 }
-                rooms.broadcast(&p.room, id, &protocol::ServerMsg::PeerJoined { peer: p.info.clone() });
+                rooms.tell_of(&p.room, &p.info, &protocol::ServerMsg::PeerJoined { peer: p.info.clone() });
                 rooms.peers.insert(
                     id,
                     Peer { info: p.info, room: p.room, tx: Outbox::nowhere(), watching: p.watching, token: p.token, conn, away: true, relay: None, lent: false, relay_told: p.relay_told, relay_asked: false },
