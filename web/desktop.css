@@ -145,6 +145,8 @@
 .pc .by time { font-size: 12px; }
 .pc .sent { display: flex; align-items: center; gap: 4px; }
 .pc .answered { font-size: 13px; }
+.pc .folded { margin: 8px 16px 2px; padding: 2px 6px 2px 12px; border-radius: 6px; font-size: 12px; }
+#app.pc .folded button { min-height: 26px; padding: 0 8px; border-color: transparent; font-size: 12px; }
 .pc .day { align-self: stretch; display: flex; align-items: center; gap: 12px; padding: 14px 16px 2px; font-size: 12px; }
 .pc .day::before, .pc .day::after { content: ''; flex: 1; height: 1px; background: var(--line); }
 .pc .tools { position: absolute; top: -14px; right: 20px; z-index: 1; padding: 2px; display: none; border: 1px solid var(--line); border-radius: 6px; background: var(--popup); }

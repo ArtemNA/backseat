@@ -5,6 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod chat_ui;
+mod folded;
 mod seek;
 mod seltext;
 mod dialogs;

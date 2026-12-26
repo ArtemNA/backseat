@@ -76,7 +76,7 @@ export const STRINGS = {
       update: 'There is an update', updateNow: 'Update', updateBreaks: { live: 'Your stream will end.', voice: 'Voice will stop for you.', watching: 'The stream will close.', file: 'The file will stop on its way.', text: 'What you have not sent will be lost.' }, build: (version, n) => `Backseat ${version}, build ${n}`,
       free: 'Free software under the GNU AGPL v3, with no warranty.', source: 'Source code', licenses: 'Licenses', noLicenses: 'The licenses did not open. They are with the source code too.',
       tooBig: 'The message is too long.', notSent: 'Not sent.', moved: 'Voice or the stream went on on your other device.', notKept: 'The browser does not keep the history: no space or not allowed.', ended: 'The stream ended.',
-      reply: 'Reply', replyTo: name => `Reply to ${name}`, nothing: 'Nothing found', empty: 'No messages yet', choose: 'Choose a room or a chat.', noRooms: 'No rooms yet. Add one with an invite.', unread: n => `Not read: ${n}`,
+      reply: 'Reply', replyTo: name => `Reply to ${name}`, nothing: 'Nothing found', empty: 'No messages yet', folded: (name, n) => n > 1 ? `${n} messages from ${name}, whom you do not trust` : `Message from ${name}, whom you do not trust`, unfold: 'Show', fold: 'Hide', foldedHint: 'Someone else in the room passed this on. Once you trust this person, or meet them here and they came by the full invite link, it opens by itself.', choose: 'Choose a room or a chat.', noRooms: 'No rooms yet. Add one with an invite.', unread: n => `Not read: ${n}`,
     },
     /** On a Mac or Linux these take the place of the ones above (`textsFor`). */
     computer: {
@@ -180,7 +180,7 @@ export const STRINGS = {
       update: 'Є оновлення', updateNow: 'Оновити', updateBreaks: { live: 'Твій стрім завершиться.', voice: 'Ти вийдеш з голосу.', watching: 'Стрім закриється.', file: 'Передавання файлу перерветься.', text: 'Ненадіслане зникне.' }, build: (version, n) => `Backseat ${version}, збірка ${n}`,
       free: 'Вільна програма за ліцензією GNU AGPL v3, без жодних гарантій.', source: 'Вихідний код', licenses: 'Ліцензії', noLicenses: 'Ліцензії не відкрилися. Вони є й разом із вихідним кодом.',
       tooBig: 'Повідомлення задовге.', notSent: 'Не надіслано.', moved: 'Голос або стрім перейшов на твій інший пристрій.', notKept: 'Браузер не зберігає історію: немає місця або не дозволено.', ended: 'Стрім завершився.',
-      reply: 'Відповісти', replyTo: name => `Відповідь для ${name}`, nothing: 'Нічого не знайдено', empty: 'Повідомлень ще немає', choose: 'Вибери кімнату або чат.', noRooms: 'Кімнат ще немає. Додай першу за запрошенням.', unread: n => `Непрочитаних: ${n}`,
+      reply: 'Відповісти', replyTo: name => `Відповідь для ${name}`, nothing: 'Нічого не знайдено', empty: 'Повідомлень ще немає', folded: (name, n) => `Повідомлення від ${name}, кому ти не довіряєш${n > 1 ? `: ${n}` : ''}`, unfold: 'Показати', fold: 'Сховати', foldedHint: 'Це передав хтось інший із кімнати. Коли довіришся цій людині або зустрінеш її тут за повним посиланням-запрошенням, усе відкриється саме.', choose: 'Вибери кімнату або чат.', noRooms: 'Кімнат ще немає. Додай першу за запрошенням.', unread: n => `Непрочитаних: ${n}`,
     },
     computer: {
       createHow: 'Якщо ти в Backseat уперше', fromFileHow: 'Той, що збережено на ПК чи в іншому браузері', signInWhere: 'Його покаже Backseat на ПК: «Налаштування», «Профіль», «Додати телефон»',
@@ -283,7 +283,7 @@ export const STRINGS = {
       update: 'Есть обновление', updateNow: 'Обновить', updateBreaks: { live: 'Твой стрим завершится.', voice: 'Ты выйдешь из голоса.', watching: 'Стрим закроется.', file: 'Передача файла прервётся.', text: 'Неотправленное пропадёт.' }, build: (version, n) => `Backseat ${version}, сборка ${n}`,
       free: 'Свободная программа по лицензии GNU AGPL v3, без каких-либо гарантий.', source: 'Исходный код', licenses: 'Лицензии', noLicenses: 'Лицензии не открылись. Они есть и вместе с исходным кодом.',
       tooBig: 'Сообщение слишком длинное.', notSent: 'Не отправлено.', moved: 'Голос или стрим перешёл на твоё другое устройство.', notKept: 'Браузер не хранит историю: нет места или не разрешено.', ended: 'Стрим закончился.',
-      reply: 'Ответить', replyTo: name => `Ответ для ${name}`, nothing: 'Ничего не найдено', empty: 'Сообщений ещё нет', choose: 'Выбери комнату или чат.', noRooms: 'Комнат ещё нет. Добавь первую по приглашению.', unread: n => `Непрочитанных: ${n}`,
+      reply: 'Ответить', replyTo: name => `Ответ для ${name}`, nothing: 'Ничего не найдено', empty: 'Сообщений ещё нет', folded: (name, n) => n > 1 ? `Сообщения от ${name}, кому ты не доверяешь: ${n}` : `Сообщение от ${name}, кому ты не доверяешь`, unfold: 'Показать', fold: 'Скрыть', foldedHint: 'Это передал кто-то другой из комнаты. Когда доверишься этому человеку или встретишь его здесь по полной ссылке-приглашению, всё откроется само.', choose: 'Выбери комнату или чат.', noRooms: 'Комнат ещё нет. Добавь первую по приглашению.', unread: n => `Непрочитанных: ${n}`,
     },
     computer: {
       createHow: 'Если ты в Backseat впервые', fromFileHow: 'Тот, что сохранён на ПК или в другом браузере', signInWhere: 'Его покажет Backseat на ПК: «Настройки», «Профиль», «Добавить телефон»',

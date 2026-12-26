@@ -63,7 +63,7 @@ pub struct ChatPanel {
     pub conv: Option<String>,
     pub input: Entity<TextareaState>,
     /// The messages on screen, scrolled (`rows`).
-    rows: crate::rows::Rows,
+    pub(crate) rows: crate::rows::Rows,
     /// How far the code blocks are scrolled sideways, by message and block (a row off the
     /// screen keeps nothing of its own).
     code_scroll: std::cell::RefCell<HashMap<(String, usize), ScrollHandle>>,
@@ -83,6 +83,8 @@ pub struct ChatPanel {
     convs: Vec<ChatConv>,
     peers: Vec<(u64, String, String)>,
     pub(crate) msgs: Vec<MsgView>,
+    /// Whose folded messages are shown, by key (`folded`).
+    pub(crate) unfolded: HashSet<String>,
     /// Spoilers shown (message id, span).
     revealed: HashSet<(String, usize)>,
     /// Preview pictures by message id and index, with their width to height (their place is
@@ -185,7 +187,7 @@ impl ChatPanel {
             }
         });
         let open = settings().get("chat.open").and_then(|v| v.as_bool()).unwrap_or(true);
-        ChatPanel { open, room: String::new(), conv: None, input, rows: crate::rows::Rows::new(), code_scroll: Default::default(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], revealed: HashSet::new(), images: HashMap::new(), images_gone: vec![], copied: None, sending: vec![], error: None, directs: 0, drafts: Default::default(), unsent: Default::default(), stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), uploading: HashSet::new(), foreign: HashSet::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, history_closed: false, reading: false, read_broke: false, asked_seen: 0, need_full: true, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], attaching: Default::default(), lightbox: None, img_cache: None, looks: Default::default(), looked: None, looking: false, parsed: Default::default(), _sub }
+        ChatPanel { open, room: String::new(), conv: None, input, rows: crate::rows::Rows::new(), code_scroll: Default::default(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], unfolded: HashSet::new(), revealed: HashSet::new(), images: HashMap::new(), images_gone: vec![], copied: None, sending: vec![], error: None, directs: 0, drafts: Default::default(), unsent: Default::default(), stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), uploading: HashSet::new(), foreign: HashSet::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, history_closed: false, reading: false, read_broke: false, asked_seen: 0, need_full: true, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], attaching: Default::default(), lightbox: None, img_cache: None, looks: Default::default(), looked: None, looking: false, parsed: Default::default(), _sub }
     }
 
     /// The messages with files are measured again: what is known of a file changes its height.
@@ -230,7 +232,7 @@ impl ChatPanel {
 }
 
 /// The day of a time here, to tell one day's messages from the next's.
-fn day_of(ts: i64) -> (u16, u16, u16) {
+pub(crate) fn day_of(ts: i64) -> (u16, u16, u16) {
     local_time(ts).map(|d| (d.year, d.month, d.day)).unwrap_or_default()
 }
 
@@ -592,7 +594,7 @@ impl Shell {
         // end over others' messages), and the chat opens there.
         if p.opened_unread > 0 {
             let n = p.opened_unread as usize;
-            p.new_from = msgs.iter().rev().filter(|m| !m.mine).nth(n - 1).or_else(|| msgs.iter().find(|m| !m.mine)).map(|m| m.id.clone());
+            p.new_from = msgs.iter().rev().filter(|m| !m.mine && !m.folded).nth(n - 1).or_else(|| msgs.iter().find(|m| !m.mine && !m.folded)).map(|m| m.id.clone());
             p.opened_unread = 0;
             if p.new_from.is_some() {
                 p.stick = false;
@@ -1223,7 +1225,10 @@ impl Shell {
         // "Delivered" only by our last message; one not delivered yet says so wherever it is.
         let last_mine = p.msgs.iter().rposition(|m| m.mine) == Some(ix);
         let last = ix + 1 == p.msgs.len();
-        let msg = self.message(ix, m, head, last_mine, cx.entity().downgrade(), window, cx);
+        // Folded ones of one author in a row: a line for all of them, above the first.
+        let first = m.folded && (new_day || prev.is_none_or(|x| !x.folded || x.author != m.author));
+        let fold = first.then(|| self.folded_line(ix, cx));
+        let msg = (!m.folded || p.unfolded.contains(&m.author)).then(|| self.message(ix, m, head, last_mine, cx.entity().downgrade(), window, cx));
         let line = || div().flex_1().h(px(1.)).bg(rgb(color::line()));
         div()
             .flex()
@@ -1240,7 +1245,8 @@ impl Shell {
                     .child(div().flex_1().h(px(1.)).bg(rgb(color::live())))
                     .child(div().px_1p5().rounded_sm().bg(rgb(color::live())).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child(t("chat.new"))),
             ))
-            .child(msg)
+            .children(fold)
+            .children(msg)
             // A little air under the last one (in its row: a list scrolls by its rows alone).
             .when(last, |d| d.pb_2().children(grown().map(|h| div().flex_none().h(px(h)))))
             .into_any_element()
@@ -1873,7 +1879,7 @@ impl Shell {
         for i in self.chat.images_gone.drain(..) {
             cx.remove_asset::<crate::thumbs::Preview>(&i);
         }
-        for m in &self.chat.msgs {
+        for m in self.chat.msgs.iter().filter(|m| !m.folded || self.chat.unfolded.contains(&m.author)) {
             for (ei, e) in m.embeds.iter().enumerate() {
                 let k = (m.id.clone(), ei);
                 if self.chat.images.contains_key(&k) {
@@ -1928,7 +1934,7 @@ impl Shell {
             };
             format!(" [file {} {st}{}{}{boxed}{flags}]", f.name, if ups.is_empty() { String::new() } else { format!(" up {}", ups.join(",")) }, if bare { " bare" } else { "" })
         };
-        let msgs: Vec<String> = p.msgs.iter().map(|m| format!("{}:{}{}{}", m.name, m.text.replace('\n', "\\n"), if m.embeds.is_empty() { String::new() } else { format!(" [embed {}]", m.embeds.iter().map(|e| format!("{}|{}|thumb {}", e.site, e.title, e.thumb.as_ref().map_or(0, |t| t.len()))).collect::<Vec<_>>().join(",")) }, m.files.iter().map(&file).collect::<String>())).collect();
+        let msgs: Vec<String> = p.msgs.iter().map(|m| format!("{}{}:{}{}{}", if m.folded { "folded " } else { "" }, m.name, m.text.replace('\n', "\\n"), if m.embeds.is_empty() { String::new() } else { format!(" [embed {}]", m.embeds.iter().map(|e| format!("{}|{}|thumb {}", e.site, e.title, e.thumb.as_ref().map_or(0, |t| t.len()))).collect::<Vec<_>>().join(",")) }, m.files.iter().map(&file).collect::<String>())).collect();
         let convs: Vec<String> = p.convs.iter().map(|c| format!("{}{}:{}", if c.key.is_some() { "@" } else { "#" }, c.name, c.unread)).collect();
         // Rooms' and private chats' (counted apart: Home's badge).
         let unread: u32 = chats::chat_unread_rooms().values().sum::<u32>() + chats::chat_unread_dms();
@@ -2285,6 +2291,12 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                 // "allowroom"); "offline": the room menu's "Go offline here".
                 // The player (0.5), as its buttons: "Play" on the file named <arg>, its pause,
                 // play, a click on its bar at <arg> ms, close.
+                // Whoever wrote the first folded message: shown or hidden, or trusted.
+                "unfold" | "trustauthor" => match s.chat.msgs.iter().find(|m| m.folded).cloned() {
+                    Some(m) if action == "unfold" => s.unfold(&m.author, cx),
+                    Some(m) => s.trust_author(m.id, cx),
+                    None => eprintln!("test: chat nothing folded"),
+                },
                 "play" => match s.chat.msgs.iter().flat_map(|m| m.files.iter()).find(|f| f.name == arg).map(|f| f.file_id.clone()) {
                     Some(id) => s.file_do(id, "play", cx),
                     None => eprintln!("test: chat no file {arg}"),

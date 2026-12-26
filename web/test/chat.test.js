@@ -24,13 +24,13 @@ class PairedLinks extends EventTarget {
   emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })); }
 }
 
-function pair(t, { profiles = [newProfile(engine), newProfile(engine)], prints = ['AA|BB', 'AA|BB'], shows, names = ['ann', 'bob'], room = 'R', secrets = [] } = {}) {
+function pair(t, { profiles = [newProfile(engine), newProfile(engine)], prints = ['AA|BB', 'AA|BB'], shows, names = ['ann', 'bob'], room = 'R', secrets = [], on = engines } = {}) {
   const links = [new PairedLinks(), new PairedLinks()];
   links.forEach((l, i) => { l.other = links[1 - i]; l.peer = 2 - i; l.print = prints[i]; });
   const members = links.map((l, i) => {
     const events = [];
-    const chat = new RoomChat(engines[i], { profile: profiles[i], name: names[i], room, links: l, shows: i ? undefined : shows, secret: secrets[i] });
-    for (const type of ['message', 'delivered', 'peer', 'gone', 'in-between']) chat.addEventListener(type, e => events.push([type, e.detail]));
+    const chat = new RoomChat(on[i], { profile: profiles[i], name: names[i], room, links: l, shows: i ? undefined : shows, secret: secrets[i] });
+    for (const type of ['message', 'folded', 'delivered', 'peer', 'gone', 'in-between']) chat.addEventListener(type, e => events.push([type, e.detail]));
     t.after(() => chat.stop());
     return { chat, events, links: l };
   });
@@ -42,6 +42,33 @@ function pair(t, { profiles = [newProfile(engine), newProfile(engine)], prints =
 async function settle() {
   do await new Promise(resolve => setImmediate(resolve)); while (PairedLinks.going);
 }
+
+/** The other one is not there any more. */
+const gone = ({ links }) => links.emit('closed', { peer: links.peer });
+
+test('what one not let in wrote and another passed on is folded until they are trusted', { skip }, async t => {
+  const on = [await loadEngine('ann'), await loadEngine('bob'), await loadEngine('eve')], profiles = on.map(e => newProfile(e)), secret = newSecret();
+  // Bob knows Ann and lets Eve in; Ann, who has the room's secret, has not met Eve.
+  const first = pair(t, { on: on.slice(0, 2), profiles: profiles.slice(0, 2), secrets: [secret, secret] });
+  await settle();
+  first.forEach(gone);
+  const [bob, eve] = pair(t, { on: on.slice(1), profiles: profiles.slice(1), names: ['bob', 'eve'], secrets: [secret] });
+  await settle();
+  const { peer, key } = bob.events.find(e => e[0] === 'peer')[1];
+  bob.chat.trust(peer, key);
+  eve.events.filter(e => e[0] === 'peer').forEach(([, who]) => eve.chat.trust(who.peer, who.key));
+  await settle();
+  const id = eve.chat.send(eve.chat.room, 'from eve');
+  await settle();
+  [bob, eve].forEach(gone);
+  const [ann] = pair(t, { on: on.slice(0, 2), profiles: profiles.slice(0, 2) });
+  await settle();
+  const { chat, events } = ann, all = () => chat.historyAll(chat.room).map(m => [m.text, m.folded ?? false]);
+  assert.deepEqual([chat.history(chat.room), all(), chat.search('eve')], [[], [['from eve', true]], []]);
+  assert.deepEqual(events.filter(e => ['message', 'folded'].includes(e[0])), [['folded', { conv: chat.room }]]);
+  chat.trustAuthor(id);
+  assert.deepEqual([all(), events.at(-1)[0], events.at(-1)[1].message.text], [[['from eve', false]], 'message', 'from eve']);
+});
 
 test('two members prove who they are, seal the link and talk', { skip }, async t => {
   const [ann, bob] = pair(t);
