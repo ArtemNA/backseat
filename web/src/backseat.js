@@ -363,10 +363,7 @@ export class Backseat extends EventTarget {
       this.#changed();
     });
     chat.addEventListener('delivered', () => this.#changed());
-    chat.addEventListener('folded', e => {
-      for (const m of chat.historyAll(e.detail.conv)) if (m.folded) this.#names[m.author] ??= chat.personName(m.name, m.author);
-      this.#changed();
-    });
+    chat.addEventListener('folded', () => this.#changed());
     chat.addEventListener('read', () => this.#recount());
     chat.addEventListener('cancelled', ({ detail: { id } }) => {
       for (const other of this.#chats()) other.tellCancelled(id);
@@ -539,7 +536,11 @@ export class Backseat extends EventTarget {
 
   /** Any room's engine reads every chat: there is one store. */
   history(conv, how) { return this.places[0]?.chat.history(conv, how) ?? []; }
-  historyAll(conv, how) { return this.places[0]?.chat.historyAll(conv, how) ?? []; }
+  historyAll(conv, how) {
+    const chat = this.places[0]?.chat, all = chat?.historyAll(conv, how) ?? [];
+    for (const m of all) if (m.folded) this.#names[m.author] ??= chat.personName(m.name, m.author);
+    return all;
+  }
   /** These folded messages were looked at, here and for our other devices. */
   lookedAt(ids) {
     this.places[0]?.chat.lookedAt(ids);

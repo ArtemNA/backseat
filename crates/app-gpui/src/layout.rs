@@ -635,7 +635,7 @@ impl Shell {
         if !live {
             // Everyone here is on a relay that takes no streams: why, at once, instead of a start
             // nobody could watch. Works again by itself with the first direct connection.
-            let nobody = core::nobody_to_stream(&self.snap.peers);
+            let nobody = core::nobody_to_stream(&self.snap);
             let start = Button::new("go-live").cursor_pointer().primary().w_full().disabled(nobody).icon(Icon::default().path("icons/screen-share.svg")).label(t("room.go_live")).on_click(cx.listener(|s, _, w, cx| s.open_golive(false, w, cx)));
             return Some(block.child(start).when(nobody, |d| d.child(div().pt_1p5().text_xs().text_color(rgb(color::muted())).child(t("relay.nobody_to_stream")))));
         }

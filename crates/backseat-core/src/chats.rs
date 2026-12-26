@@ -915,6 +915,10 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
             eprintln!("chat: the security key of a member changed ({})", crate::api::loggable(&name));
             st.key_changed.insert(key);
         }
+        // What one not shown took of our files is not told as they leave either (`chat_uploads`).
+        Event::PeerGone { peer } if engine.upgrade().is_some_and(|x| x.hides(peer)) => st.uploads.values_mut().for_each(|m| {
+            m.remove(&peer);
+        }),
         Event::Delivered { .. } | Event::PeerGone { .. } | Event::File { .. } | Event::Busy { .. } | Event::Hidden { .. } | Event::Read | Event::Folded { .. } | Event::Cancelled { .. } => {}
     }
     drop(st);
@@ -1820,8 +1824,8 @@ mod auto_tests {
 
 #[cfg(test)]
 mod kept_name_tests {
-    use super::{chat_gen, held_keys, name_from_history, set_hidden, state, trust_author, DmItem, Held, RoomChat};
-    use chat::{dm_conv, ChatStore, Engine, Identity, SqliteStore};
+    use super::{chat_gen, chat_uploads, held_keys, name_from_history, on_event, set_hidden, state, trust_author, DmItem, Held, RoomChat};
+    use chat::{dm_conv, ChatStore, Engine, Event, Identity, SqliteStore};
     use std::sync::Weak;
 
     /// After a restart nobody's name is known; a private chat's other person gets theirs from
@@ -1849,6 +1853,21 @@ mod kept_name_tests {
         let (hidden, away) = (dm(None, Some("R"), None), dm(None, None, None));
         assert_eq!((hidden.reached(), hidden.carrier().as_deref()), (away.reached(), Some("R")), "yet it goes");
         assert!(dm(Some("R"), None, None).reached() && dm(None, Some("R"), Some("P")).reached());
+    }
+
+    /// The file's card says nothing of one who took it without being shown, also once they left.
+    #[test]
+    fn a_file_does_not_tell_who_took_it_unseen() {
+        let e = std::sync::Arc::new(Engine::new(Identity::generate(), "Me", chat::room_conv("took-unseen"), Box::new(SqliteStore::memory().unwrap()), |_, _| {}, |_| {}));
+        let all = std::collections::HashSet::from([7, 8]);
+        e.set_hidden(std::collections::HashSet::from([7]), &all);
+        for peer in [7, 8] {
+            on_event("took-unseen", "me", false, &std::sync::Arc::downgrade(&e), Event::Upload { file_id: "took-unseen".into(), peer, sent: 9, size: 9 });
+        }
+        for peer in [7, 8] {
+            on_event("took-unseen", "me", false, &std::sync::Arc::downgrade(&e), Event::PeerGone { peer });
+        }
+        assert_eq!(chat_uploads("took-unseen", "took-unseen"), [("?".to_string(), 9, 9)], "the one who was shown");
     }
 
     /// The lists are read again when someone is hidden or shown, and not each second for nothing.
