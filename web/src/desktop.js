@@ -83,7 +83,7 @@ export function desktop(root, app, ui) {
     const box = pop(point, m.name, h('div', { class: 'who-card' }, face(m.name, m.key, 40), h('div', {}, h('strong', {}, m.name), h('div', { class: 'sub' }, stateOf(m), m.relayed && ui.overServer()))),
       ...ui.warned(m, place),
       m.key && m.trusted && h('button', { type: 'button', class: 'main', onclick: () => { box.close(); ui.goPrivate(app.privateWith(m.key), true); } }, own.privately),
-      m.key && m.trusted && m.key !== app.me && h('button', { type: 'button', class: 'plain', onclick: () => { box.close(); ui.openSecurity(m, place); } }, icon(m.compared ? 'shielded' : 'shield', 16), m.compared ? `${text.security}: ${text.compared.toLowerCase()}` : text.security));
+      m.key && m.trusted && m.key !== app.me && h('button', { type: 'button', class: 'plain', onclick: () => { box.close(); ui.openSecurity(m); } }, icon(m.compared ? 'shielded' : 'shield', 16), m.compared ? `${text.security}: ${text.compared.toLowerCase()}` : text.security));
     return box;
   };
 

@@ -238,8 +238,10 @@ pub enum CancelError {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Word {
     Nothing,
-    /// The user: trusted on this link, or compared the security code.
+    /// The user pressed "Trust" on this link.
     User,
+    /// The user compared the security code with them.
+    Compared,
     /// They know a secret we are sure of, or are another device of ours.
     Secret,
 }
@@ -511,7 +513,9 @@ impl Engine {
     fn word_of(&self, p: &Peer) -> Word {
         if p.sure || p.key.as_deref() == Some(&self.my_key) {
             Word::Secret
-        } else if p.by_user || p.key.as_ref().is_some_and(|k| self.read(|s| s.verified()).unwrap_or_default().contains(k)) {
+        } else if p.key.as_ref().is_some_and(|k| self.read(|s| s.verified()).unwrap_or_default().contains(k)) {
+            Word::Compared
+        } else if p.by_user {
             Word::User
         } else {
             Word::Nothing
@@ -769,8 +773,14 @@ impl Engine {
                 Write::Secrets(secrets, word) => {
                     self.with_secrets(|s, room| {
                         // One the user let in may have been told anything by those they met
-                        // before: enough where there is no other secret here than theirs.
-                        let sure = word == Word::Secret || word == Word::User && s.sure_secrets(room)?.is_empty() && s.secrets(room)?.iter().all(|h| secrets.contains(h));
+                        // before: enough where there is no other secret here than theirs; with a
+                        // compared code, where the other is only heard of.
+                        let sure = match word {
+                            Word::Secret => true,
+                            Word::Compared => s.sure_secrets(room)?.is_empty(),
+                            Word::User => s.sure_secrets(room)?.is_empty() && s.secrets(room)?.iter().all(|h| secrets.contains(h)),
+                            Word::Nothing => false,
+                        };
                         s.keep_secrets(room, &secrets, if sure { Source::Sure } else { Source::Heard })
                     });
                 }
@@ -2725,6 +2735,15 @@ pub(crate) mod tests {
         n.engines[&4].came_with_secret(&secret);
         n.link(2, 4);
         assert_eq!(came(&n, 2), Some((true, false)));
+        // One whose code was compared weighs more than one only heard of.
+        let mut m = people(&[(1, "A"), (2, "C")]);
+        let made = m.engines[&1].invite_secret().unwrap();
+        m.engines[&2].write(|s| s.keep_secrets(&room_conv("r"), &[crate::secret::new_secret()], Source::Heard)).unwrap();
+        for (x, y) in [(1, 2), (2, 1)] {
+            m.engines[&x].set_verified(m.engines[&y].my_key(), true);
+        }
+        m.link(1, 2);
+        assert_eq!(m.engines[&2].invite_secret(), Some(made));
         // Trusting the one it is from makes it sure.
         n.engines[&2].trust("A", n.engines[&1].my_key());
         n.engines[&2].on_frame(1, &frame(&Frame::Secrets { secrets: vec![secret.clone()] }));

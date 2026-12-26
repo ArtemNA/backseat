@@ -931,12 +931,12 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   const warnings = place => app.members(place).filter(m => m.trusted === false || m.between || m.old);
   const warned = (m, place) => [
     m.between && h('p', { class: 'warn' }, text.between), m.old && h('p', { class: 'warn' }, text.tooOld),
-    m.trusted === false && h('div', { class: 'warn' }, h('p', {}, whyNot(m)), m.uninvited && h('p', { class: 'sub' }, text.uninvitedHint), h('button', { type: 'button', class: 'plain', onclick: () => openSecurity(m, place) }, icon('shield', 16), text.security), h('button', { type: 'button', class: 'plain', onclick: () => app.trust(place, m) }, text.trust)),
+    m.trusted === false && h('div', { class: 'warn' }, h('p', {}, whyNot(m)), m.uninvited && h('p', { class: 'sub' }, text.uninvitedHint), h('button', { type: 'button', class: 'plain', onclick: () => openSecurity(m) }, icon('shield', 16), text.security), h('button', { type: 'button', class: 'plain', onclick: () => app.trust(place, m) }, text.trust)),
   ];
   /** Why one with `trusted` false waits. */
   const whyNot = m => m.uninvited ? text.uninvited : text.newKey;
   /** The security code with a member, to be read to each other. */
-  const openSecurity = (m, place) => {
+  const openSecurity = m => {
     const code = app.securityCode(m.key), done = app.verified(m.key);
     if (!code) return;
     // From the person's card.
@@ -947,8 +947,6 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
         h('button', { type: 'button', class: done ? 'plain' : 'main', onclick: () => {
           box.close();
           app.setVerified(m.key, !done);
-          // Compared with them: nothing to wait for any more.
-          if (!done && m.trusted === false) app.trust(place, m);
         } }, done ? text.uncompare : text.matches)));
     root.append(box);
     box.showModal();
@@ -1340,7 +1338,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     const people = part('div', { class: 'scroll' }, () => (({ ours, others }) => ({ ours, members: persons(others) }))(byOwner(app.members(place), app.myName)), ({ ours, members }) => [
       h('div', { class: 'member' }, h('div', { class: 'line' }, face(app.myName, app.me, 44), h('div', { class: 'titles' }, h('strong', {}, app.myName), h('div', { class: 'sub' }, text.thisIsYou, ours.some(m => m.streaming) ? ` · ${text.liveElsewhere}` : ours.some(m => m.speaking) && ` · ${text.voiceElsewhere}`)))),
       ...members.map(m => h('div', { class: 'member' }, h('div', { class: 'line' }, h('span', { class: `who${m.away !== null ? ' away' : ''}` }, face(m.name, m.key, 44)), h('div', { class: 'titles' }, h('strong', {}, m.name), h('div', { class: 'sub' }, m.streaming ? text.live(m.name) : m.speaking ? text.speaking : m.away !== null ? text.away(m.away) : m.trusted !== null || m.old ? text.online : text.connecting, (m.streaming || m.speaking) && m.trusted === null && !m.old && !m.between && !m.missed && ` · ${text.connecting}`, m.relayed && overServer())),
-        m.key && m.trusted && m.key !== app.me && iconButton(m.compared ? 'shielded' : 'shield', text.security, () => openSecurity(m, place)),
+        m.key && m.trusted && m.key !== app.me && iconButton(m.compared ? 'shielded' : 'shield', text.security, () => openSecurity(m)),
         m.key && m.trusted && m.key !== app.me && iconButton('chat', text.write(m.name), () => goPrivate(app.privateWith(m.key)))), warned(m, place))),
       members.some(m => m.relayed) && h('p', { class: 'quiet' }, text.relayed),
       !members.length && h('p', { class: 'quiet' }, text.nobody),
