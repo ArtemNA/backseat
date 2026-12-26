@@ -16,6 +16,8 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **The delay shown in a voice member's menu is nearer to the real one.** It left out the time the sound waits at your speakers for a late piece and counted a device buffer larger than the real one, so it reads about 50 ms more now. The delay itself is the same.
 
+**Catching up on a long chat takes less traffic.** When many missed messages were still on their way, they could be asked for again and come twice. Each now comes once.
+
 ## 0.6.0-beta.4
 
 **How long in voice, how long live.** Beside everyone in voice you now see for how long they have been there, beside *Voice* for how long there has been someone at all, and under a stream for how long it goes on: in the Windows app, on the phone and in the browser. The time goes on over a lost connection, a restart or update of the app that brings the voice back, and a move from the PC to the phone; it starts again after leaving voice or ending the stream. For someone on an older version it shows only when they began while you were there. The server needs no update. The app's API has the times too.
