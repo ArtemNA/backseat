@@ -230,7 +230,8 @@ impl Shell {
         }
     }
 
-    /// Esc closes the dialog in its own window (the video's Esc binding takes the key first).
+    /// Esc closes the dialog in its own window (the video's Esc binding takes the key first), and
+    /// the security code, which has nothing typed to lose.
     pub(crate) fn esc_dialog(&mut self, cx: &mut Context<Self>) -> bool {
         match self.dialog_win.as_ref().map(|d| d.kind) {
             Some(Shows::Dialog(_)) => {
@@ -239,6 +240,10 @@ impl Shell {
             }
             Some(Shows::Menu) => {
                 self.close_menus(cx);
+                true
+            }
+            None if self.dialogs.open == Some(Open::Security) => {
+                self.close_dialog(cx);
                 true
             }
             None => false,
