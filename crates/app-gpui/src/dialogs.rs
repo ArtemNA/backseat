@@ -998,7 +998,7 @@ impl Shell {
                 cx.notify();
             }));
         let wont_see = core::wont_see(&self.snap.peers);
-        let nobody = !g.editing && core::nobody_to_stream(&self.snap.peers);
+        let nobody = !g.editing && core::nobody_to_stream(&self.snap);
         let card = div()
             // A click on the card does not reach the dim around it (that closes the dialog).
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

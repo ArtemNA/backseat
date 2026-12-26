@@ -315,3 +315,21 @@ test('hidden, one is shown while in voice, streaming or watching, and a while af
   a.setHides(place, true);
   assert.deepEqual([told().at(-1), a.hides('R'), chat.rooms.length], [true, true, 1], 'later than the PC, whatever its clock says');
 });
+
+test('a folded message is not new, and its author has their own name once trusted', () => {
+  const app = new Backseat({ engine: null, profile: { public: 'me' }, saved: [], push: null, without: [], names: {} });
+  const m = { id: '1', conv: 'room:R', author: 'eve', name: 'Cat', ts: Date.now() + 1000, folded: true }, trusted = [];
+  app.places.push({ conv: 'room:R', chat: { trustAuthor: id => trusted.push(id), personName: name => trusted.length ? name : `${name} \u00b7 eve`, historyAll: () => [m] } });
+  assert.deepEqual([app.historyAll('room:R'), app.name('eve')], [[m], 'Cat \u00b7 eve'], 'named however old it is');
+  assert.deepEqual([app.isNew(m), app.isNew({ ...m, folded: undefined })], [false, true], 'its pictures wait');
+  app.trustAuthor(m);
+  assert.deepEqual([trusted, app.name('eve')], [['1'], 'Cat']);
+});
+
+test('comparing the code lets in one who is not shown too', () => {
+  const app = new Backseat({ engine: null, profile: { public: 'me' }, saved: [], push: null, without: [], names: {} }), letIn = [];
+  const known = new Map([[7, { key: 'bob', name: 'Bob', trusted: false }], [8, { key: 'cid', name: 'Cid', trusted: false }]]);
+  app.places.push({ conv: 'room:R', known, keyOf: id => known.get(id).key, ours: new Set(), between: new Map(), old: new Map(), links: { missed: [], limits: () => null }, voice: { members: new Map() }, streams: () => true, away: () => null, room: { id: 1, reaches: () => true, peers: new Map([[7, { id: 7, name: 'Bob', hidden: true }], [8, { id: 8, name: 'Cid' }]]) }, chat: { setVerified() {}, verified: () => [], trust: (...who) => letIn.push(who) } });
+  app.setVerified('bob', true);
+  assert.deepEqual(letIn, [[7, 'bob']]);
+});

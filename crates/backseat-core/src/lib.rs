@@ -428,8 +428,20 @@ pub struct PeerView {
 }
 
 /// Whether a stream started now would reach nobody (`go_live` refuses it).
-pub fn nobody_to_stream(peers: &[PeerView]) -> bool {
-    media::chat::nobody_to_stream(peers.iter().filter(|p| !p.me).map(|p| p.streams))
+pub fn nobody_to_stream(s: &Snapshot) -> bool {
+    reaches_nobody(s.peers.iter().filter(|p| !p.me).map(|p| p.streams), &s.hidden_waits)
+}
+
+/// The ways of a stream that the user is told of: not of `unseen` members, nor of `ours` (our own
+/// devices) that it cannot reach.
+fn told_ways(ways: impl IntoIterator<Item = (u64, bool)>, ours: &[u64], unseen: &[u64]) -> Vec<Option<bool>> {
+    ways.into_iter().filter(|(id, way)| !unseen.contains(id) && (*way || !ours.contains(id))).map(|(_, way)| Some(way)).collect()
+}
+
+/// `waits`: who has no link with us only because we are hidden (`hidden::waiting`). A stream shows
+/// us, and they may have a direct one.
+fn reaches_nobody(ways: impl IntoIterator<Item = Option<bool>>, waits: &[String]) -> bool {
+    waits.is_empty() && media::chat::nobody_to_stream(ways)
 }
 
 /// Who here would not see our stream: connected over a relay that takes none.
@@ -3017,9 +3029,10 @@ fn go_live_now(app: &Arc<App>, s: Arc<Session>, req: GoLive) -> Result<(), Strin
     }
     let ways = s.chat().map(|c| c.stream_ways()).unwrap_or_default();
     // Without those of our own devices that it cannot reach: the dialog leaves them out too, and
-    // would not say why.
+    // would not say why. The same for members who are not shown.
     let ours = chats::our_devices(&s.room);
-    if media::chat::nobody_to_stream(ways.into_iter().filter(|(id, way)| *way || !ours.contains(id)).map(|(_, way)| Some(way))) {
+    let unseen: Vec<u64> = s.peers().iter().filter(|p| p.hidden).map(|p| p.id).collect();
+    if reaches_nobody(told_ways(ways, &ours, &unseen), &hidden::waiting(&s)) {
         return Err(NOBODY_TO_STREAM.into());
     }
     quiet_background(app);
@@ -3138,6 +3151,26 @@ fn relay_level(l: protocol::relay::Level) -> &'static str {
 fn own_end(reason: &str) -> bool {
     let own: &[&str] = &["left the room", "stopped", "window closed"];
     own.contains(&reason)
+}
+
+#[cfg(test)]
+mod hidden_stream_tests {
+    use super::{reaches_nobody, told_ways};
+
+    /// Alone as far as we see: a stream may start, as with nobody here.
+    #[test]
+    fn one_not_shown_does_not_refuse_our_stream() {
+        assert!(reaches_nobody(told_ways([(7, false)], &[], &[]), &[]));
+        assert!(!reaches_nobody(told_ways([(7, false)], &[], &[7]), &[]));
+        assert!(reaches_nobody(told_ways([(7, true), (8, false)], &[], &[7]), &[]), "as the button says");
+        assert!(!reaches_nobody(told_ways([(7, false)], &[7], &[]), &[]));
+    }
+
+    #[test]
+    fn one_who_waits_for_us_to_be_shown_may_watch() {
+        assert!(reaches_nobody([Some(false)], &[]));
+        assert!(!reaches_nobody([Some(false)], &["Old".into()]));
+    }
 }
 
 #[cfg(test)]
@@ -3481,8 +3514,11 @@ pub fn start(on_message: impl Fn(&Arc<App>, String) + Send + Sync + 'static) -> 
     media::crash::install(log.as_deref(), "backseat");
     // A profile imported before the restart: in place before anything reads the chat key.
     match profile::apply_staged() {
-        Some(Ok(())) => {
+        Some(Ok(another)) => {
             eprintln!("profile: the imported profile is in place");
+            if another {
+                hidden::forget();
+            }
             devices::mark();
         }
         Some(Err(e)) => eprintln!("profile: the import was not taken: {e}"),

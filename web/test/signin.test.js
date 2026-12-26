@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
-import { devicesRoom, readCode, Taking } from '../src/signin.js';
+import { devicesRoom, notKept, readCode, Taking } from '../src/signin.js';
 import { toBytes } from '../src/push.js';
 
 const KEY = 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8';
@@ -49,4 +49,11 @@ test('pieces make the file, also from the start again', async () => {
   const bad = new Uint8Array(total[0].slice());
   bad[8] ^= 1;
   await assert.rejects(taking.take(bad.buffer));
+});
+
+test('another person\u2019s choices do not stay, one\u2019s own do', () => {
+  const ann = { public: 'ann' }, all = { history: 'db', unread: {}, ids: {}, damaged: false };
+  assert.deepEqual(notKept({ before: ann, history: 'old' }, ann, 'db'), {});
+  assert.deepEqual(notKept({ before: ann, history: 'old', damaged: true }, ann, 'db'), all, 'still hers');
+  assert.deepEqual(notKept({ before: ann, history: 'old' }, { public: 'bob' }, 'db'), { hiddenRooms: [], ...all });
 });

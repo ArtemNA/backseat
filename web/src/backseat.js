@@ -363,10 +363,7 @@ export class Backseat extends EventTarget {
       this.#changed();
     });
     chat.addEventListener('delivered', () => this.#changed());
-    chat.addEventListener('folded', e => {
-      for (const m of chat.historyAll(e.detail.conv)) if (m.folded) this.#names[m.author] ??= chat.personName(m.name, m.author);
-      this.#changed();
-    });
+    chat.addEventListener('folded', () => this.#changed());
     chat.addEventListener('read', () => this.#recount());
     chat.addEventListener('cancelled', ({ detail: { id } }) => {
       for (const other of this.#chats()) other.tellCancelled(id);
@@ -490,8 +487,8 @@ export class Backseat extends EventTarget {
   setVerified(key, on) {
     this.places[0]?.chat.setVerified(key, on);
     this.#compared = null;
-    // Compared with them: nothing to wait for any more, in any room.
-    if (on) for (const place of this.places) for (const m of this.members(place)) if (m.key === key && m.trusted === false) place.chat.trust(m.id, key);
+    // Compared with them: nothing to wait for any more, in any room, also where they are not shown.
+    if (on) for (const place of this.places) for (const [id, k] of [...place.known]) if (k.key === key && k.trusted === false) place.chat.trust(id, key);
     this.#changed();
   }
 
@@ -539,7 +536,11 @@ export class Backseat extends EventTarget {
 
   /** Any room's engine reads every chat: there is one store. */
   history(conv, how) { return this.places[0]?.chat.history(conv, how) ?? []; }
-  historyAll(conv, how) { return this.places[0]?.chat.historyAll(conv, how) ?? []; }
+  historyAll(conv, how) {
+    const chat = this.places[0]?.chat, all = chat?.historyAll(conv, how) ?? [];
+    for (const m of all) if (m.folded) this.#names[m.author] ??= chat.personName(m.name, m.author);
+    return all;
+  }
   /** These folded messages were looked at, here and for our other devices. */
   lookedAt(ids) {
     this.places[0]?.chat.lookedAt(ids);
@@ -547,7 +548,11 @@ export class Backseat extends EventTarget {
   }
   /** The user trusts whoever wrote the folded message `m`. */
   trustAuthor(m) {
-    this.places.find(p => p.conv === m.conv)?.chat.trustAuthor(m.id);
+    const chat = this.places.find(p => p.conv === m.conv)?.chat;
+    if (!chat) return;
+    chat.trustAuthor(m.id);
+    // Named until now as one who is not known.
+    this.#names[m.author] = chat.personName(m.name, m.author);
     this.#changed();
   }
   search(text) { return this.places[0]?.chat.search(text) ?? []; }
@@ -561,7 +566,7 @@ export class Backseat extends EventTarget {
     return done;
   }
   /** Whether a message came while we are here: its pictures come by themselves. */
-  isNew(message) { return this.#fresh.has(message.id) || message.ts >= this.#since; }
+  isNew(message) { return !message.folded && (this.#fresh.has(message.id) || message.ts >= this.#since); }
 
   /** The chats by which a file may be had: our other devices are in any, its owner in those the engine knows. */
   #carriers() { return this.#chats(); }

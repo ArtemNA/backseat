@@ -23,6 +23,14 @@ fn keep() {
     });
 }
 
+/// Another person uses the app here now: where the one before was hidden is not theirs. Before
+/// the choices are read.
+pub(crate) fn forget() {
+    state_update(|st| {
+        st.remove(STATE);
+    });
+}
+
 /// Whether the user wants to be hidden in `room` (its code).
 pub fn wanted(room: &str) -> bool {
     with(|all| all.iter().any(|r| r.room == room && r.on))

@@ -223,8 +223,8 @@ fn stage(dir: &Path, f: File, db: Option<Vec<u8>>) -> Result<Info, String> {
 
 /// First thing at a start, before the chat key is read: an import waiting is put in place
 /// (the old key and store kept as "*.before-import"). Waits up to 10 s for the app before to
-/// let go of its store. Says what it did, if anything.
-pub fn apply_staged() -> Option<Result<(), String>> {
+/// let go of its store. Says what it did, if anything: true when it is another person's.
+pub fn apply_staged() -> Option<Result<bool, String>> {
     let dir = crate::paths::chat()?;
     let key_new = dir.join("chat.key.import");
     if !key_new.exists() {
@@ -233,9 +233,9 @@ pub fn apply_staged() -> Option<Result<(), String>> {
     Some(apply(&dir, &key_new))
 }
 
-fn apply(dir: &Path, key_new: &Path) -> Result<(), String> {
+fn apply(dir: &Path, key_new: &Path) -> Result<bool, String> {
     let key_text = std::fs::read_to_string(key_new).map_err(|e| e.to_string())?;
-    let Some(_) = chat::Identity::from_secret_hex(&key_text) else {
+    let Some(new) = chat::Identity::from_secret_hex(&key_text) else {
         let _ = std::fs::remove_file(key_new);
         return Err("the imported key is damaged".into());
     };
@@ -250,6 +250,7 @@ fn apply(dir: &Path, key_new: &Path) -> Result<(), String> {
     // changes (a full disk lost the old person for good, review round 6); the import waits for
     // the next start. Whole or nothing: a crash midway never leaves an empty key.
     let key = dir.join("chat.key");
+    let before = std::fs::read_to_string(&key).ok().and_then(|k| chat::Identity::from_secret_hex(&k));
     if key.exists() {
         std::fs::copy(&key, backup("chat.key")).map_err(|e| format!("the old key could not be kept: {e}"))?;
     }
@@ -302,7 +303,7 @@ fn apply(dir: &Path, key_new: &Path) -> Result<(), String> {
     let _ = std::fs::remove_file(dir.join("chat.db.import-none"));
     let _ = std::fs::remove_file(dir.join("chat.key.pq.import-none"));
     prune_backups(dir, KEEP_BACKUPS);
-    Ok(())
+    Ok(before.is_none_or(|b| b.public() != new.public()))
 }
 
 /// Backups kept of each kind (`*.before-import-<time>`): they hold old secret keys and whole
@@ -399,11 +400,13 @@ mod tests {
         import(&file).unwrap();
         // Not yet: the key of a running app stays.
         assert_eq!(chat::Identity::load_or_create(&b.join("chat.key")).unwrap().public(), other.public());
-        apply_staged().unwrap().unwrap();
+        assert!(apply_staged().unwrap().unwrap(), "another person");
         assert_eq!(chat::Identity::load_or_create(&b.join("chat.key")).unwrap().public(), id.public());
         chat::store::check_db(&b.join("chat.db")).unwrap();
         assert!(std::fs::read_dir(&b).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with("chat.key.before-import-")));
         assert!(apply_staged().is_none());
+        import(&file).unwrap();
+        assert!(!apply_staged().unwrap().unwrap(), "the same one again");
         // One that could not be taken back in is not written.
         assert_eq!(export_up_to(&base.join("big"), true, 1000).unwrap_err(), TOO_BIG);
         assert!(!base.join("big").exists());
