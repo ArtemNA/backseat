@@ -127,8 +127,9 @@ that. The logic around them does not know which system it runs on, so another sy
 later without rewriting it.
 
 *Today:* `protocol`, `server` and `nat` are free of Windows calls. In `app-gpui` they are all in
-`system.rs` and `system/`, and a test refuses them anywhere else. In `media` and `backseat-core`
-they are still spread over many files.
+`system.rs` and `system/`; everything under the window asks `media::platform`, apart from the
+modules of `media` made for one such job (drawing the video, crash records, other apps' sound).
+Tests refuse them anywhere else.
 
 ### Shared controls instead of copies
 

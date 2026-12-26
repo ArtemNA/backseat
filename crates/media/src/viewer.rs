@@ -951,7 +951,7 @@ fn add_remote_video(
                 let Some(b) = sample.buffer() else { return Ok(gst::FlowSuccess::Ok) };
                 let pts = b.pts().map(|p| p.nseconds());
                 let sent_host = pts.and_then(|p| by_pts.lock().unwrap().iter().rev().find(|(k, _)| *k == p).map(|(_, v)| *v));
-                let host_minus_qpc = clock.host_now().map(|h| h as i64 - crate::videolink::qpc_ns() as i64);
+                let host_minus_qpc = clock.host_now().map(|h| h as i64 - crate::platform::qpc_ns() as i64);
                 let data = b.map_readable().map(|m| m.to_vec()).unwrap_or_default();
                 // Tests only: STREAMER_DEBUG_VP_DROP_KEYS_SECS=N loses every keyframe for the first N s
                 // of the watch, as a bad network can.

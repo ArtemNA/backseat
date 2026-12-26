@@ -1292,24 +1292,9 @@ pub fn chat_uploads(room: &str, file_id: &str) -> Vec<(String, u64, u64)> {
 
 /// Shows a file in Explorer (selected), never opens it.
 pub fn reveal(path: &std::path::Path) -> Result<(), String> {
-    let mut cmd = std::process::Command::new("explorer.exe");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.raw_arg(select_arg(path));
-    }
-    #[cfg(not(windows))]
-    cmd.arg(path);
-    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+    media::platform::process::show_in_folder(path).map_err(|e| e.to_string())
 }
 
-/// Explorer's argument to show `path` selected: `/select,"<path>"`, the quotes around the path
-/// only. Given as one argument with a space in the path, it was quoted whole
-/// (`"/select,...Recording 2026...mp3"`), which Explorer does not take: it opened Documents
-/// instead (2026-12-05).
-fn select_arg(path: &std::path::Path) -> String {
-    format!("/select,\"{}\"", path.display())
-}
 /// File limits while streaming, watching or in voice, so files never crowd out the sound and
 /// the picture: `up` for all uploads together, `down` for each download (bytes a second, 0:
 /// none). The app works them out once a second (`file_caps`).
@@ -1454,16 +1439,6 @@ mod held_tests {
         assert_eq!(good.iter().map(|h| h.peer).collect::<Vec<_>>(), [1]);
         let left: Vec<_> = held.iter().map(|h| (h.peer, h.shown.as_deref(), h.unlisted)).collect();
         assert_eq!(left, [(2, Some("Eve"), false), (3, None, false), (4, Some("?"), true), (5, Some("?"), false)]);
-    }
-}
-
-#[cfg(test)]
-mod reveal_tests {
-    /// The quotes go around the path only, so a name with spaces is selected, not Documents.
-    #[test]
-    fn select_quotes_the_path_only() {
-        let p = std::path::Path::new(r"C:\Users\x\Downloads\Backseat\ROOM\My clip 01.mp3");
-        assert_eq!(super::select_arg(p), r#"/select,"C:\Users\x\Downloads\Backseat\ROOM\My clip 01.mp3""#);
     }
 }
 

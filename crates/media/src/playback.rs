@@ -196,30 +196,12 @@ pub fn device_by_id(sink: &gst::Element) -> bool {
 /// the id as it is (the spoiled variant).
 pub fn present_device(id: Option<String>) -> Option<String> {
     let id = id?;
-    if std::env::var_os("STREAMER_DEBUG_NO_PRESENCE_CHECK").is_some() || speaker_active(&id) {
+    if std::env::var_os("STREAMER_DEBUG_NO_PRESENCE_CHECK").is_some() || crate::platform::speaker_active(&id) {
         Some(id)
     } else {
         eprintln!("viewer: the speakers chosen for voice are not there; the stream plays on the default ones");
         None
     }
-}
-
-#[cfg(windows)]
-fn speaker_active(id: &str) -> bool {
-    use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE};
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        // Cannot ask: trust the choice.
-        let Ok(e) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return true };
-        let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
-        e.GetDevice(windows::core::PCWSTR(wide.as_ptr())).and_then(|d| d.GetState()).is_ok_and(|s| s == DEVICE_STATE_ACTIVE)
-    }
-}
-
-#[cfg(not(windows))]
-fn speaker_active(_: &str) -> bool {
-    true
 }
 
 /// Streams' own sound outputs, moved with the voice's speakers (2026-11-23: voice played on

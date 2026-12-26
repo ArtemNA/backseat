@@ -116,13 +116,9 @@ fn rotate(dir: &std::path::Path) {
 #[cfg(windows)]
 pub fn start() -> Option<PathBuf> {
     use std::io::{Read, Write};
-    use std::os::windows::io::FromRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
-    use windows::Win32::System::Pipes::CreatePipe;
+    use crate::platform::process;
 
-    let attached = unsafe { GetStdHandle(STD_ERROR_HANDLE) }.is_ok_and(|h| !h.is_invalid() && !h.0.is_null());
-    if attached && std::env::var_os("STREAMER_LOG_TO_FILE").is_none() {
+    if process::has_stderr() && std::env::var_os("STREAMER_LOG_TO_FILE").is_none() {
         return None;
     }
     let dir = crate::paths::logs();
@@ -131,13 +127,7 @@ pub fn start() -> Option<PathBuf> {
     let path = dir.join(format!("backseat-{}.log", file_stamp()));
     // Appending: a crash record (`crash`) writes to the end through its own handle.
     let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok()?;
-    let (mut r, mut w) = (HANDLE::default(), HANDLE::default());
-    unsafe { CreatePipe(&mut r, &mut w, None, 64 * 1024) }.ok()?;
-    unsafe {
-        SetStdHandle(STD_ERROR_HANDLE, w).ok()?;
-        let _ = SetStdHandle(STD_OUTPUT_HANDLE, w);
-    }
-    let mut pipe = unsafe { std::fs::File::from_raw_handle(r.0) };
+    let mut pipe = process::output_to_pipe()?;
     let _ = writeln!(file, "Backseat {} log, times UTC, started {}", env!("CARGO_PKG_VERSION"), file_stamp());
     std::thread::Builder::new()
         .name("logfile".into())
