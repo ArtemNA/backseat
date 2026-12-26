@@ -84,7 +84,7 @@ class Place {
     });
     this.chat = new RoomChat(engine, { profile, name: saved.name, room: saved.room, links: this.links, title: saved.title ?? saved.room, push, sender: sender(saved.server, this.room), shows: id => this.room.peers.get(id)?.name ?? null, secret: saved.secret });
     this.room.addEventListener('peer', () => this.chat.relist());
-    const tell = () => this.chat.setHidden([...this.room.peers.values()].filter(p => p.hidden).map(p => p.id));
+    const tell = () => this.chat.setHidden([...this.room.peers.values()].filter(p => p.hidden).map(p => p.id), [...this.room.peers.keys()]);
     for (const type of ['welcome', 'peer', 'list', 'left']) this.room.addEventListener(type, tell);
     // Shown again before their key was proven: what came to them counts from then on.
     this.chat.addEventListener('peer', tell);
@@ -473,6 +473,9 @@ export class Backseat extends EventTarget {
 
   /** The place where the person with `key` is now, and is shown; null: nowhere. */
   where(key) { return this.places.find(p => [...p.known].some(([id, k]) => k.key === key && k.trusted && !p.room.peers.get(id)?.hidden)) ?? null; }
+
+  /** Whether the person with `key` is here with an older version while we are hidden (`members`): what is written to them waits. By name: they show us no key now. */
+  waitsFor(key) { return key !== this.me && this.where(key) === null && this.places.some(p => this.members(p).some(m => m.waits && m.name === this.name(key))); }
 
   /** Our security code with the person whose key is `key`, and whether it was compared with them. */
   securityCode(key) { return this.#engine.securityCode(this.me, key) ?? null; }

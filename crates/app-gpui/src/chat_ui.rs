@@ -1244,7 +1244,7 @@ impl Shell {
         let changed = other.as_deref().is_some_and(chats::key_changed);
         let between = other.as_deref().is_some_and(chats::in_between);
         // We are hidden, and some here have an app that knows of no hidden members.
-        let waits = if private { self.snap.hidden_waits.iter().filter(|n| **n == dm_name && !can_send).cloned().collect() } else if p.room == self.snap.room { self.snap.hidden_waits.clone() } else { vec![] };
+        let waits = if private { if !can_send && chats::chat_waits(&cur) { vec![dm_name.clone()] } else { vec![] } } else if p.room == self.snap.room { self.snap.hidden_waits.clone() } else { vec![] };
         let waits = (!waits.is_empty()).then(|| tf("chat.hidden_waits", &[("names", &waits.join(", "))]).to_string());
         let notice = p.error.clone().or_else(|| between.then(|| tf("chat.in_between", &[("name", &dm_name)]).to_string())).or_else(|| changed.then(|| tf("chat.key_changed", &[("name", &dm_name)]).to_string())).or(waits).or_else(|| (!can_send).then(|| self.nobody_text(&cur, &p.via())));
         let placeholder = tf("chat.write", &[("to", &title)]).to_string();

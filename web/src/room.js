@@ -152,7 +152,8 @@ export class Room extends EventTarget {
       this.peers.delete(m.id);
       this.#emit('left', m.id);
     } else if (m.type === 'signal') {
-      this.#emit('signal', { from: m.from, kind: m.kind, payload: m.payload });
+      // On its way as we hid from them: they are gone for us.
+      if (this.reaches(m.from)) this.#emit('signal', { from: m.from, kind: m.kind, payload: m.payload });
     } else if (m.type === 'subscribe_request') {
       this.#emit('subscribe', { viewer: m.viewer, quality: m.quality ?? null });
     } else if (m.type === 'unsubscribe_request') {

@@ -501,10 +501,10 @@ impl Chat {
         self.engine.set_busy(since.map(|t| t as i64), true);
     }
 
-    /// The members the page does not show: nothing the engine says tells of them.
+    /// The members the page does not show, of `all`: nothing the engine says tells of them.
     #[wasm_bindgen(js_name = setHidden)]
-    pub fn set_hidden(&self, members: Vec<f64>) {
-        self.engine.set_hidden(members.into_iter().map(|id| id as u64).collect());
+    pub fn set_hidden(&self, members: Vec<f64>, all: Vec<f64>) {
+        self.engine.set_hidden(members.into_iter().map(|id| id as u64).collect(), &all.into_iter().map(|id| id as u64).collect());
         self.tell();
     }
 

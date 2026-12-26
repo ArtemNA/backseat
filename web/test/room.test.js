@@ -179,6 +179,8 @@ test('hidden, it is gone for an older app and there for the others', t => {
   assert.deepEqual(events.at(-1), ['left', 2]);
   assert.deepEqual([...room.peers.keys()], [2, 3], 'still in the list for us');
   assert.deepEqual([room.signal(2, 'm/v'), room.signal(3, 'm/v')], [false, true]);
+  for (const from of [2, 3]) socket().say({ type: 'signal', from, kind: 'c/hi', payload: '' });
+  assert.deepEqual(events.filter(e => e[0] === 'signal').map(e => e[1].from), [3], 'one that was on its way as we hid');
   const before = events.length;
   socket().say({ type: 'peer_joined', peer: peer(7) });
   assert.equal(events.length, before, 'nothing to greet');

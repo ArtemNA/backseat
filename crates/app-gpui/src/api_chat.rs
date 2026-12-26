@@ -64,7 +64,8 @@ fn via(conv: &str, must_reach: bool) -> Result<String, Reply> {
     }
     match carrier(&chats::chat_dms(), conv) {
         Some(room) => Ok(room),
-        None if must_reach => Err(Reply::err(409, "that person is not online in any of your rooms now, and no phone of theirs takes notifications from you")),
+        // (Kept for them until we are shown: `chats::chat_waits`.)
+        None if must_reach && !chats::chat_waits(conv) => Err(Reply::err(409, "that person is not online in any of your rooms now, and no phone of theirs takes notifications from you")),
         None => chats::chat_any_room().ok_or_else(|| Reply::err(409, "no room is connected")),
     }
 }

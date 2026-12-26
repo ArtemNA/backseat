@@ -967,9 +967,16 @@ impl Engine {
 
     /// The members the room does not show, as the server says (`protocol::PeerInfo::hidden`): what
     /// they get is not counted in `delivered` until they are seen here again. Called again now and
-    /// then, not only on a change: one may be seen in another room.
-    pub fn set_hidden(&self, ids: std::collections::HashSet<PeerId>) {
-        *self.hidden.lock().unwrap() = ids;
+    /// then, not only on a change: one may be seen in another room. `listed`: every member the
+    /// room has now. One who is not in it any more has left, and was not seen by that: hidden for
+    /// as long as their link is still closing.
+    pub fn set_hidden(&self, mut ids: std::collections::HashSet<PeerId>, listed: &std::collections::HashSet<PeerId>) {
+        let linked: Vec<PeerId> = self.inner.lock().unwrap().peers.keys().copied().collect();
+        {
+            let mut hidden = self.hidden.lock().unwrap();
+            ids.extend(linked.into_iter().filter(|id| hidden.contains(id) && !listed.contains(id)));
+            *hidden = ids;
+        }
         let quiet = self.read(|s| s.quiet_keys()).unwrap_or_default();
         if quiet.is_empty() {
             return;
@@ -990,6 +997,11 @@ impl Engine {
         let hidden = self.hidden.lock().unwrap();
         let mut theirs = here.iter().filter(|(_, k, _)| k == key).peekable();
         theirs.peek().is_some() && theirs.all(|(id, ..)| hidden.contains(id))
+    }
+
+    /// Whether what is written to `conv` waits for someone (`set_waiting`).
+    pub fn waits(&self, conv: &str) -> bool {
+        self.waiting.lock().unwrap().contains(conv)
     }
 
     /// Whether member `id` is not shown (`set_hidden`); also one who is not let in yet.
@@ -1529,7 +1541,7 @@ impl Engine {
         // after that: one let in meanwhile either is among them or its catch-up (`haves`,
         // read after it was let in) already has it.
         // Nobody here: for the phones of who is away, when they told where to notify them.
-        if !later && nobody(&self.inner.lock().unwrap()) && !self.push_reaches(conv) && !self.waiting.lock().unwrap().contains(conv) {
+        if !later && nobody(&self.inner.lock().unwrap()) && !self.push_reaches(conv) && !self.waits(conv) {
             return Err(SendError::NobodyOnline);
         }
         self.write(|s| s.add(&msg)).map_err(SendError::Store)?;
@@ -2277,7 +2289,7 @@ pub(crate) mod tests {
         n.link(1, 2);
         let before = ann.send(&room, "before", None).unwrap();
         n.pump();
-        ann.set_hidden(HashSet::from([2]));
+        ann.set_hidden(HashSet::from([2]), &HashSet::from([2, 3]));
         assert!(ann.is_hidden(bob.my_key()));
         let said = [ann.send(&room, "in the room", None).unwrap(), ann.send(&dm, "to him", None).unwrap()];
         n.pump();
@@ -2293,10 +2305,14 @@ pub(crate) mod tests {
         n.pump();
         n.link(1, 2);
         n.pump();
-        ann.set_hidden(HashSet::from([2]));
+        ann.set_hidden(HashSet::from([2]), &HashSet::from([2, 3]));
         assert_eq!((n.texts(2, &room).len(), count(&missed)), (3, 1), "by the other one");
+        // He goes: off the room's list before his link closes.
+        ann.set_hidden(HashSet::new(), &HashSet::from([3]));
+        assert!(ann.is_hidden(bob.my_key()));
+        assert_eq!((count(&before), said.each_ref().map(count)), (2, [1, 0]), "his leaving tells nothing");
         // Seen in the room again.
-        ann.set_hidden(HashSet::new());
+        ann.set_hidden(HashSet::new(), &HashSet::from([2, 3]));
         assert_eq!((count(&before), said.each_ref().map(count), count(&missed)), (2, [2, 1], 2), "the third one had them too");
         assert!(n.events[&1].lock().unwrap().iter().any(|e| *e == Event::Delivered { id: said[0].id.clone(), count: 2 }), "drawn again");
     }
@@ -2309,7 +2325,7 @@ pub(crate) mod tests {
         }
         // Both devices of hers are hidden, as she wants it; Bob is not.
         let pc = n.engines[&1].clone();
-        pc.set_hidden(HashSet::from([3]));
+        pc.set_hidden(HashSet::from([3]), &HashSet::from([2, 3]));
         let said = pc.send(&room_conv("r"), "hi", None).unwrap();
         n.pump();
         assert!(pc.on_our_device(&said.id));

@@ -405,10 +405,10 @@ pub(crate) fn set_busy(since: Option<i64>, now: bool) {
     engines().iter().for_each(|e| e.set_busy(since, now));
 }
 
-/// The members of `room` it does not show (`hidden`).
-pub(crate) fn set_hidden(room: &str, ids: std::collections::HashSet<u64>) {
+/// The members of `room` it does not show (`hidden`), and all it has.
+pub(crate) fn set_hidden(room: &str, ids: std::collections::HashSet<u64>, listed: &std::collections::HashSet<u64>) {
     if let Some((e, _)) = engine(room) {
-        e.set_hidden(ids);
+        e.set_hidden(ids, listed);
     }
 }
 
@@ -427,6 +427,11 @@ pub(crate) fn set_waiting(rooms: &[(String, Vec<String>)]) {
         convs.extend(st.names.iter().filter(|(_, name)| rooms.iter().any(|(_, w)| w.contains(name))).map(|(key, _)| chat::dm_conv(&me, key)));
     }
     engines().iter().for_each(|e| e.set_waiting(convs.clone()));
+}
+
+/// Whether what is written to `conv` is kept for someone who may not know of us now.
+pub fn chat_waits(conv: &str) -> bool {
+    engines().first().is_some_and(|e| e.waits(conv))
 }
 
 /// Whether the person with `key` is in `room` without being shown there.
@@ -1383,8 +1388,11 @@ pub fn chat_search(mut q: chat::Search, limit: usize) -> Vec<Found> {
     e.search(&q, limit).into_iter().map(|m| Found { conv: m.conv.clone(), msg: msg_view(&e, m) }).collect()
 }
 
+/// A room whose engine reads every private chat: one we are connected to, if there is one, as
+/// only that takes a message (`chat_waits`).
 pub fn chat_any_room() -> Option<String> {
-    state().lock().unwrap().rooms.keys().next().cloned()
+    let st = state().lock().unwrap();
+    st.rooms.iter().find(|(_, r)| r.session.upgrade().is_some()).or_else(|| st.rooms.iter().next()).map(|(room, _)| room.clone())
 }
 
 /// Sends `text` to a room's chat `conv`, after all we sent there before; the answer comes once

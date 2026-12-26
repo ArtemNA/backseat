@@ -97,7 +97,9 @@ pub(crate) fn tend(app: &App) {
 
 /// Tells the room's chat which members are not shown, to not tell of them itself.
 pub(crate) fn look(s: &Session) {
-    chats::set_hidden(&s.room, s.peers().into_iter().filter(|p| p.hidden && p.id != s.id).map(|p| p.id).collect());
+    let peers = s.peers();
+    let listed = peers.iter().map(|p| p.id).collect();
+    chats::set_hidden(&s.room, peers.iter().filter(|p| p.hidden && p.id != s.id).map(|p| p.id).collect(), &listed);
 }
 
 /// How it is in the room `room` of ours now; None: not connected there.

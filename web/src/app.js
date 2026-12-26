@@ -1166,7 +1166,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
 
   const privateScreen = () => {
     const { conv } = at, key = app.other(conv) ?? app.me;
-    const head = part('div', {}, () => ({ name: app.name(key), here: app.where(key) !== null, live: app.where(key) && app.members(app.where(key)).some(m => m.key === key && m.streaming), more: elsewhere() }), ({ name, here, live }) => top(name, live ? text.live(name) : here ? text.online : text.offline));
+    const head = part('div', {}, () => ({ name: app.name(key), here: app.where(key) !== null, waits: app.waitsFor(key), live: app.where(key) && app.members(app.where(key)).some(m => m.key === key && m.streaming), more: elsewhere() }), ({ name, here, waits, live }) => top(name, waits ? text.hidden.waitsOne : live ? text.live(name) : here ? text.online : text.offline));
     const [log, composer] = chat(conv, app.name(key));
     const node = h('section', { class: 'room' }, head, h('div', { class: 'chat' }, log, composer));
     node.update = () => { head.update(); log.update(); };

@@ -4,7 +4,7 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 ## Unreleased
 
-**Invisible here.** A room's menu has *Invisible here*: you stay connected, chat and notifications go on, and the others do not see you in the room, nor your game or that you are away, and a message you got does not count for its *Delivered*. Your own name has a mark while it is so. It holds after a restart, and your other devices take it over as soon as they are online together.
+**Invisible here.** A room's menu has *Invisible here*: you stay connected, chat and notifications go on, and the others do not see you in the room, nor your game or that you are away, and a message you got does not count for its *Delivered*. Your own name has a mark while it is so. It holds after a restart, and your other devices take it over as soon as they are online together. Update them all: one with an older version is still seen.
 
 - In voice, streaming or watching a stream you are shown in that room, and hidden again ten seconds after it ends.
 - What you write is seen as always, with your name. You do not come into the list by it.

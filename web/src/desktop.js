@@ -218,7 +218,7 @@ export function desktop(root, app, ui) {
     const [log, composer] = ui.chat(conv, to);
     const hole = h('div', { class: 'hole' });
     ui.placed.observe(hole);
-    const tabs = part('div', { class: 'heads' }, () => here ? { on: watching(here), only } : { name: app.name(app.other(conv) ?? app.me), live: app.where(app.other(conv)) !== null }, now => !here ? [face(now.name, null, 24), h('h1', {}, now.name), h('span', { class: 'sub' }, now.live ? text.online : own.offline)]
+    const tabs = part('div', { class: 'heads' }, () => here ? { on: watching(here), only } : { name: app.name(app.other(conv) ?? app.me), live: app.where(app.other(conv)) !== null, waits: app.waitsFor(app.other(conv) ?? app.me) }, now => !here ? [face(now.name, null, 24), h('h1', {}, now.name), h('span', { class: 'sub' }, now.waits ? text.hidden.waitsOne : now.live ? text.online : own.offline)]
       : now.on ? [[false, 'play', own.stream], [true, 'chat', own.only]].map(([is, name, said]) => h('button', { type: 'button', class: 'tab', 'aria-current': is === now.only && 'page', onclick: () => setOnly(is) }, icon(name, 14), said))
         : h('span', { class: 'tab', 'aria-current': 'page' }, `# ${own.chat}`));
     const folkButton = here && part('span', {}, () => folkShown(here), on => small('people', on ? own.hidePeople : own.showPeople, () => {
