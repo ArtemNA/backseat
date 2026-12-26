@@ -14,7 +14,7 @@
 //! the kept 30 days. A synced message only when it was asked for.
 
 use crate::model::{dm_conv, dm_keys, random_hex, verify_sig, Identity, Message, MAX_TEXT};
-use crate::store::{Cancel, ChatStore, DaySum};
+use crate::store::{Cancel, ChatStore, DaySum, Source};
 use crate::{DAY_MS, KEEP_DAYS};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -139,8 +139,8 @@ enum Later {
     Fstop(PeerId, u64),
     Ferr(PeerId, u64, String),
     PeerBack(String),
-    /// Someone may have shown a secret now (`Engine::look_again`).
-    LookAgain,
+    /// They showed other secrets now (`Engine::look_again`).
+    LookAgain(PeerId),
 }
 
 /// A store write `handle` leaves to do once the engine's lock is let go (`Engine::apply`): a
@@ -158,9 +158,8 @@ enum Write {
     Pin(String, Vec<u8>),
     /// The key for a name in this room (`ChatStore::set_named_key`).
     NameKey(String, String),
-    /// The room's secrets as a member knows them, and whether that member is one to take them from
-    /// (`Engine::vouched`): from another one only while we have none.
-    Secrets(Vec<String>, bool),
+    /// The room's secrets as a member told them, and what speaks for that member (`Engine::word_of`).
+    Secrets(Vec<String>, Word),
     /// A phone's address for notifications, or none any more: key, device.
     Push(String, String, Option<crate::push::Address>),
     /// Read on another device of ours.
@@ -235,6 +234,16 @@ pub enum CancelError {
     Store(String),
 }
 
+/// What speaks for a member besides the server and an earlier meeting.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Word {
+    Nothing,
+    /// The user: trusted on this link, or compared the security code.
+    User,
+    /// They know a secret we are sure of, or are another device of ours.
+    Secret,
+}
+
 struct Peer {
     /// Ours, for them to sign.
     nonce: String,
@@ -243,10 +252,10 @@ struct Peer {
     their_nonce: String,
     name: String,
     proven: bool,
-    /// They showed that they know a secret of this room (`Frame::Proof::room`, `Frame::Invited`).
-    invited: bool,
-    /// What they showed it with, and over what (their link proof's text): looked at again when we
-    /// come to know another secret.
+    /// They showed that they know a secret of this room we are sure of (`ChatStore::sure_secrets`).
+    sure: bool,
+    /// What they showed (`Frame::Proof::room`, `Frame::Invited`), and over what (their link proof's
+    /// text): looked at again when we come to know another secret.
     tags: Vec<String>,
     their_said: String,
     /// Our own link proof's text, and the secrets we showed on this link.
@@ -464,23 +473,28 @@ impl Engine {
         if self.room.starts_with(DIRECT_ROOM) {
             return vec![];
         }
-        let (before, secrets) = match self.write(|s| Ok::<_, String>((s.secrets(&self.room)?, f(s, &self.room)?))) {
+        let all = |s: &dyn ChatStore| Ok::<_, String>((s.secrets(&self.room)?, s.sure_secrets(&self.room)?));
+        let (before, (secrets, sure)) = match self.write(|s| {
+            let before = all(&*s)?;
+            f(s, &self.room)?;
+            Ok::<_, String>((before, all(&*s)?))
+        }) {
             Ok(k) => k,
             Err(e) => {
                 eprintln!("chat: cannot keep the room's secret: {e}");
                 return vec![];
             }
         };
-        if before != secrets {
+        if before != (secrets.clone(), sure.clone()) {
             let mut out = vec![];
             for (id, p) in self.inner.lock().unwrap().peers.iter_mut().filter(|(_, p)| p.proven) {
                 self.show(*id, p, &secrets, &mut out);
                 if p.admitted && self.tells(p) {
-                    out.push((*id, frame(&Frame::Secrets { secrets: secrets.clone() })));
+                    out.push((*id, frame(&Frame::Secrets { secrets: sure.clone() })));
                 }
             }
             self.flush(out, vec![]);
-            self.look_again();
+            self.look_again(None);
         }
         secrets
     }
@@ -493,39 +507,55 @@ impl Engine {
         }
     }
 
-    /// Whether more than the server and an earlier meeting speaks for the member `p`: they know a
-    /// secret of ours, the user trusted them here or compared their code, or they are us.
-    fn vouched(&self, p: &Peer) -> bool {
-        p.invited || p.by_user || p.key.as_ref().is_some_and(|k| *k == self.my_key || self.read(|s| s.verified()).unwrap_or_default().contains(k))
+    /// What speaks for the member `p`.
+    fn word_of(&self, p: &Peer) -> Word {
+        if p.sure || p.key.as_deref() == Some(&self.my_key) {
+            Word::Secret
+        } else if p.by_user || p.key.as_ref().is_some_and(|k| self.read(|s| s.verified()).unwrap_or_default().contains(k)) {
+            Word::User
+        } else {
+            Word::Nothing
+        }
     }
 
-    /// Whether `p`, let in, is told the room's secrets: anyone, where the secret was here before
-    /// them or was made here; where we heard of it from others, whoever the room had let in
-    /// before that is not told by us.
+    /// Whether `p`, let in, is told the secrets we are sure of: anyone, where one was here before
+    /// them or was made here; else only one something speaks for, as we may have let in anyone
+    /// before it came.
     fn tells(&self, p: &Peer) -> bool {
-        self.read(|s| s.has_own_secret(&self.room)).unwrap_or(false) || self.vouched(p)
+        self.read(|s| s.has_own_secret(&self.room)).unwrap_or(false) || self.word_of(p) != Word::Nothing
     }
 
-    /// Those whose tags are of a secret we know by now: who waited only for that is let in.
-    fn look_again(&self) {
-        let secrets = self.read(|s| s.secrets(&self.room)).unwrap_or_default();
+    /// Whether `p`'s tags are of one of our secrets, and of one we are sure of.
+    fn shows(&self, p: &Peer) -> (bool, bool) {
+        let of = |ours: Result<Vec<String>, String>| !p.tags.is_empty() && crate::secret::tagged(&p.tags, &ours.unwrap_or_default(), &self.room, &p.their_said);
+        self.read(|s| (of(s.secrets(&self.room)), of(s.sure_secrets(&self.room))))
+    }
+
+    /// The secrets here changed, or the ones `peer` shows: who waited only for that is let in.
+    fn look_again(&self, only: Option<PeerId>) {
         let (mut out, mut wait) = (vec![], vec![]);
-        for (id, p) in self.inner.lock().unwrap().peers.iter_mut().filter(|(_, p)| p.proven && !p.invited) {
-            if !crate::secret::tagged(&p.tags, &secrets, &self.room, &p.their_said) {
-                continue;
+        for (id, p) in self.inner.lock().unwrap().peers.iter_mut().filter(|(id, p)| p.proven && only.is_none_or(|o| o == **id)) {
+            let (known, sure) = self.shows(p);
+            if sure && !p.sure {
+                p.sure = true;
+                if p.admitted {
+                    out.push((*id, frame(&Frame::Secrets { secrets: self.read(|s| s.sure_secrets(&self.room)).unwrap_or_default() })));
+                }
             }
-            p.invited = true;
-            if p.admitted {
-                out.push((*id, frame(&Frame::Secrets { secrets: secrets.clone() })));
-            } else if std::mem::take(&mut p.uninvited) {
+            if known && p.uninvited {
                 wait.push((*id, p.key.clone().unwrap_or_default(), p.name.clone()));
             }
         }
         self.flush(out, vec![]);
         for (peer, key, name) in wait {
             let known = crate::files::name_key(&name);
-            // (The name is someone else's by now: they wait as anyone with another's name.)
+            // (The name is someone else's by now: they wait on.)
             if !self.read(|s| s.name_keys(&self.room, &known)).is_ok_and(|keys| keys.is_empty() || keys.contains(&key)) {
+                continue;
+            }
+            // Once, whoever looks; not one on a link made anew meanwhile.
+            let waits = self.inner.lock().unwrap().peers.get_mut(&peer).is_some_and(|p| p.key.as_ref() == Some(&key) && std::mem::take(&mut p.uninvited));
+            if !waits {
                 continue;
             }
             if let Err(e) = self.write(|s| s.add_name_key(&self.room, &known, &key)) {
@@ -653,7 +683,7 @@ impl Engine {
         if let Some(since) = self.busy.lock().unwrap().filter(|_| own) {
             out.push((peer, frame(&Frame::Busy { since: Some(since), now: false })));
         }
-        let secrets = self.read(|s| s.secrets(&self.room)).unwrap_or_default();
+        let secrets = self.read(|s| s.sure_secrets(&self.room)).unwrap_or_default();
         if !secrets.is_empty() && self.tells(p) {
             out.push((peer, frame(&Frame::Secrets { secrets })));
         }
@@ -736,10 +766,12 @@ impl Engine {
                         eprintln!("chat: cannot keep a name's key: {e}");
                     }
                 }
-                Write::Secrets(secrets, vouched) => {
+                Write::Secrets(secrets, word) => {
                     self.with_secrets(|s, room| {
-                        let had = s.secrets(room)?;
-                        if vouched || had.is_empty() { s.keep_secrets(room, &secrets, false) } else { Ok(had) }
+                        // One the user let in may have been told anything by those they met
+                        // before: enough where we are sure of none, and never beside one we are.
+                        let sure = word == Word::Secret || word == Word::User && s.sure_secrets(room)?.is_empty();
+                        s.keep_secrets(room, &secrets, if sure { Source::Sure } else { Source::Heard })
                     });
                 }
                 Write::Push(key, device, to) => {
@@ -1111,7 +1143,7 @@ impl Engine {
                 their_nonce: String::new(),
                 name: String::new(),
                 proven: false,
-                invited: false,
+                sure: false,
                 tags: vec![],
                 their_said: String::new(),
                 said: String::new(),
@@ -1231,6 +1263,9 @@ impl Engine {
         // Cyrillic "о" is the same name (round 7 of the review); an empty one is never trusted.
         let name = crate::files::name_key(&p.name);
         let own = key == self.my_key;
+        // (Looked at now: a secret may have come since their proof.)
+        let (shown, sure) = self.shows(p);
+        p.sure = sure;
         let mut uninvited = false;
         let trusted = own || !name.is_empty()
             && match self.read(|s| s.name_keys(&self.room, &name)) {
@@ -1238,7 +1273,7 @@ impl Engine {
                     // Seen for the first time: the server alone says that they belong here, unless
                     // they came by an invite, their key was here before under another name or the
                     // user compared it. (A room with no secret yet takes them as it always did.)
-                    let known = p.invited || self.read(|s| Ok::<_, String>(s.secrets(&self.room)?.is_empty() || s.knows_key(&self.room, &key)? || s.verified()?.contains(&key))).unwrap_or(false);
+                    let known = shown || self.read(|s| Ok::<_, String>(s.secrets(&self.room)?.is_empty() || s.knows_key(&self.room, &key)? || s.verified()?.contains(&key))).unwrap_or(false);
                     if known {
                         writes.push(Write::NameKey(name.clone(), key.clone()));
                     }
@@ -1429,7 +1464,7 @@ impl Engine {
                 Later::Fstop(p, xfer) => self.on_fstop(p, xfer),
                 Later::Ferr(p, xfer, why) => self.on_ferr(p, xfer, &why),
                 Later::PeerBack(key) => self.files_peer_back(&key),
-                Later::LookAgain => self.look_again(),
+                Later::LookAgain(p) => self.look_again(Some(p)),
             }
         }
     }
@@ -1485,7 +1520,7 @@ impl Engine {
             // Shown without invisible or direction characters (round 7 of the review).
             p.name = crate::files::shown_name(&name);
             p.proven = false;
-            (p.invited, p.uninvited, p.by_user) = (false, false, false);
+            (p.sure, p.uninvited, p.by_user) = (false, false, false);
             p.admitted = false;
             p.missed = false;
             p.early.clear();
@@ -1515,7 +1550,6 @@ impl Engine {
                 return;
             }
             p.tags = room.iter().take(crate::secret::MAX_SECRETS).cloned().collect();
-            p.invited = !room.is_empty() && crate::secret::tagged(&p.tags, &self.read(|s| s.secrets(&self.room)).unwrap_or_default(), &self.room, &said);
             p.their_said = said;
             let pinned_layer = pinned.as_ref().filter(|k| !k.is_empty());
             let they_have = !p.their_digest.is_empty();
@@ -1556,9 +1590,9 @@ impl Engine {
             return;
         }
         if let Frame::Invited { room } = f {
-            if p.proven && !p.invited {
+            if p.proven {
                 p.tags = room.into_iter().take(crate::secret::MAX_SECRETS).collect();
-                later.push(Later::LookAgain);
+                later.push(Later::LookAgain(peer));
             }
             return;
         }
@@ -1592,7 +1626,7 @@ impl Engine {
             Frame::Here { active } => p.active = active,
             Frame::Secrets { secrets } => {
                 let secrets: Vec<String> = secrets.iter().take(crate::secret::MAX_SECRETS).filter_map(|s| crate::secret::parse_secret(s)).collect();
-                writes.push(Write::Secrets(secrets, self.vouched(p)));
+                writes.push(Write::Secrets(secrets, self.word_of(p)));
             }
             Frame::Busy { since, now } => {
                 if key == self.my_key {
@@ -2574,10 +2608,10 @@ pub(crate) mod tests {
         assert!(n.engines[&1].verified().is_empty());
     }
 
-    /// Two members who each made a secret before they met keep their own: the other's is taken only
-    /// with someone let in by the user, and then all three know both.
+    /// Two members who each made a secret before they met keep their own, also when someone with the
+    /// other one is let in by the user; one person's devices come to have both.
     #[test]
-    fn secrets_made_apart_come_together() {
+    fn secrets_made_apart_stay_apart_but_for_our_own_devices() {
         let mut n = people(&[(1, "A"), (2, "B"), (3, "D")]);
         n.link(1, 2);
         n.unlink(1, 2);
@@ -2587,58 +2621,123 @@ pub(crate) mod tests {
         n.engines[&3].came_with_secret(&b);
         n.link(1, 3);
         assert_eq!((came(&n, 1), came(&n, 3)), (Some((false, true)), Some((false, true))));
-        n.engines[&1].trust("D", n.engines[&3].my_key());
-        n.engines[&3].trust("A", n.engines[&1].my_key());
-        n.engines[&1].admit(3, n.engines[&3].my_key(), "D");
-        n.engines[&3].admit(1, n.engines[&1].my_key(), "A");
-        n.pump();
-        assert_eq!(secrets(&n, 1), [a.clone(), b.clone()], "one's own stays the first, for invites");
-        assert_eq!(secrets(&n, 3), [b.clone(), a.clone()]);
-        // B sees now that A knows its secret.
-        assert_eq!(secrets(&n, 2), [b, a.clone()]);
+        trust_each_other(&n, 1, 3);
+        assert_eq!((secrets(&n, 1), secrets(&n, 3)), (vec![a.clone()], vec![b.clone()]));
         // A link never adds to a room's.
-        n.engines[&1].came_with_secret(&crate::secret::new_secret());
-        assert_eq!(secrets(&n, 1).len(), 2);
-        // However many someone says: no more than so many are kept, and none gives way.
-        for _ in 0..3 {
-            let many = (0..crate::secret::MAX_SECRETS).map(|_| "0".repeat(10) + &crate::secret::new_secret()[10..]).collect();
-            n.engines[&1].on_frame(3, &frame(&Frame::Secrets { secrets: many }));
-            n.pump();
+        n.engines[&1].came_with_secret(&b);
+        assert_eq!(secrets(&n, 1), [a.clone()]);
+        // A's phone has made one too; A's guest then knows the phone's as well.
+        n.add(5, "A", "r", SqliteStore::memory().unwrap(), n.engines[&1].me.clone());
+        let c = n.engines[&5].invite_secret().unwrap();
+        n.add(4, "G", "r", SqliteStore::memory().unwrap(), Identity::generate());
+        n.engines[&4].came_with_secret(&a);
+        n.link(1, 4);
+        n.link(1, 5);
+        assert_eq!(secrets(&n, 1), [a.clone(), c.clone()], "one's own stays the first, for invites");
+        assert_eq!(secrets(&n, 5), [c.clone(), a.clone()]);
+        assert_eq!(secrets(&n, 4), [a, c]);
+    }
+
+    /// The users of `a` and `b` both press "Trust".
+    fn trust_each_other(n: &Net, a: PeerId, b: PeerId) {
+        for (x, y) in [(a, b), (b, a)] {
+            let (key, name) = (n.engines[&y].my_key().to_string(), n.engines[&y].my_name());
+            n.engines[&x].trust(&name, &key);
+            n.engines[&x].admit(y, &key, &name);
         }
-        assert_eq!(secrets(&n, 1).len(), crate::secret::MAX_SECRETS);
-        assert_eq!(secrets(&n, 1)[0], a);
+        n.pump();
     }
 
     /// Someone let in where the room had no secret yet can neither bring one of their own to those
-    /// who have it, nor get theirs through who let them in.
+    /// who have it, nor get theirs through who let them in: not even once these two trust each
+    /// other, and not by an invite made in between.
     #[test]
     fn a_secret_goes_no_further_than_the_word_for_who_has_it() {
-        // C, away since before A made the secret, takes M as rooms always did.
-        for planted in [true, false] {
-            let mut n = people(&[(1, "A"), (2, "C"), (3, "M"), (4, "N")]);
-            n.link(1, 2);
-            n.unlink(1, 2);
+        // C, there since before A made the secret or come by the code, takes M as rooms always did.
+        for (planted, known) in [(true, true), (true, false), (false, true), (false, false)] {
+            let case = format!("planted: {planted}, C known: {known}");
+            let mut n = people(&[(1, "A"), (2, "C"), (3, "M"), (4, "G")]);
+            if known {
+                n.link(1, 2);
+                n.unlink(1, 2);
+            }
             let secret = n.engines[&1].invite_secret().unwrap();
             n.link(2, 3);
             assert_eq!(came(&n, 2), Some((true, false)));
-            let fake = "0".repeat(crate::secret::SECRET_LEN);
+            let fake = |i: usize| i.to_string().repeat(crate::secret::SECRET_LEN);
             if planted {
-                n.engines[&2].on_frame(3, &frame(&Frame::Secrets { secrets: vec![fake.clone()] }));
+                n.engines[&2].on_frame(3, &frame(&Frame::Secrets { secrets: (0..8).map(fake).collect() }));
+                assert_eq!(secrets(&n, 2), [fake(0)]);
+                n.engines[&3].came_with_secret(&fake(0));
+                // C's guest, by an invite with it.
+                n.engines[&4].came_with_secret(&n.engines[&2].invite_secret().unwrap());
+                n.link(2, 4);
             }
             n.link(1, 2);
-            assert_eq!(secrets(&n, 1), [secret.clone()], "only what the user's own word is behind");
-            assert_eq!(secrets(&n, 2), [if planted { fake.clone() } else { secret.clone() }]);
-            assert!(secrets(&n, 3).is_empty(), "C does not know who M is");
+            assert_eq!(came(&n, 1), Some((known, !known)), "{case}");
+            trust_each_other(&n, 1, 2);
             if planted {
-                n.engines[&3].came_with_secret(&fake);
+                n.link(1, 4);
+                trust_each_other(&n, 1, 4);
             }
+            n.pump();
+            assert_eq!(secrets(&n, 1), [secret.clone()], "{case}");
+            assert!(!secrets(&n, 3).contains(&secret), "{case}: C does not know who M is");
             n.link(1, 3);
-            assert_eq!(came(&n, 1), Some((false, true)));
-            // One by A's own invite has it from the start, and tells who A let in.
-            n.engines[&4].came_with_secret(&secret);
-            n.link(1, 4);
-            assert_eq!(came(&n, 1), Some((true, false)));
+            assert_eq!(came(&n, 1), Some((false, true)), "{case}");
+            // The whole link is good for C, whatever M said.
+            n.engines[&2].came_with_secret(&secret);
+            n.pump();
+            assert_eq!(secrets(&n, 2), [secret.clone()], "{case}");
+            n.link(2, 3);
+            assert!(!secrets(&n, 3).contains(&secret), "{case}");
         }
+    }
+
+    /// What we only heard of is told to nobody, not even to who the user trusts.
+    #[test]
+    fn a_secret_only_heard_of_is_not_told_on() {
+        let mut n = people(&[(1, "A"), (2, "C")]);
+        n.link(1, 2);
+        let heard = crate::secret::new_secret();
+        n.engines[&2].on_frame(1, &frame(&Frame::Secrets { secrets: vec![heard.clone()] }));
+        assert_eq!(n.engines[&2].invite_secret(), Some(heard));
+        n.unlink(1, 2);
+        n.engines[&2].set_verified(n.engines[&1].my_key(), true);
+        n.link(1, 2);
+        assert!(came(&n, 1) == Some((true, false)) && secrets(&n, 1).is_empty());
+    }
+
+    /// A secret that comes between someone's proof and the end of their handshake counts for them.
+    #[cfg(pq)]
+    #[test]
+    fn a_secret_that_comes_during_a_handshake_counts() {
+        let mut n = people(&[(1, "A")]);
+        for (id, name) in [(2, "C"), (3, "N")] {
+            n.add(id, name, "r", SqliteStore::memory().unwrap(), pq_id());
+        }
+        n.link(1, 2);
+        let secret = crate::secret::new_secret();
+        n.engines[&3].came_with_secret(&secret);
+        n.links.insert((2, 3));
+        n.engines[&2].link_open(3);
+        n.engines[&3].link_open(2);
+        // Up to N's proof at C, with N's `Ready` still on its way.
+        let mut ready = vec![];
+        loop {
+            let Some((from, to, f)) = n.queue.lock().unwrap().pop_front() else { break };
+            if (from, to) == (3, 2) && f.contains("sealed") {
+                ready.push(f);
+            } else {
+                n.engines[&to].on_frame(from, &f);
+            }
+        }
+        n.engines[&2].on_frame(1, &frame(&Frame::Secrets { secrets: vec![secret] }));
+        assert!(!ready.is_empty());
+        assert_eq!(came(&n, 2), Some((true, false)), "A only");
+        n.events[&2].lock().unwrap().clear();
+        ready.iter().for_each(|f| n.engines[&2].on_frame(3, f));
+        assert_eq!(came(&n, 2), Some((true, false)));
     }
 
     /// Who learns the secret on a link that is there already is let in on it, with nothing to press
@@ -2683,7 +2782,7 @@ pub(crate) mod tests {
         n.engines[&2].came_with_secret(&other);
         n.link(1, 2);
         assert!(n.engines[&1].uninvited(2));
-        n.engines[&1].with_secrets(|s, room| s.keep_secrets(room, std::slice::from_ref(&other), false));
+        n.engines[&1].with_secrets(|s, room| s.keep_secrets(room, std::slice::from_ref(&other), Source::Sure));
         assert!(!n.engines[&1].uninvited(2));
     }
 

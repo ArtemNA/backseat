@@ -82,8 +82,8 @@ good connection) and the picture as sharp as your upload allows.
   private chats and search. History is kept for 30 days on each computer.
 - **Protected:** chat and files are sealed with a post-quantum key exchange (X25519 +
   ML-KEM-768) and signed keys; every connection checks the other side's certificate. An invite
-  link carries a secret that is not sent to the server, and someone new without it waits for
-  your *Trust*. To be sure who is there, compare the **security code** with them in a call or
+  link carries a secret that is not sent to the server, and in a room that has one, someone new without
+  it waits for your *Trust*. To be sure who is there, compare the **security code** with them in a call or
   in person: *Security code* in their card. Someone new under a name already known in the room (or
   one that only looks the same) is marked in red, and chat, files, voice and stream with
   them wait for your *Trust*.

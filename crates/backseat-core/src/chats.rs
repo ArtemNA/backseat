@@ -272,13 +272,17 @@ fn start(s: &Arc<Session>, name: &str, slow: std::time::Duration) -> bool {
                             }
                             drop(st);
                             // It showed the secret while its name was waited for above.
-                            if *uninvited && admits.upgrade().is_some_and(|e| !e.uninvited(*peer)) {
-                                invited(&ev_room, *peer, key);
+                            if let Some(e) = admits.upgrade().filter(|e| *uninvited && !e.uninvited(*peer)) {
+                                invited(&e, *peer, key);
                             }
                             bump();
                         }
                     }
-                    Event::Invited { peer, key, .. } => invited(&ev_room, *peer, key),
+                    Event::Invited { peer, key, .. } => {
+                        if let Some(e) = admits.upgrade() {
+                            invited(&e, *peer, key);
+                        }
+                    }
                     Event::PeerGone { peer } => {
                         state().lock().unwrap().held.retain(|h| !(h.room == ev_room && h.peer == *peer));
                     }
@@ -580,6 +584,11 @@ fn let_in(h: &Held) {
     if let Some((e, _)) = engine(&h.room) {
         e.admit(h.peer, &h.key, &h.name);
     }
+    media_goes(h);
+}
+
+/// The files and media of a member just admitted (`let_in`) go.
+fn media_goes(h: &Held) {
     if let Some(l) = h.links.upgrade() {
         if let Some(on) = &h.on {
             l.proven_on(h.peer, on);
@@ -591,18 +600,20 @@ fn let_in(h: &Held) {
     }
 }
 
-/// The member held in `room` as one who came without the invite has shown the room's secret since:
+/// The member held in the room of `e` as one who came without the invite has shown the room's secret since:
 /// let in, unless something else holds it too (the name the room shows).
-fn invited(room: &str, peer: u64, key: &str) {
+/// (`e`: this very engine, which may not be listed yet, or no more.)
+fn invited(e: &Engine, peer: u64, key: &str) {
     let good = {
         let mut st = state().lock().unwrap();
-        let Some(i) = st.held.iter().position(|h| h.room == room && h.peer == peer && h.key == key && h.uninvited) else { return };
+        let Some(i) = st.held.iter().position(|h| chat::room_conv(&h.room) == e.room() && h.peer == peer && h.key == key && h.uninvited) else { return };
         let h = &mut st.held[i];
         (h.trusted, h.uninvited) = (true, false);
         (h.shown.is_none()).then(|| st.held.remove(i))
     };
     if let Some(h) = good {
-        let_in(&h);
+        e.admit(h.peer, &h.key, &h.name);
+        media_goes(&h);
     }
     bump();
 }
@@ -665,9 +676,9 @@ pub fn invite_secret(room: &str) -> Option<String> {
     })
 }
 
-/// The secret `room` has here, if any. Off the UI's thread.
+/// The secret `room` has here for another device of ours, if we are sure of one. Off the UI's thread.
 pub(crate) fn room_secret(room: &str) -> Option<String> {
-    store().and_then(|s| chat::ChatStore::secrets(&s, &chat::room_conv(room))).ok()?.into_iter().next()
+    store().and_then(|s| chat::ChatStore::sure_secrets(&s, &chat::room_conv(room))).ok()?.into_iter().next()
 }
 
 /// The invite `room` is joined by (or made with) has `secret`: said before the join, so that the

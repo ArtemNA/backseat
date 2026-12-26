@@ -6,7 +6,7 @@
 //! proof (`tag`), bound to that one link; the secret itself goes only to members let in.
 
 use crate::model::Identity;
-use crate::store::ChatStore;
+use crate::store::{ChatStore, Source};
 use sha2::{Digest, Sha256, Sha512};
 
 /// Crockford's base32, as the room codes.
@@ -43,20 +43,20 @@ pub fn parse_secret(text: &str) -> Option<String> {
 /// The secrets of the chat `room` in `store`, a new one made if it has none.
 pub fn or_new(store: &mut dyn ChatStore, room: &str) -> Result<Vec<String>, String> {
     let had = store.secrets(room)?;
-    if had.is_empty() { store.keep_secrets(room, &[new_secret()], true) } else { Ok(had) }
+    if had.is_empty() { store.keep_secrets(room, &[new_secret()], Source::Own) } else { Ok(had) }
 }
 
-/// Keeps `secret`, of the invite we came by, unless the room has one here already: a link from
-/// anyone else never lets its maker into a room we are in.
+/// Keeps `secret`, of the invite we came by, unless we are sure of one for the room already: a link
+/// from anyone else never lets its maker into a room we are in.
 pub fn first(store: &mut dyn ChatStore, room: &str, secret: &str) -> Result<Vec<String>, String> {
-    let had = store.secrets(room)?;
+    let had = store.sure_secrets(room)?;
     match parse_secret(secret) {
         // (Who was let in here before it came is not told it by us: `Engine::tells`.)
         Some(s) if had.is_empty() => {
-            let own = !store.knows_anyone(room)?;
-            store.keep_secrets(room, &[s], own)
+            let how = if store.knows_anyone(room)? { Source::Sure } else { Source::Own };
+            store.keep_secrets(room, &[s], how)
         }
-        _ => Ok(had),
+        _ => store.secrets(room),
     }
 }
 

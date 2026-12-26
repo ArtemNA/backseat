@@ -426,13 +426,16 @@ impl Chat {
     /// The room's secret for an invite link (`chat::Engine::invite_secret`).
     #[wasm_bindgen(js_name = inviteSecret)]
     pub fn invite_secret(&self) -> Option<String> {
-        self.engine.invite_secret()
+        let secret = self.engine.invite_secret();
+        self.tell();
+        secret
     }
 
     /// The secret of the invite this room was joined by; before any link opens.
     #[wasm_bindgen(js_name = cameWithSecret)]
     pub fn came_with_secret(&self, secret: &str) {
         self.engine.came_with_secret(secret);
+        self.tell();
     }
 
     /// The keys of the people whose security code (`securityCode`) the user compared.
