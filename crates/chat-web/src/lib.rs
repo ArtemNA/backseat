@@ -318,6 +318,35 @@ impl Chat {
         json!(self.engine.history(conv, before.map(|t| t as i64), limit)).to_string()
     }
 
+    /// As `history`, with those passed on by someone else whose author nothing speaks for here:
+    /// each has `folded` (JSON).
+    #[wasm_bindgen(js_name = historyAll)]
+    pub fn history_all(&self, conv: &str, before: Option<f64>, limit: usize) -> String {
+        let all = self.engine.history_all(conv, before.map(|t| t as i64), limit);
+        let each = all.into_iter().map(|(m, folded)| {
+            let mut v = json!(m);
+            if folded {
+                v["folded"] = true.into();
+            }
+            v
+        });
+        Value::Array(each.collect()).to_string()
+    }
+
+    /// These folded messages were looked at: not new once their author is known.
+    #[wasm_bindgen(js_name = lookedAt)]
+    pub fn looked_at(&self, ids: Vec<String>) {
+        self.engine.looked_at(&ids);
+    }
+
+    /// The user trusts whoever wrote message `id` of this room: their key.
+    #[wasm_bindgen(js_name = trustAuthor)]
+    pub fn trust_author(&self, id: &str) -> Option<String> {
+        let who = self.engine.trust_author(id);
+        self.tell();
+        who.map(|(_, key)| key)
+    }
+
     /// The chats with messages, newest first (JSON).
     pub fn chats(&self) -> String {
         json!(self.engine.history_convs()).to_string()
@@ -421,6 +450,7 @@ impl Chat {
     /// The user trusts `key` for `name` in this room.
     pub fn trust(&self, name: &str, key: &str) {
         self.engine.trust(name, key);
+        self.tell();
     }
 
     /// The room's secret for an invite link (`chat::Engine::invite_secret`).
@@ -528,6 +558,7 @@ fn shown(e: Event) -> Option<Value> {
         Event::Delivered { id, count } => json!({ "type": "delivered", "id": id, "count": count }),
         Event::Cancelled { id } => json!({ "type": "cancelled", "id": id }),
         Event::Read => json!({ "type": "read" }),
+        Event::Folded { conv } => json!({ "type": "folded", "conv": conv }),
         Event::Peer { peer, key, name, trusted, uninvited } => json!({ "type": "peer", "peer": peer, "key": key, "name": name, "trusted": trusted, "uninvited": uninvited }),
         Event::PeerGone { peer } => json!({ "type": "gone", "peer": peer }),
         Event::KeyChanged { key, name } => json!({ "type": "key-changed", "key": key, "name": name }),

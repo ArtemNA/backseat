@@ -11,7 +11,8 @@
 //!
 //! A message is accepted only when its author's signature holds, it belongs to a chat this
 //! link may carry (the room's; a private chat only between its two), and its time is within
-//! the kept 30 days. A synced message only when it was asked for.
+//! the kept 30 days. A synced message only when it was asked for; one by someone nothing speaks
+//! for here is kept folded (`Engine::unknown_author`).
 
 use crate::model::{dm_conv, dm_keys, random_hex, verify_sig, Identity, Message, MAX_TEXT};
 use crate::store::{Cancel, ChatStore, DaySum, Source};
@@ -73,7 +74,8 @@ enum Frame {
     Ready {},
     /// A part `i` of `of` of a sealed frame (`seal::Seal::seal_text`; 0.5 on both sides only).
     Sealed { i: usize, of: usize, b: String },
-    Msg { m: Message, #[serde(default)] live: bool },
+    /// `folded`: it is so at the sender's, another device of ours; not said to others.
+    Msg { m: Message, #[serde(default)] live: bool, #[serde(default, skip_serializing_if = "std::ops::Not::not")] folded: bool },
     Ack { id: String },
     /// `reply`: send yours back if they differ (a resync asks for both ways).
     Have { conv: String, days: Vec<DaySum>, #[serde(default)] reply: bool },
@@ -153,8 +155,8 @@ enum Later {
 /// write may wait for the disk (a commit's fsync), and every reader of the engine's state (the
 /// UI's peers, every link's next frame) waited for it.
 enum Write {
-    /// A message that passed every check (`live` as it came).
-    Add(Message, bool),
+    /// A message that passed every check (`live` as it came), and what is known of its author.
+    Add(Message, bool, Author),
     /// An ack from the member whose key is the second.
     Ack(String, String),
     /// The member whose key is the third has all we have of a chat on a day.
@@ -176,6 +178,17 @@ enum Write {
     Restore(String, Vec<String>, bool),
 }
 
+/// What is known of who wrote a message, besides what the store has.
+#[derive(Clone, Copy, PartialEq)]
+enum Author {
+    /// The member it came from, one let in here or ourselves, or our other device has it as any other.
+    Known,
+    /// They wait to be let in here, or our other device has it folded.
+    Doubted,
+    /// Someone passed it on.
+    Unmet,
+}
+
 /// Idle read-only ways in to the store kept for the next reads (`Engine::read`).
 const IDLE_READERS: usize = 4;
 
@@ -190,6 +203,9 @@ pub enum Event {
     Cancelled { id: String },
     /// Messages were read on another device of ours.
     Read,
+    /// A message was kept folded in `conv` (`Engine::history_all`). Once its author is known here,
+    /// it comes as a `Message`.
+    Folded { conv: String },
     /// A member proved who they are. `trusted`: their key is the one known for their name in
     /// this room (or the first seen); false: the name was seen with another key before, so
     /// their chat, files and media wait for the user's "Trust" (`Engine::trust`,
@@ -476,6 +492,40 @@ impl Engine {
         for p in self.inner.lock().unwrap().peers.values_mut().filter(|p| p.key.as_deref() == Some(key)) {
             p.by_user = true;
         }
+        self.unfold(key);
+    }
+
+    /// The user trusts whoever wrote the message `id` of this room, under the name on it.
+    pub fn trust_author(&self, id: &str) -> Option<(String, String)> {
+        let m = self.read(|s| s.get(&[id.to_string()])).ok()?.pop().filter(|m| m.conv == self.room)?;
+        let name = crate::files::shown_name(&m.name);
+        self.trust(&name, &m.author);
+        Some((name, m.author))
+    }
+
+    /// What the member with `key` wrote here and others passed on is folded no more.
+    fn unfold(&self, key: &str) {
+        match self.write(|s| s.unfold(&self.room, key)) {
+            Ok(msgs) => msgs.into_iter().for_each(|msg| (self.events)(Event::Message { msg, live: false })),
+            Err(e) => eprintln!("chat: cannot show a member's messages: {e}"),
+        }
+    }
+
+    /// Whether the message, passed on by someone else, is by one nothing speaks for here: such a
+    /// member would wait to be let in (`proven_now`), and so does what they wrote. What is from before
+    /// we came to the room is not: whoever let us in had it.
+    fn unknown_author(&self, s: &dyn ChatStore, m: &Message, author: Author) -> Result<bool, String> {
+        if author == Author::Known || !m.conv.starts_with("room:") || m.conv.starts_with(DIRECT_ROOM) {
+            return Ok(false);
+        }
+        if s.knows_key(&m.conv, &m.author)? || s.verified()?.contains(&m.author) {
+            return Ok(false);
+        }
+        if author == Author::Doubted {
+            return Ok(true);
+        }
+        let name = crate::files::name_key(&crate::files::shown_name(&m.name));
+        Ok(s.first_met(&m.conv)?.is_some_and(|t| m.ts >= t) && (name.is_empty() || !s.name_keys(&m.conv, &name)?.is_empty() || !s.secrets(&m.conv)?.is_empty()))
     }
 
     /// The room's secret for an invite link: the one there is, else a new one, which the members
@@ -690,6 +740,7 @@ impl Engine {
         for f in early {
             self.on_opened(peer, f, true, String::new());
         }
+        self.unfold(key);
         self.files_peer_back(key);
     }
 
@@ -764,9 +815,14 @@ impl Engine {
     fn apply(&self, writes: Vec<Write>, events: &mut Vec<Event>) {
         for w in writes {
             match w {
-                Write::Add(m, live) => match self.write(|s| s.add_new(&m, m.author != self.my_key)) {
-                    Ok(true) => events.push(Event::Message { msg: m, live }),
-                    Ok(false) => {}
+                Write::Add(m, live, author) => match self.write(|s| {
+                    // (A store error folds it.)
+                    let folded = self.unknown_author(&*s, &m, author).unwrap_or(true);
+                    Ok::<_, String>((if folded { s.add_folded(&m)? } else { s.add_new(&m, m.author != self.my_key)? }, folded))
+                }) {
+                    Ok((true, false)) => events.push(Event::Message { msg: m, live }),
+                    Ok((true, true)) => events.push(Event::Folded { conv: m.conv }),
+                    Ok((false, _)) => {}
                     Err(e) => eprintln!("chat: cannot keep a message: {e}"),
                 },
                 Write::Ack(id, key) => {
@@ -1031,6 +1087,19 @@ impl Engine {
         let mut i = self.inner.lock().unwrap();
         let p = i.peers.get_mut(&peer).unwrap();
         (p.proven, p.admitted, p.key) = (true, true, Some(key.into()));
+    }
+
+    /// These folded messages were looked at (`history_all`): not new once their author is known.
+    pub fn looked_at(&self, ids: &[String]) {
+        if let Err(e) = self.write(|s| s.read(ids)) {
+            eprintln!("chat: cannot keep what was read: {e}");
+        }
+    }
+
+    /// As `history`, with the folded ones, and whether each is: by someone nothing speaks for here,
+    /// passed on by another member.
+    pub fn history_all(&self, conv: &str, before: Option<i64>, limit: usize) -> Vec<(Message, bool)> {
+        self.read(|s| s.list_all(conv, before, limit)).unwrap_or_default()
     }
 
     /// A chat's messages (see `ChatStore::list`).
@@ -1419,7 +1488,7 @@ impl Engine {
         if msg.verify().is_err() {
             return Err(SendError::TooBig);
         }
-        let f = frame(&Frame::Msg { m: msg.clone(), live: true });
+        let f = frame(&Frame::Msg { m: msg.clone(), live: true, folded: false });
         if f.len() > MAX_FRAME {
             return Err(SendError::TooBig);
         }
@@ -1495,7 +1564,10 @@ impl Engine {
                 Later::Frate(p, xfer, rate) => self.on_frate(p, xfer, rate),
                 Later::Fstop(p, xfer) => self.on_fstop(p, xfer),
                 Later::Ferr(p, xfer, why) => self.on_ferr(p, xfer, &why),
-                Later::PeerBack(key) => self.files_peer_back(&key),
+                Later::PeerBack(key) => {
+                    self.unfold(&key);
+                    self.files_peer_back(&key);
+                }
                 Later::LookAgain(p) => self.look_again(Some(p)),
             }
         }
@@ -1698,7 +1770,7 @@ impl Engine {
                     writes.push(Write::Restore(id, by, told));
                 }
             }
-            Frame::Msg { m, live } => {
+            Frame::Msg { m, live, folded } => {
                 if live {
                     let sec = now.div_euclid(1000);
                     if p.rate.0 != sec {
@@ -1732,7 +1804,15 @@ impl Engine {
                 }
                 // Kept (and told) in `apply`, out of the lock. Two members' copies of one
                 // message: the store keeps one (INSERT OR IGNORE), told once.
-                writes.push(Write::Add(m, live));
+                let who = |p: &Peer| p.proven && p.key.as_ref() == Some(&m.author);
+                let author = match () {
+                    () if key == self.my_key && folded => Author::Doubted,
+                    () if m.author == key || key == self.my_key || m.author == self.my_key => Author::Known,
+                    () if i.peers.values().any(|p| who(p) && p.admitted) => Author::Known,
+                    () if i.peers.values().any(who) => Author::Doubted,
+                    () => Author::Unmet,
+                };
+                writes.push(Write::Add(m, live, author));
             }
             // (Our own other device is not one more it came to: `delivered`.)
             Frame::Ack { id } => writes.push(Write::Ack(id, key)),
@@ -1819,9 +1899,11 @@ impl Engine {
                         out.push((peer, frame(&Frame::Read { ids })));
                     }
                 }
+                let folded = if key == self.my_key { self.read(|s| s.folded(ids)).unwrap_or_default() } else { vec![] };
                 for m in self.read(|s| s.get(ids)).unwrap_or_default() {
                     if self.allowed(&m.conv, &key) {
-                        out.push((peer, frame(&Frame::Msg { m, live: false })));
+                        let folded = folded.contains(&m.id);
+                        out.push((peer, frame(&Frame::Msg { m, live: false, folded })));
                     }
                 }
             }
@@ -3087,19 +3169,19 @@ pub(crate) mod tests {
         let now = n.clock.load(Ordering::SeqCst);
         // From A's link, a live message by C (not A): refused.
         let by_c = c.write(&room, "C", now, "not from A", None, vec![]);
-        n.engines[&2].on_frame(1, &frame(&Frame::Msg { m: by_c.clone(), live: true }));
+        n.engines[&2].on_frame(1, &frame(&Frame::Msg { m: by_c.clone(), live: true, folded: false }));
         // Unasked "synced" message: refused.
-        n.engines[&2].on_frame(1, &frame(&Frame::Msg { m: by_c, live: false }));
+        n.engines[&2].on_frame(1, &frame(&Frame::Msg { m: by_c, live: false, folded: false }));
         // Changed text under A's signature: refused.
         let mut forged = n.engines[&1].me.write(&room, "A", now, "real", None, vec![]);
         forged.text = "fake".into();
-        n.engines[&2].on_frame(1, &frame(&Frame::Msg { m: forged, live: true }));
+        n.engines[&2].on_frame(1, &frame(&Frame::Msg { m: forged, live: true, folded: false }));
         // Another room's message: refused.
         let other = n.engines[&1].me.write(&room_conv("q"), "A", now, "elsewhere", None, vec![]);
-        n.engines[&2].on_frame(1, &frame(&Frame::Msg { m: other, live: true }));
+        n.engines[&2].on_frame(1, &frame(&Frame::Msg { m: other, live: true, folded: false }));
         // Older than kept: refused.
         let old = n.engines[&1].me.write(&room, "A", now - 31 * DAY_MS, "old", None, vec![]);
-        n.engines[&2].on_frame(1, &frame(&Frame::Msg { m: old, live: true }));
+        n.engines[&2].on_frame(1, &frame(&Frame::Msg { m: old, live: true, folded: false }));
         assert!(n.texts(2, &room).is_empty());
         assert!(n.engines[&2].history(&room_conv("q"), None, 10).is_empty());
     }
@@ -3131,7 +3213,7 @@ pub(crate) mod tests {
             assert!(kept.add(m).unwrap(), "{i}");
         }
         let dm = zed.write(&dm_conv(&a_key, &zed_key), "B", now, "private", None, vec![]);
-        let live = |name: &str, text: &str| frame(&Frame::Msg { m: zed.write(&room, name, now, text, None, vec![]), live: true });
+        let live = |name: &str, text: &str| frame(&Frame::Msg { m: zed.write(&room, name, now, text, None, vec![]), live: true, folded: false });
         let frames = [live("B", "live as B"), live("Nobody", "live as nobody"), live("ZED", "live as Zed")];
         n.add(1, "A", "r", SqliteStore::memory().unwrap(), a);
         n.add(2, "B", "r", SqliteStore::memory().unwrap(), b);
@@ -3189,7 +3271,7 @@ pub(crate) mod tests {
         n.engines[&2].on_frame(1, &frame(&Frame::Hello { key: ka, name: "A".into(), nonce: "n".into(), v: 2, pq: None }));
         n.engines[&2].on_frame(1, &frame(&Frame::Proof { sig: Identity::generate().sign(b"whatever"), v: 2, pq: None, room: vec![] }));
         let now = n.clock.load(Ordering::SeqCst);
-        n.engines[&2].on_frame(1, &frame(&Frame::Msg { m: a.write(&room_conv("r"), "A", now, "x", None, vec![]), live: true }));
+        n.engines[&2].on_frame(1, &frame(&Frame::Msg { m: a.write(&room_conv("r"), "A", now, "x", None, vec![]), live: true, folded: false }));
         assert!(n.engines[&2].peers().is_empty());
         assert!(n.texts(2, &room_conv("r")).is_empty());
     }
@@ -3295,5 +3377,144 @@ pub(crate) mod tests {
         n.engines[&2].send(&room_conv("r"), "from the phone", None).unwrap();
         n.pump();
         assert_eq!(pc.history(&room_conv("r"), None, 9).len(), 1, "a live one, under another name of ours");
+    }
+
+    /// A room of A (1), C (3) and Dan (5), with a secret or not, met a minute ago; Eve (4) has shown up
+    /// under `name` and Dan alone let her in.
+    fn let_in_by_dan(secret: bool, name: &str) -> (Net, String) {
+        let mut n = people(&[(1, "A"), (3, "C"), (5, "Dan")]);
+        // (When a name was kept is by the real clock.)
+        n.clock.store(crate::now_ms(), Ordering::SeqCst);
+        for (a, b) in [(1, 3), (1, 5), (3, 5)] {
+            n.link(a, b);
+        }
+        if secret {
+            n.engines[&1].invite_secret().unwrap();
+            n.pump();
+        }
+        n.clock.fetch_add(60_000, Ordering::SeqCst);
+        n.add(4, name, "r", SqliteStore::memory().unwrap(), Identity::generate());
+        n.link(5, 4);
+        let eve = n.engines[&4].my_key().to_string();
+        n.engines[&5].trust(name, &eve);
+        n.engines[&5].admit(4, &eve, name);
+        n.pump();
+        (n, eve)
+    }
+
+    fn say(n: &Net, id: PeerId, text: &str) -> Message {
+        n.clock.fetch_add(1000, Ordering::SeqCst);
+        let m = n.engines[&id].send(&room_conv("r"), text, None).unwrap();
+        n.pump();
+        m
+    }
+
+    fn again(n: &mut Net, a: PeerId, b: PeerId) {
+        n.unlink(a, b);
+        n.link(a, b);
+    }
+
+    fn folded(n: &Net, id: PeerId) -> Vec<String> {
+        n.engines[&id].history_all(&room_conv("r"), None, 100).into_iter().filter(|(_, f)| *f).map(|(m, _)| m.text).collect()
+    }
+
+    fn told_of(n: &Net, id: PeerId, text: &str) -> usize {
+        n.events[&id].lock().unwrap().iter().filter(|e| matches!(e, Event::Message { msg, .. } if msg.text == text)).count()
+    }
+
+    /// What someone we have not let in wrote is folded also when a member who did passes it on: not
+    /// listed, found, counted or told of. It is kept, so that the chats agree. Once they are let in
+    /// it is a message like any other, and new.
+    #[test]
+    fn what_one_not_let_in_wrote_is_folded_whoever_passes_it_on() {
+        let room = room_conv("r");
+        // (Whether she is at our door too says the same.)
+        for (secret, name, at_door) in [(true, "Eve", true), (true, "Eve", false), (true, "C", true), (false, "C", true), (false, "C", false)] {
+            let what = format!("secret {secret}, as {name}, at our door {at_door}");
+            let (mut n, eve) = let_in_by_dan(secret, name);
+            if at_door {
+                n.link(1, 4);
+            }
+            say(&n, 4, "from eve");
+            say(&n, 5, "from dan");
+            again(&mut n, 1, 5);
+            let a = n.engines[&1].clone();
+            assert_eq!(n.texts(1, &room), ["from dan"], "{what}");
+            assert_eq!(folded(&n, 1), ["from eve"], "{what}");
+            assert!(a.search(&crate::Search { text: "eve".into(), ..Default::default() }, 9).is_empty(), "{what}");
+            assert_eq!((a.unread(), told_of(&n, 1, "from eve")), (vec![(room.clone(), 1)], 0), "{what}");
+            // Not asked for again.
+            n.log.lock().unwrap().clear();
+            again(&mut n, 1, 5);
+            assert!(!n.log.lock().unwrap().iter().any(|f| f.contains("from eve")), "{what}: the chats agree");
+            // Trusted, here or not.
+            a.trust(name, &eve);
+            assert_eq!(n.texts(1, &room), ["from eve", "from dan"], "{what}");
+            assert_eq!((folded(&n, 1).len(), a.unread(), told_of(&n, 1, "from eve")), (0, vec![(room.clone(), 2)], 1), "{what}");
+            // And what they write from then on.
+            say(&n, 4, "more");
+            again(&mut n, 1, 5);
+            assert!(n.texts(1, &room).contains(&"more".to_string()), "{what}");
+        }
+    }
+
+    /// A friend who came by the invite while we were away is let in as we meet, and what they wrote
+    /// with them.
+    #[test]
+    fn a_friend_with_the_invite_is_unfolded_as_we_meet() {
+        let room = room_conv("r");
+        let (mut n, _) = let_in_by_dan(true, "Eve");
+        say(&n, 4, "hello all");
+        again(&mut n, 1, 5);
+        assert_eq!(folded(&n, 1), ["hello all"]);
+        n.engines[&4].came_with_secret(&secrets(&n, 1)[0]);
+        n.link(1, 4);
+        assert_eq!((came(&n, 1), n.texts(1, &room)), (Some((true, false)), vec!["hello all".to_string()]));
+        assert_eq!(told_of(&n, 1, "hello all"), 1);
+    }
+
+    /// In a room with no secret anyone new is taken as they come, and so is what they wrote. What was
+    /// said before we came is any newcomer's to read, by whomever.
+    #[test]
+    fn whom_the_door_would_take_and_what_was_before_us_is_not_folded() {
+        let room = room_conv("r");
+        let (mut n, _) = let_in_by_dan(false, "Eve");
+        say(&n, 4, "hi");
+        again(&mut n, 1, 5);
+        assert_eq!((n.texts(1, &room), folded(&n, 1).len()), (vec!["hi".to_string()], 0));
+
+        let mut n = people(&[(1, "A"), (3, "C"), (5, "Dan")]);
+        n.clock.store(crate::now_ms() - 3_600_000, Ordering::SeqCst);
+        n.link(1, 5);
+        let secret = n.engines[&5].invite_secret().unwrap();
+        n.pump();
+        say(&n, 1, "an hour ago");
+        n.unlink(1, 5);
+        n.clock.store(crate::now_ms() + 60_000, Ordering::SeqCst);
+        n.engines[&3].came_with_secret(&secret);
+        n.link(3, 5);
+        assert_eq!((n.texts(3, &room), folded(&n, 3).len()), (vec!["an hour ago".to_string()], 0));
+    }
+
+    /// Our other device has what we have, folded where it is here, and says nothing of it as read.
+    #[test]
+    fn our_other_device_folds_the_same() {
+        let room = room_conv("r");
+        let (mut n, eve) = let_in_by_dan(true, "Eve");
+        let me = n.engines[&1].me.clone();
+        say(&n, 4, "from eve");
+        say(&n, 5, "from dan");
+        again(&mut n, 1, 5);
+        n.add(2, "A", "r", SqliteStore::memory().unwrap(), me);
+        n.link(1, 2);
+        assert_eq!((n.texts(2, &room), folded(&n, 2)), (vec!["from dan".to_string()], vec!["from eve".to_string()]));
+        // Looked at here, then trusted: not new.
+        let id = n.engines[&1].history_all(&room, None, 9)[0].0.id.clone();
+        n.engines[&1].looked_at(&[id]);
+        n.engines[&1].trust("Eve", &eve);
+        assert_eq!(n.engines[&1].unread(), [(room.clone(), 1)]);
+        assert_eq!(n.engines[&2].unread(), [(room.clone(), 1)]);
+        n.engines[&2].trust("Eve", &eve);
+        assert_eq!(n.engines[&2].unread(), [(room, 2)]);
     }
 }

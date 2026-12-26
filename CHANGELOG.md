@@ -2,6 +2,15 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.6.0-beta.6
+
+**Messages of people you do not trust are folded.** In a room's chat one grey line stands for them, *Message from …, whom you do not trust*, with *Show* and *Trust*. They are not counted as unread or found by search, and their pictures do not come by themselves.
+
+- Nothing is lost: once you trust the person, their messages are in the chat like any other.
+- A friend who came by the full invite link and wrote while you were away is folded until the two of you are in the room together, then all of it opens by itself.
+- What was written before you came to the room is shown as before, and so is everyone new in a room without a secret in its invite.
+- The phone and the browser do the same. Friends on older versions see their chat as before.
+
 ## 0.6.0-beta.5
 
 **An invite link carries a secret of the room.** *Copy invite* now gives a link with a secret in it that is not sent to the server, and the QR code on the invite's page has it too. Whoever joins by such a link is let in at once, as before. Someone new who comes without it, by the bare code or an older link, is shown as such, and chat, files, voice and stream between the two of you wait for your *Trust*. People you already know in a room stay known, and rooms, links and friends on 0.5.4 go on working.

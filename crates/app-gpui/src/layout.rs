@@ -1408,7 +1408,7 @@ impl Shell {
             .msgs
             .iter()
             .rev()
-            .filter(|m| self.over_seen.get(&m.id).is_some_and(|t| now.duration_since(*t).as_secs() < OVER_SECS) && (now_ms - m.ts).abs() < 120_000)
+            .filter(|m| !m.folded && self.over_seen.get(&m.id).is_some_and(|t| now.duration_since(*t).as_secs() < OVER_SECS) && (now_ms - m.ts).abs() < 120_000)
             .take(3)
             .map(|m| {
                 let text = if m.text.trim().is_empty() { m.files.iter().map(|f| f.name.clone()).collect::<Vec<_>>().join(", ") } else { m.text.clone() };

@@ -859,7 +859,7 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
             eprintln!("chat: the security key of a member changed ({})", crate::api::loggable(&name));
             st.key_changed.insert(key);
         }
-        Event::Delivered { .. } | Event::PeerGone { .. } | Event::File { .. } | Event::Busy { .. } | Event::Read | Event::Cancelled { .. } => {}
+        Event::Delivered { .. } | Event::PeerGone { .. } | Event::File { .. } | Event::Busy { .. } | Event::Read | Event::Folded { .. } | Event::Cancelled { .. } => {}
     }
     drop(st);
     if count_again {
@@ -1039,12 +1039,14 @@ pub struct MsgView {
     pub delivered: usize,
     /// Ours, and nobody has it yet: it can be taken back (`chat_take_back`).
     pub can_cancel: bool,
+    /// Passed on by someone else, and nothing speaks here for its author (`Engine::history_all`).
+    pub folded: bool,
 }
 
 fn msg_view(e: &Engine, m: chat::Message) -> MsgView {
     let mine = m.author == e.my_key();
     let delivered = if mine { e.delivered(&m.id) } else { 0 };
-    MsgView { name: e.name_shown(&m), delivered, can_cancel: mine && delivered == 0 && e.can_cancel(&m.id), id: m.id, mine, author: m.author, ts: m.ts, text: m.text, embeds: m.embeds, files: m.files }
+    MsgView { name: e.name_shown(&m), delivered, can_cancel: mine && delivered == 0 && e.can_cancel(&m.id), folded: false, id: m.id, mine, author: m.author, ts: m.ts, text: m.text, embeds: m.embeds, files: m.files }
 }
 
 /// A room's chats: its own first, then private ones (with history or with someone online
@@ -1082,12 +1084,31 @@ pub fn chat_dm(key: &str) -> Option<String> {
     Some(chat::dm_conv(&my_key()?, key))
 }
 
-/// A chat's last `limit` messages, oldest first.
+/// A chat's last `limit` messages, oldest first, the folded ones too (`MsgView::folded`).
 pub fn chat_messages(room: &str, conv: &str, limit: usize) -> Vec<MsgView> {
-    chat_messages_before(room, conv, None, limit)
+    let Some((e, _)) = engine(room) else { return vec![] };
+    e.history_all(conv, None, limit).into_iter().map(|(m, folded)| MsgView { folded, ..msg_view(&e, m) }).collect()
 }
 
-/// A chat's messages before `before` (ms; None: up to now), the last `limit`, oldest first.
+/// These folded messages were looked at, here and for our other devices. Off the UI's thread (it
+/// writes the store).
+pub fn looked_at(room: &str, ids: &[String]) {
+    let Some((e, _)) = engine(room) else { return };
+    e.looked_at(ids);
+    engines().iter().for_each(|e| e.tell_read(ids));
+}
+
+/// The user trusts whoever wrote the folded message `id` in `room`, here now or not: what they
+/// wrote is like any other, and they are let in. Off the UI's thread (it writes the store).
+pub fn trust_author(room: &str, id: &str) {
+    let Some((name, key)) = engine(room).and_then(|(e, _)| e.trust_author(id)) else { return };
+    eprintln!("chat: the user trusted the author of a message ({})", crate::api::loggable(&name));
+    held_keys().iter().filter(|h| h.room == room && h.key == key).for_each(|h| trust_held(room, h.peer, &key));
+    bump();
+}
+
+/// A chat's messages before `before` (ms; None: up to now), the last `limit`, oldest first,
+/// without the folded ones.
 pub fn chat_messages_before(room: &str, conv: &str, before: Option<i64>, limit: usize) -> Vec<MsgView> {
     let Some((e, _)) = engine(room) else { return vec![] };
     e.history(conv, before, limit).into_iter().map(|m| msg_view(&e, m)).collect()
