@@ -322,6 +322,15 @@ fn is_picture(f: &chat::FileRef) -> bool {
 /// After a read of the chat that panicked, the next one comes this much later.
 const READ_AGAIN: Duration = Duration::from_secs(2);
 
+/// The setting: whether links in what we send get a preview.
+pub(crate) const PREVIEWS: &str = "chat.previews";
+
+/// Whether links in what we send get a preview (unless turned off). It is made here, by asking the
+/// link's site, before the message goes.
+pub(crate) fn link_previews(settings: &serde_json::Map<String, serde_json::Value>) -> bool {
+    settings.get(PREVIEWS).and_then(|v| v.as_bool()).unwrap_or(true)
+}
+
 /// Reads the chat (off the UI thread). STREAMER_DEBUG_CHAT_READ_SLOW_MS=<ms>: it takes that
 /// much longer (tests). STREAMER_DEBUG_CHAT_READ_PANICS=<n>: the first n reads panic (tests).
 fn read_chat(ask: ChatAsk) -> ChatRead {
@@ -658,7 +667,7 @@ impl Shell {
     fn send_text(&mut self, room: String, conv: String, text: String, cx: &mut Context<Self>) {
         self.chat.sending.push(conv.clone());
         self.chat.error = None;
-        let previews = settings().get("chat.previews").and_then(|v| v.as_bool()).unwrap_or(true);
+        let previews = link_previews(&settings());
         // Asked here, not in the task: two tasks could change places.
         let sent = chats::chat_send(&room, &conv, &text, previews);
         let (room_was, conv_was) = (room, conv);
@@ -2397,6 +2406,12 @@ fn has_files(item: &ClipboardItem) -> bool {
 #[cfg(test)]
 mod tests {
     use super::chat_of_box;
+
+    #[test]
+    fn links_have_previews_unless_turned_off() {
+        let with = |v: serde_json::Value| super::link_previews(serde_json::json!({ super::PREVIEWS: v }).as_object().unwrap());
+        assert!(super::link_previews(&Default::default()) && with(true.into()) && !with(false.into()));
+    }
 
     #[test]
     fn each_direct_connection_has_a_box_of_its_own() {

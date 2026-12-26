@@ -25,6 +25,7 @@ mod join;
 mod room;
 mod testing;
 mod voice_ui;
+mod heard;
 mod mylink;
 mod theater;
 mod tip;
@@ -190,7 +191,7 @@ struct Shell {
     link_at: Option<std::time::Instant>,
     my_link: core::MyLink,
     /// The voice members the saved volumes were last given to.
-    volumes_for: Vec<u64>,
+    volumes_for: Vec<(u64, Option<String>)>,
     /// A newer release found by the update check.
     update: Option<core::update::Release>,
     /// The version being downloaded and installed now (the bar at the top says so).
