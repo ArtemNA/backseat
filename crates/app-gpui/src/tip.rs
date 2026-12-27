@@ -6,12 +6,18 @@
 //! STREAMER_DEBUG_TIPS_INLINE: drawn by GPUI in the window, as before (the spoiled variant).
 
 use crate::color;
+use crate::i18n::{t, tf};
 use crate::system::{dialog, tip as native, window};
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use backseat_core::stills::{self, Picture};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
 
 /// Whose text is on the window (0: nobody's).
 static OWNER: AtomicU64 = AtomicU64::new(0);
@@ -77,6 +83,85 @@ impl Drop for Tip {
     }
 }
 
+/// `row`, of someone live, with a picture of what they stream as its tooltip: under the row, or
+/// over it where there is no room, never on its "Watch".
+pub fn with_still(row: Stateful<Div>, app: Arc<backseat_core::App>, streamer: u64) -> Stateful<Div> {
+    let at = Rc::new(Cell::new(Bounds::default()));
+    let set = at.clone();
+    row.on_prepaint(move |b, _, _| set.set(b)).tooltip(still(app, streamer, at))
+}
+
+/// Asked for as it opens (`core::stills`). None comes (an older app, not shared, a minimized
+/// window): nothing shows.
+fn still(app: Arc<backseat_core::App>, streamer: u64, row: Rc<Cell<Bounds<Pixels>>>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |_, cx| {
+        let (app, row) = (app.clone(), row.clone());
+        cx.new(|cx| {
+            let _look = cx.spawn(async move |me: WeakEntity<StillTip>, cx: &mut AsyncApp| {
+                let ex = cx.background_executor().clone();
+                let picture = loop {
+                    let app = app.clone();
+                    match cx.update(|cx| crate::background::start(cx, "a stream's picture", move || stills::picture(&app, streamer))).await {
+                        Ok(Some(p)) => break p,
+                        Ok(None) => ex.timer(Duration::from_millis(100)).await,
+                        Err(_) => return,
+                    }
+                };
+                // Then only its age changes.
+                loop {
+                    let picture = picture.clone();
+                    if me.update(cx, |t, cx| { t.picture = Some(picture); cx.notify() }).is_err() {
+                        return;
+                    }
+                    ex.timer(Duration::from_secs(1)).await;
+                }
+            });
+            StillTip { id: NEXT.fetch_add(1, Ordering::SeqCst), row, picture: None, _look }
+        })
+        .into()
+    }
+}
+
+struct StillTip {
+    id: u64,
+    /// Where the row is that it is of.
+    row: Rc<Cell<Bounds<Pixels>>>,
+    picture: Option<Arc<Picture>>,
+    /// Ends with the tooltip.
+    _look: Task<()>,
+}
+
+/// Between a row and its picture.
+const GAP: f32 = 4.;
+
+/// How long ago a picture was taken.
+fn taken(age: Duration) -> SharedString {
+    match age.as_secs() {
+        0..=1 => t("still.now"),
+        s @ 2..=59 => tf("still.secs", &[("s", &s)]),
+        s => tf("still.ago", &[("t", &crate::how_long(s))]),
+    }
+}
+
+impl Render for StillTip {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let (id, row, picture, owner) = (self.id, self.row.clone(), self.picture.clone(), window::of(window));
+        div().size(px(1.)).on_prepaint(move |_, window, _| {
+            let Some(p) = picture.filter(|_| !dialog::covers(owner)) else { return };
+            let text = taken(p.age());
+            let row = row.get();
+            let (x, top, bottom) = (f32::from(row.left()), f32::from(row.top()), f32::from(row.bottom()));
+            native::show(owner, Some((p, top - GAP)), &text, (x, bottom + GAP), window.scale_factor(), || OWNER.store(id, Ordering::SeqCst));
+        })
+    }
+}
+
+impl Drop for StillTip {
+    fn drop(&mut self) {
+        hide(self.id);
+    }
+}
+
 /// A menu or a dialog opens: a tooltip of the window under it goes.
 pub fn clear() {
     let id = OWNER.load(Ordering::SeqCst);
@@ -98,7 +183,7 @@ fn hide(id: u64) {
 
 /// Shows `text` at `at` (logical pixels inside `owner`) as `id`'s. False: no window.
 fn show(owner: isize, id: u64, text: &str, at: (f32, f32), scale: f32) -> bool {
-    native::show(owner, text, at, scale, || OWNER.store(id, Ordering::SeqCst))
+    native::show(owner, None, text, at, scale, || OWNER.store(id, Ordering::SeqCst))
 }
 
 /// Says `text` at once by the pointer (`at`, in the main window) for `COPIED`: what a click did.
