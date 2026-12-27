@@ -10,7 +10,9 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **Files in the chat are told apart by whose they are.** Someone in the room could send a file under the same inner number as another person's file, and that one could then not be downloaded. The program and the web page now go by the owner too. Files and downloads you already have stay as they are.
 
-**A stream started right after Backseat itself uses the best video format.** Pressed before Backseat had found out what the graphics card can encode, "Start streaming" went out in H.265 even where AV1 is possible. It now waits those moments.
+**A stream started right after Backseat itself uses the best video format.** Pressed before Backseat had found out what the graphics card can encode, "Start streaming" went out in H.265 even where AV1 is possible. It now waits those moments, but not for good.
+
+**A stream's picture is not started over while a busy graphics card makes room for it.** On a loaded computer that could take more than 2 seconds, and Backseat took its own video window for hung and opened it anew.
 
 **A change of the stream's window or sound that failed can be made again.** After one that did not work out, the next change could say that all was well while viewers stayed without sound or picture.
 

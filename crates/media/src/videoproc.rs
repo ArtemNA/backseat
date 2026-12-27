@@ -31,9 +31,12 @@ const AV1_GPU_WINDOW: Duration = Duration::from_secs(180);
 /// and its parent); a GPU stalled this long is reset by Windows anyway (TDR, 2 s). The window
 /// thread shows signs of life at least every 500 ms, also while its window is dragged.
 /// STREAMER_DEBUG_VP_HANG_SECS: another limit (the spoiled variant: 5, as before).
-fn hang_limit() -> Duration {
-    static D: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *D.get_or_init(|| Duration::from_secs_f64(std::env::var("STREAMER_DEBUG_VP_HANG_SECS").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(2.0)))
+/// `in_driver`: while it makes or resizes its swapchain, 5 s: on a loaded machine the driver
+/// took up to 2.9 s for that and then went on, and a new process has to do it all again.
+fn hang_limit(in_driver: bool) -> Duration {
+    static D: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    let asked = *D.get_or_init(|| std::env::var("STREAMER_DEBUG_VP_HANG_SECS").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0).map(Duration::from_secs_f64));
+    asked.unwrap_or(Duration::from_secs(if in_driver { 5 } else { 2 }))
 }
 /// Frames waiting for the process; more and frames are dropped until the next keyframe.
 const QUEUE: usize = 120;
@@ -300,6 +303,8 @@ struct Health {
     /// The presentation loop's turns, and when they last moved.
     loops: u64,
     loops_moved: Instant,
+    /// It stands in a call that may take seconds (`hang_limit`).
+    in_driver: bool,
     /// Reports since they last moved: none, and the whole process stands still (or gets no time
     /// on an overloaded machine); some, and only its window's thread does.
     reports: u32,
@@ -314,7 +319,8 @@ struct Health {
     /// pictures (without one it rightly gives none).
     key_sent: Option<Instant>,
     /// Since when its still window has been excused by a busy app window (parent_busy); 6 s
-    /// of that plus the 2 s it stood still before and the watchdog's step keep it under 10 s.
+    /// of that plus the 2 s it stood still before and the watchdog's step keep it under 10 s
+    /// (in the driver 3 s and 5 s: `hang_limit`).
     /// It gave a picture at all: before the first, its decoder may still be in the making
     /// (a slow first build), and only START_GRACE applies (sixth review).
     pictured: bool,
@@ -332,7 +338,7 @@ struct Health {
 impl Health {
     fn new() -> Self {
         let now = Instant::now();
-        Health { started: now, reported: false, loops: 0, loops_moved: now, reports: 0, sent: None, decoded: now, key_asked: now, key_wait: None, key_sent: None, key_since_picture: None, streak: None, excused_since: None, pictured: false, pid: 0 }
+        Health { started: now, reported: false, loops: 0, loops_moved: now, in_driver: false, reports: 0, sent: None, decoded: now, key_asked: now, key_wait: None, key_sent: None, key_since_picture: None, streak: None, excused_since: None, pictured: false, pid: 0 }
     }
 }
 
@@ -755,7 +761,7 @@ impl Remote {
 
     fn on_message(&self, m: FromVideo) {
         match m {
-            FromVideo::Report { state, closed, frames, intervals, latencies, presented, skipped, still_drawing, pulled, max_present_us, max_lock_us, size, loops, clicks, moves, theater_keys, offer_keys } => {
+            FromVideo::Report { state, closed, frames, intervals, latencies, presented, skipped, still_drawing, pulled, max_present_us, max_lock_us, size, loops, in_driver, clicks, moves, theater_keys, offer_keys } => {
                 self.render.clicks.fetch_add(clicks, Ordering::Relaxed);
                 self.render.moves.fetch_add(moves, Ordering::Relaxed);
                 self.render.theater_keys.fetch_add(theater_keys, Ordering::Relaxed);
@@ -775,6 +781,7 @@ impl Remote {
                     h.reported = true;
                     // The loop counter stands still: the presentation thread hangs.
                     h.reports += 1;
+                    h.in_driver = in_driver;
                     if loops != h.loops {
                         h.reports = 0;
                         h.loops = loops;
@@ -1010,7 +1017,7 @@ impl Remote {
                     let decode_watch = std::env::var_os("STREAMER_DEBUG_NO_DECODE_WATCH").is_none();
                     let (why, stood_still, ask, pid) = {
                         let mut h = me.health.lock().unwrap();
-                        let stood_still = h.reported && h.loops_moved.elapsed() > hang_limit();
+                        let stood_still = h.reported && h.loops_moved.elapsed() > hang_limit(h.in_driver && h.excused_since.is_none());
                         let why = if !h.reported {
                             (h.started.elapsed() > START_GRACE).then(|| format!("no report {:.1} s after the start", h.started.elapsed().as_secs_f64()))
                         } else if stood_still {
@@ -1041,7 +1048,10 @@ impl Remote {
                     // Fullscreen from inside the app is a window of its own too (sixth review).
                     let embedded = { let st = me.state.lock().unwrap(); st.embedded && !st.fullscreen };
                     // Counted apart from loops_moved, which the excuse itself sets anew (fifth review).
-                    let long = me.health.lock().unwrap().excused_since.is_some_and(|t| t.elapsed() > Duration::from_secs(6));
+                    let long = {
+                        let h = me.health.lock().unwrap();
+                        h.excused_since.is_some_and(|t| t.elapsed() > Duration::from_secs(if h.in_driver { 3 } else { 6 }))
+                    };
                     if why.is_some() && stood_still && embedded && !long && process::window_busy(me.parent) {
                         let mut h = me.health.lock().unwrap();
                         h.loops_moved = Instant::now();
@@ -1050,11 +1060,13 @@ impl Remote {
                     }
                     if let Some(why) = why {
                         // Tests only: STREAMER_DEBUG_VP_HANG_DUMP=DIR: what it and the app were
-                        // doing, in a dump of each, before it is ended.
+                        // doing, in a dump of each, before it is ended. The app stands still for
+                        // its own (7 s on a loaded machine): STREAMER_DEBUG_VP_HANG_DUMP_VIDEO_ONLY.
                         #[cfg(windows)]
                         if let Some(dir) = std::env::var_os("STREAMER_DEBUG_VP_HANG_DUMP") {
                             let app = std::process::id();
-                            for (who, of) in [("video", pid), ("app", app)] {
+                            let both = std::env::var_os("STREAMER_DEBUG_VP_HANG_DUMP_VIDEO_ONLY").is_none();
+                            for (who, of) in [("video", pid), ("app", app)].into_iter().filter(|(who, _)| both || *who == "video") {
                                 let r = crate::crash::dump_running(of, &std::path::Path::new(&dir).join(format!("hang-{pid}-{who}.dmp")));
                                 eprintln!("video process: {why}; dump of the {who}: {r:?}");
                             }
@@ -1762,6 +1774,8 @@ impl ChildVideo {
                             (c != 0 && host > c as i64).then(|| host as u64 - c)
                         })
                         .collect();
+                    // Before the signs of life: out of the driver, its own one is among them.
+                    let in_driver = crate::present::in_driver();
                     let loops = stats.loops.load(Ordering::Relaxed) + crate::present::ticks();
                     if let Some(line) = standing.check(loops, crate::present::step, Instant::now()) {
                         eprintln!("{line}");
@@ -1782,6 +1796,7 @@ impl ChildVideo {
                         max_lock_us: stats.max_lock_us.swap(0, Ordering::Relaxed),
                         size: a.size,
                         loops,
+                        in_driver,
                         clicks: stats.clicks.swap(0, Ordering::Relaxed),
                         moves: stats.moves.swap(0, Ordering::Relaxed),
                         theater_keys: stats.theater_keys.swap(0, Ordering::Relaxed),
