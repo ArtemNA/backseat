@@ -1567,6 +1567,14 @@ impl Engine {
         }
     }
 
+    /// The time of a new message of ours in `conv`: `now`, or just after our last one there when
+    /// that has the same (a file and the text behind it can be sent within a millisecond). Of one
+    /// time they stood in any order. Not after one much later: the clock was set back.
+    fn after_our_last(&self, conv: &str, now: i64) -> i64 {
+        let last = self.read(|s| s.list(conv, None, 1)).unwrap_or_default().pop();
+        last.filter(|m| m.author == self.my_key && (now..now + 1000).contains(&m.ts)).map_or(now, |m| m.ts + 1)
+    }
+
     /// Sends a new message to chat `conv` (the room's, or a private one with a member).
     pub fn send(&self, conv: &str, text: &str, reply_to: Option<String>) -> Result<Message, SendError> {
         self.send_with(conv, text, reply_to, vec![])
@@ -1594,7 +1602,7 @@ impl Engine {
                 _ => return Err(SendError::NotAllowed),
             }
         };
-        let now = (self.now)();
+        let now = self.after_our_last(conv, (self.now)());
         let mut msg = self.me.write_with(conv, &self.name.lock().unwrap(), now, text, reply_to, embeds);
         if !files.is_empty() {
             msg = self.me.write_files(msg, files);
@@ -2359,6 +2367,24 @@ pub(crate) mod tests {
         n.add(2, "Bob", "r", SqliteStore::memory().unwrap(), Identity::generate());
         n.add(3, "Ann", "r", SqliteStore::memory().unwrap(), me);
         n
+    }
+
+    /// Sent within one millisecond, they stand as they were sent, at both ends. (Of one time, the
+    /// random ids set the order.)
+    #[test]
+    fn messages_of_one_moment_keep_their_order() {
+        let mut n = people(&[(1, "A"), (2, "B")]);
+        n.link(1, 2);
+        let said: Vec<String> = (0..20).map(|i| i.to_string()).collect();
+        for text in &said {
+            n.engines[&1].send(&room_conv("r"), text, None).unwrap();
+        }
+        n.pump();
+        assert_eq!(n.texts(1, &room_conv("r")), said);
+        assert_eq!(n.texts(2, &room_conv("r")), said);
+        // The clock set back by an hour: the time is as it says.
+        n.clock.fetch_sub(3_600_000, Ordering::SeqCst);
+        assert_eq!(n.engines[&1].send(&room_conv("r"), "back", None).unwrap().ts, n.clock.load(Ordering::SeqCst));
     }
 
     /// What a hidden member gets is not counted until they are seen, neither at once nor caught up
