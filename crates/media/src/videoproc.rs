@@ -1742,6 +1742,7 @@ impl ChildVideo {
             .spawn(move || {
                 let mut last = (0u64, 0u64, 0u64, 0u64);
                 let mut warm_up = WarmUp::default();
+                let mut standing = crate::present::Standing::new(Instant::now());
                 while !stop.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(100));
                     let mut a = std::mem::take(&mut *acc.lock().unwrap());
@@ -1761,6 +1762,10 @@ impl ChildVideo {
                             (c != 0 && host > c as i64).then(|| host as u64 - c)
                         })
                         .collect();
+                    let loops = stats.loops.load(Ordering::Relaxed) + crate::present::ticks();
+                    if let Some(line) = standing.check(loops, crate::present::step, Instant::now()) {
+                        eprintln!("{line}");
+                    }
                     let st = window.state();
                     let (p, s, d, u) = (stats.presented.load(Ordering::Relaxed), stats.skipped.load(Ordering::Relaxed), stats.still_drawing.load(Ordering::Relaxed), stats.pulled.load(Ordering::Relaxed));
                     let m = FromVideo::Report {
@@ -1776,7 +1781,7 @@ impl ChildVideo {
                         max_present_us: stats.max_present_us.swap(0, Ordering::Relaxed),
                         max_lock_us: stats.max_lock_us.swap(0, Ordering::Relaxed),
                         size: a.size,
-                        loops: stats.loops.load(Ordering::Relaxed) + crate::present::ticks(),
+                        loops,
                         clicks: stats.clicks.swap(0, Ordering::Relaxed),
                         moves: stats.moves.swap(0, Ordering::Relaxed),
                         theater_keys: stats.theater_keys.swap(0, Ordering::Relaxed),
