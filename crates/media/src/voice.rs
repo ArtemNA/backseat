@@ -1662,7 +1662,8 @@ mod tests {
         first.join().unwrap().unwrap();
         second.join().unwrap().unwrap();
         eprintln!("readers during a peer's build: {read:?}");
-        assert!(read < Duration::from_millis(100), "the readers waited {read:?} for the build");
+        // One that waits takes about 650 ms.
+        assert!(read < Duration::from_millis(350), "the readers waited {read:?} for the build");
         assert!(v.has(7));
         assert_eq!(v.peer_ids(), vec![7]);
 

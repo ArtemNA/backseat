@@ -484,6 +484,7 @@ impl SqliteStore {
         // each other instead of failing.
         db.busy_timeout(std::time::Duration::from_secs(5)).map_err(e)?;
         let tables = "PRAGMA journal_mode=WAL;
+             BEGIN;
              CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, conv TEXT NOT NULL, ts INTEGER NOT NULL, day INTEGER NOT NULL, json TEXT NOT NULL);
              CREATE INDEX IF NOT EXISTS messages_conv ON messages (conv, day, ts);
              CREATE TABLE IF NOT EXISTS acks (id TEXT NOT NULL, by_key TEXT NOT NULL, PRIMARY KEY (id, by_key));
@@ -503,12 +504,19 @@ impl SqliteStore {
              CREATE INDEX IF NOT EXISTS folded_author ON folded (conv, author);
              CREATE TABLE IF NOT EXISTS told (id TEXT PRIMARY KEY, ts INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS room_secrets (n INTEGER PRIMARY KEY, room TEXT NOT NULL, secret TEXT NOT NULL, how INTEGER NOT NULL, UNIQUE (room, secret));
-             CREATE TABLE IF NOT EXISTS verified (key TEXT PRIMARY KEY, since INTEGER NOT NULL);";
+             CREATE TABLE IF NOT EXISTS verified (key TEXT PRIMARY KEY, since INTEGER NOT NULL);
+             COMMIT;";
         // The first change to WAL does not wait for others (SQLite gives up at once there): of
         // several rooms on a new profile one got "database is locked" and had no chat.
+        // The tables are one write to the disk, not one each: on a slow one the others waited
+        // for all of them and gave up. With them there already nothing is written or locked.
         let since = crate::time::Instant::now();
         loop {
-            match db.execute_batch(tables) {
+            let made = db.execute_batch(tables);
+            if made.is_err() && !db.is_autocommit() {
+                db.execute_batch("ROLLBACK").map_err(e)?;
+            }
+            match made {
                 Err(x) if x.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) && since.elapsed().as_secs() < 5 => std::thread::sleep(std::time::Duration::from_millis(20)),
                 r => break r.map_err(e)?,
             }

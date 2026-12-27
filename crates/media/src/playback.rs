@@ -950,7 +950,8 @@ mod tests {
         }
         let took = t.elapsed();
         eprintln!("three speaker changes returned in {took:?}");
-        assert!(took < Duration::from_millis(100), "the caller waited {took:?} for the switches");
+        // One that waits for a switch takes 300 ms at least.
+        assert!(took < Duration::from_millis(200), "the caller waited {took:?} for the switches");
         let t = Instant::now();
         while SWITCHED.lock().unwrap().len() < 3 && t.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(20));

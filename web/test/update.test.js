@@ -133,7 +133,8 @@ test('a broken download goes on from where it was', async () => {
   let network = false;
   const get = async url => { const path = url.split('?')[0]; if (path === 'b.js' && !network) throw new TypeError('no network'); asked.push(path); return new Response(path[0]); };
   await assert.rejects(keepAll(files, kept, [], get));
-  await settle();
+  // The other one still goes on: until it is kept, however busy the machine.
+  for (const end = Date.now() + 5000; !kept.all.has('a.js') && Date.now() < end;) await settle();
   network = true;
   await keepAll(files, kept, [], get);
   assert.deepEqual(asked, ['a.js', 'b.js']);

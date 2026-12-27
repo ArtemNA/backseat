@@ -130,6 +130,12 @@ fn kind_of(sock: &UdpSocket, rng: &mut Rng) -> Option<Kind> {
         let std::net::IpAddr::V4(ip) = probe.local_addr().ok()?.ip() else { return None };
         return Some(if k == "hard" { Kind::Hard(ip) } else { Kind::Easy(SocketAddr::new(ip.into(), port)) });
     }
+    // The unit tests ask nobody on the internet. While a punch waits for the servers' answer (10 s
+    // and more where a name is slow to resolve) a link that lost a message is not made anew, and
+    // the tests of that failed now and then for nothing of ours.
+    if cfg!(test) {
+        return None;
+    }
     let a = stun(sock, STUN_SERVERS[0], rng)?;
     let b = stun(sock, STUN_SERVERS[1], rng);
     let std::net::IpAddr::V4(ip) = a.ip() else { return None };

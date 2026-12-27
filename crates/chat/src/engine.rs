@@ -3559,9 +3559,13 @@ pub(crate) mod tests {
 
     #[test]
     fn reads_do_not_wait_for_a_store_write() {
-        let fixed = reads_during_a_slow_write();
-        eprintln!("slowest read during a 600 ms write: {} ms", fixed.as_millis());
-        assert!(fixed < Duration::from_millis(150), "{fixed:?}");
+        // One of three: another program can make a read slow, but one that waits is slow each time.
+        let quick = (0..3).any(|_| {
+            let took = reads_during_a_slow_write();
+            eprintln!("slowest read during a 600 ms write: {} ms", took.as_millis());
+            took < Duration::from_millis(150)
+        });
+        assert!(quick, "waited three times");
     }
 
     /// What a member says of themselves while they wait to be let in holds once they are; and our
