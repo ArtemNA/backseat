@@ -1346,6 +1346,13 @@ pub fn in_driver() -> bool {
     matches!(*STEP.lock().unwrap(), LOADER_SWAPCHAIN | SWAPCHAIN_SIZE | SHARED_TEXTURE)
 }
 
+/// Tests only: sleeps for `ms`, once.
+fn slow_once(ms: &mut Option<u64>) {
+    if let Some(ms) = ms.take() {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+}
+
 /// Such a call is over, a sign of life of its own: the rest of the turn does not count as one
 /// stand with it, under the shorter limit.
 fn out_of_driver(step: &'static str) {
@@ -1808,7 +1815,13 @@ unsafe fn run(
     // Tests only: STREAMER_DEBUG_VP_WINDOW_HANG_AFTER=N hangs this thread (window and drawing)
     // for good N s in, in the first video process of a watch, as a call stuck in the driver.
     let hang_at = std::env::var("STREAMER_DEBUG_VP_WINDOW_HANG_AFTER").ok().and_then(|v| v.parse::<u64>().ok()).filter(|_| std::env::var("STREAMER_VIDEO_RUN").map_or(true, |r| r == "0"));
-    let mut slow_after = std::env::var("STREAMER_DEBUG_VP_SLOW_AFTER_SWAPCHAIN_MS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|_| std::env::var("STREAMER_VIDEO_RUN").map_or(true, |r| r == "0"));
+    // Tests only: STREAMER_DEBUG_VP_SLOW_SWAPCHAIN_MS: the first new size of the swapchain takes
+    // that long, in the first video process of a watch, as a driver short of time;
+    // STREAMER_DEBUG_VP_SLOW_AFTER_SWAPCHAIN_MS: the rest of that turn is slow too. (Not its
+    // making: nothing is reported before that.)
+    let first_run = std::env::var("STREAMER_VIDEO_RUN").map_or(true, |r| r == "0");
+    let ms = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).filter(|_| first_run);
+    let (mut slow_resize, mut slow_after) = (ms("STREAMER_DEBUG_VP_SLOW_SWAPCHAIN_MS"), ms("STREAMER_DEBUG_VP_SLOW_AFTER_SWAPCHAIN_MS"));
     let t0 = std::time::Instant::now();
     loop {
         if hang_at.is_some_and(|n| t0.elapsed().as_secs() >= n) {
@@ -1869,11 +1882,6 @@ unsafe fn run(
             at(LOADER_SWAPCHAIN);
             match &swapchain {
                 None => {
-                    // Tests only: STREAMER_DEBUG_VP_SLOW_SWAPCHAIN_MS: it takes that long, in the
-                    // first video process of a watch, as a driver short of time.
-                    if let Some(ms) = std::env::var("STREAMER_DEBUG_VP_SLOW_SWAPCHAIN_MS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|_| std::env::var("STREAMER_VIDEO_RUN").map_or(true, |r| r == "0")) {
-                        std::thread::sleep(std::time::Duration::from_millis(ms));
-                    }
                     let (sc, w) = make_swapchain(&factory, &pdevice, hwnd, want, swap_flags);
                     swapchain = Some(sc);
                     waitable = w;
@@ -1882,15 +1890,15 @@ unsafe fn run(
                 Some(sc) if size != want => {
                     // The same: the loader's context lets go of the buffers first.
                     loader_ui = None;
+                    slow_once(&mut slow_resize);
                     let _ = sc.ResizeBuffers(0, want.0, want.1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(swap_flags as i32));
                     size = want;
                 }
                 _ => {}
             }
             out_of_driver("the loader");
-            // Tests only: STREAMER_DEBUG_VP_SLOW_AFTER_SWAPCHAIN_MS: the rest of that turn is slow too.
-            if let Some(ms) = slow_after.take() {
-                std::thread::sleep(std::time::Duration::from_millis(ms));
+            if slow_resize.is_none() {
+                slow_once(&mut slow_after);
             }
             let free = waitable.is_invalid() || windows::Win32::System::Threading::WaitForSingleObjectEx(waitable, 0, false) == windows::Win32::Foundation::WAIT_OBJECT_0;
             if let (Some(sc), true) = (&swapchain, free) {
@@ -2020,6 +2028,7 @@ unsafe fn run(
             at(SWAPCHAIN_SIZE);
             match &swapchain {
                 Some(sc) => {
+                    slow_once(&mut slow_resize);
                     if let Err(e) = sc.ResizeBuffers(0, target.0, target.1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(swap_flags as i32)) {
                         eprintln!("present: resizing the swapchain to {}x{} failed: {e}", target.0, target.1);
                     }
@@ -2032,6 +2041,9 @@ unsafe fn run(
             }
             size = target;
             out_of_driver("a new swapchain size");
+            if slow_resize.is_none() {
+                slow_once(&mut slow_after);
+            }
         }
         // The first frame: a window of its own takes the video's size (once; the loader's
         // swapchain was the window's size).
