@@ -8,6 +8,12 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **A direct connection between two routers does not give up on a wrong way.** A stray packet from the same address, or a way that worked in one direction only, was taken for the connection, and then nothing more was tried. If nobody is heard within 10 seconds, the search for a way now goes on, for up to 5 minutes in all.
 
+**Backseat finds its media parts at every start.** If Windows did not let it read its own plugin folder at the moment it started, it ran on without a way to connect to anyone until the next start. It now looks again.
+
+**The delay in a voice member's menu does not turn into "?".** On a home network the way to the other person can be too short to measure, and the menu then lost the delay for some seconds.
+
+**The local API comes back after a crash.** Started again right after one, Backseat could find the API's port still taken, and the API stayed off until the next start. It now tries again every 2 seconds.
+
 **Someone's volume holds after their app restarts.** When a friend's app crashed or restarted while you were in voice, the volume you had set for them could come back only some 17 seconds later. It now does as soon as their name is known.
 
 **An invite to a direct connection outlives a short break.** It went away after 15 seconds without the other person, while a broken connection can take up to 30 to be made again. It now waits 45.
