@@ -3,7 +3,7 @@
 //! ceiling; viewers may ask for less and move between layers at keyframes.
 
 use crate::clock;
-use crate::config::{Codec, HostConfig, Quality, Source};
+use crate::config::{Codec, HostConfig, Quality, Source, VideoMode};
 use crate::platform;
 use crate::signal::Outbox;
 use gst::prelude::*;
@@ -68,6 +68,29 @@ pub struct Host {
     preview: Mutex<Option<Preview>>,
     /// The capture failed for good (its window closed).
     lost: Arc<SourceLost>,
+    /// Whose window the source is, as it was chosen (`still`).
+    shown: Mutex<Shown>,
+}
+
+/// A source, and the program of its window. Windows gives a closed window's number to a new one,
+/// and with nobody watching nothing here notices the closing: a picture by the number alone could
+/// be of another program.
+#[derive(Clone, PartialEq)]
+struct Shown {
+    source: Source,
+    owner: Option<platform::WindowOwner>,
+}
+
+impl Shown {
+    fn now(source: &Source) -> Self {
+        let owner = if let Source::Window { hwnd } = source { platform::window_owner(*hwnd) } else { None };
+        Shown { source: source.clone(), owner }
+    }
+
+    /// The window is still there, and the same program's.
+    fn holds(&self) -> bool {
+        !matches!(self.source, Source::Window { .. }) || (self.owner.is_some() && *self == Self::now(&self.source))
+    }
 }
 
 /// The capture failed (its window was closed): the stream cannot go on with it. Told once,
@@ -313,8 +336,13 @@ fn video_source(cfg: &HostConfig) -> String {
     if let Ok(desc) = std::env::var("STREAMER_DEBUG_SOURCE") {
         return desc;
     }
-    let m = cfg.mode;
-    match cfg.source {
+    capture_of(&cfg.source, cfg.mode)
+}
+
+/// `video_source` for one source: what the stream shows, also for a picture of it
+/// (`crate::still`), so that both always show the same.
+pub(crate) fn capture_of(source: &Source, m: VideoMode) -> String {
+    match *source {
         Source::Capture { monitor } => format!(
             "d3d11screencapturesrc capture-api=dxgi show-cursor=true monitor-index={monitor} ! \
              capsfilter caps=\"video/x-raw(memory:D3D11Memory),framerate={}/1\"",
@@ -1139,6 +1167,7 @@ impl Host {
             })),
         );
         let ceiling = Quality::new(cfg.mode, cfg.kbit);
+        let shown = Mutex::new(Shown::now(&cfg.source));
         Ok(Self {
             pipeline,
             _wifi: crate::platform::WifiGuard::hold(),
@@ -1158,6 +1187,7 @@ impl Host {
             lives: Lives::default(),
             preview: Mutex::default(),
             lost,
+            shown,
         })
     }
 
@@ -1217,6 +1247,9 @@ impl Host {
             self.swap_audio_source(&new)?;
         }
         let ceiling = Quality::new(new.mode, new.kbit);
+        if new.source != old.source {
+            *self.shown.lock().unwrap() = Shown::now(&new.source);
+        }
         *self.cfg.lock().unwrap() = new;
         *self.ceiling.lock().unwrap() = ceiling;
         // Layers keep their quality; their picture takes the new source's shape.
@@ -1376,6 +1409,30 @@ impl Host {
         }
         p.rate.set_property("max-rate", fps as i32);
         eprintln!("host: preview {w}x{h} at {fps} a second");
+    }
+
+    /// One picture of what the stream shows, by a process of its own (`crate::still`): nothing of
+    /// the stream is touched or waited for. With it the source it is of, to know when it is out of
+    /// date (`shows`). None of a window that is minimized, closed or no longer the one chosen.
+    pub fn still(&self) -> Result<(Source, crate::still::Still), String> {
+        let shown = self.shown.lock().unwrap().clone();
+        if !shown.holds() {
+            return Err("the window is gone".into());
+        }
+        if matches!(shown.source, Source::Window { hwnd } if platform::window_minimized(hwnd)) {
+            return Err("the window is minimized".into());
+        }
+        let still = crate::still::take(&shown.source)?;
+        // The window closed, or the source changed, while it was taken.
+        if !self.shows(&shown.source) || !shown.holds() {
+            return Err("the source changed meanwhile".into());
+        }
+        Ok((shown.source, still))
+    }
+
+    /// Whether the stream goes on and shows `source` now.
+    pub fn shows(&self, source: &Source) -> bool {
+        !self.stopped.load(Ordering::SeqCst) && self.shown.lock().unwrap().source == *source
     }
 
     /// The latest small picture since the last call: width, height and BGRA rows.

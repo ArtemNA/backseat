@@ -2008,6 +2008,10 @@ impl Shell {
                 .child(line(t("golive.bitrate"), pick(Some("stream"), "kbit")))
                 .child(line(t("golive.codec"), pick(Some("stream"), "codec")))
                 .child(line(t("set.sound"), pick(Some("stream"), "audio")))
+                .child(toggle("set-still", t("set.still"), Some(t("set.still_hint")), crate::still_shared(&settings()), cx, |_, v, _| {
+                    set_setting(crate::STILL, serde_json::Value::Bool(v));
+                    core::stills::set_allowed(v);
+                }))
                 .child({
                     // Programs left out of a stream of the whole system's sound.
                     let ex = audio_exclude();
