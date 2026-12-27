@@ -602,6 +602,7 @@ impl Control {
 
 impl Drop for Control {
     fn drop(&mut self) {
+        crate::chat::drop_data(&self.pipeline);
         let _ = self.pipeline.set_state(gst::State::Null);
     }
 }
