@@ -1314,7 +1314,7 @@ struct Heard {
     started: bool,
 }
 
-fn event_cue(app: &App, e: &Event, h: &mut Heard, play: bool) {
+fn event_cue(app: &App, room: &str, e: &Event, h: &mut Heard, play: bool) {
     use media::sounds::Cue;
     let cue = |app: &App, c: Cue| {
         if play {
@@ -1331,6 +1331,7 @@ fn event_cue(app: &App, e: &Event, h: &mut Heard, play: bool) {
                     cue(app, Cue::LiveEnd);
                 }
             }
+            stills::live(room, &live);
             h.live = live;
             h.started = true;
         }
@@ -1575,13 +1576,13 @@ fn install_direct(app: &Arc<App>, control: Arc<media::direct::Control>, name: &s
         *open = Some(s.clone());
     }
     chats::attach(&s, name);
-    let mine = Arc::downgrade(&s);
+    let (mine, room) = (Arc::downgrade(&s), s.room.clone());
     app.sampler.attach(s);
     let a = app.clone();
     std::thread::spawn(move || {
         let mut heard = Heard::default();
         while let Ok(e) = events.recv() {
-            event_cue(&a, &e, &mut heard, true);
+            event_cue(&a, &room, &e, &mut heard, true);
             match e {
                 Event::WatchEnded { reason, .. } if !own_end(&reason) => a.notify(format!("watch_ended:{reason}")),
                 Event::LiveEnded { .. } => a.notify("live_ended".into()),
@@ -2288,7 +2289,7 @@ fn watch_events(app: &Arc<App>, s: &Arc<Session>, events: std::sync::mpsc::Recei
             // ends it is handled); the open one, or one in voice or live, does.
             let here = is_open_session(&a, &mine) || mine.upgrade().is_some_and(|s| s.busy());
             // What changed is noted either way (no stale sound on coming back), heard only here.
-            event_cue(&a, &e, &mut heard, here);
+            event_cue(&a, &room, &e, &mut heard, here);
             if let (Event::Peers(_), Some(s)) = (&e, mine.upgrade()) {
                 hidden::look(&s);
             }
