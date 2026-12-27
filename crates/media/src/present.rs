@@ -1335,6 +1335,14 @@ pub fn step() -> String {
     }
 }
 const MESSAGES: &str = "a window message";
+const LOADER_SWAPCHAIN: &str = "the loader's swapchain";
+const SWAPCHAIN_SIZE: &str = "the swapchain's size";
+
+/// Whether the thread makes or resizes the swapchain now: on a loaded machine the graphics
+/// driver took up to 2.9 s for its memory, and then went on (2026-12-27).
+pub fn in_driver() -> bool {
+    matches!(*STEP.lock().unwrap(), LOADER_SWAPCHAIN | SWAPCHAIN_SIZE)
+}
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     TICKS.fetch_add(1, Ordering::Relaxed);
@@ -1795,6 +1803,7 @@ unsafe fn run(
     loop {
         if hang_at.is_some_and(|n| t0.elapsed().as_secs() >= n) {
             eprintln!("present: test hang of the window thread");
+            at("a test's hang");
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(3600));
             }
@@ -1847,9 +1856,14 @@ unsafe fn run(
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
             let want = (((rc.right - rc.left).max(16)) as u32, ((rc.bottom - rc.top).max(16)) as u32);
-            at("the loader's swapchain");
+            at(LOADER_SWAPCHAIN);
             match &swapchain {
                 None => {
+                    // Tests only: STREAMER_DEBUG_VP_SLOW_SWAPCHAIN_MS: it takes that long, in the
+                    // first video process of a watch, as a driver short of time.
+                    if let Some(ms) = std::env::var("STREAMER_DEBUG_VP_SLOW_SWAPCHAIN_MS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|_| std::env::var("STREAMER_VIDEO_RUN").map_or(true, |r| r == "0")) {
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                    }
                     let (sc, w) = make_swapchain(&factory, &pdevice, hwnd, want, swap_flags);
                     swapchain = Some(sc);
                     waitable = w;
@@ -1908,10 +1922,12 @@ unsafe fn run(
             if (look != drawn_look) || resized || note != drawn_notice || chat != drawn_chat {
                 if let (Some(sc), Some(prev)) = (&swapchain, &last) {
                     if resized {
+                        at(SWAPCHAIN_SIZE);
                         if let Err(e) = sc.ResizeBuffers(0, client.0, client.1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(swap_flags as i32)) {
                             eprintln!("present: resizing the swapchain to {}x{} failed: {e}", client.0, client.1);
                         }
                         size = client;
+                        at("drawing the last frame again");
                     }
                     let free = waitable.is_invalid() || windows::Win32::System::Threading::WaitForSingleObjectEx(waitable, 0, false) == windows::Win32::Foundation::WAIT_OBJECT_0;
                     if free {
@@ -1985,7 +2001,7 @@ unsafe fn run(
             shared_size = frame;
         }
         if swapchain.is_none() || target != size {
-            at("the swapchain's size");
+            at(SWAPCHAIN_SIZE);
             match &swapchain {
                 Some(sc) => {
                     if let Err(e) = sc.ResizeBuffers(0, target.0, target.1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(swap_flags as i32)) {
