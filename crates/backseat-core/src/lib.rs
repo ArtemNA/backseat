@@ -1996,7 +1996,12 @@ pub fn tray_text() -> (&'static str, &'static str) {
 }
 
 /// Codecs this machine can stream (hardware encoders only), e.g. ["h265", "h264", "av1"].
+/// STREAMER_DEBUG_CODECS_LATE=SECS (tests): known only that long after being asked for, as on a
+/// machine whose encoders take long to try.
 pub fn codecs() -> Vec<String> {
+    if let Some(s) = std::env::var("STREAMER_DEBUG_CODECS_LATE").ok().and_then(|v| v.parse().ok()) {
+        std::thread::sleep(std::time::Duration::from_secs(s));
+    }
     media::platform::encodable_codecs().into_iter().map(|c| c.short().to_string()).collect()
 }
 

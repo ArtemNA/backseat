@@ -2,6 +2,10 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.6.0-beta.7
+
+**A stream started right after Backseat itself uses the best video format.** Pressed before Backseat had found out what the graphics card can encode, "Start streaming" went out in H.265 even where AV1 is possible. It now waits those moments.
+
 ## 0.6.0-beta.6
 
 **Backseat does not close by itself as a connection ends.** Three faults around the end of a connection between two people (a restart of the friend's app, a break, a message still on its way) could, rarely, end the whole program.
