@@ -12,6 +12,8 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **A stream started right after Backseat itself uses the best video format.** Pressed before Backseat had found out what the graphics card can encode, "Start streaming" went out in H.265 even where AV1 is possible. It now waits those moments.
 
+**A change of the stream's window or sound that failed can be made again.** After one that did not work out, the next change could say that all was well while viewers stayed without sound or picture.
+
 **A microphone turned off while joining voice stays off.** Turned off (from a Stream Deck, for example) in the moment a voice chat was being joined, or joined again after a change of the microphone, it was shown as off to everybody and went on sending. With push-to-talk, or with the microphone already off, nothing is sent in the first moments of a voice chat either.
 
 ## 0.6.0-beta.6
