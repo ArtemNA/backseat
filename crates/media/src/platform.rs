@@ -63,7 +63,7 @@ pub fn encoder_works(name: &str, kind: EncoderKind, codec: Codec) -> bool {
     if let Some(&(ok, _)) = WORKS.lock().unwrap().get(name) {
         return ok;
     }
-    let ok = try_encoder(name, kind, codec).unwrap_or(false);
+    let ok = try_within(name, kind, codec).unwrap_or(false);
     if !ok && gst::ElementFactory::find(name).is_some() {
         eprintln!("encoder {name} is installed but does not work here; not offered");
     }
@@ -86,7 +86,7 @@ fn works_again(name: &str, kind: EncoderKind, codec: Codec) -> bool {
     if !to_try_again(tried, std::time::Instant::now()) {
         return false;
     }
-    let ok = try_encoder(name, kind, codec).unwrap_or(false);
+    let ok = try_within(name, kind, codec).unwrap_or(false);
     if ok {
         eprintln!("encoder {name} works again");
     }
@@ -94,11 +94,41 @@ fn works_again(name: &str, kind: EncoderKind, codec: Codec) -> bool {
     ok
 }
 
-/// Tries the encoder now. None: no answer in 5 s (a busy computer, a stuck driver).
+/// The longest a try takes in all: its test picture has 5 s, but starting and ending it wait for
+/// the driver, which was seen to stand still for good (2026-12-27, a loaded machine).
+const TRY_WITHIN: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// `try_encoder` on a thread of its own, which a stuck driver keeps. None: no answer in time.
+fn try_within(name: &str, kind: EncoderKind, codec: Codec) -> Option<bool> {
+    let n = name.to_string();
+    answer_within(TRY_WITHIN, move || try_encoder(&n, kind, codec)).flatten()
+}
+
+/// What `work` answers, on a thread of its own; None: nothing in that time.
+/// STREAMER_DEBUG_CODECS_NO_LIMIT: waited for without an end (the spoiled variant).
+fn answer_within<T: Send + 'static>(limit: std::time::Duration, work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    if std::env::var_os("STREAMER_DEBUG_CODECS_NO_LIMIT").is_some() {
+        return rx.recv().ok();
+    }
+    rx.recv_timeout(limit).ok()
+}
+
+/// Tries the encoder now. None: no answer in 5 s (a busy computer).
+/// STREAMER_DEBUG_ENCODER_STUCK=PART (tests): one with that in its name never answers.
 fn try_encoder(name: &str, kind: EncoderKind, codec: Codec) -> Option<bool> {
     use gst::prelude::*;
     if gst::ElementFactory::find(name).is_none() || debug_gone(name) {
         return Some(false);
+    }
+    if std::env::var("STREAMER_DEBUG_ENCODER_STUCK").is_ok_and(|part| name.contains(&part)) {
+        eprintln!("encoder {name}: test, its try never ends");
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
     }
     let desc = format!(
         "videotestsrc num-buffers=5 ! video/x-raw,width=640,height=360,framerate=30/1 ! d3d11upload ! d3d11convert ! \
@@ -140,12 +170,7 @@ pub fn codec_now(want: Codec) -> Option<Codec> {
     codec_order(want).into_iter().find(|c| {
         encoder_candidates(*c).into_iter().any(|(name, kind)| {
             let was = encoder_works(&name, kind, *c);
-            let (tx, rx) = std::sync::mpsc::channel();
-            let (n, c) = (name.clone(), *c);
-            std::thread::spawn(move || {
-                let _ = tx.send(try_encoder(&n, kind, c));
-            });
-            let now = rx.recv_timeout(std::time::Duration::from_secs(6)).ok().flatten().unwrap_or(was);
+            let now = try_within(&name, kind, *c).unwrap_or(was);
             if now != was {
                 eprintln!("encoder {name} {} now", if now { "works" } else { "does not work" });
                 // Another card or driver: what was known of the others may be wrong too.
@@ -176,6 +201,18 @@ pub fn encodable_codecs() -> Vec<Codec> {
         .into_iter()
         .filter(|c| working_encoder(*c).is_some() || encoder_candidates(*c).into_iter().any(|(name, kind)| works_again(&name, kind, *c)))
         .collect()
+}
+
+/// `encodable_codecs`, but no longer than `limit`: then those known to work so far (none: all of
+/// them, a stream's start tries them itself), and the others go on being tried. A stream's start waits for this.
+pub fn encodable_codecs_within(limit: std::time::Duration) -> Vec<Codec> {
+    answer_within(limit, encodable_codecs).unwrap_or_else(|| {
+        let works = WORKS.lock().unwrap();
+        let all = [Codec::Av1, Codec::H265, Codec::H264];
+        let known: Vec<Codec> = all.into_iter().filter(|c| encoder_candidates(*c).iter().any(|(name, _)| works.get(name).is_some_and(|w| w.0))).collect();
+        eprintln!("encoders: not all answered in {} s; going on with {known:?}", limit.as_secs());
+        if known.is_empty() { all.to_vec() } else { known }
+    })
 }
 
 /// Low-latency CBR settings without B-frames, per encoder family.
@@ -1136,6 +1173,15 @@ mod encoder_tests {
         assert!(!to_try_again(Some((false, at)), at + TRY_AGAIN / 2));
         assert!(!to_try_again(Some((true, at)), later));
         assert!(!to_try_again(None, later));
+    }
+
+    #[test]
+    fn work_that_never_ends_is_not_waited_for() {
+        let (_keep, stuck) = std::sync::mpsc::channel::<()>();
+        let at = std::time::Instant::now();
+        assert_eq!(answer_within(std::time::Duration::from_millis(100), move || stuck.recv().is_ok()), None);
+        assert!(at.elapsed() < std::time::Duration::from_secs(60));
+        assert_eq!(answer_within(std::time::Duration::from_secs(60), || 7), Some(7));
     }
 }
 

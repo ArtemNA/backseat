@@ -2003,7 +2003,8 @@ pub fn codecs() -> Vec<String> {
     if let Some(s) = std::env::var("STREAMER_DEBUG_CODECS_LATE").ok().and_then(|v| v.parse().ok()) {
         std::thread::sleep(std::time::Duration::from_secs(s));
     }
-    media::platform::encodable_codecs().into_iter().map(|c| c.short().to_string()).collect()
+    // A driver stuck in one encoder's try holds no start back for good.
+    media::platform::encodable_codecs_within(std::time::Duration::from_secs(8)).into_iter().map(|c| c.short().to_string()).collect()
 }
 
 /// Joins a room (leaving any other). A build with a fixed server goes there. Blocks: run it
