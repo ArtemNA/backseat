@@ -1774,6 +1774,8 @@ impl ChildVideo {
                             (c != 0 && host > c as i64).then(|| host as u64 - c)
                         })
                         .collect();
+                    // Before the signs of life: out of the driver, its own one is among them.
+                    let in_driver = crate::present::in_driver();
                     let loops = stats.loops.load(Ordering::Relaxed) + crate::present::ticks();
                     if let Some(line) = standing.check(loops, crate::present::step, Instant::now()) {
                         eprintln!("{line}");
@@ -1794,7 +1796,7 @@ impl ChildVideo {
                         max_lock_us: stats.max_lock_us.swap(0, Ordering::Relaxed),
                         size: a.size,
                         loops,
-                        in_driver: crate::present::in_driver(),
+                        in_driver,
                         clicks: stats.clicks.swap(0, Ordering::Relaxed),
                         moves: stats.moves.swap(0, Ordering::Relaxed),
                         theater_keys: stats.theater_keys.swap(0, Ordering::Relaxed),

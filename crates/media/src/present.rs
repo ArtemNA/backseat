@@ -1338,10 +1338,19 @@ const MESSAGES: &str = "a window message";
 const LOADER_SWAPCHAIN: &str = "the loader's swapchain";
 const SWAPCHAIN_SIZE: &str = "the swapchain's size";
 
-/// Whether the thread makes or resizes the swapchain now: on a loaded machine the graphics
-/// driver took up to 2.9 s for its memory, and then went on (2026-12-27).
+const SHARED_TEXTURE: &str = "making the shared texture";
+
+/// Whether the thread has the graphics driver give it memory now (a swapchain, a texture): on a
+/// loaded machine that took up to 2.9 s, and then it went on (2026-12-27).
 pub fn in_driver() -> bool {
-    matches!(*STEP.lock().unwrap(), LOADER_SWAPCHAIN | SWAPCHAIN_SIZE)
+    matches!(*STEP.lock().unwrap(), LOADER_SWAPCHAIN | SWAPCHAIN_SIZE | SHARED_TEXTURE)
+}
+
+/// Such a call is over, a sign of life of its own: the rest of the turn does not count as one
+/// stand with it, under the shorter limit.
+fn out_of_driver(step: &'static str) {
+    TICKS.fetch_add(1, Ordering::Relaxed);
+    at(step);
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -1799,6 +1808,7 @@ unsafe fn run(
     // Tests only: STREAMER_DEBUG_VP_WINDOW_HANG_AFTER=N hangs this thread (window and drawing)
     // for good N s in, in the first video process of a watch, as a call stuck in the driver.
     let hang_at = std::env::var("STREAMER_DEBUG_VP_WINDOW_HANG_AFTER").ok().and_then(|v| v.parse::<u64>().ok()).filter(|_| std::env::var("STREAMER_VIDEO_RUN").map_or(true, |r| r == "0"));
+    let mut slow_after = std::env::var("STREAMER_DEBUG_VP_SLOW_AFTER_SWAPCHAIN_MS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|_| std::env::var("STREAMER_VIDEO_RUN").map_or(true, |r| r == "0"));
     let t0 = std::time::Instant::now();
     loop {
         if hang_at.is_some_and(|n| t0.elapsed().as_secs() >= n) {
@@ -1877,6 +1887,11 @@ unsafe fn run(
                 }
                 _ => {}
             }
+            out_of_driver("the loader");
+            // Tests only: STREAMER_DEBUG_VP_SLOW_AFTER_SWAPCHAIN_MS: the rest of that turn is slow too.
+            if let Some(ms) = slow_after.take() {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
             let free = waitable.is_invalid() || windows::Win32::System::Threading::WaitForSingleObjectEx(waitable, 0, false) == windows::Win32::Foundation::WAIT_OBJECT_0;
             if let (Some(sc), true) = (&swapchain, free) {
                 let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
@@ -1927,7 +1942,7 @@ unsafe fn run(
                             eprintln!("present: resizing the swapchain to {}x{} failed: {e}", client.0, client.1);
                         }
                         size = client;
-                        at("drawing the last frame again");
+                        out_of_driver("drawing the last frame again");
                     }
                     let free = waitable.is_invalid() || windows::Win32::System::Threading::WaitForSingleObjectEx(waitable, 0, false) == windows::Win32::Foundation::WAIT_OBJECT_0;
                     if free {
@@ -1995,9 +2010,10 @@ unsafe fn run(
         if shared.is_none() || shared_size != frame {
             at("the decoder's lock for a new texture");
             gst_d3d11_device_lock(gst_device);
-            at("making the shared texture");
+            at(SHARED_TEXTURE);
             shared = Some(Shared::new(&device, &pdevice, frame));
             gst_d3d11_device_unlock(gst_device);
+            out_of_driver("a new texture");
             shared_size = frame;
         }
         if swapchain.is_none() || target != size {
@@ -2015,6 +2031,7 @@ unsafe fn run(
                 }
             }
             size = target;
+            out_of_driver("a new swapchain size");
         }
         // The first frame: a window of its own takes the video's size (once; the loader's
         // swapchain was the window's size).
