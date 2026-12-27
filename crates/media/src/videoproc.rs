@@ -300,6 +300,9 @@ struct Health {
     /// The presentation loop's turns, and when they last moved.
     loops: u64,
     loops_moved: Instant,
+    /// Reports since they last moved: none, and the whole process stands still (or gets no time
+    /// on an overloaded machine); some, and only its window's thread does.
+    reports: u32,
     /// Frames sent to it and decoded by it, last seen.
     sent: Option<Instant>,
     decoded: Instant,
@@ -329,7 +332,7 @@ struct Health {
 impl Health {
     fn new() -> Self {
         let now = Instant::now();
-        Health { started: now, reported: false, loops: 0, loops_moved: now, sent: None, decoded: now, key_asked: now, key_wait: None, key_sent: None, key_since_picture: None, streak: None, excused_since: None, pictured: false, pid: 0 }
+        Health { started: now, reported: false, loops: 0, loops_moved: now, reports: 0, sent: None, decoded: now, key_asked: now, key_wait: None, key_sent: None, key_since_picture: None, streak: None, excused_since: None, pictured: false, pid: 0 }
     }
 }
 
@@ -771,7 +774,9 @@ impl Remote {
                     }
                     h.reported = true;
                     // The loop counter stands still: the presentation thread hangs.
+                    h.reports += 1;
                     if loops != h.loops {
+                        h.reports = 0;
                         h.loops = loops;
                         h.loops_moved = Instant::now();
                         h.excused_since = None;
@@ -1009,7 +1014,7 @@ impl Remote {
                         let why = if !h.reported {
                             (h.started.elapsed() > START_GRACE).then(|| format!("no report {:.1} s after the start", h.started.elapsed().as_secs_f64()))
                         } else if stood_still {
-                            Some(format!("its window stood still for {:.1} s", h.loops_moved.elapsed().as_secs_f64()))
+                            Some(format!("its window stood still for {:.1} s ({} reports meanwhile)", h.loops_moved.elapsed().as_secs_f64(), h.reports))
                         } else if decode_watch && (h.pictured || h.started.elapsed() > START_GRACE || std::env::var_os("STREAMER_DEBUG_VP_WATCH_BEFORE_PICTURE").is_some()) && h.sent.is_some_and(|s| s.elapsed() < Duration::from_secs(1)) && h.decoded.elapsed() > DECODE_HANG && (h.streak.is_some_and(|s| s.elapsed() > DECODE_HANG) || std::env::var_os("STREAMER_DEBUG_VP_NO_STREAK").is_some()) && (h.key_since_picture.is_some_and(|k| k.elapsed() > Duration::from_secs(3)) || (std::env::var_os("STREAMER_DEBUG_VP_WATCH_WITHOUT_KEY").is_some() && h.started.elapsed() > DECODE_HANG)) {
                             Some(format!("frames went in, none decoded for {:.1} s", h.decoded.elapsed().as_secs_f64()))
                         } else {
@@ -1044,6 +1049,16 @@ impl Remote {
                         why = None;
                     }
                     if let Some(why) = why {
+                        // Tests only: STREAMER_DEBUG_VP_HANG_DUMP=DIR: what it and the app were
+                        // doing, in a dump of each, before it is ended.
+                        #[cfg(windows)]
+                        if let Some(dir) = std::env::var_os("STREAMER_DEBUG_VP_HANG_DUMP") {
+                            let app = std::process::id();
+                            for (who, of) in [("video", pid), ("app", app)] {
+                                let r = crate::crash::dump_running(of, &std::path::Path::new(&dir).join(format!("hang-{pid}-{who}.dmp")));
+                                eprintln!("video process: {why}; dump of the {who}: {r:?}");
+                            }
+                        }
                         // Only if it is still about that process (a new one may have its own by now).
                         {
                             let mut h = me.health.lock().unwrap();
