@@ -12,6 +12,7 @@ const USAGE: &str = "usage: viewer --server ws://HOST:PORT/ws [--room NAME] [--n
 [--seconds 0] [--report-secs 5]";
 
 fn main() {
+    media::crash::write_if_asked();
     #[cfg(windows)]
     media::videoproc::run_if_asked();
     let (mut server, mut room, mut name, mut watch) = (None::<String>, "default".to_string(), "viewer".to_string(), None::<String>);
