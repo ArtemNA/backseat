@@ -4,7 +4,7 @@
 //! d3d11videosink capped at 30 fps on the test machine.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -1281,8 +1281,64 @@ pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }
 
+/// What the video windows' thread is at, and the window message it handled last: which call a
+/// thread that stands still is in (`Standing`).
+static STEP: Mutex<&str> = Mutex::new("its start");
+static LAST_MSG: AtomicU32 = AtomicU32::new(0);
+
+fn at(step: &'static str) {
+    *STEP.lock().unwrap() = step;
+}
+
+/// Says when the video windows' thread stands still for a while, at what, and for how long in
+/// all: a log then tells a slow call from a hung one (2026-12-27: ended by the watchdog on a
+/// loaded machine in its first seconds, twice, and nothing said why).
+pub struct Standing {
+    start: std::time::Instant,
+    turns: u64,
+    moved: std::time::Instant,
+    said: Option<String>,
+}
+
+/// More than the 500 ms between two signs of life while a window is dragged.
+const STANDS_STILL: std::time::Duration = std::time::Duration::from_millis(800);
+
+impl Standing {
+    pub fn new(now: std::time::Instant) -> Self {
+        Standing { start: now, turns: 0, moved: now, said: None }
+    }
+
+    /// `turns`: the thread's signs of life so far. What to log, if anything.
+    pub fn check(&mut self, turns: u64, step: impl FnOnce() -> String, now: std::time::Instant) -> Option<String> {
+        if turns != self.turns {
+            let stood = now - self.moved;
+            self.turns = turns;
+            self.moved = now;
+            return self.said.take().map(|at| format!("present: the window goes on after {:.1} s at {at}", stood.as_secs_f64()));
+        }
+        if self.said.is_none() && now - self.moved >= STANDS_STILL {
+            let at = step();
+            let line = format!("present: the window stands still at {at}, {:.1} s after the start", (self.moved - self.start).as_secs_f64());
+            self.said = Some(at);
+            return Some(line);
+        }
+        None
+    }
+}
+
+/// The step the thread is at, for `Standing`.
+pub fn step() -> String {
+    let step = *STEP.lock().unwrap();
+    match step {
+        MESSAGES => format!("{step} (0x{:04x})", LAST_MSG.load(Ordering::Relaxed)),
+        _ => step.to_string(),
+    }
+}
+const MESSAGES: &str = "a window message";
+
 extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     TICKS.fetch_add(1, Ordering::Relaxed);
+    LAST_MSG.store(msg, Ordering::Relaxed);
     unsafe {
         match msg {
             WM_TIMER if w.0 == TICK_TIMER => LRESULT(0),
@@ -1744,6 +1800,7 @@ unsafe fn run(
             }
         }
         stats.loops.fetch_add(1, Ordering::Relaxed);
+        at(MESSAGES);
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             if msg.message == WM_QUIT {
                 return;
@@ -1756,6 +1813,7 @@ unsafe fn run(
             fit = Some(f);
             applied = (0, 0);
         }
+        at("the frames' size");
         if let Some(f) = &fit {
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
@@ -1789,6 +1847,7 @@ unsafe fn run(
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
             let want = (((rc.right - rc.left).max(16)) as u32, ((rc.bottom - rc.top).max(16)) as u32);
+            at("the loader's swapchain");
             match &swapchain {
                 None => {
                     let (sc, w) = make_swapchain(&factory, &pdevice, hwnd, want, swap_flags);
@@ -1811,19 +1870,23 @@ unsafe fn run(
                     loader_ui = None;
                 }
                 if loader_ui.is_none() {
+                    at("making the loader");
                     loader_ui = crate::loader::Loader::new(&pdevice, scale).map_err(|e| eprintln!("loader: {e}")).ok();
                 }
+                at("drawing the loader");
                 if let Some(l) = loader_ui.as_mut() {
                     let status = WINDOWS.lock().unwrap().get(&(hwnd.0 as isize)).map(|s| s.status.clone()).unwrap_or_default();
                     let step = (loader_started.elapsed().as_millis() / 90 % 8) as u32;
                     let back: ID3D11Texture2D = sc.GetBuffer(0).unwrap();
                     if l.draw(&back, size, step, &status).is_ok() {
                         drop(back);
+                        at("showing the loader");
                         let _ = sc.Present(0, present_flags);
                     }
                 }
             }
         }
+        at("waiting for a frame");
         let Some(appsink) = &sink else {
             std::thread::sleep(std::time::Duration::from_millis(5));
             continue;
@@ -1833,6 +1896,7 @@ unsafe fn run(
         let active = controls_of(hwnd).is_some() || drawn_look.is_some();
         let wait = if active { 4 } else { 20 };
         let Some(sample) = appsink.try_pull_sample(gst::ClockTime::from_mseconds(wait)) else {
+            at("drawing the last frame again");
             // No new frame, but the controls changed (a click, the volume, hiding): the last
             // frame again with them. Drawn only with frames, they lagged a frame or more (30
             // fps: p90 33 ms, max 59) and stood still while the stream did.
@@ -1913,12 +1977,15 @@ unsafe fn run(
         let client = client_size(hwnd);
         let target = if first_frame && fit.is_some() && client.0 > 0 && client.1 > 0 { client } else { frame };
         if shared.is_none() || shared_size != frame {
+            at("the decoder's lock for a new texture");
             gst_d3d11_device_lock(gst_device);
+            at("making the shared texture");
             shared = Some(Shared::new(&device, &pdevice, frame));
             gst_d3d11_device_unlock(gst_device);
             shared_size = frame;
         }
         if swapchain.is_none() || target != size {
+            at("the swapchain's size");
             match &swapchain {
                 Some(sc) => {
                     if let Err(e) = sc.ResizeBuffers(0, target.0, target.1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(swap_flags as i32)) {
@@ -1959,6 +2026,7 @@ unsafe fn run(
             continue;
         }
         let mut info = std::mem::MaybeUninit::<gst::ffi::GstMapInfo>::zeroed();
+        at("the frame's map");
         // The D3D11 map waits for the decoder's pending GPU work on this texture.
         if gst::ffi::gst_memory_map(mem, info.as_mut_ptr(), gst::ffi::GST_MAP_READ | GST_MAP_D3D11) == 0 {
             continue;
@@ -1970,7 +2038,9 @@ unsafe fn run(
         // On the decoder's device only the copy into the shared texture happens, under
         // GStreamer's lock (stage 1: holding it during Present grew latency without bound).
         let locked = std::time::Instant::now();
+        at("the decoder's lock for a frame");
         gst_d3d11_device_lock(gst_device);
+        at("copying a frame");
         let _ = sh.km_dec.AcquireSync(0, 100);
         context.CopySubresourceRegion(&sh.dec, 0, 0, 0, 0, src, sub, Some(&src_box));
         let _ = sh.km_dec.ReleaseSync(1);
@@ -1982,6 +2052,7 @@ unsafe fn run(
         gst::ffi::gst_memory_unmap(mem, info.as_mut_ptr());
 
         // Everything below runs on the presentation device and cannot stall the decoder.
+        at("drawing a frame");
         let back: ID3D11Texture2D = sc.GetBuffer(0).unwrap();
         let _ = sh.km_present.AcquireSync(1, 100);
         let zoom = zoom_of(hwnd);
@@ -2076,6 +2147,7 @@ unsafe fn run(
         drop(back);
 
         let presenting = std::time::Instant::now();
+        at("showing a frame");
         let hr = sc.Present(0, present_flags);
         if hr != DXGI_ERROR_WAS_STILL_DRAWING {
             drawn_notice = frame_notice;
@@ -2108,5 +2180,26 @@ unsafe fn run(
                 st.video = true;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod standing_tests {
+    use super::Standing;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_window_that_stands_still_is_said_once_and_when_it_goes_on() {
+        let t = Instant::now();
+        let ms = |n: u64| t + Duration::from_millis(n);
+        let mut s = Standing::new(t);
+        let at = || "a step".to_string();
+        assert_eq!(s.check(1, at, ms(100)), None);
+        assert_eq!(s.check(2, at, ms(200)), None);
+        assert_eq!(s.check(2, at, ms(900)), None, "a dragged window has a sign of life every 500 ms");
+        assert_eq!(s.check(2, at, ms(1000)).as_deref(), Some("present: the window stands still at a step, 0.2 s after the start"));
+        assert_eq!(s.check(2, at, ms(1500)), None, "said once");
+        assert_eq!(s.check(3, || "another".into(), ms(1700)).as_deref(), Some("present: the window goes on after 1.5 s at a step"));
+        assert_eq!(s.check(4, at, ms(1800)), None);
     }
 }
