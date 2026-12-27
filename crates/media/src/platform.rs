@@ -228,27 +228,40 @@ fn debug_gone(name: &str) -> bool {
     GONE.as_ref().is_some_and(|(names, when, start)| when.contains(&start.elapsed()) && names.iter().any(|n| name.contains(n.as_str())))
 }
 
+/// How long a stream's start tries one codec, all its encoders together: the list of codecs was
+/// waited for just before (`encodable_codecs_within`), and somebody has pressed the button.
+const START_WITHIN: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// The codec to start a stream in: `want` if an encoder for it works now, else another that
 /// does; None: none works. Tried anew: what worked as the app started may be gone (the graphics
 /// card or its driver changed). Blocks (each try
 /// takes a moment); one with no answer counts as it did before.
 pub fn codec_now(want: Codec) -> Option<Codec> {
     codec_order(want).into_iter().find(|c| {
-        encoder_candidates(*c).into_iter().any(|(name, kind)| {
-            encoder_works(&name, kind, *c);
-            let was = known(&name);
-            let now = try_within(&name, kind, *c).or(was);
-            if let (Some(was), Some(now)) = (was, now) {
-                if now != was {
-                    eprintln!("encoder {name} {} now", if now { "works" } else { "does not work" });
-                    // Another card or driver: what was known of the others may be wrong too.
-                    let mut works = WORKS.lock().unwrap();
-                    works.clear();
-                    works.insert(name, (Some(now), std::time::Instant::now()));
-                }
-            }
-            now == Some(true)
+        one_works_now(encoder_candidates(*c), START_WITHIN, |(name, kind), left| {
+            let (n, kind, c) = (name.clone(), *kind, *c);
+            shared_try(name, left, move || try_encoder(&n, kind, c))
         })
+    })
+}
+
+/// Whether one of these encoders works now, all tried within `limit`: `try_one` gets what is
+/// left of it.
+fn one_works_now(encoders: Vec<(String, EncoderKind)>, limit: std::time::Duration, try_one: impl Fn(&(String, EncoderKind), std::time::Duration) -> Option<bool>) -> bool {
+    let until = std::time::Instant::now() + limit;
+    encoders.into_iter().any(|e| {
+        let was = known(&e.0);
+        let now = try_one(&e, until.saturating_duration_since(std::time::Instant::now())).or(was);
+        if let (Some(was), Some(now)) = (was, now) {
+            if now != was {
+                eprintln!("encoder {} {} now", e.0, if now { "works" } else { "does not work" });
+                // Another card or driver: what was known of the others may be wrong too.
+                let mut works = WORKS.lock().unwrap();
+                works.clear();
+                works.insert(e.0, (Some(now), std::time::Instant::now()));
+            }
+        }
+        now == Some(true)
     })
 }
 
@@ -1293,6 +1306,19 @@ mod encoder_tests {
         go.send(()).unwrap();
         assert_eq!(next.join().unwrap(), Some(true));
         assert_eq!(known(name), Some(true));
+    }
+
+    #[test]
+    fn stuck_encoders_of_a_codec_cost_a_stream_s_start_one_wait() {
+        let limit = std::time::Duration::from_millis(50);
+        let waited = std::cell::Cell::new(std::time::Duration::ZERO);
+        let encoders = ["test-stuck-1-enc", "test-stuck-2-enc"].map(|n| (n.to_string(), EncoderKind::Nvenc)).to_vec();
+        assert!(!one_works_now(encoders, limit, |_, left| {
+            waited.set(waited.get() + left);
+            std::thread::sleep(left);
+            None
+        }));
+        assert!(waited.get() <= limit, "{:?}", waited.get());
     }
 
     #[test]
