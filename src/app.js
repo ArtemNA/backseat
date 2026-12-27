@@ -840,18 +840,35 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   /** A chat's messages and the field to write in: [log, composer]. */
   const chat = (conv, to) => {
     let limit = PAGE, reply = null;
+    // Whose folded messages are shown, by key.
+    const unfolded = new Set();
+    const unfold = (key, ids) => {
+      if (!unfolded.delete(key)) {
+        unfolded.add(key);
+        app.lookedAt(ids);
+      }
+      update();
+    };
+    /** The line for the folded messages of one author in a row. */
+    const foldedLine = some => h('div', { class: 'folded' }, icon('shield', 16), h('span', { class: 'whose', title: text.foldedHint }, text.folded(app.name(some[0].author), some.length)),
+      h('div', {}, h('button', { type: 'button', class: 'plain', onclick: () => unfold(some[0].author, some.map(m => m.id)) }, unfolded.has(some[0].author) ? text.fold : text.unfold),
+      h('button', { type: 'button', class: 'plain', onclick: () => app.trustAuthor(some[0]) }, text.trust)));
     const answer = m => { reply = m; answering.update(); field.focus(); };
     const log = h('div', { class: 'log', role: 'log', tabindex: 0 }, part('div', { class: 'messages' }, () => {
-      const all = app.history(conv, { limit });
-      return { all, people: [...new Set(all.map(m => m.author))].map(k => app.name(k)), sent: sentStates(all, app), cancel: all.filter(m => m.author === app.me && app.canCancel(m.id)).map(m => m.id) };
+      const all = app.historyAll(conv, { limit });
+      return { all, unfolded: [...unfolded], people: [...new Set(all.map(m => m.author))].map(k => app.name(k)), sent: sentStates(all, app), cancel: all.filter(m => m.author === app.me && app.canCancel(m.id)).map(m => m.id) };
     }, ({ all, sent, cancel }) => {
       let today = null;
       if (!all.length) return h('p', { class: 'quiet' }, text.empty);
       return all.flatMap((m, i) => {
         const date = day.format(m.ts), next = date !== today;
         today = date;
-        const how = { said: all.find(x => x.id === m.reply_to), sent: sent[m.id], cancel: cancel.includes(m.id), head: startsGroup(all[i - 1], m, !next) };
-        return [next && h('h2', { class: 'day' }, date), (pc?.message ?? message)(m, conv, answer, how)];
+        const seen = x => x && (!x.folded || unfolded.has(x.author)), same = x => x?.folded && x.author === m.author && day.format(x.ts) === date;
+        const from = m.folded && !same(all[i - 1]) && all.slice(i), end = from && from.findIndex(x => !same(x));
+        const line = from && foldedLine(end < 0 ? from : from.slice(0, end));
+        if (!seen(m)) return [next && h('h2', { class: 'day' }, date), line];
+        const how = { said: [all.find(x => x.id === m.reply_to)].find(seen), sent: sent[m.id], cancel: cancel.includes(m.id), head: startsGroup(all[i - 1], m, !next) };
+        return [next && h('h2', { class: 'day' }, date), line, (pc?.message ?? message)(m, conv, answer, how)];
       });
     }));
     log.update = () => {
@@ -861,7 +878,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     };
     // The newest is at the bottom (app.css): the way up is negative.
     log.addEventListener('scroll', () => {
-      if (-log.scrollTop + log.clientHeight < log.scrollHeight - 200 || app.history(conv, { limit: limit + 1 }).length <= limit) return;
+      if (-log.scrollTop + log.clientHeight < log.scrollHeight - 200 || app.historyAll(conv, { limit: limit + 1 }).length <= limit) return;
       limit += PAGE;
       update();
     });
@@ -1144,11 +1161,12 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     const hole = h('div', { class: 'hole' });
     placed.observe(hole);
     const timed = m => m.time && h('span', { class: 'time' }, m.time);
-    const strip = part('div', { class: 'strip' }, () => ({ live: app.members(place).filter(m => m.streaming && m.id !== watched()?.streamer).map(m => ({ ...m, time: lasting(place.times.live(m.id)) })), voice: [...place.voice.members.keys()].map(id => ({ name: place.room.peers.get(id)?.name ?? '', key: place.known.get(id)?.key })), here: app.speaking === place, elsewhere: app.speaking !== null, state: place.state, why: place.why, warnings: warnings(place).length, missed: app.members(place).filter(m => m.missed).map(m => m.name) }), ({ live, voice, here, elsewhere, state, why, warnings: n, missed }) => [
+    const strip = part('div', { class: 'strip' }, () => ({ live: app.members(place).filter(m => m.streaming && m.id !== watched()?.streamer).map(m => ({ ...m, time: lasting(place.times.live(m.id)) })), voice: [...place.voice.members.keys()].map(id => ({ name: place.room.peers.get(id)?.name ?? '', key: place.known.get(id)?.key })), here: app.speaking === place, elsewhere: app.speaking !== null, state: place.state, why: place.why, warnings: warnings(place).length, missed: app.members(place).filter(m => m.missed).map(m => m.name), waits: app.members(place).filter(m => m.waits).map(m => m.name) }), ({ live, voice, here, elsewhere, state, why, warnings: n, missed, waits }) => [
       state !== 'in' && h('p', { class: 'quiet' }, { joining: text.joining, lost: text.lost, refused: text.refused }[state], state === 'refused' && why ? `: ${why}` : ''),
       n > 0 && h('button', { type: 'button', class: 'warn', onclick: () => go({ screen: 'people', place }) }, icon('people'), warnings(place)[0].trusted === false ? whyNot(warnings(place)[0]) : warnings(place)[0].between ? text.between : text.tooOld),
       missed.length > 0 && h('p', { class: 'quiet' }, icon('server', 20), h('span', {}, h('strong', {}, text.noWay(missed.join(', '))), ` ${text.noWayHint}`)),
-      ...live.map(m => !m.trusted ? h('div', { class: 'stream' }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name), linking(m) ? h('span', { class: 'sub' }, text.linking) : timed(m)), linking(m) && h('span', { class: 'spin' }))
+      waits.length > 0 && h('p', { class: 'quiet' }, icon('unseen', 20), h('span', {}, text.hidden.waits(waits.join(', ')))),
+      ...live.map(m => !m.trusted && !m.waits ? h('div', { class: 'stream' }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name), linking(m) ? h('span', { class: 'sub' }, text.linking) : timed(m)), linking(m) && h('span', { class: 'spin' }))
         : !m.streams ? h('div', { class: 'stream' }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name), timed(m)), h('button', { type: 'button', class: 'plain', 'aria-label': text.noStream, onclick: () => toast(text.noStream) }, icon('server', 20))) : h('button', { type: 'button', class: 'stream', onclick: () => watch(place, m.id) }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name), timed(m)), h('span', { class: 'main' }, text.watch))),
       // Not in voice at all: the bar below asks to join.
       !here && elsewhere && h('div', { class: 'voices' }, voice.slice(0, 4).map(v => face(v.name, v.key, 28)), h('span', { class: 'space' }, voice.length ? text.inVoice(voice.length) : text.noVoice), h('button', { type: 'button', class: 'plain', disabled: state !== 'in', onclick: () => joinVoice(place) }, icon('head', 20), text.joinVoice)),
@@ -1165,15 +1183,18 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
 
   const privateScreen = () => {
     const { conv } = at, key = app.other(conv) ?? app.me;
-    const head = part('div', {}, () => ({ name: app.name(key), here: app.where(key) !== null, live: app.where(key) && app.members(app.where(key)).some(m => m.key === key && m.streaming), more: elsewhere() }), ({ name, here, live }) => top(name, live ? text.live(name) : here ? text.online : text.offline));
+    const head = part('div', {}, () => ({ name: app.name(key), here: app.where(key) !== null, waits: app.waitsFor(key), live: app.where(key) && app.members(app.where(key)).some(m => m.key === key && m.streaming), more: elsewhere() }), ({ name, here, waits, live }) => top(name, waits ? text.hidden.waitsOne : live ? text.live(name) : here ? text.online : text.offline));
     const [log, composer] = chat(conv, app.name(key));
     const node = h('section', { class: 'room' }, head, h('div', { class: 'chat' }, log, composer));
     node.update = () => { head.update(); log.update(); };
     return node;
   };
 
+  /** How it is with hiding in `place` now, not only what was chosen. */
+  const hiddenHint = place => place.state === 'in' && !place.room.canHide ? text.hidden.oldServer : place.state === 'in' && app.hides(place.saved.room) && !place.room.hidden ? text.hidden.shown : text.hidden.hint;
+
   /** Whether the connection with this one is still being made (and nothing else keeps their stream away). */
-  const linking = m => m.trusted === null && !m.between && !m.old && !m.missed;
+  const linking = m => m.trusted === null && !m.waits && !m.between && !m.old && !m.missed;
 
   /** Beside someone reached over the relay. */
   const overServer = () => h('span', { class: 'relayed', title: text.relayed }, icon('server', 14), text.overServer);
@@ -1335,9 +1356,10 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     // Who wrote here, by the keys in the history. One under the name of a member with no link yet is
     // most likely that member, and is not listed twice.
     const wrote = [...new Set(app.history(place.conv, { limit: 500 }).map(m => m.author))].filter(key => key !== app.me);
-    const people = part('div', { class: 'scroll' }, () => (({ ours, others }) => ({ ours, members: persons(others) }))(byOwner(app.members(place), app.myName)), ({ ours, members }) => [
-      h('div', { class: 'member' }, h('div', { class: 'line' }, face(app.myName, app.me, 44), h('div', { class: 'titles' }, h('strong', {}, app.myName), h('div', { class: 'sub' }, text.thisIsYou, ours.some(m => m.streaming) ? ` · ${text.liveElsewhere}` : ours.some(m => m.speaking) && ` · ${text.voiceElsewhere}`)))),
-      ...members.map(m => h('div', { class: 'member' }, h('div', { class: 'line' }, h('span', { class: `who${m.away !== null ? ' away' : ''}` }, face(m.name, m.key, 44)), h('div', { class: 'titles' }, h('strong', {}, m.name), h('div', { class: 'sub' }, m.streaming ? text.live(m.name) : m.speaking ? text.speaking : m.away !== null ? text.away(m.away) : m.trusted !== null || m.old ? text.online : text.connecting, (m.streaming || m.speaking) && m.trusted === null && !m.old && !m.between && !m.missed && ` · ${text.connecting}`, m.relayed && overServer())),
+    const people = part('div', { class: 'scroll' }, () => (({ ours, others }) => ({ ours, members: persons(others), hides: app.hides(place.saved.room), hidden: place.room.hidden, hint: hiddenHint(place) }))(byOwner(app.members(place), app.myName)), ({ ours, members, hides, hidden, hint }) => [
+      h('div', { class: 'member' }, h('div', { class: 'line' }, face(app.myName, app.me, 44), h('div', { class: 'titles' }, h('strong', {}, app.myName), h('div', { class: 'sub' }, text.thisIsYou, ours.some(m => m.streaming) ? ` · ${text.liveElsewhere}` : ours.some(m => m.speaking) && ` · ${text.voiceElsewhere}`, hidden && ` · ${text.hidden.mark}`)))),
+      h('button', { type: 'button', class: 'set', 'aria-pressed': String(hides), onclick: () => app.setHides(place, !hides) }, icon('unseen', 20), h('span', { class: 'space' }, h('strong', {}, text.hidden.here), h('div', { class: 'sub' }, hint)), hides && h('span', { class: 'dot' })),
+      ...members.map(m => h('div', { class: 'member' }, h('div', { class: 'line' }, h('span', { class: `who${m.away !== null ? ' away' : ''}` }, face(m.name, m.key, 44)), h('div', { class: 'titles' }, h('strong', {}, m.name), h('div', { class: 'sub' }, m.streaming ? text.live(m.name) : m.speaking ? text.speaking : m.away !== null ? text.away(m.away) : m.trusted !== null || m.old || m.waits ? text.online : text.connecting, (m.streaming || m.speaking) && m.trusted === null && !m.old && !m.between && !m.missed && ` · ${text.connecting}`, m.relayed && overServer())),
         m.key && m.trusted && m.key !== app.me && iconButton(m.compared ? 'shielded' : 'shield', text.security, () => openSecurity(m)),
         m.key && m.trusted && m.key !== app.me && iconButton('chat', text.write(m.name), () => goPrivate(app.privateWith(m.key)))), warned(m, place))),
       members.some(m => m.relayed) && h('p', { class: 'quiet' }, text.relayed),
@@ -1555,7 +1577,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     pc = desktop(root, app, {
       text, settings, clock, day, placed, nameMax: NAME_MAX, titleMax: TITLE_MAX, about, at: () => at, holding: () => holding, flowing: () => flowing, update: () => update(),
       goRoom, goPrivate, goHome: () => go({ screen: 'home' }), goAdd: () => go({ screen: 'add' }), back, enter: enterRoom, make: (server, title, name) => enterRoom({ server, room: newCode(), secret: newSecret(), title }, name),
-      invitedTo, invite, copy, toast, warnings, warned, whyNot, openSecurity, linking, overServer, remove: place => ask(text.removeSure(place.label), () => removeRoom(place)),
+      invitedTo, invite, copy, toast, warnings, warned, whyNot, openSecurity, linking, hiddenHint, overServer, remove: place => ask(text.removeSure(place.label), () => removeRoom(place)),
       chat, attachments, undo, lastLine, saidIn, lasting, watch, joinVoice, leave, openVoice, talkButton,
       openQuality, setFull, streamHeard: () => streamSound && settings.streamLoud > 0,
       muteStream: () => { if (!settings.streamLoud) { settings.streamLoud = 100; streamSound = true; setSettings({}); } else streamSound = !streamSound; playStream(); update(); },

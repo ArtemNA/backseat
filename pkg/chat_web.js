@@ -181,6 +181,30 @@ export class Chat {
         wasm.chat_frame(this.__wbg_ptr, val2, ptr0, len0);
     }
     /**
+     * As `history`, with those passed on by someone else whose author nothing speaks for here:
+     * each has `folded` (JSON).
+     * @param {string} conv
+     * @param {number | null | undefined} before
+     * @param {number} limit
+     * @returns {string}
+     */
+    historyAll(conv, before, limit) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const val2 = +(isLikeNone(before) ? 0 : before);
+            const val3 = +limit;
+            const ptr0 = passStringToWasm0(conv, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.chat_historyAll(this.__wbg_ptr, ptr0, len0, !isLikeNone(before), val2, val3);
+            deferred4_0 = ret[0];
+            deferred4_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
      * A chat's last `limit` messages before `before` (ms; none: up to now), oldest first (JSON).
      * @param {string} conv
      * @param {number | null | undefined} before
@@ -215,6 +239,15 @@ export class Chat {
             wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
         }
         return v1;
+    }
+    /**
+     * These folded messages were looked at: not new once their author is known.
+     * @param {string[]} ids
+     */
+    lookedAt(ids) {
+        const ptr0 = passArrayJsValueToWasm0(ids, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.chat_lookedAt(this.__wbg_ptr, ptr0, len0);
     }
     /**
      * `send(peer, text)`: a frame to a member's link. `on_event(json)`: what to show.
@@ -521,6 +554,37 @@ export class Chat {
         wasm.chat_setHere(this.__wbg_ptr, here);
     }
     /**
+     * Where the person is hidden, for their other devices: [{room, on, at}] as JSON.
+     * @param {string} rooms
+     */
+    setHiddenRooms(rooms) {
+        const ptr0 = passStringToWasm0(rooms, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.chat_setHiddenRooms(this.__wbg_ptr, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * The members the page does not show, of `all`: nothing the engine says tells of them.
+     * @param {Float64Array | number[]} members
+     * @param {Float64Array | number[]} all
+     */
+    setHidden(members, all) {
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passArrayF64ToWasm0(members, wasm.__wbindgen_malloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArrayF64ToWasm0(all, wasm.__wbindgen_malloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 8, 8); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 8, 8); }
+            throw e;
+        }
+        wasm.chat_setHidden(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+    }
+    /**
      * `f(peer)`: what may go to and from a member now, {chat, max_file} (JSON); none: anything.
      * @param {Function} f
      */
@@ -716,6 +780,22 @@ export class Chat {
      */
     tick() {
         wasm.chat_tick(this.__wbg_ptr);
+    }
+    /**
+     * The user trusts whoever wrote message `id` of this room: their key.
+     * @param {string} id
+     * @returns {string | undefined}
+     */
+    trustAuthor(id) {
+        const ptr0 = passStringToWasm0(id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.chat_trustAuthor(this.__wbg_ptr, ptr0, len0);
+        let v2;
+        if (ret[0] !== 0) {
+            v2 = getStringFromWasm0(ret[0], ret[1]);
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v2;
     }
     /**
      * The user trusts `key` for `name` in this room.

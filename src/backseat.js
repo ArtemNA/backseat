@@ -32,6 +32,28 @@ export const yields = (ours, theirs, now) => ours !== null && theirs != null && 
 /** The keys of a private chat's two people; null for a room's. */
 export const privateKeys = conv => conv.match(/^dm:([0-9a-f]{64}):([0-9a-f]{64})$/)?.slice(1) ?? null;
 
+/** After voice, a stream or a watch ends, who wants to be hidden stays shown this long (the app's `HIDE_AFTER`). */
+const HIDE_AFTER_MS = 10_000;
+/** Of these kept, as the engine takes them (crates/chat, `MAX_HIDDEN_ROOMS`). */
+const MAX_HIDDEN = 200;
+
+/**
+ * Where the person is hidden, [{room, on, at}], after another device of theirs told its own; null:
+ * nothing new in it. The later choice for a room holds, of two made at once the hidden one. (The
+ * app's `merge`, crates/backseat-core/src/hidden.rs.)
+ */
+export const laterHidden = (ours, theirs) => {
+  const all = new Map(ours.map(r => [r.room, r]));
+  let changed = false;
+  for (const t of theirs) {
+    const o = all.get(t.room);
+    if (o && (t.at < o.at || (t.at === o.at && Number(t.on) <= Number(o.on)))) continue;
+    all.set(t.room, t);
+    changed = true;
+  }
+  return changed ? [...all.values()].sort((a, b) => b.at - a.at || (a.room < b.room ? -1 : 1)).slice(0, MAX_HIDDEN) : null;
+};
+
 /** One saved room: its place on the server, links, chat and voice. */
 class Place {
   /** 'joining', 'in', 'lost' (tried again) or 'refused' (`why`: the server's words). */
@@ -48,9 +70,9 @@ class Place {
   between = new Set();
   old = new Set();
 
-  constructor(saved, { engine, profile, push, without }) {
+  constructor(saved, { engine, profile, push, without, hide = false }) {
     this.saved = saved;
-    this.room = new Room(saved.server, { room: saved.room, name: saved.name, title: saved.title, pass: saved.pass });
+    this.room = new Room(saved.server, { room: saved.room, name: saved.name, title: saved.title, pass: saved.pass, hide });
     this.links = new Links(this.room, { iceServers: ICE, without, phone: isPhone(here()), streams: true });
     this.idle = new Idle(this.room);
     this.times = new Times(this.room);
@@ -62,6 +84,10 @@ class Place {
     });
     this.chat = new RoomChat(engine, { profile, name: saved.name, room: saved.room, links: this.links, title: saved.title ?? saved.room, push, sender: sender(saved.server, this.room), shows: id => this.room.peers.get(id)?.name ?? null, secret: saved.secret });
     this.room.addEventListener('peer', () => this.chat.relist());
+    const tell = () => this.chat.setHidden([...this.room.peers.values()].filter(p => p.hidden).map(p => p.id), [...this.room.peers.keys()]);
+    for (const type of ['welcome', 'peer', 'list', 'left']) this.room.addEventListener(type, tell);
+    // Shown again before their key was proven: what came to them counts from then on.
+    this.chat.addEventListener('peer', tell);
     this.signed = new Signed(this.room, this.chat);
   }
 
@@ -80,7 +106,24 @@ class Place {
     return since === undefined ? null : Math.floor((Date.now() - since) / 60_000);
   }
 
+  /** Something the others see goes on here, or did just now. */
+  shownFor = false;
+  #hiding;
+
+  /** Hides us here or shows us, as `want` says: shown while `busy` (in voice, streaming or watching here), and a while after. */
+  hide(want, busy) {
+    if (want && !busy && this.shownFor) {
+      this.#hiding ??= setTimeout(() => { this.#hiding = undefined; this.shownFor = false; this.room.setHidden(true); }, HIDE_AFTER_MS);
+      return;
+    }
+    clearTimeout(this.#hiding);
+    this.#hiding = undefined;
+    this.shownFor = busy;
+    this.room.setHidden(want && !busy);
+  }
+
   async stop() {
+    clearTimeout(this.#hiding);
     this.stream.stop();
     this.links.stop();
     this.room.leave();
@@ -129,7 +172,7 @@ export const persons = members => {
 
 /** Events: `change` (anything shown), `message` {message, live}, `moved` (voice or watching went on on another device), `no-stream` (none comes over the relay), `asked` (`Watch`), `relay-level` (`Links`), `not-kept`. */
 export class Backseat extends EventTarget {
-  #engine; #profile; #push; #without; #names; #others = new Map(); #meetings = new Map(); #devices; #ids; #busy = null; #away = null; #here = !globalThis.document?.hidden; #sound = true; #mic = true; #hold = false; #talks = false; #track = null; #heard = true; #picked; #compared = null;
+  #engine; #profile; #push; #without; #names; #others = new Map(); #meetings = new Map(); #devices; #ids; #busy = null; #away = null; #here = !globalThis.document?.hidden; #sound = true; #mic = true; #hold = false; #talks = false; #track = null; #heard = true; #picked; #compared = null; #hiddenRooms;
 
   places = [];
   /** The room we are in voice in, and the stream we watch: {place, watch}; null: none. */
@@ -148,8 +191,9 @@ export class Backseat extends EventTarget {
   #fresh = new Set();
 
   /** What `start` read from the browser. */
-  constructor({ engine, profile, saved, push, without, names, ids = {} }) {
+  constructor({ engine, profile, saved, push, without, names, ids = {}, hiddenRooms = [] }) {
     super();
+    this.#hiddenRooms = hiddenRooms;
     this.#ids = ids;
     [this.#engine, this.#profile, this.#push, this.#without, this.#names] = [engine, profile, push, without, names];
     this.files = new Files({ store: filestore, sha: () => new engine.Sha(), carriers: () => this.#carriers() });
@@ -159,7 +203,7 @@ export class Backseat extends EventTarget {
   }
 
   static async start(engine, push) {
-    const [profile, saved = [], history, without = [], names = {}, unread = {}, damaged, ids] = await Promise.all(['profile', 'saved', 'history', 'without', 'people', 'unread', 'damaged', 'ids'].map(kept.get));
+    const [profile, saved = [], history, without = [], names = {}, unread = {}, damaged, ids, hiddenRooms] = await Promise.all(['profile', 'saved', 'history', 'without', 'people', 'unread', 'damaged', 'ids', 'hiddenRooms'].map(kept.get));
     if (history) {
       try { engine.load(history); } catch (error) {
         // Signing in again takes the PC's in its place (`keepProfile`).
@@ -169,7 +213,7 @@ export class Backseat extends EventTarget {
       // It did not open once only: it is good, and stays.
       if (damaged) await kept.set({ damaged: false });
     }
-    const app = new Backseat({ engine, profile, saved: saved.filter(r => /^wss?:\/\//.test(r.server) && URL.canParse(r.server)), push, without, names: { ...names }, ids });
+    const app = new Backseat({ engine, profile, saved: saved.filter(r => /^wss?:\/\//.test(r.server) && URL.canParse(r.server)), push, without, names: { ...names }, ids, hiddenRooms });
     // Who wrote what is kept, for those no link was made with here.
     app.#names = { ...app.places[0]?.chat.authors(), ...app.#names };
     app.#devices = await devicesRoom(profile);
@@ -220,7 +264,7 @@ export class Backseat extends EventTarget {
   #keepRooms() { return this.#keep(kept.set({ saved: this.places.map(p => p.saved) })); }
 
   #open(saved) {
-    const place = new Place(saved, { engine: this.#engine, profile: this.#profile, push: this.#push, without: this.#without });
+    const place = new Place(saved, { engine: this.#engine, profile: this.#profile, push: this.#push, without: this.#without, hide: this.hides(saved.room) });
     const { room, links, chat, voice } = place;
     this.places.push(place);
     this.#hear(place);
@@ -245,7 +289,7 @@ export class Backseat extends EventTarget {
       [place.state, place.why] = ['refused', e.detail];
       this.#changed();
     });
-    for (const type of ['peer', 'left']) room.addEventListener(type, () => this.#changed());
+    for (const type of ['peer', 'list', 'left']) room.addEventListener(type, () => this.#changed());
     links.addEventListener('track', () => this.#changed());
     links.addEventListener('path', ({ detail: { peer } }) => {
       if (this.watching?.place === place && this.watching.watch.streamer === peer && !place.streams(peer)) {
@@ -319,6 +363,7 @@ export class Backseat extends EventTarget {
       this.#changed();
     });
     chat.addEventListener('delivered', () => this.#changed());
+    chat.addEventListener('folded', () => this.#changed());
     chat.addEventListener('read', () => this.#recount());
     chat.addEventListener('cancelled', ({ detail: { id } }) => {
       for (const other of this.#chats()) other.tellCancelled(id);
@@ -331,8 +376,13 @@ export class Backseat extends EventTarget {
       this.unwatch();
       this.dispatchEvent(new Event('moved'));
     });
+    chat.addEventListener('hidden', e => {
+      const all = laterHidden(this.#hiddenRooms, e.detail.rooms);
+      if (all) this.#setHidden(all);
+    });
     chat.addEventListener('not-kept', e => this.dispatchEvent(new CustomEvent('not-kept', { detail: e.detail })));
     chat.setBusy(this.#busy);
+    chat.setHiddenRooms(this.#hiddenRooms);
     chat.setHere(this.#here);
   }
 
@@ -355,17 +405,42 @@ export class Backseat extends EventTarget {
     }
   }
 
+  // ---- Hidden
+
+  /** Whether the person wants to be hidden in the room with the code `room`. */
+  hides(room) { return this.#hiddenRooms.some(r => r.room === room && r.on); }
+
+  /** Hides the person in `place` or shows them again, on all their devices. */
+  setHides(place, on) {
+    const { room } = place.saved, last = this.#hiddenRooms.find(r => r.room === room)?.at ?? 0;
+    // At once, also just after voice.
+    if (on) place.shownFor = false;
+    // Later than any other for it, whatever our devices' clocks say.
+    this.#setHidden(laterHidden(this.#hiddenRooms, [{ room, on, at: Math.max(Date.now(), last + 1) }]));
+  }
+
+  #setHidden(all) {
+    this.#hiddenRooms = all;
+    this.#keep(kept.set({ hiddenRooms: all }));
+    for (const chat of this.#chats()) chat.setHiddenRooms(all);
+    this.#hide();
+    this.#changed();
+  }
+
+  /** Each room as the person wants it, and as what goes on there needs it. Before that starts: some may not know of us yet. */
+  #hide() { for (const p of this.places) p.hide(this.hides(p.saved.room), p === this.speaking || p === this.live || p === this.watching?.place); }
+
   // ---- People
 
   /** How a person is called: as they were known last, else the start of their key. */
   name(key) { return key === this.me ? this.myName : this.#names[key] ?? key.slice(0, KEY_SHOWN); }
 
-  /** Everyone else in a room, one for each device (`persons`: for each person): {id, key, name, trusted, streaming, speaking, between, old, relayed, streams, missed, away}. `away`: for how many minutes; `relayed`: over the relay; `streams`: a stream of theirs can come; `missed`: no connection, for the relay's traffic is used up. Our own other devices (`mine`) only when they do something. */
+  /** Everyone else in a room, one for each device (`persons`: for each person): {id, key, name, trusted, streaming, speaking, between, old, relayed, streams, missed, away, waits}. Without those who are hidden. `waits`: their app knows of no hidden members, and we are one: the chat with them goes on once we are shown. `away`: for how many minutes; `relayed`: over the relay; `streams`: a stream of theirs can come; `missed`: no connection, for the relay's traffic is used up. Our own other devices (`mine`) only when they do something. */
   members(place) {
     const { links } = place, missed = new Set(links.missed);
-    return [...place.room.peers.values()].map(p => {
+    return [...place.room.peers.values()].filter(p => !p.hidden).map(p => {
       const known = place.known.get(p.id), key = place.keyOf(p.id);
-      return { id: p.id, key, mine: key === this.me || (!key && place.ours.has(p.id)), name: p.name, trusted: known?.trusted ?? null, uninvited: known?.uninvited ?? false, compared: key ? this.verified(key) : false, streaming: p.streaming, speaking: place.voice.members.has(p.id), between: place.between.has(p.id), old: place.old.has(p.id), relayed: links.limits(p.id) !== null, streams: place.streams(p.id), missed: missed.has(p.id), away: place.away(p.id) };
+      return { id: p.id, key, mine: key === this.me || (!key && place.ours.has(p.id)), name: p.name, trusted: known?.trusted ?? null, uninvited: known?.uninvited ?? false, compared: key ? this.verified(key) : false, streaming: p.streaming, speaking: place.voice.members.has(p.id), between: place.between.has(p.id), old: place.old.has(p.id), relayed: links.limits(p.id) !== null, streams: place.streams(p.id), missed: missed.has(p.id), away: place.away(p.id), waits: !place.room.reaches(p.id) };
     }).filter(m => !m.mine || m.streaming || m.speaking);
   }
 
@@ -397,8 +472,11 @@ export class Backseat extends EventTarget {
     return [...this.#others.values()].some(o => o.size) ? 'some' : null;
   }
 
-  /** The place where the person with `key` is now; null: nowhere. */
-  where(key) { return this.places.find(p => [...p.known.values()].some(k => k.key === key && k.trusted)) ?? null; }
+  /** The place where the person with `key` is now, and is shown; null: nowhere. */
+  where(key) { return this.places.find(p => [...p.known].some(([id, k]) => k.key === key && k.trusted && !p.room.peers.get(id)?.hidden)) ?? null; }
+
+  /** Whether the person with `key` is here with an older version while we are hidden (`members`): what is written to them waits. By name: they show us no key now. */
+  waitsFor(key) { return key !== this.me && this.where(key) === null && this.places.some(p => this.members(p).some(m => m.waits && m.name === this.name(key))); }
 
   /** Our security code with the person whose key is `key`, and whether it was compared with them. */
   securityCode(key) { return this.#engine.securityCode(this.me, key) ?? null; }
@@ -409,8 +487,8 @@ export class Backseat extends EventTarget {
   setVerified(key, on) {
     this.places[0]?.chat.setVerified(key, on);
     this.#compared = null;
-    // Compared with them: nothing to wait for any more, in any room.
-    if (on) for (const place of this.places) for (const m of this.members(place)) if (m.key === key && m.trusted === false) place.chat.trust(m.id, key);
+    // Compared with them: nothing to wait for any more, in any room, also where they are not shown.
+    if (on) for (const place of this.places) for (const [id, k] of [...place.known]) if (k.key === key && k.trusted === false) place.chat.trust(id, key);
     this.#changed();
   }
 
@@ -427,7 +505,7 @@ export class Backseat extends EventTarget {
 
   /** For how many minutes the person with `key` is away; null: here or nowhere. */
   awayFor(key) {
-    const all = this.places.flatMap(p => [...p.known].filter(([, k]) => k.key === key && k.trusted).map(([id]) => p.away(id)));
+    const all = this.places.flatMap(p => [...p.known].filter(([id, k]) => k.key === key && k.trusted && !p.room.peers.get(id)?.hidden).map(([id]) => p.away(id)));
     return all.length && all.every(m => m !== null) ? Math.min(...all) : null;
   }
 
@@ -458,6 +536,25 @@ export class Backseat extends EventTarget {
 
   /** Any room's engine reads every chat: there is one store. */
   history(conv, how) { return this.places[0]?.chat.history(conv, how) ?? []; }
+  historyAll(conv, how) {
+    const chat = this.places[0]?.chat, all = chat?.historyAll(conv, how) ?? [];
+    for (const m of all) if (m.folded) this.#names[m.author] ??= chat.personName(m.name, m.author);
+    return all;
+  }
+  /** These folded messages were looked at, here and for our other devices. */
+  lookedAt(ids) {
+    this.places[0]?.chat.lookedAt(ids);
+    for (const chat of this.#chats()) chat.tellRead(ids);
+  }
+  /** The user trusts whoever wrote the folded message `m`. */
+  trustAuthor(m) {
+    const chat = this.places.find(p => p.conv === m.conv)?.chat;
+    if (!chat) return;
+    chat.trustAuthor(m.id);
+    // Named until now as one who is not known.
+    this.#names[m.author] = chat.personName(m.name, m.author);
+    this.#changed();
+  }
   search(text) { return this.places[0]?.chat.search(text) ?? []; }
   delivered(id) { return this.places[0]?.chat.delivered(id) ?? 0; }
   onOurDevice(id) { return this.places[0]?.chat.onOurDevice(id) ?? false; }
@@ -469,7 +566,7 @@ export class Backseat extends EventTarget {
     return done;
   }
   /** Whether a message came while we are here: its pictures come by themselves. */
-  isNew(message) { return this.#fresh.has(message.id) || message.ts >= this.#since; }
+  isNew(message) { return !message.folded && (this.#fresh.has(message.id) || message.ts >= this.#since); }
 
   /** The chats by which a file may be had: our other devices are in any, its owner in those the engine knows. */
   #carriers() { return this.#chats(); }
@@ -538,8 +635,10 @@ export class Backseat extends EventTarget {
   joinVoice(place, track) {
     if (this.speaking !== place) this.leaveVoice();
     this.#take(track);
-    if (!place.voice.members.size) place.chat.firstInVoice();
+    // (Hidden, we do not hear whether someone with an older app is in it.)
+    if (!place.voice.members.size && !this.members(place).some(m => m.waits)) place.chat.firstInVoice();
     this.speaking = place;
+    this.#hide();
     place.voice.setState(this.mic, this.sound);
     // Moved here from another device of ours, which leaves once we are in: the same person goes on.
     const since = [...place.ours].filter(id => place.voice.members.has(id)).map(id => place.times.voice(id)).filter(at => at !== null);
@@ -631,6 +730,7 @@ export class Backseat extends EventTarget {
     this.#picked = sound;
     if (mic) this.#take(mic);
     this.live = place;
+    this.#hide();
     place.stream.start({ video }, quality);
     this.#state();
   }
@@ -664,6 +764,8 @@ export class Backseat extends EventTarget {
   watch(place, streamer, quality) {
     this.unwatch();
     if (!place.streams(streamer)) return this.dispatchEvent(new Event('no-stream'));
+    // First: the pair may have no link while we are hidden.
+    place.hide(this.hides(place.saved.room), true);
     const watch = new Watch(place.room, place.links, streamer, quality);
     this.watching = { place, watch };
     watch.addEventListener('end', () => { if (this.watching?.watch === watch) this.unwatch(); });
@@ -700,6 +802,7 @@ export class Backseat extends EventTarget {
   }
 
   #tellBusy() {
+    this.#hide();
     const now = this.speaking !== null || this.watching !== null;
     this.files.busy = now || this.live !== null;
     const since = now ? this.#busy ?? Date.now() : null;

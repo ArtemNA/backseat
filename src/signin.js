@@ -149,8 +149,13 @@ export async function signIn(invite, device, { progress = () => {}, iceServers =
 export async function keepProfile(file, engine, server = '') {
   const { db, ...profile } = readProfile(file, engine);
   const [before, history, damaged] = await Promise.all(['profile', 'history', 'damaged'].map(kept.get));
-  const same = before?.public === profile.public && history && !damaged;
   const { rooms } = JSON.parse(file);
   const saved = rooms ? { saved: rooms.map(r => ({ ...r, server: r.server || server })) } : {};
-  await kept.set({ profile, onlyHere: false, ...saved, ...same ? {} : { history: db, unread: {}, ids: {}, damaged: false } });
+  await kept.set({ profile, onlyHere: false, ...saved, ...notKept({ before, history, damaged }, profile, db) });
+}
+
+/** What of an earlier profile here does not stay with `profile`. Where someone chose to be hidden is theirs alone. */
+export function notKept({ before, history, damaged }, profile, db) {
+  const same = before?.public === profile.public;
+  return { ...same ? {} : { hiddenRooms: [] }, ...same && history && !damaged ? {} : { history: db, unread: {}, ids: {}, damaged: false } };
 }

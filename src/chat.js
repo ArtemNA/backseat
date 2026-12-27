@@ -81,6 +81,20 @@ export class RoomChat extends EventTarget {
   /** The last messages of a chat before `before` (ms), oldest first. */
   history(conv, { before, limit = 50 } = {}) { return JSON.parse(this.#chat.history(conv, before, limit)); }
 
+  /** As `history`, with the messages someone else passed on whose author nothing speaks for here: `folded`. */
+  historyAll(conv, { before, limit = 50 } = {}) { return JSON.parse(this.#chat.historyAll(conv, before, limit)); }
+  /** The user looked at these folded ones. */
+  lookedAt(ids) {
+    this.#chat.lookedAt(ids);
+    this.#later();
+  }
+  /** The user trusts whoever wrote the message `id` here, whether they are here now or not. */
+  trustAuthor(id) {
+    const key = this.#chat.trustAuthor(id);
+    this.#later();
+    for (const [peer, who] of [...this.#waiting]) if (who.key === key) this.trust(peer, key);
+  }
+
   /** The chats with messages, newest first. */
   chats() { return JSON.parse(this.#chat.chats()); }
 
@@ -161,6 +175,12 @@ export class RoomChat extends EventTarget {
 
   /** Since when this device is in voice or watching (ms), or null: for the person's others. */
   setBusy(since) { this.#chat.setBusy(since ?? undefined); }
+
+  /** The members (ids) who are not shown, of `all`: `delivered` does not count them. */
+  setHidden(ids, all) { this.#chat.setHidden(ids, all); }
+
+  /** Where the person is hidden, [{room, on, at}]: for their others. */
+  setHiddenRooms(rooms) { this.#chat.setHiddenRooms(JSON.stringify(rooms)); }
 
   /** The person's other devices look whether they lack something of chat `conv`. */
   tellDevices(conv) { this.#chat.tellDevices(conv); }

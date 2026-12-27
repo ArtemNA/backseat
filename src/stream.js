@@ -125,11 +125,17 @@ export class Stream extends EventTarget {
     let direct = 0, relayed = 0;
     const all = [...this.#viewers].map(([id, viewer]) => ({ id, viewer, limits: this.#links.outward(id) }));
     // Who gets it already first: another one's link breaking or moving takes nobody's place.
-    const stays = ({ viewer, limits }) => viewer.state === 'live' && viewer.relayed === (limits !== null);
-    for (const { id, viewer, limits } of [...all.filter(stays), ...all.filter(one => !stays(one))]) {
-      const most = limits ? this.#overRelay(limits) : this.#most;
-      let state = null;
-      if (this.#lets(id) && this.#links.up(id)) state = limits && !limits.stream ? 'relay' : (limits ? relayed++ < MOST_RELAYED : direct++ < MOST_DIRECT) ? 'live' : 'many';
+    // Then who moved between the relay and a direct link, then who waits.
+    const turn = ({ viewer, limits }) => viewer.state !== 'live' ? 2 : viewer.relayed === (limits !== null) ? 0 : 1;
+    for (const { id, viewer, limits } of all.sort((a, b) => turn(a) - turn(b))) {
+      let [state, onRelay] = [null, limits !== null];
+      if (this.#lets(id) && this.#links.up(id)) {
+        // Off the relay with no direct place free: they keep the relay's place, and as small a
+        // picture (as many are encoded as before), until a direct one is.
+        if (!limits && direct >= MOST_DIRECT && viewer.state === 'live' && viewer.relayed) onRelay = true;
+        state = limits && !limits.stream ? 'relay' : (onRelay ? relayed++ < MOST_RELAYED : direct++ < MOST_DIRECT) ? 'live' : 'many';
+      }
+      const most = onRelay ? this.#overRelay(limits ?? RELAYED) : this.#most;
       const gets = state === 'live' ? {
         video: this.#card ?? this.#video, sound: !this.#card && (this.#forAll || this.#hears(id)) ? this.#sound : null,
         ...clampTo(parseQuality(viewer.asked, most), most), held: Boolean(viewer.held),
@@ -138,7 +144,7 @@ export class Stream extends EventTarget {
       // Told to a page, which shows it; the app shows why nothing comes.
       const says = state === 'live' && this.#card ? 'paused' : state;
       if (says && says !== viewer.said) this.#room.signal(id, 's/state', says);
-      Object.assign(viewer, { gets, state, relayed: limits !== null, said: says });
+      Object.assign(viewer, { gets, state, relayed: onRelay, said: says });
     }
     this.#changed();
   }
