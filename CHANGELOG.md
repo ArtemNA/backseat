@@ -12,7 +12,7 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **A stream started right after Backseat itself uses the best video format.** Pressed before Backseat had found out what the graphics card can encode, "Start streaming" went out in H.265 even where AV1 is possible. It now waits those moments.
 
-**A stream's picture is not started over while a busy graphics card makes room for it.** On a loaded computer that could take more than 2 seconds, and Backseat took its own video window for hung and opened it anew.
+**A stream's picture is not started over while a busy graphics card makes room for it or draws it.** On a loaded computer that could take more than 2 seconds, and Backseat took its own video window for hung and opened it anew.
 
 ## 0.6.0-beta.6
 
