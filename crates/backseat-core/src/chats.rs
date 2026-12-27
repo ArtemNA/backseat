@@ -169,7 +169,13 @@ pub fn my_key() -> Option<String> {
 /// files (another program holds them) it is tried again for as long as the room is there: no
 /// chat means no voice and no streams either.
 pub fn attach(s: &Arc<Session>, name: &str) {
-    if start(s, name, std::time::Duration::ZERO) || crate::paths::chat().is_none() {
+    attach_while(s, name, || true)
+}
+
+/// `attach`, only while `wanted`: it is asked in the same step the room's chat becomes this
+/// session's (a room has one, its last session's). Not wanted: the links stop, nothing else.
+pub fn attach_while(s: &Arc<Session>, name: &str, wanted: impl Fn() -> bool + Send + 'static) {
+    if start(s, name, std::time::Duration::ZERO, &wanted) || crate::paths::chat().is_none() {
         return;
     }
     eprintln!("chat: its files cannot be had now; trying again");
@@ -183,7 +189,7 @@ pub fn attach(s: &Arc<Session>, name: &str) {
             if s.left() {
                 return;
             }
-            if start(&s, &name, slow) {
+            if start(&s, &name, slow, &wanted) {
                 eprintln!("chat: started at try {}", n + 1);
                 return;
             }
@@ -191,8 +197,14 @@ pub fn attach(s: &Arc<Session>, name: &str) {
     });
 }
 
+/// Whether the chat of the room of `s` is this session's.
+#[cfg(test)]
+pub fn is_of(s: &Arc<Session>) -> bool {
+    state().lock().unwrap().rooms.get(&s.room).is_some_and(|r| std::ptr::eq(r.session.as_ptr(), Arc::as_ptr(s)))
+}
+
 /// False: the key or the store cannot be had now.
-fn start(s: &Arc<Session>, name: &str, slow: std::time::Duration) -> bool {
+fn start(s: &Arc<Session>, name: &str, slow: std::time::Duration, wanted: &dyn Fn() -> bool) -> bool {
     let (Some(id), Some(dir)) = (identity(), crate::paths::chat()) else { return false };
     let store = match chat::SqliteStore::open(&dir.join("chat.db")) {
         Ok(s) => s,
@@ -351,7 +363,7 @@ fn start(s: &Arc<Session>, name: &str, slow: std::time::Duration) -> bool {
         let mut st = state().lock().unwrap();
         // Left while this ran (a start tried again): the room may be joined anew already, and its
         // chat is that one's. Its links stop here: the leave may have come before them.
-        if s.left() {
+        if s.left() || !wanted() {
             drop(st);
             links.stop();
             return true;

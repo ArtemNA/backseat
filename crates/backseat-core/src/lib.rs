@@ -175,6 +175,18 @@ fn is_kept(app: &App, key: &str) -> bool {
     !keep_off() && !app.quitting.load(std::sync::atomic::Ordering::SeqCst) && !app.left_rooms.lock().unwrap().contains(key) && app.kept.lock().unwrap().iter().any(|k| k.key() == key)
 }
 
+/// Whether the room of `key` is open, or being opened by the user, under another name (an invite
+/// into a saved room while the program starts). A second place there in the background took the
+/// room's chat over, and the open one had no chat and no voice (2026-12-27).
+fn open_as_another(app: &App, key: &str) -> bool {
+    let place = |k: &str| k.splitn(3, '|').take(2).map(String::from).collect::<Vec<_>>();
+    let other = |k: &String| k != key && place(k) == place(key);
+    // Each lock alone. The joins of the background are not the user's.
+    let bg = app.bg_joining.lock().unwrap().clone();
+    let joining = app.joining_keys.lock().unwrap().iter().any(|k| other(k) && !bg.contains(k));
+    joining || app.joined.lock().unwrap().as_ref().is_some_and(other)
+}
+
 /// The saved rooms, from the UI: each one not open is kept connected in the background (and
 /// joined there now if it is not). A background room no longer saved is left.
 pub fn keep_rooms(app: &Arc<App>, rooms: Vec<KeptRoom>) {
@@ -225,7 +237,7 @@ fn join_background(app: &Arc<App>, r: KeptRoom, after: std::time::Duration) {
     let key = r.key();
     let present = {
         let key = key.clone();
-        move |a: &App| a.joined.lock().unwrap().as_deref() == Some(key.as_str()) || a.background.lock().unwrap().iter().any(|(k, _)| *k == key)
+        move |a: &App| a.joined.lock().unwrap().as_deref() == Some(key.as_str()) || a.background.lock().unwrap().iter().any(|(k, _)| *k == key) || open_as_another(a, &key)
     };
     if !is_kept(app, &key) || present(app) || !app.bg_joining.lock().unwrap().insert(key.clone()) {
         return;
@@ -265,9 +277,13 @@ fn join_background(app: &Arc<App>, r: KeptRoom, after: std::time::Duration) {
             match Session::join_resuming(&server, &r.room, &r.name, r.title.as_deref(), saved_places().remove(&key), hidden::wanted(&r.room)) {
                 Ok((s, events)) => {
                     // Still wanted (not removed, renamed or the app quitting meanwhile): kept.
-                    let kept = is_kept(&a, &key) && !present(&a);
+                    let mut kept = is_kept(&a, &key) && !present(&a);
                     if kept {
-                        chats::attach(&s, &r.name);
+                        let (w, k) = (Arc::downgrade(&a), key.clone());
+                        chats::attach_while(&s, &r.name, move || w.upgrade().is_some_and(|a| !open_as_another(&a, &k)));
+                        kept = !open_as_another(&a, &key);
+                    }
+                    if kept {
                         save_place(&key, s.resume());
                         a.background.lock().unwrap().push((key.clone(), s.clone()));
                     }
@@ -3581,6 +3597,24 @@ mod switch_tests {
         assert_eq!(s.room, "keep-a");
         std::thread::sleep(std::time::Duration::from_millis(500));
         assert!(!s.reconnecting(), "room A was closed");
+        super::leave_for_good(&app, std::time::Duration::from_millis(300));
+    }
+
+    /// STREAMER_TEST_SERVER: a saved room opened under another name keeps its chat: the saved
+    /// place does not join beside it and take the chat over.
+    #[test]
+    #[ignore = "needs STREAMER_TEST_SERVER"]
+    fn a_saved_room_open_by_another_name_keeps_its_chat() {
+        let url = std::env::var("STREAMER_TEST_SERVER").expect("STREAMER_TEST_SERVER");
+        media::init();
+        let app = std::sync::Arc::new(super::App::default());
+        super::connect(&app, &url, "keep-named", "Rob", None).expect("join");
+        let s = app.session.lock().unwrap().clone().expect("open room");
+        assert!(super::chats::is_of(&s), "no chat to begin with");
+        super::keep_rooms(&app, vec![super::KeptRoom { server: url, room: "keep-named".into(), name: "Fin".into(), title: None }]);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        assert!(super::chats::is_of(&s), "the saved place took the chat over");
+        assert!(app.background.lock().unwrap().is_empty(), "in the room twice");
         super::leave_for_good(&app, std::time::Duration::from_millis(300));
     }
 }
