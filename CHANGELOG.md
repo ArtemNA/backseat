@@ -16,6 +16,8 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **A damaged settings file is no longer passed over in silence.** If your rooms and settings cannot be read at the start, Backseat says so, and where it kept the damaged file.
 
+**The offer of a longer delay goes by itself.** *The stream you watch stalls often* stood over the window until you answered it or closed the app. It now goes after a minute without a stall, and at once when you stop watching that stream or the streamer ends or restarts it. If a stream stalls often again, it comes back; closed with ✕, it stays away until the next start.
+
 **Less work while a file is being sent.** The chat measured every message with a file several times a second during a transfer. It now does so only for one whose card changes.
 
 **Sounds are turned off one kind at a time.** *Settings → Voice → Sounds* has a switch each for messages, voice, streams and push-to-talk. There was one for the first three, and its name did not say that it silences messages too. Who had it off still hears none of them. An invite to a direct connection from a private chat now keeps to the switch for messages; it always had a sound.
