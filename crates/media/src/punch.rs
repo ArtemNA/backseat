@@ -498,6 +498,11 @@ impl DirectNat {
         let theirs = parse_info(theirs)?;
         eprintln!("punch: direct: {} to {}, up to {} s", kind_name(self.kind), kind_name(theirs), until.saturating_duration_since(Instant::now()).as_secs_f64().round());
         let sock = self.sock.as_ref().and_then(|s| s.try_clone().ok());
+        // A link that was let go left it waiting in each read (`UdpLink::start`): the probes
+        // went out several times slower.
+        if let Some(s) = &sock {
+            let _ = s.set_nonblocking(true);
+        }
         match (self.kind, theirs, sock) {
             (Kind::Easy(_), Kind::Hard(ip), Some(sock)) => {
                 let mut rng = Rng::new();
@@ -969,6 +974,19 @@ fn kind_name(k: Kind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The second punch over a socket that a link had: no read waits.
+    #[test]
+    fn a_punch_after_a_link_waits_in_no_read() {
+        let mut nat = DirectNat::on_loopback(true);
+        let sock = nat.sock.as_ref().unwrap().try_clone().unwrap();
+        sock.set_nonblocking(false).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        nat.sent = MAX_PROBES;
+        let t = Instant::now();
+        assert!(nat.punch("hard 127.0.0.1", Instant::now() + Duration::from_millis(200), || true).is_none());
+        assert!(t.elapsed() < Duration::from_secs(15), "{:?}", t.elapsed());
+    }
 
     #[test]
     fn slots_are_checked() {
