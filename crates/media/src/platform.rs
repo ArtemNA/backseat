@@ -63,7 +63,7 @@ pub fn encoder_works(name: &str, kind: EncoderKind, codec: Codec) -> bool {
     if let Some(&(ok, _)) = WORKS.lock().unwrap().get(name) {
         return ok;
     }
-    let ok = tried(name, try_within(name, kind, codec));
+    let ok = keep_try(name, try_within(name, kind, codec));
     if !ok && gst::ElementFactory::find(name).is_some() {
         eprintln!("encoder {name} is installed but does not work here; not offered");
     }
@@ -85,7 +85,7 @@ fn works_again(name: &str, kind: EncoderKind, codec: Codec) -> bool {
     if !to_try_again(tried, std::time::Instant::now()) {
         return false;
     }
-    let ok = tried(name, try_within(name, kind, codec));
+    let ok = keep_try(name, try_within(name, kind, codec));
     if ok {
         eprintln!("encoder {name} works again");
     }
@@ -94,7 +94,7 @@ fn works_again(name: &str, kind: EncoderKind, codec: Codec) -> bool {
 
 /// Keeps what a try said. One with no answer says nothing against another at the same time that
 /// found it working.
-fn tried(name: &str, answer: Option<bool>) -> bool {
+fn keep_try(name: &str, answer: Option<bool>) -> bool {
     let mut works = WORKS.lock().unwrap();
     let ok = answer.unwrap_or_else(|| works.get(name).is_some_and(|w| w.0));
     works.insert(name.to_string(), (ok, std::time::Instant::now()));
@@ -1229,10 +1229,10 @@ mod encoder_tests {
 
     #[test]
     fn a_try_without_an_answer_takes_nothing_back() {
-        assert!(!tried("no-such-enc", None));
-        assert!(tried("no-such-enc", Some(true)));
-        assert!(tried("no-such-enc", None));
-        assert!(!tried("no-such-enc", Some(false)));
+        assert!(!keep_try("no-such-enc", None));
+        assert!(keep_try("no-such-enc", Some(true)));
+        assert!(keep_try("no-such-enc", None));
+        assert!(!keep_try("no-such-enc", Some(false)));
     }
 
     #[test]
