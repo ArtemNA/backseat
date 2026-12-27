@@ -8,6 +8,12 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **A direct connection between two routers does not give up on a wrong way.** A stray packet from the same address, or a way that worked in one direction only, was taken for the connection, and then nothing more was tried. If nobody is heard within 10 seconds, the search for a way now goes on, for up to 5 minutes in all.
 
+**A relay that does not work for the two of you no longer stands in the way of a friend on an older version.** After a break of more than about 40 seconds Backseat offers such a friend the server's relay. Where that did not open, it was offered again and again, and no direct way was tried in between. The two now take turns.
+
+**A saved room opened under another name keeps its chat and voice.** Opened that way just as Backseat started, by an invite for example, the room could be joined a second time in the background, and the one you had open was left without chat and sound.
+
+**A crash always leaves a whole report.** The file about a crash could, rarely, stay empty and the crashed program hang instead of closing. A process of its own writes that file now.
+
 **Backseat finds its media parts at every start.** If Windows did not let it read its own plugin folder at the moment it started, it ran on without a way to connect to anyone until the next start. It now looks again.
 
 **The delay in a voice member's menu does not turn into "?".** On a home network the way to the other person can be too short to measure, and the menu then lost the delay for some seconds.
