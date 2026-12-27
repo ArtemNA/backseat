@@ -2110,7 +2110,8 @@ mod tests {
     }
 
     /// A break of the server takes what is sent for a link being made. Whoever's break it was,
-    /// the link is up soon after it, not when its 20 s are over.
+    /// the link is made anew soon after it, not when its 20 s are over; and it opens. How soon it
+    /// opens is the machine's: with all its cores taken GStreamer alone was seen to take 14 s.
     #[test]
     fn a_link_being_made_in_a_break_is_made_anew() {
         for (who, what) in [(0, "m/answer"), (0, "m/offer"), (1, "m/offer"), (1, "m/hi")] {
@@ -2120,9 +2121,16 @@ mod tests {
             both[1].hello(1);
             std::thread::sleep(Duration::from_millis(900));
             assert!(!opens_within(&both, Duration::ZERO), "{what} is lost");
+            let link = || both[0].links.lock().unwrap().get(&2).map(|l| l.webrtc.clone());
+            let lost = link();
             broken.store(false, Ordering::SeqCst);
             both[who].back(&[1, 2]);
-            assert!(opens_within(&both, Duration::from_secs(12)), "{what} lost in the break of {}", who + 1);
+            let t = Instant::now();
+            while link().is_none_or(|l| Some(l) == lost) {
+                assert!(t.elapsed() < Duration::from_secs(12), "{what} lost in the break of {}: not made anew", who + 1);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(opens_within(&both, Duration::from_secs(60)), "{what} lost in the break of {}: not open", who + 1);
             both.iter().for_each(|c| c.stop());
         }
     }
@@ -2139,7 +2147,8 @@ mod tests {
         }
         let first = link().expect("a link");
         both.iter().for_each(|c| c.back(&[1, 2]));
-        assert!(opens_within(&both, Duration::from_secs(10)));
+        // As long as one link is given to open.
+        assert!(opens_within(&both, Duration::from_secs(19)));
         both.iter().for_each(|c| c.back(&[1, 2]));
         std::thread::sleep(Duration::from_secs(5));
         assert!(link() == Some(first) && opens_within(&both, Duration::ZERO), "the same link");
