@@ -59,7 +59,8 @@ jobs:
             for ($try = 1; $try -le 8; $try++) {
               curl.exe -fsSL --retry 3 --retry-all-errors -C - -o $exe $url
               if (-not $LASTEXITCODE) { break }
-              Start-Sleep -Seconds 5
+              # The server may be away for minutes: about 7 in all.
+              Start-Sleep -Seconds ([Math]::Min(15 * $try, 90))
             }
             if ($LASTEXITCODE) { throw "download failed: $url" }
           }
