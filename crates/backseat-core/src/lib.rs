@@ -66,6 +66,8 @@ pub struct App {
     direct: Mutex<Option<(Arc<media::direct::Control>, String)>>,
     /// Microphone off, sound off: kept across voice joins and rooms, as in other voice apps.
     voice_prefs: Mutex<(bool, bool)>,
+    /// Held while `voice_prefs` is applied to a room's voice (`apply_voice_prefs`).
+    voice_applying: Mutex<()>,
     voice_settings: Mutex<VoiceSettings>,
     /// "Hear yourself" in the settings, while on.
     mic_test: Mutex<Option<media::mictest::MicTest>>,
@@ -787,14 +789,21 @@ fn join_voice_in(app: &Arc<App>, s: Arc<Session>, began: Option<Began>) -> Resul
     }
     let (mic, deaf) = *app.voice_prefs.lock().unwrap();
     s.set_voice_state(mic || deaf, deaf);
+    cfg.mic_off = mic || deaf;
+    let transmit = app.voice_settings.lock().unwrap().ptt_key.is_none();
+    cfg.transmit = transmit;
     #[cfg(test)]
     voice_room_tests::mic_opens();
     let v = s.join_voice_since(cfg, began).inspect_err(|e| eprintln!("voice failed: {e}"))?;
     *app.voice_built.lock().unwrap() = Some(built);
-    v.set_mic_muted(mic || deaf);
-    v.set_deafened(deaf);
+    // As it is now, not as before the microphone opened (that takes a moment): turned off
+    // meanwhile, it was shown as off and went on sending.
+    apply_voice_prefs(app, &s);
     let st = app.voice_settings.lock().unwrap().clone();
-    v.set_transmit(st.ptt_key.is_none());
+    // Only if changed meanwhile: the key may be held already (`start_ptt`).
+    if st.ptt_key.is_none() != transmit {
+        v.set_transmit(st.ptt_key.is_none());
+    }
     v.set_threshold(st.threshold.filter(|_| st.ptt_key.is_none()));
     start_ptt(app);
     cue(app, media::sounds::Cue::VoiceJoined);
@@ -898,38 +907,41 @@ fn leave_voice_now(app: &App) {
 
 /// Microphone off or on. Turning it on also brings the sound back (as Discord does).
 pub fn set_mic_muted(app: &App, on: bool) {
-    let (mic, deaf) = {
+    {
         let mut p = app.voice_prefs.lock().unwrap();
         p.0 = on;
         if !on {
             p.1 = false;
         }
-        *p
-    };
-    apply_voice_prefs(app, mic, deaf);
+    }
+    voice_prefs_changed(app);
     cue(app, if on { media::sounds::Cue::MicOff } else { media::sounds::Cue::MicOn });
 }
 
 /// Sound off (the microphone goes off with it) or on.
 pub fn set_deafened(app: &App, on: bool) {
-    let (mic, deaf) = {
-        let mut p = app.voice_prefs.lock().unwrap();
-        p.1 = on;
-        *p
-    };
-    apply_voice_prefs(app, mic, deaf);
+    app.voice_prefs.lock().unwrap().1 = on;
+    voice_prefs_changed(app);
     cue(app, if on { media::sounds::Cue::MicOff } else { media::sounds::Cue::MicOn });
 }
 
-fn apply_voice_prefs(app: &App, mic: bool, deaf: bool) {
-    let s = voice_session(app);
-    if let Some(s) = s {
-        s.set_voice_state(mic || deaf, deaf);
-        if let Some(v) = s.voice() {
-            v.set_mic_muted(mic || deaf);
-            v.set_deafened(deaf);
-        }
+/// `s` and its voice, if it has one yet, get the microphone and the sound as `voice_prefs` says
+/// now. One at a time: of a join and a button at once, the last one applies what is newest.
+fn apply_voice_prefs(app: &App, s: &Session) {
+    let _one = app.voice_applying.lock().unwrap_or_else(|e| e.into_inner());
+    let (mic, deaf) = *app.voice_prefs.lock().unwrap();
+    s.set_voice_state(mic || deaf, deaf);
+    if let Some(v) = s.voice() {
+        v.set_mic_muted(mic || deaf);
+        v.set_deafened(deaf);
     }
+}
+
+fn voice_prefs_changed(app: &App) {
+    if let Some(s) = voice_session(app) {
+        apply_voice_prefs(app, &s);
+    }
+    let (mic, deaf) = *app.voice_prefs.lock().unwrap();
     eprintln!("voice: microphone {}, sound {}", if mic || deaf { "off" } else { "on" }, if deaf { "off" } else { "on" });
 }
 

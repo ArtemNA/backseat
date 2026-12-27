@@ -38,11 +38,15 @@ pub struct VoiceConfig {
     pub mic: Option<String>,
     /// Echo cancelling, noise suppression and gain control, as the settings say.
     pub dsp: DspConfig,
+    /// How it starts (`set_mic_muted`, `set_transmit`): told later, the first moments of a
+    /// microphone that is off would be sent.
+    pub mic_off: bool,
+    pub transmit: bool,
 }
 
 impl Default for VoiceConfig {
     fn default() -> Self {
-        Self { kbit: 32, latency_ms: 60, test_tone: None, silent: false, mic: None, dsp: DspConfig::default() }
+        Self { kbit: 32, latency_ms: 60, test_tone: None, silent: false, mic: None, dsp: DspConfig::default(), mic_off: false, transmit: true }
     }
 }
 
@@ -357,6 +361,8 @@ pub struct Voice {
     /// down; otherwise always). Sound goes out only when not muted and allowed.
     mic_muted: AtomicBool,
     transmit: AtomicBool,
+    /// Held while the two are applied (`apply_mic`).
+    mic_applying: Mutex<()>,
     /// Loudness per peer (1: as received), kept for a peer whose sound comes later.
     volumes: Arc<Mutex<HashMap<PeerId, f64>>>,
     /// Peers muted here (their sound off for us only; their volume kept).
@@ -650,7 +656,7 @@ impl Voice {
         // STREAMER_DEBUG_VOICE_DENOISE_TONE: the denoiser stays on for a test tone (which it
         // takes for noise and removes): proves it runs in the live microphone pipeline.
         let tested = tested && !(cfg.test_tone.is_some() && std::env::var_os("STREAMER_DEBUG_VOICE_DENOISE_TONE").is_some());
-        let mute = gst::ElementFactory::make("volume").build().unwrap();
+        let mute = gst::ElementFactory::make("volume").property("mute", cfg.mic_off || !cfg.transmit).build().unwrap();
         let opus = make("opusenc")?;
         opus.set_property_from_str("audio-type", "voice");
         opus.set_property_from_str("frame-size", "20");
@@ -789,7 +795,8 @@ impl Voice {
                 f(e);
             }
         })));
-        let v = Arc::new(Self { _wifi: crate::platform::WifiGuard::hold(), pipeline, mixer, mic_pipe, mic: send.to_vec(), mute, tee, room_stop, cfg, peers: Mutex::default(), adding: Mutex::default(), added: std::sync::Condvar::new(), mic_level, raw_level, stopped: AtomicBool::new(false), deafened: Arc::default(), mic_muted: AtomicBool::new(false), transmit: AtomicBool::new(true), volumes: Arc::default(), muted_peers: Arc::default(), lat: Mutex::default(), mic_ms, mic_mean: Mutex::default(), out_ms: Default::default(), gate, on_mic_error });
+        let (mic_off, transmit) = (cfg.mic_off, cfg.transmit);
+        let v = Arc::new(Self { _wifi: crate::platform::WifiGuard::hold(), pipeline, mixer, mic_pipe, mic: send.to_vec(), mute, tee, room_stop, cfg, peers: Mutex::default(), adding: Mutex::default(), added: std::sync::Condvar::new(), mic_level, raw_level, stopped: AtomicBool::new(false), deafened: Arc::default(), mic_muted: AtomicBool::new(mic_off), transmit: AtomicBool::new(transmit), mic_applying: Mutex::default(), volumes: Arc::default(), muted_peers: Arc::default(), lat: Mutex::default(), mic_ms, mic_mean: Mutex::default(), out_ms: Default::default(), gate, on_mic_error });
         let me = Arc::downgrade(&v);
         let _ = std::thread::Builder::new().name("voice-latency".into()).spawn(move || loop {
             std::thread::sleep(LAT_EVERY);
@@ -980,6 +987,9 @@ impl Voice {
     }
 
     fn apply_mic(&self) {
+        // Read and applied as one: of two at once (the button and the push-to-talk key), the
+        // one that read before the other's change could apply last.
+        let _one = self.mic_applying.lock().unwrap_or_else(|e| e.into_inner());
         self.mute.set_property("mute", !self.transmitting());
     }
 
@@ -1684,9 +1694,11 @@ mod tests {
             test_tone: Some(440.0),
             silent: true,
             dsp: super::DspConfig { echo_cancel: false, deepfilter: false, ..Default::default() },
+            mic_off: true,
             ..Default::default()
         };
         let v = super::Voice::new(cfg).unwrap();
+        assert!(!v.transmitting() && v.mute.property::<bool>("mute"), "a microphone that starts off sends");
         let add = |id: u64| {
             let v = v.clone();
             std::thread::spawn(move || v.add_peer(id, Arc::new(Quiet), Default::default()))
