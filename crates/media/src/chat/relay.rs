@@ -693,7 +693,7 @@ impl ChatLinks {
         if let Some(f) = &hook {
             f(id, false);
         }
-        let (new, trial, old_link) = {
+        let (new, (trial, alive), old_link) = {
             let mut trials = self.trials.lock().unwrap();
             let mut links = self.links.lock().unwrap();
             // The relay's link made anew, or the member gone, meanwhile: whoever did that goes on.
@@ -712,7 +712,7 @@ impl ChatLinks {
             };
             *t.link.heard.lock().unwrap() = Instant::now();
             let kept = (t.link.webrtc.clone(), t.link.media.clone(), t.link.hole.is_some(), t.link.proven.clone(), t.link.chat.lock().unwrap().clone());
-            (kept, t.link.trial.clone(), links.insert(id, t.link))
+            (kept, (t.link.trial.clone(), t.link.alive.clone()), links.insert(id, t.link))
         };
         let (webrtc, media, on_hole, proven, chat) = new;
         {
@@ -727,10 +727,7 @@ impl ChatLinks {
             ch.emit_by_name::<()>("send-string", &[&Some(GO)]);
         }
         // Asked for again: one set since the old link was closed was not told of this one.
-        let hook = self.on_link.lock().unwrap().clone();
-        if let Some(f) = hook {
-            f(id, true);
-        }
+        self.tell_open(id, &alive);
         // Its chat frames wait for this (`Hooks::trial`).
         trial.store(false, Ordering::SeqCst);
         let Some(old_link) = old_link else { return true };

@@ -4,9 +4,11 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 ## 0.6.0-beta.7
 
-**See what someone streams before you watch.** Point at a live streamer, beside *Watch*, and a small picture of their stream comes up. It is one still picture of just the screen or window they stream, taken only when somebody asks and at most every 30 seconds, and whoever looks at it is not counted as a viewer. None comes from an older version, from a browser, or while the streamed window is minimized. If you do not want to show yours: *Settings → Streaming → Show a picture of my stream before it is watched*.
+**See what someone streams before you watch.** Point at a live streamer, beside *Watch*, and a small picture of their stream comes up. It is one still picture of just the screen or window they stream, taken only when somebody asks and at most every 30 seconds, and whoever looks at it is not counted as a viewer. None comes from an older version, from a browser, or while the streamed window is minimized, and the web page does not show them. If you do not want to show yours: *Settings → Streaming → Show a picture of my stream before it is watched*.
 
 **A chat does not stay silent with someone whose connection was very quick.** On a busy computer the connection to a friend could be there before the chat was, and the two programs then never said to each other who they are: no messages went between them until the next connection.
+
+**Files in the chat are told apart by whose they are.** Someone in the room could send a file under the same inner number as another person's file, and that one could then not be downloaded. The program and the web page now go by the owner too. Files and downloads you already have stay as they are.
 
 **A stream started right after Backseat itself uses the best video format.** Pressed before Backseat had found out what the graphics card can encode, "Start streaming" went out in H.265 even where AV1 is possible. It now waits those moments.
 

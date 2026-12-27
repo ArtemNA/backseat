@@ -126,6 +126,11 @@ struct Link {
 }
 
 impl Link {
+    /// It opened, and is not closed.
+    fn is_up(&self) -> bool {
+        self.was_open.load(Ordering::SeqCst) && self.alive.load(Ordering::SeqCst)
+    }
+
     fn chat_open(&self) -> bool {
         self.chat.lock().unwrap().as_ref().is_some_and(|c| c.ready_state() == WebRTCDataChannelState::Open)
     }
@@ -574,12 +579,24 @@ impl ChatLinks {
     /// that opens in that moment maybe twice): the chat says who we are only when it hears of a
     /// link, and never would on one that was quicker than its start.
     pub fn on_link(&self, f: impl Fn(PeerId, bool) + Send + Sync + 'static) {
-        let f: OnLink = Arc::new(f);
-        *self.on_link.lock().unwrap() = Some(f.clone());
+        *self.on_link.lock().unwrap() = Some(Arc::new(f));
         // Not under the lock while it runs (it sends on the link).
-        let open: Vec<PeerId> = self.links.lock().unwrap().iter().filter(|(_, l)| l.was_open.load(Ordering::SeqCst) && l.alive.load(Ordering::SeqCst)).map(|(id, _)| *id).collect();
-        for id in open {
-            f(id, true);
+        let open: Vec<_> = self.links.lock().unwrap().iter().filter(|(_, l)| l.is_up()).map(|(id, l)| (*id, l.alive.clone())).collect();
+        for (id, alive) in open {
+            self.tell_open(id, &alive);
+        }
+    }
+
+    /// Says that the link with `id` is open. One that closes in that moment may have said so
+    /// before (`closed`): it is said again, or the chat would keep a member with no link, and say
+    /// nothing on the next one.
+    fn tell_open(&self, id: PeerId, alive: &AtomicBool) {
+        // Not under the lock while it runs (a hook may take a while: round 10).
+        let f = self.on_link.lock().unwrap().clone();
+        let Some(f) = f else { return };
+        f(id, true);
+        if !alive.load(Ordering::SeqCst) && !self.links.lock().unwrap().get(&id).is_some_and(Link::is_up) {
+            f(id, false);
         }
     }
 
@@ -1321,7 +1338,7 @@ impl ChatLinks {
                 }
             });
         }
-        let hooks = Hooks { id, chat: link.chat.clone(), files: link.files.clone(), heard: link.heard.clone(), was_open: link.was_open.clone(), on_text: self.on_text.clone(), on_link: self.on_link.clone(), on_data: self.on_data.clone(), on_clock: self.on_clock.clone(), bind: link.bind.clone(), alive: link.alive.clone(), trial: link.trial.clone(), links: self.me_weak.get().cloned().unwrap_or_default() };
+        let hooks = Hooks { id, chat: link.chat.clone(), files: link.files.clone(), heard: link.heard.clone(), was_open: link.was_open.clone(), on_text: self.on_text.clone(), on_data: self.on_data.clone(), on_clock: self.on_clock.clone(), bind: link.bind.clone(), alive: link.alive.clone(), trial: link.trial.clone(), links: self.me_weak.get().cloned().unwrap_or_default() };
         {
             let h = hooks.clone();
             webrtc.connect("on-data-channel", false, move |v| {
@@ -1896,7 +1913,6 @@ struct Hooks {
     heard: Arc<Mutex<Instant>>,
     was_open: Arc<AtomicBool>,
     on_text: Arc<Mutex<Option<OnText>>>,
-    on_link: Arc<Mutex<Option<OnLink>>>,
     on_data: Arc<Mutex<Option<OnData>>>,
     on_clock: Arc<Mutex<Option<OnClock>>>,
     /// The link's checked certificates (`Link::bind`).
@@ -1916,10 +1932,8 @@ impl Hooks {
                 return;
             }
             eprintln!("chat: link with {} open", self.id);
-            // Not under the lock while it runs (a hook may take a while: round 10).
-            let f = self.on_link.lock().unwrap().clone();
-            if let Some(f) = f {
-                f(self.id, true);
+            if let Some(c) = self.links.upgrade() {
+                c.tell_open(self.id, &self.alive);
             }
         }
     }
@@ -2221,6 +2235,28 @@ mod tests {
         let next = || said.recv_timeout(Duration::from_secs(60));
         assert_eq!(next().as_deref(), Ok("2 hello"));
         assert_eq!(next().as_deref(), Ok("2 again"));
+        both.iter().for_each(|c| c.stop());
+    }
+
+    /// A link that closes just as it is told of is closed for the chat too, whichever comes first.
+    #[test]
+    fn a_link_closing_as_it_is_told_of_is_not_left_open() {
+        let both = pair(|_, _| false);
+        both[1].hello(1);
+        assert!(opens_within(&both, Duration::from_secs(60)));
+        while !both[0].links.lock().unwrap().get(&2).is_some_and(Link::is_up) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (c, last) = (Arc::downgrade(&both[0]), Arc::new(Mutex::new(None)));
+        let l = last.clone();
+        both[0].on_link(move |id, open| {
+            // It closes, and says so, before the chat has taken in that it is open.
+            if let (true, Some(c)) = (open, c.upgrade()) {
+                c.gone(id);
+            }
+            *l.lock().unwrap() = Some(open);
+        });
+        assert_eq!(*last.lock().unwrap(), Some(false));
         both.iter().for_each(|c| c.stop());
     }
 
