@@ -14,6 +14,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use backseat_core::stills::{self, Picture};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -81,11 +83,19 @@ impl Drop for Tip {
     }
 }
 
-/// The tooltip of someone live: a picture of what they stream, asked for as it opens
-/// (`core::stills`). None comes (an older app, not shared, a minimized window): nothing shows.
-pub fn still(app: Arc<backseat_core::App>, streamer: u64) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+/// `row`, of someone live, with a picture of what they stream as its tooltip: under the row, or
+/// over it where there is no room, never on its "Watch".
+pub fn with_still(row: Stateful<Div>, app: Arc<backseat_core::App>, streamer: u64) -> Stateful<Div> {
+    let at = Rc::new(Cell::new(Bounds::default()));
+    let set = at.clone();
+    row.on_prepaint(move |b, _, _| set.set(b)).tooltip(still(app, streamer, at))
+}
+
+/// Asked for as it opens (`core::stills`). None comes (an older app, not shared, a minimized
+/// window): nothing shows.
+fn still(app: Arc<backseat_core::App>, streamer: u64, row: Rc<Cell<Bounds<Pixels>>>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |_, cx| {
-        let app = app.clone();
+        let (app, row) = (app.clone(), row.clone());
         cx.new(|cx| {
             let _look = cx.spawn(async move |me: WeakEntity<StillTip>, cx: &mut AsyncApp| {
                 let ex = cx.background_executor().clone();
@@ -106,7 +116,7 @@ pub fn still(app: Arc<backseat_core::App>, streamer: u64) -> impl Fn(&mut Window
                     ex.timer(Duration::from_secs(1)).await;
                 }
             });
-            StillTip { id: NEXT.fetch_add(1, Ordering::SeqCst), picture: None, _look }
+            StillTip { id: NEXT.fetch_add(1, Ordering::SeqCst), row, picture: None, _look }
         })
         .into()
     }
@@ -114,10 +124,15 @@ pub fn still(app: Arc<backseat_core::App>, streamer: u64) -> impl Fn(&mut Window
 
 struct StillTip {
     id: u64,
+    /// Where the row is that it is of.
+    row: Rc<Cell<Bounds<Pixels>>>,
     picture: Option<Arc<Picture>>,
     /// Ends with the tooltip.
     _look: Task<()>,
 }
+
+/// Between a row and its picture.
+const GAP: f32 = 4.;
 
 /// How long ago a picture was taken.
 fn taken(age: Duration) -> SharedString {
@@ -130,12 +145,13 @@ fn taken(age: Duration) -> SharedString {
 
 impl Render for StillTip {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let (id, picture, owner) = (self.id, self.picture.clone(), window::of(window));
-        // Its place is kept from the start: GPUI puts it where it fits in the window.
-        div().w(px(native::WITH_PICTURE.0)).h(px(native::WITH_PICTURE.1)).on_prepaint(move |b, window, _| {
+        let (id, row, picture, owner) = (self.id, self.row.clone(), self.picture.clone(), window::of(window));
+        div().size(px(1.)).on_prepaint(move |_, window, _| {
             let Some(p) = picture.filter(|_| !dialog::covers(owner)) else { return };
             let text = taken(p.age());
-            native::show(owner, Some(p), &text, (f32::from(b.origin.x), f32::from(b.origin.y)), window.scale_factor(), || OWNER.store(id, Ordering::SeqCst));
+            let row = row.get();
+            let (x, top, bottom) = (f32::from(row.left()), f32::from(row.top()), f32::from(row.bottom()));
+            native::show(owner, Some((p, top - GAP)), &text, (x, bottom + GAP), window.scale_factor(), || OWNER.store(id, Ordering::SeqCst));
         })
     }
 }

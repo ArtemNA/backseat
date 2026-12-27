@@ -1663,7 +1663,7 @@ mod icon_tests {
         for (path, text) in super::sources() {
             for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with("//")) {
                 for after in line.split(mark).skip(1) {
-                    assert!(after.starts_with("tip(") || after.starts_with("tip::tip(") || after.starts_with("crate::tip::tip(") || after.starts_with("crate::tip::still("), "{}:{}: {line}", path.display(), n + 1);
+                    assert!(after.starts_with("tip(") || after.starts_with("tip::tip(") || after.starts_with("crate::tip::tip(") || after.starts_with("still("), "{}:{}: {line}", path.display(), n + 1);
                 }
             }
         }

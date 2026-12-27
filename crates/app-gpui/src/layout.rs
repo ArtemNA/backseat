@@ -541,7 +541,7 @@ impl Shell {
                             .children(streams.iter().map(|p| {
                                 let id = p.id;
                                 live_row(SharedString::from(format!("ch-live-{id}")), &p.name, p.name.clone(), p.live_secs, p.game.clone(), false)
-                                    .when(still_shown(p), |d| d.tooltip(crate::tip::still(self.core.clone(), id)))
+                                    .when(still_shown(p), |d| crate::tip::with_still(d, self.core.clone(), id))
                                     .child(if p.watching {
                                         div().flex_none().text_xs().text_color(rgb(color::muted())).child(t("lay.watching")).into_any_element()
                                     } else if p.streams == Some(false) {
@@ -1189,7 +1189,7 @@ impl Shell {
                     .child(div().size_2().rounded_full().bg(rgb(color::live())))
                     .child(div().text_color(rgb(color::text())).child(p.name.clone()))
                     .child(if p.streams == Some(false) { no_stream_mark(id).into_any_element() } else { div().text_color(rgb(color::accent())).child(t("card.watch")).into_any_element() })
-                    .when(still_shown(p), |d| d.tooltip(crate::tip::still(self.core.clone(), id)))
+                    .when(still_shown(p), |d| crate::tip::with_still(d, self.core.clone(), id))
                     .on_click(cx.listener(move |s, _, _, cx| s.watch_stream(id, cx)))
             }))
         })

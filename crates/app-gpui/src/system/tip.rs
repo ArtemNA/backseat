@@ -33,9 +33,9 @@ fn font(scale: f32) -> HFONT {
     unsafe { CreateFontW(-(12. * scale).round() as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI")) }
 }
 
-/// Shows `text`, under `picture` if there is one, at `at` (logical pixels in the client area of
-/// `owner`). `ready` runs once it is sure to show. False: no window.
-pub fn show(owner: isize, picture: Option<Arc<Picture>>, text: &str, at: (f32, f32), scale: f32, ready: impl FnOnce()) -> bool {
+/// Shows `text` at `at` (logical pixels in the client area of `owner`), under a picture if there is
+/// one; that one ends at the height given with it instead, where the monitor has no room below. `ready` runs once it is sure to show. False: no window.
+pub fn show(owner: isize, picture: Option<(Arc<Picture>, f32)>, text: &str, at: (f32, f32), scale: f32, ready: impl FnOnce()) -> bool {
     let text: Vec<u16> = text.encode_utf16().collect();
     let owner = HWND(owner as *mut _);
     let mut slot = WINDOW.lock().unwrap();
@@ -62,13 +62,17 @@ pub fn show(owner: isize, picture: Option<Arc<Picture>>, text: &str, at: (f32, f
         };
         let mut p = POINT { x: (at.0 * scale) as i32, y: (at.1 * scale) as i32 };
         let _ = ClientToScreen(owner, &mut p);
+        let over = picture.as_ref().map(|(_, end)| p.y - ((at.1 - end) * scale) as i32 - hh);
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         if GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
             p.x = p.x.min(mi.rcWork.right - w).max(mi.rcWork.left);
+            if let Some(y) = over.filter(|y| p.y + hh > mi.rcWork.bottom && *y >= mi.rcWork.top) {
+                p.y = y;
+            }
             p.y = p.y.min(mi.rcWork.bottom - hh).max(mi.rcWork.top);
         }
         let kind = if picture.is_some() { "picture " } else { "" };
-        *CONTENT.lock().unwrap() = Content { picture, text, scale };
+        *CONTENT.lock().unwrap() = Content { picture: picture.map(|(p, _)| p), text, scale };
         // Owned by the window it is said in: above it and its videos, under what is above it.
         SetWindowLongPtrW(h, GWLP_HWNDPARENT, owner.0 as isize);
         ready();
