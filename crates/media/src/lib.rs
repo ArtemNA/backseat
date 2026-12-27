@@ -58,13 +58,36 @@ pub fn init() {
     platform::init_timer();
     use_bundled_plugins();
     gst::init().expect("GStreamer init failed");
+    find_lost_plugins();
+}
+
+/// What a link with a member is made of.
+const LINK_PLUGINS: [&str; 9] = ["coreelements", "app", "webrtc", "rtpmanager", "rtp", "nice", "dtls", "srtp", "sctp"];
+
+/// GStreamer goes through its plugin folder at each start, and a folder it cannot list at that
+/// moment is to it one without plugins: the program ran on with no way to link with anyone, and
+/// the list on disk was emptied too (once in some hundreds of starts of the tests' programs, on
+/// a busy PC). So it looks again when the plugins every link needs are missing. True: all there.
+fn find_lost_plugins() -> bool {
+    let lost = || LINK_PLUGINS.into_iter().filter(|p| gst::Registry::get().find_plugin(p).is_none()).collect::<Vec<_>>();
+    for wait in [0, 100, 400, 1000, 2000] {
+        let names = lost();
+        if names.is_empty() {
+            return true;
+        }
+        eprintln!("GStreamer started without {}: looking again", names.join(", "));
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        // Safety: GStreamer is started. (The bindings leave this call out.)
+        unsafe { gst::ffi::gst_update_registry() };
+    }
+    lost().is_empty()
 }
 
 /// Loads the plugins a link with a member is made of. Loaded by the first link instead, they
 /// waited up to 400 ms while the encoders were tried (Windows seems to load one DLL at a time),
 /// and the room's messages waited with them. Blocks: call it off the threads that must answer.
 pub fn load_link_plugins() {
-    for name in ["coreelements", "app", "webrtc", "rtpmanager", "rtp", "nice", "dtls", "srtp", "sctp"] {
+    for name in LINK_PLUGINS {
         if let Err(e) = gst::Plugin::load_by_name(name) {
             eprintln!("plugin {name}: {e}");
         }
@@ -100,6 +123,52 @@ mod sctp_tests {
     fn an_association_is_held() {
         super::init();
         assert!(super::keep_sctp_up());
+    }
+}
+
+#[cfg(test)]
+mod lost_plugin_tests {
+    use std::path::Path;
+
+    /// In a process of its own (started by the test below): GStreamer starts while its plugin
+    /// folder shows nothing, and the plugins are there after that.
+    #[test]
+    fn child_starts_without_plugins() {
+        let Some(dir) = std::env::var_os("BACKSEAT_TEST_LOST_PLUGINS") else { return };
+        let dir = Path::new(&dir);
+        gst::init().unwrap();
+        assert!(gst::ElementFactory::find("webrtcbin").is_none(), "the folder was to be empty");
+        for f in std::fs::read_dir(dir.join("aside")).unwrap() {
+            let f = f.unwrap();
+            std::fs::rename(f.path(), dir.join("plugins").join(f.file_name())).unwrap();
+        }
+        assert!(super::find_lost_plugins());
+        assert!(gst::ElementFactory::find("webrtcbin").is_some());
+    }
+
+    #[test]
+    fn a_start_that_saw_no_plugins_finds_them() {
+        super::init();
+        let dir = std::env::temp_dir().join(format!("backseat-lost-plugins-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        std::fs::create_dir_all(dir.join("aside")).unwrap();
+        for p in super::LINK_PLUGINS {
+            let file = gst::Registry::get().find_plugin(p).unwrap().filename().unwrap();
+            std::fs::copy(&file, dir.join("aside").join(file.file_name().unwrap())).unwrap();
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "lost_plugin_tests::child_starts_without_plugins", "--nocapture"])
+            .env("BACKSEAT_TEST_LOST_PLUGINS", &dir)
+            .env("GST_REGISTRY_1_0", dir.join("registry.bin"))
+            .env("GST_PLUGIN_SYSTEM_PATH_1_0", dir.join("plugins"))
+            .env_remove("GST_PLUGIN_PATH_1_0")
+            .env_remove("GST_PLUGIN_PATH")
+            .env_remove("GST_REGISTRY_UPDATE")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
     }
 }
 
