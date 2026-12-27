@@ -6,12 +6,16 @@
 //! STREAMER_DEBUG_TIPS_INLINE: drawn by GPUI in the window, as before (the spoiled variant).
 
 use crate::color;
+use crate::i18n::{t, tf};
 use crate::system::{dialog, tip as native, window};
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use backseat_core::stills::{self, Picture};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// Whose text is on the window (0: nobody's).
 static OWNER: AtomicU64 = AtomicU64::new(0);
@@ -77,6 +81,71 @@ impl Drop for Tip {
     }
 }
 
+/// The tooltip of someone live: a picture of what they stream, asked for as it opens
+/// (`core::stills`). None comes (an older app, not shared, a minimized window): nothing shows.
+pub fn still(app: Arc<backseat_core::App>, streamer: u64) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |_, cx| {
+        let app = app.clone();
+        cx.new(|cx| {
+            let _look = cx.spawn(async move |me: WeakEntity<StillTip>, cx: &mut AsyncApp| {
+                let ex = cx.background_executor().clone();
+                let picture = loop {
+                    let app = app.clone();
+                    match cx.update(|cx| crate::background::start(cx, "a stream's picture", move || stills::picture(&app, streamer))).await {
+                        Ok(Some(p)) => break p,
+                        Ok(None) => ex.timer(Duration::from_millis(100)).await,
+                        Err(_) => return,
+                    }
+                };
+                // Then only its age changes.
+                loop {
+                    let picture = picture.clone();
+                    if me.update(cx, |t, cx| { t.picture = Some(picture); cx.notify() }).is_err() {
+                        return;
+                    }
+                    ex.timer(Duration::from_secs(1)).await;
+                }
+            });
+            StillTip { id: NEXT.fetch_add(1, Ordering::SeqCst), picture: None, _look }
+        })
+        .into()
+    }
+}
+
+struct StillTip {
+    id: u64,
+    picture: Option<Arc<Picture>>,
+    /// Ends with the tooltip.
+    _look: Task<()>,
+}
+
+/// How long ago a picture was taken.
+fn taken(age: Duration) -> SharedString {
+    match age.as_secs() {
+        0..=1 => t("still.now"),
+        s @ 2..=59 => tf("still.secs", &[("s", &s)]),
+        s => tf("still.ago", &[("t", &crate::how_long(s))]),
+    }
+}
+
+impl Render for StillTip {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let (id, picture, owner) = (self.id, self.picture.clone(), window::of(window));
+        // Its place is kept from the start: GPUI puts it where it fits in the window.
+        div().w(px(native::WITH_PICTURE.0)).h(px(native::WITH_PICTURE.1)).on_prepaint(move |b, window, _| {
+            let Some(p) = picture.filter(|_| !dialog::covers(owner)) else { return };
+            let text = taken(p.age());
+            native::show(owner, Some(p), &text, (f32::from(b.origin.x), f32::from(b.origin.y)), window.scale_factor(), || OWNER.store(id, Ordering::SeqCst));
+        })
+    }
+}
+
+impl Drop for StillTip {
+    fn drop(&mut self) {
+        hide(self.id);
+    }
+}
+
 /// A menu or a dialog opens: a tooltip of the window under it goes.
 pub fn clear() {
     let id = OWNER.load(Ordering::SeqCst);
@@ -98,7 +167,7 @@ fn hide(id: u64) {
 
 /// Shows `text` at `at` (logical pixels inside `owner`) as `id`'s. False: no window.
 fn show(owner: isize, id: u64, text: &str, at: (f32, f32), scale: f32) -> bool {
-    native::show(owner, text, at, scale, || OWNER.store(id, Ordering::SeqCst))
+    native::show(owner, None, text, at, scale, || OWNER.store(id, Ordering::SeqCst))
 }
 
 /// Says `text` at once by the pointer (`at`, in the main window) for `COPIED`: what a click did.

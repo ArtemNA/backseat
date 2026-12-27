@@ -68,6 +68,9 @@ good connection) and the picture as sharp as your upload allows.
 - **Each viewer chooses.** Viewers can ask for less than you stream (for a slow
   connection), never more. One viewer's slow internet never slows the others down.
 - **A screen or one window**, with all sound, only that program's sound, or none.
+- **A look before you watch:** point at someone live and a small still picture of just what
+  they stream comes up, a new one every 30 seconds at most. It can be turned off in the
+  settings, for your own stream.
 - **Change the stream while live:** another window, resolution, frame rate or bitrate, and
   nobody has to reconnect.
 - **The stream comes first:** it fills the window's middle, new chat messages float over

@@ -1,8 +1,9 @@
-//! The one small window tooltips show in (`crate::tip`): above the videos and the menus, never
-//! above other programs.
+//! The one small window tooltips show in (`crate::tip`), a text or a picture with its caption:
+//! above the videos and the menus, never above other programs.
 
 use crate::color;
-use std::sync::Mutex;
+use backseat_core::stills::Picture;
+use std::sync::{Arc, Mutex};
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL};
@@ -12,17 +13,29 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// A text wider than this (logical pixels) takes more lines.
 pub const MAX_W: f32 = 300.;
 
-/// The window, once made; the text in it and its scale.
+/// A picture's size (logical pixels), and with what is around it.
+const PICTURE: (f32, f32) = (320., 180.);
+pub const WITH_PICTURE: (f32, f32) = (PICTURE.0 + 16., PICTURE.1 + 36.);
+
+#[derive(Clone)]
+struct Content {
+    /// Above the text.
+    picture: Option<Arc<Picture>>,
+    text: Vec<u16>,
+    scale: f32,
+}
+
+/// The window, once made; what is in it.
 static WINDOW: Mutex<isize> = Mutex::new(0);
-static TEXT: Mutex<(Vec<u16>, f32)> = Mutex::new((Vec::new(), 1.));
+static CONTENT: Mutex<Content> = Mutex::new(Content { picture: None, text: Vec::new(), scale: 1. });
 
 fn font(scale: f32) -> HFONT {
     unsafe { CreateFontW(-(12. * scale).round() as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI")) }
 }
 
-/// Shows `text` at `at` (logical pixels in the client area of `owner`). `ready` runs once it is sure to
-/// show. False: no window.
-pub fn show(owner: isize, text: &str, at: (f32, f32), scale: f32, ready: impl FnOnce()) -> bool {
+/// Shows `text`, under `picture` if there is one, at `at` (logical pixels in the client area of
+/// `owner`). `ready` runs once it is sure to show. False: no window.
+pub fn show(owner: isize, picture: Option<Arc<Picture>>, text: &str, at: (f32, f32), scale: f32, ready: impl FnOnce()) -> bool {
     let text: Vec<u16> = text.encode_utf16().collect();
     let owner = HWND(owner as *mut _);
     let mut slot = WINDOW.lock().unwrap();
@@ -43,7 +56,10 @@ pub fn show(owner: isize, text: &str, at: (f32, f32), scale: f32, ready: impl Fn
         let _ = DeleteObject(f.into());
         ReleaseDC(Some(h), dc);
         let (px, py) = pad(scale);
-        let (w, hh) = (r.right + 2 * px, r.bottom + 2 * py);
+        let (w, hh) = match &picture {
+            Some(_) => ((WITH_PICTURE.0 * scale) as i32, (WITH_PICTURE.1 * scale) as i32),
+            None => (r.right + 2 * px, r.bottom + 2 * py),
+        };
         let mut p = POINT { x: (at.0 * scale) as i32, y: (at.1 * scale) as i32 };
         let _ = ClientToScreen(owner, &mut p);
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -51,14 +67,15 @@ pub fn show(owner: isize, text: &str, at: (f32, f32), scale: f32, ready: impl Fn
             p.x = p.x.min(mi.rcWork.right - w).max(mi.rcWork.left);
             p.y = p.y.min(mi.rcWork.bottom - hh).max(mi.rcWork.top);
         }
-        *TEXT.lock().unwrap() = (text, scale);
+        let kind = if picture.is_some() { "picture " } else { "" };
+        *CONTENT.lock().unwrap() = Content { picture, text, scale };
         // Owned by the window it is said in: above it and its videos, under what is above it.
         SetWindowLongPtrW(h, GWLP_HWNDPARENT, owner.0 as isize);
         ready();
         let ok = SetWindowPos(h, Some(HWND_TOP), p.x, p.y, w, hh, SWP_NOACTIVATE | SWP_SHOWWINDOW).is_ok();
         let _ = InvalidateRect(Some(h), None, true);
         if backseat_core::testing() {
-            eprintln!("tip: shown {w}x{hh} at {},{}", p.x, p.y);
+            eprintln!("tip: shown {kind}{w}x{hh} at {},{}", p.x, p.y);
         }
         ok
     }
@@ -66,6 +83,7 @@ pub fn show(owner: isize, text: &str, at: (f32, f32), scale: f32, ready: impl Fn
 
 pub fn hide() {
     let h = *WINDOW.lock().unwrap();
+    CONTENT.lock().unwrap().picture = None;
     unsafe {
         let _ = ShowWindow(HWND(h as *mut _), SW_HIDE);
     }
@@ -99,7 +117,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             let dc = BeginPaint(h, &mut ps);
             let mut r = RECT::default();
             let _ = GetClientRect(h, &mut r);
-            let (mut text, scale) = TEXT.lock().unwrap().clone();
+            let Content { picture, mut text, scale } = CONTENT.lock().unwrap().clone();
             for (inset, c) in [(0, color::line()), (1, color::popup())] {
                 let b = CreateSolidBrush(bgr(c));
                 FillRect(dc, &RECT { left: inset, top: inset, right: r.right - inset, bottom: r.bottom - inset }, b);
@@ -109,7 +127,16 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             let old = SelectObject(dc, f.into());
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, bgr(color::text()));
-            let (px, py) = pad(scale);
+            let (px, mut py) = pad(scale);
+            if let Some(p) = picture {
+                let (w, high) = ((PICTURE.0 * scale) as i32, (PICTURE.1 * scale) as i32);
+                let mut bi = BITMAPINFO::default();
+                // Negative height: rows are top-down.
+                bi.bmiHeader = BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: p.width as i32, biHeight: -(p.height as i32), biPlanes: 1, biBitCount: 32, ..Default::default() };
+                SetStretchBltMode(dc, HALFTONE);
+                StretchDIBits(dc, px, px, w, high, 0, 0, p.width as i32, p.height as i32, Some(p.pixels.as_ptr() as *const _), &bi, DIB_RGB_COLORS, SRCCOPY);
+                py = px + high + py;
+            }
             let mut t = RECT { left: px, top: py, right: r.right - px + 1, bottom: r.bottom };
             DrawTextW(dc, &mut text, &mut t, DT_WORDBREAK | DT_NOPREFIX);
             SelectObject(dc, old);

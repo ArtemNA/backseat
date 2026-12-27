@@ -566,7 +566,7 @@ impl Chat {
     }
 }
 
-/// An event for the page; None for what it does not show (direct connections).
+/// An event for the page; None for what it does not show (direct connections, pictures of streams).
 fn shown(e: Event) -> Option<Value> {
     Some(match e {
         Event::Message { msg, live } => json!({ "type": "message", "message": msg, "live": live }),
@@ -583,7 +583,7 @@ fn shown(e: Event) -> Option<Value> {
         // (Held until now as `uninvited`: the same as one trusted from the start.)
         Event::Invited { peer, key, name } => json!({ "type": "peer", "peer": peer, "key": key, "name": name, "trusted": true, "uninvited": false }),
         Event::TooOld { peer } => json!({ "type": "too-old", "peer": peer }),
-        Event::File { .. } | Event::Upload { .. } | Event::Direct { .. } => return None,
+        Event::File { .. } | Event::Upload { .. } | Event::Direct { .. } | Event::StillAsked { .. } | Event::Still { .. } => return None,
     })
 }
 

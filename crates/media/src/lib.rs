@@ -24,6 +24,7 @@ pub mod direct;
 pub mod signal;
 pub mod since;
 pub mod stats;
+pub mod still;
 pub mod thumbs;
 pub mod viewer;
 pub mod videolink;

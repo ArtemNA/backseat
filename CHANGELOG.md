@@ -2,6 +2,10 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.6.0-beta.7
+
+**See what someone streams before you watch.** Point at a live streamer, beside *Watch*, and a small picture of their stream comes up. It is one still picture of just the screen or window they stream, taken only when somebody asks and at most every 30 seconds, and whoever looks at it is not counted as a viewer. None comes from an older version, from a browser, or while the streamed window is minimized. If you do not want to show yours: *Settings → Streaming → Show a picture of my stream before it is watched*.
+
 ## 0.6.0-beta.6
 
 **Backseat does not close by itself as a connection ends.** Three faults around the end of a connection between two people (a restart of the friend's app, a break, a message still on its way) could, rarely, end the whole program.

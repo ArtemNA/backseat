@@ -19,6 +19,8 @@ pub enum Group {
     Voice,
     /// Our stream.
     Stream,
+    /// Pictures of our stream for those who ask (`stills`).
+    Still,
     /// The file with the settings and rooms (`state_update`).
     Settings,
     /// What we send to one chat ("room:..." or "dm:...", `chat::model`).

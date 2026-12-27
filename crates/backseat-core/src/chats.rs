@@ -815,6 +815,12 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
     if let Event::Hidden { rooms } = e {
         return crate::hidden::heard(rooms);
     }
+    if let Event::StillAsked { peer } = e {
+        return crate::stills::asked(room, peer);
+    }
+    if let Event::Still { peer, ms, jpeg } = e {
+        return crate::stills::came(room, peer, ms, &jpeg);
+    }
     if let Event::Message { msg, .. } = &e {
         *NEW_IN.lock().unwrap().entry(msg.conv.clone()).or_default() |= msg.author == my;
     }
@@ -931,7 +937,7 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
         Event::PeerGone { peer } if engine.upgrade().is_some_and(|x| x.hides(peer)) => st.uploads.values_mut().for_each(|m| {
             m.remove(&peer);
         }),
-        Event::Delivered { .. } | Event::PeerGone { .. } | Event::File { .. } | Event::Busy { .. } | Event::Hidden { .. } | Event::Read | Event::Folded { .. } | Event::Cancelled { .. } => {}
+        Event::Delivered { .. } | Event::PeerGone { .. } | Event::File { .. } | Event::Busy { .. } | Event::Hidden { .. } | Event::Read | Event::Folded { .. } | Event::Cancelled { .. } | Event::StillAsked { .. } | Event::Still { .. } => {}
     }
     drop(st);
     if count_again {
@@ -969,6 +975,19 @@ pub(crate) fn push_event(room: &str, event: &'static str) {
 /// Sends a direct connection's step to `key` over room `room`'s chat links (`dm_direct`).
 pub(crate) fn send_direct(room: &str, key: &str, what: &str, id: &str, text: &str) -> bool {
     engine(room).filter(|(_, alive)| *alive).is_some_and(|(e, _)| e.send_direct(key, what, id, text))
+}
+
+/// Asks the member `peer` for a picture of their stream (`stills`).
+pub(crate) fn ask_still(room: &str, peer: u64) {
+    if let Some((e, true)) = engine(room) {
+        e.ask_still(peer);
+    }
+}
+
+pub(crate) fn send_still(room: &str, peer: u64, ms: u64, jpeg: &str) {
+    if let Some((e, true)) = engine(room) {
+        e.send_still(peer, ms, jpeg);
+    }
 }
 
 /// Whether an animated picture (GIF or WebP) of `w`x`h` may be drawn: its blocks sound

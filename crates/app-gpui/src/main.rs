@@ -246,6 +246,14 @@ pub(crate) fn set_setting(key: &str, value: serde_json::Value) {
     });
 }
 
+/// The setting: whether others see a picture of our stream before they watch it.
+pub(crate) const STILL: &str = "stream_still";
+
+/// Unless turned off.
+pub(crate) fn still_shared(settings: &serde_json::Map<String, serde_json::Value>) -> bool {
+    settings.get(STILL).and_then(|v| v.as_bool()) != Some(false)
+}
+
 /// What to say of a state file that gave nothing.
 fn state_lost_text(lost: &core::StateLost) -> SharedString {
     match lost {
@@ -1655,7 +1663,7 @@ mod icon_tests {
         for (path, text) in super::sources() {
             for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with("//")) {
                 for after in line.split(mark).skip(1) {
-                    assert!(after.starts_with("tip(") || after.starts_with("tip::tip(") || after.starts_with("crate::tip::tip("), "{}:{}: {line}", path.display(), n + 1);
+                    assert!(after.starts_with("tip(") || after.starts_with("tip::tip(") || after.starts_with("crate::tip::tip(") || after.starts_with("crate::tip::still("), "{}:{}: {line}", path.display(), n + 1);
                 }
             }
         }
@@ -1797,6 +1805,9 @@ fn main() {
     // Started as the video process of a watched stream: that and nothing else.
     #[cfg(windows)]
     media::videoproc::run_if_asked();
+    // Started to take one picture of our stream: that and nothing else.
+    #[cfg(windows)]
+    media::still::run_if_asked();
     // STREAMER_APP_TEST_PROFILE "export|FILE" (with the history; then quits) or "import|FILE"
     // (taken as "Import and restart" takes it; this start puts it in place): the settings'
     // buttons without Windows' file picker (a crutch, on purpose: no dialog on the hidden
@@ -1823,6 +1834,7 @@ fn main() {
     if settings().get("tray").and_then(|v| v.as_bool()) == Some(false) {
         core.close_to_tray.store(false, Ordering::SeqCst);
     }
+    core::stills::set_allowed(still_shared(&settings()));
     autostart::sync();
     // Started with Windows and asked to stay in the tray: the window is hidden; the tray (or a
     // later start) shows it.

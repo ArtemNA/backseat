@@ -119,6 +119,11 @@ enum Frame {
     Hidden { rooms: Vec<HiddenRoom> },
     /// This one is not: the members with the keys `by` have it, or a phone was `told` of it.
     Kept { id: String, by: Vec<String>, #[serde(default)] told: bool },
+    /// Asks a streamer for one picture of what they stream (`Engine::ask_still`). One older than
+    /// 0.6.0-beta.7 ignores it, and no answer means no picture.
+    Still {},
+    /// The picture asked for: a JPEG in base64, taken `ms` ago.
+    Stilled { ms: u64, jpeg: String },
 }
 
 /// A choice of the person: whether they are hidden in room `room`, made at `at` (ms). Of two for
@@ -137,6 +142,10 @@ pub const MAX_HIDDEN_ROOMS: usize = 200;
 const MAX_DIRECT_TEXT: usize = 16_000;
 /// Frames kept of a member who waits to be let in (`Peer::early`).
 const MAX_EARLY: usize = 8;
+/// The longest picture of a stream (`Frame::Stilled`), base64, so that its frame fits `MAX_FRAME`.
+pub const MAX_STILL: usize = 56_000;
+/// A member's asks for a picture of our stream are answered no more often than this.
+const STILL_EVERY_MS: i64 = 2_000;
 const DIRECT_KINDS: [&str; 4] = ["invite", "answer", "decline", "cancel"];
 
 pub(crate) fn frame_fget(file: &str, xfer: u64, offset: u64, rate: u64) -> String {
@@ -251,6 +260,11 @@ pub enum Event {
     Hidden { rooms: Vec<HiddenRoom> },
     /// A member (proven `key`) sent a direct connection's step (`Frame::Direct`).
     Direct { peer: PeerId, key: String, name: String, what: String, id: String, text: String },
+    /// A member asks for a picture of our stream (`Engine::send_still` answers).
+    StillAsked { peer: PeerId },
+    /// A picture of a member's stream that we asked for (`Engine::ask_still`), taken `ms` ago: a
+    /// JPEG in base64, not looked into yet.
+    Still { peer: PeerId, ms: u64, jpeg: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,6 +343,9 @@ struct Peer {
     asked_at: i64,
     /// Live messages from them this second: (second, count).
     rate: (i64, u32),
+    /// When they last asked for a picture of our stream, and whether one of theirs is awaited.
+    still_asked_at: i64,
+    still_wanted: bool,
     /// The post-quantum handshake (`seal`): our one-time keys and hello part, theirs, and the
     /// encapsulation we made to them (its secret, and what we sent).
     #[cfg(pq)]
@@ -1324,6 +1341,25 @@ impl Engine {
         true
     }
 
+    /// Asks the member `peer` for one picture of their stream (`Event::Still`); false when chat
+    /// does not go both ways with them.
+    pub fn ask_still(&self, peer: PeerId) -> bool {
+        match self.inner.lock().unwrap().peers.get_mut(&peer).filter(|p| p.admitted) {
+            Some(p) => p.still_wanted = true,
+            None => return false,
+        }
+        self.send_frame(peer, &frame(&Frame::Still {}));
+        true
+    }
+
+    /// Answers `Event::StillAsked`: our stream's picture (a JPEG in base64), taken `ms` ago.
+    pub fn send_still(&self, peer: PeerId, ms: u64, jpeg: &str) {
+        let may = self.inner.lock().unwrap().peers.get(&peer).is_some_and(|p| p.admitted);
+        if may && jpeg.len() <= MAX_STILL {
+            self.send_frame(peer, &frame(&Frame::Stilled { ms, jpeg: jpeg.into() }));
+        }
+    }
+
     /// The link with `peer` closed (they left, or it is made anew).
     pub fn link_closed(&self, peer: PeerId) {
         let gone = self.inner.lock().unwrap().peers.remove(&peer).is_some_and(|p| p.proven);
@@ -1375,6 +1411,8 @@ impl Engine {
                 asked: HashSet::new(),
                 asked_at: 0,
                 rate: (0, 0),
+                still_asked_at: 0,
+                still_wanted: false,
                 #[cfg(pq)]
                 pq: match pq {
                     Some((eph, h)) => PeerPq { eph: Some(eph), mine: Some(h), ..Default::default() },
@@ -1832,6 +1870,10 @@ impl Engine {
                 }
                 return;
             }
+            // Of now only: nothing to ask for again later.
+            if matches!(f, Frame::Still {} | Frame::Stilled { .. }) {
+                return;
+            }
             p.missed = true;
             // A file asked for by one who waits to be let in: asked again by itself later.
             if let (true, Frame::Fget { xfer, .. }) = (p.proven, &f) {
@@ -1844,6 +1886,18 @@ impl Engine {
             Frame::Direct { what, id, text } => {
                 if DIRECT_KINDS.contains(&what.as_str()) && !id.is_empty() && id.len() <= 32 && text.len() <= MAX_DIRECT_TEXT {
                     events.push(Event::Direct { peer, key, name: p.name.clone(), what, id, text });
+                }
+            }
+            Frame::Still {} => {
+                if now - p.still_asked_at >= STILL_EVERY_MS {
+                    p.still_asked_at = now;
+                    events.push(Event::StillAsked { peer });
+                }
+            }
+            // Only one that was asked for, once.
+            Frame::Stilled { ms, jpeg } => {
+                if std::mem::take(&mut p.still_wanted) && jpeg.len() <= MAX_STILL {
+                    events.push(Event::Still { peer, ms, jpeg });
                 }
             }
             Frame::Push { device, to } => {
@@ -2385,6 +2439,49 @@ pub(crate) mod tests {
         // The clock set back by an hour: the time is as it says.
         n.clock.fetch_sub(3_600_000, Ordering::SeqCst);
         assert_eq!(n.engines[&1].send(&room_conv("r"), "back", None).unwrap().ts, n.clock.load(Ordering::SeqCst));
+    }
+
+    /// A picture of a stream goes only between members let in, only when asked for, one for each
+    /// ask, and not to one who asks without a pause.
+    #[test]
+    fn a_streams_picture_is_asked_for_and_comes_once() {
+        let mut n = people(&[(1, "A"), (2, "B")]);
+        assert!(!n.engines[&1].ask_still(2), "no link");
+        n.link(1, 2);
+        let got = |id: PeerId| std::mem::take(&mut *n.events[&id].lock().unwrap()).into_iter().filter(|e| matches!(e, Event::StillAsked { .. } | Event::Still { .. })).collect::<Vec<_>>();
+        // The biggest one there may be, and the sealed link carries it.
+        let jpeg = "x".repeat(MAX_STILL);
+        assert!(frame(&Frame::Stilled { ms: u64::MAX, jpeg: jpeg.clone() }).len() <= MAX_FRAME);
+        n.engines[&2].send_still(1, 5, &jpeg);
+        n.pump();
+        assert_eq!(got(1), [], "not asked for");
+        assert!(n.engines[&1].ask_still(2) && n.engines[&1].ask_still(2));
+        n.pump();
+        assert_eq!(got(2), [Event::StillAsked { peer: 1 }], "the second at once is not looked at");
+        n.engines[&2].send_still(1, 5, &jpeg);
+        n.engines[&2].send_still(1, 6, &jpeg);
+        n.pump();
+        assert_eq!(got(1), [Event::Still { peer: 2, ms: 5, jpeg: jpeg.clone() }]);
+        n.clock.fetch_add(STILL_EVERY_MS, Ordering::SeqCst);
+        n.engines[&1].ask_still(2);
+        n.pump();
+        assert_eq!(got(2).len(), 1);
+        n.engines[&2].send_still(1, 5, &"x".repeat(MAX_STILL + 1));
+        n.pump();
+        assert_eq!(got(1), [], "too big");
+    }
+
+    /// One who waits to be let in gets no picture of a stream, and no word that one was asked for.
+    #[test]
+    fn a_streams_picture_waits_for_trust() {
+        let mut n = people(&[(1, "A"), (2, "B")]);
+        n.engines[&2].admit_by_app();
+        n.link(1, 2);
+        n.engines[&1].ask_still(2);
+        n.pump();
+        n.engines[&2].send_still(1, 5, "x");
+        n.pump();
+        assert!([1, 2].iter().all(|id| !n.events[id].lock().unwrap().iter().any(|e| matches!(e, Event::StillAsked { .. } | Event::Still { .. }))));
     }
 
     /// What a hidden member gets is not counted until they are seen, neither at once nor caught up

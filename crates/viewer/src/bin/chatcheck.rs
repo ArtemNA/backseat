@@ -11,6 +11,9 @@
 //! `--watch NAME --cycles N [--on S --off S]` watches NAME's stream N times (headless), each
 //! for S s, printing the frames each time; `--blast KB` sends that many KB a second of raw data
 //! on each link's file channel beside the texts (received bytes are printed).
+//!
+//! `--stills DIR` (with `--db` and `--key`) asks every member for a picture of their stream every
+//! 3 s; those that come are printed and written there as NUMBER.txt (a JPEG in base64).
 
 use media::chat::LinkState;
 use media::config::IceConfig;
@@ -19,7 +22,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: chatcheck --server ws://HOST:PORT/ws [--room NAME] [--name NAME] [--stun stun://HOST:PORT|none] [--seconds 30] [--leave-after 0] [--stream 720p30] [--watch NAME --cycles 20 --on 6 --off 3] [--blast KB] [--give PROFILE] [--db PATH --key PATH [--script \"T:room:TEXT;T:dm:NAME:TEXT\"]]";
+/// Pictures of streams that came (`--stills`).
+static STILLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+const USAGE: &str = "usage: chatcheck --server ws://HOST:PORT/ws [--room NAME] [--name NAME] [--stun stun://HOST:PORT|none] [--seconds 30] [--leave-after 0] [--stream 720p30] [--watch NAME --cycles 20 --on 6 --off 3] [--blast KB] [--give PROFILE] [--db PATH --key PATH [--script \"T:room:TEXT;T:dm:NAME:TEXT\"] [--stills DIR]]";
 
 /// One scripted step at `at` s: a text to the room (`to` None) or privately to the member
 /// named; `kind` "share" (text: a file's path) or "getall" (download every file seen).
@@ -95,6 +101,7 @@ fn main() {
     // Voice: in it all along with a tone (`--voice HZ`).
     let mut voice_tone = None::<f64>;
     let mut stream_kbit = 3000u32;
+    let mut stills = None::<String>;
     #[cfg(windows)]
     let mut give = None::<String>;
     // Media waits for the chat's link proof, as in the app (`--prove 1`, with --db and --key).
@@ -116,6 +123,7 @@ fn main() {
             #[cfg(windows)]
             "--give" => give = Some(val),
             "--downloads" => downloads = Some(val),
+            "--stills" => stills = Some(val),
             // File limits as the app sets them while live or in voice: "UP DOWN" bytes a second.
             "--stream" => stream = Some(val),
             "--watch" => watch = Some(val),
@@ -248,6 +256,7 @@ fn main() {
             let store = chat::SqliteStore::open(std::path::Path::new(&db)).expect("chat store");
             let links: Weak<media::chat::ChatLinks> = Arc::downgrade(&chat);
             let proofs = links.clone();
+            let stills_to = stills.clone();
             if prove {
                 chat.require_proof();
             }
@@ -293,6 +302,14 @@ fn main() {
                     chat::Event::Busy { peer, since, now } => println!("chatbusy {peer} {since:?} {now}"),
                     chat::Event::Hidden { rooms } => println!("chathidden {}", rooms.iter().filter(|r| r.on).count()),
                     chat::Event::Direct { name, what, .. } => println!("chatdirect {what} from {name}"),
+                    chat::Event::StillAsked { peer } => println!("chatstillasked {peer}"),
+                    chat::Event::Still { peer, ms, jpeg } => {
+                        let n = STILLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        println!("chatstill {n} from {peer} taken {ms} ms ago, {} long", jpeg.len());
+                        if let Some(dir) = &stills_to {
+                            let _ = std::fs::write(std::path::Path::new(dir).join(format!("{n}.txt")), jpeg);
+                        }
+                    }
                     chat::Event::KeyChanged { name, .. } => println!("chatkeychanged {name}"),
                     chat::Event::TooOld { peer } => println!("chattooold {peer}"),
                     chat::Event::InBetween { name, .. } => println!("chatinbetween {name}"),
@@ -364,12 +381,19 @@ fn main() {
     // Since when the script runs; None: nobody is there yet.
     let mut script_t0 = std::env::var_os("STREAMER_DEBUG_SCRIPT_FROM_LINK").is_none().then_some(t0);
     let mut n = 0u64;
+    let mut next_still = Duration::ZERO;
     let mut next_print = Duration::from_secs(1);
     loop {
         std::thread::sleep(Duration::from_millis(500));
         let el = t0.elapsed();
         if let Some(e) = &engine {
             e.tick();
+            if stills.is_some() && el >= next_still {
+                next_still = el + Duration::from_secs(3);
+                for (peer, _, _) in e.peers() {
+                    println!("chatstill asked {peer} {}", e.ask_still(peer));
+                }
+            }
             if script_t0.is_none() && !e.peers().is_empty() {
                 script_t0 = Some(Instant::now());
                 println!("chatcheck: the script starts, {:.1} s after the start", el.as_secs_f64());
