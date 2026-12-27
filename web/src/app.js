@@ -14,6 +14,7 @@ import { parseQuality } from './stream.js';
 import { isIos } from './install.js';
 import { inviteLink, isCode, newCode, newSecret, readInvite, takeInvite } from './invite.js';
 import { BUILD, VERSION } from './build.js';
+import { keyOf } from './files.js';
 import * as kept from './kept.js';
 import { writeProfile } from './profile.js';
 import { clipType, isAuto, isPicture, mayCome, pictureType, small } from './picture.js';
@@ -769,7 +770,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   const save = async f => {
     const name = plainName(f.name);
     try {
-      const file = new File([await files.whole(f.file_id)], name, { type: isPicture(name) ? f.mime : clipType(name) ?? f.mime });
+      const file = new File([await files.whole(f)], name, { type: isPicture(name) ? f.mime : clipType(name) ?? f.mime });
       // An installed page on an iPhone cannot download: it would open the file with no way back.
       if (ios) return await navigator.share({ files: [file] });
       const url = URL.createObjectURL(file);
@@ -781,7 +782,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   };
   const view = async f => {
     const { save: savable, clip } = fits(f, ios);
-    const blob = await files.whole(f.file_id);
+    const blob = await files.whole(f);
     const type = clip ?? await pictureType(blob);
     if (!type) return;
     const url = URL.createObjectURL(new Blob([blob], { type }));
@@ -800,29 +801,29 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   });
   const looking = new Set();
   const lookAt = async f => {
-    if (looking.has(f.file_id)) return;
-    looking.add(f.file_id);
-    files.setThumb(f.file_id, await small(await files.whole(f.file_id)));
-    looking.delete(f.file_id);
+    if (looking.has(keyOf(f))) return;
+    looking.add(keyOf(f));
+    files.setThumb(f, await small(await files.whole(f)));
+    looking.delete(keyOf(f));
   };
   const fileCard = (f, conv, author, fresh) => {
-    const id = f.file_id, can = fits(f, ios), percent = n => Math.floor(100 * n / Math.max(1, f.size));
+    const id = keyOf(f), can = fits(f, ios), percent = n => Math.floor(100 * n / Math.max(1, f.size));
     const name = plainName(f.name), get = () => files.get(f, conv);
     const auto = isAuto({ ...f, name }), allowed = () => mayCome(settings.pictures, author, conv, app.me);
     const allow = (whom, called) => { setSettings({ pictures: { ...settings.pictures, [whom]: called } }); get(); for (const other of root.querySelectorAll('.card')) if (other.seen) other.sight(); };
     const room = app.places.find(p => p.conv === conv);
-    const card = part('div', { class: 'card' }, () => ({ ...files.state(id), asks: auto && !allowed() }), ({ asks, is, received, direct, why, sent, thumb: pic }) => {
+    const card = part('div', { class: 'card' }, () => ({ ...files.state(f), asks: auto && !allowed() }), ({ asks, is, received, direct, why, sent, thumb: pic }) => {
       if (is === 'done' && isPicture(name) && pic === undefined) lookAt(f);
       const how = is === 'getting' ? `${percent(received)}%` : is === 'waiting' ? (direct ? text.fileDirect : text.fileWaiting) : is === 'failed' ? text.fileFailed[why] ?? why : is === 'remote' && !can.get ? text.tooBigHere : null;
       const said = h('div', { class: 'sub' }, [size(f.size), how, sent !== undefined && text.taken(percent(sent))].filter(Boolean).join(' \u00b7 '));
       if (is === 'done' && pic) return [h('button', { type: 'button', class: 'pic', 'aria-label': name, onclick: () => view(f) }, h('img', { src: urlOf(id, pic), alt: '' })), sent !== undefined && said];
-      const act = is === 'done' ? can.save && iconButton('down', text.saveIt, () => save(f)) : is === 'remote' ? can.get && iconButton('down', text.get, get) : is === 'failed' ? iconButton('down', text.retry, get) : iconButton('close', text.cancel, () => files.cancel(id));
+      const act = is === 'done' ? can.save && iconButton('down', text.saveIt, () => save(f)) : is === 'remote' ? can.get && iconButton('down', text.get, get) : is === 'failed' ? iconButton('down', text.retry, get) : iconButton('close', text.cancel, () => files.cancel(f));
       return [h('div', { class: 'file' }, is === 'done' && can.clip ? iconButton('play', text.openIt, () => view(f)) : icon('file'),
         h('div', { class: 'space' }, h('div', { class: 'filename' }, name), said, is === 'getting' && h('progress', { max: f.size, value: received, 'aria-label': name })), act),
       asks && is === 'remote' && h('div', { class: 'allow' }, h('button', { type: 'button', class: 'plain', onclick: () => allow(author, app.name(author)) }, text.alwaysFrom(app.name(author))),
         room && h('button', { type: 'button', class: 'plain', onclick: () => allow(conv, room.label) }, text.alwaysHere))];
     });
-    card.sight = () => { card.seen = true; if (allowed() && files.state(id).is === 'remote') files.get(f, conv, false); };
+    card.sight = () => { card.seen = true; if (allowed() && files.state(f).is === 'remote') files.get(f, conv, false); };
     if (fresh && auto) inSight.observe(card);
     return card;
   };

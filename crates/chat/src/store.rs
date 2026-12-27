@@ -2,7 +2,7 @@
 //! implementation (another, a real database or a server, would be another implementation,
 //! with nothing else changed). A message is stored whole, as it was signed.
 
-use crate::model::Message;
+use crate::model::{FileKey, Message};
 use crate::hex;
 use crate::push::{Kept, MAX_DEVICES};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -74,24 +74,23 @@ pub trait ChatStore: Send {
     }
     /// Every chat that holds messages, with its last message's time, newest first.
     fn convs(&self) -> Result<Vec<(String, i64)>, String>;
-    /// The message a file was shared with.
-    fn file_message(&self, file_id: &str) -> Result<Option<Message>, String>;
+    /// The message a file was shared with. Another owner's file with the same id is another file.
+    fn file_message(&self, file: &FileKey) -> Result<Option<Message>, String>;
+    /// The owner of the file that came first with this id: which one a device of ours older than
+    /// 0.6.0-beta.7 means.
+    fn first_owner(&self, file_id: &str) -> Result<Option<String>, String>;
     /// Its owner sent two different files under this id (another content, size or name): it is
     /// not downloaded (round 2 of the 0.5 review: the same bytes said again as "cat.png" came by
-    /// themselves as a picture). Another owner's file with the same id does not count here: a
-    /// file is its first message's (`file_message`), a card of another owner's is not it.
-    fn file_clash(&self, file_id: &str) -> Result<bool, String> {
-        let _ = file_id;
-        Ok(false)
-    }
+    /// themselves as a picture).
+    fn file_clash(&self, file: &FileKey) -> Result<bool, String>;
     /// Where a file is on this computer (ours, shared; or downloaded here). Not synced.
     fn set_local(&mut self, f: &LocalFile) -> Result<(), String>;
     /// Forgets where a file is (the file itself stays).
-    fn drop_local(&mut self, file_id: &str) -> Result<(), String>;
+    fn drop_local(&mut self, file: &FileKey) -> Result<(), String>;
     /// Tests only: how many files `set_local` keeps.
     #[cfg(test)]
     fn locals(&self) -> Result<usize, String>;
-    fn local(&self, file_id: &str) -> Result<Option<LocalFile>, String>;
+    fn local(&self, file: &FileKey) -> Result<Option<LocalFile>, String>;
     /// The messages that match `q`, newest first, at most `limit`.
     fn search(&self, q: &Search, limit: usize) -> Result<Vec<Message>, String>;
     /// Makes a second way in for reads only that does not wait for this one's writes (each
@@ -369,7 +368,7 @@ fn like(s: &str) -> String {
 /// A file on this computer that a message refers to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalFile {
-    pub file_id: String,
+    pub file: FileKey,
     pub path: std::path::PathBuf,
     pub conv: String,
     pub size: u64,
@@ -523,6 +522,7 @@ impl SqliteStore {
         }
         let mut s = Self { db, path: None };
         s.index_missing()?;
+        s.claim_missing()?;
         Ok(s)
     }
 }
@@ -544,6 +544,78 @@ impl SqliteStore {
         }
         tx.commit().map_err(e)
     }
+
+    /// Versions before 0.6.0-beta.7 kept only the first owner's file of an id: the others of the
+    /// messages here, once.
+    fn claim_missing(&mut self) -> Result<(), String> {
+        const CLAIMED: i64 = 1;
+        let version = |db: &Connection| db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).map_err(e);
+        if version(&self.db)? >= CLAIMED {
+            return Ok(());
+        }
+        let with_files: Vec<Message> = {
+            let mut st = self.db.prepare("SELECT m.json FROM messages m JOIN search s ON s.id = m.id WHERE s.has & ?1 ORDER BY m.rowid").map_err(e)?;
+            let rows = st.query_map([HAS_FILE], |r| r.get::<_, String>(0)).map_err(e)?;
+            rows.filter_map(|r| r.ok()).filter_map(parse).collect()
+        };
+        // (A new store: nothing is written, several rooms may open it at once.)
+        if with_files.is_empty() {
+            return Ok(());
+        }
+        // Immediate: it reads first (`cancel`).
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(e)?;
+        if version(&tx)? < CLAIMED {
+            for m in &with_files {
+                claim(&tx, m)?;
+            }
+            tx.pragma_update(None, "user_version", CLAIMED).map_err(e)?;
+        }
+        tx.commit().map_err(e)
+    }
+}
+
+/// What a file is called in the tables `files`, `local_files` and `file_clash`: its id when it
+/// came first with that id, as versions before 0.6.0-beta.7 have them all (they open this
+/// store too); its whole key when another owner's file has the id.
+fn slot(db: &Connection, file: &FileKey) -> Result<String, String> {
+    let own = file.to_string();
+    let named: bool = db.prepare_cached("SELECT EXISTS (SELECT 1 FROM files WHERE file_id = ?1)").and_then(|mut q| q.query_row([&own], |r| r.get(0))).map_err(e)?;
+    if named {
+        return Ok(own);
+    }
+    Ok(match first_owner(db, &file.id)? {
+        Some(first) if first.as_deref() != Some(&file.owner) => own,
+        _ => file.id.clone(),
+    })
+}
+
+/// Whose file came first with this id. None: nobody's yet; Some(None): its message is not known.
+fn first_owner(db: &Connection, file_id: &str) -> Result<Option<Option<String>>, String> {
+    // (A file is its message's author's, `Message::verify`. One of ours not sent yet waits in `cancelled`.)
+    let sql = "SELECT json_extract(COALESCE(m.json, c.json), '$.author') FROM files f LEFT JOIN messages m ON m.id = f.msg_id LEFT JOIN cancelled c ON c.id = f.msg_id WHERE f.file_id = ?1";
+    db.prepare_cached(sql).and_then(|mut q| q.query_row([file_id], |r| r.get(0)).optional()).map_err(e)
+}
+
+fn message_in(db: &Connection, slot: &str) -> Result<Option<Message>, String> {
+    let json: Option<String> = db.query_row("SELECT m.json FROM files f JOIN messages m ON m.id = f.msg_id WHERE f.file_id = ?1", [slot], |r| r.get(0)).optional().map_err(e)?;
+    Ok(json.and_then(parse))
+}
+
+/// Keeps which files message `m` (kept already) has. The first of its author's messages with a
+/// file keeps it; a later one with that id for another file marks a clash (`file_clash`).
+fn claim(db: &Connection, m: &Message) -> Result<(), String> {
+    for f in &m.files {
+        let slot = slot(db, &FileKey { id: f.file_id.clone(), owner: m.author.clone() })?;
+        if db.execute("INSERT OR IGNORE INTO files (file_id, msg_id) VALUES (?1, ?2)", params![slot, m.id]).map_err(e)? == 1 {
+            // A clash of one that had the id before, and is gone, is not this one's.
+            db.execute("DELETE FROM file_clash WHERE file_id = ?1", [&slot]).map_err(e)?;
+        }
+        let first = message_in(db, &slot)?.and_then(|o| o.files.into_iter().find(|x| x.file_id == f.file_id));
+        if first.is_some_and(|o| o.sha256 != f.sha256 || o.size != f.size || o.name != f.name || o.mime != f.mime) {
+            db.execute("INSERT OR IGNORE INTO file_clash (file_id) VALUES (?1)", [&slot]).map_err(e)?;
+        }
+    }
+    Ok(())
 }
 
 fn index(db: &Connection, m: &Message) -> Result<(), String> {
@@ -576,17 +648,7 @@ impl SqliteStore {
                 tx.execute("INSERT OR IGNORE INTO folded (id, conv, author, ts) VALUES (?1, ?2, ?3, ?4)", params![m.id, m.conv, m.author, m.ts]).map_err(e)?;
             }
             index(&tx, m)?;
-            for f in &m.files {
-                // The first message with a file id keeps it (another cannot take it over); one
-                // with it for another file marks the id as a clash (`file_clash`).
-                use rusqlite::OptionalExtension;
-                let first: Option<String> = tx.query_row("SELECT m.json FROM files f JOIN messages m ON m.id = f.msg_id WHERE f.file_id = ?1", params![f.file_id], |r| r.get(0)).optional().map_err(e)?;
-                let other = first.and_then(parse).and_then(|o| o.files.into_iter().find(|x| x.file_id == f.file_id));
-                if other.is_some_and(|o| o.owner == f.owner && (o.sha256 != f.sha256 || o.size != f.size || o.name != f.name || o.mime != f.mime)) {
-                    tx.execute("INSERT OR IGNORE INTO file_clash (file_id) VALUES (?1)", params![f.file_id]).map_err(e)?;
-                }
-                tx.execute("INSERT OR IGNORE INTO files (file_id, msg_id) VALUES (?1, ?2)", params![f.file_id, m.id]).map_err(e)?;
-            }
+            claim(&tx, m)?;
         }
         tx.commit().map_err(e)?;
         Ok(n == 1)
@@ -961,13 +1023,17 @@ impl ChatStore for SqliteStore {
         Ok(self.db.query_row("SELECT 1 FROM acks WHERE id = ?1 AND by_key = ?2", params![id, key], |_| Ok(())).optional().map_err(e)?.is_some())
     }
 
-    fn file_message(&self, file_id: &str) -> Result<Option<Message>, String> {
-        let j = self.db.query_row("SELECT m.json FROM files f JOIN messages m ON m.id = f.msg_id WHERE f.file_id = ?1", params![file_id], |r| r.get::<_, String>(0)).optional().map_err(e)?;
-        Ok(j.and_then(parse))
+    fn file_message(&self, file: &FileKey) -> Result<Option<Message>, String> {
+        message_in(&self.db, &slot(&self.db, file)?)
+    }
+
+    fn first_owner(&self, file_id: &str) -> Result<Option<String>, String> {
+        Ok(first_owner(&self.db, file_id)?.flatten())
     }
 
     fn set_local(&mut self, f: &LocalFile) -> Result<(), String> {
-        self.db.execute("INSERT OR REPLACE INTO local_files (file_id, path, conv, size, mine) VALUES (?1, ?2, ?3, ?4, ?5)", params![f.file_id, f.path.to_string_lossy(), f.conv, f.size as i64, f.mine]).map_err(e)?;
+        let slot = slot(&self.db, &f.file)?;
+        self.db.execute("INSERT OR REPLACE INTO local_files (file_id, path, conv, size, mine) VALUES (?1, ?2, ?3, ?4, ?5)", params![slot, f.path.to_string_lossy(), f.conv, f.size as i64, f.mine]).map_err(e)?;
         Ok(())
     }
 
@@ -976,19 +1042,18 @@ impl ChatStore for SqliteStore {
         self.db.query_row("SELECT COUNT(*) FROM local_files", [], |r| r.get::<_, i64>(0)).map(|n| n as usize).map_err(e)
     }
 
-    fn drop_local(&mut self, file_id: &str) -> Result<(), String> {
-        self.db.execute("DELETE FROM local_files WHERE file_id = ?1", params![file_id]).map_err(e)?;
+    fn drop_local(&mut self, file: &FileKey) -> Result<(), String> {
+        self.db.execute("DELETE FROM local_files WHERE file_id = ?1", [slot(&self.db, file)?]).map_err(e)?;
         Ok(())
     }
 
-    fn file_clash(&self, file_id: &str) -> Result<bool, String> {
-        use rusqlite::OptionalExtension;
-        Ok(self.db.query_row("SELECT 1 FROM file_clash WHERE file_id = ?1", params![file_id], |_| Ok(())).optional().map_err(e)?.is_some())
+    fn file_clash(&self, file: &FileKey) -> Result<bool, String> {
+        self.db.query_row("SELECT EXISTS (SELECT 1 FROM file_clash WHERE file_id = ?1)", [slot(&self.db, file)?], |r| r.get(0)).map_err(e)
     }
 
-    fn local(&self, file_id: &str) -> Result<Option<LocalFile>, String> {
+    fn local(&self, file: &FileKey) -> Result<Option<LocalFile>, String> {
         self.db
-            .query_row("SELECT path, conv, size, mine FROM local_files WHERE file_id = ?1", params![file_id], |r| Ok(LocalFile { file_id: file_id.into(), path: r.get::<_, String>(0)?.into(), conv: r.get(1)?, size: r.get::<_, i64>(2)? as u64, mine: r.get(3)? }))
+            .query_row("SELECT path, conv, size, mine FROM local_files WHERE file_id = ?1", [slot(&self.db, file)?], |r| Ok(LocalFile { file: file.clone(), path: r.get::<_, String>(0)?.into(), conv: r.get(1)?, size: r.get::<_, i64>(2)? as u64, mine: r.get(3)? }))
             .optional()
             .map_err(e)
     }
@@ -1221,6 +1286,66 @@ mod tests {
             assert_eq!(st.search(&Search { text: "old".into(), ..Default::default() }, 10).unwrap().len(), 0);
         }
         assert_eq!(SqliteStore::open(&p).unwrap().search(&Search { text: "old".into(), ..Default::default() }, 10).unwrap(), vec![m]);
+    }
+
+    fn shared(who: &Identity, ts: i64, id: &str, name: &str) -> Message {
+        let f = crate::FileRef { file_id: id.into(), owner: who.public(), ..file(name, "") };
+        who.write("room:x", "x", ts, "", None, vec![f])
+    }
+
+    fn of(who: &Identity, id: &str) -> FileKey {
+        FileKey { id: id.into(), owner: who.public() }
+    }
+
+    /// The first file with an id goes, and a clash of it with it: that says nothing of a file of
+    /// another owner's, there meanwhile or come later.
+    #[test]
+    fn a_clash_goes_with_its_file() {
+        let mut s = SqliteStore::memory().unwrap();
+        let (a, b, c) = (Identity::generate(), Identity::generate(), Identity::generate());
+        let place = |who: &Identity| LocalFile { file: of(who, "f"), path: who.public().into(), conv: "room:x".into(), size: 10, mine: false };
+        for m in [shared(&a, 1, "f", "1"), shared(&a, 2, "f", "2"), shared(&b, 50, "f", "3")] {
+            s.add(&m).unwrap();
+        }
+        s.set_local(&place(&a)).unwrap();
+        s.set_local(&place(&b)).unwrap();
+        assert!(s.file_clash(&of(&a, "f")).unwrap() && !s.file_clash(&of(&b, "f")).unwrap());
+        s.prune(10).unwrap();
+        s.add(&shared(&c, 60, "f", "4")).unwrap();
+        assert!(!s.file_clash(&of(&c, "f")).unwrap());
+        assert_eq!(s.local(&of(&c, "f")).unwrap(), None);
+        assert_eq!(s.local(&of(&a, "f")).unwrap(), None);
+        assert_eq!(s.local(&of(&b, "f")).unwrap(), Some(place(&b)));
+        assert_eq!(s.file_message(&of(&b, "f")).unwrap().unwrap().author, b.public());
+        // Its last message gone, nothing is left of a file here.
+        s.prune(55).unwrap();
+        assert_eq!((s.local(&of(&b, "f")).unwrap(), s.locals().unwrap()), (None, 0));
+    }
+
+    /// A store of a version before 0.6.0-beta.7: what it knew of the files stands, and the ones it
+    /// left out for another owner's with that id are found.
+    #[test]
+    fn files_left_out_before_are_found() {
+        let dir = crate::test_folder::Folder::new("store");
+        let p = dir.join("chat.db");
+        let (a, b) = (Identity::generate(), Identity::generate());
+        let place = LocalFile { file: of(&a, "f"), path: "f.bin".into(), conv: "room:x".into(), size: 10, mine: false };
+        {
+            let mut st = SqliteStore::open(&p).unwrap();
+            st.add(&shared(&a, 1, "f", "1")).unwrap();
+            st.add(&shared(&b, 2, "f", "2")).unwrap();
+            st.db.execute("DELETE FROM files WHERE file_id <> 'f'", []).unwrap();
+            st.db.execute("INSERT INTO local_files (file_id, path, conv, size, mine) VALUES ('f', 'f.bin', 'room:x', 10, 0)", []).unwrap();
+            assert_eq!(st.file_message(&of(&b, "f")).unwrap(), None);
+        }
+        for _ in 0..2 {
+            let st = SqliteStore::open(&p).unwrap();
+            assert_eq!(st.file_message(&of(&b, "f")).unwrap().unwrap().author, b.public());
+            assert_eq!(st.file_message(&of(&a, "f")).unwrap().unwrap().author, a.public());
+            assert_eq!(st.local(&of(&a, "f")).unwrap(), Some(place.clone()));
+            assert_eq!(st.local(&of(&b, "f")).unwrap(), None);
+            assert!(!st.file_clash(&of(&a, "f")).unwrap() && !st.file_clash(&of(&b, "f")).unwrap());
+        }
     }
 
     /// Several rooms open the store of a new profile at once: all get it (one was refused as

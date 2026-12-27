@@ -695,14 +695,52 @@ impl Shell {
                 if std::env::var_os("STREAMER_APP_TEST_PEEK_GOLIVE").is_some() {
                     eprintln!("test: quick stream of {:?}", s.dialogs.golive.as_ref().and_then(|g| g.pick));
                 }
-                s.golive_start(cx);
+                s.golive_send(cx);
             });
         })
         .detach();
     }
 
-    /// "Start streaming" (or "Apply" while live).
+    /// "Start streaming" (or "Apply" while live). Pressed before this machine's encoders are
+    /// known (just after the app's start, on a slow machine), it waits for them, as a quick
+    /// stream does: started without, "auto" went out in H.265 where the machine makes AV1.
+    /// STREAMER_DEBUG_START_BEFORE_CODECS: it does not wait (the spoiled variant).
     pub fn golive_start(&mut self, cx: &mut Context<Self>) {
+        let Some(g) = self.dialogs.golive.as_mut() else { return };
+        if g.editing || g.codecs.is_some() || std::env::var_os("STREAMER_DEBUG_START_BEFORE_CODECS").is_some() {
+            self.golive_send(cx);
+            return;
+        }
+        if g.busy {
+            return;
+        }
+        g.busy = true;
+        g.error = None;
+        let mine = g.opened;
+        let task = background::start(cx, "the video formats", core::codecs);
+        cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+            let codecs = task.await;
+            let _ = this.update(cx, |s, cx| {
+                // Opened again meanwhile: that one is not busy with this start.
+                let Some(g) = s.dialogs.golive.as_mut().filter(|g| g.opened == mine) else { return };
+                g.busy = false;
+                if let Ok(c) = codecs {
+                    g.codecs = Some(c);
+                }
+                // Closed meanwhile, or a stream started another way: nothing starts.
+                if s.dialogs.open == Some(Open::GoLive) && s.snap.live.is_none() {
+                    s.golive_fixups();
+                    s.golive_send(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Starts the stream (or changes it) as the dialog says now.
+    fn golive_send(&mut self, cx: &mut Context<Self>) {
         let list = self.golive_list();
         let Some(g) = self.dialogs.golive.as_mut() else { return };
         let Some(pick) = list.iter().find(|x| Some(x.id) == g.pick) else {

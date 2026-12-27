@@ -284,16 +284,16 @@ fn main() {
                     }
                     chat::Event::Invited { peer, name, .. } => println!("chatinvited {peer} {name}"),
                     chat::Event::PeerGone { peer } => println!("chatpeergone {peer}"),
-                    chat::Event::File { file_id, state } => match state {
-                        chat::FileState::Done { path } => println!("chatfile {} done {}", &file_id[..8], path.display()),
-                        chat::FileState::Failed { why } => println!("chatfile {} failed {why}", &file_id[..8]),
-                        chat::FileState::Waiting { received } => println!("chatfile {} waiting {received}", &file_id[..8]),
-                        chat::FileState::Downloading { received, size, bps, limited } => println!("chatfile {} at {received} of {size} ({} KB/s{})", &file_id[..8], bps / 1024, if limited { ", limited" } else { "" }),
+                    chat::Event::File { file, state } => match state {
+                        chat::FileState::Done { path } => println!("chatfile {} done {}", file.short(), path.display()),
+                        chat::FileState::Failed { why } => println!("chatfile {} failed {why}", file.short()),
+                        chat::FileState::Waiting { received } => println!("chatfile {} waiting {received}", file.short()),
+                        chat::FileState::Downloading { received, size, bps, limited } => println!("chatfile {} at {received} of {size} ({} KB/s{})", file.short(), bps / 1024, if limited { ", limited" } else { "" }),
                         chat::FileState::Remote => {}
                     },
-                    chat::Event::Upload { file_id, peer, sent, size } => {
+                    chat::Event::Upload { file, peer, sent, size } => {
                         if sent == size {
-                            println!("chatupload {} to {peer} done {size}", &file_id[..8]);
+                            println!("chatupload {} to {peer} done {size}", file.short());
                         }
                     }
                     chat::Event::Cancelled { id } => println!("chatcancelled {id}"),
@@ -412,7 +412,7 @@ fn main() {
                 if st.kind == "getall" {
                     for m in e.history(e.room(), None, 1000) {
                         for f in m.files {
-                            match e.download(&f.file_id) {
+                            match e.download(&f.key()) {
                                 Ok(()) => println!("chatget {} {}", &f.file_id[..8], f.name),
                                 Err(err) => println!("chatget err {err}"),
                             }

@@ -6,7 +6,7 @@
 use chat::files::DataLink;
 use chat::files_page::{Asked, FileCall, PageFile};
 use chat::push::Outcome;
-use chat::{Engine, Event, Identity, SendError, SqliteStore};
+use chat::{Engine, Event, FileKey, Identity, SendError, SqliteStore};
 use js_sys::Function;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -262,14 +262,14 @@ impl Chat {
         sent.map(|m| json!(m).to_string()).map_err(not_sent)
     }
 
-    /// Asks another device of ours or a file's owner for it from byte `offset`, at most `rate` bytes
+    /// Asks another device of ours or its `owner` (a key) for a file from byte `offset`, at most `rate` bytes
     /// a second (0: any), but for those in `without`: {peer, xfer, owner} (JSON; `owner`: it is
     /// theirs), or {direct} when it is too
     /// big for the relay (`setLimits`); none: no such device is here.
     #[wasm_bindgen(js_name = askFile)]
-    pub fn ask_file(&self, file: &str, offset: f64, rate: f64, without: Vec<f64>) -> Result<Option<String>, JsValue> {
+    pub fn ask_file(&self, file: &str, owner: &str, offset: f64, rate: f64, without: Vec<f64>) -> Result<Option<String>, JsValue> {
         let without: Vec<u64> = without.into_iter().map(|p| p as u64).collect();
-        let asked = self.engine.ask_page_file(file, offset as u64, rate as u64, &without).map_err(error)?;
+        let asked = self.engine.ask_page_file(&FileKey { id: file.into(), owner: owner.into() }, offset as u64, rate as u64, &without).map_err(error)?;
         Ok(match asked {
             Asked::Of(peer, xfer, owner) => Some(json!({ "peer": peer, "xfer": xfer.to_string(), "owner": owner }).to_string()),
             Asked::NeedsDirect => Some(json!({ "direct": true }).to_string()),
@@ -590,7 +590,7 @@ fn shown(e: Event) -> Option<Value> {
 /// What a member's link says of files.
 fn asked(c: FileCall) -> Value {
     match c {
-        FileCall::Get { peer, file_id, xfer, offset, rate } => json!({ "type": "file-asked", "peer": peer, "file": file_id, "xfer": xfer.to_string(), "offset": offset, "rate": rate }),
+        FileCall::Get { peer, file, xfer, offset, rate } => json!({ "type": "file-asked", "peer": peer, "file": file.id, "owner": file.owner, "xfer": xfer.to_string(), "offset": offset, "rate": rate }),
         FileCall::Rate { peer, xfer, rate } => json!({ "type": "file-rate", "peer": peer, "xfer": xfer.to_string(), "rate": rate }),
         FileCall::Stop { peer, xfer } => json!({ "type": "file-stop", "peer": peer, "xfer": xfer.to_string() }),
         FileCall::Refused { peer, xfer, why } => json!({ "type": "file-refused", "peer": peer, "xfer": xfer.to_string(), "why": why }),
