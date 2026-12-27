@@ -31,8 +31,8 @@ const AV1_GPU_WINDOW: Duration = Duration::from_secs(180);
 /// and its parent); a GPU stalled this long is reset by Windows anyway (TDR, 2 s). The window
 /// thread shows signs of life at least every 500 ms, also while its window is dragged.
 /// STREAMER_DEBUG_VP_HANG_SECS: another limit (the spoiled variant: 5, as before).
-/// `in_driver`: while it makes or resizes its swapchain, 5 s: on a loaded machine the driver
-/// took up to 2.9 s for that and then went on, and a new process has to do it all again.
+/// `in_driver`: while it waits for the graphics driver (`present::in_driver`), 5 s: on a loaded
+/// machine that took up to 2.9 s and then went on, and a new process has to do it all again.
 fn hang_limit(in_driver: bool) -> Duration {
     static D: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     let asked = *D.get_or_init(|| std::env::var("STREAMER_DEBUG_VP_HANG_SECS").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0).map(Duration::from_secs_f64));

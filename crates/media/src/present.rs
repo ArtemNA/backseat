@@ -1340,10 +1340,15 @@ const SWAPCHAIN_SIZE: &str = "the swapchain's size";
 
 const SHARED_TEXTURE: &str = "making the shared texture";
 
-/// Whether the thread has the graphics driver give it memory now (a swapchain, a texture): on a
-/// loaded machine that took up to 2.9 s, and then it went on (2026-12-27).
+/// Drawing with the presentation device and showing it.
+const DRAWING: [&str; 6] = ["making the loader", "drawing the loader", "showing the loader", "drawing the last frame again", "drawing a frame", "showing a frame"];
+
+/// Whether the thread waits for the graphics driver now: for memory (a swapchain, a texture), on
+/// a loaded machine up to 2.9 s, or in drawing and showing a frame, there over 2.2 s, in three
+/// windows at once too; and then it went on (2026-12-27).
 pub fn in_driver() -> bool {
-    matches!(*STEP.lock().unwrap(), LOADER_SWAPCHAIN | SWAPCHAIN_SIZE | SHARED_TEXTURE)
+    let step = *STEP.lock().unwrap();
+    matches!(step, LOADER_SWAPCHAIN | SWAPCHAIN_SIZE | SHARED_TEXTURE) || DRAWING.contains(&step)
 }
 
 /// Tests only: sleeps for `ms`, once.
@@ -1821,7 +1826,9 @@ unsafe fn run(
     // making: nothing is reported before that.)
     let first_run = std::env::var("STREAMER_VIDEO_RUN").map_or(true, |r| r == "0");
     let ms = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).filter(|_| first_run);
+    // STREAMER_DEBUG_VP_SLOW_DRAW_MS: drawing the first frame is slow.
     let (mut slow_resize, mut slow_after) = (ms("STREAMER_DEBUG_VP_SLOW_SWAPCHAIN_MS"), ms("STREAMER_DEBUG_VP_SLOW_AFTER_SWAPCHAIN_MS"));
+    let mut slow_draw = ms("STREAMER_DEBUG_VP_SLOW_DRAW_MS");
     let t0 = std::time::Instant::now();
     loop {
         if hang_at.is_some_and(|n| t0.elapsed().as_secs() >= n) {
@@ -1907,23 +1914,23 @@ unsafe fn run(
                     loader_ui = None;
                 }
                 if loader_ui.is_none() {
-                    at("making the loader");
+                    at(DRAWING[0]);
                     loader_ui = crate::loader::Loader::new(&pdevice, scale).map_err(|e| eprintln!("loader: {e}")).ok();
                 }
-                at("drawing the loader");
+                at(DRAWING[1]);
                 if let Some(l) = loader_ui.as_mut() {
                     let status = WINDOWS.lock().unwrap().get(&(hwnd.0 as isize)).map(|s| s.status.clone()).unwrap_or_default();
                     let step = (loader_started.elapsed().as_millis() / 90 % 8) as u32;
                     let back: ID3D11Texture2D = sc.GetBuffer(0).unwrap();
                     if l.draw(&back, size, step, &status).is_ok() {
                         drop(back);
-                        at("showing the loader");
+                        at(DRAWING[2]);
                         let _ = sc.Present(0, present_flags);
                     }
                 }
             }
         }
-        at("waiting for a frame");
+        out_of_driver("waiting for a frame");
         let Some(appsink) = &sink else {
             std::thread::sleep(std::time::Duration::from_millis(5));
             continue;
@@ -1933,7 +1940,7 @@ unsafe fn run(
         let active = controls_of(hwnd).is_some() || drawn_look.is_some();
         let wait = if active { 4 } else { 20 };
         let Some(sample) = appsink.try_pull_sample(gst::ClockTime::from_mseconds(wait)) else {
-            at("drawing the last frame again");
+            at(DRAWING[3]);
             // No new frame, but the controls changed (a click, the volume, hiding): the last
             // frame again with them. Drawn only with frames, they lagged a frame or more (30
             // fps: p90 33 ms, max 59) and stood still while the stream did.
@@ -1950,7 +1957,7 @@ unsafe fn run(
                             eprintln!("present: resizing the swapchain to {}x{} failed: {e}", client.0, client.1);
                         }
                         size = client;
-                        out_of_driver("drawing the last frame again");
+                        out_of_driver(DRAWING[3]);
                     }
                     let free = waitable.is_invalid() || windows::Win32::System::Threading::WaitForSingleObjectEx(waitable, 0, false) == windows::Win32::Foundation::WAIT_OBJECT_0;
                     if free {
@@ -2097,7 +2104,8 @@ unsafe fn run(
         gst::ffi::gst_memory_unmap(mem, info.as_mut_ptr());
 
         // Everything below runs on the presentation device and cannot stall the decoder.
-        at("drawing a frame");
+        at(DRAWING[4]);
+        slow_once(&mut slow_draw);
         let back: ID3D11Texture2D = sc.GetBuffer(0).unwrap();
         let _ = sh.km_present.AcquireSync(1, 100);
         let zoom = zoom_of(hwnd);
@@ -2192,7 +2200,7 @@ unsafe fn run(
         drop(back);
 
         let presenting = std::time::Instant::now();
-        at("showing a frame");
+        at(DRAWING[5]);
         let hr = sc.Present(0, present_flags);
         if hr != DXGI_ERROR_WAS_STILL_DRAWING {
             drawn_notice = frame_notice;
