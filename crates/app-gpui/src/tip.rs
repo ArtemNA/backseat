@@ -14,7 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use backseat_core::stills::{self, Picture};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -116,7 +116,7 @@ fn still(app: Arc<backseat_core::App>, streamer: u64, row: Rc<Cell<Bounds<Pixels
                     ex.timer(Duration::from_secs(1)).await;
                 }
             });
-            StillTip { id: NEXT.fetch_add(1, Ordering::SeqCst), row, picture: None, _look }
+            StillTip { id: NEXT.fetch_add(1, Ordering::SeqCst), row, picture: None, shown: Rc::default(), _look }
         })
         .into()
     }
@@ -127,6 +127,8 @@ struct StillTip {
     /// Where the row is that it is of.
     row: Rc<Cell<Bounds<Pixels>>>,
     picture: Option<Arc<Picture>>,
+    /// What is on the window: the text, where, and the scale. The room is drawn many times a second.
+    shown: Rc<RefCell<Option<(SharedString, [f32; 3], f32)>>>,
     /// Ends with the tooltip.
     _look: Task<()>,
 }
@@ -145,13 +147,18 @@ fn taken(age: Duration) -> SharedString {
 
 impl Render for StillTip {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let (id, row, picture, owner) = (self.id, self.row.clone(), self.picture.clone(), window::of(window));
+        let (id, row, picture, shown, owner) = (self.id, self.row.clone(), self.picture.clone(), self.shown.clone(), window::of(window));
         div().size(px(1.)).on_prepaint(move |_, window, _| {
             let Some(p) = picture.filter(|_| !dialog::covers(owner)) else { return };
             let text = taken(p.age());
             let row = row.get();
             let (x, top, bottom) = (f32::from(row.left()), f32::from(row.top()), f32::from(row.bottom()));
+            let now = Some((text.clone(), [x, top, bottom], window.scale_factor()));
+            if OWNER.load(Ordering::SeqCst) == id && *shown.borrow() == now {
+                return;
+            }
             native::show(owner, Some((p, top - GAP)), &text, (x, bottom + GAP), window.scale_factor(), || OWNER.store(id, Ordering::SeqCst));
+            *shown.borrow_mut() = now;
         })
     }
 }
