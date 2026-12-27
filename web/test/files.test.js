@@ -221,9 +221,11 @@ test('in voice big files go slower, small ones do not', async () => {
   await bobs.get(big, 'room:r');
   assert.deepEqual(bob.asked.map(a => a.rate), [0, 2 * MB]);
   await until(() => bobs.state(small.file_id).is === 'done');
-  const before = ann.sent;
+  const before = ann.sent, from = performance.now();
   await new Promise(done => setTimeout(done, 500));
-  assert.ok(ann.sent - before < 1.6 * MB, `${ann.sent - before} bytes in half a second`);
+  // By the time that really went by: the half second is longer on a busy machine.
+  const sent = ann.sent - before, took = (performance.now() - from) / 1000;
+  assert.ok(sent < (2 * took + 0.6) * MB, `${sent} bytes in ${took} s`);
   bobs.busy = false;
   assert.deepEqual(bob.rates, [0]);
   await until(() => bobs.state(big.file_id).is === 'done', 3000);
