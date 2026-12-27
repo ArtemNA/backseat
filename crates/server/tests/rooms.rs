@@ -269,9 +269,17 @@ async fn room_title_is_kept_while_the_room_lives() {
     let (third, t3) = join(Some("Other")).await;
     assert_eq!(t3.as_deref(), Some("Friends RPG"), "a later title does not replace it");
     drop((first, second, third));
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let (_fresh, t4) = join(None).await;
-    assert_eq!(t4, None, "the title goes when the room empties");
+    // Their places are kept for 0.3 s from when the server notices.
+    let t = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let (mut fresh, title) = join(None).await;
+        if title.is_none() {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "the title goes when the room empties, not {title:?}");
+        fresh.send(ClientMsg::Leave).await;
+    }
 }
 
 #[tokio::test]
