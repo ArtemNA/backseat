@@ -8,7 +8,7 @@ use base64::Engine as _;
 use media::config::Source;
 use media::host::Host;
 use media::still::{Still, HEIGHT, WIDTH};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -30,19 +30,32 @@ pub fn set_allowed(on: bool) {
 /// Ours as last taken.
 struct Taken {
     host: Weak<Host>,
+    source: Source,
     at: Instant,
-    /// The source it is of, and the JPEG in base64. None: there was none to take.
-    picture: Option<(Source, String)>,
+    /// The JPEG in base64. None: there was none to take.
+    picture: Option<String>,
+    /// Who got it, and when.
+    sent: HashMap<u64, Instant>,
 }
 
 impl Taken {
     /// Still good for another who asks: of this stream, as it is now.
     fn serves(&self, host: &Arc<Host>) -> bool {
-        self.host.as_ptr() == Arc::as_ptr(host)
-            && match &self.picture {
-                Some((source, _)) => self.at.elapsed() < KEEP && host.shows(source),
-                None => self.at.elapsed() < RETRY,
-            }
+        self.host.as_ptr() == Arc::as_ptr(host) && host.shows(&self.source) && self.fresh()
+    }
+
+    fn fresh(&self) -> bool {
+        self.at.elapsed() < if self.picture.is_some() { KEEP } else { RETRY }
+    }
+
+    /// Whether it goes to `peer` now: the same picture again only after a while (it may have been
+    /// lost with its link), however often they ask.
+    fn due(&mut self, peer: u64) -> bool {
+        let due = self.sent.get(&peer).is_none_or(|t| t.elapsed() >= RETRY);
+        if due {
+            self.sent.insert(peer, Instant::now());
+        }
+        due
     }
 }
 
@@ -69,21 +82,21 @@ fn answer(app: &App, room: &str, peer: u64) {
     }
     // (Not held while a picture is taken; nobody else takes one: the queue.)
     let kept = TAKEN.lock().unwrap().take().filter(|t| t.serves(&host));
-    let t = kept.unwrap_or_else(|| {
+    let mut t = kept.unwrap_or_else(|| {
         // Counted from before: it is never newer than it says.
         let at = Instant::now();
+        let source = host.source();
         let picture = host.still().and_then(|(source, still)| Ok((source, jpeg(&still, chat::MAX_STILL).ok_or("it does not fit")?)));
         match &picture {
             Ok((_, j)) => eprintln!("still: taken in {} ms, {} KB", at.elapsed().as_millis(), j.len() * 3 / 4 / 1024),
             Err(e) => eprintln!("still: none: {e}"),
         }
-        Taken { host: Arc::downgrade(&host), at, picture: picture.ok() }
+        let (source, picture) = picture.map_or((source, None), |(s, j)| (s, Some(j)));
+        Taken { host: Arc::downgrade(&host), source, at, picture, sent: HashMap::new() }
     });
     // Turned off, or the source changed, while it was taken: it does not go out.
-    if let Some((source, jpeg)) = &t.picture {
-        if may() && host.shows(source) {
-            chats::send_still(room, peer, t.at.elapsed().as_millis() as u64, jpeg);
-        }
+    if t.picture.is_some() && may() && host.shows(&t.source) && t.due(peer) {
+        chats::send_still(room, peer, t.at.elapsed().as_millis() as u64, t.picture.as_deref().unwrap_or_default());
     }
     *TAKEN.lock().unwrap() = Some(t);
 }
@@ -156,6 +169,11 @@ pub fn picture(app: &App, streamer: u64) -> Option<Arc<Picture>> {
     None
 }
 
+/// Who streams in `room` now: a picture of a stream that ended is not shown for the next one.
+pub(crate) fn live(room: &str, live: &HashSet<u64>) {
+    theirs(|all| all.retain(|(r, id), _| r != room || live.contains(id)));
+}
+
 /// It came.
 pub(crate) fn came(room: &str, peer: u64, ms: u64, jpeg: &str) {
     // From another's app: a decoder that panics on it costs the picture only.
@@ -217,6 +235,37 @@ mod tests {
         for bad in [base64::engine::general_purpose::STANDARD.encode(big), "/9j/4AAQ".into(), "%".into(), String::new()] {
             assert!(unpack(&bad).is_none());
         }
+    }
+
+    /// Ours is taken again after half a minute, sooner where there was none, and the same one does
+    /// not go to the same person each time they ask.
+    #[test]
+    fn ours_serves_half_a_minute() {
+        let ago = |s| Instant::now().checked_sub(Duration::from_secs(s)).unwrap();
+        let mut t = Taken { host: Weak::new(), source: Source::Bars, at: ago(15), picture: Some("x".into()), sent: HashMap::new() };
+        assert!(t.fresh());
+        assert!(t.due(1) && !t.due(1) && t.due(2));
+        t.sent.insert(1, ago(15));
+        assert!(t.due(1), "it may have been lost");
+        t.at = ago(40);
+        assert!(!t.fresh());
+        (t.at, t.picture) = (ago(3), None);
+        assert!(t.fresh());
+        t.at = ago(15);
+        assert!(!t.fresh());
+    }
+
+    #[test]
+    fn a_picture_goes_with_its_stream() {
+        let j = jpeg(&picture_of(|_, _| [9, 9, 9]), chat::MAX_STILL).unwrap();
+        for (room, id) in [("stills-live", 1), ("stills-live", 2), ("stills-other", 1)] {
+            came(room, id, 0, &j);
+        }
+        // As the room says who streams (its events, a direct connection's too).
+        let peers = |ids: &[u64]| media::session::Event::Peers(ids.iter().map(|id| protocol::PeerInfo { id: *id, name: String::new(), streaming: true, hidden: false, meets_hidden: false }).collect());
+        crate::event_cue(&App::default(), "stills-live", &peers(&[2]), &mut crate::Heard::default(), false);
+        let here = |room: &str, id| theirs(|t| t.contains_key(&(room.to_string(), id)));
+        assert_eq!((here("stills-live", 1), here("stills-live", 2), here("stills-other", 1)), (false, true, true));
     }
 
     #[test]

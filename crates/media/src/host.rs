@@ -1247,9 +1247,6 @@ impl Host {
             self.swap_audio_source(&new)?;
         }
         let ceiling = Quality::new(new.mode, new.kbit);
-        if new.source != old.source {
-            *self.shown.lock().unwrap() = Shown::now(&new.source);
-        }
         *self.cfg.lock().unwrap() = new;
         *self.ceiling.lock().unwrap() = ceiling;
         // Layers keep their quality; their picture takes the new source's shape.
@@ -1307,6 +1304,18 @@ impl Host {
         for e in &old {
             let _ = self.pipeline.remove(e);
         }
+        // From here on the old source is on air no more, whatever becomes of the rest and the
+        // sound: no picture of it (`still`), and a change back must not find it in place already.
+        {
+            let mut c = self.cfg.lock().unwrap();
+            (c.source, c.mode.fps) = (cfg.source.clone(), cfg.mode.fps);
+        }
+        {
+            let mut shown = self.shown.lock().unwrap();
+            if shown.source != cfg.source {
+                *shown = Shown::now(&cfg.source);
+            }
+        }
         std::thread::spawn(move || {
             let t = std::time::Instant::now();
             for e in &old {
@@ -1323,7 +1332,11 @@ impl Host {
 
     /// Replaces the sound capture (whole system or one program). The old one is stopped on
     /// its own thread, as the picture's: a sound capture's stop can hang too.
+    /// Tests only: STREAMER_DEBUG_SOUND_CHANGE_FAILS: it does not work out.
     fn swap_audio_source(&self, cfg: &HostConfig) -> Result<(), String> {
+        if std::env::var_os("STREAMER_DEBUG_SOUND_CHANGE_FAILS").is_some() {
+            return Err("sound: made to fail".into());
+        }
         let src = self.pipeline.by_name("audiosrc").ok_or("no sound capture")?;
         let next = src.static_pad("src").and_then(|p| p.peer()).ok_or("sound capture not linked")?;
         let new = audio_source(cfg)?;
@@ -1428,6 +1441,11 @@ impl Host {
             return Err("the source changed meanwhile".into());
         }
         Ok((shown.source, still))
+    }
+
+    /// What the stream shows now.
+    pub fn source(&self) -> Source {
+        self.shown.lock().unwrap().source.clone()
     }
 
     /// Whether the stream goes on and shows `source` now.
