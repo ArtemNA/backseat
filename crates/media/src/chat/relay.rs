@@ -726,7 +726,9 @@ impl ChatLinks {
         if let (true, Some(ch)) = (tell, chat) {
             ch.emit_by_name::<()>("send-string", &[&Some(GO)]);
         }
-        if let Some(f) = &hook {
+        // Asked for again: one set since the old link was closed was not told of this one.
+        let hook = self.on_link.lock().unwrap().clone();
+        if let Some(f) = hook {
             f(id, true);
         }
         // Its chat frames wait for this (`Hooks::trial`).

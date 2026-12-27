@@ -404,6 +404,9 @@ pub struct ChatLinks {
     trial_holes: Mutex<HashMap<PeerId, (Pinned, Instant)>>,
 }
 
+/// A link's texts wait this long at most, from its start, for someone to take them (`on_text`).
+const HOOK_WAIT: Duration = Duration::from_secs(30);
+
 /// The longest `wait_made` waits for a link being made.
 const MAKE_WAIT: Duration = Duration::from_secs(10);
 
@@ -474,7 +477,8 @@ impl ChatLinks {
         c
     }
 
-    /// Application text from members (not keepalives).
+    /// Application text from members (not keepalives). A link's first texts wait for this
+    /// (HOOK_WAIT): one may be open before the chat is there.
     pub fn on_text(&self, f: impl Fn(PeerId, String) + Send + Sync + 'static) {
         *self.on_text.lock().unwrap() = Some(Arc::new(f));
     }
@@ -566,9 +570,17 @@ impl ChatLinks {
         }
     }
 
-    /// Links opening (their chat channel) and closing.
+    /// Links opening (their chat channel) and closing. Those open already are told at once (one
+    /// that opens in that moment maybe twice): the chat says who we are only when it hears of a
+    /// link, and never would on one that was quicker than its start.
     pub fn on_link(&self, f: impl Fn(PeerId, bool) + Send + Sync + 'static) {
-        *self.on_link.lock().unwrap() = Some(Arc::new(f));
+        let f: OnLink = Arc::new(f);
+        *self.on_link.lock().unwrap() = Some(f.clone());
+        // Not under the lock while it runs (it sends on the link).
+        let open: Vec<PeerId> = self.links.lock().unwrap().iter().filter(|(_, l)| l.was_open.load(Ordering::SeqCst) && l.alive.load(Ordering::SeqCst)).map(|(id, _)| *id).collect();
+        for id in open {
+            f(id, true);
+        }
     }
 
     fn closed(&self, id: PeerId, l: &Link) {
@@ -1949,6 +1961,10 @@ impl Hooks {
                                 eprintln!("chat: link {id}: its certificates not checked in 30 s; its proofs will not hold");
                             }
                             ready = true;
+                            // The chat is not there yet (`on_text`).
+                            while on_text.lock().unwrap().is_none() && alive.load(Ordering::SeqCst) && since.elapsed() < HOOK_WAIT {
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
                             // Not under the lock while it runs (a hook may take a while: round 10).
                             // What it proves is this link's (`current_link`), never one made
                             // after it under the same id (round 11 of the review).
@@ -2175,6 +2191,37 @@ mod tests {
             assert!(opens_within(&both, Duration::from_secs(60)), "{what} lost in the break of {}: not open", who + 1);
             both.iter().for_each(|c| c.stop());
         }
+    }
+
+    /// A link quicker than the start of the chat: the chat hears that it is open, once it is
+    /// there, and gets what the other side said meanwhile. (Lost, the two never said who they
+    /// are, and their chat stood still until the next link: a loaded machine, 2026-12-27.)
+    #[test]
+    fn a_link_open_before_the_chat_is_heard_of() {
+        let both = pair(|_, _| false);
+        both[1].hello(1);
+        assert!(opens_within(&both, Duration::from_secs(60)));
+        assert!(both[1].send_text(1, "hello"));
+        assert!(both[1].send_text(1, "again"));
+        // Told as open to nobody, and time for the texts to come (dropped, when nobody took them).
+        while !both[0].links.lock().unwrap().get(&2).is_some_and(|l| l.was_open.load(Ordering::SeqCst)) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        let (tx, said) = std::sync::mpsc::channel();
+        let t = Mutex::new(tx.clone());
+        both[0].on_link(move |id, open| {
+            let _ = t.lock().unwrap().send(format!("{id} {open}"));
+        });
+        assert_eq!(said.try_recv().as_deref(), Ok("2 true"));
+        let t = Mutex::new(tx);
+        both[0].on_text(move |id, text| {
+            let _ = t.lock().unwrap().send(format!("{id} {text}"));
+        });
+        let next = || said.recv_timeout(Duration::from_secs(60));
+        assert_eq!(next().as_deref(), Ok("2 hello"));
+        assert_eq!(next().as_deref(), Ok("2 again"));
+        both.iter().for_each(|c| c.stop());
     }
 
     /// Nothing gets into the SCTP of a link that closes, however much the other side sends.
