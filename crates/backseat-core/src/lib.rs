@@ -2925,6 +2925,20 @@ pub fn video_input(app: &App) -> Vec<VideoInput> {
         .collect()
 }
 
+/// When the streams watched now, in any room, stalled noticeably (`ViewerStats::big_stalls`). A
+/// watch that ended takes its own along.
+pub fn stream_stalls(app: &App) -> Vec<std::time::Instant> {
+    devices::sessions(app).iter().flat_map(|s| s.watching()).flat_map(|w| w.viewer.stats.big_stalls()).collect()
+}
+
+/// Tests: counts `n` noticeable stalls more on one stream watched in the open room.
+pub fn test_stalls(app: &App, n: usize) {
+    let Some(s) = app.session.lock().unwrap().clone() else { return };
+    if let Some(w) = s.watching().first() {
+        (0..n).for_each(|_| w.viewer.stats.note_big_stall());
+    }
+}
+
 /// Hides all video inside the main window while a dialog is open over it.
 pub fn videos_hidden(app: &App, hidden: bool) {
     let Some(s) = app.session.lock().unwrap().clone() else { return };
