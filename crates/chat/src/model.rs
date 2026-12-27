@@ -73,6 +73,33 @@ pub struct FileRef {
     pub thumb: Option<String>,
 }
 
+/// Which file: its id and its owner's key. The id alone does not say it: whoever sends a message
+/// chooses the ids in it, and another member may choose the same one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FileKey {
+    pub id: String,
+    pub owner: String,
+}
+
+impl FileKey {
+    /// The start of its id, for the log.
+    pub fn short(&self) -> &str {
+        self.id.get(..8).unwrap_or(&self.id)
+    }
+}
+
+impl std::fmt::Display for FileKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}:{}", self.id, self.owner)
+    }
+}
+
+impl FileRef {
+    pub fn key(&self) -> FileKey {
+        FileKey { id: self.file_id.clone(), owner: self.owner.clone() }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Message {
     /// 32 hex digits from the signed content's hash.

@@ -3,14 +3,14 @@
 //! ("fget": the file, a transfer id, from which byte); the owner sends it in pieces on the
 //! link's files channel (16-byte header: transfer id, offset), at a pace and never more than a
 //! little queued, so the chat's text never waits behind it. The pieces go straight to disk
-//! (`<name>.<id>.part` in the downloads folder); once all are there the SHA-256 must match,
+//! (`part_path`, in the downloads folder); once all are there the SHA-256 must match,
 //! then the part is renamed. A link that breaks leaves the part: when the owner is back the
 //! download goes on from where it stopped. Names from others are made safe (no folders, no
 //! reserved names); nothing is ever opened by itself.
 
 use crate::engine::{Engine, Event, PeerId, SendError};
 use crate::files_page::FileCall;
-use crate::model::{random_hex, FileRef, Message};
+use crate::model::{random_hex, FileKey, FileRef, Message};
 use crate::store::LocalFile;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -156,7 +156,7 @@ pub(crate) struct DownIo {
 
 struct Up {
     peer: PeerId,
-    file_id: String,
+    file: FileKey,
     stop: Arc<AtomicBool>,
     /// The asker's limit (bytes a second, 0: none).
     recv: Arc<AtomicU64>,
@@ -168,7 +168,7 @@ struct Up {
 pub struct Files {
     link: Mutex<Option<Arc<dyn DataLink>>>,
     dir: Mutex<Option<PathBuf>>,
-    downs: Mutex<HashMap<String, Down>>,
+    downs: Mutex<HashMap<FileKey, Down>>,
     /// Uploads asked for, until they end (removed then: they stayed for good, review
     /// 2026-12-01).
     ups: Arc<Mutex<HashMap<u64, Up>>>,
@@ -176,7 +176,7 @@ pub struct Files {
     /// many bytes a second (0: no limit). Set by the app (`set_file_caps`).
     caps: Arc<Mutex<(u64, u64)>>,
     /// Files sent or taken at full speed anyway (the user asked).
-    forced: Arc<Mutex<HashSet<String>>>,
+    forced: Arc<Mutex<HashSet<FileKey>>>,
     /// Uploads running now (our limit is shared among them).
     ups_live: Arc<AtomicU64>,
     /// Tests only: another size up to which files go at full speed, plus one (0: the default).
@@ -197,7 +197,7 @@ pub struct Files {
     down_start_slow: std::sync::OnceLock<Duration>,
     /// Downloads being started (`download`: the part hashed, seconds per GB): a second ask
     /// meanwhile (a double click) does not start it again.
-    starting: Mutex<HashSet<String>>,
+    starting: Mutex<HashSet<FileKey>>,
 }
 
 /// Our uploads at once to one member, and to everyone (`on_fget`); past them the asker is told
@@ -693,6 +693,13 @@ pub fn mark_from_internet(path: &Path) {
     let _ = path;
 }
 
+/// Where a file named `name` is kept in `dir` while it comes: one of its own for each file, the
+/// same in every run.
+fn part_path(dir: &Path, name: &str, file: &FileKey) -> PathBuf {
+    let of = crate::hex(&Sha256::digest(file.to_string())[..8]);
+    dir.join(format!("{}.{of}.part", safe_name(name)))
+}
+
 /// `dir\name`, or `dir\name (1).ext` and so on when taken.
 fn unique(dir: &Path, name: &str) -> PathBuf {
     let p = dir.join(name);
@@ -783,8 +790,8 @@ impl Engine {
     }
 
     /// The limit to ask of a download's sender now (a file of `size` bytes).
-    fn down_cap(&self, file_id: &str, size: u64) -> u64 {
-        if no_caps() || self.files.small(size) || self.files.forced.lock().unwrap().contains(file_id) {
+    fn down_cap(&self, file: &FileKey, size: u64) -> u64 {
+        if no_caps() || self.files.small(size) || self.files.forced.lock().unwrap().contains(file) {
             0
         } else {
             self.files.caps.lock().unwrap().1
@@ -821,15 +828,15 @@ impl Engine {
     }
 
     /// A file sent and taken at full speed, limits or not (the user's "full speed").
-    pub fn force_file(&self, file_id: &str) {
-        self.files.forced.lock().unwrap().insert(file_id.to_string());
+    pub fn force_file(&self, file: &FileKey) {
+        self.files.forced.lock().unwrap().insert(file.clone());
         self.retell_down_caps();
-        self.tell_file(file_id);
+        self.tell_file(file);
     }
 
     /// Whether our upload of a file is held under a limit now.
-    pub fn upload_limited(&self, file_id: &str) -> bool {
-        self.files.ups.lock().unwrap().values().any(|u| u.file_id == file_id && u.limited.load(Ordering::SeqCst))
+    pub fn upload_limited(&self, file: &FileKey) -> bool {
+        self.files.ups.lock().unwrap().values().any(|u| u.file == *file && u.limited.load(Ordering::SeqCst))
     }
 
     /// Shares files (with `text`, which may be empty) in chat `conv`: each is hashed here
@@ -846,23 +853,23 @@ impl Engine {
             let sha256 = sha256_file(p).map_err(|e| SendError::Store(e.to_string()))?;
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
             let file_id = random_hex(16);
-            locals.push(LocalFile { file_id: file_id.clone(), path: p.clone(), conv: conv.into(), size: meta.len(), mine: true });
+            locals.push(LocalFile { file: FileKey { id: file_id.clone(), owner: me.clone() }, path: p.clone(), conv: conv.into(), size: meta.len(), mine: true });
             refs.push(FileRef { file_id, sha256, mime: mime_of(&name).into(), name: short_name(&name), size: meta.len(), owner: me.clone(), thumb: None });
         }
         self.write(|s| locals.iter().try_for_each(|l| s.set_local(l))).map_err(SendError::Store)?;
         // Not sent: they are not shared, and nothing would ever remove them.
         self.send_full(conv, text, None, vec![], refs, false).inspect_err(|_| {
-            let _ = self.write(|s| locals.iter().try_for_each(|l| s.drop_local(&l.file_id)));
+            let _ = self.write(|s| locals.iter().try_for_each(|l| s.drop_local(&l.file)));
         })
     }
 
     /// How a file stands here.
-    pub fn file_state(&self, file_id: &str) -> FileState {
-        if let Some(d) = self.files.downs.lock().unwrap().get(file_id) {
+    pub fn file_state(&self, file: &FileKey) -> FileState {
+        if let Some(d) = self.files.downs.lock().unwrap().get(file) {
             return d.state.clone();
         }
-        let local = self.read(|s| s.local(file_id)).ok().flatten();
-        if !local.as_ref().is_some_and(|l| l.mine) && self.id_clash(file_id) {
+        let local = self.read(|s| s.local(file)).ok().flatten();
+        if !local.as_ref().is_some_and(|l| l.mine) && self.id_clash(file) {
             return FileState::Failed { why: CLASH.into() };
         }
         match local {
@@ -871,29 +878,22 @@ impl Engine {
         }
     }
 
-    /// Whose a file is: its first message's owner (a card of another owner's with this id is not
-    /// that file: it is never downloaded or shown as done for it, round 2 of the 0.5 review).
-    pub fn file_owner(&self, file_id: &str) -> Option<String> {
-        let m = self.read(|s| s.file_message(file_id)).ok().flatten()?;
-        m.files.into_iter().find(|f| f.file_id == file_id).map(|f| f.owner)
-    }
-
-    /// Its owner sent two different files under `file_id` (`ChatStore::file_clash`).
-    fn id_clash(&self, file_id: &str) -> bool {
-        self.read(|s| s.file_clash(file_id)).unwrap_or(true)
+    /// Its owner sent two different files under this id (`ChatStore::file_clash`).
+    fn id_clash(&self, file: &FileKey) -> bool {
+        self.read(|s| s.file_clash(file)).unwrap_or(true)
     }
 
     /// Downloads a file (from where its part stopped, if there is one). Its owner offline:
     /// it waits and starts when they come.
-    pub fn download(&self, file_id: &str) -> Result<(), String> {
-        if self.id_clash(file_id) {
+    pub fn download(&self, file: &FileKey) -> Result<(), String> {
+        if self.id_clash(file) {
             return Err(CLASH.into());
         }
-        if matches!(self.file_state(file_id), FileState::Done { .. }) {
+        if matches!(self.file_state(file), FileState::Done { .. }) {
             return Ok(());
         }
-        let msg = self.read(|s| s.file_message(file_id))?.ok_or("no such file")?;
-        let file = msg.files.iter().find(|f| f.file_id == file_id).cloned().ok_or("no such file")?;
+        let msg = self.read(|s| s.file_message(file))?.ok_or("no such file")?;
+        let shared = msg.files.into_iter().find(|f| f.file_id == file.id).ok_or("no such file")?;
         let dir = self.files.dir.lock().unwrap().clone().ok_or("no downloads folder")?;
         #[cfg(test)]
         if let Some(d) = self.files.down_start_slow.get() {
@@ -901,24 +901,24 @@ impl Engine {
         }
         let old_io = {
             let downs = self.files.downs.lock().unwrap();
-            if downs.get(file_id).is_some_and(|d| matches!(d.state, FileState::Downloading { .. } | FileState::Waiting { .. })) {
+            if downs.get(file).is_some_and(|d| matches!(d.state, FileState::Downloading { .. } | FileState::Waiting { .. })) {
                 return Ok(());
             }
             // Taken under `downs`, so this and the check above are one step for two askers.
-            if !self.files.starting.lock().unwrap().insert(file_id.to_string()) {
+            if !self.files.starting.lock().unwrap().insert(file.clone()) {
                 return Ok(());
             }
-            downs.get(file_id).map(|d| d.io.clone())
+            downs.get(file).map(|d| d.io.clone())
         };
-        struct Starting<'a>(&'a Files, String);
+        struct Starting<'a>(&'a Files, FileKey);
         impl Drop for Starting<'_> {
             fn drop(&mut self) {
                 self.0.starting.lock().unwrap().remove(&self.1);
             }
         }
-        let _starting = Starting(&self.files, file_id.to_string());
+        let _starting = Starting(&self.files, file.clone());
         // It may have ended between the first look and the mark: then it is here.
-        if matches!(self.file_state(file_id), FileState::Done { .. }) {
+        if matches!(self.file_state(file), FileState::Done { .. }) {
             return Ok(());
         }
         // A failed or cancelled one may still be writing its last piece or its buffer (out of
@@ -927,10 +927,15 @@ impl Engine {
             drop(io.lock().unwrap_or_else(|e| e.into_inner()));
         }
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let part = dir.join(format!("{}.{}.part", safe_name(&file.name), &file_id[..8.min(file_id.len())]));
+        let part = part_path(&dir, &shared.name, file);
+        // One begun by a version before 0.6.0-beta.7, which named it by the id alone.
+        let old = dir.join(format!("{}.{}.part", safe_name(&shared.name), file.short()));
+        if !part.exists() && old.exists() {
+            let _ = std::fs::rename(&old, &part);
+        }
         // What is there already counts (hashed again: the hash runs over the whole file).
         let mut received = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-        if received > file.size || std::env::var_os("STREAMER_DEBUG_CHAT_NO_RESUME").is_some() {
+        if received > shared.size || std::env::var_os("STREAMER_DEBUG_CHAT_NO_RESUME").is_some() {
             received = 0;
         }
         let mut hasher = Sha256::new();
@@ -950,19 +955,19 @@ impl Engine {
         let mut out = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part).map_err(|e| e.to_string())?;
         out.set_len(received).map_err(|e| e.to_string())?;
         out.seek(SeekFrom::Start(received)).map_err(|e| e.to_string())?;
-        let d = Down { file, conv: msg.conv, peer: None, xfer: 0, part, io: Arc::new(Mutex::new(DownIo { out: Some(std::io::BufWriter::with_capacity(1 << 20, out)), hasher })), received, state: FileState::Waiting { received }, told: Instant::now(), since: (Instant::now(), received), asked: 0, retry_at: None, without: HashSet::new(), needs_direct: false };
+        let d = Down { file: shared, conv: msg.conv, peer: None, xfer: 0, part, io: Arc::new(Mutex::new(DownIo { out: Some(std::io::BufWriter::with_capacity(1 << 20, out)), hasher })), received, state: FileState::Waiting { received }, told: Instant::now(), since: (Instant::now(), received), asked: 0, retry_at: None, without: HashSet::new(), needs_direct: false };
         let whole = received == d.file.size;
         let io = d.io.clone();
-        self.files.downs.lock().unwrap().insert(file_id.to_string(), d);
+        self.files.downs.lock().unwrap().insert(file.clone(), d);
         // In `downs` now (a second ask sees it there): the mark goes, so it does not take away
         // the one `finish` sets for itself if the file comes before this returns.
         drop(_starting);
         // Nothing left to ask for (an empty file, or a part already whole: its owner would send
         // nothing, and only a piece finished it; it waited for good, review 2026-12-02).
         if whole {
-            self.finish(file_id, &io);
+            self.finish(file, &io);
         } else {
-            self.request(file_id);
+            self.request(file);
         }
         Ok(())
     }
@@ -980,20 +985,20 @@ impl Engine {
             // Its part file closes first, all of it on the disk: opened again here.
             let out = d.io.lock().unwrap_or_else(|e| e.into_inner()).out.take();
             if let Some(Err(e)) = out.map(|mut o| o.flush()) {
-                eprintln!("chat: the part of file {} not written whole: {e}", &id[..8.min(id.len())]);
+                eprintln!("chat: the part of file {} not written whole: {e}", id.short());
             }
             if forced.contains(&id) {
                 self.files.forced.lock().unwrap().insert(id.clone());
             }
             if let Err(e) = self.download(&id) {
-                eprintln!("chat: file {} does not go on: {e}", &id[..8.min(id.len())]);
+                eprintln!("chat: file {} does not go on: {e}", id.short());
             }
         }
     }
 
     /// Asks the owner of a waiting download for the rest, if they are online.
-    fn request(&self, file_id: &str) {
-        let (owner, size, without) = match self.files.downs.lock().unwrap().get(file_id) {
+    fn request(&self, file: &FileKey) {
+        let (owner, size, without) = match self.files.downs.lock().unwrap().get(file) {
             Some(d) => (d.file.owner.clone(), d.file.size, d.without.clone()),
             None => return,
         };
@@ -1001,18 +1006,18 @@ impl Engine {
         // directly before their phone on the relay).
         let theirs = self.proven().into_iter().filter(|(p, k, _)| *k == owner && !without.contains(p)).map(|(p, _, _)| p);
         let Some(peer) = theirs.min_by_key(|p| !self.fits(*p, size)) else {
-            self.tell_file(file_id);
+            self.tell_file(file);
             return;
         };
         let (xfer, offset, stop_old, rate) = {
             let max = self.max_file(peer);
             let mut downs = self.files.downs.lock().unwrap();
-            let Some(d) = downs.get_mut(file_id) else { return };
+            let Some(d) = downs.get_mut(file) else { return };
             d.needs_direct = max.is_some_and(|m| d.file.size > m);
             if d.needs_direct {
                 drop(downs);
-                eprintln!("chat: file {} is too big for the relay; it waits for a direct connection", &file_id[..8.min(file_id.len())]);
-                self.tell_file(file_id);
+                eprintln!("chat: file {} is too big for the relay; it waits for a direct connection", file.short());
+                self.tell_file(file);
                 return;
             }
             // Asked again while a request runs (a retry and the owner's return at once): the
@@ -1023,7 +1028,7 @@ impl Engine {
             d.xfer = new_xfer();
             d.peer = Some(peer);
             d.since = (Instant::now(), d.received);
-            d.asked = self.down_cap(file_id, d.file.size);
+            d.asked = self.down_cap(file, d.file.size);
             d.state = FileState::Downloading { received: d.received, size: d.file.size, bps: 0, limited: d.asked > 0 };
             // Tests only: STREAMER_DEBUG_CHAT_NO_RESUME: asked from the start again (the spoiled
             // variant: the pieces then never fit what is here).
@@ -1032,9 +1037,9 @@ impl Engine {
         if let Some((old, x)) = stop_old {
             self.send_frame(old, &crate::engine::frame_fstop(x));
         }
-        eprintln!("chat: asking for file {} from byte {offset}{}", &file_id[..8.min(file_id.len())], if rate > 0 { format!(", at most {} KB/s", rate / 1024) } else { String::new() });
-        self.send_frame(peer, &crate::engine::frame_fget(file_id, xfer, offset, rate));
-        self.tell_file(file_id);
+        eprintln!("chat: asking for file {} from byte {offset}{}", file.short(), if rate > 0 { format!(", at most {} KB/s", rate / 1024) } else { String::new() });
+        self.send_frame(peer, &crate::engine::frame_fget(file, &file.owner, xfer, offset, rate));
+        self.tell_file(file);
     }
 
     /// Whether a file of `size` may go to or from `peer` now.
@@ -1056,30 +1061,30 @@ impl Engine {
 
     /// Whether a waiting download waits for a direct connection with its owner: it is too big
     /// for the relay the pair is on.
-    pub fn needs_direct(&self, file_id: &str) -> bool {
-        self.files.downs.lock().unwrap().get(file_id).is_some_and(|d| d.needs_direct && matches!(d.state, FileState::Waiting { .. }))
+    pub fn needs_direct(&self, file: &FileKey) -> bool {
+        self.files.downs.lock().unwrap().get(file).is_some_and(|d| d.needs_direct && matches!(d.state, FileState::Waiting { .. }))
     }
 
     /// Stops a download and removes its part.
-    pub fn cancel_download(&self, file_id: &str) {
+    pub fn cancel_download(&self, file: &FileKey) {
         let d = {
             let mut downs = self.files.downs.lock().unwrap();
-            let d = downs.remove(file_id);
+            let d = downs.remove(file);
             // Marked as starting until its part file is gone (taken under `downs`, as
             // `download` and `finish` do): a "Download" meanwhile does not open that file.
             if d.is_some() {
-                self.files.starting.lock().unwrap().insert(file_id.to_string());
+                self.files.starting.lock().unwrap().insert(file.clone());
             }
             d
         };
-        struct Cancelling<'a>(&'a Files, String);
+        struct Cancelling<'a>(&'a Files, FileKey);
         impl Drop for Cancelling<'_> {
             fn drop(&mut self) {
                 self.0.starting.lock().unwrap().remove(&self.1);
             }
         }
         if let Some(d) = d {
-            let _cancelling = Cancelling(&self.files, file_id.to_string());
+            let _cancelling = Cancelling(&self.files, file.clone());
             if let Some(p) = d.peer {
                 self.send_frame(p, &crate::engine::frame_fstop(d.xfer));
             }
@@ -1092,15 +1097,14 @@ impl Engine {
             }
             drop(d);
             let _ = std::fs::remove_file(&part);
-            self.tell_file(file_id);
+            self.tell_file(file);
         }
     }
 
-    fn tell_file(&self, file_id: &str) {
-        (self.events)(Event::File { file_id: file_id.into(), state: self.file_state(file_id) });
+    fn tell_file(&self, file: &FileKey) {
+        (self.events)(Event::File { file: file.clone(), state: self.file_state(file) });
     }
 
-    /// A member asked us for a file.
     pub(crate) fn on_frate(&self, peer: PeerId, xfer: u64, rate: u64) {
         if self.to_file_page(|| FileCall::Rate { peer, xfer, rate }) {
             return;
@@ -1110,16 +1114,37 @@ impl Engine {
         }
     }
 
-    pub(crate) fn on_fget(&self, peer: PeerId, key: &str, file_id: &str, xfer: u64, offset: u64, rate: u64) {
+    /// Which file the member with `key` means by `id`: ours, as a file is asked of its owner; from
+    /// another device of ours it may be anyone's (`owner`). None: there is no such file here.
+    fn file_asked_for(&self, key: &str, id: &str, owner: Option<String>) -> Option<FileKey> {
+        let of = |owner: String| FileKey { id: id.into(), owner };
+        let ours = of(self.my_key().into());
+        if key != self.my_key() {
+            return Some(ours);
+        }
+        if let Some(owner) = owner {
+            return Some(of(owner));
+        }
+        // One older than 0.6.0-beta.7 does not say whose.
+        let known = self.read(|s| s.file_message(&ours)).ok().flatten().is_some();
+        if known { Some(ours) } else { self.read(|s| s.first_owner(id)).ok().flatten().map(of) }
+    }
+
+    /// A member asked us for a file.
+    pub(crate) fn on_fget(&self, peer: PeerId, key: &str, id: &str, owner: Option<String>, xfer: u64, offset: u64, rate: u64) {
+        let Some(file) = self.file_asked_for(key, id, owner) else {
+            self.send_frame(peer, &crate::engine::frame_ferr(xfer, NOT_THERE[0]));
+            return;
+        };
         if self.files.page.get().is_some() {
-            if let Some(why) = self.page_file_refused(key, file_id) {
+            if let Some(why) = self.page_file_refused(key, &file) {
                 self.send_frame(peer, &crate::engine::frame_ferr(xfer, why));
             } else {
-                self.to_file_page(|| FileCall::Get { peer, file_id: file_id.into(), xfer, offset, rate });
+                self.to_file_page(|| FileCall::Get { peer, file: file.clone(), xfer, offset, rate });
             }
             return;
         }
-        let local = self.read(|s| s.local(file_id)).ok().flatten();
+        let local = self.read(|s| s.local(&file)).ok().flatten();
         let why = match &local {
             None => Some(NOT_THERE[0]),
             Some(l) if !self.allowed_conv(&l.conv, key) => Some("not yours to have"),
@@ -1152,11 +1177,11 @@ impl Engine {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let (recv, limited) = (Arc::new(AtomicU64::new(rate)), Arc::new(AtomicBool::new(false)));
-        self.files.ups.lock().unwrap().insert(xfer, Up { peer, file_id: file_id.to_string(), stop: stop.clone(), recv: recv.clone(), limited: limited.clone() });
-        let (events, file_id) = (self.events.clone(), file_id.to_string());
+        self.files.ups.lock().unwrap().insert(xfer, Up { peer, file: file.clone(), stop: stop.clone(), recv: recv.clone(), limited: limited.clone() });
+        let events = self.events.clone();
         // What this upload may send now: the asker's limit, ours (shared by our limited uploads,
         // none for a file sent at full speed), whichever is less.
-        let (caps, forced, fid, is_small) = (self.files.caps.clone(), self.files.forced.clone(), file_id.clone(), self.files.small(l.size));
+        let (caps, forced, fid, is_small) = (self.files.caps.clone(), self.files.forced.clone(), file.clone(), self.files.small(l.size));
         // A small file past our limit only while the shared burst budget lasts.
         let (burst, burst2) = (self.files.burst.clone(), self.files.burst.clone());
         let past_limit = std::sync::Arc::new(AtomicBool::new(false));
@@ -1172,7 +1197,7 @@ impl Engine {
             ([own, r].into_iter().filter(|x| *x > 0).min().unwrap_or(0), limited)
         };
         let (ups_live, ups, short) = (self.files.ups_live.clone(), self.files.ups.clone(), self.files.short.clone());
-        eprintln!("chat: sending file {} to {peer} from byte {offset}", &file_id[..8.min(file_id.len())]);
+        eprintln!("chat: sending file {} to {peer} from byte {offset}", file.short());
         let ups_gone = self.files.ups.clone();
         // Pieces sealed once the link has the post-quantum layer.
         #[cfg(pq)]
@@ -1193,7 +1218,7 @@ impl Engine {
                     if past_limit2.load(Ordering::SeqCst) {
                         burst2.spent(n);
                     }
-                }, &stop, &|sent| events(Event::Upload { file_id: file_id.clone(), peer, sent, size: l.size }));
+                }, &stop, &|sent| events(Event::Upload { file: file.clone(), peer, sent, size: l.size }));
                 ups_live.fetch_sub(1, Ordering::SeqCst);
                 // Over: no longer held under a limit (the "full speed" button stayed on a file
                 // already sent, 2026-12-01).
@@ -1207,7 +1232,7 @@ impl Engine {
                         u.remove(&xfer);
                     }
                 }
-                eprintln!("chat: file {} to {peer}: {} of {} bytes sent", &file_id[..8.min(file_id.len())], sent, l.size);
+                eprintln!("chat: file {} to {peer}: {} of {} bytes sent", file.short(), sent, l.size);
             });
         if started.is_err() {
             ups_gone.lock().unwrap().remove(&xfer);
@@ -1266,7 +1291,7 @@ impl Engine {
                 let _ = o.flush();
             }
         }
-        eprintln!("chat: file {} refused: {}", &id[..8.min(id.len())], why.chars().take(100).map(|c| if c.is_control() { '?' } else { c }).collect::<String>());
+        eprintln!("chat: file {} refused: {}", id.short(), why.chars().take(100).map(|c| if c.is_control() { '?' } else { c }).collect::<String>());
         self.tell_file(&id);
     }
 
@@ -1357,29 +1382,29 @@ impl Engine {
     }
 
     /// All bytes are here: checked against the SHA-256, then the part becomes the file.
-    /// Ends the download of `file_id` whose writer is `io` (not a new one of the same file
+    /// Ends the download of `file` whose writer is `io` (not a new one of the same file
     /// started meanwhile: cancelled and asked again while its last piece was written).
-    fn finish(&self, file_id: &str, io: &Arc<Mutex<DownIo>>) {
+    fn finish(&self, file: &FileKey, io: &Arc<Mutex<DownIo>>) {
         let Some(mut d) = ({
             let mut downs = self.files.downs.lock().unwrap();
-            if downs.get(file_id).is_some_and(|d| Arc::ptr_eq(&d.io, io)) {
+            if downs.get(file).is_some_and(|d| Arc::ptr_eq(&d.io, io)) {
                 // Marked as starting while it ends (out of `downs`, before it is kept as
                 // local): a "Download" meanwhile saw nothing and fetched it a second time.
-                self.files.starting.lock().unwrap().insert(file_id.to_string());
-                downs.remove(file_id)
+                self.files.starting.lock().unwrap().insert(file.clone());
+                downs.remove(file)
             } else {
                 None
             }
         }) else {
             return;
         };
-        struct Ending<'a>(&'a Files, String);
+        struct Ending<'a>(&'a Files, FileKey);
         impl Drop for Ending<'_> {
             fn drop(&mut self) {
                 self.0.starting.lock().unwrap().remove(&self.1);
             }
         }
-        let _ending = Ending(&self.files, file_id.to_string());
+        let _ending = Ending(&self.files, file.clone());
         let (flushed, got) = {
             let mut io = d.io.lock().unwrap();
             let flushed = io.out.take().map(|mut o| o.flush()).transpose();
@@ -1389,7 +1414,7 @@ impl Engine {
             FileState::Failed { why: "cannot write".into() }
         } else if got != d.file.sha256 {
             let _ = std::fs::remove_file(&d.part);
-            eprintln!("chat: file {} damaged (hash differs); removed", &file_id[..8.min(file_id.len())]);
+            eprintln!("chat: file {} damaged (hash differs); removed", file.short());
             FileState::Failed { why: "damaged on the way (hash differs)".into() }
         } else {
             let dir = d.part.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -1397,8 +1422,8 @@ impl Engine {
             match std::fs::rename(&d.part, &path) {
                 Ok(()) => {
                     mark_from_internet(&path);
-                    let _ = self.write(|s| s.set_local(&LocalFile { file_id: file_id.into(), path: path.clone(), conv: d.conv.clone(), size: d.file.size, mine: false }));
-                    eprintln!("chat: file {} downloaded, hash ok, {} bytes", &file_id[..8.min(file_id.len())], d.file.size);
+                    let _ = self.write(|s| s.set_local(&LocalFile { file: file.clone(), path: path.clone(), conv: d.conv.clone(), size: d.file.size, mine: false }));
+                    eprintln!("chat: file {} downloaded, hash ok, {} bytes", file.short(), d.file.size);
                     FileState::Done { path }
                 }
                 Err(e) => FileState::Failed { why: e.to_string() },
@@ -1407,9 +1432,9 @@ impl Engine {
         if let FileState::Failed { .. } = state {
             // Kept as failed so the UI can say so (a new download starts over).
             d.state = state.clone();
-            self.files.downs.lock().unwrap().insert(file_id.into(), d);
+            self.files.downs.lock().unwrap().insert(file.clone(), d);
         }
-        (self.events)(Event::File { file_id: file_id.into(), state });
+        (self.events)(Event::File { file: file.clone(), state });
     }
 
     /// A link closed: our uploads on it stop; downloads on it wait for the owner's return.
@@ -1418,7 +1443,7 @@ impl Engine {
             u.stop.store(true, Ordering::SeqCst);
         }
         self.files.ups.lock().unwrap().retain(|_, u| u.peer != peer);
-        let (ids, ios): (Vec<String>, Vec<Arc<Mutex<DownIo>>>) = {
+        let (ids, ios): (Vec<FileKey>, Vec<Arc<Mutex<DownIo>>>) = {
             let mut downs = self.files.downs.lock().unwrap();
             downs
                 .iter_mut()
@@ -1437,7 +1462,7 @@ impl Engine {
             }
         }
         for id in ids {
-            eprintln!("chat: file {} interrupted at byte; waiting for its owner", &id[..8.min(id.len())]);
+            eprintln!("chat: file {} interrupted at byte; waiting for its owner", id.short());
             self.tell_file(&id);
         }
     }
@@ -1451,7 +1476,7 @@ impl Engine {
         }
         self.files_limits();
         let now = Instant::now();
-        let ids: Vec<String> = {
+        let ids: Vec<FileKey> = {
             let mut downs = self.files.downs.lock().unwrap();
             downs
                 .iter_mut()
@@ -1471,7 +1496,7 @@ impl Engine {
     /// over): a download now too big stops and waits, one held that fits now goes on.
     fn files_limits(&self) {
         let peers = self.peers();
-        let downs: Vec<(String, u64, String, Option<PeerId>, bool)> = self.files.downs.lock().unwrap().iter().map(|(id, d)| (id.clone(), d.file.size, d.file.owner.clone(), d.peer, d.needs_direct)).collect();
+        let downs: Vec<(FileKey, u64, String, Option<PeerId>, bool)> = self.files.downs.lock().unwrap().iter().map(|(id, d)| (id.clone(), d.file.size, d.file.owner.clone(), d.peer, d.needs_direct)).collect();
         for (id, size, owner, from, held) in downs {
             let Some(peer) = from.or_else(|| peers.iter().filter(|(_, k, _)| *k == owner).map(|(p, _, _)| *p).min_by_key(|p| !self.fits(*p, size))) else { continue };
             let fits = self.fits(peer, size);
@@ -1484,7 +1509,7 @@ impl Engine {
                     d.state = FileState::Waiting { received: d.received };
                     d.xfer
                 };
-                eprintln!("chat: file {} is too big for the relay now; it waits for a direct connection", &id[..8.min(id.len())]);
+                eprintln!("chat: file {} is too big for the relay now; it waits for a direct connection", id.short());
                 self.send_frame(peer, &crate::engine::frame_fstop(stopped));
                 self.tell_file(&id);
             } else if from.is_none() && held && fits && self.files.downs.lock().unwrap().get(&id).is_some_and(|d| d.retry_at.is_none()) {
@@ -1495,7 +1520,7 @@ impl Engine {
 
     /// A member was let in (`Engine::admit`): downloads of their files that wait go on.
     pub(crate) fn files_peer_back(&self, key: &str) {
-        let ids: Vec<String> = self.files.downs.lock().unwrap().iter().filter(|(_, d)| d.file.owner == key && matches!(d.state, FileState::Waiting { .. })).map(|(id, _)| id.clone()).collect();
+        let ids: Vec<FileKey> = self.files.downs.lock().unwrap().iter().filter(|(_, d)| d.file.owner == key && matches!(d.state, FileState::Waiting { .. })).map(|(id, _)| id.clone()).collect();
         for id in ids {
             self.request(&id);
         }
@@ -1866,7 +1891,7 @@ mod tests {
         }
     }
 
-    fn done(e: &Engine, id: &str) -> Option<PathBuf> {
+    fn done(e: &Engine, id: &FileKey) -> Option<PathBuf> {
         match e.file_state(id) {
             FileState::Done { path } => Some(path),
             _ => None,
@@ -1907,8 +1932,8 @@ mod tests {
             p.link();
             assert!(p.pump(|| p.e.iter().all(|e| !e.peers().is_empty()), || {}));
             limit(&p, side, 200_001);
-            let small = p.e[0].share(p.e[0].room(), "", &[p.file(200_000)]).unwrap().files[0].file_id.clone();
-            let big = p.e[0].share(p.e[0].room(), "", &[p.file(200_001)]).unwrap().files[0].file_id.clone();
+            let small = p.e[0].share(p.e[0].room(), "", &[p.file(200_000)]).unwrap().files[0].key();
+            let big = p.e[0].share(p.e[0].room(), "", &[p.file(200_001)]).unwrap().files[0].key();
             assert!(p.pump(|| p.e[1].read(|s| s.file_message(&big)).unwrap().is_some(), || {}));
             p.e[1].download(&small).unwrap();
             p.e[1].download(&big).unwrap();
@@ -1924,7 +1949,7 @@ mod tests {
         p.link();
         assert!(p.pump(|| p.e.iter().all(|e| !e.peers().is_empty()), || {}));
         p.relay.iter().for_each(|r| r.store(10_000_001, Ordering::SeqCst));
-        let id = p.e[0].share(p.e[0].room(), "", &[p.file(3_000_000)]).unwrap().files[0].file_id.clone();
+        let id = p.e[0].share(p.e[0].room(), "", &[p.file(3_000_000)]).unwrap().files[0].key();
         assert!(p.pump(|| p.e[1].read(|s| s.file_message(&id)).unwrap().is_some(), || {}));
         p.e[1].download(&id).unwrap();
         assert!(p.pump(|| p.moved.load(Ordering::SeqCst) > 500_000, || {}));
@@ -1943,7 +1968,7 @@ mod tests {
         let p = Pair::new();
         p.link();
         assert!(p.pump(|| p.e.iter().all(|e| !e.peers().is_empty()), || {}));
-        let id = p.e[0].share(p.e[0].room(), "", &[p.file(1000)]).unwrap().files[0].file_id.clone();
+        let id = p.e[0].share(p.e[0].room(), "", &[p.file(1000)]).unwrap().files[0].key();
         assert!(p.pump(|| p.e[1].read(|s| s.file_message(&id)).unwrap().is_some(), || {}));
         p.e[1].prove_as(0, p.e[0].my_key());
         p.text.lock().unwrap().clear();
@@ -1973,39 +1998,90 @@ mod tests {
         assert!(p.pump(|| seen("three"), || {}));
     }
 
-    /// A file is its first message's owner's: another member's message with that id (come
-    /// first or later) does not make it theirs, so a card of the other owner's is never that
-    /// file (`file_owner`; the app shows such a card as a clash and fetches nothing for it). The
-    /// same owner saying one id for another file (the same bytes renamed "cat.png", to come by
-    /// themselves as a picture) is a clash: that id is not downloaded at all (round 2 of the 0.5
-    /// review).
+    /// Another member's message with the id of a file, come before or after it, is about another
+    /// file: each has its own state, part and copy, and is asked of its own owner.
     #[test]
-    fn file_id_is_its_first_owners() {
+    fn a_file_id_said_by_another_member_is_another_file() {
+        for theirs_first in [true, false] {
+            let p = Pair::new();
+            let room = room_conv("r");
+            let mallory = Identity::generate();
+            let src = p.file(4000);
+            let real = FileRef { file_id: random_hex(16), sha256: sha256_file(&src).unwrap(), name: "a.bin".into(), size: 4000, mime: mime_of("a.bin").into(), owner: p.e[0].my_key().into(), thumb: None };
+            let fake = FileRef { owner: mallory.public(), sha256: "0".repeat(64), ..real.clone() };
+            let theirs = mallory.write(&room, "Mallory", crate::now_ms(), "", None, vec![fake.clone()]);
+            let say = || p.e[1].write(|s| s.add(&theirs)).unwrap();
+            p.e[0].write(|s| s.set_local(&LocalFile { file: real.key(), path: src.clone(), conv: room.clone(), size: 4000, mine: true })).unwrap();
+            if theirs_first {
+                say();
+            }
+            p.link();
+            assert!(p.pump(|| p.e.iter().all(|e| !e.peers().is_empty()), || {}));
+            p.e[0].send_full(&room, "", None, vec![], vec![real.clone()], false).unwrap();
+            assert!(p.pump(|| p.e[1].history(&room, None, 10).iter().any(|m| m.author == real.owner), || {}));
+            if !theirs_first {
+                say();
+            }
+            // The owner took the other's file: their own is still theirs to give.
+            p.e[0].write(|s| s.add(&theirs)).unwrap();
+            let other = p.file(4000);
+            p.e[0].write(|s| s.set_local(&LocalFile { file: fake.key(), path: other.clone(), conv: room.clone(), size: 4000, mine: false })).unwrap();
+            assert_eq!(done(&p.e[0], &real.key()), Some(src.clone()));
+            assert_eq!(done(&p.e[0], &fake.key()), Some(other));
+
+            // (Some of it is here already: a part they shared would spoil the real one.)
+            let dl = p.dir.join("dl2");
+            std::fs::create_dir_all(&dl).unwrap();
+            std::fs::write(part_path(&dl, &fake.name, &fake.key()), [7; 10]).unwrap();
+            p.e[1].download(&fake.key()).unwrap();
+            assert_eq!(p.e[1].file_state(&fake.key()), FileState::Waiting { received: 10 }, "nobody but its owner is asked");
+            p.e[1].download(&real.key()).unwrap();
+            assert!(p.pump(|| done(&p.e[1], &real.key()).is_some(), || {}), "{:?}, theirs first: {theirs_first}", p.e[1].file_state(&real.key()));
+            assert_eq!(std::fs::read(done(&p.e[1], &real.key()).unwrap()).unwrap(), std::fs::read(&src).unwrap());
+            assert_eq!(p.e[1].file_state(&fake.key()), FileState::Waiting { received: 10 });
+            p.e[1].cancel_download(&fake.key());
+            assert_eq!(p.e[1].file_state(&fake.key()), FileState::Remote);
+            assert!(done(&p.e[1], &real.key()).is_some());
+        }
+    }
+
+    /// The same owner saying one id for another file (the same bytes renamed "cat.png", to come by
+    /// themselves as a picture) is a clash: that file is not downloaded at all (round 2 of the 0.5
+    /// review). It says nothing of another owner's file with that id.
+    #[test]
+    fn one_id_for_two_files_of_an_owner_is_a_clash() {
         let p = Pair::new();
-        p.link();
-        assert!(p.pump(|| p.e[0].peers().len() == 1 && p.e[1].peers().len() == 1, || {}));
-        let src = p.file(4000);
-        let m = p.e[0].share(&room_conv("r"), "", &[src.clone()]).unwrap();
-        let id = m.files[0].file_id.clone();
-        assert!(p.pump(|| p.e[1].history(&room_conv("r"), None, 10).len() == 1, || {}));
-        let mallory = Identity::generate();
-        let mut fake = m.files[0].clone();
-        fake.owner = mallory.public();
-        fake.name = "setup.exe".into();
-        let later = mallory.write(&room_conv("r"), "Mallory", m.ts + 1000, "", None, vec![fake.clone()]);
-        p.e[1].write(|s| s.add(&later)).unwrap();
-        assert_eq!(p.e[1].file_owner(&id).as_deref(), Some(m.files[0].owner.as_str()), "still the first owner's");
-        assert!(!p.e[1].id_clash(&id), "another owner's card is no clash of the file");
-        // The same owner (Mallory) says another id twice: the second time as a picture.
-        let mut exe = fake.clone();
-        exe.file_id = crate::model::random_hex(16);
-        let mut pic = exe.clone();
-        pic.name = "cat.png".into();
-        pic.mime = "image/png".into();
-        p.e[1].write(|s| s.add(&mallory.write(&room_conv("r"), "Mallory", m.ts + 2000, "", None, vec![exe.clone()]))).unwrap();
-        p.e[1].write(|s| s.add(&mallory.write(&room_conv("r"), "Mallory", m.ts + 3000, "", None, vec![pic]))).unwrap();
-        assert_eq!(p.e[1].download(&exe.file_id), Err(CLASH.to_string()));
-        assert!(matches!(p.e[1].file_state(&exe.file_id), FileState::Failed { .. }));
+        let (ann, mallory) = (Identity::generate(), Identity::generate());
+        let exe = FileRef { file_id: random_hex(16), sha256: "0".repeat(64), name: "setup.exe".into(), size: 1, mime: String::new(), owner: mallory.public(), thumb: None };
+        let pic = FileRef { name: "cat.png".into(), mime: "image/png".into(), ..exe.clone() };
+        let real = FileRef { name: "a.zip".into(), owner: ann.public(), ..exe.clone() };
+        for (who, f) in [(&mallory, &exe), (&ann, &real), (&mallory, &pic)] {
+            p.e[1].write(|s| s.add(&who.write(&room_conv("r"), "x", crate::now_ms(), "", None, vec![f.clone()]))).unwrap();
+        }
+        assert_eq!(p.e[1].download(&exe.key()), Err(CLASH.to_string()));
+        assert!(matches!(p.e[1].file_state(&exe.key()), FileState::Failed { .. }));
+        assert_eq!(p.e[1].file_state(&real.key()), FileState::Remote);
+        assert_eq!(p.e[1].download(&real.key()), Ok(()));
+    }
+
+    /// Which of two files with one id is meant: a member asks the owner; our other device says
+    /// whose, or, older, means ours, else the first that came.
+    #[test]
+    fn the_file_asked_for_is_the_one_meant() {
+        let p = Pair::new();
+        let (ann, bob) = (Identity::generate(), Identity::generate());
+        let me = p.e[0].my_key().to_string();
+        let id = random_hex(16);
+        let key = |owner: &str| Some(FileKey { id: id.clone(), owner: owner.into() });
+        for who in [&ann, &bob] {
+            let f = FileRef { file_id: id.clone(), sha256: "0".repeat(64), name: "a".into(), size: 1, mime: String::new(), owner: who.public(), thumb: None };
+            p.e[0].write(|s| s.add(&who.write(&room_conv("r"), "x", crate::now_ms(), "", None, vec![f]))).unwrap();
+        }
+        assert_eq!(p.e[0].file_asked_for(&ann.public(), &id, None), key(&me));
+        assert_eq!(p.e[0].file_asked_for(&ann.public(), &id, Some(bob.public())), key(&me), "others' files are asked of their owners");
+        assert_eq!(p.e[0].file_asked_for(&me, &id, Some(bob.public())), key(&bob.public()));
+        assert_eq!(p.e[0].file_asked_for(&me, &id, None), key(&ann.public()));
+        assert_eq!(p.e[0].file_asked_for(&me, "none", None), None);
     }
 
     #[test]
@@ -2015,7 +2091,7 @@ mod tests {
         assert!(p.pump(|| p.e[0].peers().len() == 1 && p.e[1].peers().len() == 1, || {}));
         let src = p.file(3 * 1024 * 1024 + 123);
         let m = p.e[0].share(&room_conv("r"), "", &[src.clone()]).unwrap();
-        let id = m.files[0].file_id.clone();
+        let id = m.files[0].key();
         assert!(p.pump(|| !p.e[1].history(&room_conv("r"), None, 10).is_empty(), || {}));
         p.e[1].download(&id).unwrap();
         // Cut once a third is here.
@@ -2047,17 +2123,17 @@ mod tests {
         let ma = p.e[0].share(&room_conv("r"), "two", &[a.clone(), b.clone()]).unwrap();
         assert!(p.pump(|| p.e[1].history(&room_conv("r"), None, 10).len() == 2, || {}));
         for f in &ma.files {
-            p.e[1].download(&f.file_id).unwrap();
+            p.e[1].download(&f.key()).unwrap();
         }
-        assert!(p.pump(|| ma.files.iter().all(|f| done(&p.e[1], &f.file_id).is_some()), || {}));
+        assert!(p.pump(|| ma.files.iter().all(|f| done(&p.e[1], &f.key()).is_some()), || {}));
         let c = p.file(500_000);
         let mc = p.e[0].share(&room_conv("r"), "", &[c.clone()]).unwrap();
         let mut bytes = std::fs::read(&c).unwrap();
         bytes[1000] ^= 1;
         std::fs::write(&c, bytes).unwrap();
         assert!(p.pump(|| p.e[1].history(&room_conv("r"), None, 10).len() == 3, || {}));
-        p.e[1].download(&mc.files[0].file_id).unwrap();
-        assert!(p.pump(|| matches!(p.e[1].file_state(&mc.files[0].file_id), FileState::Failed { .. }), || {}));
+        p.e[1].download(&mc.files[0].key()).unwrap();
+        assert!(p.pump(|| matches!(p.e[1].file_state(&mc.files[0].key()), FileState::Failed { .. }), || {}));
         let _ = &p.events;
     }
 
@@ -2073,7 +2149,7 @@ mod tests {
 
     /// Cut a third in, then the room is joined anew (a new engine): the bytes that went over
     /// the wire from then on, and whether the file came without a press.
-    fn joined_again(ask: impl Fn(&Engine, &Engine, &str)) -> (u64, bool) {
+    fn joined_again(ask: impl Fn(&Engine, &Engine, &FileKey)) -> (u64, bool) {
         const SIZE: usize = 3 * 1024 * 1024 + 123;
         let me = Identity::generate();
         let mut p = Pair::new();
@@ -2119,13 +2195,13 @@ mod tests {
     }
 
     /// A file of `size` shared by engine 1 and known to engine 2: its path and id.
-    fn shared(p: &Pair, size: usize) -> (PathBuf, String) {
+    fn shared(p: &Pair, size: usize) -> (PathBuf, FileKey) {
         p.link();
         assert!(p.pump(|| p.e[0].peers().len() == 1 && p.e[1].peers().len() == 1, || {}));
         let src = p.file(size);
         let m = p.e[0].share(&room_conv("r"), "", std::slice::from_ref(&src)).unwrap();
         assert!(p.pump(|| !p.e[1].history(&room_conv("r"), None, 10).is_empty(), || {}));
-        (src, m.files[0].file_id.clone())
+        (src, m.files[0].key())
     }
 
     /// The owner's file got shorter while it was sent: the asker is told (it stayed
@@ -2210,7 +2286,7 @@ mod tests {
         // An empty file: nothing to send, and it was "downloading 0 of 0" for good.
         let src = p.file(0);
         let m = p.e[0].share(&room_conv("r"), "", &[src.clone()]).unwrap();
-        let id = m.files[0].file_id.clone();
+        let id = m.files[0].key();
         assert!(p.pump(|| !p.e[1].history(&room_conv("r"), None, 10).is_empty(), || {}));
         p.e[1].download(&id).unwrap();
         assert!(p.pump(|| done(&p.e[1], &id).is_some(), || {}), "{:?}", p.e[1].file_state(&id));
@@ -2218,11 +2294,11 @@ mod tests {
         // A part already whole (cut between its last piece and the rename): it finishes.
         let src = p.file(5000);
         let m = p.e[0].share(&room_conv("r"), "", &[src.clone()]).unwrap();
-        let id = m.files[0].file_id.clone();
+        let id = m.files[0].key();
         assert!(p.pump(|| p.e[1].history(&room_conv("r"), None, 10).len() == 2, || {}));
         let dl = p.dir.join("dl2");
         std::fs::create_dir_all(&dl).unwrap();
-        std::fs::copy(&src, dl.join(format!("{}.{}.part", safe_name(&m.files[0].name), &id[..8]))).unwrap();
+        std::fs::copy(&src, dl.join(format!("{}.{}.part", safe_name(&m.files[0].name), id.short()))).unwrap();
         p.cut();
         p.e[1].download(&id).unwrap();
         assert!(done(&p.e[1], &id).is_some(), "{:?}", p.e[1].file_state(&id));
@@ -2238,7 +2314,7 @@ mod tests {
         for _ in 0..2 {
             let srcs: Vec<PathBuf> = (0..10).map(|_| p.file(600_000)).collect();
             let m = p.e[0].share(&room_conv("r"), "", &srcs).unwrap();
-            ids.extend(m.files.iter().map(|f| f.file_id.clone()));
+            ids.extend(m.files.iter().map(|f| f.key()));
         }
         assert!(p.pump(|| p.e[1].history(&room_conv("r"), None, 10).len() == 2, || {}));
         for id in &ids {
@@ -2257,10 +2333,10 @@ mod tests {
     }
 
     /// Downloads one shared file of `size`; seconds it took.
-    fn timed(p: &Pair, size: usize, before: impl Fn(&str)) -> f64 {
+    fn timed(p: &Pair, size: usize, before: impl Fn(&FileKey)) -> f64 {
         let src = p.file(size);
         let m = p.e[0].share(&room_conv("r"), "", &[src]).unwrap();
-        let id = m.files[0].file_id.clone();
+        let id = m.files[0].key();
         let n = p.e[1].history(&room_conv("r"), None, 100).len() + 1;
         assert!(p.pump(|| p.e[1].history(&room_conv("r"), None, 100).len() >= n, || {}));
         before(&id);
@@ -2341,10 +2417,10 @@ mod tests {
             let free = timed(&p, mb, |_| {});
             // The sender's limit (streaming): 2 MB/s for 1 MB, about 0.5 s.
             p.e[0].set_file_caps(2 * mb as u64, 0);
-            let sent = std::cell::RefCell::new(String::new());
-            let up = timed(&p, mb, |id| *sent.borrow_mut() = id.to_string());
+            let sent = std::cell::RefCell::new(None);
+            let up = timed(&p, mb, |id| *sent.borrow_mut() = Some(id.clone()));
             // Sent: no longer held under the limit (the "full speed" button went with it).
-            let sent = sent.into_inner();
+            let sent = sent.into_inner().unwrap();
             assert!(p.pump(|| !p.e[0].upload_limited(&sent), || {}), "still limited after it was sent");
             assert!(p.pump(|| p.e[0].files.ups.lock().unwrap().is_empty(), || {}), "a finished upload is kept");
             // The taker's limit (watching): 1 MB/s, about 1 s.
@@ -2374,7 +2450,7 @@ mod tests {
         // 2 asks for that file id anyway (it knows the id somehow): refused.
         let id = p.e[0].read(|s| s.convs()).unwrap();
         let _ = id;
-        let local = p.e[0].read(|s| s.local(&random_hex(16))).unwrap();
+        let local = p.e[0].read(|s| s.local(&FileKey { id: random_hex(16), owner: String::new() })).unwrap();
         assert!(local.is_none());
     }
 
@@ -2396,7 +2472,7 @@ mod tests {
         assert!(p.pump(|| p.e[0].peers().len() == 1 && p.e[1].peers().len() == 1, || {}));
         let src = p.file(3 * CHUNK + 100);
         let m = p.e[0].share(&room_conv("r"), "", &[src.clone()]).unwrap();
-        let id = m.files[0].file_id.clone();
+        let id = m.files[0].key();
         assert!(p.pump(|| !p.e[1].history(&room_conv("r"), None, 10).is_empty(), || {}));
         p.e[1].download(&id).unwrap();
         // Text only, until the first piece is on its way.
@@ -2454,12 +2530,12 @@ mod tests {
         let file = crate::files_page::PageFile { name: "a photo.jpg".into(), size: bytes.len() as u64, sha256: sha256_file(&src).unwrap() };
         let m = p.e[0].share_page_files(&room_conv("r"), "look", None, vec![file], false).unwrap();
         assert_eq!((m.files[0].mime.as_str(), m.files[0].owner.as_str()), ("image/jpeg", p.e[0].my_key()));
-        let id = m.files[0].file_id.clone();
+        let id = m.files[0].key();
         assert!(p.pump(|| !p.e[1].history(&room_conv("r"), None, 10).is_empty(), || {}));
         p.e[1].download(&id).unwrap();
         assert!(p.pump(|| !said.lock().unwrap().is_empty(), || {}));
-        let FileCall::Get { peer: 2, file_id, xfer, offset: 0, rate: 0 } = said.lock().unwrap().remove(0) else { panic!("not asked") };
-        assert_eq!(file_id, id);
+        let FileCall::Get { peer: 2, file, xfer, offset: 0, rate: 0 } = said.lock().unwrap().remove(0) else { panic!("not asked") };
+        assert_eq!(file, id);
         for (i, c) in bytes.chunks(CHUNK).enumerate() {
             let out = p.e[0].page_piece(2, xfer, (i * CHUNK) as u64, c);
             p.data.lock().unwrap().push_back((1, 2, out));
@@ -2469,7 +2545,7 @@ mod tests {
 
         // The other way, from a byte the page has it up to.
         let m = p.e[1].share(&room_conv("r"), "", std::slice::from_ref(&src)).unwrap();
-        let id = m.files[0].file_id.clone();
+        let id = m.files[0].key();
         assert!(p.pump(|| p.e[0].history(&room_conv("r"), None, 10).len() == 2, || {}));
         assert_eq!(p.e[0].ask_page_file(&id, 0, 0, &[2]), Ok(Asked::Nobody), "the only one with it does not have it");
         let Ok(Asked::Of(peer, xfer, true)) = p.e[0].ask_page_file(&id, 1000, 0, &[]) else { panic!("not asked") };
@@ -2502,7 +2578,7 @@ mod tests {
         p.link();
         assert!(p.pump(|| p.e[0].peers().len() == 1 && p.e[1].peers().len() == 1, || {}));
         let m = p.e[1].share(&room_conv("r"), "", &[p.file(100_000)]).unwrap();
-        let id = m.files[0].file_id.clone();
+        let id = m.files[0].key();
         assert!(p.pump(|| p.e[0].history(&room_conv("r"), None, 10).len() == 1, || {}));
         let ask = |limit: u64| {
             p.relay[0].store(limit, Ordering::SeqCst);
@@ -2541,17 +2617,17 @@ mod tests {
         p.link();
         assert!(p.pump(|| p.e[0].peers().len() == 1 && p.e[1].peers().len() == 1, || {}));
         let of = |conv: &str| {
-            let me = Identity::generate();
-            let f = FileRef { file_id: random_hex(16), sha256: "0".repeat(64), name: "a".into(), size: 1, mime: "text/plain".into(), owner: me.public(), thumb: None };
-            p.e[0].write(|s| s.add(&me.write(conv, "Someone", crate::now_ms(), "", None, vec![f.clone()]))).unwrap();
-            f.file_id
+            let f = FileRef { file_id: random_hex(16), sha256: "0".repeat(64), name: "a".into(), size: 1, mime: "text/plain".into(), owner: p.e[0].my_key().into(), thumb: None };
+            let m = Message { author: f.owner.clone(), ..Identity::generate().write(conv, "Me", crate::now_ms(), "", None, vec![f.clone()]) };
+            p.e[0].write(|s| s.add(&m)).unwrap();
+            f.key()
         };
         let (ours, other) = (of(&room_conv("r")), of(&room_conv("other")));
-        for (id, why) in [(&other, Some("not yours to have")), (&random_hex(16), Some("not here")), (&ours, None)] {
-            p.e[0].on_fget(2, p.e[1].my_key(), id, 7, 0, 0);
+        for (id, why) in [(&other, Some("not yours to have")), (&FileKey { id: random_hex(16), ..ours.clone() }, Some("not here")), (&ours, None)] {
+            p.e[0].on_fget(2, p.e[1].my_key(), &id.id, None, 7, 0, 0);
             assert_eq!(p.e[0].page_file_refused(p.e[1].my_key(), id), why);
         }
-        assert_eq!(*said.lock().unwrap(), [FileCall::Get { peer: 2, file_id: ours, xfer: 7, offset: 0, rate: 0 }]);
+        assert_eq!(*said.lock().unwrap(), [FileCall::Get { peer: 2, file: ours, xfer: 7, offset: 0, rate: 0 }]);
     }
 
     /// A file asked of a person's phone, which does not have it, comes from their PC.
@@ -2562,7 +2638,7 @@ mod tests {
         p.link();
         assert!(p.pump(|| p.e[0].peers().len() == 1 && at.peers().len() == 1, || {}));
         let m = p.e[0].share(&room_conv("r"), "", &[p.file(1000)]).unwrap();
-        let id = m.files[0].file_id.clone();
+        let id = m.files[0].key();
         assert!(p.pump(|| !at.history(&room_conv("r"), None, 10).is_empty(), || {}));
         at.download(&id).unwrap();
         let asked = || {

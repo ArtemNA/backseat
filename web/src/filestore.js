@@ -27,15 +27,15 @@ async function run(mode, act) {
   });
 }
 
-const partsOf = id => IDBKeyRange.bound([id, 0], [id, Infinity]);
+const partsOf = at => IDBKeyRange.bound([at, 0], [at, Infinity]);
 
-/** What is known of each file kept (as `Files` puts it). */
+/** What is known of each file kept (as `Files` puts it: under `at`, or under its id alone before 0.6.0-beta.7). */
 export const all = () => run('readonly', files => files.getAll());
-export const put = info => run('readwrite', files => { files.put(info, info.file_id); });
+export const put = info => run('readwrite', files => { files.put(info, info.at ?? info.file_id); });
 /** The file's blobs, in order. */
-export const parts = id => run('readonly', (files, parts) => parts.getAll(partsOf(id)));
-export const addPart = (id, n, blob) => run('readwrite', (files, parts) => { parts.put(blob, [id, n]); });
-export const remove = id => run('readwrite', (files, parts) => { files.delete(id); parts.delete(partsOf(id)); });
+export const parts = at => run('readonly', (files, parts) => parts.getAll(partsOf(at)));
+export const addPart = (at, n, blob) => run('readwrite', (files, parts) => { parts.put(blob, [at, n]); });
+export const remove = at => run('readwrite', (files, parts) => { files.delete(at); parts.delete(partsOf(at)); });
 /** Bytes the browser would still take; Infinity: it does not say. */
 export const free = async () => {
   const { quota, usage } = await navigator.storage?.estimate?.().catch(() => ({})) ?? {};

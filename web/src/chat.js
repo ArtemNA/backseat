@@ -10,7 +10,7 @@ const SAVE_MS = 1000;
  * Events (`detail`): `message` {message, live}, `delivered` {id, count}, `cancelled` {id} (one of ours was taken back) and `read` (some were, on
  * another device of ours), both for `Backseat` to tell in every room, `peer` {peer, key, name,
  * trusted, uninvited} (new here, without the room's secret), `gone` {peer}, `limits` {peer} (what may go to and from them changed: `maxFile`), `key-changed` {key, name}, `in-between` {peer, key, name},
- * `file-asked` {peer, file, xfer, offset, rate}, `file-rate` {peer, xfer, rate}, `file-stop`
+ * `file-asked` {peer, file, owner, xfer, offset, rate}, `file-rate` {peer, xfer, rate}, `file-stop`
  * {peer, xfer}, `file-refused` {peer, xfer, why} and `piece` {peer, xfer, offset, body} (files.js),
  * `too-old` {peer}, `busy` {peer, since, now} (another device of this person is in voice or
  * watching since then, or no more), `not-kept` (an error: the history is not saved).
@@ -66,7 +66,7 @@ export class RoomChat extends EventTarget {
   get signal() { return this.#stop.signal; }
 
   // Files (files.js); `chat_web.js` says what each does.
-  askFile(id, offset, rate, without) { return JSON.parse(this.#chat.askFile(id, offset, rate, new Float64Array(without)) ?? 'null'); }
+  askFile({ file_id, owner }, offset, rate, without) { return JSON.parse(this.#chat.askFile(file_id, owner, offset, rate, new Float64Array(without)) ?? 'null'); }
   fileRate(peer, xfer, rate) { this.#chat.fileRate(peer, xfer, rate); }
   stopFile(peer, xfer) { this.#chat.stopFile(peer, xfer); }
   refuseFile(peer, xfer, why) { this.#chat.refuseFile(peer, xfer, why); }
