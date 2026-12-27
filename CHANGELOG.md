@@ -4,6 +4,10 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 ## 0.6.0-beta.6
 
+**Backseat does not close by itself as a connection ends.** Three faults around the end of a connection between two people (a restart of the friend's app, a break, a message still on its way) could, rarely, end the whole program.
+
+**A direct connection between two routers does not give up on a wrong way.** A stray packet from the same address, or a way that worked in one direction only, was taken for the connection, and then nothing more was tried. If nobody is heard within 10 seconds, the search for a way now goes on, for up to 5 minutes in all.
+
 **Someone's volume holds after their app restarts.** When a friend's app crashed or restarted while you were in voice, the volume you had set for them could come back only some 17 seconds later. It now does as soon as their name is known.
 
 **An invite to a direct connection outlives a short break.** It went away after 15 seconds without the other person, while a broken connection can take up to 30 to be made again. It now waits 45.
