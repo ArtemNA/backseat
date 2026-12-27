@@ -787,6 +787,8 @@ fn join_voice_in(app: &Arc<App>, s: Arc<Session>, began: Option<Began>) -> Resul
     }
     let (mic, deaf) = *app.voice_prefs.lock().unwrap();
     s.set_voice_state(mic || deaf, deaf);
+    #[cfg(test)]
+    voice_room_tests::mic_opens();
     let v = s.join_voice_since(cfg, began).inspect_err(|e| eprintln!("voice failed: {e}"))?;
     *app.voice_built.lock().unwrap() = Some(built);
     v.set_mic_muted(mic || deaf);
@@ -3660,6 +3662,42 @@ mod voice_room_tests {
         super::close_if_idle(&app, &b);
         assert!(!there(&b));
         super::leave_everything(&app, Duration::from_millis(300));
+    }
+
+    type Meanwhile = Box<dyn FnOnce() + Send>;
+    /// Run once as a join opens the microphone: what the user does meanwhile.
+    static MEANWHILE: std::sync::Mutex<Option<Meanwhile>> = std::sync::Mutex::new(None);
+
+    pub(super) fn mic_opens() {
+        let f = MEANWHILE.lock().unwrap().take();
+        if let Some(f) = f {
+            f();
+        }
+    }
+
+    /// STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE: the microphone turned off, or on, while a
+    /// join opens it stays so (off, it went on sending although everybody was shown "off").
+    #[test]
+    #[ignore = "needs STREAMER_TEST_SERVER and STREAMER_APP_TEST_VOICE"]
+    fn the_microphone_switched_while_it_opens_stays_so() {
+        let url = server_and_voice();
+        let _one = one_voice();
+        media::init();
+        let app = std::sync::Arc::new(super::App::default());
+        super::connect(&app, &url, "vroom-m", "Tester", None).expect("join");
+        let mut sends = vec![];
+        for off in [true, false] {
+            super::set_mic_muted(&app, !off);
+            let a = app.clone();
+            *MEANWHILE.lock().unwrap() = Some(Box::new(move || super::set_mic_muted(&a, off)));
+            super::join_voice(&app).expect("voice");
+            assert!(MEANWHILE.lock().unwrap().is_none(), "nothing happened as the microphone opened");
+            let v = super::voice_session(&app).and_then(|s| s.voice()).expect("voice running");
+            sends.push((off, v.transmitting()));
+            super::leave_voice(&app).recv().unwrap();
+        }
+        super::leave_everything(&app, Duration::from_millis(300));
+        assert_eq!(sends, [(true, false), (false, true)], "(turned off meanwhile, still sends)");
     }
 
     /// The server's address. Asked to run without what it needs, a test fails instead of
