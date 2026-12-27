@@ -77,14 +77,14 @@ struct State {
     /// The last name seen for each key.
     names: HashMap<String, String>,
     /// Our uploads: by file, each member's (bytes sent, size).
-    uploads: HashMap<String, HashMap<u64, (u64, u64)>>,
+    uploads: HashMap<chat::FileKey, HashMap<u64, (u64, u64)>>,
     /// File limits now (bytes a second: all uploads together, each download; 0: none).
     caps: (u64, u64),
     /// The direct connection's pair (`chat::pair_id` of both keys), once the other proved
     /// their key; None before and outside a direct connection.
     direct_pair: Option<String>,
     /// Files come here since the start: what is inside them (`chat::files::assess`).
-    assessed: HashMap<String, chat::files::Assessment>,
+    assessed: HashMap<chat::FileKey, chat::files::Assessment>,
     /// Members whose post-quantum key changed during this run (`Event::KeyChanged`).
     key_changed: std::collections::HashSet<String>,
     /// Members proven with another key than the one known for their name in that room, or with
@@ -99,8 +99,8 @@ struct State {
 
 /// How safe a file from someone else looks: by what is inside, when it came since the start;
 /// else by its name only.
-pub fn file_assessment(file_id: &str, name: &str) -> chat::files::Assessment {
-    let seen = state().lock().unwrap().assessed.get(file_id).copied().unwrap_or_default();
+pub fn file_assessment(file: &chat::FileKey, name: &str) -> chat::files::Assessment {
+    let seen = state().lock().unwrap().assessed.get(file).copied().unwrap_or_default();
     chat::files::Assessment { dangerous: seen.dangerous || chat::files::dangerous_name(name), mismatch: seen.mismatch }
 }
 
@@ -538,28 +538,22 @@ fn auto_picture(f: &chat::FileRef) -> bool {
 /// 2026-12-02). A download only asks; how many come at once is the owner's (`chat::files`:
 /// past its bound it says "busy" and they are asked again). Waiting for each here held every
 /// room's pictures behind an owner away or slow. At most 200 wait; more come on a click.
-fn auto_download(engine: Weak<Engine>, file_id: String, author: String) {
-    type Job = (Weak<Engine>, String, String);
+fn auto_download(engine: Weak<Engine>, file: chat::FileKey) {
+    type Job = (Weak<Engine>, chat::FileKey);
     static QUEUE: std::sync::OnceLock<std::sync::mpsc::SyncSender<Job>> = std::sync::OnceLock::new();
     let tx = QUEUE.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(200);
         let _ = std::thread::Builder::new().name("chat-auto-pictures".into()).spawn(move || {
-            for (w, id, author) in rx {
+            for (w, file) in rx {
                 let Some(e) = w.upgrade() else { continue };
-                // Only the author's own file: an id first said by someone else is theirs, never
-                // this message's (round 2 of the 0.5 review).
-                if e.file_owner(&id).as_deref() != Some(author.as_str()) {
-                    eprintln!("chat: a picture's id is another member's file; not downloaded");
-                    continue;
-                }
-                if let Err(err) = e.download(&id) {
+                if let Err(err) = e.download(&file) {
                     eprintln!("chat: picture not downloaded: {err}");
                 }
             }
         });
         tx
     });
-    if tx.try_send((engine, file_id, author)).is_err() {
+    if tx.try_send((engine, file)).is_err() {
         eprintln!("chat: too many pictures waiting; this one comes on a click");
     }
 }
@@ -842,7 +836,7 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
     };
     // A file come here: what is inside it, looked at once (16 bytes), off the UI's thread.
     let assessed = match &e {
-        Event::File { file_id, state: chat::FileState::Done { path } } => Some((file_id.clone(), chat::files::assess(&path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), path))),
+        Event::File { file, state: chat::FileState::Done { path } } => Some((file.clone(), chat::files::assess(&path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), path))),
         _ => None,
     };
     // The name to show for someone (looked up before the chat's lock: it reads the store). The
@@ -862,16 +856,16 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
             // 0.5; before: always), shown in the chat. A picture
             // by its name's extension, never by the type the sender wrote: "setup.exe" said to
             // be image/png came to the Downloads folder with no click (review 2026-12-02).
-            let auto: Vec<String> = msg
+            let auto: Vec<chat::FileKey> = msg
                 .files
                 .iter()
                 .filter(|f| auto_allowed && std::env::var_os("STREAMER_DEBUG_CHAT_NO_AUTO").is_none() && msg.author != my && f.size <= chat::files::AUTO_IMAGE)
                 .filter(|f| auto_picture(f))
-                .map(|f| f.file_id.clone())
+                .map(|f| f.key())
                 .collect();
             if let Some(carrier) = carrier {
-                for id in auto {
-                    auto_download(carrier.clone(), id, msg.author.clone());
+                for file in auto {
+                    auto_download(carrier.clone(), file);
                 }
             }
             if let Some(n) = named {
@@ -913,8 +907,8 @@ fn on_event(room: &str, my: &str, direct: bool, engine: &Weak<Engine>, e: Event)
                 st.names.insert(key, named.unwrap_or(name));
             }
         }
-        Event::Upload { file_id, peer, sent, size } => {
-            st.uploads.entry(file_id).or_default().insert(peer, (sent, size));
+        Event::Upload { file, peer, sent, size } => {
+            st.uploads.entry(file).or_default().insert(peer, (sent, size));
         }
         Event::Direct { key, name, what, id, text, .. } => direct_step = Some((key, named.unwrap_or(name), what, id, text)),
         // The links know (`attach`), the UI reads it there.
@@ -1530,36 +1524,31 @@ fn chat_share_now(room: &str, conv: &str, text: &str, paths: &[std::path::PathBu
     e.share(conv, text, paths).map(|_| ()).map_err(|e| format!("{e:?}"))
 }
 
-pub fn chat_file_state(room: &str, file_id: &str) -> chat::FileState {
-    engine(room).map(|(e, _)| e.file_state(file_id)).unwrap_or(chat::FileState::Remote)
+pub fn chat_file_state(room: &str, file: &chat::FileKey) -> chat::FileState {
+    engine(room).map(|(e, _)| e.file_state(file)).unwrap_or(chat::FileState::Remote)
 }
 
-/// Whose file `file_id` is here: its first message's owner (`Engine::file_owner`).
-pub fn chat_file_owner(room: &str, file_id: &str) -> Option<String> {
-    engine(room).and_then(|(e, _)| e.file_owner(file_id))
-}
-
-pub fn chat_download(room: &str, file_id: &str) -> Result<(), String> {
+pub fn chat_download(room: &str, file: &chat::FileKey) -> Result<(), String> {
     let (e, _) = engine(room).ok_or("no chat in this room")?;
-    e.download(file_id)
+    e.download(file)
 }
 
-pub fn chat_cancel(room: &str, file_id: &str) {
+pub fn chat_cancel(room: &str, file: &chat::FileKey) {
     if let Some((e, _)) = engine(room) {
-        e.cancel_download(file_id);
+        e.cancel_download(file);
     }
 }
 
 /// Our upload of a file: each member's (name, bytes sent, size), but those not shown (`hidden`).
-pub fn chat_uploads(room: &str, file_id: &str) -> Vec<(String, u64, u64)> {
+pub fn chat_uploads(room: &str, file: &chat::FileKey) -> Vec<(String, u64, u64)> {
     let (peers, linked) = (chat_peers(room), chat_linked(room));
     let quiet = |p: &u64| linked.iter().any(|x| x.0 == *p) && !peers.iter().any(|x| x.0 == *p);
     let st = state().lock().unwrap();
-    st.uploads.get(file_id).map(|m| m.iter().filter(|(p, _)| !quiet(p)).map(|(p, (s, z))| (peers.iter().find(|x| x.0 == *p).map(|x| x.2.clone()).unwrap_or_else(|| "?".into()), *s, *z)).collect()).unwrap_or_default()
+    st.uploads.get(file).map(|m| m.iter().filter(|(p, _)| !quiet(p)).map(|(p, (s, z))| (peers.iter().find(|x| x.0 == *p).map(|x| x.2.clone()).unwrap_or_else(|| "?".into()), *s, *z)).collect()).unwrap_or_default()
 }
 
 /// Our files that someone is still getting.
-pub fn chat_uploading() -> HashSet<String> {
+pub fn chat_uploading() -> HashSet<chat::FileKey> {
     let st = state().lock().unwrap();
     st.uploads.iter().filter(|(_, m)| m.values().any(|(sent, size)| sent < size)).map(|(f, _)| f.clone()).collect()
 }
@@ -1617,19 +1606,19 @@ pub fn file_caps(live_up_mbit: Option<f64>, watching: bool, voice: bool, upload_
     (up, down)
 }
 
-pub fn chat_force(room: &str, file_id: &str) {
+pub fn chat_force(room: &str, file: &chat::FileKey) {
     if let Some((e, _)) = engine(room) {
-        e.force_file(file_id);
+        e.force_file(file);
     }
 }
 
-pub fn chat_upload_limited(room: &str, file_id: &str) -> bool {
-    engine(room).is_some_and(|(e, _)| e.upload_limited(file_id))
+pub fn chat_upload_limited(room: &str, file: &chat::FileKey) -> bool {
+    engine(room).is_some_and(|(e, _)| e.upload_limited(file))
 }
 
 /// Whether a waiting download waits for a direct connection (too big for the relay).
-pub fn chat_needs_direct(room: &str, file_id: &str) -> bool {
-    engine(room).is_some_and(|(e, _)| e.needs_direct(file_id))
+pub fn chat_needs_direct(room: &str, file: &chat::FileKey) -> bool {
+    engine(room).is_some_and(|(e, _)| e.needs_direct(file))
 }
 
 #[cfg(test)]
@@ -1870,16 +1859,17 @@ mod kept_name_tests {
     /// The file's card says nothing of one who took it without being shown, also once they left.
     #[test]
     fn a_file_does_not_tell_who_took_it_unseen() {
+        let file = chat::FileKey { id: "took-unseen".into(), owner: "me".into() };
         let e = std::sync::Arc::new(Engine::new(Identity::generate(), "Me", chat::room_conv("took-unseen"), Box::new(SqliteStore::memory().unwrap()), |_, _| {}, |_| {}));
         let all = std::collections::HashSet::from([7, 8]);
         e.set_hidden(std::collections::HashSet::from([7]), &all);
         for peer in [7, 8] {
-            on_event("took-unseen", "me", false, &std::sync::Arc::downgrade(&e), Event::Upload { file_id: "took-unseen".into(), peer, sent: 9, size: 9 });
+            on_event("took-unseen", "me", false, &std::sync::Arc::downgrade(&e), Event::Upload { file: file.clone(), peer, sent: 9, size: 9 });
         }
         for peer in [7, 8] {
             on_event("took-unseen", "me", false, &std::sync::Arc::downgrade(&e), Event::PeerGone { peer });
         }
-        assert_eq!(chat_uploads("took-unseen", "took-unseen"), [("?".to_string(), 9, 9)], "the one who was shown");
+        assert_eq!(chat_uploads("took-unseen", &file), [("?".to_string(), 9, 9)], "the one who was shown");
     }
 
     /// The lists are read again when someone is hidden or shown, and not each second for nothing.

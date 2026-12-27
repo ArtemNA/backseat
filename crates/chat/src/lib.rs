@@ -43,7 +43,7 @@ pub(crate) mod time {
 
 pub use engine::{CancelError, Engine, Event, HiddenRoom, SendError, MAX_HIDDEN_ROOMS};
 pub use files::{DataLink, FileState};
-pub use model::{dm_conv, dm_keys, pair_id, room_conv, Embed, FileRef, Identity, Message, MAX_FILES};
+pub use model::{dm_conv, dm_keys, pair_id, room_conv, Embed, FileKey, FileRef, Identity, Message, MAX_FILES};
 pub use store::{ChatStore, DaySum, LocalFile, Search, SqliteStore, HAS_CODE, HAS_FILE, HAS_IMAGE, HAS_LINK};
 
 /// Messages are kept this long; older ones are pruned (here and by every member).

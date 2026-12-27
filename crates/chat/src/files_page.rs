@@ -5,13 +5,13 @@
 
 use crate::engine::{frame_ferr, frame_fget, frame_frate, frame_fstop, Engine, PeerId, SendError};
 use crate::files::{mime_of, new_xfer, piece, short_name, DataLink, CLASH, HEADER, NOT_THERE};
-use crate::model::{random_hex, FileRef, Message, MAX_FILES};
+use crate::model::{random_hex, FileKey, FileRef, Message, MAX_FILES};
 
 /// What a member's link says of files, for the page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileCall {
     /// Wants a file they may have, from byte `offset`, at most `rate` bytes a second (0: any).
-    Get { peer: PeerId, file_id: String, xfer: u64, offset: u64, rate: u64 },
+    Get { peer: PeerId, file: FileKey, xfer: u64, offset: u64, rate: u64 },
     Rate { peer: PeerId, xfer: u64, rate: u64 },
     Stop { peer: PeerId, xfer: u64 },
     /// They do not send what we asked for as `xfer`.
@@ -64,8 +64,8 @@ impl Engine {
     }
 
     /// Why the member with `key` may not have the file; None: they may.
-    pub(crate) fn page_file_refused(&self, key: &str, file_id: &str) -> Option<&'static str> {
-        match self.read(|s| s.file_message(file_id)).ok().flatten() {
+    pub(crate) fn page_file_refused(&self, key: &str, file: &FileKey) -> Option<&'static str> {
+        match self.read(|s| s.file_message(file)).ok().flatten() {
             None => Some(NOT_THERE[0]),
             Some(m) if !self.allowed_conv(&m.conv, key) => Some("not yours to have"),
             Some(_) => None,
@@ -87,20 +87,20 @@ impl Engine {
 
     /// Asks for a file from byte `offset`: another device of ours, which may have it already, else
     /// its owner's; but for those in `without` (they do not have it).
-    pub fn ask_page_file(&self, file_id: &str, offset: u64, rate: u64, without: &[PeerId]) -> Result<Asked, String> {
-        if self.read(|s| s.file_clash(file_id))? {
+    pub fn ask_page_file(&self, file: &FileKey, offset: u64, rate: u64, without: &[PeerId]) -> Result<Asked, String> {
+        if self.read(|s| s.file_clash(file))? {
             return Err(CLASH.into());
         }
-        let owner = self.file_owner(file_id).ok_or("no such file")?;
-        let Some(m) = self.read(|s| s.file_message(file_id))? else { return Ok(Asked::Nobody) };
-        let size = m.files.iter().find(|f| f.file_id == file_id).map_or(0, |f| f.size);
-        let mut there: Vec<(bool, PeerId)> = self.proven().into_iter().filter(|(p, k, _)| (*k == owner && self.allowed_conv(&m.conv, k) || k == self.my_key()) && !without.contains(p)).map(|(p, k, _)| (k != self.my_key(), p)).collect();
+        let m = self.read(|s| s.file_message(file))?.ok_or("no such file")?;
+        let owner = file.owner.as_str();
+        let size = m.files.iter().find(|f| f.file_id == file.id).map_or(0, |f| f.size);
+        let mut there: Vec<(bool, PeerId)> = self.proven().into_iter().filter(|(p, k, _)| (k == owner && self.allowed_conv(&m.conv, k) || k == self.my_key()) && !without.contains(p)).map(|(p, k, _)| (k != self.my_key(), p)).collect();
         there.sort_unstable();
         let Some(&(others, peer)) = there.iter().find(|(_, p)| self.max_file(*p).is_none_or(|m| size <= m)) else {
             return Ok(if there.is_empty() { Asked::Nobody } else { Asked::NeedsDirect });
         };
         let xfer = new_xfer();
-        self.send_frame(peer, &frame_fget(file_id, xfer, offset, rate));
+        self.send_frame(peer, &frame_fget(file, if others { owner } else { self.my_key() }, xfer, offset, rate));
         Ok(Asked::Of(peer, xfer, others || owner == self.my_key()))
     }
 

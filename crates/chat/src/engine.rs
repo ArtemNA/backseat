@@ -14,7 +14,7 @@
 //! the kept 30 days. A synced message only when it was asked for; one by someone nothing speaks
 //! for here is kept folded (`Engine::unknown_author`).
 
-use crate::model::{dm_conv, dm_keys, random_hex, verify_sig, Identity, Message, MAX_TEXT};
+use crate::model::{dm_conv, dm_keys, random_hex, verify_sig, FileKey, Identity, Message, MAX_TEXT};
 use crate::store::{Cancel, ChatStore, DaySum, Source};
 use crate::{DAY_MS, KEEP_DAYS};
 use serde::{Deserialize, Serialize};
@@ -83,8 +83,10 @@ enum Frame {
     Ids { conv: String, day: i64, ids: Vec<String> },
     Get { ids: Vec<String> },
     /// A file from byte `offset`, its pieces marked `xfer`.
-    /// `rate`: the most bytes a second the asker takes now (0: no limit).
-    Fget { file: String, xfer: u64, offset: u64, #[serde(default)] rate: u64 },
+    /// `rate`: the most bytes a second the asker takes now (0: no limit). `owner`: whose file it
+    /// is, asked of another device of ours, which may have others' files too; none: the one asked
+    /// owns it, or the asker is older than 0.6.0-beta.7 (which ignores it).
+    Fget { file: String, xfer: u64, offset: u64, #[serde(default)] rate: u64, #[serde(default, skip_serializing_if = "Option::is_none")] owner: Option<String> },
     /// The asker's limit for transfer `xfer` changed.
     Frate { xfer: u64, rate: u64 },
     Fstop { xfer: u64 },
@@ -139,8 +141,10 @@ const MAX_DIRECT_TEXT: usize = 16_000;
 const MAX_EARLY: usize = 8;
 const DIRECT_KINDS: [&str; 4] = ["invite", "answer", "decline", "cancel"];
 
-pub(crate) fn frame_fget(file: &str, xfer: u64, offset: u64, rate: u64) -> String {
-    frame(&Frame::Fget { file: file.into(), xfer, offset, rate })
+/// `asked`: the key of the member it goes to.
+pub(crate) fn frame_fget(file: &FileKey, asked: &str, xfer: u64, offset: u64, rate: u64) -> String {
+    let owner = (file.owner != asked).then(|| file.owner.clone());
+    frame(&Frame::Fget { file: file.id.clone(), xfer, offset, rate, owner })
 }
 
 pub(crate) fn frame_frate(xfer: u64, rate: u64) -> String {
@@ -157,7 +161,7 @@ pub(crate) fn frame_ferr(xfer: u64, why: &str) -> String {
 
 /// What `handle` leaves to do once the engine's lock is let go.
 enum Later {
-    Fget(PeerId, String, String, u64, u64, u64),
+    Fget(PeerId, String, String, Option<String>, u64, u64, u64),
     Frate(PeerId, u64, u64),
     Fstop(PeerId, u64),
     Ferr(PeerId, u64, String),
@@ -232,9 +236,9 @@ pub enum Event {
     Invited { peer: PeerId, key: String, name: String },
     PeerGone { peer: PeerId },
     /// A file's state here changed (a download's progress, done, failed).
-    File { file_id: String, state: FileState },
+    File { file: FileKey, state: FileState },
     /// How far our upload of a file to `peer` got.
-    Upload { file_id: String, peer: PeerId, sent: u64, size: u64 },
+    Upload { file: FileKey, peer: PeerId, sent: u64, size: u64 },
     /// The member with `key` comes with another ML-DSA key than before, bound by the same
     /// Ed25519 key (a new install, a lost key file): kept in place of the old one (the user's
     /// call 2026-12-10, "accept and show"); the UI says so.
@@ -1682,7 +1686,7 @@ impl Engine {
         self.flush(out, events);
         for l in later {
             match l {
-                Later::Fget(p, key, file, xfer, offset, rate) => self.on_fget(p, &key, &file, xfer, offset, rate),
+                Later::Fget(p, key, file, owner, xfer, offset, rate) => self.on_fget(p, &key, &file, owner, xfer, offset, rate),
                 Later::Frate(p, xfer, rate) => self.on_frate(p, xfer, rate),
                 Later::Fstop(p, xfer) => self.on_fstop(p, xfer),
                 Later::Ferr(p, xfer, why) => self.on_ferr(p, xfer, &why),
@@ -2034,7 +2038,7 @@ impl Engine {
                     }
                 }
             }
-            Frame::Fget { file, xfer, offset, rate } => later.push(Later::Fget(peer, key, file, xfer, offset, rate)),
+            Frame::Fget { file, xfer, offset, rate, owner } => later.push(Later::Fget(peer, key, file, owner, xfer, offset, rate)),
             Frame::Frate { xfer, rate } => later.push(Later::Frate(peer, xfer, rate)),
             Frame::Fstop { xfer } => later.push(Later::Fstop(peer, xfer)),
             Frame::Ferr { xfer, why } => later.push(Later::Ferr(peer, xfer, why)),
@@ -2843,7 +2847,7 @@ pub(crate) mod tests {
         n.engines[&3].tick();
         n.pump();
         assert_eq!(n.texts(3, &room).len(), 1, "nothing at a resync");
-        n.engines[&1].on_frame(3, &frame(&Frame::Fget { file: "0".repeat(32), xfer: 7, offset: 0, rate: 0 }));
+        n.engines[&1].on_frame(3, &frame(&Frame::Fget { file: "0".repeat(32), xfer: 7, offset: 0, rate: 0, owner: None }));
         assert!(matches!(serde_json::from_str(&n.queue.lock().unwrap().pop_front().unwrap().2), Ok(Frame::Ferr { xfer: 7, why }) if why == crate::files::BUSY));
         // Not by another key or name than the ones it proved.
         n.engines[&1].admit(3, &key, "C");

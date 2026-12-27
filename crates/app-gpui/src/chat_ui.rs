@@ -12,7 +12,7 @@ use crate::unsent::Unsent;
 use crate::{color, settings, Shell};
 use backseat_core::chats::{self, ChatConv, MsgView, NotShared};
 use chat::markup::{self, Block, Span};
-use chat::FileState;
+use chat::{FileKey, FileState};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
@@ -111,12 +111,9 @@ pub struct ChatPanel {
     /// The box's placeholder as set last.
     placeholder: String,
     /// Files' states here, read with the messages.
-    files: HashMap<String, FileState>,
+    files: HashMap<FileKey, FileState>,
     /// Our files that someone was still getting then.
-    uploading: HashSet<String>,
-    /// Cards whose file id is another owner's file (`chats::chat_file_owner`): (id, owner).
-    /// Never that file: shown as a clash, nothing fetched for them (round 2 of the 0.5 review).
-    foreign: HashSet<(String, String)>,
+    uploading: HashSet<FileKey>,
     /// Files being hashed before they are shared.
     pub(crate) preparing: usize,
     /// "Home" (private chats) is open instead of a room; `conv` is the private chat there.
@@ -187,7 +184,7 @@ impl ChatPanel {
             }
         });
         let open = settings().get("chat.open").and_then(|v| v.as_bool()).unwrap_or(true);
-        ChatPanel { open, room: String::new(), conv: None, input, rows: crate::rows::Rows::new(), code_scroll: Default::default(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], unfolded: HashSet::new(), revealed: HashSet::new(), images: HashMap::new(), images_gone: vec![], copied: None, sending: vec![], error: None, directs: 0, drafts: Default::default(), unsent: Default::default(), stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), uploading: HashSet::new(), foreign: HashSet::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, history_closed: false, reading: false, read_broke: false, asked_seen: 0, need_full: true, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], attaching: Default::default(), lightbox: None, img_cache: None, looks: Default::default(), looked: None, looking: false, parsed: Default::default(), _sub }
+        ChatPanel { open, room: String::new(), conv: None, input, rows: crate::rows::Rows::new(), code_scroll: Default::default(), list_focus: cx.focus_handle(), list_pressed: Default::default(), menu: None, seen: u64::MAX, file_seen: u64::MAX, convs: vec![], peers: vec![], msgs: vec![], unfolded: HashSet::new(), revealed: HashSet::new(), images: HashMap::new(), images_gone: vec![], copied: None, sending: vec![], error: None, directs: 0, drafts: Default::default(), unsent: Default::default(), stick: true, reported: String::new(), placeholder: String::new(), files: HashMap::new(), uploading: HashSet::new(), preparing: 0, home: false, dms: vec![], shown_key: String::new(), opened_unread: 0, history_closed: false, reading: false, read_broke: false, asked_seen: 0, need_full: true, new_from: None, jump_new: false, picking: false, picking_now: false, pending: vec![], attaching: Default::default(), lightbox: None, img_cache: None, looks: Default::default(), looked: None, looking: false, parsed: Default::default(), _sub }
     }
 
     /// The messages with files are measured again: what is known of a file changes its height.
@@ -296,15 +293,14 @@ struct ChatRead {
     peers: Vec<(u64, String, String)>,
     dms: Vec<chats::DmItem>,
     msgs: Vec<MsgView>,
-    files: HashMap<String, FileState>,
-    uploading: HashSet<String>,
-    foreign: HashSet<(String, String)>,
+    files: HashMap<FileKey, FileState>,
+    uploading: HashSet<FileKey>,
     looks: Looks,
 }
 
 /// Whether the card of file `id` may be of another height, of the files' states and those someone
 /// still gets from us before and now: not by how far a transfer is.
-fn card_changed(id: &str, was: (&HashMap<String, FileState>, &HashSet<String>), now: (&HashMap<String, FileState>, &HashSet<String>)) -> bool {
+fn card_changed(id: &FileKey, was: (&HashMap<FileKey, FileState>, &HashSet<FileKey>), now: (&HashMap<FileKey, FileState>, &HashSet<FileKey>)) -> bool {
     use FileState::*;
     let same = match (was.0.get(id), now.0.get(id)) {
         (Some(Downloading { limited: a, .. }), Some(Downloading { limited: b, .. })) => a == b,
@@ -315,15 +311,15 @@ fn card_changed(id: &str, was: (&HashMap<String, FileState>, &HashSet<String>), 
 }
 
 /// What is on the disk of the pictures among `files`, by their states.
-fn look_at_pictures<'a>(files: impl Iterator<Item = &'a chat::FileRef>, states: &HashMap<String, FileState>, known: &Looks) -> Looks {
+fn look_at_pictures<'a>(files: impl Iterator<Item = &'a chat::FileRef>, states: &HashMap<FileKey, FileState>, known: &Looks) -> Looks {
     disk::look_at(pictures_here(files, states), known)
 }
 
 /// The files of the pictures (by name) among `files` that are here.
-fn pictures_here<'a>(files: impl Iterator<Item = &'a chat::FileRef>, states: &HashMap<String, FileState>) -> Vec<std::path::PathBuf> {
+fn pictures_here<'a>(files: impl Iterator<Item = &'a chat::FileRef>, states: &HashMap<FileKey, FileState>) -> Vec<std::path::PathBuf> {
     files
         .filter(|f| is_picture(f))
-        .filter_map(|f| match states.get(&f.file_id) {
+        .filter_map(|f| match states.get(&f.key()) {
             Some(FileState::Done { path }) => Some(path.clone()),
             _ => None,
         })
@@ -361,9 +357,9 @@ fn read_chat(ask: ChatAsk) -> ChatRead {
         std::thread::sleep(Duration::from_millis(ms));
     }
     if !ask.full {
-        let files = ask.files.iter().map(|f| (f.file_id.clone(), chats::chat_file_state(&ask.via, &f.file_id))).collect();
+        let files = ask.files.iter().map(|f| (f.key(), chats::chat_file_state(&ask.via, &f.key()))).collect();
         let looks = look_at_pictures(ask.files.iter(), &files, &ask.looks);
-        return ChatRead { ask, convs: vec![], peers: vec![], dms: vec![], msgs: vec![], files, uploading: chats::chat_uploading(), foreign: HashSet::new(), looks };
+        return ChatRead { ask, convs: vec![], peers: vec![], dms: vec![], msgs: vec![], files, uploading: chats::chat_uploading(), looks };
     }
     let convs = chats::chat_convs(&ask.room);
     let peers = chats::chat_peers(&ask.room);
@@ -371,16 +367,9 @@ fn read_chat(ask: ChatAsk) -> ChatRead {
     // Through the room as `ChatPanel::via` says, with the private chats' list just read.
     let via = if !ask.home { ask.room.clone() } else { dms.iter().find(|d| d.conv == ask.conv).and_then(|d| d.carrier()).or_else(chats::chat_any_room).unwrap_or_default() };
     let msgs = chats::chat_messages(&via, &ask.conv, SHOWN);
-    let files = msgs.iter().flat_map(|m| m.files.iter()).map(|f| (f.file_id.clone(), chats::chat_file_state(&via, &f.file_id))).collect();
+    let files = msgs.iter().flat_map(|m| m.files.iter()).map(|f| (f.key(), chats::chat_file_state(&via, &f.key()))).collect();
     let looks = look_at_pictures(msgs.iter().flat_map(|m| m.files.iter()), &files, &ask.looks);
-    let foreign = msgs
-        .iter()
-        .filter(|m| !m.mine)
-        .flat_map(|m| m.files.iter())
-        .filter(|f| chats::chat_file_owner(&via, &f.file_id).is_some_and(|o| o != f.owner))
-        .map(|f| (f.file_id.clone(), f.owner.clone()))
-        .collect();
-    ChatRead { ask, convs, peers, dms, msgs, files, uploading: chats::chat_uploading(), foreign, looks }
+    ChatRead { ask, convs, peers, dms, msgs, files, uploading: chats::chat_uploading(), looks }
 }
 
 impl Shell {
@@ -559,7 +548,7 @@ impl Shell {
         }
         p.file_seen = r.ask.file_gen;
         let new_looks: HashSet<std::path::PathBuf> = r.looks.iter().filter(|(f, l)| p.looks.get(*f) != Some(l)).map(|(f, _)| f.clone()).collect();
-        let looks_changed = |files: &HashMap<String, FileState>, id: &str| matches!(files.get(id), Some(FileState::Done { path }) if new_looks.contains(path));
+        let looks_changed = |files: &HashMap<FileKey, FileState>, id: &FileKey| matches!(files.get(id), Some(FileState::Done { path }) if new_looks.contains(path));
         p.looks.extend(r.looks);
         if !r.ask.full {
             let was = std::mem::replace(&mut p.files, r.files);
@@ -567,7 +556,7 @@ impl Shell {
             // Only the rows that may be of another height now (a picture here is taller than its
             // card was): a running transfer is read several times a second.
             for (i, m) in p.msgs.iter().enumerate() {
-                if m.files.iter().any(|f| card_changed(&f.file_id, (&was, &uploading), (&p.files, &p.uploading)) || looks_changed(&p.files, &f.file_id)) {
+                if m.files.iter().any(|f| card_changed(&f.key(), (&was, &uploading), (&p.files, &p.uploading)) || looks_changed(&p.files, &f.key())) {
                     p.rows.measure(i..i + 1);
                 }
             }
@@ -603,7 +592,6 @@ impl Shell {
         }
         p.files = r.files;
         p.uploading = r.uploading;
-        p.foreign = r.foreign;
         p.parsed.borrow_mut().retain(|id, _| msgs.iter().any(|m| &m.id == id));
         p.images_gone.extend(p.images.extract_if(|(id, _), _| !msgs.iter().any(|m| &m.id == id)).map(|(_, i)| i.0));
         p.code_scroll.borrow_mut().retain(|(id, _), _| msgs.iter().any(|m| &m.id == id));
@@ -913,7 +901,7 @@ impl Shell {
 
     /// "Always from <name>" (`person`) or "Always in this room" on a picture waiting for a click:
     /// the right is kept (`core::file_rights`) and this picture comes now as well.
-    pub(crate) fn allow_files(&mut self, person: Option<(String, String)>, file_id: String, cx: &mut Context<Self>) {
+    pub(crate) fn allow_files(&mut self, person: Option<(String, String)>, file: FileKey, cx: &mut Context<Self>) {
         let room = self.chat.via();
         let label = self.current.as_ref().map(|r| r.label()).unwrap_or_default();
         let work = move || {
@@ -926,7 +914,7 @@ impl Shell {
             if let Some((scope, name)) = scope {
                 let _ = backseat_core::file_rights::change(scope, Some(backseat_core::file_rights::Right::Allow), name).recv();
             }
-            if let Err(e) = chats::chat_download(&room, &file_id) {
+            if let Err(e) = chats::chat_download(&room, &file) {
                 eprintln!("chat: not downloaded: {e}");
             }
         };
@@ -937,11 +925,11 @@ impl Shell {
 
     /// A file's button: download (a partial one is hashed again first: seconds per GB),
     /// cancel, full speed, show in Explorer. Off the UI thread; drawn again when done.
-    fn file_do(&mut self, file_id: String, what: &'static str, cx: &mut Context<Self>) {
+    fn file_do(&mut self, file: FileKey, what: &'static str, cx: &mut Context<Self>) {
         // "Play" (0.5): a sound or video file here, in the player over the chat.
         if what == "play" {
-            if let Some(FileState::Done { path }) = self.chat.files.get(&file_id).cloned() {
-                let name = self.chat.msgs.iter().flat_map(|m| m.files.iter()).find(|f| f.file_id == file_id).map(|f| f.name.clone()).unwrap_or_default();
+            if let Some(FileState::Done { path }) = self.chat.files.get(&file).cloned() {
+                let name = self.chat.msgs.iter().flat_map(|m| m.files.iter()).find(|f| f.key() == file).map(|f| f.name.clone()).unwrap_or_default();
                 self.open_player(path, name, cx);
             }
             return;
@@ -949,11 +937,11 @@ impl Shell {
         let room = self.chat.via();
         let run = move || -> Result<(), String> {
             match what {
-                "get" => chats::chat_download(&room, &file_id)?,
-                "cancel" => chats::chat_cancel(&room, &file_id),
-                "full" => chats::chat_force(&room, &file_id),
+                "get" => chats::chat_download(&room, &file)?,
+                "cancel" => chats::chat_cancel(&room, &file),
+                "full" => chats::chat_force(&room, &file),
                 "show" => {
-                    if let FileState::Done { path } = chats::chat_file_state(&room, &file_id) {
+                    if let FileState::Done { path } = chats::chat_file_state(&room, &file) {
                         let _ = chats::reveal(&path);
                     }
                 }
@@ -1616,8 +1604,8 @@ impl Shell {
     /// A file in a message: a picture shows once it is here; every file has its card (name,
     /// size, how it stands, what can be done: download, cancel, show in its folder).
     fn file_card(&self, m: &MsgView, f: &chat::FileRef, cx: &mut Context<Self>) -> AnyElement {
-        let state = if self.chat.foreign.contains(&(f.file_id.clone(), f.owner.clone())) { FileState::Failed { why: chat::files::CLASH.into() } } else { self.chat.files.get(&f.file_id).cloned().unwrap_or(FileState::Remote) };
-        let id = f.file_id.clone();
+        let state = self.chat.files.get(&f.key()).cloned().unwrap_or(FileState::Remote);
+        let id = f.key();
         let btn = |label: SharedString, what: &'static str, primary: bool| {
             let id = id.clone();
             Button::new(SharedString::from(format!("file-{what}-{id}")))
@@ -1631,12 +1619,12 @@ impl Shell {
         let bar = |done: u64, size: u64| Progress::new(SharedString::from(format!("file-bar-{id}"))).xsmall().value((done as f32 / size.max(1) as f32 * 100.).floor());
         let (line, actions, progress): (String, Vec<Button>, Option<Progress>) = match &state {
             FileState::Done { .. } if m.mine => {
-                let ups = chats::chat_uploads(&self.chat.room, &f.file_id);
+                let ups = chats::chat_uploads(&self.chat.room, &f.key());
                 let mut line = if ups.is_empty() { t("chat.shared").to_string() } else { ups.iter().map(|(n, s, z)| if s >= z { tf("chat.got_it", &[("name", n)]).to_string() } else { tf("chat.uploading", &[("name", n), ("pct", &(s * 100 / (*z).max(1)))]).to_string() }).collect::<Vec<_>>().join(", ") };
                 let mut acts = vec![btn(t("chat.show_folder"), "show", false)];
                 // Slowed only while someone still gets it: once all have it, no such note or
                 // button (2026-12-01: both stayed after the file was sent).
-                if ups.iter().any(|(_, s, z)| s < z) && chats::chat_upload_limited(&self.chat.room, &f.file_id) {
+                if ups.iter().any(|(_, s, z)| s < z) && chats::chat_upload_limited(&self.chat.room, &f.key()) {
                     line = format!("{line} · {}", t("chat.limited"));
                     acts.insert(0, btn(t("chat.full_speed"), "full", false));
                 }
@@ -1648,7 +1636,7 @@ impl Shell {
             FileState::Done { .. } => (t("chat.downloaded").to_string(), vec![btn(t("chat.show_folder"), "show", false)], None),
             FileState::Remote if m.mine => (t("chat.not_here").to_string(), vec![], None),
             FileState::Remote => (String::new(), vec![btn(t("chat.download"), "get", true)], None),
-            FileState::Waiting { received } => (if chats::chat_needs_direct(&self.chat.room, &f.file_id) { t("chat.needs_direct") } else { tf("chat.waiting", &[("name", &m.name)]) }.to_string(), vec![btn(t("chat.cancel"), "cancel", false)], Some(bar(*received, f.size))),
+            FileState::Waiting { received } => (if chats::chat_needs_direct(&self.chat.room, &f.key()) { t("chat.needs_direct") } else { tf("chat.waiting", &[("name", &m.name)]) }.to_string(), vec![btn(t("chat.cancel"), "cancel", false)], Some(bar(*received, f.size))),
             FileState::Downloading { received, size, bps, limited } => {
                 let mut acts = vec![btn(t("chat.cancel"), "cancel", false)];
                 if *limited {
@@ -1669,7 +1657,7 @@ impl Shell {
         let is_picture = is_picture(f);
         // What is inside counts, not the name (0.5): a program named "cat.png" is no picture,
         // and a picture too big to show safely is shown as a file.
-        let assess = if m.mine { chat::files::Assessment::default() } else { chats::file_assessment(&f.file_id, &f.name) };
+        let assess = if m.mine { chat::files::Assessment::default() } else { chats::file_assessment(&f.key(), &f.name) };
         let shows = |p: &std::path::Path| is_picture && !assess.mismatch && self.picture_dims(p).is_some();
         let picture = match &state {
             FileState::Done { path } if shows(path) => Some(path.clone()),
@@ -1786,7 +1774,7 @@ impl Shell {
                         .when(offer_allow, |d| {
                             let (k1, k2) = (m.author.clone(), m.author.clone());
                             let (n1, id1, id2) = (m.name.clone(), id.clone(), id.clone());
-                            let small = |key: &'static str, label: SharedString| div().id(SharedString::from(format!("file-{key}-{}", f.file_id))).flex_none().px_2().py_0p5().rounded_md().cursor_pointer().text_xs().text_color(rgb(color::muted())).hover(|s| s.bg(rgb(color::select())).text_color(rgb(color::text()))).child(label);
+                            let small = |key: &'static str, label: SharedString| div().id(SharedString::from(format!("file-{key}-{}", f.key()))).flex_none().px_2().py_0p5().rounded_md().cursor_pointer().text_xs().text_color(rgb(color::muted())).hover(|s| s.bg(rgb(color::select())).text_color(rgb(color::text()))).child(label);
                             d.child(
                                 div()
                                     .flex()
@@ -1820,7 +1808,7 @@ impl Shell {
         // left blank, its name and folder button out of reach (review 2026-12-04).
         matches!(state, FileState::Done { path } if self.chat.looks.get(path).is_some_and(|l| l.size > 0))
             && is_picture(f)
-            && !(mine && chats::chat_uploads(&self.chat.room, &f.file_id).iter().any(|(_, s, z)| s < z))
+            && !(mine && chats::chat_uploads(&self.chat.room, &f.key()).iter().any(|(_, s, z)| s < z))
             && std::env::var_os("STREAMER_DEBUG_PICTURE_CARD").is_none()
     }
 
@@ -1915,23 +1903,23 @@ impl Shell {
         }
         let p = &self.chat;
         let file = |f: &chat::FileRef| {
-            let st = match p.files.get(&f.file_id) {
+            let st = match p.files.get(&f.key()) {
                 Some(FileState::Done { .. }) => "done".to_string(),
                 Some(FileState::Downloading { received, size, .. }) => format!("at {}%", received * 100 / (*size).max(1)),
                 Some(FileState::Waiting { .. }) => "waiting".into(),
                 Some(FileState::Failed { why }) => format!("failed {why}"),
                 _ => "remote".into(),
             };
-            let ups: Vec<String> = chats::chat_uploads(&p.room, &f.file_id).iter().map(|(n, s, z)| format!("{n} {}%", s * 100 / (*z).max(1))).collect();
-            let mine = p.msgs.iter().any(|m| m.mine && m.files.iter().any(|x| x.file_id == f.file_id));
+            let ups: Vec<String> = chats::chat_uploads(&p.room, &f.key()).iter().map(|(n, s, z)| format!("{n} {}%", s * 100 / (*z).max(1))).collect();
+            let mine = p.msgs.iter().any(|m| m.mine && m.files.iter().any(|x| x.key() == f.key()));
             // As the card decides (`file_card`): a picture by what is inside, not too big.
-            let a = if mine { chat::files::Assessment::default() } else { chats::file_assessment(&f.file_id, &f.name) };
+            let a = if mine { chat::files::Assessment::default() } else { chats::file_assessment(&f.key(), &f.name) };
             let is_picture = is_picture(f);
-            let shows = matches!(p.files.get(&f.file_id), Some(FileState::Done { path }) if is_picture && !a.mismatch && self.picture_dims(path).is_some());
-            let bare = shows && p.files.get(&f.file_id).is_some_and(|st| self.picture_bare(f, st, mine));
+            let shows = matches!(p.files.get(&f.key()), Some(FileState::Done { path }) if is_picture && !a.mismatch && self.picture_dims(path).is_some());
+            let bare = shows && p.files.get(&f.key()).is_some_and(|st| self.picture_bare(f, st, mine));
             let flags = format!("{}{}", if a.dangerous { " danger" } else { "" }, if a.mismatch { " mismatch" } else { "" });
             // A picture's box as shown (w x h), or "-" when it takes the whole 320x240.
-            let boxed = match p.files.get(&f.file_id) {
+            let boxed = match p.files.get(&f.key()) {
                 Some(FileState::Done { path }) if bare => format!(" box {}", self.picture_box(path).map_or("-".to_string(), |(w, h)| format!("{w}x{h}"))),
                 _ => String::new(),
             };
@@ -2075,7 +2063,7 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                             let short: String = m.text.chars().take(80).collect();
                             let mut reply = if short.trim().is_empty() { String::new() } else { format!("> {}\nБачу, {}. Дійшло ✅", short.replace('\n', " "), m.name) };
                             for f in &m.files {
-                                let _ = chats::chat_download(&room, &f.file_id);
+                                let _ = chats::chat_download(&room, &f.key());
                                 reply.push_str(&format!("\nКачаю `{}` ({} байт), напишу, коли дійде.", f.name, f.size));
                             }
                             let (r2, c2) = (room.clone(), conv.clone());
@@ -2085,7 +2073,7 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                                 let (r3, c3) = (room.clone(), conv.clone());
                                 std::thread::spawn(move || {
                                     for _ in 0..3600 {
-                                        match chats::chat_file_state(&r3, &f.file_id) {
+                                        match chats::chat_file_state(&r3, &f.key()) {
                                             chat::FileState::Done { .. } => {
                                                 let _ = chats::chat_send(&r3, &c3, &format!("`{}` дійшов, SHA-256 збігся.", f.name), false);
                                                 return;
@@ -2300,7 +2288,7 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                     Some(m) => s.trust_author(m.id, cx),
                     None => eprintln!("test: chat nothing folded"),
                 },
-                "play" => match s.chat.msgs.iter().flat_map(|m| m.files.iter()).find(|f| f.name == arg).map(|f| f.file_id.clone()) {
+                "play" => match s.chat.msgs.iter().flat_map(|m| m.files.iter()).find(|f| f.name == arg).map(|f| f.key()) {
                     Some(id) => s.file_do(id, "play", cx),
                     None => eprintln!("test: chat no file {arg}"),
                 },
@@ -2316,7 +2304,7 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                 }
                 "pclose" => s.close_player(cx),
                 "getall" => {
-                    let ids: Vec<String> = s.chat.msgs.iter().filter(|m| !m.mine).flat_map(|m| m.files.iter()).filter(|f| matches!(s.chat.files.get(&f.file_id), None | Some(FileState::Remote))).map(|f| f.file_id.clone()).collect();
+                    let ids: Vec<FileKey> = s.chat.msgs.iter().filter(|m| !m.mine).flat_map(|m| m.files.iter()).filter(|f| matches!(s.chat.files.get(&f.key()), None | Some(FileState::Remote))).map(|f| f.key()).collect();
                     eprintln!("test: chat getall {}", ids.len());
                     for id in ids {
                         s.file_do(id, "get", cx);
@@ -2335,7 +2323,7 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                     }
                 }
                 "allowperson" | "allowhere" => {
-                    let found = s.chat.msgs.iter().rev().filter(|m| !m.mine && (action == "allowhere" || m.name == arg)).find_map(|m| m.files.first().map(|f| (m.author.clone(), m.name.clone(), f.file_id.clone())));
+                    let found = s.chat.msgs.iter().rev().filter(|m| !m.mine && (action == "allowhere" || m.name == arg)).find_map(|m| m.files.first().map(|f| (m.author.clone(), m.name.clone(), f.key())));
                     match found {
                         Some((key, name, id)) => s.allow_files((action == "allowperson").then_some((key, name)), id, cx),
                         None => eprintln!("test: chat no file from {arg}"),
@@ -2400,7 +2388,7 @@ pub fn test_chat(window: &mut Window, cx: &mut Context<Shell>) {
                     s.attach(find, None, window, cx);
                 }
                 "getfile" => {
-                    let id = s.chat.msgs.iter().flat_map(|m| m.files.iter()).find(|f| f.name == arg).map(|f| f.file_id.clone());
+                    let id = s.chat.msgs.iter().flat_map(|m| m.files.iter()).find(|f| f.name == arg).map(|f| f.key());
                     match id {
                         Some(id) => s.file_do(id, "get", cx),
                         None => eprintln!("test: chat no file {arg}"),
@@ -2468,11 +2456,12 @@ mod tests {
     /// A running transfer is told several times a second: no row is measured again for its bytes.
     #[test]
     fn a_transfer_going_on_changes_no_cards_height() {
-        let state = |s: FileState| HashMap::from([("f".to_string(), s)]);
+        let f = chat::FileKey { id: "f".into(), owner: "ann".into() };
+        let state = |s: FileState| HashMap::from([(f.clone(), s)]);
         let down = |received, limited| state(FileState::Downloading { received, size: 100, bps: received, limited });
         let done = || state(FileState::Done { path: "f.png".into() });
-        let (nobody, someone) = (HashSet::new(), HashSet::from(["f".to_string()]));
-        let changed = |a: &HashMap<String, FileState>, b: &HashMap<String, FileState>| card_changed("f", (a, &nobody), (b, &nobody));
+        let (nobody, someone) = (HashSet::new(), HashSet::from([f.clone()]));
+        let changed = |a: &HashMap<_, _>, b: &HashMap<_, _>| card_changed(&f, (a, &nobody), (b, &nobody));
         assert!(!changed(&down(1, false), &down(60, false)));
         assert!(!changed(&state(FileState::Waiting { received: 1 }), &state(FileState::Waiting { received: 2 })));
         assert!(!changed(&done(), &done()));
@@ -2480,8 +2469,8 @@ mod tests {
         assert!(changed(&down(100, false), &done()), "a picture in place of its card");
         assert!(changed(&HashMap::new(), &down(0, false)));
         // Ours: a bar while someone gets it.
-        assert!(card_changed("f", (&done(), &nobody), (&done(), &someone)));
-        assert!(!card_changed("f", (&done(), &someone), (&done(), &someone)));
+        assert!(card_changed(&f, (&done(), &nobody), (&done(), &someone)));
+        assert!(!card_changed(&f, (&done(), &someone), (&done(), &someone)));
     }
 
     #[test]

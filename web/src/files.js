@@ -22,6 +22,9 @@ const TELL_MS = 250;
 /** Room left when the browser is asked for it: it counts more than the bytes. */
 const SPARE = 20 * 1024 * 1024;
 
+/** Which file: its id and its owner's key. The id alone does not say it: another member may choose the same one. */
+export const keyOf = ({ file_id, owner }) => `${file_id}:${owner}`;
+
 const sleep = ms => new Promise(done => setTimeout(done, ms));
 
 /** Feeds a blob to a hash; `told(bytes)` as it goes. */
@@ -40,7 +43,7 @@ async function hashed(sha, blob, told = () => {}) {
  * A carrier is a room's chat (`RoomChat`): its engine and links.
  */
 export class Files extends EventTarget {
-  #store; #sha; #carriers; #kept = new Map(); #held = new Map(); #downs = new Map(); #ups = new Map(); #failed = new Map(); #busy = false; #told = 0; #telling;
+  #store; #sha; #carriers; #old = new Map(); #kept = new Map(); #held = new Map(); #downs = new Map(); #ups = new Map(); #failed = new Map(); #busy = false; #told = 0; #telling;
 
   /**
    * `store`: filestore.js; `sha()`: a new hash {update, hex}; `carriers()`: the ones
@@ -51,9 +54,16 @@ export class Files extends EventTarget {
     [this.#store, this.#sha, this.#carriers] = [store, sha, carriers];
   }
 
+  /** Where the store has a file: under its key, or as it was put before 0.6.0-beta.7. */
+  #at(id) { return this.#old.get(id) ?? id; }
+
   /** Reads what is kept; what the person asked for goes on. */
   async start() {
-    for (const info of await this.#store.all()) this.#kept.set(info.file_id, info);
+    for (const info of await this.#store.all()) {
+      const id = keyOf(info), at = info.at ?? info.file_id;
+      if (at !== id) this.#old.set(id, at);
+      this.#kept.set(id, info);
+    }
     this.#tell();
     for (const info of this.#kept.values()) if (!info.done && info.wanted) this.get(info, info.conv);
   }
@@ -75,12 +85,12 @@ export class Files extends EventTarget {
   }
 
   /**
-   * How a file stands here: {is: 'remote' | 'waiting' | 'getting' | 'done' | 'failed'}, with
+   * How a file (a message's reference; so below) stands here: {is: 'remote' | 'waiting' | 'getting' | 'done' | 'failed'}, with
    * `received` while it comes, `direct` when it waits for a direct connection with its owner (too big for the relay), `why` ('space', 'damaged', 'not-there' or the owner's words) when
    * failed, `thumb` (a small picture's blob; null: it is none, undefined: not looked at yet) when done, `sent` while someone takes ours.
    */
-  state(id) {
-    const kept = this.#kept.get(id), down = this.#downs.get(id);
+  state(file) {
+    const id = keyOf(file), kept = this.#kept.get(id), down = this.#downs.get(id);
     if (down) return { is: down.from ? 'getting' : 'waiting', received: down.received, direct: !down.from && down.direct };
     if (kept?.done) {
       const sent = [...this.#ups.values()].filter(up => up.id === id).map(up => up.sent);
@@ -105,14 +115,14 @@ export class Files extends EventTarget {
 
   /** Fetches a file (a message's reference) of chat `conv`, from where it stopped. `wanted`: the person asked, it did not come by itself. */
   async get(file, conv, wanted = true) {
-    const id = file.file_id;
+    const id = keyOf(file);
     if (this.#downs.has(id) || (this.#kept.get(id)?.done)) return;
     const down = { file, conv, received: 0, chunks: [], chunked: 0, n: 0, waiting: 0, written: Promise.resolve(), sha: this.#sha(), from: null, without: new Map(), full: false, ready: false, retry: null, direct: false };
     this.#downs.set(id, down);
     this.#failed.delete(id);
     this.#tell();
     try {
-      for (const part of await this.#store.parts(id)) {
+      for (const part of await this.#store.parts(this.#at(id))) {
         await hashed(down.sha, part);
         down.received += part.size;
         down.n += 1;
@@ -121,7 +131,7 @@ export class Files extends EventTarget {
       if (this.#downs.get(id) !== down) return;
       if (await this.#store.free() < file.size - down.received + SPARE) return this.#fail(down, 'space');
       const { file_id, sha256, name, size, mime, owner } = file;
-      const info = { file_id, sha256, name, size, mime, owner, conv, wanted, done: false, mine: false };
+      const info = { file_id, sha256, name, size, mime, owner, at: this.#at(id), conv, wanted, done: false, mine: false };
       await this.#store.put(info);
       this.#kept.set(id, info);
     } catch (error) {
@@ -134,14 +144,15 @@ export class Files extends EventTarget {
   }
 
   /** Stops fetching a file, and forgets what came. */
-  async cancel(id) {
+  async cancel(file) {
+    const id = keyOf(file);
     const down = this.#downs.get(id);
     if (!down) return;
     this.#leave(down);
     this.#downs.delete(id);
     this.#kept.delete(id);
     await down.written.catch(() => {});
-    if (!this.#downs.has(id)) await this.#store.remove(id);
+    if (!this.#downs.has(id)) await this.#store.remove(this.#at(id));
     this.#tell();
   }
 
@@ -158,7 +169,7 @@ export class Files extends EventTarget {
     [down.from, down.retry, down.direct] = [null, null, false];
     for (const carrier of this.#carriers()) {
       let asked;
-      try { asked = carrier.askFile(file.file_id, received, this.#rate(file.size), without.get(carrier) ?? []); } catch (error) { return this.#fail(down, error.message, error); }
+      try { asked = carrier.askFile(file, received, this.#rate(file.size), without.get(carrier) ?? []); } catch (error) { return this.#fail(down, error.message, error); }
       if (!asked) continue;
       down.direct = Boolean(asked.direct);
       if (down.direct) continue;
@@ -216,7 +227,7 @@ export class Files extends EventTarget {
       down.full = true;
       down.written.then(() => {
         down.full = false;
-        if (this.#downs.get(down.file.file_id) === down) this.#ask(down);
+        if (this.#downs.get(keyOf(down.file)) === down) this.#ask(down);
       }, () => {});
     }
     this.#tellLater();
@@ -228,20 +239,20 @@ export class Files extends EventTarget {
     down.chunked = 0;
     down.waiting += blob.size;
     down.written = down.written.then(async () => {
-      if (this.#downs.get(down.file.file_id) !== down) return;
-      await this.#store.addPart(down.file.file_id, n, blob);
+      if (this.#downs.get(keyOf(down.file)) !== down) return;
+      await this.#store.addPart(this.#at(keyOf(down.file)), n, blob);
       down.waiting -= blob.size;
     });
-    down.written.catch(error => { if (this.#downs.get(down.file.file_id) === down) this.#fail(down, 'space', error); });
+    down.written.catch(error => { if (this.#downs.get(keyOf(down.file)) === down) this.#fail(down, 'space', error); });
   }
 
   async #finish(down) {
-    const { file } = down, id = file.file_id;
+    const { file } = down, id = keyOf(file);
     down.from = null;
     try { await down.written; } catch { return; }
     if (this.#downs.get(id) !== down) return;
     if (down.sha.hex() !== file.sha256) {
-      await this.#store.remove(id).catch(() => {});
+      await this.#store.remove(this.#at(id)).catch(() => {});
       return this.#fail(down, 'damaged');
     }
     await this.#done({ ...this.#kept.get(id), done: true });
@@ -250,7 +261,7 @@ export class Files extends EventTarget {
   }
 
   async #done(info) {
-    this.#kept.set(info.file_id, info);
+    this.#kept.set(keyOf(info), info);
     // Kept a moment later is no loss: its parts are there.
     await this.#store.put(info).catch(() => {});
   }
@@ -258,9 +269,9 @@ export class Files extends EventTarget {
   #fail(down, why, error) {
     if (error) console.warn('file:', error);
     this.#leave(down);
-    if (this.#downs.get(down.file.file_id) === down) this.#downs.delete(down.file.file_id);
-    this.#kept.delete(down.file.file_id);
-    this.#failed.set(down.file.file_id, why);
+    if (this.#downs.get(keyOf(down.file)) === down) this.#downs.delete(keyOf(down.file));
+    this.#kept.delete(keyOf(down.file));
+    this.#failed.set(keyOf(down.file), why);
     this.#tell();
   }
 
@@ -282,11 +293,12 @@ export class Files extends EventTarget {
     const message = send(refs);
     // Asked for at once, before the disk has it.
     message.files.forEach((ref, i) => {
-      this.#held.set(ref.file_id, files[i]);
-      this.#kept.set(ref.file_id, { ...ref, conv, done: true, mine: true });
+      const id = keyOf(ref);
+      this.#held.set(id, files[i]);
+      this.#kept.set(id, { ...ref, at: id, conv, done: true, mine: true });
     });
     this.#tell();
-    for (const { file_id: id } of message.files) {
+    for (const id of message.files.map(keyOf)) {
       try {
         await this.#store.addPart(id, 0, this.#held.get(id));
         await this.#store.put(this.#kept.get(id));
@@ -303,7 +315,8 @@ export class Files extends EventTarget {
     return up?.carrier === carrier && up.peer === peer ? up : undefined;
   }
 
-  async #give(carrier, { peer, file: id, xfer, offset, rate }) {
+  async #give(carrier, { peer, file, owner, xfer, offset, rate }) {
+    const id = keyOf({ file_id: file, owner });
     const no = why => carrier.refuseFile(peer, xfer, why);
     const info = this.#kept.get(id);
     if (!info?.done) return no(NOT_THERE[0]);
@@ -327,7 +340,7 @@ export class Files extends EventTarget {
   }
 
   async #send(up, xfer, size) {
-    const blob = await this.whole(up.id);
+    const blob = await this.#whole(up.id);
     if (blob.size !== size) throw new Error('not all of it is here');
     let bytes = null, start = 0, left = 0, filled = performance.now();
     while (up.sent < size && !up.over) {
@@ -359,15 +372,17 @@ export class Files extends EventTarget {
 
   // ---- What is here
 
-  /** A file's bytes as one blob of `type`: on the disk, not in memory. */
-  async whole(id, type = '') {
+  /** A file's bytes as one blob: on the disk, not in memory. */
+  whole(file) { return this.#whole(keyOf(file)); }
+
+  async #whole(id) {
     const held = this.#held.get(id);
-    return new Blob(held ? [held] : await this.#store.parts(id), { type });
+    return new Blob(held ? [held] : await this.#store.parts(this.#at(id)));
   }
 
   /** Keeps the small picture a file is shown by; null: it is none. */
-  setThumb(id, thumb) {
-    const info = this.#kept.get(id);
+  setThumb(file, thumb) {
+    const info = this.#kept.get(keyOf(file));
     if (!info?.done) return;
     this.#done({ ...info, thumb });
     this.#tell();
@@ -378,10 +393,10 @@ export class Files extends EventTarget {
 
   /** Forgets others' files: they can be fetched again while their owner has them. */
   async forget() {
-    for (const { file_id: id, done, mine } of [...this.#kept.values()]) {
+    for (const [id, { done, mine }] of [...this.#kept]) {
       if (!done || mine) continue;
       this.#kept.delete(id);
-      await this.#store.remove(id);
+      await this.#store.remove(this.#at(id));
     }
     this.#tell();
   }
