@@ -2,6 +2,10 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.6.0-beta.7
+
+**A chat does not stay silent with someone whose connection was very quick.** On a busy computer the connection to a friend could be there before the chat was, and the two programs then never said to each other who they are: no messages went between them until the next connection.
+
 ## 0.6.0-beta.6
 
 **Backseat does not close by itself as a connection ends.** Three faults around the end of a connection between two people (a restart of the friend's app, a break, a message still on its way) could, rarely, end the whole program.
