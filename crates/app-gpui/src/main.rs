@@ -1792,6 +1792,8 @@ fn test_actions(cx: &mut Context<Shell>) {
 }
 
 fn main() {
+    // Started to write the dump of a crashed one: that and nothing else.
+    media::crash::write_if_asked();
     // Started as the video process of a watched stream: that and nothing else.
     #[cfg(windows)]
     media::videoproc::run_if_asked();

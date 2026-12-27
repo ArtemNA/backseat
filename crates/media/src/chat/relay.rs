@@ -9,6 +9,9 @@
 //! Each side also says that it can look for a direct way beside the relay ("m/x-can", with "punch"
 //! when it can punch holes). With a member that cannot (0.6.0-beta.1), a pair on the relay stays
 //! there until its link is made anew, so the punching before that goes on longer (`relay_due`).
+//! Where the relay does not open either, the punching goes on for as long again before the next
+//! try over it: such a member gives a link 6 s, calls it failed and punches, and was offered the
+//! relay again each time while its punches had no answer (2026-12-27).
 //!
 //! The way back (`DirectFirst`), for as long as the pair is on the relay: a second, direct link is
 //! made beside it (the trial), a few times soon (QUICK) and then every `Rules::retry_secs`. The relay's link carries everything meanwhile. Once the trial is up
@@ -437,18 +440,36 @@ impl ChatLinks {
         r.can.contains_key(&id) && r.rules.as_ref().is_some_and(|x| x.order == Order::DirectFirst)
     }
 
+    /// Whether `id` is one to whom the relay is offered last (`relay_due`) and that says nothing of
+    /// the relay itself (versions before 0.6.0-beta.2).
+    pub(super) fn knows_no_relay(&self, id: PeerId) -> bool {
+        let r = self.relay.lock().unwrap();
+        !r.can.contains_key(&id) && r.rules.as_ref().is_some_and(|x| x.order == Order::DirectFirst)
+    }
+
     /// Whether the link with `id`, for which a punch came to nothing, goes over the relay now: at
     /// once where a direct way is looked for beside it, else (there is no way back while it holds)
-    /// after DUE without a link. Asked again and again while punching, so a login is not waited for
-    /// here: the other side's punch must be met in time.
+    /// after DUE without a link, and after DUE since the relay did not work either.
+    /// Asked again and again while punching, so a login is not waited for here: the other side's
+    /// punch must be met in time.
     pub(super) fn relay_due(&self, id: PeerId) -> bool {
         self.ask_login();
         if !self.relay.lock().unwrap().ready() {
             return false;
         }
-        let turn_first = self.relay.lock().unwrap().rules.as_ref().is_some_and(|x| x.order == Order::TurnFirst);
         let most = if self.needs_hole.lock().unwrap().contains(&id) { DUE_HOLE } else { DUE };
-        turn_first || self.relay_looks(id) || self.down.lock().unwrap().get(&id).is_none_or(|t| t.elapsed() >= most)
+        let (turn_first, failed) = {
+            let r = self.relay.lock().unwrap();
+            (r.rules.as_ref().is_some_and(|x| x.order == Order::TurnFirst), r.no_use.get(&id).is_some_and(|t| t.elapsed() < most))
+        };
+        turn_first || self.relay_looks(id) || (!failed && self.down.lock().unwrap().get(&id).is_none_or(|t| t.elapsed() >= most))
+    }
+
+    /// Whether `l`, our link with `id` over the relay, did not open for them by their own word (a
+    /// punch, or "again"). Not one just made: that word may be about
+    /// the link before it.
+    pub(super) fn relay_no_good(&self, id: PeerId, l: &Link) -> bool {
+        l.relayed.load(Ordering::SeqCst) && !l.was_open.load(Ordering::SeqCst) && l.made.elapsed() >= AGAIN_AFTER && self.knows_no_relay(id)
     }
 
     /// A hole for the next link with `id` after all: it does not go over the relay.
@@ -829,6 +850,13 @@ mod tests {
         assert!(!c.relay_due(4));
         since(41);
         assert!(c.relay_due(4));
+        // It did not open over the relay either: holes again, for as long as before.
+        c.go_via(4, true);
+        c.go_via(4, false);
+        assert!(!c.relay_due(4), "the relay again at once, and no punch met in between");
+        c.relay.lock().unwrap().no_use.insert(4, Instant::now().checked_sub(DUE_HOLE).unwrap());
+        assert!(c.relay_due(4));
+        c.go_via(4, false);
         since(1);
         assert!(c.note_back(4, "x-can", "punch"));
         assert!(c.relay_due(4) && c.relay_looks(4));

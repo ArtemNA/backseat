@@ -439,9 +439,10 @@ impl ChatLinks {
             let Some(c) = weak.upgrade() else { return };
             c.wait_made(id);
             let found = c.links.lock().unwrap().get(&id).and_then(|l| {
-                // On the relay: their punch is for a try beside it, and joined there.
+                // On the relay: their punch is for a try beside it, and joined there. From one that
+                // knows no relay it says that this link failed for them (`relay_no_good`).
                 if l.relayed.load(Ordering::SeqCst) {
-                    return None;
+                    return c.relay_no_good(id, l).then(|| (l.webrtc.clone(), false));
                 }
                 let open = l.was_open.load(Ordering::SeqCst);
                 // The pair, not this link: one side's hole may have been too old to use for its link.
@@ -1006,9 +1007,10 @@ impl ChatLinks {
                         if offerer && age.is_some_and(|a| a >= AGAIN_AFTER) {
                             // A pair that needs a hole: a new hole, not a direct try (it fails, and
                             // it cut off the punch the other side had started, 2026-12-23).
-                            let l = self.links.lock().unwrap().get(&from).map(|l| (l.webrtc.clone(), l.was_open.load(Ordering::SeqCst)));
+                            // Nor the relay again when that did not open for them.
+                            let l = self.links.lock().unwrap().get(&from).map(|l| (l.webrtc.clone(), l.was_open.load(Ordering::SeqCst), self.relay_no_good(from, l)));
                             match l {
-                                Some((w, was_up)) if self.hole_only(from) && !self.is_via(from) => self.failed(from, w, if was_up { Why::Broke } else { Why::NotOpen }),
+                                Some((w, was_up, no_good)) if self.hole_only(from) && (no_good || !self.is_via(from)) => self.failed(from, w, if was_up { Why::Broke } else { Why::NotOpen }),
                                 _ => self.reconnect(from),
                             }
                         }
@@ -1465,9 +1467,12 @@ impl ChatLinks {
             c.down.lock().unwrap().entry(id).or_insert(if never_open { made } else { Instant::now() });
             // Asked for early, so it is here when the punch came to nothing.
             c.ask_login();
-            // One that never opened over the relay: directly again.
+            // One that never opened over the relay: directly again. A pair that needs a hole, with
+            // one that knows no relay: a hole, as before the relay was due.
+            let mut hole_again = false;
             if relayed && !was_up {
-                eprintln!("chat: the link with {id} did not open over the relay; a direct one next");
+                hole_again = c.hole_only(id) && c.knows_no_relay(id);
+                eprintln!("chat: the link with {id} did not open over the relay; {} next", if hole_again { "punching" } else { "a direct one" });
                 c.go_via(id, false);
             }
             // One on the relay that broke (or a direct one found beside it lately): the relay again,
@@ -1513,7 +1518,7 @@ impl ChatLinks {
             let mut got_hole = false;
             // None can be made between the two: the relay without waiting (`relay_due`).
             let mut no_way = false;
-            let punch = !over_relay && !relayed && (!was_up || anew) && std::env::var_os("STREAMER_DEBUG_PUNCH_OFF").is_none();
+            let punch = !over_relay && (!relayed || hole_again) && (!was_up || anew) && std::env::var_os("STREAMER_DEBUG_PUNCH_OFF").is_none();
             if punch && c.hole_only(id) {
                 drop(c);
                 match Self::punch_until_through(&me, id, &w, offerer, never_open, &opened) {
@@ -1579,7 +1584,7 @@ impl ChatLinks {
                 return;
             }
             // Neither directly nor through a hole.
-            if !over_relay && !relayed && !got_hole && (!was_up || anew) {
+            if !over_relay && (!relayed || hole_again) && !got_hole && (!was_up || anew) {
                 let ready = c.relay_ready();
                 over_relay = ready && (no_way || c.relay_due(id));
                 if !ready {
