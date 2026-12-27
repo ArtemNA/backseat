@@ -34,40 +34,44 @@ export class Chat {
         wasm.chat_admit(this.__wbg_ptr, val3, ptr0, len0, ptr1, len1);
     }
     /**
-     * Asks another device of ours or a file's owner for it from byte `offset`, at most `rate` bytes
+     * Asks another device of ours or its `owner` (a key) for a file from byte `offset`, at most `rate` bytes
      * a second (0: any), but for those in `without`: {peer, xfer, owner} (JSON; `owner`: it is
      * theirs), or {direct} when it is too
      * big for the relay (`setLimits`); none: no such device is here.
      * @param {string} file
+     * @param {string} owner
      * @param {number} offset
      * @param {number} rate
      * @param {Float64Array | number[]} without
      * @returns {string | undefined}
      */
-    askFile(file, offset, rate, without) {
-        const val3 = +offset;
-        const val4 = +rate;
-        let ptr0, len0, ptr1, len1;
+    askFile(file, owner, offset, rate, without) {
+        const val4 = +offset;
+        const val5 = +rate;
+        let ptr0, len0, ptr1, len1, ptr2, len2;
         try {
             ptr0 = passStringToWasm0(file, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len0 = WASM_VECTOR_LEN;
-            ptr1 = passArrayF64ToWasm0(without, wasm.__wbindgen_malloc);
+            ptr1 = passStringToWasm0(owner, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             len1 = WASM_VECTOR_LEN;
+            ptr2 = passArrayF64ToWasm0(without, wasm.__wbindgen_malloc);
+            len2 = WASM_VECTOR_LEN;
         } catch (e) {
-            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 8, 8); }
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 8, 8); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
             if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
             throw e;
         }
-        const ret = wasm.chat_askFile(this.__wbg_ptr, ptr0, len0, val3, val4, ptr1, len1);
+        const ret = wasm.chat_askFile(this.__wbg_ptr, ptr0, len0, ptr1, len1, val4, val5, ptr2, len2);
         if (ret[3]) {
             throw takeFromExternrefTable0(ret[2]);
         }
-        let v5;
+        let v6;
         if (ret[0] !== 0) {
-            v5 = getStringFromWasm0(ret[0], ret[1]);
+            v6 = getStringFromWasm0(ret[0], ret[1]);
             wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
         }
-        return v5;
+        return v6;
     }
     /**
      * Everyone who wrote what is kept here, as they are shown: {key: name} (JSON).
