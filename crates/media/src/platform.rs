@@ -366,6 +366,51 @@ pub fn monitors() -> Vec<MonitorInfo> {
     out
 }
 
+/// The program a window belongs to: its process, and when that started (process numbers are given
+/// out again too).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WindowOwner {
+    pid: u32,
+    started: u64,
+}
+
+/// None: no such window (any more).
+#[cfg(windows)]
+pub fn window_owner(hwnd: u64) -> Option<WindowOwner> {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND};
+    use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let mut pid = 0u32;
+    unsafe {
+        if GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid)) == 0 {
+            return None;
+        }
+        let mut t = [FILETIME::default(); 4];
+        // (A program that lets nobody ask: by its number alone.)
+        if let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let [made, exit, kernel, user] = &mut t;
+            let _ = GetProcessTimes(p, made, exit, kernel, user);
+            let _ = CloseHandle(p);
+        }
+        Some(WindowOwner { pid, started: (t[0].dwHighDateTime as u64) << 32 | t[0].dwLowDateTime as u64 })
+    }
+}
+
+#[cfg(not(windows))]
+pub fn window_owner(_hwnd: u64) -> Option<WindowOwner> {
+    None
+}
+
+#[cfg(windows)]
+pub fn window_minimized(hwnd: u64) -> bool {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(windows::Win32::Foundation::HWND(hwnd as *mut _)) }.as_bool()
+}
+
+#[cfg(not(windows))]
+pub fn window_minimized(_hwnd: u64) -> bool {
+    false
+}
+
 #[cfg(windows)]
 pub fn windows() -> Vec<WindowInfo> {
     use windows::core::BOOL;

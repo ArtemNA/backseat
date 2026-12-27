@@ -16,6 +16,7 @@ pub mod file_rights;
 pub mod player;
 mod preview;
 mod push;
+pub mod stills;
 pub mod devices;
 pub mod add_phone;
 pub use media::session::{OLD_VERSION, RELAY_NO_STREAM};
@@ -3323,7 +3324,8 @@ pub fn set_quality(app: &App, streamer: u64, quality: &str) -> Result<(), String
 /// Tests only, so a run needs no clicks:
 /// STREAMER_APP_AUTOJOIN="ws://...;room;name" joins at launch;
 /// STREAMER_APP_AUTOLIVE="1080p60;8000" then streams the test pattern (needs dev sources);
-/// a third field "monitor" streams the primary monitor, a fourth sets the codec
+/// a third field "monitor" streams the primary monitor, "window:HWND" that window without sound
+/// ("window:HWND,OTHER@S": the other one from S seconds on), a fourth sets the codec
 /// ("1080p60;8000;bars;h264");
 /// STREAMER_APP_AUTOWATCH="streamer name;720p30 2000" then watches that streamer.
 pub fn automate(app: &Arc<App>) {
@@ -3350,7 +3352,13 @@ pub fn automate(app: &Arc<App>) {
             let p: Vec<&str> = live.split(';').collect();
             let (mode, kbit) = (p.first().copied().unwrap_or("1080p60"), p.get(1).copied().unwrap_or("8000"));
             // A third field "monitor" streams the primary real monitor instead of the test pattern.
-            let id = if p.get(2) == Some(&"monitor") {
+            let of = p.get(2).copied().unwrap_or("");
+            let mut other = None;
+            let id = if let Some(w) = of.strip_prefix("window:") {
+                let (first, then) = w.split_once(',').unwrap_or((w, ""));
+                other = then.split_once('@').and_then(|(h, s)| Some((h.parse::<u64>().ok()?, s.parse::<u64>().ok()?)));
+                first.parse().unwrap_or(0)
+            } else if of == "monitor" {
                 media::platform::monitors().into_iter().find(|m| m.primary).map(|m| m.handle).unwrap_or(0)
             } else {
                 // The test pattern exists only with dev sources; without them id 0 would be
@@ -3362,9 +3370,18 @@ pub fn automate(app: &Arc<App>) {
                 }
                 0
             };
-            let req = GoLive { kind: "monitor".into(), id, audio: "system".into(), audio_pid: None, audio_exclude: Vec::new(), mode: mode.into(), kbit: kbit.parse().unwrap_or(8000), codec: p.get(3).map(|c| c.to_string()) };
-            if let Err(e) = go_live(&app, req) {
+            let (kind, audio) = if of.starts_with("window:") { ("window", "none") } else { ("monitor", "system") };
+            let req = GoLive { kind: kind.into(), id, audio: audio.into(), audio_pid: None, audio_exclude: Vec::new(), mode: mode.into(), kbit: kbit.parse().unwrap_or(8000), codec: p.get(3).map(|c| c.to_string()) };
+            if let Err(e) = go_live(&app, req.clone()) {
                 app.notify(format!("error:{e}"));
+            }
+            if let Some((id, secs)) = other {
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(secs));
+                    let r = update_live(&app, GoLive { id, ..req });
+                    eprintln!("test: other window {r:?}");
+                });
             }
         }
         if let Ok(w) = std::env::var("STREAMER_APP_AUTOWATCH") {

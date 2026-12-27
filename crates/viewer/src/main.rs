@@ -15,6 +15,9 @@ fn main() {
     media::crash::write_if_asked();
     #[cfg(windows)]
     media::videoproc::run_if_asked();
+    // Started to take one picture of our stream: that and nothing else.
+    #[cfg(windows)]
+    media::still::run_if_asked();
     let (mut server, mut room, mut name, mut watch) = (None::<String>, "default".to_string(), "viewer".to_string(), None::<String>);
     // Quality to ask the host for, as "720p30 4000"; the host never gives more than its own.
     let mut quality = None::<String>;
