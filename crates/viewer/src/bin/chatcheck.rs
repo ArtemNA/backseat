@@ -3,6 +3,9 @@
 //! each link stands and how many texts came from each member. With `--db` and `--key` it runs
 //! the chat itself (`chat::Engine`): `--script` says what to send when, and every message,
 //! delivery and member proven is printed. No windows, no sound.
+//! STREAMER_DEBUG_SCRIPT_FROM_LINK: the script's seconds count from the first member proven, not
+//! from the start: a text sent before anyone is there is refused, and on a slow machine the link
+//! can take longer than the first steps.
 //!
 //! For the stream over the one connection (`media::link`): `--stream MODE` streams the test pattern;
 //! `--watch NAME --cycles N [--on S --off S]` watches NAME's stream N times (headless), each
@@ -358,6 +361,8 @@ fn main() {
     }
     let mut steps = parse_script(&script);
     let t0 = Instant::now();
+    // Since when the script runs; None: nobody is there yet.
+    let mut script_t0 = std::env::var_os("STREAMER_DEBUG_SCRIPT_FROM_LINK").is_none().then_some(t0);
     let mut n = 0u64;
     let mut next_print = Duration::from_secs(1);
     loop {
@@ -365,7 +370,11 @@ fn main() {
         let el = t0.elapsed();
         if let Some(e) = &engine {
             e.tick();
-            for st in steps.iter_mut().filter(|st| !st.done && el.as_secs() >= st.at) {
+            if script_t0.is_none() && !e.peers().is_empty() {
+                script_t0 = Some(Instant::now());
+                println!("chatcheck: the script starts, {:.1} s after the start", el.as_secs_f64());
+            }
+            for st in steps.iter_mut().filter(|st| !st.done && script_t0.is_some_and(|t| t.elapsed().as_secs() >= st.at)) {
                 st.done = true;
                 if st.kind == "share" {
                     // Hashing a big file takes a while: off this loop.

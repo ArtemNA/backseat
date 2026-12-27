@@ -77,6 +77,13 @@ pub fn write_if_asked() {
     }
 }
 
+/// Tests only: the dump of a running process of ours that hangs (or of this one) to `path`, by a
+/// process of its own; waits for it. One that takes too long ends the process it is of.
+#[cfg(windows)]
+pub fn dump_running(pid: u32, path: &Path) -> Result<(), String> {
+    imp::dump_from_outside(pid, 0, 0, path)
+}
+
 /// A write through a null pointer: an access violation in our own code.
 fn fault() {
     unsafe { std::ptr::write_volatile(std::ptr::null_mut::<u32>(), 1) }
@@ -318,7 +325,7 @@ mod imp {
         let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         let path = w.dumps.join(format!("{}-{}-{}.dmp", w.who, d.as_secs(), GetCurrentProcessId()));
         let inside = std::env::var_os("STREAMER_DEBUG_DUMP_INSIDE").is_some();
-        let done = if inside { write_dump(GetCurrentProcess(), GetCurrentProcessId(), tid, p as usize, false, &path) } else { dump_from_outside(tid, p, &path) };
+        let done = if inside { write_dump(GetCurrentProcess(), GetCurrentProcessId(), tid, p as usize, false, &path) } else { dump_from_outside(GetCurrentProcessId(), tid, p as usize, &path) };
         match done {
             Ok(()) => say(w, &format!("dump {}", path.display())),
             Err(e) => {
@@ -337,11 +344,12 @@ mod imp {
         Ok(c)
     }
 
-    /// Has a process of its own write the dump of this one to `path`, and waits for it.
-    fn dump_from_outside(tid: u32, p: *mut ExceptionPointers, path: &Path) -> Result<(), String> {
+    /// Has a process of its own write the dump of `pid` to `path`, and waits for it; `tid` and
+    /// `pointers`: its exception's (0: none).
+    pub fn dump_from_outside(pid: u32, tid: u32, pointers: usize, path: &Path) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let what = format!("{},{tid},{},{}", unsafe { GetCurrentProcessId() }, p as usize, path.display());
+        let what = format!("{pid},{tid},{pointers},{}", path.display());
         // Nothing of ours goes to it: a video process's output is its link to the app.
         let mut child = writer(&what)
             .and_then(|mut c| c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).creation_flags(CREATE_NO_WINDOW).spawn())
@@ -516,6 +524,25 @@ mod imp {
                 assert!(ended, "{how}: did not end (dump {size:?})");
                 assert!(size.is_some_and(|s| s > 10_000), "{how}: dump {size:?}");
             }
+        }
+
+        /// A process that only hangs leaves one too, and lives on.
+        #[test]
+        fn a_running_process_can_be_dumped() {
+            let path = std::env::temp_dir().join(format!("backseat-running-{}.dmp", std::process::id()));
+            let mut p = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "crash::imp::tests::crashes"])
+                .env("STREAMER_DEBUG_CRASH_AFTER", "fault:600")
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let done = crate::crash::dump_running(p.id(), &path);
+            let size = std::fs::metadata(&path).map(|m| m.len());
+            let lives = p.try_wait().unwrap().is_none();
+            let _ = p.kill();
+            let _ = p.wait();
+            let _ = std::fs::remove_file(&path);
+            assert!(done.is_ok() && lives && size.as_ref().is_ok_and(|s| *s > 10_000), "{done:?}, lives {lives}, dump {size:?}");
         }
     }
 }
