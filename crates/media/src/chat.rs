@@ -1995,6 +1995,11 @@ impl Hooks {
 mod tests {
     use super::*;
 
+    /// Nothing outside this machine is asked (nor for a hole: `punch::kind_of`).
+    fn offline() -> IceConfig {
+        IceConfig { stun: None, ..Default::default() }
+    }
+
     /// A member's messages to it, kept.
     struct Kept(Arc<Mutex<Vec<(String, String)>>>);
 
@@ -2010,7 +2015,7 @@ mod tests {
     fn versions_before_0_5_get_no_link() {
         let sent: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
         let s = sent.clone();
-        let c = ChatLinks::new(1, IceConfig::default(), Puncher::new(Arc::new(|_, _, _| {})), move |_| Arc::new(Kept(s.clone())));
+        let c = ChatLinks::new(1, offline(), Puncher::new(Arc::new(|_, _, _| {})), move |_| Arc::new(Kept(s.clone())));
         let take = || std::mem::take(&mut *sent.lock().unwrap());
         c.hello(4);
         assert_eq!(take(), [("m/v".to_string(), crate::link::VERSION.to_string())]);
@@ -2042,7 +2047,7 @@ mod tests {
     #[test]
     fn a_version_that_comes_late_still_counts() {
         gst::init().unwrap();
-        let c = ChatLinks::new(1, IceConfig::default(), Puncher::new(Arc::new(|_, _, _| {})), |_| Arc::new(Kept(Arc::default())));
+        let c = ChatLinks::new(1, offline(), Puncher::new(Arc::new(|_, _, _| {})), |_| Arc::new(Kept(Arc::default())));
         c.on_message(4, "hi", "");
         assert!(c.links.lock().unwrap().contains_key(&4));
         c.on_message(4, "v", "1");
@@ -2071,7 +2076,7 @@ mod tests {
         let make = |me: PeerId| {
             let (t, p) = (tx.clone(), tx.clone());
             let puncher = Puncher::new(Arc::new(move |_, kind: &str, payload: &str| To(p.clone(), me).send(&format!("p/{kind}"), payload)));
-            ChatLinks::new(me, IceConfig { stun: None, ..Default::default() }, puncher, move |_| Arc::new(To(t.clone(), me)))
+            ChatLinks::new(me, offline(), puncher, move |_| Arc::new(To(t.clone(), me)))
         };
         let both = [make(1), make(2)];
         let to: Vec<Weak<ChatLinks>> = both.iter().map(Arc::downgrade).collect();
@@ -2147,7 +2152,7 @@ mod tests {
     fn one_silent_to_our_version_hears_hi() {
         let sent: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
         let s = sent.clone();
-        let c = ChatLinks::new(1, IceConfig::default(), Puncher::new(Arc::new(|_, _, _| {})), move |_| Arc::new(Kept(s.clone())));
+        let c = ChatLinks::new(1, offline(), Puncher::new(Arc::new(|_, _, _| {})), move |_| Arc::new(Kept(s.clone())));
         let take = || std::mem::take(&mut *sent.lock().unwrap());
         let v = ("m/v".to_string(), crate::link::VERSION.to_string());
         let hi = ("m/hi".to_string(), String::new());
@@ -2166,7 +2171,7 @@ mod tests {
     #[test]
     fn a_link_that_opens_late_is_kept() {
         gst::init().unwrap();
-        let c = ChatLinks::new(1, IceConfig::default(), Puncher::new(Arc::new(|_, _, _| {})), |_| Arc::new(Kept(Arc::default())));
+        let c = ChatLinks::new(1, offline(), Puncher::new(Arc::new(|_, _, _| {})), |_| Arc::new(Kept(Arc::default())));
         c.connect(4);
         let (w, handled, was_open) = c.links.lock().unwrap().get(&4).map(|l| (l.webrtc.clone(), l.handled.clone(), l.was_open.clone())).expect("a link");
         // The second in a row: the next try is 15 s away.

@@ -762,7 +762,7 @@ mod tests {
     }
 
     fn links() -> Arc<ChatLinks> {
-        ChatLinks::new(1, IceConfig::default(), Puncher::new(Arc::new(|_, _, _| {})), |_| Arc::new(Quiet))
+        ChatLinks::new(1, IceConfig { stun: None, ..Default::default() }, Puncher::new(Arc::new(|_, _, _| {})), |_| Arc::new(Quiet))
     }
 
     /// 10, 30, 60, 60 minutes while the direct connection keeps breaking; one that held for the
