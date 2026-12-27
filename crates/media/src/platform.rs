@@ -52,53 +52,149 @@ pub fn encoder_candidates(codec: Codec) -> Vec<(String, EncoderKind)> {
     ]
 }
 
-/// Which encoders really encode here (`encoder_works`), by element name, and when they were tried.
-static WORKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (bool, std::time::Instant)>>> = std::sync::LazyLock::new(Default::default);
+/// What is known of the encoders, by element name (`encoder_works`): whether they really encode
+/// here, None for one that has not answered (a busy computer, a stuck driver), and since when.
+static WORKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (Option<bool>, std::time::Instant)>>> = std::sync::LazyLock::new(Default::default);
+
+fn known(name: &str) -> Option<bool> {
+    WORKS.lock().unwrap().get(name).and_then(|w| w.0)
+}
 
 /// Whether this encoder really encodes here: a few frames of a small test picture through
 /// it, once per run (cached), and again as a stream starts (`codec_now`). The element existing
 /// is not enough: on an AMD laptop with a 2021 driver amfh265enc is there but fails to start
-/// ("Failed to set bit depth").
+/// ("Failed to set bit depth"). One without an answer yet does not count, and is not waited for
+/// again here: a viewer is added on the thread that serves them all.
 pub fn encoder_works(name: &str, kind: EncoderKind, codec: Codec) -> bool {
     if let Some(&(ok, _)) = WORKS.lock().unwrap().get(name) {
-        return ok;
+        return ok == Some(true);
     }
-    let ok = try_encoder(name, kind, codec).unwrap_or(false);
-    if !ok && gst::ElementFactory::find(name).is_some() {
-        eprintln!("encoder {name} is installed but does not work here; not offered");
+    let ok = try_within(name, kind, codec);
+    match ok {
+        Some(true) => {}
+        Some(false) if gst::ElementFactory::find(name).is_none() => {}
+        Some(false) => eprintln!("encoder {name} is installed but does not work here; not offered"),
+        None => eprintln!("encoder {name} has not answered in {} s", TRY_WITHIN.as_secs()),
     }
-    WORKS.lock().unwrap().insert(name.to_string(), (ok, std::time::Instant::now()));
-    ok
+    ok == Some(true)
 }
 
 /// One that failed is tried again for the list of codecs after so long: it may have been only
 /// busy, and was gone from the list until the app was started again.
 const TRY_AGAIN: std::time::Duration = std::time::Duration::from_secs(10);
 
-fn to_try_again(tried: Option<(bool, std::time::Instant)>, now: std::time::Instant) -> bool {
-    tried.is_some_and(|(ok, at)| !ok && now.saturating_duration_since(at) >= TRY_AGAIN)
+fn to_try_again(tried: Option<(Option<bool>, std::time::Instant)>, now: std::time::Instant) -> bool {
+    tried.is_some_and(|(ok, at)| ok != Some(true) && now.saturating_duration_since(at) >= TRY_AGAIN)
 }
 
-/// Whether an encoder known not to work does now. Not for `encoder_works`: a viewer is added on
-/// the thread that serves them all, which must not wait for a try each time.
+/// Whether an encoder known not to work does now. Not for `encoder_works` (see there).
 fn works_again(name: &str, kind: EncoderKind, codec: Codec) -> bool {
     let tried = WORKS.lock().unwrap().get(name).copied();
     if !to_try_again(tried, std::time::Instant::now()) {
         return false;
     }
-    let ok = try_encoder(name, kind, codec).unwrap_or(false);
+    let ok = try_within(name, kind, codec) == Some(true);
     if ok {
         eprintln!("encoder {name} works again");
     }
-    WORKS.lock().unwrap().insert(name.to_string(), (ok, std::time::Instant::now()));
     ok
 }
 
-/// Tries the encoder now. None: no answer in 5 s (a busy computer, a stuck driver).
+/// Keeps what a try said, also one that nobody waits for any more. No answer takes nothing back.
+fn keep_answer(name: &str, answer: Option<bool>) {
+    let mut works = WORKS.lock().unwrap();
+    let before = works.get(name).map(|w| w.0);
+    if before == Some(None) && answer == Some(true) {
+        eprintln!("encoder {name} works: it only took long to answer");
+    }
+    works.insert(name.to_string(), (answer.or(before.flatten()), std::time::Instant::now()));
+}
+
+/// The longest a try is waited for. On a loaded machine starting an encoder alone took longer,
+/// and the driver was seen to stand still for good (2026-12-27): the try goes on without us.
+const TRY_WITHIN: std::time::Duration = std::time::Duration::from_secs(6);
+/// One without an answer for so long is stuck: not waited for again.
+const STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Encoders being tried, and since when: one try at a time each, whoever asks waits for that.
+static TRYING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>> = std::sync::LazyLock::new(Default::default);
+static TRIED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Tests only: STREAMER_DEBUG_CODECS_NO_LIMIT: tries are waited for without an end.
+fn no_limit() -> bool {
+    std::env::var_os("STREAMER_DEBUG_CODECS_NO_LIMIT").is_some()
+}
+
+/// Whether the encoder works now. None: no answer in `TRY_WITHIN`.
+fn try_within(name: &str, kind: EncoderKind, codec: Codec) -> Option<bool> {
+    let n = name.to_string();
+    shared_try(name, TRY_WITHIN, move || try_encoder(&n, kind, codec))
+}
+
+/// `work` on a thread of its own, which a stuck driver keeps, or the one going on for `name`.
+fn shared_try(name: &str, limit: std::time::Duration, work: impl FnOnce() -> Option<bool> + Send + 'static) -> Option<bool> {
+    // STREAMER_DEBUG_NO_ANSWER_IS_NO: one too slow to answer does not work (the spoiled variant).
+    let late_is_no = std::env::var_os("STREAMER_DEBUG_NO_ANSWER_IS_NO").is_some();
+    let mut trying = TRYING.lock().unwrap();
+    match trying.get(name) {
+        Some(since) if since.elapsed() >= STUCK_AFTER && !no_limit() => return None,
+        Some(_) => {}
+        None => {
+            trying.insert(name.to_string(), std::time::Instant::now());
+            let n = name.to_string();
+            std::thread::spawn(move || {
+                let at = std::time::Instant::now();
+                let answer = work();
+                if !late_is_no || at.elapsed() < limit {
+                    keep_answer(&n, answer);
+                }
+                TRYING.lock().unwrap().remove(&n);
+                TRIED.notify_all();
+            });
+        }
+    }
+    let until = std::time::Instant::now() + limit;
+    while trying.contains_key(name) {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() && !no_limit() {
+            drop(trying);
+            WORKS.lock().unwrap().entry(name.to_string()).or_insert((late_is_no.then_some(false), std::time::Instant::now()));
+            return None;
+        }
+        trying = TRIED.wait_timeout(trying, left.max(std::time::Duration::from_millis(50))).unwrap().0;
+    }
+    drop(trying);
+    known(name)
+}
+
+/// What `work` answers, on a thread of its own; None: nothing in that time.
+fn answer_within<T: Send + 'static>(limit: std::time::Duration, work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    if no_limit() {
+        return rx.recv().ok();
+    }
+    rx.recv_timeout(limit).ok()
+}
+
+/// Tries the encoder now. None: no picture out of it in 20 s (a busy computer).
+/// STREAMER_DEBUG_ENCODER_STUCK=PART (tests): one with that in its name never answers;
+/// STREAMER_DEBUG_ENCODER_SLOW=PART;SECS: its answer takes that much longer.
 fn try_encoder(name: &str, kind: EncoderKind, codec: Codec) -> Option<bool> {
     use gst::prelude::*;
     if gst::ElementFactory::find(name).is_none() || debug_gone(name) {
         return Some(false);
+    }
+    if std::env::var("STREAMER_DEBUG_ENCODER_STUCK").is_ok_and(|part| name.contains(&part)) {
+        eprintln!("encoder {name}: test, its try never ends");
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
+    }
+    if let Some(secs) = std::env::var("STREAMER_DEBUG_ENCODER_SLOW").ok().and_then(|v| v.split_once(';').filter(|(part, _)| name.contains(part)).and_then(|(_, s)| s.parse().ok())) {
+        std::thread::sleep(std::time::Duration::from_secs(secs));
     }
     let desc = format!(
         "videotestsrc num-buffers=5 ! video/x-raw,width=640,height=360,framerate=30/1 ! d3d11upload ! d3d11convert ! \
@@ -109,7 +205,7 @@ fn try_encoder(name: &str, kind: EncoderKind, codec: Codec) -> Option<bool> {
     let ok = if p.set_state(gst::State::Playing).is_err() {
         Some(false)
     } else {
-        let end = p.bus().and_then(|bus| bus.timed_pop_filtered(gst::ClockTime::from_seconds(5), &[gst::MessageType::Eos, gst::MessageType::Error]));
+        let end = p.bus().and_then(|bus| bus.timed_pop_filtered(gst::ClockTime::from_seconds(20), &[gst::MessageType::Eos, gst::MessageType::Error]));
         end.map(|m| m.type_() == gst::MessageType::Eos)
     };
     let _ = p.set_state(gst::State::Null);
@@ -132,29 +228,65 @@ fn debug_gone(name: &str) -> bool {
     GONE.as_ref().is_some_and(|(names, when, start)| when.contains(&start.elapsed()) && names.iter().any(|n| name.contains(n.as_str())))
 }
 
+/// How long a stream's start tries one codec, all its encoders together: the list of codecs was
+/// waited for just before (`encodable_codecs_within`), and somebody has pressed the button.
+const START_WITHIN: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// How much longer it waits if no encoder at all answered: all of a busy computer's took over
+/// 4 s at once (2026-12-27), and then every one worked.
+const START_LATE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The codec to start a stream in: `want` if an encoder for it works now, else another that
 /// does; None: none works. Tried anew: what worked as the app started may be gone (the graphics
 /// card or its driver changed). Blocks (each try
 /// takes a moment); one with no answer counts as it did before.
 pub fn codec_now(want: Codec) -> Option<Codec> {
-    codec_order(want).into_iter().find(|c| {
-        encoder_candidates(*c).into_iter().any(|(name, kind)| {
-            let was = encoder_works(&name, kind, *c);
-            let (tx, rx) = std::sync::mpsc::channel();
-            let (n, c) = (name.clone(), *c);
-            std::thread::spawn(move || {
-                let _ = tx.send(try_encoder(&n, kind, c));
-            });
-            let now = rx.recv_timeout(std::time::Duration::from_secs(6)).ok().flatten().unwrap_or(was);
+    let order = codec_order(want);
+    let one = order.iter().any(|c| {
+        one_works_now(encoder_candidates(*c), START_WITHIN, |(name, kind), left| {
+            let (n, kind, c) = (name.clone(), *kind, *c);
+            shared_try(name, left, move || try_encoder(&n, kind, c))
+        })
+    });
+    if !one {
+        let all: Vec<String> = order.iter().flat_map(|c| encoder_candidates(*c)).map(|(name, _)| name).collect();
+        wait_for_one(&all, START_LATE);
+    }
+    // Not the one found just now: one before it may have answered since.
+    order.into_iter().find(|c| encoder_candidates(*c).iter().any(|(name, _)| known(name) == Some(true)))
+}
+
+/// Waits until one of these encoders is known to work, none is being tried any more, or `limit`.
+fn wait_for_one(names: &[String], limit: std::time::Duration) {
+    let until = std::time::Instant::now() + limit;
+    let mut trying = TRYING.lock().unwrap();
+    loop {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        let going_on = names.iter().any(|n| trying.get(n).is_some_and(|since| since.elapsed() < STUCK_AFTER));
+        if left.is_zero() || !going_on || names.iter().any(|n| known(n) == Some(true)) {
+            return;
+        }
+        trying = TRIED.wait_timeout(trying, left).unwrap().0;
+    }
+}
+
+/// Whether one of these encoders works now, all tried within `limit`: `try_one` gets what is
+/// left of it.
+fn one_works_now(encoders: Vec<(String, EncoderKind)>, limit: std::time::Duration, try_one: impl Fn(&(String, EncoderKind), std::time::Duration) -> Option<bool>) -> bool {
+    let until = std::time::Instant::now() + limit;
+    encoders.into_iter().any(|e| {
+        let was = known(&e.0);
+        let now = try_one(&e, until.saturating_duration_since(std::time::Instant::now())).or(was);
+        if let (Some(was), Some(now)) = (was, now) {
             if now != was {
-                eprintln!("encoder {name} {} now", if now { "works" } else { "does not work" });
+                eprintln!("encoder {} {} now", e.0, if now { "works" } else { "does not work" });
                 // Another card or driver: what was known of the others may be wrong too.
                 let mut works = WORKS.lock().unwrap();
                 works.clear();
-                works.insert(name, (now, std::time::Instant::now()));
+                works.insert(e.0, (Some(now), std::time::Instant::now()));
             }
-            now
-        })
+        }
+        now == Some(true)
     })
 }
 
@@ -169,13 +301,48 @@ pub fn working_encoder(codec: Codec) -> Option<(String, EncoderKind)> {
     encoder_candidates(codec).into_iter().find(|(name, kind)| encoder_works(name, *kind, codec))
 }
 
-/// Codecs this machine can stream: those with a hardware encoder that works. Blocks while one
-/// that failed is tried again.
+/// `working_encoder` for a stream that starts: one that has not answered yet is waited for, up to
+/// 10 s more. (A stream that comes back after a break does not go through `codec_now`.)
+pub fn encoder_to_start(codec: Codec) -> Option<(String, EncoderKind)> {
+    working_encoder(codec).or_else(|| {
+        let silent: Vec<_> = encoder_candidates(codec).into_iter().filter(|(name, _)| known(name).is_none()).collect();
+        let works = one_works_now(silent, START_LATE, |(name, kind), left| {
+            let (n, kind) = (name.clone(), *kind);
+            shared_try(name, left, move || try_encoder(&n, kind, codec))
+        });
+        works.then(|| working_encoder(codec)).flatten()
+    })
+}
+
+/// Codecs this machine can stream: those with a hardware encoder that works, or that has not
+/// answered (a stream's start tries it again). Blocks while one that failed is tried again.
 pub fn encodable_codecs() -> Vec<Codec> {
     [Codec::Av1, Codec::H265, Codec::H264]
         .into_iter()
-        .filter(|c| working_encoder(*c).is_some() || encoder_candidates(*c).into_iter().any(|(name, kind)| works_again(&name, kind, *c)))
+        .filter(|c| working_encoder(*c).is_some() || encoder_candidates(*c).into_iter().any(|(name, kind)| works_again(&name, kind, *c) || known(&name).is_none()))
         .collect()
+}
+
+/// `encodable_codecs`, but no longer than `limit`: then all but those known not to work, best
+/// first, and the others go on being tried (a stream's start tries its own once more). A
+/// stream's start waits for this.
+pub fn encodable_codecs_within(limit: std::time::Duration) -> Vec<Codec> {
+    answer_within(limit, encodable_codecs).unwrap_or_else(|| {
+        let maybe = maybe_encodable(known);
+        eprintln!("encoders: not all answered in {} s; going on with {maybe:?}", limit.as_secs());
+        maybe
+    })
+}
+
+/// The codecs with an encoder that works or has not answered yet; all of them if there is none.
+fn maybe_encodable(known: impl Fn(&str) -> Option<bool>) -> Vec<Codec> {
+    let all = [Codec::Av1, Codec::H265, Codec::H264];
+    let maybe: Vec<Codec> = all.into_iter().filter(|c| encoder_candidates(*c).iter().any(|(name, _)| known(name) != Some(false))).collect();
+    if maybe.is_empty() {
+        all.to_vec()
+    } else {
+        maybe
+    }
 }
 
 /// Low-latency CBR settings without B-frames, per encoder family.
@@ -1132,10 +1299,94 @@ mod encoder_tests {
     fn only_a_failed_encoder_is_tried_again_and_not_at_once() {
         let at = std::time::Instant::now();
         let later = at + TRY_AGAIN;
-        assert!(to_try_again(Some((false, at)), later));
-        assert!(!to_try_again(Some((false, at)), at + TRY_AGAIN / 2));
-        assert!(!to_try_again(Some((true, at)), later));
+        assert!(to_try_again(Some((Some(false), at)), later));
+        assert!(!to_try_again(Some((Some(false), at)), at + TRY_AGAIN / 2));
+        assert!(!to_try_again(Some((Some(true), at)), later));
+        assert!(to_try_again(Some((None, at)), later));
         assert!(!to_try_again(None, later));
+    }
+
+    #[test]
+    fn a_codec_not_tried_yet_stays_on_offer() {
+        // AV1 works, no encoder does H.265, H.264's second one has not answered.
+        let known = |name: &str| match name {
+            "nvd3d11av1enc" => Some(true),
+            "amfh264enc" | "qsvh264enc" | "amfav1enc" | "qsvav1enc" => None,
+            _ => Some(false),
+        };
+        assert_eq!(maybe_encodable(known), [Codec::Av1, Codec::H264]);
+        assert_eq!(maybe_encodable(|_| Some(false)).len(), 3);
+    }
+
+    #[test]
+    fn a_try_without_an_answer_takes_nothing_back() {
+        let name = "test-kept-enc";
+        keep_answer(name, None);
+        assert_eq!(known(name), None);
+        keep_answer(name, Some(true));
+        keep_answer(name, None);
+        assert_eq!(known(name), Some(true));
+        keep_answer(name, Some(false));
+        assert_eq!(known(name), Some(false));
+    }
+
+    #[test]
+    fn a_slow_encoder_is_not_one_that_does_not_work() {
+        let name = "test-slow-enc";
+        let short = std::time::Duration::from_millis(50);
+        let long = std::time::Duration::from_secs(60);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        assert_eq!(shared_try(name, short, move || wait.recv().ok().map(|_| true)), None, "not answered yet");
+        assert_eq!(WORKS.lock().unwrap().get(name).map(|w| w.0), Some(None), "and nothing else is said of it");
+        // Whoever asks next waits for the same try.
+        let next = std::thread::spawn(move || shared_try("test-slow-enc", long, || unreachable!("a second try")));
+        std::thread::sleep(short);
+        go.send(()).unwrap();
+        assert_eq!(next.join().unwrap(), Some(true));
+        assert_eq!(known(name), Some(true));
+    }
+
+    #[test]
+    fn stuck_encoders_of_a_codec_cost_a_stream_s_start_one_wait() {
+        let limit = std::time::Duration::from_millis(50);
+        let waited = std::cell::Cell::new(std::time::Duration::ZERO);
+        let encoders = ["test-stuck-1-enc", "test-stuck-2-enc"].map(|n| (n.to_string(), EncoderKind::Nvenc)).to_vec();
+        assert!(!one_works_now(encoders, limit, |_, left| {
+            waited.set(waited.get() + left);
+            std::thread::sleep(left);
+            None
+        }));
+        assert!(waited.get() <= limit, "{:?}", waited.get());
+    }
+
+    #[test]
+    fn a_late_encoder_is_waited_for_if_no_other_works() {
+        let names = ["test-late-1-enc", "test-late-2-enc"].map(String::from);
+        let long = std::time::Duration::from_secs(60);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (_stuck, never) = std::sync::mpsc::channel::<()>();
+        assert_eq!(shared_try(&names[0], std::time::Duration::ZERO, move || never.recv().ok().map(|_| true)), None);
+        assert_eq!(shared_try(&names[1], std::time::Duration::ZERO, move || wait.recv().ok().map(|_| true)), None);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            go.send(()).unwrap();
+        });
+        let at = std::time::Instant::now();
+        wait_for_one(&names, long);
+        assert_eq!(known(&names[1]), Some(true));
+        assert!(at.elapsed() < long, "not longer than that one takes");
+        // Nothing is being tried: no wait at all.
+        wait_for_one(&["test-never-tried-enc".to_string()], long);
+        assert!(at.elapsed() < long);
+    }
+
+    #[test]
+    fn work_that_never_ends_is_not_waited_for() {
+        let (_keep, stuck) = std::sync::mpsc::channel::<()>();
+        let at = std::time::Instant::now();
+        assert_eq!(answer_within(std::time::Duration::from_millis(100), move || stuck.recv().is_ok()), None);
+        assert!(at.elapsed() < std::time::Duration::from_secs(60));
+        assert_eq!(answer_within(std::time::Duration::from_secs(60), || 7), Some(7));
     }
 }
 

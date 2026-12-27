@@ -41,6 +41,10 @@ pub struct Host {
     ceiling: Mutex<Quality>,
     /// The source was replaced while live: layer sizes come from the new one's description.
     source_changed: AtomicBool,
+    /// The old capture (the picture's, the sound's) is out and the new one did not work out: the
+    /// next change makes it anew, even to what `cfg` says is there.
+    video_out: AtomicBool,
+    audio_out: AtomicBool,
     /// Held through a change of the stream's make-up: a change of source or quality
     /// (`reconfigure`, which may wait seconds for a capture), a viewer added, moved or
     /// removed, the capture started or stopped for the preview. Such changes wait for each
@@ -1106,7 +1110,7 @@ fn audio_source(cfg: &HostConfig) -> Result<gst::Element, String> {
 
 impl Host {
     pub fn new(cfg: HostConfig) -> Result<Self, String> {
-        let (encoder, kind) = platform::working_encoder(cfg.codec).ok_or("no working hardware encoder for this codec")?;
+        let (encoder, kind) = platform::encoder_to_start(cfg.codec).ok_or("no working hardware encoder for this codec")?;
         let desc = format!("{} ! tee name=srctee allow-not-linked=true", video_source(&cfg));
         let pipeline = gst::parse::launch(&desc)
             .map_err(|e| format!("video pipeline: {e}"))?
@@ -1177,6 +1181,8 @@ impl Host {
             cfg: Mutex::new(cfg),
             ceiling: Mutex::new(ceiling),
             source_changed: AtomicBool::new(false),
+            video_out: AtomicBool::new(false),
+            audio_out: AtomicBool::new(false),
             changes: Mutex::default(),
             stopped: AtomicBool::new(false),
             wedged: AtomicBool::new(false),
@@ -1239,11 +1245,12 @@ impl Host {
         if self.wedged.load(Ordering::SeqCst) {
             return Err("this stream got stuck (a start or stop did not end in time); end it and go live again".into());
         }
-        if new.source != old.source || new.mode.fps != old.mode.fps {
+        if new.source != old.source || new.mode.fps != old.mode.fps || self.video_out.load(Ordering::SeqCst) {
+            let again = self.video_out.load(Ordering::SeqCst);
             self.swap_video_source(&new)?;
-            self.source_changed.store(new.source != old.source, Ordering::SeqCst);
+            self.source_changed.store(new.source != old.source || again, Ordering::SeqCst);
         }
-        if new.audio && (new.audio_pid != old.audio_pid || new.audio_exclude != old.audio_exclude) {
+        if new.audio && (new.audio_pid != old.audio_pid || new.audio_exclude != old.audio_exclude || self.audio_out.load(Ordering::SeqCst)) {
             self.swap_audio_source(&new)?;
         }
         let ceiling = Quality::new(new.mode, new.kbit);
@@ -1304,6 +1311,7 @@ impl Host {
         for e in &old {
             let _ = self.pipeline.remove(e);
         }
+        self.video_out.store(true, Ordering::SeqCst);
         // From here on the old source is on air no more, whatever becomes of the rest and the
         // sound: no picture of it (`still`), and a change back must not find it in place already.
         {
@@ -1326,6 +1334,7 @@ impl Host {
         self.pipeline.add(&bin).map_err(|e| e.to_string())?;
         bin.static_pad("src").ok_or("new source has no output")?.link(&sink).map_err(|e| format!("new source: {e}"))?;
         bin.sync_state_with_parent().map_err(|e| format!("new source: {e}"))?;
+        self.video_out.store(false, Ordering::SeqCst);
         eprintln!("host: new source {:?} in place", cfg.source);
         Ok(())
     }
@@ -1334,13 +1343,11 @@ impl Host {
     /// its own thread, as the picture's: a sound capture's stop can hang too.
     /// Tests only: STREAMER_DEBUG_SOUND_CHANGE_FAILS: it does not work out.
     fn swap_audio_source(&self, cfg: &HostConfig) -> Result<(), String> {
-        if std::env::var_os("STREAMER_DEBUG_SOUND_CHANGE_FAILS").is_some() {
-            return Err("sound: made to fail".into());
-        }
         let src = self.pipeline.by_name("audiosrc").ok_or("no sound capture")?;
         let next = src.static_pad("src").and_then(|p| p.peer()).ok_or("sound capture not linked")?;
         let new = audio_source(cfg)?;
         // Out of the pipeline (which unlinks it) at once, stopped on its own thread.
+        self.audio_out.store(true, Ordering::SeqCst);
         let _ = self.pipeline.remove(&src);
         std::thread::spawn(move || {
             let t = std::time::Instant::now();
@@ -1350,6 +1357,10 @@ impl Host {
         self.pipeline.add(&new).map_err(|e| e.to_string())?;
         new.static_pad("src").ok_or("no sound output")?.link(&next).map_err(|e| format!("sound: {e}"))?;
         new.sync_state_with_parent().map_err(|e| format!("sound: {e}"))?;
+        if std::env::var_os("STREAMER_DEBUG_SOUND_CHANGE_FAILS").is_some() {
+            return Err("sound: made to fail".into());
+        }
+        self.audio_out.store(false, Ordering::SeqCst);
         Ok(())
     }
 
