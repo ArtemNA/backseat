@@ -13,7 +13,7 @@ use gpui_kit::*;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A body field read with `Request::opt_*`; a wrong type answers 400.
 macro_rules! field {
@@ -55,6 +55,9 @@ struct Mirror {
 static MIRROR: Mutex<Option<Mirror>> = Mutex::new(None);
 /// Why the server could not start (a port in use), for the settings.
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
+/// When it was last asked to start (`retry`).
+static LAST_TRY: Mutex<Option<Instant>> = Mutex::new(None);
+const RETRY_EVERY: Duration = Duration::from_secs(2);
 static CORE: Mutex<Option<Arc<Core>>> = Mutex::new(None);
 
 fn mirror() -> Mirror {
@@ -118,10 +121,21 @@ pub fn apply() {
     });
     let handler: Arc<api::Handler> = Arc::new(move |r: &Request| handle(&core, r));
     let r = api::run(cfg, handler);
-    if let Err(e) = &r {
+    *LAST_TRY.lock().unwrap() = Some(Instant::now());
+    let mut last = LAST_ERROR.lock().unwrap();
+    if let Some(e) = r.as_ref().err().filter(|e| last.as_ref() != Some(e)) {
         eprintln!("api: {e}");
     }
-    *LAST_ERROR.lock().unwrap() = r.err();
+    *last = r.err();
+}
+
+/// Not started: tried again now and then. Started right after a crash (or a kill) the program
+/// found its port still held for the old copy, and the API stayed off until the next start.
+fn retry() {
+    let due = LAST_ERROR.lock().unwrap().is_some() && LAST_TRY.lock().unwrap().is_none_or(|t| t.elapsed() >= RETRY_EVERY);
+    if due {
+        apply();
+    }
 }
 
 pub fn last_error() -> Option<String> {
@@ -149,6 +163,7 @@ pub fn start(core: &Arc<Core>, window: &mut Window, cx: &mut Context<Shell>) {
 }
 
 fn pump(s: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
+    retry();
     // Nothing to do while the API is off (the usual case).
     if api::address().is_none() && QUEUE.lock().unwrap().is_empty() {
         return;

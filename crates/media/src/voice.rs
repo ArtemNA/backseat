@@ -228,25 +228,55 @@ impl PeerLatency {
     }
 }
 
-/// What a member's menu shows, per member: (their part, half the round trip, what waits
+/// What a member's menu shows, per member: (their part, the round trip, what waits
 /// before our mixer).
 #[derive(Clone, Copy, Debug, Default)]
 struct LatNow {
     /// Their part and when it came (older than `LAT_STALE`: not shown).
     theirs: Option<(f64, Instant)>,
-    network: Option<f64>,
+    /// The round trip, and when its report came (older than `REPORT_STALE`: not shown).
+    network: Option<(RoundTrip, Instant)>,
     wait: f64,
+}
+
+/// A round trip and which report told it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RoundTrip {
+    ms: f64,
+    /// The report's (last sender report, delay since it): no two reports have the same.
+    report: (u32, u32),
+}
+
+impl LatNow {
+    /// What the connection says now (Some(None): it knows none yet), or that it did not answer
+    /// in time (`told` None: what it said last stays). It repeats its last report for as long as
+    /// it lives, so the time is that of the report's first showing.
+    fn round_trip(&mut self, told: Option<Option<RoundTrip>>, now: Instant) {
+        match (told, &self.network) {
+            (None, _) => {}
+            (Some(Some(new)), Some((old, _))) if new.report == old.report => {}
+            (Some(new), _) => self.network = new.map(|r| (r, now)),
+        }
+    }
+
+    /// Half the round trip.
+    fn network_at(&self, now: Instant) -> Option<f64> {
+        self.network.filter(|(_, at)| now.duration_since(*at) < REPORT_STALE).map(|(r, _)| r.ms / 2.0)
+    }
 }
 
 /// How often our part of the delay is told and the parts renewed.
 const LAT_EVERY: Duration = Duration::from_secs(2);
 /// Their part older than this is not shown (they stopped telling: no sound goes out, say).
 const LAT_STALE: Duration = Duration::from_secs(7);
+/// Reports come every 3 to 9 s, on an overloaded computer up to 20 s apart: none for so long
+/// means that nothing comes from them.
+const REPORT_STALE: Duration = Duration::from_secs(30);
 
-/// The round trip (ms) of `webrtc`'s sound, from its RTCP reports; None before one came, or
-/// when the stats do not come within 300 ms (a connection being torn down: the reports for
+/// The round trip (ms) of `webrtc`'s sound, from its RTCP reports (Some(None): none came yet).
+/// None: the stats did not come within 300 ms (a connection being torn down: the reports for
 /// the other peers go on).
-fn round_trip_ms(webrtc: &gst::Element) -> Option<f64> {
+fn round_trip_ms(webrtc: &gst::Element) -> Option<Option<RoundTrip>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let promise = gst::Promise::with_change_func(move |reply| {
         if let Ok(Some(r)) = reply {
@@ -255,14 +285,24 @@ fn round_trip_ms(webrtc: &gst::Element) -> Option<f64> {
     });
     webrtc.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
     let reply = rx.recv_timeout(Duration::from_millis(300)).ok()?;
-    reply
+    Some(round_trip_in(&reply))
+}
+
+/// The longest round trip (ms) in webrtcbin's stats. GStreamer says 0 both before a report told
+/// it anything and for a round trip shorter than the clock's step (a home network, the same PC).
+/// The two differ in the report itself: its "last sender report" is 0 only in the first case.
+fn round_trip_in(stats: &gst::StructureRef) -> Option<RoundTrip> {
+    stats
         .iter()
         .filter_map(|(_, v)| v.get::<gst::Structure>().ok())
-        .filter(|s| s.has_field("round-trip-time"))
-        .filter_map(|s| s.get::<f64>("round-trip-time").ok())
-        .filter(|r| *r > 0.0)
-        .map(|r| r * 1000.0)
-        .reduce(f64::max)
+        .filter_map(|s| {
+            let rtt = s.get::<f64>("round-trip-time").ok()?;
+            let source = s.get::<gst::Structure>("gst-rtpsource-stats").ok();
+            let field = |name: &str| source.as_ref().and_then(|r| r.get::<u32>(name).ok()).unwrap_or(0);
+            let report = (field("rb-lsr"), field("rb-dlsr"));
+            (rtt > 0.0 || report.0 != 0).then_some(RoundTrip { ms: rtt * 1000.0, report })
+        })
+        .max_by(|a, b| a.ms.total_cmp(&b.ms))
 }
 
 /// The "hi" payload of a fresh join into voice: whoever has a connection with the sender
@@ -1001,7 +1041,8 @@ impl Voice {
             if sent > 0.0 && std::env::var_os("STREAMER_DEBUG_NO_LAT").is_none() {
                 link.send("lat", &format!("{sent:.0}"));
             }
-            let rtt = webrtc.as_ref().and_then(round_trip_ms);
+            // No connection at all: nothing known.
+            let rtt = webrtc.as_ref().map_or(Some(None), round_trip_ms);
             let wait = waits.get(&id).copied().unwrap_or(0.0);
             // Not for a peer that left meanwhile.
             if !self.peers.lock().unwrap().contains_key(&id) {
@@ -1009,7 +1050,7 @@ impl Voice {
             }
             let mut l = self.lat.lock().unwrap();
             let e = l.entry(id).or_default();
-            e.network = rtt.map(|r| r / 2.0);
+            e.round_trip(rtt, Instant::now());
             e.wait = wait;
         }
         if let Ok(p) = crate::playback::get() {
@@ -1027,7 +1068,7 @@ impl Voice {
         let l = self.lat.lock().unwrap().get(&id).copied().unwrap_or_default();
         Some(PeerLatency {
             theirs: l.theirs.filter(|(_, at)| at.elapsed() < LAT_STALE).map(|(ms, _)| ms),
-            network: l.network,
+            network: l.network_at(Instant::now()),
             buffer: l.wait,
             // The mixer's room and what follows it to the speakers (`report_latency`).
             output: self.out_ms.load(Ordering::Relaxed) as f64,
@@ -1604,7 +1645,7 @@ fn receive(pipeline: &gst::Pipeline, mixer: &gst::Element, pad: &gst::Pad, id: P
 
 #[cfg(test)]
 mod tests {
-    use gst::prelude::*;
+    use super::*;
 
     /// A noise choice webrtcdsp does not know (another version's, in the shared settings)
     /// turns its noise suppression off instead of panicking in the setter.
@@ -1686,5 +1727,48 @@ mod tests {
         assert!(v.peer_ids().is_empty(), "{:?}", v.peer_ids());
         v.add_peer(10, Arc::new(Quiet), Default::default()).unwrap();
         assert!(v.peer_ids().is_empty());
+    }
+
+    /// webrtcbin's stats with one source's round trip (s) and the report that told it.
+    fn stats(rtt: f64, (lsr, dlsr): (u32, u32)) -> gst::Structure {
+        gst::init().unwrap();
+        let source = gst::Structure::builder("application/x-rtp-source-stats").field("rb-lsr", lsr).field("rb-dlsr", dlsr).build();
+        let inbound = gst::Structure::builder("remote-inbound-rtp").field("round-trip-time", rtt).field("gst-rtpsource-stats", source).build();
+        gst::Structure::builder("application/x-webrtc-stats").field("timestamp", 1.0f64).field("rtp-remote-inbound-stream-stats_1", inbound).build()
+    }
+
+    /// A round trip too short to measure is 0, not unknown: on a home network the menu lost a
+    /// delay it had for some seconds (member-gate, 1 of 28).
+    #[test]
+    fn a_round_trip_of_zero_is_known() {
+        let ms = |rtt, report| round_trip_in(&stats(rtt, report)).map(|r| r.ms);
+        assert_eq!(ms(0.0, (0x1234_5678, 9)), Some(0.0));
+        assert_eq!(ms(0.0, (0, 0)), None, "no report answered ours yet");
+        assert_eq!(ms(0.01, (0x1234_5678, 9)), Some(10.0));
+    }
+
+    /// Stats that come late take nothing away, but the last report's number does not stay when no
+    /// report follows it: the connection goes on repeating it after the other side is gone.
+    #[test]
+    fn an_old_delay_is_not_shown_for_good() {
+        let (mut l, t) = (LatNow::default(), Instant::now());
+        let said = |ms, dlsr| Some(round_trip_in(&stats(ms / 1000.0, (7, dlsr))));
+        l.round_trip(None, t);
+        assert_eq!(l.network_at(t), None);
+        l.round_trip(said(10.0, 1), t);
+        l.round_trip(None, t + LAT_EVERY);
+        assert_eq!(l.network_at(t + LAT_EVERY), Some(5.0));
+        // The next report, of the same length.
+        let t = t + LAT_EVERY * 4;
+        l.round_trip(said(10.0, 2), t);
+        for again in 1..=REPORT_STALE.as_secs() / LAT_EVERY.as_secs() {
+            let now = t + LAT_EVERY * again as u32;
+            l.round_trip(said(10.0, 2), now);
+            assert_eq!(l.network_at(now), (now - t < REPORT_STALE).then_some(5.0), "{:?} after it", now - t);
+        }
+        l.round_trip(said(10.0, 3), t);
+        assert_eq!(l.network_at(t), Some(5.0));
+        l.round_trip(Some(None), t);
+        assert_eq!(l.network_at(t), None, "a new connection knows nothing yet");
     }
 }
