@@ -161,7 +161,7 @@ fn parse_info(s: &str) -> Option<Kind> {
     let usable = |ip: Ipv4Addr| {
         let o = ip.octets();
         let local = ip.is_private() || ip.is_link_local() || ip.is_loopback() || (o[0] == 100 && (64..128).contains(&o[1]));
-        !(ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() || (local && local_test().is_none()))
+        !(ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() || (local && local_test().is_none() && !cfg!(test)))
     };
     match k {
         "easy" => a.parse::<SocketAddr>().ok().filter(|a| a.port() >= 1024 && matches!(a.ip(), std::net::IpAddr::V4(ip) if usable(ip))).map(Kind::Easy),
@@ -172,6 +172,26 @@ fn parse_info(s: &str) -> Option<Kind> {
 
 const PROBE: &[u8] = b"BSP1-probe";
 const OK: &[u8] = b"BSP1-ok";
+
+/// Tests only: the played NATs of all tests on a machine share its one address, and two pairs that
+/// punch at once now and then took each other's probes for the other side's (2026-12-25).
+/// STREAMER_DEBUG_PUNCH_LOCAL=<name>: the probes carry the name, and others are not taken.
+/// "1": plain probes, as with a build that does not know this.
+fn named(word: &[u8]) -> Vec<u8> {
+    static NAME: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let name = NAME.get_or_init(|| std::env::var("STREAMER_DEBUG_PUNCH_LOCAL").ok().filter(|v| v != "1").map(|v| format!(" {}", v.chars().take(40).collect::<String>()).into_bytes()).unwrap_or_default());
+    [word, name].concat()
+}
+
+/// A packet of the other side's punch.
+fn is_probe(b: &[u8]) -> bool {
+    b == named(PROBE)
+}
+
+/// The other side's answer to ours.
+fn is_ok(b: &[u8]) -> bool {
+    b == named(OK)
+}
 
 /// A frame of a control link over the hole (`crate::udplink`): the other side has its hole
 /// and went on (its answers may all have been lost).
@@ -186,8 +206,12 @@ fn link_frame(b: &[u8]) -> bool {
 /// took only probes and missed every answer).
 struct Filter {
     strict: bool,
-    sent: std::collections::HashSet<SocketAddr>,
+    /// Where we sent, and when last: a router keeps the way open for a while (`WAY_KEPT`).
+    sent: HashMap<SocketAddr, Instant>,
 }
+
+/// How long a played NAT lets answers in after a packet out. Real ones: 30 to 120 s.
+const WAY_KEPT: Duration = Duration::from_secs(60);
 
 impl Filter {
     fn new() -> Self {
@@ -195,11 +219,11 @@ impl Filter {
     }
     fn sent(&mut self, to: SocketAddr) {
         if self.strict {
-            self.sent.insert(to);
+            self.sent.insert(to, Instant::now());
         }
     }
     fn lets_in(&self, from: SocketAddr) -> bool {
-        (!self.strict || self.sent.contains(&from)) && !deaf()
+        (!self.strict || self.sent.get(&from).is_some_and(|t| t.elapsed() < WAY_KEPT)) && !deaf()
     }
 }
 
@@ -219,25 +243,27 @@ fn deaf() -> bool {
 /// After a hole: tells the other side for a moment, so one lost packet does not leave it
 /// without (the other side stops probing once it has its hole).
 fn confirm(sock: &UdpSocket, peer: SocketAddr) {
+    let ok = named(OK);
     for _ in 0..10 {
-        let _ = sock.send_to(OK, peer);
+        let _ = sock.send_to(&ok, peer);
         std::thread::sleep(Duration::from_millis(50));
     }
 }
 
 /// Easy side, the other easy: both send to each other's address until one gets through.
 fn punch_easy_easy(sock: &UdpSocket, peer: SocketAddr, until: Instant) -> Option<Pinned> {
+    let probe = named(PROBE);
     let mut buf = [0u8; 64];
     let mut next = Instant::now();
     let mut filter = Filter::new();
     while Instant::now() < until {
         if Instant::now() >= next {
-            let _ = sock.send_to(PROBE, peer);
+            let _ = sock.send_to(&probe, peer);
             filter.sent(peer);
             next += Duration::from_millis(50);
         }
         match sock.recv_from(&mut buf) {
-            Ok((n, from)) if from == peer && filter.lets_in(from) && (&buf[..n] == PROBE || &buf[..n] == OK || link_frame(&buf[..n])) => {
+            Ok((n, from)) if from == peer && filter.lets_in(from) && (is_probe(&buf[..n]) || is_ok(&buf[..n]) || link_frame(&buf[..n])) => {
                 confirm(sock, peer);
                 return Some(Pinned { port: sock.local_addr().ok()?.port(), peer });
             }
@@ -252,7 +278,7 @@ fn punch_easy_easy(sock: &UdpSocket, peer: SocketAddr, until: Instant) -> Option
 /// what it missed, up to 10 at once) until the hard side's probe or answer comes in through
 /// one of them.
 fn punch_easy_hard(sock: &UdpSocket, ip: Ipv4Addr, until: Instant, rng: &mut Rng) -> Option<Pinned> {
-    punch_easy_hard_while(sock, ip, until, rng, &|| true)
+    punch_easy_hard_while(sock, ip, until, rng, &mut Filter::new(), &mut 0, &|| true)
 }
 
 /// Hard-side punches running at once, at most.
@@ -301,25 +327,24 @@ fn is_own(sock: &UdpSocket, to: SocketAddr) -> bool {
 }
 
 /// `punch_easy_hard`, given up when `go()` says no.
-fn punch_easy_hard_while(sock: &UdpSocket, ip: Ipv4Addr, until: Instant, rng: &mut Rng, go: &dyn Fn() -> bool) -> Option<Pinned> {
+fn punch_easy_hard_while(sock: &UdpSocket, ip: Ipv4Addr, until: Instant, rng: &mut Rng, filter: &mut Filter, sent: &mut u64, go: &dyn Fn() -> bool) -> Option<Pinned> {
+    let probe = named(PROBE);
     let mut buf = [0u8; 64];
     let mut next = Instant::now();
-    let mut filter = Filter::new();
-    let mut sent = 0u64;
     while Instant::now() < until && go() {
         let mut burst = 0;
-        while sent < MAX_PROBES && Instant::now() >= next && burst < 10 {
+        while *sent < MAX_PROBES && Instant::now() >= next && burst < 10 {
             let to = SocketAddr::new(ip.into(), 1024 + (rng.next() % (65536 - 1024)) as u16);
             // Not our own port: with both sides on one address (tests; one network) a probe
             // to it came back to us and read as the other side's (we punched to ourselves).
             if is_own(sock, to) {
                 continue;
             }
-            let _ = sock.send_to(PROBE, to);
+            let _ = sock.send_to(&probe, to);
             filter.sent(to);
             next += Duration::from_millis(2);
             burst += 1;
-            sent += 1;
+            *sent += 1;
         }
         if burst == 10 {
             next = Instant::now();
@@ -327,14 +352,14 @@ fn punch_easy_hard_while(sock: &UdpSocket, ip: Ipv4Addr, until: Instant, rng: &m
         match sock.recv_from(&mut buf) {
             // STREAMER_DEBUG_PUNCH_EASY_NO_OK: the hard side's answer is not taken (the spoiled
             // variant: as in the first beta).
-            Ok((n, from)) if from.ip() == std::net::IpAddr::V4(ip) && filter.lets_in(from) && (&buf[..n] == PROBE || ((&buf[..n] == OK || link_frame(&buf[..n])) && std::env::var_os("STREAMER_DEBUG_PUNCH_EASY_NO_OK").is_none())) => {
+            Ok((n, from)) if from.ip() == std::net::IpAddr::V4(ip) && filter.lets_in(from) && (is_probe(&buf[..n]) || ((is_ok(&buf[..n]) || link_frame(&buf[..n])) && std::env::var_os("STREAMER_DEBUG_PUNCH_EASY_NO_OK").is_none())) => {
                 eprintln!("punch: in after {sent} probes");
                 confirm(sock, from);
                 return Some(Pinned { port: sock.local_addr().ok()?.port(), peer: from });
             }
             Ok(_) => {}
             // Only listening once all probes are out: no need to wake so often.
-            Err(_) => std::thread::sleep(Duration::from_micros(if sent < MAX_PROBES { 300 } else { 5000 })),
+            Err(_) => std::thread::sleep(Duration::from_micros(if *sent < MAX_PROBES { 300 } else { 5000 })),
         }
     }
     eprintln!("punch: {sent} probes, none answered");
@@ -350,20 +375,21 @@ fn punch_hard(socks: &[UdpSocket], peer: SocketAddr, until: Instant) -> Option<P
 
 /// `punch_hard` sending every `every`, given up when `go()` says no; the hole's socket index.
 fn punch_hard_while(socks: &[UdpSocket], peer: SocketAddr, until: Instant, every: Duration, go: &dyn Fn() -> bool) -> Option<usize> {
+    let probe = named(PROBE);
     let mut buf = [0u8; 64];
     let mut round = Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now);
     while Instant::now() < until && go() {
         if round.elapsed() >= every {
             round = Instant::now();
             for s in socks {
-                let _ = s.send_to(PROBE, peer);
+                let _ = s.send_to(&probe, peer);
             }
         }
         let mut any = false;
         for (i, s) in socks.iter().enumerate() {
             if let Ok((n, from)) = s.recv_from(&mut buf) {
                 any = true;
-                if from == peer && (&buf[..n] == PROBE || &buf[..n] == OK || link_frame(&buf[..n])) {
+                if from == peer && (is_probe(&buf[..n]) || is_ok(&buf[..n]) || link_frame(&buf[..n])) {
                     eprintln!("punch: in on socket {i} of {}", socks.len());
                     confirm(s, peer);
                     return Some(i);
@@ -390,6 +416,9 @@ pub struct DirectNat {
     sock: Option<UdpSocket>,
     /// Stops the keepalive of the easy side's socket (`find`).
     keep: Arc<AtomicBool>,
+    filter: Filter,
+    /// Probes of the easy side's first round (`MAX_PROBES`) that are out: the trickle after them.
+    sent: u64,
 }
 
 impl Drop for DirectNat {
@@ -409,6 +438,15 @@ const TRICKLE_PER_SEC: u64 = 20;
 pub const DIRECT_WINDOW: Duration = Duration::from_secs(300);
 
 impl DirectNat {
+    /// For unit tests: this machine alone, `easy` or not.
+    #[cfg(test)]
+    pub fn on_loopback(easy: bool) -> Self {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_nonblocking(true).unwrap();
+        let kind = if easy { Kind::Easy(sock.local_addr().unwrap()) } else { Kind::Hard(Ipv4Addr::LOCALHOST) };
+        Self { kind, sock: easy.then_some(sock), keep: Arc::default(), filter: Filter::new(), sent: 0 }
+    }
+
     /// None: no answer from the STUN servers (no punching then).
     pub fn find() -> Option<Self> {
         let sock = bind().ok()?;
@@ -437,7 +475,7 @@ impl DirectNat {
             });
         }
         let sock = matches!(kind, Kind::Easy(_)).then_some(sock);
-        Some(Self { kind, sock, keep })
+        Some(Self { kind, sock, keep, filter: Filter::new(), sent: 0 })
     }
 
     /// What our connection text carries.
@@ -452,14 +490,19 @@ impl DirectNat {
         matches!((self.kind, parse_info(theirs)), (Kind::Easy(_), Some(Kind::Hard(_))) | (Kind::Hard(_), Some(Kind::Easy(_))))
     }
 
-    /// Punches to the other side named by `theirs` for up to `window`, while `go()`: the
-    /// hole's socket (nonblocking) and the other side's address there.
-    pub fn punch(self, theirs: &str, window: Duration, go: impl Fn() -> bool) -> Option<(UdpSocket, SocketAddr)> {
+    /// Punches to the other side named by `theirs` until `until`, while `go()`: the hole's
+    /// socket (nonblocking) and the other side's address there. Called again when nobody was
+    /// heard through that hole.
+    pub fn punch(&mut self, theirs: &str, until: Instant, go: impl Fn() -> bool) -> Option<(UdpSocket, SocketAddr)> {
         self.keep.store(false, Ordering::SeqCst);
         let theirs = parse_info(theirs)?;
-        let until = Instant::now() + window;
-        eprintln!("punch: direct: {} to {}, up to {} s", kind_name(self.kind), kind_name(theirs), window.as_secs());
+        eprintln!("punch: direct: {} to {}, up to {} s", kind_name(self.kind), kind_name(theirs), until.saturating_duration_since(Instant::now()).as_secs_f64().round());
         let sock = self.sock.as_ref().and_then(|s| s.try_clone().ok());
+        // A link that was let go left it waiting in each read (`UdpLink::start`): the probes
+        // went out several times slower.
+        if let Some(s) = &sock {
+            let _ = s.set_nonblocking(true);
+        }
         match (self.kind, theirs, sock) {
             (Kind::Easy(_), Kind::Hard(ip), Some(sock)) => {
                 let mut rng = Rng::new();
@@ -467,12 +510,15 @@ impl DirectNat {
                 // trickle while it may still start: each probe leaves a way in for that port
                 // in our router for a minute or two, and the hard side, once it starts, sends
                 // from all its ports once a second, so a trickled probe soon meets one.
-                let first = (Instant::now() + Duration::from_secs(20)).min(until);
-                if let Some(p) = punch_easy_hard_while(&sock, ip, first, &mut rng, &go) {
-                    eprintln!("punch: direct: through, local port {}", p.port);
-                    return Some((sock, p.peer));
+                if self.sent < MAX_PROBES {
+                    let first = (Instant::now() + Duration::from_secs(20)).min(until);
+                    if let Some(p) = punch_easy_hard_while(&sock, ip, first, &mut rng, &mut self.filter, &mut self.sent, &go) {
+                        eprintln!("punch: direct: through, local port {}", p.port);
+                        return Some((sock, p.peer));
+                    }
+                    self.sent = MAX_PROBES;
                 }
-                let peer = punch_easy_trickle(&sock, ip, until, &mut rng, &go)?;
+                let peer = punch_easy_trickle(&sock, ip, until, &mut rng, &mut self.filter, &go)?;
                 eprintln!("punch: direct: through (trickle), local port {}", sock.local_addr().ok()?.port());
                 Some((sock, peer))
             }
@@ -489,9 +535,9 @@ impl DirectNat {
 
 /// Easy side waiting for the hard side to start: `TRICKLE_PER_SEC` probes a second to random
 /// ports of `ip` until its probe or answer comes in through one of them.
-fn punch_easy_trickle(sock: &UdpSocket, ip: Ipv4Addr, until: Instant, rng: &mut Rng, go: &dyn Fn() -> bool) -> Option<SocketAddr> {
+fn punch_easy_trickle(sock: &UdpSocket, ip: Ipv4Addr, until: Instant, rng: &mut Rng, filter: &mut Filter, go: &dyn Fn() -> bool) -> Option<SocketAddr> {
+    let probe = named(PROBE);
     let mut buf = [0u8; 2048];
-    let mut filter = Filter::new();
     let mut next = Instant::now();
     let every = Duration::from_millis(1000 / TRICKLE_PER_SEC);
     while Instant::now() < until && go() {
@@ -502,12 +548,12 @@ fn punch_easy_trickle(sock: &UdpSocket, ip: Ipv4Addr, until: Instant, rng: &mut 
             if is_own(sock, to) {
                 continue;
             }
-            let _ = sock.send_to(PROBE, to);
+            let _ = sock.send_to(&probe, to);
             filter.sent(to);
             next = Instant::now() + every;
         }
         match sock.recv_from(&mut buf) {
-            Ok((n, from)) if from.ip() == std::net::IpAddr::V4(ip) && filter.lets_in(from) && (&buf[..n] == PROBE || &buf[..n] == OK || link_frame(&buf[..n])) => {
+            Ok((n, from)) if from.ip() == std::net::IpAddr::V4(ip) && filter.lets_in(from) && (is_probe(&buf[..n]) || is_ok(&buf[..n]) || link_frame(&buf[..n])) => {
                 confirm(sock, from);
                 return Some(from);
             }
@@ -928,6 +974,19 @@ fn kind_name(k: Kind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The second punch over a socket that a link had: no read waits.
+    #[test]
+    fn a_punch_after_a_link_waits_in_no_read() {
+        let mut nat = DirectNat::on_loopback(true);
+        let sock = nat.sock.as_ref().unwrap().try_clone().unwrap();
+        sock.set_nonblocking(false).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        nat.sent = MAX_PROBES;
+        let t = Instant::now();
+        assert!(nat.punch("hard 127.0.0.1", Instant::now() + Duration::from_millis(200), || true).is_none());
+        assert!(t.elapsed() < Duration::from_secs(15), "{:?}", t.elapsed());
+    }
 
     #[test]
     fn slots_are_checked() {

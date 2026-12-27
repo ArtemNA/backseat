@@ -327,6 +327,12 @@ impl UdpLink {
         }
     }
 
+    /// Lets the link go without a word: not a "bye", which would end the other side's link if
+    /// that one hears us, and no `on_close`.
+    pub fn abandon(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
     /// Sends again what was not acknowledged in time.
     fn resend(&self) {
         let due: Vec<Vec<u8>> = {
