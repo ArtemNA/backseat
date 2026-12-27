@@ -434,8 +434,13 @@ mod tests {
         assert!(got.lock().unwrap().is_empty(), "a frame not signed with the key got through: {:?}", got.lock().unwrap());
         assert!(!lb.heard(), "a stranger's frame counted as the other side");
         // The real one does.
-        a.send_to(&frame_signed(&key, &tag, DATA, 0, b"\x01hello"), pb).unwrap();
-        std::thread::sleep(Duration::from_millis(500));
+        // Sent again until it is taken, as the other side does: a read that ends by its time
+        // limit may lose a datagram that comes just then (Windows). It is given once all the same.
+        let t = Instant::now();
+        while got.lock().unwrap().is_empty() && t.elapsed() < Duration::from_secs(20) {
+            a.send_to(&frame_signed(&key, &tag, DATA, 0, b"\x01hello"), pb).unwrap();
+            std::thread::sleep(RESEND);
+        }
         assert_eq!(*got.lock().unwrap(), vec!["hello".to_string()]);
     }
 
