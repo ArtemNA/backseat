@@ -301,6 +301,19 @@ pub fn working_encoder(codec: Codec) -> Option<(String, EncoderKind)> {
     encoder_candidates(codec).into_iter().find(|(name, kind)| encoder_works(name, *kind, codec))
 }
 
+/// `working_encoder` for a stream that starts: one that has not answered yet is waited for, up to
+/// 10 s more. (A stream that comes back after a break does not go through `codec_now`.)
+pub fn encoder_to_start(codec: Codec) -> Option<(String, EncoderKind)> {
+    working_encoder(codec).or_else(|| {
+        let silent: Vec<_> = encoder_candidates(codec).into_iter().filter(|(name, _)| known(name).is_none()).collect();
+        let works = one_works_now(silent, START_LATE, |(name, kind), left| {
+            let (n, kind) = (name.clone(), *kind);
+            shared_try(name, left, move || try_encoder(&n, kind, codec))
+        });
+        works.then(|| working_encoder(codec)).flatten()
+    })
+}
+
 /// Codecs this machine can stream: those with a hardware encoder that works, or that has not
 /// answered (a stream's start tries it again). Blocks while one that failed is tried again.
 pub fn encodable_codecs() -> Vec<Codec> {
