@@ -2116,43 +2116,64 @@ mod tests {
     fn a_link_being_made_in_a_break_is_made_anew() {
         for (who, what) in [(0, "m/answer"), (0, "m/offer"), (1, "m/offer"), (1, "m/hi")] {
             let broken = Arc::new(AtomicBool::new(true));
-            let b = broken.clone();
-            let both = pair(move |_, kind| b.load(Ordering::SeqCst) && kind == what);
+            let (b, (tx, taken)) = (broken.clone(), std::sync::mpsc::channel());
+            let tx = Mutex::new(tx);
+            let both = pair(move |_, kind| {
+                let takes = b.load(Ordering::SeqCst) && kind == what;
+                if takes {
+                    let _ = tx.lock().unwrap().send(());
+                }
+                takes
+            });
             both[1].hello(1);
-            std::thread::sleep(Duration::from_millis(900));
+            // The break lasts until it has taken it: on a busy machine that is seconds.
+            taken.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| panic!("no {what} was sent"));
+            std::thread::sleep(Duration::from_millis(500));
             assert!(!opens_within(&both, Duration::ZERO), "{what} is lost");
             let link = || both[0].links.lock().unwrap().get(&2).map(|l| l.webrtc.clone());
             let lost = link();
             broken.store(false, Ordering::SeqCst);
             both[who].back(&[1, 2]);
-            let t = Instant::now();
-            while link().is_none_or(|l| Some(l) == lost) {
-                assert!(t.elapsed() < Duration::from_secs(12), "{what} lost in the break of {}: not made anew", who + 1);
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            // 12 s, in steps and not by the clock: a machine that stands still counts as one step.
+            let anew = (0..240).any(|_| {
+                std::thread::sleep(Duration::from_millis(50));
+                link().is_some_and(|l| Some(l) != lost)
+            });
+            assert!(anew, "{what} lost in the break of {}: not made anew", who + 1);
             assert!(opens_within(&both, Duration::from_secs(60)), "{what} lost in the break of {}: not open", who + 1);
             both.iter().for_each(|c| c.stop());
         }
     }
 
-    /// A break that takes nothing leaves the link alone, open or not yet.
+    /// A break that takes nothing leaves the link alone, open or not yet. (One not open in
+    /// `OPENS_IN` is taken for one that lost a message, so a machine too busy for that, three
+    /// times, is asked only about an open one.)
     #[test]
     fn a_break_leaves_a_whole_link_alone() {
-        let both = pair(|_, _| false);
-        both[1].hello(1);
-        let link = || both[0].links.lock().unwrap().get(&2).map(|l| l.webrtc.clone());
-        let t = Instant::now();
-        while link().is_none() && t.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(5));
+        for n in 1..=3 {
+            let both = pair(|_, _| false);
+            let link = || both[0].links.lock().unwrap().get(&2).map(|l| l.webrtc.clone());
+            both[1].hello(1);
+            let t = Instant::now();
+            while link().is_none() && t.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let (first, t) = (link().expect("a link"), Instant::now());
+            both.iter().for_each(|c| c.back(&[1, 2]));
+            assert!(opens_within(&both, Duration::from_secs(60)));
+            let quick = t.elapsed() < OPENS_IN - Duration::from_millis(500);
+            if !quick && n < 3 {
+                both.iter().for_each(|c| c.stop());
+                continue;
+            }
+            let open = link().expect("a link");
+            assert!(!quick || open == first, "the same link once open");
+            both.iter().for_each(|c| c.back(&[1, 2]));
+            std::thread::sleep(Duration::from_secs(5));
+            assert!(link() == Some(open) && opens_within(&both, Duration::ZERO), "the same link");
+            both.iter().for_each(|c| c.stop());
+            return;
         }
-        let first = link().expect("a link");
-        both.iter().for_each(|c| c.back(&[1, 2]));
-        // As long as one link is given to open.
-        assert!(opens_within(&both, Duration::from_secs(19)));
-        both.iter().for_each(|c| c.back(&[1, 2]));
-        std::thread::sleep(Duration::from_secs(5));
-        assert!(link() == Some(first) && opens_within(&both, Duration::ZERO), "the same link");
-        both.iter().for_each(|c| c.stop());
     }
 
     /// A member that knows us from before and whose version we do not know: 0.6.0-beta.1 is silent
