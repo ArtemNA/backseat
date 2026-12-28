@@ -77,3 +77,9 @@ crates (`crates/chat-web`); *Licenses* in its settings shows their license texts
 
 The window is drawn with GPUI (from the Zed editor, Apache 2.0) and gpui-component (Apache
 2.0), with Lucide icons (ISC); they are among the crates in `licenses/rust-crates.txt`.
+
+## The pictures in the README
+
+The game in the pictures (`.github/readme`) is SuperTuxKart 1.4 (<https://supertuxkart.net>), by the
+SuperTuxKart Team and its artists. Its code is under GPL 3 or later, most of its art under
+CC BY-SA 3.0 or 4.0. The game is not part of Backseat.

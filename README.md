@@ -24,6 +24,8 @@
 
 ![Watching a friend's stream](.github/readme/watching.png)
 
+<sub>The game in the pictures is [SuperTuxKart](https://supertuxkart.net), a free game ([credits](THIRD-PARTY.md#the-pictures-in-the-readme)).</sub>
+
 ## What it is
 
 Backseat is a Windows app for watching each other play. It looks and feels like a small
