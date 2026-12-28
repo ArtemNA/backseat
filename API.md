@@ -13,7 +13,7 @@ The API is served by the Backseat app itself, on your computer. There is no clou
 
 ## Turning it on
 
-Settings → **Remote control** (a tab of its own, so the token is not on screen whenever
+Settings → **Remote control** (a tab of its own, there with *Settings → For developers → Developer mode* on or once the API is, so the token is not on screen whenever
 the settings are open, on a stream for example).
 
 | Option | Meaning |
@@ -185,10 +185,10 @@ No token needed. Use it to check that the address is right.
 | `room.code` | The room's code: what `/rooms/{code}/open` takes. |
 | `room.title` | Its display name, `null` when it has none (show `code` then). |
 | `room.server` | The signaling server, `null` if unknown. |
-| `room.direct` | `"connected"` or `"waiting"` for a direct connection (beta, no server), else `null`. |
+| `room.direct` | `"connected"` or `"waiting"` for a direct connection (no server), else `null`. |
 | `room.me` | Your own member id. |
 | `room.voice_secs` | For how many seconds there has been someone in the room's voice (0.6), `null` when nobody is or it is not known. |
-| `room.members[]` | Everyone in the room, you included (`me: true`). Someone here with a PC and a phone (not released yet) is one member: the device that speaks, streams or is watched, else the one they are at; its `id` changes when that moves to the other device. Two only while both do something. |
+| `room.members[]` | Everyone in the room, you included (`me: true`). Someone here with a PC and a phone (0.6) is one member: the device that speaks, streams or is watched, else the one they are at; its `id` changes when that moves to the other device. Two only while both do something. |
 | `members[].streaming` | They are live; you can watch them. |
 | `members[].watching` | You are watching them. |
 | `members[].game` | The game they play (0.4), `null` when none or when they do not share it in this room. For you: only while it is shared here. |
@@ -319,7 +319,7 @@ until the window closes or the monitors change; read them again before starting.
 ### POST /api/v1/live/start
 
 Starts streaming in the open room. Every field is optional; missing ones are chosen as the
-app's "Go live" dialog chooses them (the settings' Stream tab first).
+app's "Start streaming" dialog chooses them (the settings' Streaming tab first).
 
 ```json
 {
@@ -394,7 +394,7 @@ click on Watch does.
 
 `quality` is optional: "`mode`" or "`mode` `kbit`". Already watching: only the quality
 changes, if given. It can only lower what the streamer
-sends (never above their own), and snaps to the presets. Missing: the settings' Watch tab,
+sends (never above their own), and snaps to the presets. Missing: the settings' Watching tab,
 else as streamed.
 
 You are connected over the server's relay, which takes no streams: `409` with the reason. If the
@@ -408,7 +408,7 @@ connection moves to such a relay while you watch, the stream leaves `watching`.
 
 ### POST /api/v1/watch/{id}/volume
 
-`{"volume": 60}`: percent, 0 to 100, as the video's own volume slider. As above, send it
+`{"volume": 60}`: percent, 0 to 200, as the video's own volume slider. As above, send it
 when a slider is let go.
 
 ### POST /api/v1/watch/{id}/quality

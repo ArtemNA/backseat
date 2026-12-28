@@ -129,7 +129,7 @@ good connection) and the picture as sharp as your upload allows.
    *More info → Run anyway*.
 2. Start Backseat and pick how to connect:
    - **A room on a signaling server** (the usual way, any number of people), or
-   - **Direct (beta)**, for two people without any server.
+   - **Connect directly, with no server**, for two people.
 
 ### Rooms
 
@@ -138,10 +138,10 @@ each other. No video goes through it. You can [run your own](#run-a-signaling-se
 few minutes, for free, or use one a friend runs.
 
 1. Enter the server address (like `wss://your-server.example.com/ws`) in
-   *Settings → General*, or on the join form.
+   *Settings → For developers*, or on the join form.
 2. *Create a room*, give it a name, and press the invite button next to the room name to
    copy the invite. Send it to your friends; the link opens Backseat right in that room.
-3. Press **Stream**, pick a screen or a window, and go live. Friends press **Watch**.
+3. Press **Start streaming**, pick a screen or a window, and go live. Friends press **Watch**.
 
 If the connection to the server drops for a moment, Backseat reconnects on its own and
 streams go on.
@@ -152,9 +152,9 @@ For two people, with no server at all. You swap two texts once, through any mess
 
 ![Direct connection](.github/readme/direct.png)
 
-1. You: *Direct (beta)* → **I invite** → *Make the invite*, and send the text to your
+1. You: *Connect directly, with no server* → **I invite** → *Make the invite*, and send the text to your
    friend.
-2. Your friend: *Direct (beta)* → **I have an invite**, pastes it, presses
+2. Your friend: *Connect directly, with no server* → **I have an invite**, pastes it, presses
    *Make the answer* and sends that text back.
 3. You paste the answer and press *Connect*. Done: either of you can now go live and the
    other can watch, both at once too, chat, and talk: *Join voice* in the side panel, as
@@ -182,7 +182,7 @@ Good to know before you use it:
 
 ## On a phone or tablet
 
-*In beta: "Add a phone" on the PC is in Backseat 0.6.0-beta.2 and later.*
+*"Add a phone" on the PC is in Backseat 0.6 and later.*
 
 A web app, with nothing to get from a store: **<https://artemna.github.io/backseat/>**. It
 joins the same rooms, connects directly to the others as the PC app does, and has voice, chat
@@ -216,7 +216,7 @@ opens Backseat with the invite; on an iPhone no link can open the app, so copy i
 
 **One profile, two devices.** The others see one person. Chat works on both, and they give
 each other what one of them missed when both are online. What you read on one is read on the
-other, and a message nobody has yet can be cancelled on either (both on 0.6.0-beta.3 or later). Voice and watching are on one at a
+other, and a message nobody has yet can be cancelled on either (both on 0.6 or later). Voice and watching are on one at a
 time: the one that started last has it, and the other leaves by itself. You are asked first.
 
 **Notifications** come while the app is closed: the installed app asks about them once, when you
@@ -298,7 +298,7 @@ stream you watch goes over it only if the server allows all streams.
 - **Still no connection with someone?** Try another network on one side (a phone's hotspot,
   say) or restart your router; strict NATs on both sides are the usual reason.
   Whoever runs the server can also add [a relay](#a-relay-for-people-who-cannot-connect-directly-optional).
-- **Logs** for bug reports: *Settings → General → Open the log folder*
+- **Logs** for bug reports: *Settings → For developers*, turn on *Developer mode*, *Open the log folder*
   (`%LOCALAPPDATA%\Backseat\logs`). Send the newest files with a description. If
   Backseat closed by itself, `%LOCALAPPDATA%\Backseat\crashes` has a dump of it; it holds
   the app's memory, so send it only to someone you trust.
@@ -309,7 +309,7 @@ stream you watch goes over it only if the server allows all streams.
 
 The server is small (`crates/server` in this repository) and needs no special hardware:
 it passes a few short messages per connection and no video. The same server works for
-any number of rooms.
+any number of rooms, with up to 16 devices in each.
 
 ### On a hosting service
 
@@ -335,7 +335,9 @@ cargo run --release -p server --bin maketemp -- --hours 24 --title "Friday games
 ```
 
 It prints a link like `https://YOUR-SERVICE-ADDRESS/t/XXXX-XXXX-XXXX-XXXX-XXXX#k=…` that opens
-like any invite. The server keeps no list: the end time and a signature are in the code.
+like any invite. The server keeps no list: the end time and a signature are in the code. With
+`--forever` instead of `--hours` it is a room that does not end, for a server that opens only its
+owner's rooms (`STREAMER_OWNER_ROOMS=1`).
 
 ### Updates without a break
 
@@ -352,7 +354,7 @@ to the address where it is.
 
 ### A relay for people who cannot connect directly (optional)
 
-*Works with Backseat 0.6.0-beta.2 and later.*
+*Works with Backseat 0.6 and later.*
 
 Some networks let no direct connection through. The server can then hand out logins to a TURN
 server, which passes on the (encrypted) data of such a pair. While on it, the pair tries a direct
