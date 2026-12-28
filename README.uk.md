@@ -24,6 +24,8 @@
 
 ![Перегляд стріму друга](.github/readme/watching.png)
 
+<sub>Гра на знімках: [SuperTuxKart](https://supertuxkart.net), вільна гра ([автори](THIRD-PARTY.md#the-pictures-in-the-readme)).</sub>
+
 ## Що це
 
 Backseat — застосунок для Windows, щоб дивитися, як грають одне одного. Він схожий на
