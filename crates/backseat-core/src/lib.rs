@@ -16,6 +16,7 @@ pub mod file_rights;
 pub mod player;
 mod preview;
 mod push;
+pub mod steady;
 pub mod stills;
 pub mod devices;
 pub mod add_phone;
@@ -1039,6 +1040,9 @@ pub struct LinkPeer {
     pub held_ms: f64,
     /// "direct", "punched", "relayed", "connecting", "punching".
     pub path: &'static str,
+    /// Their voice comes late, and their network keeps holding it back (`steady`).
+    pub late: bool,
+    pub held: bool,
 }
 
 /// "My connection": everyone in voice with us, what we send and get, the server's round trip.
@@ -1050,12 +1054,14 @@ pub struct MyLink {
     /// What our watches bring (Mbit/s).
     pub down_mbit: f64,
     pub server_ms: Option<u64>,
+    /// A watched stream keeps losing packets (`steady`).
+    pub losing: bool,
 }
 
 impl MyLink {
-    /// All is well: everyone's voice within 300 ms and no watch losing or standing.
+    /// All is well: nobody's voice is late and no watch losing or standing.
     pub fn good(&self, watches: &[sampler::WatchStats]) -> bool {
-        self.peers.iter().all(|p| p.voice_ms.is_none_or(|v| v < 300.0)) && watches.iter().all(|w| w.loss_pct < 2.0 && w.stalls_min == 0)
+        !self.losing && self.peers.iter().all(|p| !p.late) && watches.iter().all(|w| w.stalls_min == 0)
     }
 }
 
@@ -1064,8 +1070,15 @@ fn down_mbit(watches: &[sampler::WatchStats]) -> f64 {
     watches.iter().fold(0.0, |all, w| all + w.mbit)
 }
 
-/// Reads "My connection" (short locks: the sessions', the voice's latency table).
-pub fn my_link(app: &App, watches: &[sampler::WatchStats]) -> MyLink {
+/// Reads "My connection" (short locks: the sessions', the voice's latency table), evened out
+/// with the readings before it.
+pub fn my_link(app: &App, watches: &[sampler::WatchStats], steady: &mut steady::Steady) -> MyLink {
+    let mut l = my_link_now(app, watches);
+    steady.settle(&mut l, watches.iter().map(|w| (w.streamer, w.loss_pct)), std::time::Instant::now());
+    l
+}
+
+fn my_link_now(app: &App, watches: &[sampler::WatchStats]) -> MyLink {
     let mut l = MyLink { down_mbit: down_mbit(watches), ..Default::default() };
     l.up_mbit = app.sampler.live().map(|x| x.upload_mbit);
     l.server_ms = app.session.lock().unwrap().clone().and_then(|s| s.server_rtt_ms());
@@ -1093,6 +1106,8 @@ pub fn my_link(app: &App, watches: &[sampler::WatchStats]) -> MyLink {
             voice_ms: lat.filter(|x| x.theirs.is_some() && x.network.is_some()).map(|x| x.total()),
             held_ms: lat.map(|x| x.buffer).unwrap_or(0.0),
             path,
+            late: false,
+            held: false,
         });
     }
     l
