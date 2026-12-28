@@ -8,11 +8,11 @@ Backseat on your phone and in the browser, a relay for friends who cannot connec
 
 **Before you update**
 
-- **Versions before 0.5 no longer connect with this one.** When a friend in your room still has one, a bar at the top says who. Friends on 0.5.4 and you go on as before.
+- **Versions before 0.5 no longer connect with this one.** When a friend in your room still has one, a bar at the top says who. Friends on 0.5.4 and you go on as before. Only someone on 0.5.4 whom you meet for the first time waits for your *Trust*, and what they write does not reach your closed phone.
 - Your rooms, chats, keys and settings stay as they are.
 - When Backseat starts with Windows, it now opens its window. To keep it in the tray: *Settings → General*, under *Start Backseat with Windows*.
 - *Leave room* is gone; *Go offline here* in the room's menu does the same. The server's address and the logs are in *Settings → For developers*, the logs with *Developer mode* on. *Trust* now holds back chat and files too, not only voice and the stream.
-- A server of your own needs an update for the phone, the relay, *Invisible here* and the QR code of an invite. Without it everything goes on as in 0.5.4.
+- A server of your own needs an update for the phone, the relay, *Invisible here* and the page an invite opens. Until then someone new who comes by that page's button waits for your *Trust*; with the link pasted in the app they come in at once.
 
 **On your phone.** *Settings → Profile → Add a phone* shows a QR code: scan it with the [web page](https://artemna.github.io/backseat/) and the phone is you too, with your rooms and chats. It has voice, streams, chat with files, its own camera as a stream, and notifications while it is closed. They stay quiet while you use the computer. What you read on one device is read on the other.
 
