@@ -6,6 +6,10 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **Your phone stays quiet while you are at the computer.** A message came to the phone as well whenever another window was in front of Backseat: a game, a browser. Now it is enough that you use the computer: a key, the mouse, a gamepad or your voice in the last 2 minutes. With the screen locked, or 2 minutes after the last sign of you, notifications go to the phone as before.
 
+***My connection* does not blink.** The line under your name went from "connection good" to "delays on the way" and back every few seconds, and the advice about a cable came and went, on connections that were well: both followed each single reading. They now go by the last 20 seconds, come on only for a delay you can hear (a voice that takes 0.4 seconds or more, instead of 0.3), and go off only once it is clearly better. The number beside a person is evened out the same way.
+
+**The last line of *My connection* fits.** In Ukrainian and Russian the note beside the room server's time ran out of the menu.
+
 ## 0.6.0-beta.7
 
 **See what someone streams before you watch.** Point at a live streamer, beside *Watch*, and a small picture of their stream comes up. It is one still picture of just the screen or window they stream, taken only when somebody asks and at most every 30 seconds, and whoever looks at it is not counted as a viewer. None comes from an older version, from a browser, or while the streamed window is minimized, and the web page does not show them. If you do not want to show yours: *Settings → Streaming → Show a picture of my stream before it is watched*.
