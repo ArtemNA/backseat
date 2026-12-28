@@ -73,7 +73,7 @@ test('three on direct links; the next one waits for a place and is told so', t =
 });
 
 test('who watches keeps their place when another one\u2019s link breaks', t => {
-  const { stream, ask, states, down, relay, link } = setup(t);
+  const { stream, ask, states, gets, given, down, relay, link } = setup(t);
   stream.start({ video: 'camera' }, MOST);
   for (const id of [2, 3, 4, 5]) ask(id);
   down.add(2);
@@ -82,6 +82,10 @@ test('who watches keeps their place when another one\u2019s link breaks', t => {
   down.delete(2);
   link('open', { peer: 2 });
   assert.deepEqual(states(), { 2: 'many', 3: 'live', 4: 'live', 5: 'live' }, 'the one who came meanwhile stays');
+  const sent = given.length;
+  ask(3);
+  assert.deepEqual(states(), { 2: 'many', 3: 'live', 4: 'live', 5: 'live' }, 'also one who asks again');
+  assert.deepEqual([gets.has(3), given.slice(sent)], [true, [3, 3]], 'and gets it anew');
   relay.set(5, {});
   link('path', { peer: 5 });
   assert.deepEqual(states(), { 2: 'live', 3: 'live', 4: 'live', 5: 'live' });
