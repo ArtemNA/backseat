@@ -867,13 +867,15 @@ impl Shell {
         // Watching (not narrow): "Stream" and "Chat only" in place of the room's chat tab.
         let watch_tabs = !watched.is_empty() && !self.narrow();
         let chat_only = self.layout.chat_only;
+        // Three tabs in a window that is not wide: closer together, so their words stay whole.
+        let tight = watch_tabs && live.is_some() && self.layout.width < MEDIUM;
         let tab = |id: &'static str, label: String, on: bool| {
             div()
                 .id(id)
                 .keyed()
                 .min_w_0()
                 .h(px(30.))
-                .px_3()
+                .px(px(if tight { 8. } else { 12. }))
                 .flex()
                 .items_center()
                 .gap_1p5()
@@ -910,8 +912,8 @@ impl Shell {
             })
             // Changing and ending the stream: in our bar at the bottom left, where it starts. The
             // stream's quality here ends with "…" when the header is short.
-            .child(div().flex_1().min_w_0().flex().justify_end().px_2().when_some(live.clone().filter(|_| studio), |d, l| {
-                d.child(div().min_w_0().truncate().text_xs().text_color(rgb(color::muted())).child(format!("{} {} · {}", crate::room::short_quality(&l.ceiling), t("unit.mbit"), l.encoder)))
+            .child(div().flex_1().min_w_0().flex().justify_end().when_some(live.clone().filter(|_| studio), |d, l| {
+                d.px_2().child(div().min_w_0().truncate().text_xs().text_color(rgb(color::muted())).child(format!("{} {} · {}", crate::room::short_quality(&l.ceiling), t("unit.mbit"), l.encoder)))
             }))
             .child(self.search_box())
             .when(self.snap.direct.is_none(), |d| {

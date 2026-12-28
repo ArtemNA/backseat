@@ -2081,7 +2081,7 @@ impl Shell {
                 let on = core::mic_test_on(&self.core);
                 // Two columns side by side, each as wide as the other; one under the other
                 // where a list's longest name would not fit.
-                let two = |a: AnyElement, b: AnyElement| div().flex().flex_wrap().gap_x_5().gap_y_4().child(div().flex_1().min_w(px(250.)).child(a)).child(div().flex_1().min_w(px(250.)).child(b));
+                let two = |a: AnyElement, b: AnyElement| div().flex().flex_wrap().gap_x_5().gap_y_3().child(div().flex_1().min_w(px(250.)).child(a)).child(div().flex_1().min_w(px(250.)).child(b));
                 let group = |title: SharedString| div().pt_1().text_size(px(13.)).font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(title);
                 let check = |id: &'static str, label: SharedString, key: &'static str, default: bool, cx: &mut Context<Self>| {
                     let checked = settings().get(key).and_then(|v| v.as_bool()).unwrap_or(default);
@@ -2123,7 +2123,7 @@ impl Shell {
                 let processing = div()
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_3()
                     .child(field(tu("voice.noise"), pick(Some("voice"), "noise")))
                     .when(crate::voice_ui::denoiser_on(&pref("voice", "noise")), |d| d.child(field(tu("voice.dfn"), pick(Some("voice"), "dfn"))))
                     .child(check("set-voice-echo", t("voice.echo"), "voiceEcho", true, cx))

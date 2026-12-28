@@ -133,6 +133,9 @@ impl Shell {
         let id = p.id;
         let quality = self.room.tiles.get(&id).filter(|_| !compact).map(|tile| {
             let open = self.watch_menu.is_some_and(|m| m.id == id && m.what == Opened::Quality);
+            let picked = picked_label(tile.mode, tile.kbit);
+            // Without the word "Quality" where there is little room: what is picked says it.
+            let label = if self.layout.width < crate::layout::MEDIUM { picked.to_string() } else { format!("{}: {picked}", t("card.quality")) };
             div()
                 .id(SharedString::from(format!("bar-mode-{id}")))
                 .keyed()
@@ -149,7 +152,7 @@ impl Shell {
                 .text_color(rgb(color::text()))
                 .when(open, |d| d.bg(rgb(color::hover())))
                 .hover(|s| s.bg(rgb(color::hover())).text_color(rgb(color::bright())))
-                .child(div().min_w_0().truncate().child(format!("{}: {}", t("card.quality"), picked_label(tile.mode, tile.kbit))))
+                .child(div().min_w_0().truncate().child(label))
                 .child(ui::chevron("icons/chevron-down.svg"))
                 .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| s.open_watch_menu(id, Opened::Quality, e.position(), cx)))
         });
