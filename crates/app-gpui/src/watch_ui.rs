@@ -189,7 +189,7 @@ impl Shell {
             .h(px(44.))
             .flex_none()
             .overflow_hidden()
-            .child(div().min_w(px(40.)).flex_shrink(1.).truncate().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(p.name.clone()))
+            .child(div().min_w(px(40.)).flex_shrink(100.).truncate().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(p.name.clone()))
             .child(div().flex_none().px_1().children(crate::link_badge(format!("watch-link-{id}"), w.link)))
             .children(slow)
             .child(div().flex_1())

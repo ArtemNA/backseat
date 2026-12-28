@@ -94,6 +94,12 @@ fn lang_row() -> usize {
     crate::i18n::LANGS.iter().position(|(id, _)| *id == now).unwrap_or(0)
 }
 
+/// The box for the direct connection's long text: four whole lines, and nothing of the
+/// next one under its lower border.
+fn code_box(state: &Entity<TextareaState>) -> Textarea {
+    Textarea::new(state).h(px(90.)).overflow_hidden()
+}
+
 // Rooms made here are named by a random invite code (Crockford base32, 12 symbols, about
 // 60 bits): nobody finds them by guessing. Older rooms are plain names anyone can type.
 const CODE_ABC: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -776,7 +782,7 @@ impl Shell {
                 None => {}
             }
             let text = j.outgoing.read(cx).value().to_string();
-            col.child(Textarea::new(&j.outgoing).h(px(90.)).readonly(true)).child(div().flex().child(Button::new("copy-text").cursor_pointer().label(t(if j.copied == Some("text") { "direct.copied" } else { "direct.copy" })).on_click(cx.listener(move |s, _, _, cx| {
+            col.child(code_box(&j.outgoing).readonly(true)).child(div().flex().child(Button::new("copy-text").cursor_pointer().label(t(if j.copied == Some("text") { "direct.copied" } else { "direct.copy" })).on_click(cx.listener(move |s, _, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                 s.join.copied = Some("text");
                 cx.notify();
@@ -803,7 +809,7 @@ impl Shell {
                 col = col
                     .child(outgoing(t("direct.send_invite"), &st.invite_code, cx))
                     .child(bold(t("direct.paste_answer")))
-                    .child(Textarea::new(&j.incoming).h(px(90.)))
+                    .child(code_box(&j.incoming))
                     .child(
                         Button::new("connect").cursor_pointer()
                             .primary()
@@ -817,7 +823,7 @@ impl Shell {
                 col = col
                     .child(short)
                     .child(bold(t("direct.paste_invite")))
-                    .child(Textarea::new(&j.incoming).h(px(90.)))
+                    .child(code_box(&j.incoming))
                     .child(Button::new("make-answer").cursor_pointer().primary().disabled(making).label(busy_label("direct.make_answer")).on_click(cx.listener(|s, _, w, cx| s.make_answer(w, cx))));
             }
             (Role::Answer, _, true) => {
