@@ -44,7 +44,7 @@ impl Shell {
                                     .gap_x_1p5()
                                     .gap_y_0p5()
                                     .text_xs()
-                                    .child(div().min_w_0().truncate().text_color(rgb(color::muted())).child(t("game.guess")))
+                                    .child(div().min_w_0().text_color(rgb(color::muted())).child(t("game.guess")))
                                     .child(
                                         div()
                                             .id("game-mark")
@@ -75,8 +75,8 @@ impl Shell {
                                 .text_xs()
                                 .text_color(rgb(if g.shared { color::green() } else { color::muted() }))
                                 .hover(|s| s.text_color(rgb(color::bright())))
-                                .child(div().min_w_0().truncate().child(t(if g.shared { "game.shared" } else { "game.not_shared" })))
-                                .child(Icon::default().path("icons/chevron-down.svg").xsmall())
+                                .child(div().min_w_0().child(t(if g.shared { "game.shared" } else { "game.not_shared" })))
+                                .child(Icon::default().path("icons/chevron-down.svg").xsmall().flex_none())
                                 .on_click(cx.listener(|s, e: &ClickEvent, _, cx| {
                                     s.game_menu = Some(e.position());
                                     cx.notify();
