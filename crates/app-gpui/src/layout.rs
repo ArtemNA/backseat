@@ -650,20 +650,31 @@ impl Shell {
             let tip = crate::room::live_for(l.since_secs);
             div()
                 .flex()
+                // How many watch goes under it in a panel too narrow for both.
+                .flex_wrap()
                 .items_center()
-                .gap_1p5()
+                .justify_between()
+                .gap_x_1p5()
                 .pb_2()
-                .child(div().size_2().flex_none().rounded_full().bg(rgb(color::live())))
-                .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(t("live.on_air")))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().size_2().flex_none().rounded_full().bg(rgb(color::live())))
+                        .child(div().whitespace_nowrap().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(t("live.on_air"))),
+                )
                 .child(div().id("live-time").flex_none().text_xs().text_color(rgb(color::muted())).tooltip(crate::tip::tip(tip)).child(format!("{} · {}", tf("live.watching", &[("n", &l.viewers.len())]), crate::room::clock(l.since_secs))))
         });
         Some(
             block.children(head).child(
                 div()
                     .flex()
+                    // As wide as their words; one under the other where both do not fit.
+                    .flex_wrap()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().child(Button::new("change-live").cursor_pointer().w_full().label(t("live.change")).on_click(cx.listener(|s, _, w, cx| s.open_golive(true, w, cx)))))
-                    .child(div().flex_1().min_w_0().child(Button::new("end-live").cursor_pointer().danger().w_full().label(t("live.finish")).on_click(cx.listener(|s, _, _, cx| {
+                    .child(div().flex_auto().child(Button::new("change-live").cursor_pointer().w_full().label(t("live.change")).on_click(cx.listener(|s, _, w, cx| s.open_golive(true, w, cx)))))
+                    .child(div().flex_auto().child(Button::new("end-live").cursor_pointer().danger().w_full().label(t("live.finish")).on_click(cx.listener(|s, _, _, cx| {
                         s.tick_after(core::end_live_anywhere(&s.core), cx);
                     })))),
             ),
