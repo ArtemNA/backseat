@@ -17,8 +17,8 @@ permissions:
 
 env:
   # The same as in release.yml: the cache key and path must match exactly.
-  GST_VERSION: 1.28.9
-  GST_SHA256: ce4008705e8c6fe92803535b82fb3d6551e183f438e6ef26682ac4d0aca61076
+  GST_VERSION: 1.28.10
+  GST_SHA256: 7c43ad886d746267f818e84aeaddafca1f7d41099a35ef0762b7bef181d3df11
 
 jobs:
   warm:
@@ -30,7 +30,7 @@ jobs:
     steps:
       - name: Cache GStreamer installer
         id: gst-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: C:\gst-download
           key: gstreamer-msvc-x86_64-${{ env.GST_VERSION }}
@@ -45,7 +45,8 @@ jobs:
             curl.exe -fsSL --retry 3 --retry-all-errors -C - -o $exe $url
             if (-not $LASTEXITCODE) { break }
             "download attempt $try stopped (curl $LASTEXITCODE) at $((Get-Item $exe -ErrorAction SilentlyContinue).Length) bytes"
-            Start-Sleep -Seconds 5
+            # The server may be away for minutes: about 7 in all.
+            Start-Sleep -Seconds ([Math]::Min(15 * $try, 90))
           }
           if ($LASTEXITCODE) { throw "download failed: $url" }
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()

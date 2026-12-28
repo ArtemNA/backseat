@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// Tests only: the impairment for this process's one connections (`crate::chat`), as the
-/// viewer's own connection has with `--debug-loss` and the like; set before the links are made.
+/// Tests only: the impairment for this process's one connections (`crate::chat`):
+/// viewer.exe's `--debug-loss` and the like, STREAMER_DEBUG_NET_*; set before the links are made.
 static LINK_IMPAIR: std::sync::OnceLock<Impairment> = std::sync::OnceLock::new();
 /// The relay of the latest one connection made with it (for the viewer's report).
 static LINK_RELAY: Mutex<Option<Arc<LossRelay>>> = Mutex::new(None);
@@ -306,9 +306,6 @@ impl LossRelay {
         // back is dropped instead, as a modem's queue that is full drops what comes (a friend's
         // 250 ms holds came with 0.1-0.3% of the video lost, 2026-12-11).
         let hold_drop = std::env::var("STREAMER_DEBUG_NET_HOLD_DROP").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-        // STREAMER_DEBUG_NET_HOLD_DROP_PT=N[,M]: only packets of these payload types (whose loss
-        // does what).
-        let drop_pts: Vec<u8> = std::env::var("STREAMER_DEBUG_NET_HOLD_DROP_PT").unwrap_or_default().split(',').filter_map(|p| p.trim().parse().ok()).collect();
         loop {
             let Ok(n) = self.host_side.recv(&mut buf) else { continue };
             if blacked_out(started, &dark) {
@@ -317,7 +314,7 @@ impl LossRelay {
             if !hs.is_empty() {
                 let mut q = self.held_h2v.lock().unwrap();
                 if held_now(started, &hs, false) {
-                    if hold_drop > 0.0 && is_rtp(&buf[..n]) && (drop_pts.is_empty() || drop_pts.contains(&(buf[1] & 0x7f))) {
+                    if hold_drop > 0.0 && is_rtp(&buf[..n]) {
                         rng ^= rng << 13;
                         rng ^= rng >> 7;
                         rng ^= rng << 17;
@@ -501,16 +498,9 @@ pub fn dark_all(webrtc: &gst::Element) {
     });
 }
 
-/// Tests only: drops `pct` % of the RTP packets `webrtc` sends, at its socket (after RED and
-/// encryption, as a lossy network would; RTCP, STUN and DTLS pass). For a connection without the
-/// test relay (voice: STREAMER_DEBUG_VOICE_SEND_LOSS).
-pub fn drop_sent(webrtc: &gst::Element, pct: f64) {
-    drop_sent_of(webrtc, pct, None)
-}
-
-/// `drop_sent`, only for RTP of the payload types `only` (the voice's on the pair's one
-/// connection, where the stream and the chat go too).
-pub fn drop_sent_of(webrtc: &gst::Element, pct: f64, only: Option<&'static [u8]>) {
+/// Tests only: drops `pct` % of the RTP packets of the payload types `only` that `webrtc` sends,
+/// at its socket (after RED and encryption, as a lossy network would; RTCP, STUN and DTLS pass).
+pub fn drop_sent_of(webrtc: &gst::Element, pct: f64, only: &'static [u8]) {
     use gst::prelude::*;
     let Some(bin) = webrtc.downcast_ref::<gst::Bin>() else { return };
     bin.connect_deep_element_added(move |_, _, e| {
@@ -531,7 +521,7 @@ pub fn drop_sent_of(webrtc: &gst::Element, pct: f64, only: Option<&'static [u8]>
         });
         let drop_one = move |b: &gst::BufferRef| -> bool {
             let Ok(m) = b.map_readable() else { return false };
-            if !is_rtp(&m) || only.is_some_and(|o| !o.contains(&(m[1] & 0x7f))) {
+            if !is_rtp(&m) || !only.contains(&(m[1] & 0x7f)) {
                 return false;
             }
             let mut x = rng.load(Ordering::Relaxed);

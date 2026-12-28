@@ -1,8 +1,6 @@
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-#[cfg(feature = "timings")]
-use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
@@ -220,8 +218,6 @@ impl Default for DfTract {
 
 impl DfTract {
     pub fn new(dfp: DfParams, rp: &RuntimeParams) -> Result<Self> {
-        #[cfg(feature = "timings")]
-        let t0 = Instant::now();
         let config = dfp.config;
         let model_cfg = config.section(Some("deepfilternet")).unwrap();
         let df_cfg = config.section(Some("df")).unwrap();
@@ -240,8 +236,6 @@ impl DfTract {
         let enc = SimpleState::new(enc.into_runnable()?)?;
         let erb_dec = SimpleState::new(erb_dec.into_runnable()?)?;
         let df_dec = SimpleState::new(df_dec.into_runnable()?)?;
-        #[cfg(feature = "timings")]
-        let t1 = Instant::now();
 
         let sr = df_cfg.get("sr").unwrap().parse::<usize>()?;
         let hop_size = df_cfg.get("hop_size").unwrap().parse::<usize>()?;
@@ -339,12 +333,6 @@ impl DfTract {
             post_filter_beta: rp.post_filter_beta,
         };
         m.init()?;
-        #[cfg(feature = "timings")]
-        log::info!(
-            "Init DfTract in {:.2}ms (models in {:.2}ms)",
-            t0.elapsed().as_secs_f32() * 1000.,
-            (t1 - t0).as_secs_f32() * 1000.
-        );
 
         Ok(m)
     }

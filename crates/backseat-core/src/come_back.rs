@@ -9,7 +9,8 @@
 //! capture never starts by itself in an app just started.
 
 use super::{App, GoLive};
-use media::session::Session;
+use media::session::{Session, RELAY_NO_STREAM};
+use media::since::{self, Began, Ms};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -17,6 +18,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// A connection gone for longer than this: the room may come back, what we did there does not.
 pub(crate) const OUTAGE: Duration = Duration::from_secs(600);
+/// A stream that a relay does not take waits this long for a direct way: the first tries of one
+/// are over in 2 minutes, the next is 10 minutes later (`media::chat::relay`).
+const DIRECT_WAY: Duration = Duration::from_secs(1200);
 /// An app started again later than this after it went down starts as usual.
 const RESTART: Duration = Duration::from_secs(300);
 /// The file is written at least this often while we do something: its time is how long ago
@@ -58,7 +62,21 @@ struct Saved {
     at: u64,
     /// When this run brought something back, if it did.
     came_back: Option<u64>,
+    /// Unix time since when we were in voice, and since when anyone was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    voice_since: Option<(u64, Option<u64>)>,
     doing: Doing,
+}
+
+/// `Saved::voice_since` for this run, at unix time `unix`.
+fn from_unix((mine, room): (u64, Option<u64>), unix: u64) -> Began {
+    let here = |at: u64| since::now() - unix.saturating_sub(at) as Ms * 1000;
+    Began { mine: here(mine), room: room.map(here) }
+}
+
+fn to_unix(began: Began, unix: u64) -> (u64, Option<u64>) {
+    let at = |at: Ms| unix.saturating_sub(super::secs_since(at));
+    (at(began.mine), began.room.map(at))
 }
 
 /// One thing on the list and how bringing it back goes.
@@ -68,21 +86,23 @@ struct Want<T> {
     missing: Option<Instant>,
     tries: u32,
     last_try: Option<Instant>,
+    /// Missing for longer than this: given up.
+    patience: Duration,
 }
 
 impl<T> Want<T> {
     fn running(what: T) -> Self {
-        Self { what, missing: None, tries: 0, last_try: None }
+        Self { what, missing: None, tries: 0, last_try: None, patience: OUTAGE }
     }
     fn lost(what: T) -> Self {
-        Self { what, missing: Some(Instant::now()), tries: 0, last_try: None }
+        Self { what, missing: Some(Instant::now()), tries: 0, last_try: None, patience: OUTAGE }
     }
     fn seen(&mut self) {
-        (self.missing, self.tries, self.last_try) = (None, 0, None);
+        (self.missing, self.tries, self.last_try, self.patience) = (None, 0, None, OUTAGE);
     }
     /// Missing for too long, or tried in vain too often.
     fn over(&self) -> bool {
-        self.missing.is_some_and(|t| t.elapsed() > OUTAGE) || self.tries >= TRIES && self.last_try.is_some_and(|t| t.elapsed() > BETWEEN_TRIES)
+        self.missing.is_some_and(|t| t.elapsed() > self.patience) || self.tries >= TRIES && self.last_try.is_some_and(|t| t.elapsed() > BETWEEN_TRIES)
     }
     fn due(&self) -> bool {
         self.missing.is_some_and(|t| t.elapsed() >= SETTLE) && self.tries < TRIES && self.last_try.is_none_or(|t| t.elapsed() > BETWEEN_TRIES)
@@ -104,15 +124,19 @@ struct Seen {
 struct Live {
     req: GoLive,
     pid: Option<u32>,
+    since: Option<Ms>,
 }
 
 #[derive(Default)]
 struct State {
     place: String,
-    voice: Option<Want<()>>,
+    /// Since when we are in it.
+    voice: Option<Want<Option<Began>>>,
     watches: Vec<Want<Seen>>,
     live: Option<Want<Live>>,
     came_back: Option<u64>,
+    /// When the app went down (ms), until something runs again.
+    down: Option<i64>,
     /// Sessions from before the computer slept for long: not looked at.
     stale: Vec<Weak<Session>>,
     written: Option<(Doing, Instant)>,
@@ -127,6 +151,15 @@ impl State {
         self.voice = None;
         self.watches.clear();
         self.live = None;
+    }
+    /// Voice and watching go on at another device of ours now: what is missing here is over.
+    fn elsewhere(&mut self) {
+        self.voice.take_if(|v| v.missing.is_some());
+        self.watches.retain(|w| w.missing.is_none());
+    }
+    /// When what is missing `since` was lost (ms).
+    fn lost_at(&self, since: Option<Instant>) -> i64 {
+        self.down.unwrap_or_else(|| chat::now_ms() - since.map_or(0, |t| t.elapsed().as_millis() as i64))
     }
 }
 
@@ -150,15 +183,6 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// Beside the saved places. Test runs start several apps: only with a file of their own
-/// (STREAMER_APP_TEST_COME_BACK).
-fn file() -> Option<std::path::PathBuf> {
-    if super::testing() {
-        return std::env::var_os("STREAMER_APP_TEST_COME_BACK").map(Into::into);
-    }
-    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Backseat").join("comeback.json"))
-}
-
 /// Whether what was saved is still to be brought back at `now`.
 fn fresh(s: &Saved, now: u64) -> bool {
     // A clock set back meanwhile: not known how long ago, so not.
@@ -173,11 +197,12 @@ pub fn start(app: &Arc<App>) {
     if off() {
         return;
     }
-    if let Some(path) = file() {
+    if let Some(path) = crate::paths::come_back() {
         let saved = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Saved>(&t).ok());
         let _ = std::fs::remove_file(&path);
         if let Some(s) = saved {
             if fresh(&s, now()) {
+                let began = s.voice_since.map(|at| from_unix(at, now()));
                 let d = s.doing;
                 eprintln!("come back: the app went down {} s ago; voice {}, {} streams", now().saturating_sub(s.at), d.voice, d.watches.len());
                 if d.voice {
@@ -185,9 +210,10 @@ pub fn start(app: &Arc<App>) {
                 }
                 let mut st = app.come_back.state.lock().unwrap();
                 st.place = d.place;
-                st.voice = d.voice.then(|| Want::lost(()));
+                st.voice = d.voice.then(|| Want::lost(began));
                 st.watches = d.watches.into_iter().map(|who| Want::lost(Seen { who, id: 0 })).collect();
                 st.came_back = Some(now());
+                st.down = Some(s.at as i64 * 1000);
             } else {
                 eprintln!("come back: too long ago, or it went down right after coming back; not this time");
             }
@@ -232,12 +258,15 @@ fn tick(app: &Arc<App>) {
     let all = sessions(app);
     let prefs = *app.voice_prefs.lock().unwrap();
     let cb = &app.come_back;
+    let elsewhere = super::devices::elsewhere(app).is_some();
+    let mut lost = None;
     let mut start_voice = None;
     let mut start_watch = None;
     let mut start_live = None;
     {
         // The keys are read before the lock below is taken.
-        let keys: Vec<Vec<(u64, String, String)>> = all.iter().map(|(_, s)| super::chats::chat_peers(&s.room)).collect();
+        let keys: Vec<Vec<(u64, String, String)>> = all.iter().map(|(_, s)| super::chats::chat_linked(&s.room)).collect();
+        let ways: Vec<_> = all.iter().map(|(_, s)| s.chat().map(|c| c.stream_ways()).unwrap_or_default()).collect();
         let mut st = cb.state.lock().unwrap();
         // Set before `quit` takes the lock: nothing is noted or written after it.
         if app.quitting.load(Ordering::SeqCst) {
@@ -250,13 +279,16 @@ fn tick(app: &Arc<App>) {
             if !s.busy() || st.stale.iter().any(|w| w.as_ptr() == Arc::as_ptr(s)) {
                 continue;
             }
+            st.down = None;
             // Busy in another room now: that is what we do.
             if st.place != *place {
                 st.clear();
                 st.place = place.clone();
             }
             if s.voice().is_some() {
-                st.voice.get_or_insert_with(|| Want::running(())).seen();
+                let v = st.voice.get_or_insert_with(|| Want::running(None));
+                v.what = s.voice_began().or(v.what);
+                v.seen();
             }
             let peers = s.peers();
             for w in s.watching() {
@@ -279,7 +311,7 @@ fn tick(app: &Arc<App>) {
                     Some(l) if l.what.req.kind == req.kind && l.what.req.id == req.id => l.what.pid,
                     _ => window_pid(&req),
                 };
-                st.live = Some(Want::running(Live { req, pid }));
+                st.live = Some(Want::running(Live { req, pid, since: s.live_since(s.id) }));
             }
         }
         // What of it is missing.
@@ -300,6 +332,10 @@ fn tick(app: &Arc<App>) {
             if here.as_ref().is_none_or(|s| s.host().is_none()) {
                 l.missing.get_or_insert_with(Instant::now);
             }
+        }
+        // With nobody asked, it would end them there (`devices`).
+        if elsewhere {
+            st.elsewhere();
         }
         // Not while a try of it still runs: how that ends counts.
         if st.voice.as_ref().is_some_and(Want::over) && !cb.voice_busy.load(Ordering::SeqCst) {
@@ -325,11 +361,15 @@ fn tick(app: &Arc<App>) {
             if let Some(v) = st.voice.as_mut().filter(|v| v.due() && !settings) {
                 if !cb.voice_busy.swap(true, Ordering::SeqCst) {
                     v.tried();
-                    start_voice = Some(s.clone());
+                    let since = v.missing;
+                    start_voice = Some((s.clone(), v.what));
+                    lost = Some(st.lost_at(since));
                 }
             }
-            let keys = all.iter().position(|(_, x)| Arc::ptr_eq(x, &s)).map(|i| &keys[i]);
+            let at = all.iter().position(|(_, x)| Arc::ptr_eq(x, &s));
+            let (keys, ways) = (at.map(|i| &keys[i]), at.map(|i| &ways[i]));
             let live_now: Vec<_> = s.peers().into_iter().filter(|p| p.streaming && p.id != s.id).collect();
+            let mut watch_lost = None;
             for w in st.watches.iter_mut().filter(|w| w.due()) {
                 let them = live_now.iter().filter(|p| {
                     let key = keys.and_then(|k| k.iter().find(|(id, ..)| *id == p.id)).map(|(_, k, _)| k.as_str());
@@ -337,12 +377,21 @@ fn tick(app: &Arc<App>) {
                 });
                 // The newest of them: an older one may be a place of theirs still kept.
                 let Some(p) = them.max_by_key(|p| p.id) else { continue };
+                // On a relay that takes no streams: it waits for a direct way, and is not tried in vain.
+                if ways.and_then(|w| w.get(&p.id)) == Some(&false) {
+                    w.patience = DIRECT_WAY;
+                    continue;
+                }
                 if cb.watch_busy.swap(true, Ordering::SeqCst) {
                     break;
                 }
                 w.tried();
+                watch_lost = w.missing;
                 start_watch = Some((s.clone(), p.id, w.what.who.quality.clone()));
                 break;
+            }
+            if start_watch.is_some() {
+                lost = lost.or(Some(st.lost_at(watch_lost)));
             }
             if let Some(l) = st.live.as_mut().filter(|l| l.due()) {
                 if !cb.live_busy.swap(true, Ordering::SeqCst) {
@@ -353,10 +402,13 @@ fn tick(app: &Arc<App>) {
         }
         write(&mut st, prefs, false);
     }
-    if let Some(s) = start_voice {
+    if lost.is_some() {
+        super::devices::coming_back(lost);
+    }
+    if let Some((s, began)) = start_voice {
         run(app, |a| &a.come_back.voice_busy, move |a| {
             eprintln!("come back: joining voice in {} again", s.room);
-            super::join_voice_of(a, s)
+            super::join_voice_of(a, s, began)
         });
     }
     if let Some((s, id, quality)) = start_watch {
@@ -376,7 +428,7 @@ fn tick(app: &Arc<App>) {
                 return Err("the window we streamed is gone".into());
             }
             eprintln!("come back: streaming in {} again", s.room);
-            s.start_streaming(super::live_config(&l.req)?).map(|_| ())
+            s.start_streaming_since(super::live_config(&l.req)?, l.since).map(|_| ())
         });
     }
 }
@@ -391,8 +443,15 @@ fn run(app: &Arc<App>, busy: fn(&App) -> &AtomicBool, f: impl FnOnce(&Arc<App>) 
     }
     let done = Done(app.clone(), busy);
     let _ = std::thread::Builder::new().name("come-back-one".into()).spawn(move || {
-        if let Err(e) = f(&done.0) {
+        let app = done.0.clone();
+        let r = f(&app);
+        drop(done);
+        if let Err(e) = r {
             eprintln!("come back: {e}");
+        }
+        // Nothing came back (or it was left meanwhile): what the person starts next is no return.
+        if !starting(&app) && !super::devices::busy(&app) {
+            super::devices::coming_back(None);
         }
     });
 }
@@ -412,7 +471,7 @@ fn window_pid(req: &GoLive) -> Option<u32> {
 
 /// Saves what we do for a next start, when it changed or the last time is old.
 fn write(st: &mut State, prefs: (bool, bool), force: bool) {
-    let Some(path) = file() else { return };
+    let Some(path) = crate::paths::come_back() else { return };
     let doing = Doing { place: st.place.clone(), voice: st.voice.is_some(), mic_off: prefs.0, sound_off: prefs.1, watches: st.watches.iter().map(|w| w.what.who.clone()).collect() };
     if !doing.voice && doing.watches.is_empty() {
         if st.written.take().is_some() {
@@ -423,7 +482,7 @@ fn write(st: &mut State, prefs: (bool, bool), force: bool) {
     if !force && st.written.as_ref().is_some_and(|(d, t)| *d == doing && t.elapsed() < HEARTBEAT) {
         return;
     }
-    let saved = Saved { at: now(), came_back: st.came_back, doing };
+    let saved = Saved { at: now(), came_back: st.came_back, voice_since: st.voice.as_ref().and_then(|v| v.what).map(|b| to_unix(b, now())), doing };
     let tmp = path.with_extension("json.tmp");
     let r = serde_json::to_string(&saved).map_err(|e| e.to_string()).and_then(|t| std::fs::write(&tmp, t).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|e| e.to_string()));
     if let Err(e) = r {
@@ -431,6 +490,11 @@ fn write(st: &mut State, prefs: (bool, bool), force: bool) {
     }
     // Noted in any case: a disk that refuses is not asked every second.
     st.written = Some((saved.doing, Instant::now()));
+}
+
+/// Whether voice or a watch is being brought back right now.
+pub(crate) fn starting(app: &App) -> bool {
+    [&app.come_back.voice_busy, &app.come_back.watch_busy].iter().any(|b| b.load(Ordering::SeqCst))
 }
 
 /// The voice was left on purpose.
@@ -448,10 +512,16 @@ pub(crate) fn unwatched(app: &App, streamer: u64) {
     app.come_back.state.lock().unwrap().watches.retain(|w| w.what.id != streamer);
 }
 
-/// A watch of `streamer` in the room of `s` ended. It comes back only if the streamer dropped
-/// out of the room, or the room went with its watches; not after our Stop or theirs.
+/// Whether a watch that ended for this `reason` is over. Not when the streamer dropped out of the
+/// room, the room went with its watches, or the pair is on a relay that takes no streams until it
+/// finds a direct way again.
+fn for_good(reason: &str) -> bool {
+    !matches!(reason, "the streamer left" | "left the room" | RELAY_NO_STREAM)
+}
+
+/// A watch of `streamer` in the room of `s` ended: after our Stop or theirs it does not come back.
 pub(crate) fn watch_ended(app: &App, s: Option<&Session>, streamer: u64, reason: &str) {
-    if matches!(reason, "the streamer left" | "left the room") {
+    if !for_good(reason) {
         return;
     }
     let mut st = app.come_back.state.lock().unwrap();
@@ -509,7 +579,7 @@ pub(crate) fn quit(app: &App) {
     let mut st = app.come_back.state.lock().unwrap();
     if app.come_back.updating.load(Ordering::SeqCst) {
         write(&mut st, prefs, true);
-    } else if let Some(path) = file() {
+    } else if let Some(path) = crate::paths::come_back() {
         let _ = std::fs::remove_file(path);
         st.written = None;
     }
@@ -521,7 +591,7 @@ mod tests {
     use super::*;
 
     fn saved(at: u64, came_back: Option<u64>) -> Saved {
-        Saved { at, came_back, doing: Doing { voice: true, ..Default::default() } }
+        Saved { at, came_back, voice_since: None, doing: Doing { voice: true, ..Default::default() } }
     }
 
     #[test]
@@ -530,13 +600,48 @@ mod tests {
         assert!(fresh(&saved(1000, None), 1300));
         assert!(!fresh(&saved(1000, None), 1301));
         assert!(!fresh(&saved(1000, None), 900), "a clock set back");
-        assert!(!fresh(&Saved { at: 1000, came_back: None, doing: Doing::default() }, 1000), "nothing was going on");
+        assert!(!fresh(&Saved { at: 1000, came_back: None, voice_since: None, doing: Doing::default() }, 1000), "nothing was going on");
+    }
+
+    /// The app was down for 90 s: they count too.
+    #[test]
+    fn the_time_in_voice_goes_on_after_a_restart() {
+        let began = Began { mine: since::now() - 600_500, room: Some(since::now() - 7_200_500) };
+        let kept = to_unix(began, 1_000_000);
+        assert_eq!(kept, (999_400, Some(992_800)));
+        let again = from_unix(kept, 1_000_090);
+        assert_eq!((super::super::secs_since(again.mine), super::super::secs_since(again.room.unwrap())), (690, 7290));
+        let old = r#"{"at":1,"came_back":null,"doing":{"place":"","voice":true,"mic_off":false,"sound_off":false,"watches":[]}}"#;
+        assert_eq!(serde_json::from_str::<Saved>(old).unwrap().voice_since, None, "saved by a version before");
     }
 
     #[test]
     fn a_run_that_died_right_after_coming_back_is_not_repeated() {
         assert!(!fresh(&saved(1059, Some(1000)), 1060));
         assert!(fresh(&saved(1060, Some(1000)), 1061));
+    }
+
+    #[test]
+    fn what_goes_on_at_another_device_does_not_come_back() {
+        let seen = |id| Seen { who: Watched { key: None, name: "Taras".into(), quality: None }, id };
+        let mut st = State { voice: Some(Want::lost(None)), watches: vec![Want::lost(seen(1)), Want::running(seen(2))], ..Default::default() };
+        st.elsewhere();
+        assert!(st.voice.is_none());
+        assert_eq!(st.watches.iter().map(|w| w.what.id).collect::<Vec<_>>(), [2], "what runs is not ended here");
+        st.voice = Some(Want::running(None));
+        st.elsewhere();
+        assert!(st.voice.is_some());
+        assert!((chat::now_ms() - st.lost_at(None)).abs() < 1000);
+        st.down = Some(7);
+        assert_eq!(st.lost_at(Some(Instant::now())), 7, "since the app went down, not since its start");
+    }
+
+    #[test]
+    fn a_watch_ended_by_the_way_there_comes_back() {
+        for reason in ["the streamer left", "left the room", RELAY_NO_STREAM] {
+            assert!(!for_good(reason), "{reason}");
+        }
+        assert!(for_good("stopped") && for_good("the streamer stopped"));
     }
 
     #[test]
@@ -564,17 +669,33 @@ mod tests {
         assert!(!w.over() && !w.due());
     }
 
+    #[test]
+    fn a_watch_waits_for_a_direct_way_longer_than_for_a_room() {
+        let ago = |s| Instant::now().checked_sub(Duration::from_secs(s));
+        let mut w = Want::lost(());
+        w.missing = ago(740);
+        assert!(w.over());
+        w.patience = DIRECT_WAY;
+        assert!(!w.over() && w.due(), "the direct try 10 minutes after the first ones found a way");
+        w.missing = ago(1201);
+        assert!(w.over());
+        w.seen();
+        w.missing = ago(740);
+        assert!(w.over(), "the next break is a new one");
+    }
+
     /// An update quits as Quit does, but what went on is kept for the new version.
     #[test]
     fn an_update_keeps_it_a_quit_does_not() {
-        let path = std::env::temp_dir().join(format!("backseat-come-back-{}.json", std::process::id()));
+        let dir = chat::test_folder::Folder::new("come-back");
+        let path = dir.join("comeback.json");
         std::env::set_var("STREAMER_APP_TEST_COME_BACK", &path);
         for update in [true, false] {
             let app = App::default();
             {
                 let mut st = app.come_back.state.lock().unwrap();
                 st.place = "s|r|n".into();
-                st.voice = Some(Want::running(()));
+                st.voice = Some(Want::running(None));
                 write(&mut st, (true, false), true);
             }
             assert!(path.exists());

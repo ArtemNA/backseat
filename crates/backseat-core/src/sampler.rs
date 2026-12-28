@@ -2,7 +2,7 @@
 //! so the UI never takes a series that another reader also drains.
 
 use media::marker::Marker;
-use media::session::Session;
+use media::session::{Held, Session};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -28,6 +28,10 @@ pub struct WatchStats {
     pub drop_busy: f64,
     pub latency_ms: f64,
     pub window_closed: bool,
+    /// Why no picture comes, by the streamer's own word, while none does. The window shows it in
+    /// the picture's place before the first one, the app over the last one after. Not in the API.
+    #[serde(skip)]
+    pub held: Option<&'static str>,
     /// What we asked for ("720p30 2000"), None for the streamer's own quality.
     pub quality: Option<String>,
     pub fullscreen: bool,
@@ -51,10 +55,13 @@ pub struct WatchStats {
     /// (then `embedded` is false too, but nothing is popped out yet).
     pub popped: bool,
     pub muted: bool,
+    /// How loud it is here, percent (100: as it comes). For the app, not the local API.
+    #[serde(skip)]
+    pub volume: u32,
     /// "AV1 · GPU", "AV1 · CPU (dav1d)", "H265 · GPU"; empty before video arrives.
     pub codec: String,
     /// The connection with the streamer: "connecting", "punching" (through the NAT),
-    /// "punched" (up through a punched hole) or "direct".
+    /// "punched" (up through a punched hole), "relayed" (over the relay) or "direct".
     pub link: &'static str,
     /// Of latency_ms: the way (capture to arrival here, network and jitter buffer), and the
     /// reserve the picture waits now against holds on the network (ms).
@@ -75,8 +82,8 @@ pub fn link_name(l: media::viewer::Link) -> &'static str {
         Link::Connecting => "connecting",
         Link::Punching => "punching",
         Link::Punched => "punched",
+        Link::Relayed => "relayed",
         Link::Direct => "direct",
-        Link::Failed => "failed",
     }
 }
 
@@ -121,7 +128,6 @@ struct Inner {
     session: Option<Weak<Session>>,
     watches: Vec<WatchStats>,
     live: Option<LiveStats>,
-    live_since: Option<Instant>,
     /// Per watch: frames decoded and presented at the last sample.
     last: HashMap<u64, (u64, u64, Instant)>,
     /// Per watch: frames taken by the video loop, dropped with the queue full, dropped while
@@ -175,6 +181,7 @@ impl Sampler {
                     x.popped = !st.embedded;
                 }
                 x.muted = w.viewer.muted();
+                x.volume = (w.viewer.volume() * 100.0).round() as u32;
             }
         }
         watches
@@ -251,6 +258,7 @@ fn overlay_text(w: &WatchStats, name: &str, lang: &str) -> String {
     let how = match w.link {
         "direct" => tr("direct", "напряму", "напрямую"),
         "punched" => tr("through a punched hole", "через пробиту діру", "через пробитую дыру"),
+        "relayed" => tr("over the relay server", "через сервер-ретранслятор", "через сервер-ретранслятор"),
         _ => String::new(),
     };
     if w.ping_ms > 0.0 {
@@ -290,37 +298,27 @@ fn badge_line(size: Option<(u32, u32)>, w: &WatchStats, _codec: &str) -> (String
     text.push_str(&format!("{rate:.0} fps{sep}{h}p"));
     (text, mode.is_some() && w.loss_pct < 2.0)
 }
-/// The UI language ("en", "uk", "ru"), set by the webview; for text drawn natively.
+/// The UI language ("en", "uk", "ru"), set by the UI; for text drawn natively.
 pub static UI_LANG: Mutex<String> = Mutex::new(String::new());
 
 /// The video window's line before the first frame.
-/// What went wrong before the first frame.
-#[derive(Clone, Copy)]
-enum Pending {
-    Connecting,
-    /// The streamer never sent its offer.
-    NoAnswer,
-    /// Offer and answer went through, the direct connection did not.
-    Network,
-    /// The direct connection failed; a hole in the NAT is being punched.
-    Punching,
+fn window_status(name: &str) -> String {
+    match UI_LANG.lock().unwrap().as_str() {
+        "uk" => format!("З'єднання з {name}…"),
+        "ru" => format!("Соединение с {name}…"),
+        _ => format!("Connecting to {name}…"),
+    }
 }
 
-fn window_status(name: &str, p: Pending) -> String {
-    let lang = UI_LANG.lock().unwrap().clone();
-    match (lang.as_str(), p) {
-        ("uk", Pending::Connecting) => format!("З'єднання з {name}…"),
-        ("uk", Pending::Punching) => format!("Прямого з'єднання з {name} немає: пробиваю NAT…"),
-        ("ru", Pending::Punching) => format!("Прямого соединения с {name} нет: пробиваю NAT…"),
-        (_, Pending::Punching) => format!("No direct connection to {name}: punching through the NAT…"),
-        ("uk", Pending::NoAnswer) => format!("{name} не відповів на запит. Спробуйте ще раз; якщо не допоможе, хай {name} перезапустить стрім."),
-        ("uk", Pending::Network) => format!("Немає прямого з'єднання з {name}. Мережа однієї зі сторін його блокує; допомогти може сервер TURN."),
-        ("ru", Pending::Connecting) => format!("Соединение с {name}…"),
-        ("ru", Pending::NoAnswer) => format!("{name} не ответил на запрос. Попробуйте ещё раз; если не поможет, пусть {name} перезапустит стрим."),
-        ("ru", Pending::Network) => format!("Нет прямого соединения с {name}. Сеть одной из сторон его блокирует; помочь может сервер TURN."),
-        (_, Pending::Connecting) => format!("Connecting to {name}…"),
-        (_, Pending::NoAnswer) => format!("{name} did not answer. Try again; if that does not help, {name} should restart the stream."),
-        (_, Pending::Network) => format!("No direct connection to {name}. A network on one side blocks it; a TURN server can help."),
+/// Why the streamer sends no picture now.
+fn held_text(held: Held) -> &'static str {
+    match (held, UI_LANG.lock().unwrap().as_str()) {
+        (Held::Many, "uk") => "У цього стріму вже найбільше глядачів, скільки можна. Побачиш його, коли хтось вийде.",
+        (Held::Many, "ru") => "У этого стрима уже столько зрителей, сколько можно. Увидишь его, когда кто-то выйдет.",
+        (Held::Many, _) => "This stream has as many viewers as it can. You will see it when someone leaves.",
+        (Held::Relay, "uk") => "Ви з'єднані через сервер, а він зараз стрімів не пропускає.",
+        (Held::Relay, "ru") => "Вы соединены через сервер, а он сейчас стримов не пропускает.",
+        (Held::Relay, _) => "You are connected over the relay server, and it takes no streams now.",
     }
 }
 
@@ -392,6 +390,7 @@ fn sample(inner: &Mutex<Inner>) {
             embedded: st.embedded,
             popped: w.viewer.window.is_some() && !st.embedded,
             muted: w.viewer.muted(),
+            volume: (w.viewer.volume() * 100.0).round() as u32,
             link,
             codec: w
                 .viewer
@@ -409,6 +408,8 @@ fn sample(inner: &Mutex<Inner>) {
             drop_busy: drops.2.saturating_sub(d0.2) as f64 / dt,
             latency_ms,
             window_closed: w.viewer.window_closed(),
+            // Only while none comes: the word that it goes on may be lost with the server's connection.
+            held: w.held.lock().unwrap().filter(|_| frames == f0).map(held_text),
             quality: w.quality.lock().unwrap().clone(),
             fullscreen: w.viewer.window.as_ref().map(|x| x.state().fullscreen).unwrap_or(false),
             topmost: w.viewer.window.as_ref().map(|x| x.state().topmost).unwrap_or(false),
@@ -430,13 +431,8 @@ fn sample(inner: &Mutex<Inner>) {
         if let Some(win) = &w.viewer.window {
             if w.viewer.stats.frames.load(Ordering::Relaxed) == 0 {
                 let name = names.get(&w.streamer).cloned().unwrap_or_default();
-                let p = match (w.viewer.ice_failed.load(Ordering::Relaxed), w.viewer.offered.load(Ordering::Relaxed)) {
-                    (false, _) if w.viewer.punching.load(Ordering::Relaxed) => Pending::Punching,
-                    (false, _) => Pending::Connecting,
-                    (true, false) => Pending::NoAnswer,
-                    (true, true) => Pending::Network,
-                };
-                win.set_status(&window_status(&name, p));
+                let held = watches.iter().find(|x| x.streamer == w.streamer).and_then(|x| x.held);
+                win.set_status(&held.map_or_else(|| window_status(&name), String::from));
             } else {
                 win.set_status("");
             }
@@ -526,7 +522,6 @@ fn sample(inner: &Mutex<Inner>) {
                 }
             })
             .collect();
-        let rate: HashMap<String, f64> = layers.iter().map(|l| (l.quality.clone(), l.mbit)).collect();
         let layer_of: HashMap<u64, String> = h.viewer_layers().into_iter().map(|(id, q)| (id, q.to_string())).collect();
         // Asked before the lock: get-stats waits on each viewer's webrtcbin, and the window
         // reads this lock every second (it froze while a connection was busy).
@@ -554,11 +549,7 @@ fn sample(inner: &Mutex<Inner>) {
                     .collect(),
             })
             .collect();
-        // STREAMER_DEBUG_UPLOAD_PER_LAYER counts each layer once however many watch it: the
-        // spoiled variant for the upload gate.
-        let upload_mbit = if std::env::var_os("STREAMER_DEBUG_UPLOAD_PER_LAYER").is_some() {
-            rate.values().sum()
-        } else {
+        let upload_mbit = {
             let mut total = 0.0;
             for q in &qs {
                 let (b0, t0) = i.sent.get(&q.id).copied().unwrap_or((q.bytes_sent, now));
@@ -590,9 +581,7 @@ fn sample(inner: &Mutex<Inner>) {
             i.upload_max = 0.0;
             i.minute = Some(now);
         }
-        let since = *i.live_since.get_or_insert(now);
         drop(i);
-        h.housekeeping();
         if std::env::var_os("STREAMER_APP_DEBUG_STATS").is_some() {
             eprintln!(
                 "stats: live encoder {} viewers {} upload {:.2} Mbit/s layers {}",
@@ -609,12 +598,11 @@ fn sample(inner: &Mutex<Inner>) {
             viewers,
             layers,
             upload_mbit,
-            since_secs: now.duration_since(since).as_secs(),
+            since_secs: s.live_since(s.id).map_or(0, crate::secs_since),
         }
     });
     let mut i = inner.lock().unwrap();
     if live.is_none() {
-        i.live_since = None;
         i.minute = None;
         i.rtt.clear();
         i.upload_max = 0.0;

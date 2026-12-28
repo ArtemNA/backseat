@@ -27,7 +27,7 @@ async fn start(key: Option<server::TempKey>) -> String {
 /// What the server says to a join: Ok(welcome id, resume token) or Err(error text).
 async fn join(url: &str, room: &str, name: &str, resume: Option<protocol::Resume>) -> (Ws, Result<(u64, String), String>) {
     let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-    let m = ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume };
+    let m = ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume, pass: vec![], hidden: None };
     ws.send(Message::Text(m.to_json().into())).await.unwrap();
     let r = match next(&mut ws, Duration::from_secs(2)).await {
         Some(ServerMsg::Welcome { id, token, .. }) => Ok((id, token.unwrap())),
@@ -238,4 +238,57 @@ async fn any_room_by_default() {
     let url = start(Some(key())).await;
     let (_a, made_up) = join(&url, "TWTGM4VCTH54", "Ann", None).await;
     assert!(made_up.is_ok(), "{made_up:?}");
+}
+
+/// Behind https the page has the same invite for a phone: a QR code, and the web app's link with it.
+#[tokio::test]
+async fn invite_page_for_phones() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(server::serve(listener, server::Server::with_temp(server::Config::default(), Some(key()))));
+    let get = |path: String, proto: &'static str| async move {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: example.org\r\nX-Forwarded-Proto: {proto}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        out
+    };
+    // As the web app reads it: the whole link, encoded once more.
+    let web = |link: &str| format!("var ua=navigator.userAgent,web=\"https://artemna.github.io/backseat/#join={}\"", server::percent_encode(link));
+    let page = get("/j/twtgm4vcthr7?title=%D0%86%D0%B3%D1%80%D0%B8%22%3Cb%3E".into(), "https").await;
+    assert!(page.contains("function qrSvg(") && page.contains(&web("https://example.org/j/TWTG-M4VC-THR7?title=%D0%86%D0%B3%D1%80%D0%B8%22%3Cb%3E")), "{page}");
+    assert!(page.contains("backseat://join/TWTGM4VCTHR7?title=%D0%86%D0%B3%D1%80%D0%B8%22%3Cb%3E&server=wss%3A%2F%2Fexample.org%2Fws"), "{page}");
+    let code = key().make(temp::now() + 3600);
+    let shown = code.as_bytes().chunks(4).map(|x| String::from_utf8_lossy(x).into_owned()).collect::<Vec<_>>().join("-");
+    let page = get(format!("/t/{code}"), "https").await;
+    assert!(page.contains(&web(&format!("https://example.org/t/{shown}"))), "{page}");
+    // The web app cannot ask a server without https; a room that has ended invites nobody.
+    let ended = key().make(temp::now() - 60);
+    for page in [get("/j/TWTGM4VCTHR7".into(), "http").await, get(format!("/t/{ended}"), "https").await] {
+        assert!(page.starts_with("HTTP/1.1 200") && page.contains("web=\"\""), "{page}");
+    }
+}
+
+/// The pages link to the code of the server that gave them, as its license asks.
+#[tokio::test]
+async fn pages_link_to_the_source_code() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for (own, link) in [(None, "href=\"https://github.com/ArtemNA/backseat\""), (Some("https://example.com/a?b=1&c=\"2"), "href=\"https://example.com/a?b=1&amp;c=&quot;2\"")] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = server::Server::with_temp(server::Config::default(), Some(key()));
+        assert!(server.set_source("javascript:alert(1)").is_err());
+        if let Some(own) = own {
+            server.set_source(own).unwrap();
+        }
+        tokio::spawn(server::serve(listener, server));
+        for path in ["/j/TWTG-M4VC-THR7".to_string(), format!("/t/{}", key().make(temp::now() + 3600))] {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            let mut page = String::new();
+            s.read_to_string(&mut page).await.unwrap();
+            assert!(page.contains(link), "{page}");
+        }
+    }
 }

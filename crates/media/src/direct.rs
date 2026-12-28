@@ -2,7 +2,7 @@
 //! invite, then an answer) through any messenger. The texts set up a control connection:
 //! WebRTC with only a data channel. It then carries what the server would, for these two
 //! only (see `Session::direct`): who streams, requests to watch, the opening of each stream
-//! and everything after it. Media goes in its own connections, as in a room.
+//! and everything after it. Media goes over the pair's one connection, as in a room.
 //!
 //! When the two NATs are one that keeps ports and one that changes them (a provider's CGNAT),
 //! the direct try fails as a rule: each text also names its side's NAT kind, and from its
@@ -88,9 +88,27 @@ fn link_key(inviter: &str, answerer: &str) -> Option<crate::udplink::Key> {
     Some(Sha256::new().chain_update(b"backseat direct link").chain_update(inviter.to_ascii_lowercase()).chain_update(answerer.to_ascii_lowercase()).finalize().into())
 }
 
+/// A hole through which the other side is not heard in this time is no way to them: a stranger's
+/// packet passed for theirs, or only one side got through. Its first frame comes within a
+/// second or two of the hole.
+const HOLE_HEARD_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+
+/// Nobody was heard through `link` for `within`, while `go()`.
+fn silent(link: &crate::udplink::UdpLink, within: Duration, go: &dyn Fn() -> bool) -> bool {
+    let t = Instant::now();
+    while t.elapsed() < within {
+        if link.heard() || !link.is_open() || !go() {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    !link.heard()
+}
+
 impl Control {
     pub fn new(ice: &IceConfig) -> Result<Arc<Self>, String> {
         let pipeline = gst::Pipeline::with_name("direct-control");
+        crate::keep_sctp_up();
         let webrtc = gst::ElementFactory::make("webrtcbin").build().map_err(|e| format!("webrtcbin: {e}"))?;
         webrtc.set_property_from_str("bundle-policy", "max-bundle");
         crate::ice::configure(&webrtc, ice);
@@ -245,6 +263,9 @@ impl Control {
     /// (the link once it heard the other side), those waiting first. False when they did not
     /// go that way or the other one does not work.
     fn move_off(&self, lost: u8) -> bool {
+        // Asked before `pending` is taken: webrtcbin answers under its own lock, and it holds that
+        // one while its "channel closed" comes here for `pending`.
+        let usable = lost != VIA_CHANNEL && self.channel_usable();
         let mut p = self.pending.lock().unwrap();
         if self.closed.load(Ordering::SeqCst) || self.via.load(Ordering::SeqCst) != lost {
             return false;
@@ -257,7 +278,7 @@ impl Control {
             }
             eprintln!("direct: the WebRTC channel is gone; the control messages move to the punched hole");
         } else {
-            if !self.channel_usable() {
+            if !usable {
                 return false;
             }
             let Some(c) = self.channel.lock().unwrap().clone() else { return false };
@@ -303,32 +324,55 @@ impl Control {
         let inviter = self.inviter.load(Ordering::SeqCst);
         let tag = their_token.and_then(|t| if inviter { link_key(&self.token, &t) } else { link_key(&t, &self.token) });
         let Some(tag) = tag else { return };
-        let Some(nat) = nat.filter(|n| n.worth(&theirs)) else { return };
+        let Some(mut nat) = nat.filter(|n| n.worth(&theirs)) else { return };
         self.punching.store(true, Ordering::SeqCst);
         let me = Arc::downgrade(self);
         std::thread::spawn(move || {
             let go = || me.upgrade().is_some_and(|c| !c.channel_open() && !c.closed.load(Ordering::SeqCst));
-            let got = nat.punch(&theirs, crate::punch::DIRECT_WINDOW, go);
+            let until = Instant::now() + crate::punch::DIRECT_WINDOW;
+            while let Some((sock, peer)) = nat.punch(&theirs, until, go) {
+                let Some(c) = me.upgrade() else { return };
+                eprintln!("direct: a hole is punched; the control messages go through it once the other side is heard");
+                let link = crate::udplink::UdpLink::start(sock, peer, tag);
+                c.use_link(link.clone());
+                drop(c);
+                if !silent(&link, HOLE_HEARD_WITHIN, &go) || !me.upgrade().is_some_and(|c| c.let_go(&link)) {
+                    if let Some(c) = me.upgrade() {
+                        c.punching.store(false, Ordering::SeqCst);
+                    }
+                    return;
+                }
+                eprintln!("direct: nobody is heard through the hole; punching on");
+            }
             let Some(c) = me.upgrade() else { return };
             c.punching.store(false, Ordering::SeqCst);
-            let Some((sock, peer)) = got else {
-                eprintln!("direct: no hole punched");
-                if !c.channel_open() && !c.closed.load(Ordering::SeqCst) {
-                    c.punch_failed.store(true, Ordering::SeqCst);
-                    // The WebRTC try failed too (its channel closed, or ICE failed): nothing
-                    // more will come, the session ends. Else it may still work (IPv6, a late
-                    // answer): it is left to it.
-                    use gst_webrtc::WebRTCICEConnectionState as S;
-                    let ice_failed = c.webrtc.property::<S>("ice-connection-state") == S::Failed;
-                    if c.channel_dead.load(Ordering::SeqCst) || ice_failed {
-                        c.close();
-                    }
+            eprintln!("direct: no hole punched");
+            if !c.channel_open() && !c.closed.load(Ordering::SeqCst) {
+                c.punch_failed.store(true, Ordering::SeqCst);
+                // The WebRTC try failed too (its channel closed, or ICE failed): nothing
+                // more will come, the session ends. Else it may still work (IPv6, a late
+                // answer): it is left to it.
+                use gst_webrtc::WebRTCICEConnectionState as S;
+                let ice_failed = c.webrtc.property::<S>("ice-connection-state") == S::Failed;
+                if c.channel_dead.load(Ordering::SeqCst) || ice_failed {
+                    c.close();
                 }
-                return;
-            };
-            eprintln!("direct: a hole is punched; the control messages go through it once the other side is heard");
-            c.use_link(crate::udplink::UdpLink::start(sock, peer, tag));
+            }
         });
+    }
+
+    /// The link through a hole that nobody was heard through goes; false when it is in use
+    /// after all.
+    fn let_go(&self, link: &Arc<crate::udplink::UdpLink>) -> bool {
+        // Under the lock that `use_link` chooses the messages' way under.
+        let _p = self.pending.lock().unwrap();
+        let mut l = self.link.lock().unwrap();
+        if link.heard() || !l.as_ref().is_some_and(|l| Arc::ptr_eq(l, link)) {
+            return false;
+        }
+        link.abandon();
+        *l = None;
+        true
     }
 
     /// The control messages over `link` (a punched hole): theirs come in as the channel's
@@ -380,6 +424,10 @@ impl Control {
             std::thread::spawn(move || {
                 let Some(c) = me.upgrade() else { return };
                 let mut p = c.pending.lock().unwrap();
+                // Let go just before (`let_go`): the messages wait for the next hole.
+                if c.link.lock().unwrap().is_none() {
+                    return;
+                }
                 if c.via.compare_exchange(0, VIA_LINK, Ordering::SeqCst, Ordering::SeqCst).is_ok() || c.via.load(Ordering::SeqCst) == VIA_LINK {
                     let l = c.link.lock().unwrap().clone();
                     if let Some(l) = l {
@@ -598,6 +646,7 @@ impl Control {
 
 impl Drop for Control {
     fn drop(&mut self) {
+        crate::chat::drop_data(&self.pipeline);
         let _ = self.pipeline.set_state(gst::State::Null);
     }
 }
@@ -653,6 +702,42 @@ mod tests {
         let broken = format!("{}\n{}", &t[..20], &t[20..]);
         assert_eq!(unpack(&broken).unwrap(), m);
         assert!(unpack("hello").is_err());
+    }
+
+    /// Someone else's probe taken for the other side's (another pair behind the same address):
+    /// nobody is heard through that hole, and the punch goes on until the two meet.
+    #[test]
+    fn a_strangers_probe_does_not_end_the_punch() {
+        gst::init().unwrap();
+        let ice = crate::config::IceConfig { stun: None, ..Default::default() };
+        let (a, b) = (Control::new(&ice).unwrap(), Control::new(&ice).unwrap());
+        a.inviter.store(true, Ordering::SeqCst);
+        let nat = crate::punch::DirectNat::on_loopback(true);
+        let easy = nat.text();
+        let to = easy.strip_prefix("easy ").unwrap().to_string();
+        *a.nat.lock().unwrap() = Some(nat);
+        *b.nat.lock().unwrap() = Some(crate::punch::DirectNat::on_loopback(false));
+        let stranger = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        a.punch(Some("hard 127.0.0.1".into()), Some(b.token.clone()));
+        let t = Instant::now();
+        while a.link.lock().unwrap().is_none() && t.elapsed() < Duration::from_secs(20) {
+            stranger.send_to(b"BSP1-probe", &to).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(a.link.lock().unwrap().is_some(), "the stranger's probe was not taken: nothing is tested");
+        a.send("hello");
+        b.punch(Some(easy), Some(a.token.clone()));
+        let got = Arc::new(Mutex::new(Vec::<String>::new()));
+        let g = got.clone();
+        b.on_message(move |m| g.lock().unwrap().push(m));
+        let t = Instant::now();
+        while (got.lock().unwrap().is_empty() || !a.is_open() || !b.is_open()) && t.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(*got.lock().unwrap(), vec!["hello".to_string()]);
+        assert!(a.is_open() && b.is_open());
+        a.close();
+        b.close();
     }
 
     #[test]

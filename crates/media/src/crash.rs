@@ -9,29 +9,28 @@
 //!
 //! The record of a fault or an abort is written by a thread of its own (a full stack: the
 //! faulting one may have overflowed its own; a timeout of `WRITE_WAIT`: a lock the crash left
-//! held could stall it, and the process must still end). Not recorded: Rust's own aborts
+//! held could stall it, and the process must still end). The dump itself is written by a process
+//! of its own, this program started for that alone (`write_if_asked`): MiniDumpWriteDump stops
+//! every other thread of the process it is of, and loads DLLs in the one it runs in. In the
+//! crashed process it waited for ever for a loader lock whose holder it had stopped: an empty
+//! dump and a process that never ended (2026-12-26). Not recorded: Rust's own aborts
 //! (`std::process::abort`, out of memory, a panic while panicking, a panic out of a callback
 //! that cannot unwind) go through `__fastfail`, which passes no filter (a panic still leaves
 //! its line first); nor do the C runtime's own fast fails (`/GS`, CFG, heap corruption).
 //! Reading a dump needs the PDB of that exact build.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Dumps kept, the newest.
 pub const KEEP: usize = 3;
-
-pub fn dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("STREAMER_CRASH_DIR") {
-        return PathBuf::from(d);
-    }
-    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Backseat").join("crashes")
-}
 
 /// Starts the records: `log` the log file (None: stderr), `who` names the dumps.
 /// STREAMER_DEBUG_NO_CRASH_RECORD (the spoiled variant): none. STREAMER_DEBUG_CRASH_AFTER=SECS
 /// (tests): a thread named "crash-test" faults after SECS seconds; =abort:SECS calls the C
 /// abort(); =panic:SECS panics (and the process ends, as for a panic on the main thread);
-/// =overflow:SECS overflows its stack; =two:SECS: two threads fault at once.
+/// =overflow:SECS overflows its stack; =two:SECS: two threads fault at once; =loader:SECS
+/// faults while another thread loads DLLs all the time (holds Windows' loader lock).
+/// STREAMER_DEBUG_DUMP_INSIDE (the spoiled variant): the crashed process writes its dump itself.
 pub fn install(log: Option<&Path>, who: &'static str) {
     if std::env::var_os("STREAMER_DEBUG_NO_CRASH_RECORD").is_none() {
         imp::install(log, who);
@@ -58,10 +57,31 @@ pub fn install(log: Option<&Path>, who: &'static str) {
                     fault();
                     let _ = other.map(|h| h.join());
                 }
+                "loader" => {
+                    imp::load_all_the_time();
+                    fault();
+                }
                 _ => fault(),
             }
         });
     }
+}
+
+/// Becomes the process that writes a crashed one's dump and never returns when the command line
+/// asks for it; else returns at once. First thing in `main` of every program that calls
+/// `install`, or its dumps are not written.
+pub fn write_if_asked() {
+    #[cfg(windows)]
+    if let Some(a) = std::env::args().skip(1).find_map(|a| a.strip_prefix(imp::SWITCH).map(str::to_string)) {
+        std::process::exit(imp::write_for(&a));
+    }
+}
+
+/// Tests only: the dump of a running process of ours that hangs (or of this one) to `path`, by a
+/// process of its own; waits for it. One that takes too long ends the process it is of.
+#[cfg(windows)]
+pub fn dump_running(pid: u32, path: &Path) -> Result<(), String> {
+    imp::dump_from_outside(pid, 0, 0, path)
 }
 
 /// A write through a null pointer: an access violation in our own code.
@@ -88,7 +108,12 @@ mod imp {
     use std::time::{Duration, Instant};
 
     /// How long the faulting thread waits for the record (then the process ends anyway).
-    const WRITE_WAIT_MS: u32 = 10_000;
+    const WRITE_WAIT_MS: u32 = 20_000;
+    /// How long the writing process takes at most: then it ends the crashed one, whose threads
+    /// it may have stopped, and itself. Under WRITE_WAIT_MS, which those cannot see pass.
+    const WRITER_LIMIT: Duration = Duration::from_secs(15);
+    /// The writing process's argument: this, then "pid,thread,exception,path".
+    pub const SWITCH: &str = "--write-crash-dump=";
     /// Panic lines written at most (caught panics repeat; the log has its own cap).
     const PANIC_BYTES_MAX: u64 = 256 * 1024;
 
@@ -148,6 +173,10 @@ mod imp {
         fn GetModuleFileNameW(module: isize, name: *mut u16, size: u32) -> u32;
         fn GetThreadDescription(thread: isize, desc: *mut *mut u16) -> i32;
         fn LocalFree(p: *mut c_void) -> *mut c_void;
+        fn OpenProcess(access: u32, inherit: i32, id: u32) -> isize;
+        fn TerminateProcess(process: isize, code: u32) -> i32;
+        fn GetModuleHandleA(name: *const u8) -> isize;
+        fn GetProcAddress(module: isize, name: *const u8) -> *const c_void;
     }
     #[link(name = "dbghelp")]
     extern "system" {
@@ -165,7 +194,7 @@ mod imp {
     }
 
     pub fn install(log: Option<&Path>, who: &'static str) {
-        let dumps = super::dir();
+        let dumps = crate::paths::crashes();
         let _ = std::fs::create_dir_all(&dumps);
         rotate(&dumps);
         let log = log.and_then(|p| std::fs::OpenOptions::new().append(true).open(p).ok()).map(Mutex::new);
@@ -295,23 +324,98 @@ mod imp {
         }
         let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         let path = w.dumps.join(format!("{}-{}-{}.dmp", w.who, d.as_secs(), GetCurrentProcessId()));
-        let Ok(file) = std::fs::File::create(&path) else {
-            say(w, "dump not written (no file)");
-            return 0;
-        };
-        let info = (!p.is_null()).then(|| DumpException { thread: tid, pointers: p, client: 0 });
+        let inside = std::env::var_os("STREAMER_DEBUG_DUMP_INSIDE").is_some();
+        let done = if inside { write_dump(GetCurrentProcess(), GetCurrentProcessId(), tid, p as usize, false, &path) } else { dump_from_outside(GetCurrentProcessId(), tid, p as usize, &path) };
+        match done {
+            Ok(()) => say(w, &format!("dump {}", path.display())),
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                say(w, &format!("dump not written ({e})"));
+            }
+        }
+        0
+    }
+
+    /// The program that writes the dump (`write_if_asked`): this one.
+    #[cfg(not(test))]
+    fn writer(what: &str) -> std::io::Result<std::process::Command> {
+        let mut c = std::process::Command::new(std::env::current_exe()?);
+        c.arg(format!("{SWITCH}{what}"));
+        Ok(c)
+    }
+
+    /// Has a process of its own write the dump of `pid` to `path`, and waits for it; `tid` and
+    /// `pointers`: its exception's (0: none).
+    pub fn dump_from_outside(pid: u32, tid: u32, pointers: usize, path: &Path) -> Result<(), String> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let what = format!("{pid},{tid},{pointers},{}", path.display());
+        // Nothing of ours goes to it: a video process's output is its link to the app.
+        let mut child = writer(&what)
+            .and_then(|mut c| c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).creation_flags(CREATE_NO_WINDOW).spawn())
+            .map_err(|e| format!("its writer did not start: {e}"))?;
+        unsafe { WaitForSingleObject(child.as_raw_handle() as isize, WRITE_WAIT_MS - 1000) };
+        match child.try_wait() {
+            Ok(Some(s)) if s.success() => Ok(()),
+            Ok(Some(s)) => Err(format!("its writer ended with {s}")),
+            _ => {
+                let _ = child.kill();
+                Err("its writer took too long".into())
+            }
+        }
+    }
+
+    /// The writing process: the dump of the process, thread and exception in `what`; its exit code.
+    pub fn write_for(what: &str) -> i32 {
+        let mut p = what.splitn(4, ',');
+        let mut number = || p.next().and_then(|v| v.parse::<usize>().ok());
+        let (Some(pid), Some(thread), Some(pointers)) = (number(), number(), number()) else { return 2 };
+        let Some(path) = p.next() else { return 2 };
+        // PROCESS_QUERY_INFORMATION | VM_READ | DUP_HANDLE | SUSPEND_RESUME | TERMINATE
+        let process = unsafe { OpenProcess(0x0400 | 0x0010 | 0x0040 | 0x0800 | 0x0001, 0, pid as u32) };
+        if process == 0 {
+            return 3;
+        }
+        std::thread::spawn(move || {
+            std::thread::sleep(WRITER_LIMIT);
+            unsafe { TerminateProcess(process, 0xC000_0005) };
+            std::process::exit(4);
+        });
+        match write_dump(process, pid as u32, thread as u32, pointers, true, Path::new(path)) {
+            Ok(()) => 0,
+            Err(_) => 5,
+        }
+    }
+
+    /// The dump of `process` to `path`; `pointers`: its exception's (0: none), an address in the
+    /// crashed process (`outside`: not the one running this).
+    fn write_dump(process: isize, pid: u32, thread: u32, pointers: usize, outside: bool, path: &Path) -> Result<(), String> {
+        let file = std::fs::File::create(path).map_err(|e| format!("no file: {e}"))?;
+        let info = (pointers != 0).then(|| DumpException { thread, pointers: pointers as *mut ExceptionPointers, client: outside as i32 });
         let info_ptr = info.as_ref().map_or(std::ptr::null(), |i| i as *const DumpException);
         // MiniDumpWithIndirectlyReferencedMemory | WithUnloadedModules | WithThreadInfo
         let kind = 0x40 | 0x20 | 0x1000;
-        let ok = MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file.as_raw_handle() as isize, kind, info_ptr, std::ptr::null(), std::ptr::null());
-        drop(file);
-        if ok == 0 {
-            let _ = std::fs::remove_file(&path);
-            say(w, "dump not written");
-        } else {
-            say(w, &format!("dump {}", path.display()));
-        }
-        0
+        let ok = unsafe { MiniDumpWriteDump(process, pid, file.as_raw_handle() as isize, kind, info_ptr, std::ptr::null(), std::ptr::null()) };
+        (ok != 0).then_some(()).ok_or_else(|| "MiniDumpWriteDump failed".into())
+    }
+
+    /// Tests only: a thread that holds the loader lock nearly all the time from now on, letting
+    /// go of it for moments, as one that loads many DLLs does.
+    pub fn load_all_the_time() {
+        type Lock = unsafe extern "system" fn(u32, *mut u32, *mut usize) -> i32;
+        type Unlock = unsafe extern "system" fn(u32, usize) -> i32;
+        let ntdll = unsafe { GetModuleHandleA(c"ntdll.dll".as_ptr().cast()) };
+        let (lock, unlock) = unsafe { (GetProcAddress(ntdll, c"LdrLockLoaderLock".as_ptr().cast()), GetProcAddress(ntdll, c"LdrUnlockLoaderLock".as_ptr().cast())) };
+        assert!(!lock.is_null() && !unlock.is_null(), "no loader lock to hold");
+        let (lock, unlock): (Lock, Unlock) = unsafe { (std::mem::transmute(lock), std::mem::transmute(unlock)) };
+        std::thread::spawn(move || loop {
+            let mut cookie = 0;
+            unsafe { lock(0, std::ptr::null_mut(), &mut cookie) };
+            std::thread::sleep(Duration::from_millis(100));
+            unsafe { unlock(0, cookie) };
+            std::thread::sleep(Duration::from_millis(1));
+        });
+        std::thread::sleep(Duration::from_millis(300));
     }
 
     /// Records this crash (`p`: its exception; null: an abort) on a thread of its own and
@@ -352,10 +456,100 @@ mod imp {
     extern "C" fn on_abort(_sig: i32) {
         record(std::ptr::null_mut());
     }
+
+    /// The tests' program is not ours: it is asked for `tests::writes_a_dump`, which finds the
+    /// rest in a filter that fits no test.
+    #[cfg(test)]
+    fn writer(what: &str) -> std::io::Result<std::process::Command> {
+        let mut c = std::process::Command::new(std::env::current_exe()?);
+        c.args(["--ignored", "--exact", "crash::imp::tests::writes_a_dump", "--", &format!("{SWITCH}{what}")]);
+        Ok(c)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        #[ignore = "the process that writes a dump, for the tests below"]
+        fn writes_a_dump() {
+            crate::crash::write_if_asked();
+        }
+
+        #[test]
+        #[ignore = "the process that crashes, for the tests below"]
+        fn crashes() {
+            // Set by the tests below only: `--include-ignored` runs this one too.
+            if std::env::var_os("STREAMER_DEBUG_CRASH_AFTER").is_some() {
+                crate::crash::install(None, "test");
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        }
+
+        /// A process that crashes as `how` says: whether it ended by itself in time, and how big
+        /// its dump is.
+        fn crash(how: &str) -> (bool, Option<u64>) {
+            let dir = std::env::temp_dir().join(format!("backseat-crash-{}-{how}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut p = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "crash::imp::tests::crashes"])
+                .env("STREAMER_DEBUG_CRASH_AFTER", format!("{how}:0"))
+                .env("STREAMER_CRASH_DIR", &dir)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let t = Instant::now();
+            let ended = loop {
+                if p.try_wait().unwrap().is_some() {
+                    break true;
+                }
+                if t.elapsed() > Duration::from_secs(45) {
+                    let _ = p.kill();
+                    let _ = p.wait();
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            let size = std::fs::read_dir(&dir).ok().and_then(|d| d.flatten().find(|f| f.path().extension().is_some_and(|x| x == "dmp"))).and_then(|f| f.metadata().ok()).map(|m| m.len());
+            let _ = std::fs::remove_dir_all(&dir);
+            (ended, size)
+        }
+
+        /// The process ends and leaves a whole dump, also when another thread is just loading a
+        /// DLL: written from inside, the dump waited for that thread, which it had stopped.
+        #[test]
+        fn a_crash_leaves_a_dump_and_ends() {
+            for how in ["fault", "abort", "overflow", "loader"] {
+                let (ended, size) = crash(how);
+                assert!(ended, "{how}: did not end (dump {size:?})");
+                assert!(size.is_some_and(|s| s > 10_000), "{how}: dump {size:?}");
+            }
+        }
+
+        /// A process that only hangs leaves one too, and lives on.
+        #[test]
+        fn a_running_process_can_be_dumped() {
+            let path = std::env::temp_dir().join(format!("backseat-running-{}.dmp", std::process::id()));
+            let mut p = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "crash::imp::tests::crashes"])
+                .env("STREAMER_DEBUG_CRASH_AFTER", "fault:600")
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let done = crate::crash::dump_running(p.id(), &path);
+            let size = std::fs::metadata(&path).map(|m| m.len());
+            let lives = p.try_wait().unwrap().is_none();
+            let _ = p.kill();
+            let _ = p.wait();
+            let _ = std::fs::remove_file(&path);
+            assert!(done.is_ok() && lives && size.as_ref().is_ok_and(|s| *s > 10_000), "{done:?}, lives {lives}, dump {size:?}");
+        }
+    }
 }
 
 #[cfg(not(windows))]
 mod imp {
+    pub fn load_all_the_time() {}
     pub fn install(_log: Option<&std::path::Path>, _who: &'static str) {}
     pub fn c_abort() -> ! {
         std::process::abort()

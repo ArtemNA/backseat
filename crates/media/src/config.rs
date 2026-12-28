@@ -1,4 +1,4 @@
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Codec {
     H264,
     H265,
@@ -105,6 +105,11 @@ impl Quality {
         };
         Self { width, height, fps: self.fps.min(ceiling.fps), kbit }
     }
+
+    /// At most `most` kbit/s (a relay's limit); None: as it is.
+    pub fn within(self, most: Option<u32>) -> Self {
+        Self { kbit: most.map_or(self.kbit, |m| self.kbit.min(m)), ..self }
+    }
 }
 
 impl std::fmt::Display for Quality {
@@ -135,6 +140,8 @@ mod tests {
         let odd = Quality { kbit: 10000, ..ceiling };
         assert_eq!(Quality::parse_request("1080p60 9000", odd).unwrap().clamp_to(odd).kbit, 8000);
         assert!(Quality::parse_request("900p60", ceiling).is_err());
+        // Over a relay at most its limit, also the host's own quality.
+        assert_eq!((ceiling.within(Some(4000)).kbit, ask("720p30 2000").within(Some(4000)).kbit, ceiling.within(None)), (4000, 2000, ceiling));
     }
 }
 
@@ -158,16 +165,17 @@ pub enum Source {
 pub struct IceConfig {
     /// Public STUN server, as stun://host:port, or None for local candidates only.
     pub stun: Option<String>,
-    /// The user's own TURN server, as turn(s)://user:pass@host:port. Never logged.
-    pub turn: Option<String>,
     /// A punched hole for this connection (`crate::punch`): the ICE agent sits on its port
     /// and is told the other side's address there.
     pub pinned: Option<crate::punch::Pinned>,
+    /// Through the relay only: its addresses with the login, as turn(s)://user:pass@host:port
+    /// (`ice::turn_urls`). Never logged.
+    pub turn: Vec<String>,
 }
 
 impl Default for IceConfig {
     fn default() -> Self {
-        Self { stun: Some("stun://stun.l.google.com:19302".into()), turn: None, pinned: None }
+        Self { stun: Some("stun://stun.l.google.com:19302".into()), pinned: None, turn: vec![] }
     }
 }
 
@@ -184,7 +192,6 @@ pub struct HostConfig {
     /// The whole system's sound leaves out these programs (executable names, any case).
     pub audio_exclude: Vec<String>,
     pub source: Source,
-    pub ice: IceConfig,
 }
 
 #[derive(Clone, Debug)]
@@ -196,17 +203,10 @@ pub struct ViewerConfig {
     pub wait_keyframe: bool,
     /// Decoder element override, for comparisons.
     pub decoder: Option<String>,
-    /// Audio sink follows stream timing (drift correction). Video never syncs.
-    pub audio_sync: bool,
     /// Tests only: receive video but do not decode or show it.
     pub headless: bool,
-    /// Tests only: loss, a slow link or delay applied to traffic from the host.
-    pub impair: crate::netsim::Impairment,
-    pub ice: IceConfig,
-    /// Tests only: never answer the offer, like a stuck peer.
-    pub debug_never_answer: bool,
-    /// Tests only: neither send nor accept ICE candidates, so no path can exist.
-    pub debug_no_ice: bool,
+    /// Tests only: subscribes and takes nothing of what comes, like a stuck peer.
+    pub debug_never_take: bool,
     /// The stream's sound to the speakers through the shared output (with the voices), so
     /// a voice chat's echo canceller hears it too; ~20 ms later than through its own sink.
     /// Off: its own sink, as before voice chat existed.
@@ -220,12 +220,8 @@ impl Default for ViewerConfig {
             audio: true,
             wait_keyframe: false,
             decoder: None,
-            audio_sync: true,
             headless: false,
-            impair: Default::default(),
-            ice: IceConfig::default(),
-            debug_never_answer: false,
-            debug_no_ice: false,
+            debug_never_take: false,
             shared_audio: false,
         }
     }

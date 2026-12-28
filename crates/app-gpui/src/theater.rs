@@ -6,8 +6,10 @@
 //! is typed into the chat.
 
 use crate::i18n::t;
+use crate::ui::Keyed as _;
 use crate::{color, Shell};
 use backseat_core::{self as core, PeerView};
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -35,11 +37,18 @@ impl Shell {
         self.layout.theater && !self.narrow()
     }
 
+    /// The count at "Chat history" while it is closed: the room's unread messages, and those of the
+    /// private chat the box writes to (always so in a direct connection).
+    pub fn history_unread(&self) -> u32 {
+        let (cur, room) = (self.chat.current(), chat::room_conv(&self.snap.room));
+        core::chats::chat_unread_of(&room) + if cur == room { 0 } else { core::chats::chat_unread_of(&cur) }
+    }
+
     /// Once as theater comes on (each draw, before the chat is read): its box writes to the
     /// room, whose messages show over the picture, so a private chat open before goes back to
     /// the room's. Only then: one opened in theater stays (a person's "Write", the search).
     /// Not in a direct connection (its chat is the private one); not with something typed in
-    /// the box (the box is shared: a private draft would go to the room on Enter); not while
+    /// the box (its person is still writing it, and would find the box empty); not while
     /// files are being sent (on a failure they come back only to the chat they were for). Those
     /// skip it for this time in theater. Theater off (not a narrow window, where it only does
     /// not show) lets it run again next time.
@@ -57,7 +66,7 @@ impl Shell {
             return;
         }
         self.layout.theater_chat_done = true;
-        // Something typed, or files attached and not sent yet (a change of chat drops those).
+        // Something typed, or files attached and not sent yet (they would leave the box with their chat).
         let draft = (!self.chat.input.read(cx).value().trim().is_empty() || !self.chat.pending.is_empty()) && std::env::var_os("STREAMER_DEBUG_THEATER_IGNORES_DRAFT").is_none();
         let private = self.chat.home || self.chat.conv.is_some();
         if private && (draft || self.chat.preparing > 0) {
@@ -66,7 +75,7 @@ impl Shell {
             }
             return;
         }
-        if backseat_core::chats::enabled() && self.snap.direct.is_none() && private {
+        if self.snap.direct.is_none() && private {
             // The private chat's messages go at once (they are not the room's to show over
             // the picture until the room's come).
             self.chat.msgs.clear();
@@ -96,25 +105,18 @@ impl Shell {
     fn video_box(&self, id: u64, above: Vec<u64>, under: bool) -> impl IntoElement {
         let embedded = self.snap.watches.iter().find(|w| w.streamer == id).is_some_and(|w| w.embedded);
         let (core, placed) = (self.core.clone(), self.room.placed.clone());
-        canvas(
-            move |b, window, _| {
-                let s = window.scale_factor();
-                let rect = (embedded && f32::from(b.size.width) > 4.0 && f32::from(b.size.height) > 4.0).then(|| {
-                    ((f32::from(b.origin.x) * s).round() as i32, (f32::from(b.origin.y) * s).round() as i32, (f32::from(b.size.width) * s).round() as i32, (f32::from(b.size.height) * s).round() as i32)
-                });
-                let mut placed = placed.borrow_mut();
-                if placed.get(&id) != Some(&rect) {
-                    // The big one under the small ones, whichever of their processes is quicker.
-                    core::video_place_z(&core, id, rect, under);
-                    placed.insert(id, rect);
-                    for a in &above {
-                        placed.remove(a);
-                    }
+        div().size_full().on_prepaint(move |b, window, _| {
+            let rect = crate::ui::video_rect(embedded, b, window);
+            let mut placed = placed.borrow_mut();
+            if placed.get(&id) != Some(&rect) {
+                // The big one under the small ones, whichever of their processes is quicker.
+                core::video_place_z(&core, id, rect, under);
+                placed.insert(id, rect);
+                for a in &above {
+                    placed.remove(a);
                 }
-            },
-            |_, _, _, _| {},
-        )
-        .size_full()
+            }
+        })
     }
 
     /// A watched stream not on screen now: its video window away.
@@ -150,6 +152,9 @@ impl Shell {
             let id = p.id;
             div()
                 .id(SharedString::from(format!("theater-to-{id}")))
+                .keyed()
+                .min_w_0()
+                .truncate()
                 .px_2()
                 .py_1()
                 .rounded_md()
@@ -168,12 +173,13 @@ impl Shell {
             .items_center()
             .gap_2()
             .bg(rgb(color::side()))
-            .child(div().px_1p5().rounded_sm().bg(rgb(color::live())).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child("LIVE"))
-            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(main.as_ref().map(|p| p.name.clone()).unwrap_or_default()))
-            .child(div().w(px(1.)).h(px(18.)).bg(rgb(color::line())))
+            .child(div().flex_none().px_1p5().rounded_sm().bg(rgb(color::live())).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child("LIVE"))
+            .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(main.as_ref().map(|p| p.name.clone()).unwrap_or_default()))
+            .child(div().w(px(1.)).h(px(18.)).flex_none().bg(rgb(color::line())))
             .children(others.iter().map(|p| switch(p, cx)))
             .child(div().flex_1())
-            .child(div().text_xs().text_color(rgb(color::quiet())).child(t("theater.hint")))
+            .children(main.as_ref().and_then(|p| self.snap.watches.iter().find(|w| w.streamer == p.id)).map(|w| self.sound_control(w, true, cx)))
+            .children(main.as_ref().map(|p| self.fullscreen_button(p.id, cx)))
             .child(Button::new("theater-exit").cursor_pointer().small().icon(Icon::default().path("icons/minimize.svg")).label(t("theater.exit")).on_click(cx.listener(|s, _, _, cx| s.set_theater(false, cx))));
         let picture = div()
             .flex_1()
@@ -187,9 +193,9 @@ impl Shell {
         // Under the picture: the message box (what is written shows over the picture for a
         // while) and "Chat history", which leaves theater for the room with its history open.
         // STREAMER_DEBUG_THEATER_NO_BOX: none, as before (the spoiled variant).
-        let chat_room = backseat_core::chats::enabled() && std::env::var_os("STREAMER_DEBUG_THEATER_NO_BOX").is_none();
+        let chat_room = std::env::var_os("STREAMER_DEBUG_THEATER_NO_BOX").is_none();
         let bottom = chat_room.then(|| {
-            let unread = backseat_core::chats::chat_unread_rooms().get(&self.snap.room).copied().unwrap_or(0);
+            let unread = self.history_unread();
             div()
                 .id("theater-chat")
                 .flex_none()
@@ -201,6 +207,7 @@ impl Shell {
                 .child(
                     div()
                         .id("theater-history")
+                        .keyed()
                         .flex_none()
                         .mr_4()
                         .mb_4()

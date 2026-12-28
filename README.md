@@ -18,11 +18,13 @@
 </p>
 
 <p align="center">
-  <b>Try it now:</b> <a href="https://streamer-signaling.onrender.com/j/TWTG-M4VC-THR7?title=Backseat%20testing">Backseat testing</a> is a public room on our public test server, open to everyone.<br>
+  <b>Try it now:</b> <a href="https://streamer-signaling.onrender.com/j/TWTG-M4VC-THR7?title=Backseat%20testing&amp;#k=ZN8STGD6AMKGGAS43K8B5H1JRS">Backseat testing</a> is a public room on our public test server, open to everyone.<br>
   Want a room or a server of your own? <a href="../../issues">Ask for one</a>.
 </p>
 
 ![Watching a friend's stream](.github/readme/watching.png)
+
+<sub>The game in the pictures is [SuperTuxKart](https://supertuxkart.net), a free game ([credits](THIRD-PARTY.md#the-pictures-in-the-readme)).</sub>
 
 ## What it is
 
@@ -38,8 +40,8 @@ good connection) and the picture as sharp as your upload allows.
 
 ## Features
 
-- **Rooms by invite.** Create a room, send the invite link or code. Only people with the
-  invite get in. Your rooms stay in the list on the left.
+- **Rooms by invite.** Create a room, send the invite link. Only people with the invite
+  get in; someone who has just the code waits until you let them in. Your rooms stay in the list on the left.
 - **Voice chat** in every room: echo cancelling and noise suppression (speakers work, no
   headset needed), voice activity or push-to-talk, a volume for each person, mute anyone
   just for yourself, see the delay to each person, your microphone and speakers in the
@@ -48,12 +50,18 @@ good connection) and the picture as sharp as your upload allows.
   When two computers cannot reach each other directly, Backseat punches a hole through the
   NAT by itself, in a few seconds, with no relay server: the video and voice still go
   straight between you. This works when only one of you is behind such a NAT; when **both**
-  are (often both on mobile internet), it may not connect (not tested).
+  are (often both on mobile internet), it may not connect (not tested), unless the server
+  has [a relay](#a-relay-for-people-who-cannot-connect-directly-optional).
 - **Rooms keep going in the background.** Switch to another room while you watch, stream
   or talk: your stream, the video you watch and the voice go on, and are there as they
   were when you come back. Such a room has a green dot on the left. Every room in your
   list stays connected, so switching is instant; there the others see you as
   *In another room*.
+- **Invisible in a room, or offline there.** The room's menu (a right click on it) has both.
+  *Invisible here*: chat and notifications go on, and the others do not see you in the list,
+  until you join voice, stream or watch. *Go offline here*: no connection at all, until you
+  open the room. The server and the members' apps still know that an invisible one is there;
+  with someone on 0.6.0-beta.5 or older the chat waits until you are visible.
 - **Comes back by itself.** After a lost connection (up to 10 minutes) you are back in the
   room, in voice and at the stream you watched, and your own stream goes on. After a crash
   or an update (up to 5 minutes) too, except your own stream.
@@ -62,6 +70,9 @@ good connection) and the picture as sharp as your upload allows.
 - **Each viewer chooses.** Viewers can ask for less than you stream (for a slow
   connection), never more. One viewer's slow internet never slows the others down.
 - **A screen or one window**, with all sound, only that program's sound, or none.
+- **A look before you watch:** point at someone live and a small still picture of just what
+  they stream comes up, a new one every 30 seconds at most. It can be turned off in the
+  settings, for your own stream.
 - **Change the stream while live:** another window, resolution, frame rate or bitrate, and
   nobody has to reconnect.
 - **The stream comes first:** it fills the window's middle, new chat messages float over
@@ -80,15 +91,17 @@ good connection) and the picture as sharp as your upload allows.
   Formatting, code blocks with a copy button, link previews, files and pictures, replies,
   private chats and search. History is kept for 30 days on each computer.
 - **Protected:** chat and files are sealed with a post-quantum key exchange (X25519 +
-  ML-KEM-768) and signed keys; every connection checks the other side's certificate, so a
-  server in between gets nothing. Someone new under a name already known in the room (or
-  one that only looks the same) is marked in red, and their voice and stream wait for your
-  *Trust*.
+  ML-KEM-768) and signed keys; every connection checks the other side's certificate. An invite
+  link carries a secret that is not sent to the server, and in a room that has one, someone new without
+  it waits for your *Trust*. To be sure who is there, compare the **security code** with them in a call or
+  in person: *Security code* in their card. Someone new under a name already known in the room (or
+  one that only looks the same) is marked in red, and chat, files, voice and stream between
+  you wait for your *Trust*.
 - **No file comes by itself:** only pictures up to 5 MB from the people or rooms you
   allowed; anything else waits for your click. Received sound and video play in the app's
   own player.
 - **Your game, as in Discord:** Backseat shows the others the game you play (from your
-  Steam, Epic, GOG, Xbox or other library), and its button streams that game in one click
+  Steam, Epic, GOG, Xbox or other library), and its button streams that game in one click.
   Shown per room, or turned off everywhere.
 - **One connection per friend:** voice, streams, chat and files share it, so joining voice
   or opening a stream starts at once, and after a network drop it all comes back together.
@@ -96,10 +109,13 @@ good connection) and the picture as sharp as your upload allows.
 - **Light:** a native window drawn on the graphics card and no browser engine inside; the
   video plays in a process of its own, so a crash there does not take the app down.
   It needs nothing else installed.
-- **Stays out of the way:** it starts with Windows into the tray (you can turn that off),
-  and closing the window keeps it there. It updates itself.
+- **Stays out of the way:** it starts with Windows, with its window open or straight in the
+  tray (or not at all, if you turn that off), and closing the window keeps it there. It updates itself.
 - **Remote control:** an optional local API lets a phone, a Stream Deck or a script join
   rooms and voice, mute, start a stream and watch ([API.md](API.md)). Off by default.
+- **On a phone too:** voice, chat with files, your friends' streams and notifications in a
+  web app for iPhone, iPad and Android, as the same person as on your PC (see
+  [below](#on-a-phone-or-tablet)).
 - **Direct connection (beta):** two people can connect with no server at all (see below).
 - In **English, Ukrainian and Russian**.
 
@@ -115,7 +131,7 @@ good connection) and the picture as sharp as your upload allows.
    *More info → Run anyway*.
 2. Start Backseat and pick how to connect:
    - **A room on a signaling server** (the usual way, any number of people), or
-   - **Direct (beta)**, for two people without any server.
+   - **Connect directly, with no server**, for two people.
 
 ### Rooms
 
@@ -124,10 +140,10 @@ each other. No video goes through it. You can [run your own](#run-a-signaling-se
 few minutes, for free, or use one a friend runs.
 
 1. Enter the server address (like `wss://your-server.example.com/ws`) in
-   *Settings → General*, or on the join form.
+   *Settings → For developers*, or on the join form.
 2. *Create a room*, give it a name, and press the invite button next to the room name to
    copy the invite. Send it to your friends; the link opens Backseat right in that room.
-3. Press **Stream**, pick a screen or a window, and go live. Friends press **Watch**.
+3. Press **Start streaming**, pick a screen or a window, and go live. Friends press **Watch**.
 
 If the connection to the server drops for a moment, Backseat reconnects on its own and
 streams go on.
@@ -138,9 +154,9 @@ For two people, with no server at all. You swap two texts once, through any mess
 
 ![Direct connection](.github/readme/direct.png)
 
-1. You: *Direct (beta)* → **I invite** → *Make the invite*, and send the text to your
+1. You: *Connect directly, with no server* → **I invite** → *Make the invite*, and send the text to your
    friend.
-2. Your friend: *Direct (beta)* → **I have an invite**, pastes it, presses
+2. Your friend: *Connect directly, with no server* → **I have an invite**, pastes it, presses
    *Make the answer* and sends that text back.
 3. You paste the answer and press *Connect*. Done: either of you can now go live and the
    other can watch, both at once too, chat, and talk: *Join voice* in the side panel, as
@@ -165,6 +181,98 @@ Good to know before you use it:
   such addresses (often both on mobile internet), it may not connect. The same goes for
   rooms, since the video always goes directly between the two computers.
 - **Nothing is saved:** a direct connection does not appear in the rooms list.
+
+## On a phone or tablet
+
+*"Add a phone" on the PC is in Backseat 0.6 and later.*
+
+A web app, with nothing to get from a store: **<https://artemna.github.io/backseat/>**. It
+joins the same rooms, connects directly to the others as the PC app does, and has voice, chat
+(rooms and private, with files) and watching streams.
+
+**Install it.** Open the address on the phone:
+
+- *iPhone, iPad* (in Safari): **Share** → **Add to Home Screen**, leave *Open as Web App* on,
+  then open Backseat from the Home Screen. Notifications work only there (iOS 16.4 or newer).
+- *Android* (in Chrome): press **Install**, or choose *Install app* in the browser's menu.
+
+**Sign in as yourself.** The phone becomes you: the same key, rooms and chats.
+
+1. On the PC, with a room open or saved: *Settings → Profile → Add a phone*. A QR code shows
+   for 2 minutes. Show it to nobody and do not stream it.
+2. On the phone: *Sign in with a QR code*, point the camera at it.
+3. On the PC, say yes. The profile goes straight from the PC to the phone, encrypted; the
+   server does not see it.
+
+If the server refuses, the app says so: see [Phones and your server](#phones-and-your-server).
+Without the QR code, *Settings → Profile* on the PC saves the profile to a file that the phone
+can open (*Use a profile file*). That file holds your secret key: delete it afterwards.
+
+**No Backseat on a PC?** *Create a new profile* on the phone, then your name and an invite link from
+a friend. That profile is only on the phone: save its file when the app offers to. If you do have
+Backseat on a PC, use the QR code: a new profile is another person to your friends.
+
+**Join a room by its invite.** On the phone press *+*, *Scan a QR code*, and point it at the code on
+the invite's page, open on a computer. A link you got on the phone itself: on Android its button
+opens Backseat with the invite; on an iPhone no link can open the app, so copy it on that page and paste it after *+*.
+
+**One profile, two devices.** The others see one person. Chat works on both, and they give
+each other what one of them missed when both are online. What you read on one is read on the
+other, and a message nobody has yet can be cancelled on either (both on 0.6 or later). Voice and watching are on one at a
+time: the one that started last has it, and the other leaves by itself. You are asked first.
+
+**Notifications** come while the app is closed: the installed app asks about them once, when you
+have signed in, and they can be turned on and off in its *Settings*. Private messages and messages
+in rooms, and if you turn them on there, a stream that started and someone
+first in voice. Each is encrypted for
+your phone, and sent by the app of the member who wrote or started it.
+
+**Over a relay (TURN).** On mobile data a direct connection is often impossible. If the server has
+a [relay](#a-relay-for-people-who-cannot-connect-directly-optional), the phone uses it just as the Windows app does, by the server's
+settings: only when nothing direct works or at once, for what the server allows, and back to a direct
+connection once there is one: they look for it at least every ten minutes, or every hour if it keeps breaking. The app then shows *over the server* beside the person.
+
+**Stream the camera.** In a room press the camera at the top, look, choose the front or the back one, the
+sound and the best quality, then *Go live*. Up to 3 people watch at once over direct connections, and one
+over a relay that takes [small streams](#a-relay-for-people-who-cannot-connect-directly-optional). With the screen locked or the app in the background the stream is
+paused.
+
+What a phone cannot do:
+
+- **Stream its screen.** The browser does not give it to a page.
+- **Show every format.** That depends on the phone; one that shows no
+  H.265 or AV1 gets another from a streamer with a version that can send it.
+- **Speak from a locked iPhone.** Once it is locked you hear the others, but they do not hear
+  you until you unlock it. The app keeps the screen on while you are in voice.
+- **Save a big file on an iPhone.** Up to 150 MB; a larger video can only be played in the app.
+- **Set the volume of one person.** All the voices have one volume and the stream has another
+  (tap *In voice* at the bottom, where *Hold to talk* is too).
+
+## On a Mac or Linux
+
+There is no app for them, but the same page works in their browser:
+**<https://artemna.github.io/backseat/>**, *Open in the browser*. It looks like the Windows app and has
+voice, chat with files, streams and notifications.
+
+- **Stream a screen, a window or a tab:** *Start streaming*, over your name. The browser asks what to
+  show; you look at it, choose the best quality, up to 1080p at 60 fps and 20 Mbit/s, and start. Up to 3
+  people watch at once over direct connections, and one over a relay.
+- **Its sound** goes along where the browser gives it without the room's own voices in it: in Chrome that
+  of a tab, and on a Mac (macOS 14.2 or later) of the whole system. Safari and Firefox give none.
+
+- **Got an invite link?** *Open in the browser* on its page brings the invite along.
+- **New here?** *Create a new profile*, then your name and an invite link from a friend.
+- **Backseat on another device already?** *Use a profile file* (on the PC: *Settings → Profile*),
+  or show the QR code of *Add a phone* to the computer's camera. You stay the same person.
+- **Save the profile file.** A profile made in the browser is only there, and is lost when the
+  browser erases the site's data. Safari may do that after a week without a visit. *Settings →
+  Save the profile file*; whoever has that file can write as you.
+- **As an app of its own,** if you like: *Settings → Install as an app* (Chrome, Edge, Safari). The
+  one Safari puts in the Dock starts empty: open your profile file in it.
+
+A browser gets through fewer routers than the Windows app. When someone cannot be reached
+directly, a [relay](#a-relay-for-people-who-cannot-connect-directly-optional) on the server helps; a
+stream you watch goes over it only if the server allows all streams.
 
 ## Requirements
 
@@ -191,7 +299,8 @@ Good to know before you use it:
   one more viewer would not fit.
 - **Still no connection with someone?** Try another network on one side (a phone's hotspot,
   say) or restart your router; strict NATs on both sides are the usual reason.
-- **Logs** for bug reports: *Settings → General → Open the log folder*
+  Whoever runs the server can also add [a relay](#a-relay-for-people-who-cannot-connect-directly-optional).
+- **Logs** for bug reports: *Settings → For developers*, turn on *Developer mode*, *Open the log folder*
   (`%LOCALAPPDATA%\Backseat\logs`). Send the newest files with a description. If
   Backseat closed by itself, `%LOCALAPPDATA%\Backseat\crashes` has a dump of it; it holds
   the app's memory, so send it only to someone you trust.
@@ -202,7 +311,7 @@ Good to know before you use it:
 
 The server is small (`crates/server` in this repository) and needs no special hardware:
 it passes a few short messages per connection and no video. The same server works for
-any number of rooms.
+any number of rooms, with up to 16 devices in each.
 
 ### On a hosting service
 
@@ -227,8 +336,173 @@ with the same secret:
 cargo run --release -p server --bin maketemp -- --hours 24 --title "Friday games" --base https://YOUR-SERVICE-ADDRESS
 ```
 
-It prints a link like `https://YOUR-SERVICE-ADDRESS/t/XXXX-XXXX-XXXX-XXXX-XXXX` that opens
-like any invite. The server keeps no list: the end time and a signature are in the code.
+It prints a link like `https://YOUR-SERVICE-ADDRESS/t/XXXX-XXXX-XXXX-XXXX-XXXX#k=…` that opens
+like any invite. The server keeps no list: the end time and a signature are in the code. With
+`--forever` instead of `--hours` it is a room that does not end, for a server that opens only its
+owner's rooms (`STREAMER_OWNER_ROOMS=1`).
+
+### Updates without a break
+
+If your service starts the new server before it stops the old one, set `STREAMER_HANDOFF_URL` to
+`https://YOUR-SERVICE-ADDRESS`, and `STREAMER_TEMP_SECRET` as above. The old server then gives the
+people in the rooms to the new one, and an update does not interrupt voice or streams. Without
+this, everyone comes back by themselves after a few seconds.
+
+### A changed server
+
+The invite pages link to the source code of the server, by default this repository. If you run a
+changed server for others, the license asks you to give them its code: set `STREAMER_SOURCE_URL`
+to the address where it is.
+
+### A relay for people who cannot connect directly (optional)
+
+*Works with Backseat 0.6 and later.*
+
+Some networks let no direct connection through. The server can then hand out logins to a TURN
+server, which passes on the (encrypted) data of such a pair. While on it, the pair tries a direct
+connection beside it now and then, and moves there once that one holds, with no break in the voice.
+In the app such a friend has a server icon in voice. By default voice, chat and files up to 50 MB
+go through it, streams do not.
+
+It is off until you set `STREAMER_TURN` in the server's environment variables. Keep the keys and
+the room codes there, never in a repository.
+
+#### With Cloudflare
+
+Cloudflare Realtime gives 1000 GB a month for free, then takes $0.05 per GB
+([prices](https://developers.cloudflare.com/realtime/turn/faq/)). An hour of voice between two people is about 0.1 GB (our estimate).
+
+1. In the [Cloudflare dashboard](https://dash.cloudflare.com) open *Realtime* and activate it. It
+   asks for a card and for your consent to be charged for what is over the free traffic.
+2. In *Realtime → TURN Server* create a key. Copy its ID and its token
+   ([more](https://developers.cloudflare.com/realtime/turn/generate-credentials/)): the token is shown only once.
+3. So that the server can stop before the free traffic ends, create an API token that only reads
+   the statistics: *Account API tokens → Create Token → Custom token*, permission *Account →
+   Account Analytics → Read* ([more](https://developers.cloudflare.com/analytics/graphql-api/getting-started/authentication/api-token-auth/)). Copy your
+   [account ID](https://developers.cloudflare.com/fundamentals/account/find-account-and-zone-ids/) too.
+4. Set the variables and start the server again. For one room (its code is the `XXXX-XXXX-XXXX`
+   after `/j/` in its invite link; what follows the `#` is the room's secret and stays off the server):
+
+   ```
+   STREAMER_TURN=cloudflare
+   STREAMER_TURN_KEY_ID=KEY-ID
+   STREAMER_TURN_KEY_TOKEN=KEY-TOKEN
+   STREAMER_TURN_ROOMS=XXXX-XXXX-XXXX
+   STREAMER_TURN_BUDGET_GB=1000
+   STREAMER_TURN_ACCOUNT_ID=ACCOUNT-ID
+   STREAMER_TURN_ANALYTICS_TOKEN=STATISTICS-TOKEN
+   ```
+
+5. Look at the server's log: `the TURN key works` and `the traffic count works`. Otherwise it names
+   the variables to check, never their values.
+
+We found no way to make Cloudflare itself stop at 1000 GB. Without `STREAMER_TURN_BUDGET_GB` nothing
+stops the relay, and Cloudflare charges for the rest.
+
+#### With any other TURN server
+
+Your own ([coturn](https://github.com/coturn/coturn), say) or a provider's, with one login:
+
+```
+STREAMER_TURN=fixed
+STREAMER_TURN_URLS=turn:turn.example.com:3478?transport=udp,turn:turn.example.com:3478?transport=tcp
+STREAMER_TURN_USERNAME=NAME
+STREAMER_TURN_CREDENTIAL=PASSWORD
+STREAMER_TURN_ROOMS=XXXX-XXXX-XXXX
+```
+
+Everyone in the rooms you allow gets this login as it is. Nothing counts its traffic, so the limits
+below do not work with it: with `STREAMER_TURN_BUDGET_GB` set, the server takes the settings for a
+mistake.
+
+#### All the settings
+
+A mistake in them turns the relay off and is named in the log; the rooms go on working.
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `STREAMER_TURN` | `cloudflare`, `fixed` (any TURN server with one login) or `off` | `off` |
+| `STREAMER_TURN_KEY_ID`, `STREAMER_TURN_KEY_TOKEN` | Cloudflare: the TURN key | |
+| `STREAMER_TURN_URLS`, `STREAMER_TURN_USERNAME`, `STREAMER_TURN_CREDENTIAL` | `fixed`: addresses like `turn:HOST:3478?transport=udp` (comma-separated) and the login | |
+| `STREAMER_TURN_ROOMS` | which rooms may use it: their codes, comma-separated (dashes allowed), `signed` (rooms made with your secret), or `all` (every room on this server) | no room |
+| `STREAMER_TURN_ORDER` | `direct-first` (the relay only when nothing direct works) or `turn-first` | `direct-first` |
+| `STREAMER_TURN_DIRECT_RETRY_MINUTES` | `direct-first`: how long a pair stays on the relay before it tries a direct connection beside it | `10` |
+| `STREAMER_TURN_DIRECT_RETRY_MAX_MINUTES` | that wait grows up to this when the direct connection keeps breaking | `60` |
+| `STREAMER_TURN_ALLOW` | what may go through: `chat`, `voice`, `stream`, or `none` | `chat,voice` |
+| `STREAMER_TURN_FILE_MB` | the largest file, in MB; 0: no files | `50` |
+| `STREAMER_TURN_LOGIN_HOURS` | how long a login lasts, 1-48 | `12` |
+
+In a room that is not listed people connect directly, as without a relay. To put the relay first,
+set `STREAMER_TURN_ORDER=turn-first`: then all that is allowed goes through it, and uses its traffic,
+even where a direct connection would work. Such a pair does not look for a direct connection, so
+nobody there can watch a stream unless `STREAMER_TURN_ALLOW` has `stream` too.
+
+**Small streams, for phones and from browsers.** A stream uses far more traffic than voice: at 4000 kbit/s about 2 GB an
+hour for each viewer. So `STREAMER_TURN_ALLOW` leaves streams out, but the server can let phones and
+tablets have a small one, and a browser send one, from a phone's camera or a Mac's or Linux's screen (at
+most 720p, to one person at a time). Between two Windows PCs no stream goes over the relay then:
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `STREAMER_TURN_PHONE_STREAM_KBIT` | the highest bitrate of such a stream, from 500 to 50000 (as much as the app can), for example `4000`; 0: no streams | `0` |
+| `STREAMER_TURN_PHONE_STREAM_ROOMS` | in which rooms, written like `STREAMER_TURN_ROOMS`; they have to be among those too | all that may use the relay |
+| `STREAMER_TURN_PHONE_STREAM_OFF_PCT` | from this part of the month's limit there are no more of them, and voice and chat keep the rest; 0: only the limits below | `70` |
+| `STREAMER_TURN_PHONE_STREAM_IDLE_MINUTES` | after so many minutes without a touch the phone asks whether you still watch, and stops if nobody answers; 0: never | `60` |
+| `STREAMER_TURN_PHONE_STREAM_HIDDEN_MINUTES` | it also stops after so many minutes with the screen locked or the app in the background; 0: never | `1` |
+
+None of this touches a phone that is connected directly.
+
+To let everyone stream over the relay, computers too and with no such rules, add `stream` to
+`STREAMER_TURN_ALLOW` instead. With both set, only the bitrate and the last two rows hold for phones.
+
+With Cloudflare the server can also watch the month's traffic:
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `STREAMER_TURN_BUDGET_GB` | the month's limit in GB; 0: none | `0` |
+| `STREAMER_TURN_ACCOUNT_ID`, `STREAMER_TURN_ANALYTICS_TOKEN` | to read the used traffic: a token with the *Account Analytics* permission | |
+| `STREAMER_TURN_METER_MINUTES` | how often it is read | `10` |
+| `STREAMER_TURN_RESET_DAY` | the day of the month the count starts over (UTC), 1-28 | `1` |
+| `STREAMER_TURN_WARN_PCT` | from here people are warned; 0: never | `80` |
+| `STREAMER_TURN_LIMIT_PCT` | from here only the two below go through; 0: never | `90` |
+| `STREAMER_TURN_LIMITED_ALLOW`, `STREAMER_TURN_LIMITED_FILE_MB` | like the two above | `chat,voice`, `0` |
+| `STREAMER_TURN_OFF_PCT` | from here the relay is off until the count starts over; 0: never | `95` |
+
+At `STREAMER_TURN_OFF_PCT` the server stops giving out logins and the apps leave the relay by
+themselves; nothing has to be turned off at Cloudflare (the server also takes its logins back
+there, but does not depend on it). Direct connections go on. Two people who cannot connect
+directly then see that the relay's traffic is used up. To keep the relay on and pay for what is
+over the limit, set `STREAMER_TURN_OFF_PCT=0` and `STREAMER_TURN_LIMIT_PCT=0`, or leave
+`STREAMER_TURN_BUDGET_GB` out.
+
+If Cloudflare does not answer with a count, the last one stands. After 24 hours without any the
+rules of `STREAMER_TURN_LIMIT_PCT` apply (by default voice and chat, no files) until a count comes
+again; the relay is not turned off for that. With `fixed` nothing counts the traffic: the relay
+has no limit and is always on.
+
+The apps keep to these rules; the server cannot see what goes through the relay. The count comes
+from Cloudflare and may lag, which is why the relay goes off a little before 100.
+
+### Phones and your server
+
+A server built from this version supports [phones](#on-a-phone-or-tablet) with nothing to set.
+An older one still lets a phone into rooms with a profile file. What the newer one adds:
+
+- **Notifications from a phone's web app** (`POST /push`). A page may not ask the push services
+  itself, so the server passes a member's encrypted notification on, to those of Google, Apple,
+  Mozilla and Microsoft only. The PC app sends its own and needs no server for it.
+- **"Add a phone" and one profile on two devices when only your rooms open.** With
+  `STREAMER_OWNER_ROOMS=1` a server opens only the rooms in `STREAMER_ALLOWED_ROOMS` (codes,
+  comma-separated) and those signed with `STREAMER_TEMP_SECRET`. The devices meet in small rooms
+  of their own (`handover-...`, `devices-...`): the newer server lets in who already has the code
+  of a room that opens there, and the phone that comes to them; an older one refuses. A stranger
+  opens nothing by it. On a server that opens any room, these work on an older one too.
+- **"Add a phone" over the relay.** The phone looks for a direct way to the PC and for one over the
+  server's [relay](#a-relay-for-people-who-cannot-connect-directly-optional) at once, and the profile
+  (sealed with the code's key) goes over the one that works. The relay is there if the PC has a room
+  that may use it. The logins for that end after 10 minutes. The devices' room never uses the relay.
+
+The page needs a server with HTTPS (`wss://`).
 
 ### On your own computer or server
 
@@ -243,14 +517,15 @@ on your router, or put it behind a reverse proxy with HTTPS and use `wss://`. Ho
 platforms that set `PORT` are supported as well (the server then listens on
 `0.0.0.0:$PORT`).
 
-What the server offers: `/ws` for the app, `/live` as a health check, and `/j/CODE` for
-invite links that open the app.
+What the server offers: `/ws` for the apps, `/live` as a health check, `/j/CODE` for
+invite links that open the app (with a QR code for a phone when the server is behind HTTPS), and `/push` for notifications from the web app.
 
 ## Build from source
 
 You need Rust (stable, MSVC), Visual Studio 2022 or its Build Tools with the C++
-workload, GStreamer 1.28.8 (the official MSVC x86_64 installer from
-<https://gstreamer.freedesktop.org/download/>, runtime and development files) and NSIS 3.
+workload, GStreamer 1.28.10 (the official MSVC x86_64 installer from
+<https://gstreamer.freedesktop.org/download/>, runtime and development files), NSIS 3, and
+[Strawberry Perl](https://strawberryperl.com) and [NASM](https://www.nasm.us) for OpenSSL.
 
 ```powershell
 $env:GSTREAMER_1_0_ROOT_MSVC_X86_64 = 'C:\path\to\gstreamer\1.0\msvc_x86_64\'
@@ -259,7 +534,8 @@ $env:GSTREAMER_1_0_ROOT_MSVC_X86_64 = 'C:\path\to\gstreamer\1.0\msvc_x86_64\'
 ```
 
 `bundle.ps1` copies the GStreamer libraries and plugins the app uses, the Visual C++
-runtime and the license texts, and fails if any DLL import does not resolve.
+runtime and the license texts, and fails if any DLL import does not resolve. The first
+time it also builds OpenSSL from source (`tools\build-openssl.ps1`, about 10 minutes).
 A build can have one server built in, with no server field in the app: pass
 `-Server wss://HOST/ws` to `tools\installer.ps1`.
 
@@ -271,7 +547,12 @@ points the copy on SourceForge, which the app uses when GitHub fails, at the new
 
 ## License
 
-Backseat is released under the [MIT License](LICENSE).
+Backseat is free software under the [GNU Affero General Public License, version 3](LICENSE)
+only, with an [additional permission](ADDITIONAL-PERMISSION.md) to ship it with the Microsoft
+Visual C++ runtime. In short: use it, change it and share it, also for money, but whoever
+shares a changed version, or lets people use one over a network (a server, for example),
+gives them its source code under the same license. Versions up to 0.6.0-beta.3 came out under
+the MIT License and stay under it. To send a change, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 The Windows build ships third-party libraries next to `backseat.exe`, most notably
 GStreamer and GLib under the GNU LGPL 2.1 or later (unmodified, as separate DLLs that can

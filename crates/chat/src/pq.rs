@@ -283,8 +283,13 @@ pub fn hkdf(salt: &[u8], ikm: &[u8], info: &[u8]) -> [u8; 32] {
 
 /// AES-256-GCM: `plain` sealed under `key` with `nonce`, the tag after the ciphertext.
 pub fn seal(key: &[u8; 32], nonce: &[u8; NONCE], plain: &[u8]) -> Result<Vec<u8>, String> {
+    seal_with("AES-256-GCM", key, nonce, plain)
+}
+
+/// `seal` with the GCM cipher `name`, `key` as long as that takes.
+pub(crate) fn seal_with(name: &str, key: &[u8], nonce: &[u8; NONCE], plain: &[u8]) -> Result<Vec<u8>, String> {
     unsafe {
-        let name = cstr("AES-256-GCM");
+        let name = cstr(name);
         let cipher = EVP_CIPHER_fetch(null_mut(), name.as_ptr(), null());
         let c = EVP_CIPHER_CTX_new();
         let mut out = vec![0u8; plain.len() + TAG];

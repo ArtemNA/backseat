@@ -6,7 +6,7 @@ use media::session::Session;
 use media::voice::VoiceConfig;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: voicechat --server ws://HOST:PORT/ws [--room NAME] [--name NAME] [--tone HZ] [--silent] [--stun stun://HOST:PORT|none] [--seconds 0] [--leave-after 0] [--direct invite|answer DIR [--accept-delay SECS]]";
+const USAGE: &str = "usage: voicechat --server ws://HOST:PORT/ws [--room NAME] [--name NAME] [--tone HZ] [--silent] [--stun stun://HOST:PORT|none] [--seconds 0] [--direct invite|answer DIR [--accept-delay SECS]]";
 
 fn main() {
     media::init();
@@ -15,18 +15,14 @@ fn main() {
     // stands in); the inviter takes the answer `accept_delay` seconds after it comes.
     let (mut direct, mut direct_dir, mut accept_delay) = (None::<String>, None::<String>, 0u64);
     let mut cfg = VoiceConfig::default();
-    let (mut seconds, mut leave_after, mut rejoin_at) = (0u64, 0u64, 0u64);
-    let mut rejoined = false;
+    let mut ice = IceConfig::default();
+    let mut seconds = 0u64;
     // Also watch this streamer (no window, sound to the shared output).
     let mut watch = None::<String>;
     // Tests only (O6, direct sessions): stream the test pattern in this mode ("720p30").
     let mut stream = None::<String>;
-    // Watch for this many seconds before joining voice (the echo probe has played that long).
-    let mut voice_after = 0u64;
-    let mut stream_echo = false;
     // Voice activity threshold, dBFS.
     let mut threshold = None::<f64>;
-    let mut double = false;
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < argv.len() {
@@ -36,27 +32,6 @@ fn main() {
             std::env::set_var("STREAMER_DEBUG_VOICE_ROOM", "1000:1");
             std::env::set_var("STREAMER_DEBUG_VOICE_NO_AEC", "1");
             cfg.silent = true;
-            i += 1;
-            continue;
-        }
-        // How long listing the sound devices takes (the settings list them).
-        if key == "--list-devices" {
-            for input in [true, false] {
-                let t = Instant::now();
-                let d = media::playback::devices(input);
-                println!("{} devices: {} in {} ms", if input { "input" } else { "output" }, d.len(), t.elapsed().as_millis());
-            }
-            return;
-        }
-        // The watched stream's sound through the shared output (for the echo canceller).
-        if key == "--stream-echo" {
-            stream_echo = true;
-            i += 1;
-            continue;
-        }
-        // Joins voice from two threads at once (a double click).
-        if key == "--double-join" {
-            double = true;
             i += 1;
             continue;
         }
@@ -82,12 +57,9 @@ fn main() {
             "--tone" => cfg.test_tone = val.parse().ok(),
             "--watch" => watch = Some(val),
             "--stream" => stream = Some(val),
-            "--voice-after" => voice_after = val.parse().unwrap_or(0),
             "--threshold" => threshold = val.parse().ok(),
             "--seconds" => seconds = val.parse().unwrap_or(0),
-            "--leave-after" => leave_after = val.parse().unwrap_or(0),
-            "--rejoin-at" => rejoin_at = val.parse().unwrap_or(0),
-            "--stun" => cfg.ice = IceConfig { stun: (val != "none").then_some(val), turn: None, pinned: None },
+            "--stun" => ice.stun = (val != "none").then_some(val),
             // The microphone's processing, as the app's settings set it: a comma list of
             // "echo", "agc", "dfn", "ns=<level>" (on), the rest off; "none": all off.
             "--dsp" => {
@@ -127,7 +99,7 @@ fn main() {
         });
     }
     let joined = match (direct.as_deref(), direct_dir.as_deref(), server.as_deref()) {
-        (Some(role), Some(dir), _) => direct_session(role, std::path::Path::new(dir), &name, &cfg.ice, accept_delay),
+        (Some(role), Some(dir), _) => direct_session(role, std::path::Path::new(dir), &name, &ice, accept_delay),
         (None, _, Some(server)) => Session::join(server, &room, &name),
         _ => {
             eprintln!("{USAGE}");
@@ -138,8 +110,8 @@ fn main() {
         eprintln!("cannot join: {e}");
         std::process::exit(1);
     });
-    // Tests only: STREAMER_TEST_CHAT: the chat links run beside voice, as in the app.
-    let _chat = std::env::var_os("STREAMER_TEST_CHAT").and_then(|_| session.start_chat(cfg.ice.clone()));
+    // The links with the members, which carry the voice (no chat on them here: no proofs).
+    let _ = session.start_chat(ice);
     if let Some(mode) = &stream {
         let hc = media::config::HostConfig {
             mode: media::config::VideoMode::parse(mode).expect("mode"),
@@ -150,7 +122,6 @@ fn main() {
             audio_pid: None,
             audio_exclude: Vec::new(),
             source: media::config::Source::Bars,
-            ice: cfg.ice.clone(),
         };
         match session.start_streaming(hc) {
             Ok(_) => println!("voice: streaming {mode}"),
@@ -159,33 +130,7 @@ fn main() {
     }
     let mut watching = false;
     let mut watched: Option<std::sync::Arc<media::session::Watch>> = None;
-    if voice_after > 0 {
-        let t = Instant::now();
-        while t.elapsed() < Duration::from_secs(voice_after) {
-            std::thread::sleep(Duration::from_millis(500));
-            if let (Some(w), false) = (&watch, watching) {
-                if let Some(p) = session.peers().iter().find(|p| p.streaming && &p.name == w) {
-                    if cfg.silent {
-                        media::playback::set_silent();
-                    }
-                    let vc = media::config::ViewerConfig { headless: true, shared_audio: stream_echo, ..Default::default() };
-                    match session.watch(p.id, vc, None) {
-                        Ok(_) => println!("voice: watching {w} before voice"),
-                        Err(e) => eprintln!("voice: cannot watch {w}: {e}"),
-                    }
-                    watching = true;
-                }
-            }
-        }
-    }
-    if double {
-        let (s2, c2) = (session.clone(), cfg.clone());
-        let other = std::thread::spawn(move || s2.join_voice(c2).map(|_| ()));
-        let mine = session.join_voice(cfg.clone()).map(|_| ());
-        println!("voice: double join: {:?} / {:?}", mine, other.join().unwrap());
-    }
-    let rejoin_cfg = cfg.clone();
-    let mut voice = session.join_voice(cfg).unwrap_or_else(|e| {
+    let voice = session.join_voice(cfg).unwrap_or_else(|e| {
         eprintln!("cannot join voice: {e}");
         std::process::exit(1);
     });
@@ -235,30 +180,10 @@ fn main() {
         std::thread::sleep(Duration::from_secs(1));
         at("peers");
         let s = t0.elapsed().as_secs();
-        if leave_after > 0 && s >= leave_after {
-            session.leave_voice();
-            println!("voice: left at {s} s");
-            std::thread::sleep(Duration::from_secs(2));
-            break;
-        }
-        // Tests only (review 2026-12-03): leave voice and join again at once, as the app does
-        // when the microphone settings change; the levels below are the new voice's.
-        if rejoin_at > 0 && s >= rejoin_at && !rejoined {
-            rejoined = true;
-            session.leave_voice();
-            match session.join_voice(rejoin_cfg.clone()) {
-                Ok(v) => {
-                    v.set_threshold(threshold);
-                    voice = v;
-                    println!("voice: rejoined at {s} s");
-                }
-                Err(e) => eprintln!("voice: cannot rejoin: {e}"),
-            }
-        }
         let peers = session.peers();
         if let (Some(w), false) = (&watch, watching) {
             if let Some(p) = peers.iter().find(|p| p.streaming && &p.name == w) {
-                let cfg = media::config::ViewerConfig { headless: true, shared_audio: stream_echo, ..Default::default() };
+                let cfg = media::config::ViewerConfig { headless: true, ..Default::default() };
                 match session.watch(p.id, cfg, None) {
                     Ok(w) => {
                         println!("voice: watching {w_name}", w_name = w.streamer);
@@ -271,7 +196,7 @@ fn main() {
         }
         // Frames so far and whether over the pair's one connection.
         if let Some(w) = &watched {
-            println!("watch at {s} s frames {} link {}", w.viewer.stats.frames.load(std::sync::atomic::Ordering::Relaxed), w.viewer.on_link());
+            println!("watch at {s} s frames {} link true", w.viewer.stats.frames.load(std::sync::atomic::Ordering::Relaxed));
         }
         at("out level");
         let out = std::mem::replace(&mut *out_max.lock().unwrap(), -100.0);

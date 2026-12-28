@@ -1,6 +1,4 @@
-//! Test drivers that press the UI's own controls, the way the webview's test drivers did
-//! (app.js: test_form, test_rooms, test_ui_stress, test_prefs), so the same gates run against
-//! this app. Each is off unless its STREAMER_APP_* variable is set.
+//! Test drivers that press the UI's own controls, for the gates. Each is off unless its STREAMER_APP_* variable is set.
 
 use crate::join::{Mode, Role};
 use crate::{dialogs, i18n, set_setting, settings, Shell};
@@ -43,7 +41,7 @@ pub fn on_main(window: &mut Window, cx: &mut Context<Shell>) {
     .detach();
 }
 
-/// What the window shows, in the webview driver's words (leave gate).
+/// What the window shows (leave gate).
 fn layout(s: &Shell) -> String {
     let header = s.snap.title.clone().or_else(|| s.current.as_ref().map(|c| c.label())).unwrap_or_else(|| i18n::t("lobby.title").to_string());
     format!("shell {} join {} rail {} header {} connected {} room {}", !s.join_shown(), s.join_shown(), s.rooms.len(), header, s.snap.connected, s.snap.room)
@@ -262,7 +260,7 @@ pub fn test_voice(window: &mut Window, cx: &mut Context<Shell>) {
                 let name = |id: &u64| s.snap.peers.iter().find(|p| p.id == *id).map(|p| p.name.clone()).unwrap_or_else(|| id.to_string());
                 let levels: Vec<String> = core::voice_levels(&s.core).iter().map(|(id, db)| format!("{}:{db:.1}", name(id))).collect();
                 eprintln!(
-                    "test voice: t {since} joined {} members [{}] speaking [{}] muted [{}] deaf [{}] connecting [{}] punching [{}] punched [{}] talking {} levels [{}]",
+                    "test voice: t {since} joined {} members [{}] speaking [{}] muted [{}] deaf [{}] connecting [{}] punching [{}] punched [{}] relayed [{}] talking {} levels [{}]",
                     v.joined,
                     v.members.iter().map(name).collect::<Vec<_>>().join(","),
                     v.speaking.iter().map(name).collect::<Vec<_>>().join(","),
@@ -271,6 +269,7 @@ pub fn test_voice(window: &mut Window, cx: &mut Context<Shell>) {
                     v.connecting.iter().map(name).collect::<Vec<_>>().join(","),
                     v.punching.iter().map(name).collect::<Vec<_>>().join(","),
                     v.punched.iter().map(name).collect::<Vec<_>>().join(","),
+                    v.relayed.iter().map(name).collect::<Vec<_>>().join(","),
                     v.talking,
                     levels.join(",")
                 );
@@ -324,8 +323,7 @@ pub fn test_ui_actions(window: &mut Window, cx: &mut Context<Shell>) {
         ex.timer(Duration::from_millis(4000)).await;
         step("voice leave");
         let _ = this.update(cx, |s, cx| {
-            let c = s.core.clone();
-            s.in_order_then_tick(move || core::leave_voice(&c), cx);
+            s.tick_after(core::leave_voice(&s.core), cx);
         });
         ex.timer(Duration::from_millis(2000)).await;
         step("search");
@@ -342,8 +340,7 @@ pub fn test_ui_actions(window: &mut Window, cx: &mut Context<Shell>) {
         ex.timer(Duration::from_millis(1500)).await;
         step("end live");
         let _ = this.update(cx, |s, cx| {
-            let c = s.core.clone();
-            s.in_order_then_tick(move || core::end_live_anywhere(&c), cx);
+            s.tick_after(core::end_live_anywhere(&s.core), cx);
         });
         ex.timer(Duration::from_millis(2000)).await;
         step("leave");
@@ -392,6 +389,97 @@ pub fn test_settings_again(window: &mut Window, cx: &mut Context<Shell>) {
                 eprintln!("test: settings open again");
                 let _ = this.update_in(cx, |s, window, cx| s.open_settings(dialogs::SetTab::General, window, cx));
                 return;
+            }
+        }
+    })
+    .detach();
+}
+
+/// STREAMER_APP_TEST_TRAY_CLOSE: 4 s after the start the main window goes to the tray and the
+/// settings, open since before, close there. Then logs how many times the 1 s loop ran in 3.5 s.
+pub fn test_tray_close(window: &mut Window, cx: &mut Context<Shell>) {
+    if std::env::var_os("STREAMER_APP_TEST_TRAY_CLOSE").is_none() {
+        return;
+    }
+    cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
+        let ex = cx.background_executor().clone();
+        ex.timer(Duration::from_secs(4)).await;
+        // With the main window itself, not `update_in` (it may go to another).
+        let _ = cx.update(|w, cx| {
+            this.update(cx, |s, cx| {
+                s.open_settings(crate::dialogs::SetTab::General, w, cx);
+                cx.notify();
+            })
+        });
+        ex.timer(Duration::from_millis(400)).await;
+        crate::hide_main_window();
+        ex.timer(Duration::from_millis(1500)).await;
+        let _ = this.update(cx, |s, cx| {
+            s.close_dialog(cx);
+            cx.notify();
+        });
+        ex.timer(Duration::from_millis(1500)).await;
+        let before = this.update(cx, |s, _| s.ticks).unwrap_or(0);
+        ex.timer(Duration::from_millis(3500)).await;
+        let after = this.update(cx, |s, _| s.ticks).unwrap_or(0);
+        eprintln!("test: tray close: the 1 s loop ran {} times in 3.5 s", after - before);
+    })
+    .detach();
+}
+
+/// STREAMER_APP_TEST_ENTRY="sec|action|arg;;...": at that second after the start "open" (a saved
+/// room's code, as its click in the rail), "remove" (from its menu), "rename" (to "Ann2"), "link" (an invite link
+/// clicked), "direct" (the card's way without a server), "back" (the form's), "plus" (the rail's). Logs each change
+/// of "test: entry: current .. connected .. card .. rail [..] page ..".
+pub fn test_entry(window: &mut Window, cx: &mut Context<Shell>) {
+    let Ok(script) = std::env::var("STREAMER_APP_TEST_ENTRY") else { return };
+    let mut steps: std::collections::VecDeque<(f32, String, String)> = script
+        .split(";;")
+        .filter_map(|s| {
+            let mut p = s.splitn(3, '|');
+            Some((p.next()?.parse().ok()?, p.next()?.to_string(), p.next().unwrap_or_default().to_string()))
+        })
+        .collect();
+    cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
+        let (ex, t0, mut said) = (cx.background_executor().clone(), std::time::Instant::now(), String::new());
+        loop {
+            ex.timer(Duration::from_millis(50)).await;
+            while steps.front().is_some_and(|s| s.0 <= t0.elapsed().as_secs_f32()) {
+                let (_, action, arg) = steps.pop_front().unwrap();
+                eprintln!("test: entry step {action} {arg}");
+                let _ = this.update(cx, |s, cx| {
+                    let room = s.rooms.iter().find(|r| r.room == arg).cloned();
+                    match (action.as_str(), room) {
+                        ("open", Some(r)) => s.open_room(r, cx),
+                        ("remove", Some(r)) => s.forget_room(&r),
+                        ("rename", Some(r)) => s.rename_room(&r, "Ann2", cx),
+                        ("link", _) => s.handle_link(&arg, cx),
+                        ("direct", _) => {
+                            s.open_join(cx);
+                            s.set_mode(Mode::Direct, cx);
+                        }
+                        ("back", _) => s.join_back(cx),
+                        ("plus", _) => s.open_join(cx),
+                        _ => eprintln!("test: entry cannot {action} {arg}"),
+                    }
+                });
+            }
+            let Ok(line) = this.update(cx, |s, _| {
+                let page = match s.join.mode {
+                    _ if !s.join_shown() => "-",
+                    _ if s.first_page() => "first",
+                    Mode::Create => "create",
+                    Mode::Code if s.join.invited => "invited",
+                    Mode::Code => "code",
+                    Mode::Direct => "direct",
+                };
+                let rail: Vec<&str> = s.rooms.iter().map(|r| r.room.as_str()).collect();
+                let at = |r: Option<&crate::Room>| r.map_or("-".to_string(), |r| r.room.clone());
+                format!("current {} connected {} card {} rail [{}] page {page}", at(s.current.as_ref()), s.snap.connected && !s.joining, at(s.failed.as_ref().map(|f| &f.room)), rail.join(" "))
+            }) else { return };
+            if line != said {
+                eprintln!("test: entry: {line}");
+                said = line;
             }
         }
     })
@@ -653,7 +741,7 @@ pub fn test_theater_dm(window: &mut Window, cx: &mut Context<Shell>) {
         }
         let Some(id) = who else { return };
         let _ = this.update_in(cx, |s, window, cx| s.message_person(id, window, cx));
-        // Once that chat is on screen (opening it drops what was attached before): its key read.
+        // Once that chat is on screen (the box then holds that chat's draft): its key read.
         for _ in 0..50 {
             ex.timer(Duration::from_millis(100)).await;
             if this.update(cx, |s, _| s.chat.conv.is_some() && s.chat.shown_key_is_current()).unwrap_or(false) {

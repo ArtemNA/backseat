@@ -24,7 +24,7 @@ VIAddVersionKey "ProductName" "${NAME}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "FileDescription" "${NAME} installer"
-VIAddVersionKey "LegalCopyright" ""
+VIAddVersionKey "LegalCopyright" "Copyright (C) ArtemNA and contributors. GNU AGPL v3."
 
 !define MUI_ICON "..\crates\app-gpui\icons\icon.ico"
 !define MUI_UNICON "..\crates\app-gpui\icons\icon.ico"
@@ -109,11 +109,17 @@ Section "Uninstall"
   Delete "$INSTDIR\backseat.exe"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
-  ; Logs, the plugin cache and the saved places go; the rooms and settings (state.json)
-  ; stay, as they did in the WebView2 profile, for a later install.
+  ; What only this install needed goes: logs, crash records (parts of the app's memory),
+  ; packed logs, sound recordings for a bug report, the plugin cache, the saved places and
+  ; what to bring back after a restart. The rooms and settings (state.json) and the chat stay
+  ; for a later install, and so do the pictures pasted into it (pasted): it shows them from there.
   RMDir /r "$LOCALAPPDATA\${NAME}\logs"
+  RMDir /r "$LOCALAPPDATA\${NAME}\crashes"
+  RMDir /r "$LOCALAPPDATA\${NAME}\reports"
+  RMDir /r "$LOCALAPPDATA\${NAME}\diag"
   Delete "$LOCALAPPDATA\${NAME}\gst-registry-*.bin"
   Delete "$LOCALAPPDATA\${NAME}\places.json"
+  Delete "$LOCALAPPDATA\${NAME}\comeback.json"
   RMDir "$LOCALAPPDATA\${NAME}"
   DeleteRegKey HKCU "${UNINST_KEY}"
   DeleteRegKey HKCU "Software\Classes\backseat"

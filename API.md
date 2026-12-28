@@ -13,7 +13,7 @@ The API is served by the Backseat app itself, on your computer. There is no clou
 
 ## Turning it on
 
-Settings → **Remote control** (a tab of its own, so the token is not on screen whenever
+Settings → **Remote control** (a tab of its own, there with *Settings → For developers → Developer mode* on or once the API is, so the token is not on screen whenever
 the settings are open, on a stream for example).
 
 | Option | Meaning |
@@ -84,7 +84,7 @@ Status codes:
 | 401 | Wrong or missing token. |
 | 404 | Unknown path, room, member, streamer, monitor or window. |
 | 405 | Method other than GET, POST, OPTIONS. |
-| 409 | Not possible now (not in a room, your voice is in another room, no video window, already live, a join is running, the join failed, "still running; check /status" after a timeout). |
+| 409 | Not possible now (not in a room, your voice is in another room, no video window, already live, a join is running, the join failed, "still running; check /status" after a timeout, or the only connection is a relay that takes no streams). |
 | 408 | The request did not arrive whole within 5 s. |
 | 411 | A chunked body: send `Content-Length`. |
 | 413, 431 | Body over 64 KB, headers over 16 KB. |
@@ -150,14 +150,15 @@ No token needed. Use it to check that the address is right.
     "server": "wss://example.com/ws",
     "direct": null,
     "reconnecting": false,
+    "voice_secs": 6120,
     "me": 12,
     "members": [
       { "id": 12, "name": "Alex", "me": true, "streaming": true, "watching": false,
         "in_voice": true, "speaking": false, "mic_muted": false, "deafened": false,
-        "volume": null },
+        "voice_secs": 2700, "live_secs": 754, "volume": null },
       { "id": 15, "name": "Maria", "me": false, "streaming": false, "watching": false,
         "in_voice": true, "speaking": true, "mic_muted": false, "deafened": false,
-        "volume": 100 }
+        "voice_secs": 6120, "live_secs": null, "volume": 100 }
     ]
   },
   "background_rooms": [],
@@ -184,15 +185,18 @@ No token needed. Use it to check that the address is right.
 | `room.code` | The room's code: what `/rooms/{code}/open` takes. |
 | `room.title` | Its display name, `null` when it has none (show `code` then). |
 | `room.server` | The signaling server, `null` if unknown. |
-| `room.direct` | `"connected"` or `"waiting"` for a direct connection (beta, no server), else `null`. |
+| `room.direct` | `"connected"` or `"waiting"` for a direct connection (no server), else `null`. |
 | `room.me` | Your own member id. |
-| `room.members[]` | Everyone in the room, you included (`me: true`). |
+| `room.voice_secs` | For how many seconds there has been someone in the room's voice (0.6), `null` when nobody is or it is not known. |
+| `room.members[]` | Everyone in the room, you included (`me: true`). Someone here with a PC and a phone (0.6) is one member: the device that speaks, streams or is watched, else the one they are at; its `id` changes when that moves to the other device. Two only while both do something. |
 | `members[].streaming` | They are live; you can watch them. |
 | `members[].watching` | You are watching them. |
 | `members[].game` | The game they play (0.4), `null` when none or when they do not share it in this room. For you: only while it is shared here. |
 | `members[].away` | Connected here with another room open (the app shows *In another room*). |
+| `members[].hidden` | True for you while the others do not see you here (*Invisible here* in the room's menu, 0.6). Others who are hidden are not listed at all. |
 | `members[].in_voice`, `speaking`, `mic_muted`, `deafened` | Voice chat state. `speaking` is true while their sound is above the speaking threshold. |
-| `members[].voice_link` | Our voice connection with them, while we are both in voice (else null): `connecting`, `punching` (no direct connection, a hole is being punched in the NAT), `punched` (connected through that hole) or `direct`. |
+| `members[].voice_secs`, `live_secs` | For how many seconds they have been in voice and streaming (0.6), as they say themselves; `null` when they are not. Also `null` when it is not known: someone with a version before 0.6.0-beta.4 who began before you came. |
+| `members[].voice_link` | Our voice connection with them, while we are both in voice (else null): `connecting`, `punching` (no direct connection, a hole is being punched in the NAT), `punched` (connected through that hole), `relayed` (over the server's TURN relay: nothing direct worked, or the server puts the relay first) or `direct`. While `relayed`, streams go between you only if the server's owner allowed them on the relay (by default not). |
 | `members[].volume` | How loud they are for you, percent (100: as they speak); `null` for you, for those not in voice, and for everyone while your voice is in another room. |
 | `game` | The game you play (0.4; the bar above your name in the app), `null` when none: `name`, and `shared`: shown to the open room's members (see `/game/share`). |
 | `background_rooms` | Codes of rooms in the background with something going on there (you switched away while watching, streaming or in voice there). Every saved room stays connected; only these are listed. |
@@ -223,7 +227,7 @@ Member lists come from the open room only; for a background room you only get it
 `background`: in the background with something going on there (voice, a stream, a watch).
 `temporary`: a room with an end time. Every saved room stays connected (since 0.2.28): in
 the ones you have not opened, the others see you as *In another room*. A room you left
-(Leave) stays offline until you open it again.
+(*Go offline here*, or `/room/leave`) stays offline until you open it again.
 
 Rooms are added in the app itself (Join / invite link). The API opens saved rooms only.
 
@@ -280,7 +284,7 @@ in temporary rooms. Replies with the status. No room open and no `room`: `409`.
 { "volume": 150 }
 ```
 
-Percent, 0 to 200 (100: as they speak). Only for you; it is kept by their name, so it
+Percent, 0 to 200 (100: as they speak). Only for you; it is kept for that person, so it
 comes back next time, as the volume set from the app's voice list. You must be in voice in
 the open room (else `409`), and the member in that room and not you. Each call is saved:
 send it when a slider is let go, not on every move.
@@ -315,7 +319,7 @@ until the window closes or the monitors change; read them again before starting.
 ### POST /api/v1/live/start
 
 Starts streaming in the open room. Every field is optional; missing ones are chosen as the
-app's "Go live" dialog chooses them (the settings' Stream tab first).
+app's "Start streaming" dialog chooses them (the settings' Streaming tab first).
 
 ```json
 {
@@ -347,6 +351,8 @@ key: "stream my game, or let me choose"):
 The whole system's sound leaves out the programs listed in the settings (Discord by
 default). Already live: `409`; use `/live/update` (or, for a stream in a background room,
 stop it first).
+
+Nobody in the room connected directly, and the relay server takes no streams: `409`.
 
 The simplest call streams the primary monitor with the usual settings:
 
@@ -388,8 +394,11 @@ click on Watch does.
 
 `quality` is optional: "`mode`" or "`mode` `kbit`". Already watching: only the quality
 changes, if given. It can only lower what the streamer
-sends (never above their own), and snaps to the presets. Missing: the settings' Watch tab,
+sends (never above their own), and snaps to the presets. Missing: the settings' Watching tab,
 else as streamed.
+
+You are connected over the server's relay, which takes no streams: `409` with the reason. If the
+connection moves to such a relay while you watch, the stream leaves `watching`.
 
 ### POST /api/v1/watch/{id}/stop
 
@@ -399,7 +408,7 @@ else as streamed.
 
 ### POST /api/v1/watch/{id}/volume
 
-`{"volume": 60}`: percent, 0 to 100, as the video's own volume slider. As above, send it
+`{"volume": 60}`: percent, 0 to 200, as the video's own volume slider. As above, send it
 when a slider is let go.
 
 ### POST /api/v1/watch/{id}/quality
@@ -435,7 +444,9 @@ private one. A message:
 
 `ts` is ms since 1970 (UTC). `text` is as written (Markdown-like: `**bold**`, `` `code` ``,
 code blocks, links). `delivered`: for your own messages, how many others have it. Messages
-are kept 30 days.
+are kept 30 days. Those the app shows folded (of a person you do not trust in that room) are in
+none of these answers until you trust the person, or meet them in the room and they came by its
+full invite.
 
 ### GET /api/v1/chats
 
@@ -458,7 +469,8 @@ first. Page back with the first message's `ts`.
 ### POST /api/v1/chats/send
 
 `{"conv": "room:K7M2Q9XR4TBA", "text": "hi"}`. 409 when nobody it is for is online (a
-private chat: that person is in none of your rooms now). Files cannot be sent through the API.
+private chat: that person is in none of your rooms now) and no phone of theirs takes
+notifications from you. A phone that does gets the message as one. Files cannot be sent through the API.
 
 ### POST /api/v1/chats/read
 

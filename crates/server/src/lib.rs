@@ -6,14 +6,17 @@ use axum::extract::State;
 use axum::routing::get;
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
-use protocol::{ClientMsg, PeerId, PeerInfo, Resume, ServerMsg, MAX_NAME_LEN, MAX_PAYLOAD_LEN, MAX_ROOM_LEN, MAX_TITLE_LEN};
+use protocol::{service, ClientMsg, PeerId, PeerInfo, Resume, ServerMsg, MAX_NAME_LEN, MAX_PAYLOAD_LEN, MAX_ROOM_LEN, MAX_TITLE_LEN};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+mod handoff;
+mod push;
 pub mod temp;
+pub mod turn;
 pub use temp::TempKey;
 
 #[derive(Clone, Copy, Debug)]
@@ -26,12 +29,15 @@ pub struct Config {
     /// A peer whose connection broke keeps its place this long, so it can come back with
     /// `Join::resume` while its direct streams go on; nobody is told it went.
     pub resume_grace: Duration,
+    /// How long a handover's room (`protocol::service`) is open: its code's two minutes, and
+    /// the profile's way.
+    pub handover: Duration,
 }
 
 impl Default for Config {
     fn default() -> Self {
         // Detects a vanished client in 4-6 s, inside the 10 s stage 2 target.
-        Self { ping_interval: Duration::from_secs(2), idle_timeout: Duration::from_secs(4), max_room_size: 16, resume_grace: Duration::from_secs(20) }
+        Self { ping_interval: Duration::from_secs(2), idle_timeout: Duration::from_secs(4), max_room_size: 16, resume_grace: Duration::from_secs(20), handover: Duration::from_secs(600) }
     }
 }
 
@@ -56,12 +62,16 @@ struct Outbox {
 }
 
 impl Outbox {
+    /// For a member who is not connected: what it is sent is lost, as on a broken connection.
+    fn nowhere() -> Self {
+        Self { tx: mpsc::unbounded_channel().0, queued: Arc::default(), overflow: Arc::default() }
+    }
+
     fn send(&self, msg: ServerMsg) {
         // A temporary room ended (or was refused for it): nothing more comes after it.
         let last = matches!(&msg, ServerMsg::Error { message } if message == protocol::temp::ENDED);
         let text = msg.to_json();
-        let limit = std::env::var("STREAMER_DEBUG_QUEUE_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_QUEUED_BYTES);
-        if self.queued.load(Ordering::SeqCst) + text.len() > limit {
+        if self.queued.load(Ordering::SeqCst) + text.len() > MAX_QUEUED_BYTES {
             self.overflow.notify_one();
             return;
         }
@@ -82,6 +92,15 @@ struct Peer {
     conn: u64,
     /// The connection broke and the peer has not come back yet.
     away: bool,
+    /// The relay login this member got (asked for again after each break); None: never asked.
+    relay: Option<protocol::relay::Login>,
+    /// In a handover's room: someone in it may use the relay in a room of theirs, so it is lent to
+    /// this one (`Server::lends`).
+    lent: bool,
+    /// It asked for the relay: it is told when the rules change, also back from `Off`.
+    relay_told: bool,
+    /// A login is being made for it.
+    relay_asked: bool,
 }
 
 /// A secret nobody else can guess: two hashes keyed from the OS's randomness.
@@ -91,6 +110,12 @@ fn new_token(id: PeerId) -> String {
     let a = std::collections::hash_map::RandomState::new().hash_one((id, t));
     let b = std::collections::hash_map::RandomState::new().hash_one((t, id, a));
     format!("{a:016x}{b:016x}")
+}
+
+/// Ids go up from the time of the start in milliseconds: for a while two servers run side by side
+/// (`handoff`), and theirs must not meet. Below 2^53, for JavaScript.
+fn first_id() -> PeerId {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64)
 }
 
 #[derive(Default)]
@@ -113,9 +138,10 @@ impl Rooms {
         }
     }
 
-    fn broadcast(&self, room: &str, except: PeerId, msg: &ServerMsg) {
+    /// Tells everyone else in `room` about `who`, except those who may not know of them.
+    fn tell_of(&self, room: &str, who: &PeerInfo, msg: &ServerMsg) {
         for (id, p) in &self.peers {
-            if *id != except && p.room == room {
+            if *id != who.id && p.room == room && p.info.sees(who) {
                 p.tx.send(msg.clone());
             }
         }
@@ -123,6 +149,41 @@ impl Rooms {
 
     fn same_room(&self, a: PeerId, b: PeerId) -> bool {
         matches!((self.room_of(a), self.room_of(b)), (Some(x), Some(y)) if x == y)
+    }
+
+    /// In one room, and knowing of each other.
+    fn meet(&self, a: PeerId, b: PeerId) -> bool {
+        self.same_room(a, b) && self.peers[&a].info.meets(&self.peers[&b].info)
+    }
+
+    /// The others in `room` as `who` may know of them.
+    fn others(&self, room: &str, who: &PeerInfo) -> Vec<PeerInfo> {
+        self.peers.iter().filter(|(id, p)| **id != who.id && p.room == room && who.sees(&p.info)).map(|(_, p)| p.info.clone()).collect()
+    }
+
+    /// `id` hides or shows itself. To an app that knows of no hidden members it leaves the room
+    /// or comes into it, and what they watched of each other ends.
+    fn set_hidden(&mut self, id: PeerId, hidden: bool) {
+        let Some(p) = self.peers.get_mut(&id).filter(|p| p.info.hidden != hidden) else { return };
+        p.info.hidden = hidden;
+        let (room, info) = (p.room.clone(), p.info.clone());
+        let others: Vec<(PeerId, bool)> = self.peers.iter().filter(|(k, q)| **k != id && q.room == room).map(|(k, q)| (*k, q.info.meets_hidden)).collect();
+        for (o, knows) in others {
+            if knows {
+                self.send(o, ServerMsg::PeerUpdated { peer: info.clone() });
+                continue;
+            }
+            if !hidden {
+                self.send(o, ServerMsg::PeerJoined { peer: info.clone() });
+                continue;
+            }
+            for (viewer, streamer) in [(o, id), (id, o)] {
+                if self.peers.get_mut(&viewer).is_some_and(|v| v.watching.remove(&streamer)) {
+                    self.send(streamer, ServerMsg::UnsubscribeRequest { viewer });
+                }
+            }
+            self.send(o, ServerMsg::PeerLeft { id });
+        }
     }
 
     fn remove(&mut self, id: PeerId) {
@@ -134,7 +195,7 @@ impl Rooms {
         for p in self.peers.values_mut() {
             p.watching.remove(&id);
         }
-        self.broadcast(&peer.room, id, &ServerMsg::PeerLeft { id });
+        self.tell_of(&peer.room, &peer.info, &ServerMsg::PeerLeft { id });
         if !self.peers.values().any(|p| p.room == peer.room) {
             self.titles.remove(&peer.room);
         }
@@ -151,6 +212,11 @@ pub struct Server {
     rooms: Mutex<Rooms>,
     next_id: AtomicU64,
     next_conn: AtomicU64,
+    me: handoff::Me,
+    /// The relay (TURN) for pairs with no direct path; None: there is none.
+    relay: Option<Arc<turn::Relay>>,
+    /// Where the source code of this server is, when not at SOURCE.
+    source: std::sync::OnceLock<String>,
     /// Connections open now.
     connections: AtomicUsize,
     /// Bytes received from all clients, for checking that no media passes through.
@@ -169,7 +235,23 @@ impl Server {
 
     /// Like `with_temp`; `owner_only`: only signed codes and the rooms listed open.
     pub fn with_rooms(cfg: Config, temp: Option<TempKey>, owner_only: Option<std::collections::HashSet<String>>) -> Arc<Self> {
-        Arc::new(Self { cfg, temp, owner_only, rooms: Mutex::default(), next_id: AtomicU64::new(1), next_conn: AtomicU64::new(1), connections: AtomicUsize::new(0), bytes_in: AtomicU64::new(0) })
+        Self::with_relay(cfg, temp, owner_only, None)
+    }
+
+    /// The source code of a changed server, for the link on its pages: the AGPL asks whoever runs
+    /// one for others to offer them its code. Only the first call counts.
+    pub fn set_source(&self, url: &str) -> Result<(), &'static str> {
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            return Err("the source code's address does not begin with https:// or http://");
+        }
+        self.source.set(url.into()).map_err(|_| "the source code's address is set already")
+    }
+
+    /// Like `with_rooms`; `relay`: the TURN server pairs with no direct path may use. Its
+    /// traffic is watched only inside a tokio runtime (`watch_relay`, started by `serve`).
+    pub fn with_relay(cfg: Config, temp: Option<TempKey>, owner_only: Option<std::collections::HashSet<String>>, relay: Option<turn::Config>) -> Arc<Self> {
+        let relay = relay.map(|c| Arc::new(turn::Relay::new(c)));
+        Arc::new(Self { cfg, temp, owner_only, relay, rooms: Mutex::default(), next_id: AtomicU64::new(first_id()), next_conn: AtomicU64::new(1), me: Default::default(), source: Default::default(), connections: AtomicUsize::new(0), bytes_in: AtomicU64::new(0) })
     }
 
     pub fn router(self: &Arc<Self>) -> Router {
@@ -177,6 +259,10 @@ impl Server {
             .route("/ws", get(upgrade))
             // Health check for the host, and the target of the keep-alive request.
             .route("/live", get(|| async { "ok" }))
+            // A notification from a member's web page to a phone's push service.
+            .route("/push", push::route())
+            // The members' places, from the server this one replaces.
+            .route("/handoff", handoff::route())
             // Invite links: a page that opens the app on that room, or shows the code.
             .route("/j/{code}", get(invite_page))
             // A temporary room's invite: the same page, with its end time.
@@ -188,12 +274,151 @@ impl Server {
         self.rooms.lock().unwrap().peers.len()
     }
 
-    /// Applies one message from `id`. Returns an error to send back, if any.
-    fn handle(&self, id: PeerId, msg: ClientMsg) -> Option<String> {
+    /// The relay, if `room` may use it. Of the rooms the apps make for themselves only a
+    /// handover's may, and only when `lent`.
+    fn relay_for(&self, room: &str, lent: bool) -> Option<&Arc<turn::Relay>> {
+        self.relay.as_ref().filter(|r| match service::kind(room) {
+            None => r.room_may(room, self.signed(room)),
+            Some(kind) => kind == service::Kind::Handover && lent,
+        })
+    }
+
+    /// Whether who joins the handover's `room` with `pass` (codes of their rooms) brings the relay
+    /// to it: one of those rooms may use it. So nobody gets a login here who could not have one there.
+    fn lends(&self, room: &str, pass: &[String]) -> bool {
+        service::kind(room) == Some(service::Kind::Handover)
+            && self.relay.as_ref().is_some_and(|r| pass.iter().take(service::MAX_PASS).any(|p| service::kind(p).is_none() && self.temp_ends(p).is_ok() && r.room_may(p, self.signed(p))))
+    }
+
+    /// Made with the owner's secret.
+    fn signed(&self, room: &str) -> bool {
+        self.temp.as_ref().is_some_and(|k| k.check(room).is_some())
+    }
+
+    /// `rules` of the relay as they are in `room`.
+    fn relay_rules(&self, relay: &turn::Relay, rules: &protocol::relay::Rules, room: &str) -> protocol::relay::Rules {
+        match service::kind(room) {
+            None => relay.rules_in(rules, room, self.signed(room)),
+            Some(_) => turn::Relay::rules_for_handover(rules),
+        }
+    }
+
+    /// How long a login given in `room` lasts: a handover's no longer than its room.
+    fn login_ttl(&self, relay: &turn::Relay, room: &str) -> Duration {
+        if service::kind(room).is_some() { self.cfg.handover.min(relay.cfg.ttl) } else { relay.cfg.ttl }
+    }
+
+    /// Answers `ClientMsg::Relay`: the rules and a login. The login is made out of the locks (a
+    /// request to the provider), one at a time per member, and handed out again while fresh.
+    fn give_login(self: &Arc<Self>, id: PeerId) -> Option<String> {
+        use protocol::relay::{NOT_HERE, UNAVAILABLE};
         let mut rooms = self.rooms.lock().unwrap();
+        let p = rooms.peers.get_mut(&id)?;
+        let Some(relay) = self.relay_for(&p.room, p.lent).cloned() else { return Some(NOT_HERE.into()) };
+        p.relay_told = true;
+        let rules = self.relay_rules(&relay, &relay.rules(), &p.room);
+        let ttl = self.login_ttl(&relay, &p.room);
+        if rules.allow.nothing() {
+            p.tx.send(ServerMsg::Relay { rules, login: None });
+            return None;
+        }
+        if let Some(login) = p.relay.clone().filter(|l| relay.fresh(l, ttl)) {
+            p.tx.send(ServerMsg::Relay { rules, login: Some(login) });
+            return None;
+        }
+        if std::mem::replace(&mut p.relay_asked, true) {
+            return None;
+        }
+        drop(rooms);
+        let me = self.clone();
+        tokio::spawn(async move {
+            let r = relay.clone();
+            let made = tokio::task::spawn_blocking(move || r.login(ttl)).await.unwrap_or_else(|_| Err("the request broke".into()));
+            let mut rooms = me.rooms.lock().unwrap();
+            // The traffic may have run out meanwhile: the login is then not given (and
+            // `take_back` has it).
+            let Some(p) = rooms.peers.get_mut(&id) else { return };
+            let rules = me.relay_rules(&relay, &relay.rules(), &p.room);
+            p.relay_asked = false;
+            match made {
+                Ok(login) => {
+                    let login = (!rules.allow.nothing()).then_some(login);
+                    p.relay = login.clone();
+                    p.tx.send(ServerMsg::Relay { rules, login });
+                }
+                Err(e) => {
+                    eprintln!("server: relay: no login: {e}");
+                    p.tx.send(ServerMsg::Error { message: UNAVAILABLE.into() });
+                }
+            }
+        });
+        None
+    }
+
+    /// Reads the relay's traffic every few minutes, and tells everyone who asked for the relay when
+    /// the rules change; at the limit's end the logins are taken back.
+    async fn watch_relay(server: std::sync::Weak<Self>, relay: Arc<turn::Relay>) {
+        let r = relay.clone();
+        match tokio::task::spawn_blocking(move || r.check_key()).await {
+            Ok(Ok(true)) => println!("server: relay: the TURN key works"),
+            Ok(Ok(false)) => println!("server: relay: on, with one fixed login (not checked)"),
+            Ok(Err(e)) => eprintln!("server: relay: {e}"),
+            Err(_) => eprintln!("server: relay: checking the TURN key broke"),
+        }
+        let Some(every) = relay.cfg.meter.as_ref().map(|m| m.every) else { return };
+        let mut told = relay.rules();
+        let mut counted = false;
+        loop {
+            let r = relay.clone();
+            match tokio::task::spawn_blocking(move || r.measure()).await {
+                Ok(Ok(())) => {
+                    if !std::mem::replace(&mut counted, true) {
+                        println!("server: relay: the traffic count works: {}% of the month used", relay.rules().used_pct.unwrap_or(0));
+                    }
+                }
+                Ok(Err(e)) => eprintln!("server: relay: {e}"),
+                Err(_) => eprintln!("server: relay: reading the traffic broke"),
+            }
+            let rules = relay.rules();
+            let Some(me) = server.upgrade() else { return };
+            let changed = (rules.level, rules.allow) != (told.level, told.allow);
+            if changed {
+                println!("server: relay: {:?}, {}% of the month used", rules.level, rules.used_pct.map_or("?".into(), |p| p.to_string()));
+            }
+            // Who watches over the relay sees how much is used.
+            if changed || (rules.allow.phone_kbit > 0 && rules.used_pct != told.used_pct) {
+                let mut rooms = me.rooms.lock().unwrap();
+                for p in rooms.peers.values_mut().filter(|p| p.relay_told) {
+                    p.tx.send(ServerMsg::Relay { rules: me.relay_rules(&relay, &rules, &p.room), login: None });
+                    if rules.allow.nothing() {
+                        p.relay = None;
+                    }
+                }
+            }
+            told = rules;
+            drop(me);
+            // Each round while it is off: one that could not be taken back is tried again.
+            if told.level == protocol::relay::Level::Off {
+                let r = relay.clone();
+                let _ = tokio::task::spawn_blocking(move || r.take_back()).await;
+            }
+            tokio::time::sleep(every).await;
+        }
+    }
+
+    /// Applies one message from `id`. Returns an error to send back, if any.
+    fn handle(self: &Arc<Self>, id: PeerId, msg: ClientMsg) -> Option<String> {
+        if msg == ClientMsg::Relay {
+            return self.give_login(id);
+        }
+        let mut rooms = self.rooms.lock().unwrap();
+        let service = rooms.room_of(id).and_then(service::kind).is_some();
+        if service && matches!(msg, ClientMsg::SetStreaming { .. } | ClientMsg::Subscribe { .. }) {
+            return Some("no streams in this room".into());
+        }
         match msg {
             ClientMsg::Join { .. } => Some("already joined".into()),
-            ClientMsg::Alive | ClientMsg::Leave => None,
+            ClientMsg::Alive | ClientMsg::Leave | ClientMsg::Relay => None,
             ClientMsg::SetStreaming { streaming } => {
                 let p = rooms.peers.get_mut(&id)?;
                 p.info.streaming = streaming;
@@ -208,12 +433,19 @@ impl Server {
                         q.watching.remove(&id);
                     }
                 }
-                rooms.broadcast(&room, id, &ServerMsg::PeerUpdated { peer: info });
+                rooms.tell_of(&room, &info, &ServerMsg::PeerUpdated { peer: info.clone() });
+                None
+            }
+            ClientMsg::SetHidden { hidden } => {
+                if !rooms.peers.get(&id)?.info.meets_hidden {
+                    return Some("joined as an app that knows of no hidden members".into());
+                }
+                rooms.set_hidden(id, hidden);
                 None
             }
             ClientMsg::Subscribe { streamer, quality } => {
-                if streamer == id || !rooms.same_room(id, streamer) {
-                    return Some(format!("no peer {streamer} in this room"));
+                if streamer == id || !rooms.meet(id, streamer) {
+                    return Some(protocol::no_peer(streamer));
                 }
                 if !rooms.peers[&streamer].info.streaming {
                     return Some(format!("peer {streamer} is not streaming"));
@@ -230,11 +462,11 @@ impl Server {
                 None
             }
             ClientMsg::Signal { to, kind, payload } => {
-                if payload.len() > MAX_PAYLOAD_LEN {
+                if payload.len() > if service { service::MAX_PAYLOAD_LEN } else { MAX_PAYLOAD_LEN } {
                     return Some("payload too large".into());
                 }
-                if !rooms.same_room(id, to) {
-                    return Some(format!("no peer {to} in this room"));
+                if !rooms.meet(id, to) {
+                    return Some(protocol::no_peer(to));
                 }
                 rooms.send(to, ServerMsg::Signal { from: id, kind, payload });
                 None
@@ -244,14 +476,18 @@ impl Server {
 
     /// Joins `room`, or takes back a kept place with `resume`. Returns the peer id and the
     /// connection number that now holds it.
-    fn join(self: &Arc<Self>, room: String, name: String, title: Option<String>, resume: Option<Resume>, tx: Outbox) -> Result<(PeerId, u64), String> {
+    fn join(self: &Arc<Self>, room: String, name: String, title: Option<String>, resume: Option<Resume>, pass: &[String], hidden: Option<bool>, tx: Outbox) -> Result<(PeerId, u64), String> {
         // Counted in characters, not bytes: a Cyrillic letter is two bytes, so a 17-letter
         // Ukrainian name was refused as too long.
         if room.is_empty() || room.chars().count() > MAX_ROOM_LEN || name.is_empty() || name.chars().count() > MAX_NAME_LEN {
             return Err("room or name is empty or too long".into());
         }
-        let ends = self.temp_ends(&room)?;
-        let joined = self.join_checked(room.clone(), name, title, resume, tx)?;
+        let (ends, title) = match service::kind(&room) {
+            Some(kind) => (self.service_ends(kind, &room, pass)?, None),
+            None => (self.temp_ends(&room)?, title),
+        };
+        let lends = self.lends(&room, pass);
+        let joined = self.join_checked(room.clone(), name, title, resume, lends, hidden, tx)?;
         if let Some(ends) = ends {
             self.schedule_end(room, ends);
         }
@@ -279,11 +515,23 @@ impl Server {
         Ok(Some(ends))
     }
 
-    /// Once per temporary room while it has members: at its end everyone in it is told and
-    /// dropped, with no place kept. STREAMER_DEBUG_TEMP_NO_EXPIRY: nobody is (the spoiled
-    /// variant for the gates).
+    /// For a room the apps make for themselves: its end, or why it cannot be joined. With
+    /// owner-only rooms on, only who has the code of a room that opens here may make one, so
+    /// it gives a stranger nothing; the phone that read a handover's code has none yet, and
+    /// comes to the one who has.
+    fn service_ends(&self, kind: service::Kind, room: &str, pass: &[String]) -> Result<Option<u64>, String> {
+        let known = self.owner_only.is_none() || pass.iter().take(service::MAX_PASS).any(|r| self.temp_ends(r).is_ok());
+        let awaited = || kind == service::Kind::Handover && self.rooms.lock().unwrap().peers.values().any(|p| p.room == room);
+        if !known && !awaited() {
+            return Err(protocol::temp::OWNER_ONLY.into());
+        }
+        Ok((kind == service::Kind::Handover).then(|| protocol::temp::now() + self.cfg.handover.as_secs()))
+    }
+
+    /// Once per temporary room while it has members: at its end everyone in it is told and dropped,
+    /// with no place kept.
     fn schedule_end(self: &Arc<Self>, room: String, ends: u64) {
-        if std::env::var_os("STREAMER_DEBUG_TEMP_NO_EXPIRY").is_some() || !self.rooms.lock().unwrap().temp_ends.insert(room.clone()) {
+        if !self.rooms.lock().unwrap().temp_ends.insert(room.clone()) {
             return;
         }
         let me = self.clone();
@@ -314,36 +562,48 @@ impl Server {
         println!("server: a temporary room ended");
     }
 
-    fn join_checked(&self, room: String, name: String, title: Option<String>, resume: Option<Resume>, tx: Outbox) -> Result<(PeerId, u64), String> {
+    fn join_checked(&self, room: String, name: String, title: Option<String>, resume: Option<Resume>, lends: bool, hidden: Option<bool>, tx: Outbox) -> Result<(PeerId, u64), String> {
         let conn = self.next_conn.fetch_add(1, Ordering::Relaxed);
         let mut rooms = self.rooms.lock().unwrap();
+        // The phone names no room: the relay is here for it when the PC it comes to brought it.
+        let lent = lends || rooms.peers.values().any(|p| p.room == room && p.lent);
+        let relay = self.relay_for(&room, lent).map(|r| self.relay_rules(r, &r.rules(), &room));
         if let Some(r) = resume {
-            let others: Vec<PeerInfo> = rooms.peers.iter().filter(|(k, p)| **k != r.id && p.room == room).map(|(_, p)| p.info.clone()).collect();
             let title = rooms.titles.get(&room).cloned();
             if let Some(p) = rooms.peers.get_mut(&r.id).filter(|p| p.token == r.token && p.room == room) {
                 p.tx = tx.clone();
                 p.conn = conn;
                 p.away = false;
-                tx.send(ServerMsg::Welcome { id: r.id, room, peers: others, title, token: Some(r.token) });
+                p.lent |= lent;
+                // The place may come from a server that did not know of this (`handoff`).
+                let learned = hidden.is_some() && !std::mem::replace(&mut p.info.meets_hidden, hidden.is_some());
+                let info = p.info.clone();
+                if learned {
+                    rooms.tell_of(&room, &info, &ServerMsg::PeerUpdated { peer: info.clone() });
+                }
+                let peers = rooms.others(&room, &info);
+                tx.send(ServerMsg::Welcome { id: r.id, room, peers, title, token: Some(r.token), relay, can_hide: true });
+                // Changed while the connection was broken.
+                if info.meets_hidden {
+                    rooms.set_hidden(r.id, hidden == Some(true));
+                }
                 return Ok((r.id, conn));
             }
             // Too late or unknown: an ordinary join below, with a new id.
         }
-        let members: Vec<PeerInfo> =
-            rooms.peers.values().filter(|p| p.room == room).map(|p| p.info.clone()).collect();
-        if members.len() >= self.cfg.max_room_size {
+        if rooms.peers.values().filter(|p| p.room == room).count() >= service::kind(&room).map_or(self.cfg.max_room_size, |k| k.max_members()) {
             return Err("room is full".into());
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let info = PeerInfo { id, name, streaming: false };
+        let info = PeerInfo { id, name, streaming: false, hidden: hidden == Some(true), meets_hidden: hidden.is_some() };
         if let Some(t) = title.map(|t| t.trim().chars().take(MAX_TITLE_LEN).collect::<String>()).filter(|t| !t.is_empty()) {
             rooms.titles.entry(room.clone()).or_insert(t);
         }
         let title = rooms.titles.get(&room).cloned();
         let token = new_token(id);
-        tx.send(ServerMsg::Welcome { id, room: room.clone(), peers: members, title, token: Some(token.clone()) });
-        rooms.broadcast(&room, id, &ServerMsg::PeerJoined { peer: info.clone() });
-        rooms.peers.insert(id, Peer { info, room, tx, watching: HashSet::new(), token, conn, away: false });
+        tx.send(ServerMsg::Welcome { id, room: room.clone(), peers: rooms.others(&room, &info), title, token: Some(token.clone()), relay, can_hide: true });
+        rooms.tell_of(&room, &info, &ServerMsg::PeerJoined { peer: info.clone() });
+        rooms.peers.insert(id, Peer { info, room, tx, watching: HashSet::new(), token, conn, away: false, relay: None, lent, relay_told: false, relay_asked: false });
         Ok((id, conn))
     }
 
@@ -374,7 +634,9 @@ impl Server {
 
 /// The page behind an invite link (`/j/K7Q2-9XMB-4TQ1`). Messengers make https links
 /// clickable but not `backseat://` ones, so the link comes here and the page hands the
-/// code to the app. Self-contained: no scripts or styles from anywhere else.
+/// code to the app: on Windows by itself, on Android, a Mac and Linux to the web app by its
+/// button. No link opens the installed web app on an iPhone: there the invite is copied. On a
+/// computer a QR code of the same link is for the phone beside it. Self-contained: no scripts or styles from anywhere else.
 /// A room's invite (`/j/CODE`, optionally `?title=...`: the room's name, carried on to the
 /// app as a temporary room's is, for a room nobody is in yet to show its name).
 async fn invite_page(
@@ -389,8 +651,7 @@ async fn invite_page(
     let lasting = server.temp.as_ref().and_then(|k| k.check(&clean)).is_some_and(protocol::temp::is_forever);
     // With owner-only rooms on, a room not on the list is no invite either: the page would
     // otherwise show for any code and the app be refused only on joining.
-    // STREAMER_DEBUG_PAGE_ANY_ROOM: it shows (the spoiled variant).
-    let listed = || server.owner_only.as_ref().is_none_or(|allow| allow.contains(&clean)) || std::env::var_os("STREAMER_DEBUG_PAGE_ANY_ROOM").is_some();
+    let listed = || server.owner_only.as_ref().is_none_or(|allow| allow.contains(&clean));
     if !lasting && (clean.len() != 12 || !listed()) {
         return (axum::http::StatusCode::NOT_FOUND, "no such invite").into_response();
     }
@@ -399,17 +660,26 @@ async fn invite_page(
         Some(t) => format!("{clean}?title={}", percent_encode(t)),
         None => clean.clone(),
     };
-    let href = with_server(href, &headers);
-    page(&href, &clean, None, title.as_deref())
+    page(&server, &headers, 'j', &href, &clean, None, title.as_deref())
+}
+
+/// The web app, for a phone, a Mac or Linux. What follows the `#` stays in the browser: its
+/// host does not see the invite.
+const WEB_APP: &str = "https://artemna.github.io/backseat/#join=";
+
+/// This server's address as the person who asks sees it: whether it is https, and the host. A
+/// proxy in front says the outside scheme (X-Forwarded-Proto) and host.
+fn own_address(headers: &axum::http::HeaderMap) -> Option<(bool, String)> {
+    let get = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).map(|v| v.split(',').next().unwrap_or(v).trim().to_string());
+    let host = get("x-forwarded-host").or_else(|| get("host")).filter(|h| !h.is_empty() && !h.contains(['/', ' ', '"', '<', '>']))?;
+    Some((get("x-forwarded-proto").as_deref() == Some("https"), host))
 }
 
 /// The app's link with this server's own address in it (`...?server=wss://host/ws`), so the
-/// room opens on this server whatever server the app has in its settings. From the request:
-/// a proxy in front says the outside scheme (X-Forwarded-Proto) and host.
-fn with_server(href: String, headers: &axum::http::HeaderMap) -> String {
-    let get = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).map(|v| v.split(',').next().unwrap_or(v).trim().to_string());
-    let Some(host) = get("x-forwarded-host").or_else(|| get("host")).filter(|h| !h.is_empty() && !h.contains(['/', ' ', '"', '<', '>'])) else { return href };
-    let ws = if get("x-forwarded-proto").as_deref() == Some("https") { "wss" } else { "ws" };
+/// room opens on this server whatever server the app has in its settings.
+fn with_server(href: &str, own: Option<&(bool, String)>) -> String {
+    let Some((https, host)) = own else { return href.into() };
+    let ws = if *https { "wss" } else { "ws" };
     let sep = if href.contains('?') { '&' } else { '?' };
     format!("{href}{sep}server={}", percent_encode(&format!("{ws}://{host}/ws")))
 }
@@ -432,8 +702,7 @@ async fn temp_invite_page(
         Some(t) => format!("{clean}?title={}", percent_encode(t)),
         None => clean.clone(),
     };
-    let href = with_server(href, &headers);
-    page(&href, &clean, Some(ends), title.as_deref())
+    page(&server, &headers, 't', &href, &clean, Some(ends), title.as_deref())
 }
 
 /// Upper case letters and digits only, with the look-alike letters Crockford base32 reads
@@ -450,15 +719,22 @@ fn clean_code(code: &str) -> String {
         .collect()
 }
 
-fn page(href: &str, code: &str, ends: Option<u64>, title: Option<&str>) -> axum::response::Response {
+/// `kind`: 'j' or 't', as in the page's own address; `href`: the code, with its title if it has one.
+fn page(server: &Server, headers: &axum::http::HeaderMap, kind: char, href: &str, code: &str, ends: Option<u64>, title: Option<&str>) -> axum::response::Response {
     use axum::response::IntoResponse;
     let shown = code.as_bytes().chunks(4).map(|x| String::from_utf8_lossy(x).into_owned()).collect::<Vec<_>>().join("-");
     let ended = ends.is_some_and(|e| protocol::temp::now() >= e);
+    let own = own_address(headers);
+    // The web app is an https page, which may not ask a server without it: no way there then.
+    let link = own.as_ref().filter(|(https, _)| *https && !ended).map(|(_, host)| format!("https://{host}/{kind}/{shown}{}", href.strip_prefix(code).unwrap_or_default()));
     let html = INVITE_PAGE
+        .replace("{WEB}", &link.as_ref().map(|l| format!("{WEB_APP}{}", percent_encode(l))).unwrap_or_default())
+        .replace("{QRJS}", QR_JS)
         .replace("{ENDS}", &ends.unwrap_or(0).to_string())
         .replace("{ENDED}", if ended { "1" } else { "0" })
-        .replace("{HREF}", href)
+        .replace("{HREF}", &with_server(href, own.as_ref()))
         .replace("{SHOWN}", &shown)
+        .replace("{SOURCE}", &html_escape(server.source.get().map_or(SOURCE, String::as_str)))
         // Last: a title is the one value that could hold a placeholder's text.
         .replace("{TITLE}", &html_escape(title.unwrap_or("Backseat")));
     (
@@ -490,7 +766,13 @@ pub fn percent_encode(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-const INVITE_PAGE: &str = r#"<!doctype html>
+/// Where the source code is.
+const SOURCE: &str = "https://github.com/ArtemNA/backseat";
+
+/// Draws the invite's QR code in the page (`qrSvg`).
+const QR_JS: &str = include_str!("qr.js");
+
+const INVITE_PAGE: &str = r##"<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{TITLE}</title>
 <style>
@@ -502,8 +784,11 @@ code{display:inline-block;margin-top:6px;padding:6px 10px;border-radius:6px;back
 .link{display:flex;gap:6px;margin-top:8px}
 .link input{flex:1;min-width:0;padding:8px 10px;border:0;border-radius:6px;background:#1e1f22;color:#f2f3f5;font:13px ui-monospace,Consolas,monospace}
 .link button{padding:8px 12px;border:0;border-radius:6px;background:#4e5058;color:#fff;font-weight:600;cursor:pointer}
+#qr svg{display:block;width:216px;max-width:100%;margin:18px auto 8px;border-radius:8px}
 small{display:block;margin-top:12px;color:#949ba4}
 p{margin:6px 0;color:#b5bac1}
+a{color:#8fa8ff}
+[hidden]{display:none!important}
 </style></head>
 <body><main>
 <h1 id="h">{TITLE}</h1>
@@ -512,36 +797,62 @@ p{margin:6px 0;color:#b5bac1}
 <a class="btn" id="open" href="backseat://join/{HREF}">Open in Backseat</a>
 <p id="manual">No app or nothing happens? In Backseat press “+”, choose “I have an invite” and paste this link:</p>
 <div class="link" id="linkrow"><input id="link" readonly><button id="copy" type="button">Copy</button></div>
+<p id="get" hidden><a id="getlink" href="{WEB}"></a></p>
+<div id="qr" hidden><p id="qrnote"></p></div>
 <small id="codeline"><span id="codenote">The code alone works only if your app already uses this server:</span> <code id="code">{SHOWN}</code></small>
+<small><a id="source" href="{SOURCE}">Source code</a></small>
 </main>
 <script>
+{QRJS}
 var ENDS={ENDS},ENDED={ENDED};
-var L={en:["You are invited to a room.","Open in Backseat","No app or nothing happens? In Backseat press “+”, choose “I have an invite” and paste this link:","A temporary room, open until ","This temporary room has ended.","Copy","Copied","The code alone works only if your app already uses this server:"],
-uk:["Вас запрошують у кімнату.","Відкрити в Backseat","Немає застосунку або нічого не сталося? У Backseat натисніть «+», виберіть «Маю запрошення» і вставте це посилання:","Тимчасова кімната, відкрита до ","Ця тимчасова кімната завершилася.","Копіювати","Скопійовано","Сам код підійде, лише якщо ваш застосунок уже на цьому сервері:"],
-ru:["Вас приглашают в комнату.","Открыть в Backseat","Нет приложения или ничего не произошло? В Backseat нажмите «+», выберите «Есть приглашение» и вставьте эту ссылку:","Временная комната, открыта до ","Эта временная комната завершилась.","Копировать","Скопировано","Сам код подойдёт, только если ваше приложение уже на этом сервере:"]};
+var L={en:["You are invited to a room.","Open in Backseat","No app or nothing happens? In Backseat press “+”, choose “I have an invite” and paste this link:","A temporary room, open until ","This temporary room has ended.","Copy","Copied","The code alone works only if your app already uses this server:",
+"On a phone: in Backseat press “+”, “Scan a QR code”.","Open in the browser","Backseat did not open? Copy this link and paste it there: press “+”, then “Invite link or code”.","Copy this link, open Backseat from the Home Screen, press “+” and paste it into “Invite link or code”.","No Backseat on this device yet?","Backseat on Windows: press “+”, choose “I have an invite” and paste this link:","Source code"],
+uk:["Вас запрошують у кімнату.","Відкрити в Backseat","Немає застосунку або нічого не сталося? У Backseat натисніть «+», виберіть «У мене є запрошення» і вставте це посилання:","Тимчасова кімната, відкрита до ","Ця тимчасова кімната завершилася.","Копіювати","Скопійовано","Сам код підійде, лише якщо ваш застосунок уже на цьому сервері:",
+"На телефоні: у Backseat натисніть «+», «Сканувати QR-код».","Відкрити в браузері","Backseat не відкрився? Скопіюйте це посилання і вставте там: «+», поле «Посилання або код запрошення».","Скопіюйте це посилання, відкрийте Backseat з початкового екрана, натисніть «+» і вставте його в поле «Посилання або код запрошення».","Ще немає Backseat на цьому пристрої?","Backseat на Windows: натисніть «+», виберіть «У мене є запрошення» і вставте це посилання:","Вихідний код"],
+ru:["Вас приглашают в комнату.","Открыть в Backseat","Нет приложения или ничего не произошло? В Backseat нажмите «+», выберите «У меня есть приглашение» и вставьте эту ссылку:","Временная комната, открыта до ","Эта временная комната завершилась.","Копировать","Скопировано","Сам код подойдёт, только если ваше приложение уже на этом сервере:",
+"На телефоне: в Backseat нажмите «+», «Сканировать QR-код».","Открыть в браузере","Backseat не открылся? Скопируйте эту ссылку и вставьте там: «+», поле «Ссылка или код приглашения».","Скопируйте эту ссылку, откройте Backseat с экрана «Домой», нажмите «+» и вставьте её в поле «Ссылка или код приглашения».","Ещё нет Backseat на этом устройстве?","Backseat на Windows: нажмите «+», выберите «У меня есть приглашение» и вставьте эту ссылку:","Исходный код"]};
 var lang=(navigator.language||"").slice(0,2),l=L[lang]||L.en,$=function(i){return document.getElementById(i)};
 $("lead").textContent=l[0];$("open").textContent=l[1];$("manual").textContent=l[2];$("copy").textContent=l[5];$("codenote").textContent=l[7];
 // The page's own address: it names this server, so an app set to another (or none) still finds the room.
 $("link").value=location.href;
 $("copy").onclick=function(){var t=$("link");t.select();var ok=function(){$("copy").textContent=l[6]};if(navigator.clipboard){navigator.clipboard.writeText(t.value).then(ok,function(){document.execCommand("copy");ok()})}else{document.execCommand("copy");ok()}};
 if(ENDS){$("until").textContent=l[3]+new Date(ENDS*1000).toLocaleString(navigator.language||undefined,{dateStyle:"medium",timeStyle:"short"});}
-if(ENDED){$("lead").textContent=l[4];["until","open","manual","linkrow","codeline"].forEach(function(i){$(i).style.display="none"});}
-else setTimeout(function(){location.href="backseat://join/{HREF}"},300);
+// An iPad says it is a Mac; a Mac has no touch screen.
+var ua=navigator.userAgent,web="{WEB}",app="backseat://join/{HREF}",win=/Windows/.test(ua),android=/Android/.test(ua),ios=/iPhone|iPad|iPod/.test(ua)||(/Macintosh/.test(ua)&&navigator.maxTouchPoints>1);
+// The room's secret, after the "#": browsers send it to no server, so what goes further is made here.
+var k=/^#k=([0-9A-Za-z]{26})$/.exec(location.hash);
+if(k){
+  app+=(app.indexOf("?")<0?"?":"&")+"k="+k[1];
+  if(web)web+=encodeURIComponent((web.indexOf("%3F")<0?"":"&")+k[0]);
+  $("open").href=app;$("getlink").href=web;
+  // Who comes by the code alone has to be let in.
+  $("codeline").hidden=true;
+}
+// (None for a link longer than a code holds.)
+var qr=web&&qrSvg(decodeURIComponent(web.slice(web.indexOf("#join=")+6)));
+if(qr)$("qr").insertAdjacentHTML("afterbegin",qr);
+$("qrnote").textContent=l[8];$("getlink").textContent=l[12];$("source").textContent=l[14];
+$("qr").hidden=!qr||android||ios;
+if(!win){
+  $("open").href=web;$("open").hidden=!web||ios;$("open").textContent=android?l[1]:l[9];
+  $("manual").textContent=!web?l[2]:ios?l[11]:android?l[10]:l[13];
+  $("get").hidden=!web||!ios;
+}
+if(ENDED){$("lead").textContent=l[4];["until","open","manual","linkrow","codeline","qr","get"].forEach(function(i){$(i).hidden=true});}
+else if(win)setTimeout(function(){location.href=app},300);
 </script>
 </body></html>
-"#;
+"##;
 
 async fn upgrade(ws: WebSocketUpgrade, State(server): State<Arc<Server>>) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let max = std::env::var("STREAMER_DEBUG_MAX_CONNECTIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_CONNECTIONS);
-    if server.connections.load(Ordering::SeqCst) >= max {
+    if server.connections.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
         return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "server is full").into_response();
     }
     // A frame's header names its length and the reader reserves that much at once: without
     // this limit (16 MiB by default) a 14-byte header made the server hold 16 MiB.
-    // STREAMER_DEBUG_ANY_FRAME_SIZE keeps the default (the spoiled variant).
     let ws = ws.max_message_size(MAX_PAYLOAD_LEN * 2);
-    let ws = if std::env::var_os("STREAMER_DEBUG_ANY_FRAME_SIZE").is_some() { ws } else { ws.max_frame_size(MAX_PAYLOAD_LEN * 2) };
+    let ws = ws.max_frame_size(MAX_PAYLOAD_LEN * 2);
     ws.on_upgrade(move |socket| session(server, socket))
 }
 
@@ -589,6 +900,7 @@ async fn session(server: Arc<Server>, socket: WebSocket) {
 
     let mut id: Option<PeerId> = None;
     let mut conn = 0u64;
+    let mut max_msgs = MAX_MSGS_PER_SEC;
     // Left on purpose (ClientMsg::Leave): no place kept.
     let mut left = false;
     // Set by the first Alive: from then on only the client's own messages prove it is
@@ -612,7 +924,7 @@ async fn session(server: Arc<Server>, socket: WebSocket) {
             Ok(Some(Ok(f))) => f,
             _ => break,
         };
-        if heartbeat && last_text.elapsed() > cfg.idle_timeout && std::env::var_os("STREAMER_DEBUG_NO_HEARTBEAT").is_none() {
+        if heartbeat && last_text.elapsed() > cfg.idle_timeout {
             break;
         }
         // Pings and pongs keep a connection open, but not one that never joins.
@@ -623,8 +935,8 @@ async fn session(server: Arc<Server>, socket: WebSocket) {
             (second, in_second) = (tokio::time::Instant::now(), 0);
         }
         in_second += 1;
-        if in_second > MAX_MSGS_PER_SEC && std::env::var_os("STREAMER_DEBUG_NO_RATE_LIMIT").is_none() {
-            eprintln!("connection {}: more than {MAX_MSGS_PER_SEC} messages a second, cut off", id.map_or("(not joined)".to_string(), |i| i.to_string()));
+        if in_second > max_msgs {
+            eprintln!("connection {}: more than {max_msgs} messages a second, cut off", id.map_or("(not joined)".to_string(), |i| i.to_string()));
             break;
         }
         let text = match frame {
@@ -651,8 +963,11 @@ async fn session(server: Arc<Server>, socket: WebSocket) {
                 left = true;
                 break;
             }
-            (None, ClientMsg::Join { room, name, title, resume }) => match server.join(room, name, title, resume, tx.clone()) {
+            (None, ClientMsg::Join { room, name, title, resume, pass, hidden }) => match server.join(room.clone(), name, title, resume, &pass, hidden, tx.clone()) {
                 Ok((new_id, c)) => {
+                    if service::kind(&room).is_some() {
+                        max_msgs = service::MAX_MSGS_PER_SEC;
+                    }
                     id = Some(new_id);
                     conn = c;
                 }
@@ -682,5 +997,8 @@ async fn session(server: Arc<Server>, socket: WebSocket) {
 
 /// Serves until the process ends.
 pub async fn serve(listener: tokio::net::TcpListener, server: Arc<Server>) -> std::io::Result<()> {
+    if let Some(relay) = &server.relay {
+        tokio::spawn(Server::watch_relay(Arc::downgrade(&server), relay.clone()));
+    }
     axum::serve(listener, server.router()).await
 }

@@ -2,6 +2,7 @@
 //! shown to the others ("Shared ▾": a menu of rooms) and a button that streams it at once.
 
 use crate::i18n::t;
+use crate::ui::Keyed as _;
 use crate::{color, icon_button, row, set_game_shared, settings, Shell};
 use backseat_core as core;
 use gpui_kit::component::checkbox::Checkbox;
@@ -17,7 +18,8 @@ impl Shell {
         Some(
             row()
                 .id("game-bar")
-                .h(px(48.))
+                // Taller where a line under the name needs another one (a translation, a narrow panel).
+                .min_h(px(48.))
                 .flex_none()
                 .bg(rgb(color::bar()))
                 .border_b_1()
@@ -37,18 +39,23 @@ impl Shell {
                             d.child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap_x_1p5()
+                                    .gap_y_0p5()
                                     .text_xs()
-                                    .child(div().text_color(rgb(color::muted())).child(t("game.guess")))
+                                    .child(div().min_w_0().text_color(rgb(color::muted())).child(t("game.guess")))
                                     .child(
                                         div()
                                             .id("game-mark")
+                                            .keyed_around()
+                                            .min_w_0()
+                                            .truncate()
                                             .px_1p5()
                                             .rounded_sm()
                                             .cursor_pointer()
                                             .bg(rgb(color::accent()))
-                                            .text_color(rgb(color::bright()))
+                                            .text_color(rgb(color::on_accent()))
                                             .hover(|s| s.opacity(0.85))
                                             .child(t("game.mark"))
                                             .on_click(cx.listener(|s, _, _, cx| s.mark_game(cx))),
@@ -60,6 +67,7 @@ impl Shell {
                         .when(g.shown && g.status, |d| d.child(
                             div()
                                 .id("game-share")
+                                .keyed()
                                 .flex()
                                 .items_center()
                                 .gap_1()
@@ -67,15 +75,15 @@ impl Shell {
                                 .text_xs()
                                 .text_color(rgb(if g.shared { color::green() } else { color::muted() }))
                                 .hover(|s| s.text_color(rgb(color::bright())))
-                                .child(t(if g.shared { "game.shared" } else { "game.not_shared" }))
-                                .child(Icon::default().path("icons/chevron-down.svg").xsmall())
-                                .on_mouse_down(MouseButton::Left, cx.listener(|s, e: &MouseDownEvent, _, cx| {
-                                    s.game_menu = Some(e.position);
+                                .child(div().min_w_0().child(t(if g.shared { "game.shared" } else { "game.not_shared" })))
+                                .child(Icon::default().path("icons/chevron-down.svg").xsmall().flex_none())
+                                .on_click(cx.listener(|s, e: &ClickEvent, _, cx| {
+                                    s.game_menu = Some(e.position());
                                     cx.notify();
                                 })),
                         )),
                 )
-                .when(connected && !live, |d| d.child(icon_button("game-stream", "icons/screen-share.svg", t("game.stream"), color::bright()).on_click(cx.listener(|s, _, w, cx| s.quick_live(w, cx)))))
+                .when(connected && !live, |d| d.child(icon_button("game-stream", "icons/screen-share.svg", t("game.stream")).on_click(cx.listener(|s, _, w, cx| s.quick_live(w, cx)))))
                 .into_any_element(),
         )
     }
@@ -87,10 +95,7 @@ impl Shell {
         if g.exe.is_empty() {
             return;
         }
-        // STREAMER_DEBUG_MARK_NOTHING: the click marks nothing (the spoiled variant for the gate).
-        if std::env::var_os("STREAMER_DEBUG_MARK_NOTHING").is_none() {
-            crate::set_setting("games", core::games::Marks::from_settings(&settings()).with(&g.exe, Some(true)));
-        }
+        crate::set_setting("games", core::games::Marks::from_settings(&settings()).with(&g.exe, Some(true)));
         if core::testing() {
             eprintln!("test: game marked {}", g.exe);
         }
@@ -108,7 +113,7 @@ impl Shell {
 
     /// Where the game is shown: every saved room, and a direct connection while one is open.
     /// Opens upwards from the click (the bar is at the bottom).
-    pub fn render_game_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn render_game_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let at = self.game_menu?;
         let set = settings();
         let mut rooms: Vec<(String, String)> = self.rooms.iter().map(|r| (r.room.clone(), r.label())).collect();
@@ -132,23 +137,16 @@ impl Shell {
             })
             .collect();
         let empty = boxes.is_empty();
-        let bottom = (window.viewport_size().height - at.y + px(8.)).max(px(0.));
         Some(
-            div()
-                .id("game-menu-backdrop")
-                .absolute()
-                .inset_0()
-                .occlude()
+            crate::ui::backdrop("game-menu-backdrop")
                 .on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| {
                     s.game_menu = None;
                     cx.notify();
                 }))
-                .child(
+                .child(crate::ui::above(
+                    at,
                     div()
                         .id("game-menu")
-                        .absolute()
-                        .left(at.x)
-                        .bottom(bottom)
                         .w(px(260.))
                         .p_3()
                         .gap_2()
@@ -163,7 +161,7 @@ impl Shell {
                         .child(div().text_xs().text_color(rgb(color::muted())).child(t("game.share_hint")))
                         .when(empty, |d| d.child(div().text_xs().text_color(rgb(color::muted())).child(t("game.no_rooms"))))
                         .children(boxes),
-                )
+                ))
                 .into_any_element(),
         )
     }

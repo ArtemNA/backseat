@@ -3,8 +3,9 @@ name = "app-gpui"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
-# The app with a native UI (GPUI and gpui-component) instead of the webview.
+# The app with a native UI (GPUI and gpui-component).
 # The product's exe (tools/bundle.ps1 ships it as backseat.exe).
 [[bin]]
 name = "app"
@@ -15,14 +16,16 @@ backseat-core = { path = "../backseat-core" }
 chat = { path = "../chat" }
 protocol = { path = "../protocol" }
 media.workspace = true
-gpui-kit = "=0.9.1"
+gpui-kit = "=1.1.0"
 raw-window-handle = "0.6"
 serde_json = "1"
 base64 = "0.22"
+# The code of "Add a phone"; only the dots, the UI draws them.
+qrcode = { version = "0.14", default-features = false }
 tray-icon = "0.25"
 # png for the tray; jpeg, gif, webp and bmp for the chat's pictures' sizes (GPUI builds them all already).
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Security_Cryptography", "Win32_Globalization", "Win32_System_Registry", "Win32_System_Time", "Win32_System_Com", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Security_Cryptography", "Win32_Globalization", "Win32_System_Registry", "Win32_System_Time", "Win32_System_Com", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader"] }
 
 [build-dependencies]
 tauri-winres = "0.3"

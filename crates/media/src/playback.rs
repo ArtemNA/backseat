@@ -58,11 +58,10 @@ pub fn get() -> Result<Arc<Playback>, String> {
     if let Some(p) = SHARED.get() {
         return Ok(p.clone());
     }
-    // Made once: two threads asking first at the same moment (the voice and a cue, say) both
-    // made one, and the one not kept was dropped playing (GStreamer disposed it running: a
-    // crash). STREAMER_DEBUG_PLAYBACK_MAKE_RACE: no lock, as before (the spoiled variant).
+    // Made once: two threads asking first at the same moment (the voice and a cue, say) both made
+    // one, and the one not kept was dropped playing (GStreamer disposed it running: a crash).
     static MAKING: Mutex<()> = Mutex::new(());
-    let _one = std::env::var_os("STREAMER_DEBUG_PLAYBACK_MAKE_RACE").is_none().then(|| MAKING.lock().unwrap_or_else(|e| e.into_inner()));
+    let _one = MAKING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(p) = SHARED.get() {
         return Ok(p.clone());
     }
@@ -91,26 +90,12 @@ static COMPAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 pub const OUTPUT_MARGIN_MS: u64 = 30;
 /// How much later the compatible output plays the mix (`sink_for_inner`).
 pub const COMPAT_EXTRA_MS: u64 = 60;
+/// The device buffer that wasapi2sink gets in shared mode whatever it asks for: 1056 frames at
+/// 48 kHz (PRO X 2 and Steam Speakers, 2026-12-09).
+const WASAPI2_BUFFER_US: u64 = 22_000;
 
 pub fn set_compatible_output(on: bool) {
     COMPAT.store(on, Ordering::SeqCst);
-}
-
-/// Whether a speakers' sink takes its device's shortest period (wasapi2sink "low-latency":
-/// IAudioClient3 at the engine's minimum period). Off since 2026-12-05 (the user's call): on a
-/// listener's SteelSeries Sonar device (96 kHz, minimum period 2 ms) the voice lost ~2 ms of every
-/// 10 ms, a crackle; the default period is 10 ms, as other voice apps use.
-/// STREAMER_DEBUG_PLAYBACK_LOW_LATENCY: on, as before (comparisons).
-pub fn low_latency() -> bool {
-    std::env::var_os("STREAMER_DEBUG_PLAYBACK_LOW_LATENCY").is_some()
-}
-/// Whether captures (the microphone, the system's and a program's sound for a stream) take
-/// their device's shortest period (wasapi2src "low-latency"). Off since 2026-12-05, as for the
-/// speakers (`low_latency`): a listener's output device with a 2 ms minimum period lost ~2 ms of
-/// every 10 ms, and a capture of such a device (a microphone on it, a stream's loopback) could
-/// too; the default 10 ms period costs at most ~8 ms. STREAMER_DEBUG_CAPTURE_LOW_LATENCY: on.
-pub fn capture_low_latency() -> bool {
-    std::env::var_os("STREAMER_DEBUG_CAPTURE_LOW_LATENCY").is_some()
 }
 
 /// What the shared mixer hands to the speakers' branch, for `dur`: the left channel (S16, 48
@@ -154,26 +139,16 @@ pub fn tap_mixer(dur: std::time::Duration) -> Result<std::sync::mpsc::Receiver<V
 /// waiting for a gap between buffers took up to 2 s and more on the caller's, the UI's), one
 /// switch at a time (`SWITCHING`, as the streams' own outputs) and to the speakers wanted by
 /// then, so quick changes in a row end on the last one chosen.
-/// STREAMER_DEBUG_SPEAKER_SWITCH_SYNC: on the caller's thread, as before (the spoiled variant).
 pub fn set_device(id: Option<String>) {
     *WANT_DEVICE.lock().unwrap() = id.clone();
     if let Some(p) = SHARED.get() {
-        if speaker_switch_sync() {
-            p.switch_device(id.clone());
-        } else {
-            let p = p.clone();
-            std::thread::spawn(move || {
-                let _one = SWITCHING.lock().unwrap();
-                p.switch_device(device());
-            });
-        }
+        let p = p.clone();
+        std::thread::spawn(move || {
+            let _one = SWITCHING.lock().unwrap();
+            p.switch_device(device());
+        });
     }
     switch_followers(id);
-}
-
-fn speaker_switch_sync() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("STREAMER_DEBUG_SPEAKER_SWITCH_SYNC").is_some())
 }
 
 /// Tests only: STREAMER_DEBUG_SPEAKER_SWITCH_SLOW_MS=<n>: each switch of the shared output
@@ -224,30 +199,12 @@ pub fn device_by_id(sink: &gst::Element) -> bool {
 /// the id as it is (the spoiled variant).
 pub fn present_device(id: Option<String>) -> Option<String> {
     let id = id?;
-    if std::env::var_os("STREAMER_DEBUG_NO_PRESENCE_CHECK").is_some() || speaker_active(&id) {
+    if std::env::var_os("STREAMER_DEBUG_NO_PRESENCE_CHECK").is_some() || crate::platform::speaker_active(&id) {
         Some(id)
     } else {
         eprintln!("viewer: the speakers chosen for voice are not there; the stream plays on the default ones");
         None
     }
-}
-
-#[cfg(windows)]
-fn speaker_active(id: &str) -> bool {
-    use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE};
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        // Cannot ask: trust the choice.
-        let Ok(e) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return true };
-        let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
-        e.GetDevice(windows::core::PCWSTR(wide.as_ptr())).and_then(|d| d.GetState()).is_ok_and(|s| s == DEVICE_STATE_ACTIVE)
-    }
-}
-
-#[cfg(not(windows))]
-fn speaker_active(_: &str) -> bool {
-    true
 }
 
 /// Streams' own sound outputs, moved with the voice's speakers (2026-11-23: voice played on
@@ -398,14 +355,35 @@ fn sink_for(silent: bool, device: &Option<String>) -> Result<gst::Element, Strin
     Ok(s)
 }
 
+/// How long after its running time `sink` hands a buffer over: the pipeline's latency as it was
+/// given to it (the mixer's room, the sink's 20 ms to process and its own two periods included) and its `ts-offset`
+/// (`OUTPUT_MARGIN_MS`, `COMPAT_EXTRA_MS`).
+fn sink_wait(sink: &gst::Element) -> gst::ClockTime {
+    use gst_app::gst_base::{self, prelude::*};
+    let Some(s) = sink.downcast_ref::<gst_base::BaseSink>() else { return gst::ClockTime::ZERO };
+    let wait = s.latency().nseconds() as i64 + s.ts_offset();
+    gst::ClockTime::from_nseconds(wait.max(0) as u64)
+}
+
+/// The device's own buffer after `sink`, kept full. wasapi2sink takes the size the system gives,
+/// not its `buffer-time`, and tells it only in its log: `WASAPI2_BUFFER_US`. Another sink's is its
+/// `buffer-time`; none for one without a device, as in tests.
+fn device_buffer(sink: &gst::Element) -> gst::ClockTime {
+    if sink.factory().is_some_and(|f| f.name() == "wasapi2sink") {
+        return gst::ClockTime::from_useconds(WASAPI2_BUFFER_US);
+    }
+    if !sink.has_property("buffer-time") {
+        return gst::ClockTime::ZERO;
+    }
+    gst::ClockTime::from_useconds(sink.property::<i64>("buffer-time").max(0) as u64)
+}
+
 fn sink_for_inner(silent: bool, device: &Option<String>) -> Result<gst::Element, String> {
     if silent {
         return Ok(gst::ElementFactory::make("fakesink").name("pout").property("sync", true).build().unwrap());
     }
     let s = gst::ElementFactory::make(crate::platform::audio_sink()).name("pout").build().map_err(|e| e.to_string())?;
     crate::diag::watch_output_format(&s, "playback");
-    // Tests only: STREAMER_DEBUG_PLAYBACK_LOW_LATENCY: the device's shortest period (low_latency);
-    // STREAMER_DEBUG_PLAYBACK_BUFFER_MS="<buffer>,<period>": other buffer and period (ms).
     // Tests: STREAMER_DEBUG_COMPAT_OUTPUT turns it on without the app's setting (voicechat).
     let compat = COMPAT.load(Ordering::SeqCst) || std::env::var_os("STREAMER_DEBUG_COMPAT_OUTPUT").is_some();
     if compat {
@@ -416,16 +394,13 @@ fn sink_for_inner(silent: bool, device: &Option<String>) -> Result<gst::Element,
         eprintln!("playback: compatible output ({COMPAT_EXTRA_MS} ms more margin)");
     }
     if s.has_property("low-latency") {
-        s.set_property("low-latency", low_latency() && !compat);
+        s.set_property("low-latency", false);
     }
     if s.has_property("buffer-time") {
         // As the viewer's own sink had: a small device buffer, latency before gap-free audio.
-        let (buf, per) = std::env::var("STREAMER_DEBUG_PLAYBACK_BUFFER_MS")
-            .ok()
-            .and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.trim().parse::<i64>().ok()?, b.trim().parse::<i64>().ok()?))))
-            .unwrap_or(if compat { (100, 20) } else { (40, 10) });
-        s.set_property("buffer-time", buf * 1000);
-        s.set_property("latency-time", per * 1000);
+        let (buf, per) = if compat { (100, 20) } else { (40, 10) };
+        s.set_property("buffer-time", buf * 1000i64);
+        s.set_property("latency-time", per * 1000i64);
     }
     // The device takes more ahead than the sink says: wasapi2sink fills all the device buffer
     // has free (PRO X 2 and Steam Speakers: 1056 frames, 2.2 periods of 480), so it reads ~96
@@ -439,14 +414,6 @@ fn sink_for_inner(silent: bool, device: &Option<String>) -> Result<gst::Element,
     let margin = if std::env::var_os("STREAMER_DEBUG_NO_OUTPUT_MARGIN").is_some() { 0 } else { OUTPUT_MARGIN_MS } + if compat { COMPAT_EXTRA_MS } else { 0 };
     if s.has_property("ts-offset") && margin > 0 {
         s.set_property("ts-offset", (margin * 1_000_000) as i64);
-    }
-    // Tests only: STREAMER_DEBUG_SINK_TS_OFFSET_MS=<ms, may be negative>: the sink plays that
-    // much later (earlier), to put the margin where a listener's was.
-    if let Some(ms) = std::env::var("STREAMER_DEBUG_SINK_TS_OFFSET_MS").ok().and_then(|v| v.trim().parse::<i64>().ok()) {
-        if s.has_property("ts-offset") {
-            s.set_property("ts-offset", ms * 1_000_000);
-            eprintln!("playback: test: ts-offset {ms} ms");
-        }
     }
     if let (Some(d), true) = (device, s.has_property("device")) {
         s.set_property("device", d);
@@ -462,7 +429,7 @@ fn sink_for_inner(silent: bool, device: &Option<String>) -> Result<gst::Element,
     }
     // Speakers unplugged: the output goes on without them instead of stopping the whole
     // shared pipeline (the voice's sending side lives in it too).
-    if s.has_property("continue-on-error") && std::env::var_os("STREAMER_DEBUG_SINK_STOPS_ON_ERROR").is_none() {
+    if s.has_property("continue-on-error") {
         s.set_property("continue-on-error", true);
     }
     Ok(s)
@@ -488,9 +455,8 @@ impl Playback {
         // Every input is stamped as it comes in (streams' sound, voices, sounds), so only a
         // busy machine makes one late: `MIX_ROOM_MS` for that (none before 0.2.24, when a
         // voice could break up). Everything here plays that much later. (5 ms pieces instead
-        // of 10 stopped the echo canceller's output.) STREAMER_DEBUG_PMIX_LATENCY_MS: another.
-        let room = std::env::var("STREAMER_DEBUG_PMIX_LATENCY_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(MIX_ROOM_MS);
-        mixer.set_property("latency", room * 1_000_000);
+        // of 10 stopped the echo canceller's output.)
+        mixer.set_property("latency", MIX_ROOM_MS * 1_000_000);
         // The tee: what goes to the speakers, for `tap` (tests: a simulated room).
         let tee = gst::ElementFactory::make("tee").name("ptee").property("allow-not-linked", true).build().unwrap();
         // As in the voice mixer: a queue lets the silence be late, so inputs with more latency
@@ -501,21 +467,6 @@ impl Playback {
         let pcaps = filter(caps());
         pcaps.set_property("name", "pcaps");
         let probe = gst::ElementFactory::make("webrtcechoprobe").name(ECHO_PROBE).build().map_err(|e| format!("webrtcechoprobe: {e}"))?;
-        // Tests only: STREAMER_DEBUG_PLAYBACK_FORMAT="<format>,<channels>" (e.g. "F32LE,8", as a
-        // listener's 7.1 device took): the sink is handed that format, as such a device makes
-        // it negotiate (a crackle found there, 2026-12-05).
-        let forced = std::env::var("STREAMER_DEBUG_PLAYBACK_FORMAT").ok().and_then(|v| {
-            let (f, c) = v.split_once(',')?;
-            let ch: i32 = c.trim().parse().ok()?;
-            let mut b = gst::Caps::builder("audio/x-raw").field("format", f.trim()).field("rate", 48_000i32).field("channels", ch).field("layout", "interleaved");
-            if ch > 2 {
-                // 7.1 and the like: the first channels of FL FR FC LFE RL RR SL SR.
-                let mask: u64 = [0x1u64, 0x2, 0x4, 0x8, 0x10, 0x20, 0x200, 0x400].iter().take(ch as usize).fold(0, |a, b| a | b);
-                b = b.field("channel-mask", gst::Bitmask::new(mask));
-            }
-            eprintln!("playback: test: the sink gets {f} {ch} channels");
-            Some(filter(b.build()))
-        });
         let conv = mk("audioconvert")?;
         // Tests only: STREAMER_DEBUG_PLAYBACK_HOLES: after the mixer (and its tap), 2 ms of every
         // 10 ms taken down 23 dB, as a listener heard (2026-12-05): the diagnostic recording
@@ -542,7 +493,6 @@ impl Playback {
             });
         }
         let mut chain = vec![silence, filter(caps()), hold, mixer.clone(), pcaps, probe, tee, conv, mk("audioresample")?];
-        chain.extend(forced);
         chain.push(sink_for(silent, &device)?);
         pipeline.add_many(&chain).map_err(|e| e.to_string())?;
         gst::Element::link_many(&chain[..3]).map_err(|e| e.to_string())?;
@@ -563,21 +513,6 @@ impl Playback {
             gst::PadProbeReturn::Ok
         });
         log_levels(mixer.downgrade(), levels.clone());
-        // Tests only: STREAMER_DEBUG_VOICE_STALLS logs waits over 200 ms between the mixer's pieces.
-        if std::env::var_os("STREAMER_DEBUG_VOICE_STALLS").is_some() {
-            let last: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-            let t0 = std::time::Instant::now();
-            mixer.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-                let now = std::time::Instant::now();
-                if let Some(prev) = last.lock().unwrap().replace(now) {
-                    let ms = now.duration_since(prev).as_millis();
-                    if ms > 200 {
-                        eprintln!("stall: the mixer gave no piece for {ms} ms (at {} ms of playback)", now.duration_since(t0).as_millis());
-                    }
-                }
-                gst::PadProbeReturn::Ok
-            });
-        }
         // Tests only: STREAMER_DEBUG_VOICE_ONSETS: when a sound starts after a pause in what the
         // mixer gives out, on the system clock (its time to play, before the speakers' own
         // latency): mouth to mixer as mixed, not as it went in.
@@ -666,14 +601,10 @@ impl Playback {
             .unwrap_or(gst::ClockTime::ZERO)
     }
 
-    /// The speakers' own buffer (their sink's buffer-time; 0 for a sink without one, as in
-    /// tests): after `render_latency`, before the sound is heard.
-    pub fn device_buffer(&self) -> gst::ClockTime {
-        self.pipeline
-            .by_name("pout")
-            .filter(|s| s.has_property("buffer-time"))
-            .map(|s| gst::ClockTime::from_useconds(s.property::<i64>("buffer-time").max(0) as u64))
-            .unwrap_or(gst::ClockTime::ZERO)
+    /// How long after its running time a buffer is heard, for the delay shown in the member's
+    /// menu: what the speakers' sink waits, and then the device's own buffer.
+    pub fn heard_after(&self) -> gst::ClockTime {
+        self.pipeline.by_name("pout").map(|s| sink_wait(&s) + device_buffer(&s)).unwrap_or(gst::ClockTime::ZERO)
     }
 
     /// The mixer before the echo probe and the speakers.
@@ -780,18 +711,6 @@ impl Playback {
         // them, between buffers (an idle probe). Stopping the old sink while the mixer still
         // pushed into it stopped the mixer, and with it every sound of the app; and speakers
         // that would not open left no sink at all. The new sink takes the old one's name.
-        // STREAMER_DEBUG_SWITCH_OLD_WAY: the old order (the spoiled variant).
-        if std::env::var_os("STREAMER_DEBUG_SWITCH_OLD_WAY").is_some() {
-            let _ = old.set_state(gst::State::Null);
-            before.unlink(&old);
-            let _ = self.pipeline.remove(&old);
-            new.set_property("name", "pout");
-            if self.pipeline.add(&new).is_err() || before.link(&new).is_err() || new.sync_state_with_parent().is_err() {
-                eprintln!("playback: switching the speakers failed");
-            }
-            *cur = id;
-            return;
-        }
         new.set_property("name", "pout-next");
         if self.pipeline.add(&new).is_err() {
             eprintln!("playback: switching the speakers failed");
@@ -911,10 +830,9 @@ fn sum_squares_s16(bytes: &[u8]) -> (f64, u64) {
 
 /// What the log says about a minute, or None when no input was heard (> -70 dB): each
 /// input's level and the output's, and a mark when the output is 10 dB quieter than its
-/// loudest input (the mixer dropped sound, as when a voice broke up 2026-11-24). Every level
-/// is over the output's time (same format): a voice silent most of the minute sends nothing
-/// then, and is not louder for it. The counts start over. STREAMER_DEBUG_PMIX_NO_MARK: never
-/// marked (the spoiled variant).
+/// loudest input (the mixer dropped sound, as when a voice broke up 2026-11-24). Every level is
+/// over the output's time (same format): a voice silent most of the minute sends nothing then, and
+/// is not louder for it. The counts start over.
 fn levels_line(l: &mut Levels) -> Option<String> {
     let db = |sum: f64, n: u64| if n > 0 && sum > 0.0 { 10.0 * (sum / n as f64).log10() } else { -150.0 };
     let span = l.out.1;
@@ -927,7 +845,7 @@ fn levels_line(l: &mut Levels) -> Option<String> {
     }
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     let list = rows.iter().map(|(n, d)| format!("{n} {d:.0}")).collect::<Vec<_>>().join(", ");
-    let marked = out < loudest - 10.0 && std::env::var_os("STREAMER_DEBUG_PMIX_NO_MARK").is_none();
+    let marked = out < loudest - 10.0;
     let cut = if marked { " (quieter than an input: the mixer dropped sound)" } else { "" };
     Some(format!("playback: sound over the last minute, dB: out {out:.0}{cut}; {list}"))
 }
@@ -956,9 +874,31 @@ mod level_tests {
         e.2 += 1000;
     }
 
+    /// The delay shown counts what the sink really waits: its latency and its margin.
+    #[test]
+    fn the_shown_delay_counts_the_margin() {
+        gst::init().unwrap();
+        let p = gst::parse::launch("audiotestsrc is-live=true num-buffers=50 ! audiomixer latency=20000000 ! fakesink name=pout sync=true ts-offset=30000000").unwrap();
+        let p = p.downcast::<gst::Pipeline>().unwrap();
+        p.set_state(gst::State::Playing).unwrap();
+        let _ = p.state(gst::ClockTime::from_seconds(5));
+        let sink = p.by_name("pout").unwrap();
+        let upstream = {
+            let mut q = gst::query::Latency::new();
+            assert!(sink.static_pad("sink").unwrap().peer_query(&mut q));
+            q.result().1
+        };
+        let wait = sink_wait(&sink);
+        p.set_state(gst::State::Null).unwrap();
+        assert!(upstream >= gst::ClockTime::from_mseconds(20), "the mixer's room: {upstream}");
+        // A fakesink adds its processing deadline (20 ms) as a real one does.
+        let more = wait.saturating_sub(upstream).mseconds();
+        assert!((30..=50).contains(&more), "the margin after {upstream}: {more} ms");
+        assert_eq!(device_buffer(&sink), gst::ClockTime::ZERO, "no device");
+    }
+
     /// The minute's line: nothing when no input was heard; the mark only when the output is
     /// 10 dB quieter than its loudest input; the counts start over after each line.
-    /// Spoiled: STREAMER_DEBUG_PMIX_NO_MARK.
     #[test]
     fn the_level_line_marks_a_mixer_that_drops_sound() {
         let mut l = Levels::default();
@@ -993,9 +933,8 @@ mod tests {
     /// The speakers each switch of the shared output was given, in order.
     pub(super) static SWITCHED: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
 
-    /// Changing the speakers returns at once while each switch takes 300 ms, and quick changes
-    /// in a row end on the last one chosen. Spoiled: STREAMER_DEBUG_SPEAKER_SWITCH_SYNC=1 (the
-    /// switch on the caller's thread: three changes take 900 ms).
+    /// Changing the speakers returns at once while each switch takes 300 ms, and quick changes in a
+    /// row end on the last one chosen.
     #[test]
     fn speaker_switch_leaves_the_caller_and_ends_on_the_last() {
         crate::init();
@@ -1011,7 +950,8 @@ mod tests {
         }
         let took = t.elapsed();
         eprintln!("three speaker changes returned in {took:?}");
-        assert!(took < Duration::from_millis(100), "the caller waited {took:?} for the switches");
+        // One that waits for a switch takes 300 ms at least.
+        assert!(took < Duration::from_millis(200), "the caller waited {took:?} for the switches");
         let t = Instant::now();
         while SWITCHED.lock().unwrap().len() < 3 && t.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(20));

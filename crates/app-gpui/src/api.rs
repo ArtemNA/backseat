@@ -13,7 +13,7 @@ use gpui_kit::*;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A body field read with `Request::opt_*`; a wrong type answers 400.
 macro_rules! field {
@@ -55,6 +55,9 @@ struct Mirror {
 static MIRROR: Mutex<Option<Mirror>> = Mutex::new(None);
 /// Why the server could not start (a port in use), for the settings.
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
+/// When it was last asked to start (`retry`).
+static LAST_TRY: Mutex<Option<Instant>> = Mutex::new(None);
+const RETRY_EVERY: Duration = Duration::from_secs(2);
 static CORE: Mutex<Option<Arc<Core>>> = Mutex::new(None);
 
 fn mirror() -> Mirror {
@@ -89,11 +92,7 @@ pub fn save(s: &Settings) {
 /// than run with a known token.
 pub fn new_token() -> String {
     let mut b = [0u8; 16];
-    let ok = unsafe {
-        use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
-        BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG).is_ok()
-    };
-    if !ok {
+    if !crate::system::random(&mut b) {
         eprintln!("api: no random numbers for a token");
         return String::new();
     }
@@ -122,10 +121,21 @@ pub fn apply() {
     });
     let handler: Arc<api::Handler> = Arc::new(move |r: &Request| handle(&core, r));
     let r = api::run(cfg, handler);
-    if let Err(e) = &r {
+    *LAST_TRY.lock().unwrap() = Some(Instant::now());
+    let mut last = LAST_ERROR.lock().unwrap();
+    if let Some(e) = r.as_ref().err().filter(|e| last.as_ref() != Some(e)) {
         eprintln!("api: {e}");
     }
-    *LAST_ERROR.lock().unwrap() = r.err();
+    *last = r.err();
+}
+
+/// Not started: tried again now and then. Started right after a crash (or a kill) the program
+/// found its port still held for the old copy, and the API stayed off until the next start.
+fn retry() {
+    let due = LAST_ERROR.lock().unwrap().is_some() && LAST_TRY.lock().unwrap().is_none_or(|t| t.elapsed() >= RETRY_EVERY);
+    if due {
+        apply();
+    }
 }
 
 pub fn last_error() -> Option<String> {
@@ -153,6 +163,7 @@ pub fn start(core: &Arc<Core>, window: &mut Window, cx: &mut Context<Shell>) {
 }
 
 fn pump(s: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
+    retry();
     // Nothing to do while the API is off (the usual case).
     if api::address().is_none() && QUEUE.lock().unwrap().is_empty() {
         return;
@@ -189,7 +200,8 @@ fn pump(s: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
                 if core::testing() {
                     eprintln!("test: api asks for the source");
                 } else {
-                    crate::show_main_window();
+                    // Outside this update: a first showing sends the window messages that need one.
+                    cx.spawn(async move |_, _: &mut AsyncApp| crate::show_main_window()).detach();
                 }
                 done(Ok(()));
             }
@@ -269,20 +281,17 @@ fn handle(core: &Arc<Core>, r: &Request) -> Reply {
             }
         }
         (_, true, ["voice", "leave"]) => {
-            // In order with the app's own voice calls (a microphone change rejoining meanwhile
-            // would bring the voice back), waited for here (this connection's own thread).
-            let c = core.clone();
-            match core::in_order(move || core::leave_voice(&c)).recv_timeout(Duration::from_secs(10)) {
+            // Waited for here: this connection's own thread.
+            match core::leave_voice(core).recv_timeout(Duration::from_secs(10)) {
                 Ok(()) => Reply::ok(status(core)),
-                Err(_) => conflict(core::SETTLE_BUSY.to_string()),
+                Err(_) => conflict(core::QUEUE_BUSY.to_string()),
             }
         }
         (_, true, ["voice", "mute"]) => {
             // As the app's button: deafened counts as muted, and turning the microphone on
             // turns the sound on too.
             let v = core::voice_view(core);
-            // STREAMER_DEBUG_API_MUTE_RAW: the raw switch only (the spoiled variant).
-            let shown = if std::env::var_os("STREAMER_DEBUG_API_MUTE_RAW").is_some() { v.mic_muted } else { v.mic_muted || v.deafened };
+            let shown = v.mic_muted || v.deafened;
             let on = field!(r.opt_bool("muted")).unwrap_or(!shown);
             if !spoiled() {
                 core::set_mic_muted(core, on);
@@ -313,8 +322,8 @@ fn handle(core: &Arc<Core>, r: &Request) -> Reply {
                     return Ok(());
                 }
                 core::set_peer_volume(&c, id, v / 100.0);
-                // Kept by name, as the voice menu keeps it: it comes back next time.
-                crate::voice_ui::save_volume(&p.name, v as f32);
+                // Kept as the voice menu keeps it: it comes back next time.
+                crate::heard::save_volume(core::devices::heard_as(&snap.room, id).as_deref(), &p.name, v as f32);
                 // Their volume menu, if open, shows the old value: closed (it opens again right).
                 if s.voice_menu.as_ref().is_some_and(|m| m.id == id) {
                     s.voice_menu = None;
@@ -347,13 +356,10 @@ fn handle(core: &Arc<Core>, r: &Request) -> Reply {
         (_, true, ["live", "start"]) => live(core, r, false),
         (_, true, ["live", "update"]) => live(core, r, true),
         (_, true, ["live", "stop"]) => {
-            // STREAMER_DEBUG_API_STOP_OPEN_ONLY: only the open room's (the spoiled variant).
-            if std::env::var_os("STREAMER_DEBUG_API_STOP_OPEN_ONLY").is_some() {
-                core::end_live(core);
-            } else {
-                core::end_live_anywhere(core);
+            match core::end_live_anywhere(core).recv_timeout(Duration::from_secs(10)) {
+                Ok(()) => Reply::ok(status(core)),
+                Err(_) => conflict(core::QUEUE_BUSY.to_string()),
             }
-            Reply::ok(status(core))
         }
         (_, true, ["watch", id, rest @ ..]) => {
             let Ok(id) = id.parse::<u64>() else { return Reply::err(400, "the streamer id is a number (\"id\" of a member)") };
@@ -704,6 +710,7 @@ fn status(core: &Arc<Core>) -> Value {
             "server": cur.map(|c| c.server.clone()),
             "direct": s.direct,
             "reconnecting": s.reconnecting,
+            "voice_secs": s.voice_secs,
             "me": s.me,
             "members": s.peers.iter().map(|p| {
                 let in_voice = v.members.contains(&p.id);
@@ -714,15 +721,21 @@ fn status(core: &Arc<Core>) -> Value {
                     "streaming": if p.me { live_now } else { p.streaming },
                     "watching": watched.contains(&p.id),
                     "away": p.away && !p.me,
+                    // Us only: the others are not shown that we are here.
+                    "hidden": p.hidden,
                     "game": p.game,
                     // Away from the computer for this many seconds, null while here.
                     "idle": p.idle,
                     "in_voice": in_voice,
+                    // For how long; null: not, or not known since when.
+                    "voice_secs": p.voice_secs,
+                    "live_secs": p.live_secs,
                     "speaking": v.speaking.contains(&p.id),
                     "mic_muted": in_voice && if p.me { v.mic_muted || v.deafened } else { v.muted.contains(&p.id) },
                     "deafened": in_voice && if p.me { v.deafened } else { v.deaf.contains(&p.id) },
                     // Our voice connection with them (we in voice, they not us): "connecting",
-                    // "punching", "punched" (through a hole punched in the NAT) or "direct".
+                    // "punching", "punched" (through a hole punched in the NAT), "relayed"
+                    // (over the relay server) or "direct".
                     "voice_link": (!p.me && in_voice && v.joined).then(|| {
                         // In the order the member list shows it.
                         if v.punching.contains(&p.id) {
@@ -731,6 +744,8 @@ fn status(core: &Arc<Core>) -> Value {
                             "connecting"
                         } else if v.punched.contains(&p.id) {
                             "punched"
+                        } else if v.relayed.contains(&p.id) {
+                            "relayed"
                         } else {
                             "direct"
                         }

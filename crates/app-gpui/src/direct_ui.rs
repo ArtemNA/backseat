@@ -3,7 +3,7 @@
 //! button does. The work (making the texts, connecting) runs off the UI thread.
 
 use crate::i18n::{t, tf};
-use crate::{color, row, Shell};
+use crate::{background, color, row, Shell};
 use backseat_core as core;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
@@ -21,7 +21,7 @@ impl FilterBusy for Result<(), String> {
     /// "busy" (a step of ours already runs) counts as nothing to report.
     fn filter_busy(self) -> Result<(), String> {
         match self {
-            Err(e) if e == "busy" => Ok(()),
+            Err(e) if e == core::dm_direct::BUSY => Ok(()),
             r => r,
         }
     }
@@ -29,7 +29,8 @@ impl FilterBusy for Result<(), String> {
 
 impl Shell {
     /// The bar at the top for each member whose key is not the one known for their name (round 6
-    /// of the 0.5 review, the user's call): their voice and stream wait for "Trust".
+    /// of the 0.5 review, the user's call): their chat, files, voice and
+    /// stream wait for "Trust".
     pub fn key_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let held = core::chats::held_keys();
         if held.is_empty() {
@@ -39,10 +40,12 @@ impl Shell {
         for (i, h) in held.into_iter().enumerate() {
             let (r, p, k) = (h.room.clone(), h.peer, h.key.clone());
             let key = h.key;
+            let (sname, skey) = (h.name.clone(), key.clone());
             // Which room (the bar shows them all), and the names as cleaned (round 7).
             let room = self.rooms.iter().find(|x| x.room == h.room).map(|x| x.label()).unwrap_or(h.room);
             let text = match &h.shown {
                 Some(shown) => tf("key.held_name", &[("name", &h.name), ("shown", shown), ("room", &room)]),
+                None if h.uninvited => tf("key.uninvited", &[("name", &h.name), ("room", &room)]),
                 None => tf("key.held", &[("name", &h.name), ("room", &room)]),
             };
             col = col.child(
@@ -54,15 +57,74 @@ impl Shell {
                     .bg(rgb(0x4a2727))
                     .border_b_1()
                     .border_color(rgb(color::line()))
-                    .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD).child(text)).child(div().text_xs().text_color(rgb(color::muted())).child(format!("{} · {}", t("key.held_hint"), key_tag(&key)))))
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD).child(text)).child(div().text_xs().text_color(rgb(color::muted())).child(format!("{} · {}", t(if h.uninvited && h.shown.is_none() { "key.uninvited_hint" } else { "key.held_hint" }), key_tag(&key)))))
+                    .child(Button::new(("key-code", i)).cursor_pointer().small().ghost().label(t("security.button")).on_click(cx.listener(move |s, _, _, cx| s.open_security(&skey, &sname, cx))))
                     .child(Button::new(("key-trust", i)).cursor_pointer().small().label(t("key.trust")).on_click(cx.listener(move |_, _, _, cx| {
                         let (r, k) = (r.clone(), k.clone());
-                        cx.background_executor().spawn(async move { core::chats::trust_held(&r, p, &k) }).detach();
+                        background::start(cx, "trusting a key", move || core::chats::trust_held(&r, p, &k)).detach();
                         cx.notify();
                     }))),
             );
         }
         Some(col.into_any_element())
+    }
+
+    /// The members here who run a version before 0.5 (true) or never said theirs (false), when
+    /// the bar about them was not closed: their ids and their names in one line.
+    pub fn old_versions(&self) -> Vec<(bool, Vec<u64>, String)> {
+        let mut out = vec![];
+        for sure in [true, false] {
+            let them: Vec<_> = self.snap.peers.iter().filter(|p| !p.me && p.outdated == Some(sure) && !self.old_hidden.contains(&p.id)).collect();
+            if !them.is_empty() {
+                out.push((sure, them.iter().map(|p| p.id).collect(), them.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")));
+            }
+        }
+        out
+    }
+
+    /// The bar at the top about them: no chat, voice or stream with them until they update.
+    pub fn old_version_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let them = self.old_versions();
+        if them.is_empty() {
+            return None;
+        }
+        let mut col = div().flex_none().flex().flex_col();
+        for (sure, ids, names) in them {
+            let text = if sure { tf("version.old", &[("names", &names)]) } else { tf("version.silent", &[("names", &names)]) };
+            col = col.child(
+                row()
+                    .id(("version-old", sure as usize))
+                    .px_4()
+                    .py_2()
+                    .gap_3()
+                    .bg(rgb(0x4a3d27))
+                    .border_b_1()
+                    .border_color(rgb(color::line()))
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD).child(text)).child(div().text_xs().text_color(rgb(color::muted())).child(t("version.old_hint"))))
+                    .child(Button::new(("version-hide", sure as usize)).cursor_pointer().small().label(t("version.hide")).on_click(cx.listener(move |s, _, _, cx| {
+                        s.old_hidden.extend(ids.iter().copied());
+                        cx.notify();
+                    }))),
+            );
+        }
+        Some(col.into_any_element())
+    }
+
+    /// The bar at the top about members with no connection because the relay's traffic is used up;
+    /// it goes by itself. Those the bar about versions names are left to it.
+    pub fn relay_missed_bar(&self) -> Option<AnyElement> {
+        let names: Vec<_> = self.snap.peers.iter().filter(|p| !p.me && p.relay_missed && p.outdated.is_none()).map(|p| p.name.as_str()).collect();
+        (!names.is_empty()).then(|| {
+            row()
+                .flex_none()
+                .px_4()
+                .py_2()
+                .bg(rgb(0x4a3d27))
+                .border_b_1()
+                .border_color(rgb(color::line()))
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD).child(tf("relay.no_way", &[("names", &names.join(", "))]))).child(div().text_xs().text_color(rgb(color::muted())).child(t("relay.no_way_hint"))))
+                .into_any_element()
+        })
     }
 
     /// The bar at the top while an invite waits (ours or theirs), or one is being made.
@@ -132,19 +194,18 @@ impl Shell {
 
     /// A quick step (decline, cancel): off the UI thread too (it sends over a chat link).
     fn dm_direct_do(&mut self, f: impl FnOnce() + Send + 'static, cx: &mut Context<Self>) {
-        cx.background_executor().spawn(async move { f() }).detach();
+        background::start(cx, "a direct connection", f).detach();
         cx.notify();
     }
 
     /// A step that may fail: its error under the header.
     fn dm_direct_run(&mut self, f: impl FnOnce() -> Result<(), String> + Send + 'static, cx: &mut Context<Self>) {
-        let task = cx.background_executor().spawn(async move { f() });
+        let task = background::run(cx, "a direct connection", f);
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             // A second click while the first one's step runs ("busy"): nothing to say.
             if let Err(e) = task.await.filter_busy() {
                 let _ = this.update(cx, |s, cx| {
-                    s.error = Some(tf("dmd.failed_now", &[("e", &e)]).to_string());
-                    s.error_since = Some(std::time::Instant::now());
+                    s.problem(tf("dmd.failed_now", &[("e", &why(&e))]), None);
                     cx.notify();
                 });
             }
@@ -157,11 +218,24 @@ impl Shell {
     pub(crate) fn dm_direct_news(&mut self) {
         let Some((what, name)) = core::dm_direct::take_news() else { return };
         let text = match what.split_once(':') {
-            Some(("failed", e)) => tf("dmd.failed", &[("name", &name), ("e", &e)]),
+            Some(("failed", e)) => tf("dmd.failed", &[("name", &name), ("e", &why(e))]),
             _ => tf(&format!("dmd.{what}"), &[("name", &name)]),
         };
-        self.error = Some(text.to_string());
-        self.error_since = Some(std::time::Instant::now());
+        self.problem(text, None);
+    }
+}
+
+/// Why a step of an invite did not go, in the person's language.
+fn why(e: &str) -> SharedString {
+    use core::dm_direct as d;
+    match e {
+        d::ALREADY => t("dmd.e_already"),
+        d::WAITING => t("dmd.e_waiting"),
+        d::OFFLINE | d::NO_CHAT => t("dmd.e_offline"),
+        d::GONE | d::TAKEN_BACK => t("dmd.e_gone"),
+        d::EXPIRING => t("dmd.e_expiring"),
+        d::LEFT => t("dmd.e_left"),
+        e => e.to_string().into(),
     }
 }
 

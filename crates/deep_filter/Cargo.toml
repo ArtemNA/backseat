@@ -15,11 +15,7 @@ publish = false
 name = "df"
 path = "src/lib.rs"
 
-[features]
-timings = []
-
 [dependencies]
-rustfft = "6.1"
 realfft = "3.1"
 itertools = "0.10"
 num-complex = { version = "0.4", features = ["serde"] }
@@ -32,6 +28,5 @@ rust-ini = "0.19"
 tract-core = "0.19.4"
 tract-onnx = "0.19.4"
 tract-pulse = "0.19.4"
-tract-hir = "0.19.4"
 flate2 = "1.0.24"
 tar = "0.4.38"

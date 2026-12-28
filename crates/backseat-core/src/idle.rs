@@ -31,6 +31,31 @@ pub fn decide(quiet: Duration, watching: bool, locked: bool) -> Option<Duration>
     (locked || quiet >= if watching { AFTER_WATCHING } else { AFTER }).then_some(quiet)
 }
 
+/// The person is at the computer, whatever window they use: a key, the mouse, a gamepad or their
+/// voice in the last 2 minutes, and the screen is not locked. Their phone stays quiet then
+/// (`chat::push`): the computer itself tells them of a message.
+pub fn at_hand() -> bool {
+    let (seen, spoke) = (*SEEN.lock().unwrap(), *SPOKE.lock().unwrap());
+    at_computer(seen, spoke, Instant::now())
+}
+
+/// They are at the computer with Backseat's window in front: they see what is in it. Speaking is
+/// no sign of that.
+pub fn at_window() -> bool {
+    let seen = *SEEN.lock().unwrap();
+    at_computer(seen, None, Instant::now()) && media::platform::in_front()
+}
+
+/// `at`: now.
+fn at_computer(seen: Option<Seen>, spoke: Option<Instant>, at: Instant) -> bool {
+    // Not known yet: they just started it.
+    seen.is_none_or(|s| !s.locked && at.saturating_duration_since(last_sign(s.input, spoke)) < Duration::from_secs(2 * 60))
+}
+
+fn last_sign(input: Instant, spoke: Option<Instant>) -> Instant {
+    spoke.map_or(input, |s| s.max(input))
+}
+
 /// The settings' `"idle_status"`: whether the others see that we are away (on unless set off).
 pub fn status_on(settings: &serde_json::Map<String, serde_json::Value>) -> bool {
     settings.get("idle_status").and_then(|v| v.as_bool()).unwrap_or(true)
@@ -52,7 +77,7 @@ pub fn now(watching: bool, speaking: bool) -> Option<Duration> {
         *s
     };
     let seen = (*SEEN.lock().unwrap())?;
-    let last = spoke.map_or(seen.input, |s| s.max(seen.input));
+    let last = last_sign(seen.input, spoke);
     decide(at.saturating_duration_since(last), watching, seen.locked)
 }
 
@@ -104,6 +129,20 @@ mod tests {
     fn locked_at_once() {
         assert!(away(0, false, true));
         assert!(away(0, true, true));
+    }
+
+    /// Whatever window is in front: a test has none.
+    #[test]
+    fn the_phone_is_quiet_while_the_computer_is_used() {
+        let start = Instant::now();
+        let after = |secs| start + Duration::from_secs(secs);
+        let seen = |locked| Some(Seen { input: start, locked });
+        assert!(at_computer(None, None, start), "just started");
+        assert!(at_computer(seen(false), None, after(119)));
+        assert!(!at_computer(seen(false), None, after(120)));
+        assert!(!at_computer(seen(true), Some(start), start), "locked");
+        assert!(at_computer(seen(false), Some(after(200)), after(319)), "talking with the hands off");
+        assert!(!at_computer(seen(false), Some(after(200)), after(320)));
     }
 
     #[test]

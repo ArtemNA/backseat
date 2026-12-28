@@ -1,17 +1,18 @@
 //! Dialogs over the window: going live (pick a screen or a program window, sound, quality;
-//! also changing the running stream) and the settings. Same rules as the webview UI
-//! (app.js: renderGoLive, openGoLive, openSettings, fillPrefs). While one is open the video
+//! also changing the running stream) and the settings. While one is open the video
 //! windows are hidden: they are native windows and would cover it.
 
 use crate::room::PRESETS;
 use crate::i18n::{num, t, tf, tu, LANGS};
-use crate::{color, set_setting, settings, state_value, Shell};
+use crate::ui::Keyed as _;
+use crate::{background, color, set_setting, settings, state_value, ui, Shell};
 use backseat_core::{self as core, GoLive, Sources};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
-use gpui_kit::component::{Disableable as _, IndexPath, Sizable as _};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Disableable as _, Icon, IndexPath, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashMap;
@@ -23,6 +24,25 @@ pub enum Open {
     GoLive,
     Settings,
     Rename,
+    /// Whether to go on here, when it ends voice or watching on another device of ours.
+    TakeOver,
+    /// The security code with someone, to compare.
+    Security,
+}
+
+/// Whose security code is shown.
+#[derive(Clone)]
+pub struct Security {
+    key: String,
+    name: String,
+    code: String,
+}
+
+/// What to start here once the person said yes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Start {
+    Voice,
+    Watch(u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -70,6 +90,8 @@ pub struct GoLiveState {
     pub sources: Option<Sources>,
     /// (screen tab, id) -> picture and program icon.
     pub(crate) thumbs: HashMap<(bool, u64), (Option<Arc<Image>>, Option<Arc<Image>>)>,
+    /// Pictures being taken now, for the windows' and the monitors' tab.
+    thumbs_busy: [bool; 2],
     pub pick: Option<u64>,
     pub res: &'static str,
     pub fps: &'static str,
@@ -94,6 +116,8 @@ pub struct GoLiveState {
     /// meanwhile (by hand, even if closed since; review 2026-12-04).
     pub opened: u64,
     limit: Entity<InputState>,
+    /// The quality's buttons are shown, not only what is chosen.
+    pub more: bool,
     scroll: ScrollHandle,
 }
 
@@ -110,6 +134,8 @@ struct Pref {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum SetTab {
     General,
+    /// The chat's key and history: to another PC and back.
+    Profile,
     Stream,
     Watch,
     Voice,
@@ -119,6 +145,8 @@ pub enum SetTab {
     /// Remote control (the local API): apart from the rest, so its token is not on screen
     /// whenever the settings are open (on a stream, say).
     Remote,
+    /// Developer mode, the server, the logs.
+    Dev,
 }
 
 pub struct SettingsState {
@@ -145,6 +173,8 @@ pub struct SettingsState {
     pub profile_status: String,
     /// Profile: a picker or an export runs (one at a time).
     pub profile_busy: bool,
+    /// Profile: "Add a phone", once asked for.
+    pub phone: Option<crate::phone_ui::Phone>,
 }
 
 #[derive(Default)]
@@ -154,6 +184,8 @@ pub struct Dialogs {
     pub settings: Option<SettingsState>,
     /// The room whose name in it is being changed, and the field.
     pub rename: Option<(crate::Room, Entity<InputState>)>,
+    pub security: Option<Security>,
+    pub take_over: Option<(Start, core::devices::Elsewhere)>,
     /// The upload limit field's subscription when the go-live dialog was made in its own
     /// window (`rebuild_dialog_in`).
     pub limit_sub: Option<Subscription>,
@@ -179,13 +211,13 @@ pub fn upload_limit() -> f64 {
 }
 
 fn set_upload_limit(v: f64) {
-    let mut state = core::state_load();
-    if v > 0.0 {
-        state.insert("uploadLimit".into(), serde_json::json!(v));
-    } else {
-        state.remove("uploadLimit");
-    }
-    let _ = core::state_save(&serde_json::Value::Object(state).to_string());
+    core::state_update(|state| {
+        if v > 0.0 {
+            state.insert("uploadLimit".into(), serde_json::json!(v));
+        } else {
+            state.remove("uploadLimit");
+        }
+    });
 }
 
 fn pref(section: &str, key: &str) -> String {
@@ -193,7 +225,7 @@ fn pref(section: &str, key: &str) -> String {
 }
 
 fn set_pref(section: Option<&str>, key: &str, value: &str) {
-    // The language is the state file's own "lang", as the webview keeps it.
+    // The language is the state file's own "lang".
     if section.is_none() && key == "lang" {
         crate::i18n::set_language(value);
         return;
@@ -218,26 +250,6 @@ fn devices(input: bool) -> Vec<(&'static str, String)> {
     // The ids live as long as the app: the lists are made when the settings open.
     out.extend(core::audio_devices(input).into_iter().map(|d| (Box::leak(d.id.into_boxed_str()) as &'static str, d.name)));
     out
-}
-
-/// A segmented switch: options on a sunk strip, the chosen one lighter.
-fn seg_bar() -> Div {
-    div().flex().flex_wrap().self_start().gap_1().p_1().rounded_lg().bg(rgb(color::rail()))
-}
-
-fn seg(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool, disabled: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .px_3()
-        .h(px(30.))
-        .flex()
-        .items_center()
-        .rounded_md()
-        .when(!disabled, |d| d.cursor_pointer())
-        .when(on, |d| d.bg(rgb(color::select())).text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD))
-        .when(!on && !disabled, |d| d.text_color(rgb(color::muted())).hover(|s| s.text_color(rgb(color::text()))))
-        .when(!on && disabled, |d| d.text_color(rgb(0x5c5f66)))
-        .child(label.into())
 }
 
 fn legend(text: SharedString) -> Div {
@@ -267,10 +279,6 @@ fn pick_source(g: &mut GoLiveState, id: u64) {
 /// While changing a stream: a source other than the running one (clicked, or picked by the
 /// dialog after a tab switch) lets the resolution follow it, unless the settings fix one.
 fn follow_new_source(g: &mut GoLiveState) {
-    // STREAMER_DEBUG_CHANGE_NO_FOLLOW: never (the spoiled variant).
-    if std::env::var_os("STREAMER_DEBUG_CHANGE_NO_FOLLOW").is_some() {
-        return;
-    }
     let other = g.pick.is_some_and(|p| Some((g.screen, p)) != g.live_pick);
     if g.editing && other && !g.res_hand && pref("stream", "res").is_empty() {
         g.res_picked = false;
@@ -280,6 +288,16 @@ fn follow_new_source(g: &mut GoLiveState) {
 /// Developer mode: the logs and the remote control show in the settings.
 pub fn dev_mode() -> bool {
     settings().get("dev").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+/// A setting that is on or off: the switch with its name, and in small under it what that
+/// means. `f` gets what it is switched to.
+fn toggle(id: &'static str, label: SharedString, sub: Option<SharedString>, on: bool, cx: &mut Context<Shell>, f: impl Fn(&mut Shell, bool, &mut Context<Shell>) + 'static) -> Div {
+    let switch = Switch::new(id).label(label).checked(on).cursor_pointer().on_click(cx.listener(move |s, on: &bool, _, cx| {
+        f(s, *on, cx);
+        cx.notify();
+    }));
+    div().flex().flex_col().gap_1().child(switch).children(sub.map(|s| small(s).pl(px(44.))))
 }
 
 fn small(t: impl Into<SharedString>) -> Div {
@@ -295,14 +313,12 @@ impl Shell {
         self.dialogs.open.is_some()
     }
 
-    /// "Hear yourself" on or off. Opens the microphone and the noise filter: off the UI
-    /// thread (`core::in_order`); a failure shows under the button.
+    /// "Hear yourself" on or off; a failure shows under the button.
     pub fn set_mic_test(&mut self, on: bool, cx: &mut Context<Self>) {
-        let c = self.core.clone();
-        let rx = core::in_order(move || core::set_mic_test(&c, on));
+        let rx = core::set_mic_test(&self.core, on);
+        let task = background::run(cx, "the microphone test", move || rx.recv().unwrap_or(Ok(())));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
-            let ex = cx.background_executor().clone();
-            let r = ex.spawn(async move { rx.recv() }).await.unwrap_or(Ok(()));
+            let r = task.await;
             let _ = this.update(cx, |s, cx| {
                 if let Some(st) = s.dialogs.settings.as_mut() {
                     st.status = r.err().map(|e| tf("voice.test_failed", &[("e", &e)]).to_string()).unwrap_or_default();
@@ -321,9 +337,8 @@ impl Shell {
         if let Some(st) = self.dialogs.settings.take() {
             self.dialogs.last_update = st.update;
         }
-        // The microphone test lives only while the settings are open (stopped off the UI thread).
-        let c = self.core.clone();
-        let _ = core::in_order(move || core::stop_mic_test(&c));
+        // The microphone test lives only while the settings are open.
+        core::set_mic_test(&self.core, false);
         cx.notify();
     }
 
@@ -372,6 +387,7 @@ impl Shell {
             screen: true,
             sources: None,
             thumbs: HashMap::new(),
+            thumbs_busy: [false; 2],
             pick: None,
             res: "1080",
             fps: "60",
@@ -390,6 +406,7 @@ impl Shell {
             busy: false,
             opened: 0,
             limit: cx.new(|cx| InputState::new(window, cx).placeholder(t("unit.mbit"))),
+            more: false,
             scroll: ScrollHandle::new(),
         });
         if first {
@@ -406,8 +423,7 @@ impl Shell {
         g.res_hand = false;
         // Changing: start from what runs now. It may have been started or changed through the
         // API, and the dialog's last state would undo that (or offer another codec).
-        // STREAMER_DEBUG_CHANGE_FROM_DIALOG: the dialog's last state, the spoiled variant.
-        if let Some(l) = core::live_now(&self.core).filter(|_| editing && std::env::var_os("STREAMER_DEBUG_CHANGE_FROM_DIALOG").is_none()) {
+        if let Some(l) = core::live_now(&self.core).filter(|_| editing) {
             g.screen = l.kind != "window";
             g.pick = Some(l.id);
             g.live_pick = Some((g.screen, l.id));
@@ -431,13 +447,15 @@ impl Shell {
             g.live_audio_none = l.audio == "none";
             // The running resolution stays as it is; picking another source lets it follow that
             // source (unless the settings fix it), as at the start. The codec and sound are fixed
-            // while live. STREAMER_DEBUG_CHANGE_RES_FOLLOWS: it follows at once (the spoiled variant).
-            g.res_picked = std::env::var_os("STREAMER_DEBUG_CHANGE_RES_FOLLOWS").is_none() || !pref("stream", "res").is_empty();
+            // while live.
+            g.res_picked = true;
             (g.codec_picked, g.audio_picked) = (true, true);
         }
         g.error = None;
         g.busy = false;
         g.opened += 1;
+        // Changing a running stream is mostly about its quality.
+        g.more = editing;
         g.thumbs.clear();
         // STREAMER_DEBUG_IGNORE_PREFS: the spoiled variant for the go-live gate.
         if !editing && std::env::var_os("STREAMER_DEBUG_IGNORE_PREFS").is_none() {
@@ -465,8 +483,7 @@ impl Shell {
         g.limit.update(cx, |i, cx| i.set_value(if limit > 0.0 { format!("{limit}") } else { String::new() }, window, cx));
         g.sources = Some(core::sources_now());
         // A quick stream: the game being played is picked first, as in Discord.
-        // STREAMER_DEBUG_NO_MAIN_GAME: not (the spoiled variant).
-        if quick && !editing && std::env::var_os("STREAMER_DEBUG_NO_MAIN_GAME").is_none() {
+        if quick && !editing {
             if let Some(w) = g.sources.as_ref().and_then(|x| core::games::main_game(&x.windows)) {
                 g.screen = false;
                 g.pick = Some(w.hwnd);
@@ -483,12 +500,13 @@ impl Shell {
             eprintln!("test: change dialog shows {} {:?} {}p{} {} {} {}", if g.screen { "monitor" } else { "window" }, g.pick, g.res, g.fps, g.kbit, g.codec, g.audio.key());
         }
         if self.dialogs.golive.as_ref().is_some_and(|g| g.codecs.is_none()) {
-            let task = cx.background_executor().spawn(async move { core::codecs() });
+            let task = background::start(cx, "the video formats", core::codecs);
             cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
                 let codecs = task.await;
                 let _ = this.update(cx, |s, cx| {
                     if let Some(g) = s.dialogs.golive.as_mut() {
-                        g.codecs = Some(codecs);
+                        // Not found out (it panicked): asked again at the next opening.
+                        g.codecs = codecs.ok();
                     }
                     s.golive_fixups();
                     cx.notify();
@@ -606,14 +624,22 @@ impl Shell {
             return;
         }
         let Some(s) = &g.sources else { return };
+        // One round per tab at a time: with a window that answers slowly they piled up.
+        if g.thumbs_busy[screen as usize] {
+            return;
+        }
         let ids: Vec<u64> = if screen { s.monitors.iter().map(|m| m.handle).collect() } else { s.windows.iter().map(|w| w.hwnd).collect() };
-        let task = cx.background_executor().spawn(async move {
+        if let Some(g) = self.dialogs.golive.as_mut() {
+            g.thumbs_busy[screen as usize] = true;
+        }
+        let task = background::start(cx, "pictures of the windows", move || {
             core::thumbnails(if screen { "monitor" } else { "window" }, ids).into_iter().map(|t| (t.id, t.image.as_deref().and_then(decode_data_url), t.icon.as_deref().and_then(decode_data_url))).collect::<Vec<_>>()
         });
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
-            let shots = task.await;
+            let shots = task.await.unwrap_or_default();
             let _ = this.update(cx, |s, cx| {
                 if let Some(g) = s.dialogs.golive.as_mut() {
+                    g.thumbs_busy[screen as usize] = false;
                     for (id, image, icon) in shots {
                         if image.is_some() || icon.is_some() {
                             g.thumbs.insert((screen, id), (image, icon));
@@ -648,10 +674,10 @@ impl Shell {
             g.opened
         });
         let known = self.dialogs.golive.as_ref().is_some_and(|g| g.codecs.is_some());
-        let codecs = (!known).then(|| cx.background_executor().spawn(async move { core::codecs() }));
+        let codecs = (!known).then(|| background::start(cx, "the video formats", core::codecs));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let codecs = match codecs {
-                Some(t) => Some(t.await),
+                Some(t) => t.await.ok(),
                 None => None,
             };
             let _ = this.update(cx, |s, cx| {
@@ -669,14 +695,52 @@ impl Shell {
                 if std::env::var_os("STREAMER_APP_TEST_PEEK_GOLIVE").is_some() {
                     eprintln!("test: quick stream of {:?}", s.dialogs.golive.as_ref().and_then(|g| g.pick));
                 }
-                s.golive_start(cx);
+                s.golive_send(cx);
             });
         })
         .detach();
     }
 
-    /// "Start streaming" (or "Apply" while live).
+    /// "Start streaming" (or "Apply" while live). Pressed before this machine's encoders are
+    /// known (just after the app's start, on a slow machine), it waits for them, as a quick
+    /// stream does: started without, "auto" went out in H.265 where the machine makes AV1.
+    /// STREAMER_DEBUG_START_BEFORE_CODECS: it does not wait (the spoiled variant).
     pub fn golive_start(&mut self, cx: &mut Context<Self>) {
+        let Some(g) = self.dialogs.golive.as_mut() else { return };
+        if g.editing || g.codecs.is_some() || std::env::var_os("STREAMER_DEBUG_START_BEFORE_CODECS").is_some() {
+            self.golive_send(cx);
+            return;
+        }
+        if g.busy {
+            return;
+        }
+        g.busy = true;
+        g.error = None;
+        let mine = g.opened;
+        let task = background::start(cx, "the video formats", core::codecs);
+        cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+            let codecs = task.await;
+            let _ = this.update(cx, |s, cx| {
+                // Opened again meanwhile: that one is not busy with this start.
+                let Some(g) = s.dialogs.golive.as_mut().filter(|g| g.opened == mine) else { return };
+                g.busy = false;
+                if let Ok(c) = codecs {
+                    g.codecs = Some(c);
+                }
+                // Closed meanwhile, or a stream started another way: nothing starts.
+                if s.dialogs.open == Some(Open::GoLive) && s.snap.live.is_none() {
+                    s.golive_fixups();
+                    s.golive_send(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Starts the stream (or changes it) as the dialog says now.
+    fn golive_send(&mut self, cx: &mut Context<Self>) {
         let list = self.golive_list();
         let Some(g) = self.dialogs.golive.as_mut() else { return };
         let Some(pick) = list.iter().find(|x| Some(x.id) == g.pick) else {
@@ -692,7 +756,7 @@ impl Shell {
         let core = self.core.clone();
         // STREAMER_DEBUG_NO_CHANGE: Apply sends nothing (the spoiled variant for the gate).
         let no_change = std::env::var_os("STREAMER_DEBUG_NO_CHANGE").is_some();
-        let task = cx.background_executor().spawn(async move {
+        let task = background::run(cx, "the stream", move || {
             if editing && no_change {
                 Ok(())
             } else if editing {
@@ -718,7 +782,13 @@ impl Shell {
                             }
                         }
                         Err(e) => {
-                            g.error = Some(if e == core::SETTLE_BUSY { t("notice.last_action_busy").to_string() } else { e });
+                            g.error = match e.as_str() {
+                                core::QUEUE_BUSY => Some(t("notice.last_action_busy").to_string()),
+                                // The dialog says so itself, for as long as it is so.
+                                core::NOBODY_TO_STREAM => None,
+                                core::NO_ENCODER => Some(t("golive.no_encoder").to_string()),
+                                _ => Some(e),
+                            };
                             // A quick stream (`quick_live`) starts with the dialog hidden: it
                             // shows the reason, unless another dialog was opened meanwhile.
                             if s.dialogs.open.is_none() {
@@ -739,7 +809,7 @@ impl Shell {
         let list = self.golive_list();
         let codecs = self.golive_codecs();
         let peers = self.snap.peers.len();
-        let room = self.snap.room.clone();
+        let room = self.snap.title.clone().or_else(|| self.current.as_ref().map(crate::Room::label)).unwrap_or_else(|| self.snap.room.clone());
         let Some(g) = self.dialogs.golive.as_ref() else { return div().into_any_element() };
         let n = peers.saturating_sub(1).max(1);
         let need = g.kbit as f64 * n as f64 / 1000.0;
@@ -753,6 +823,7 @@ impl Shell {
             let (image, icon) = thumbs.get(&(screen, id)).cloned().unwrap_or((None, None));
             div()
                 .id(SharedString::from(format!("src-{id}")))
+                .keyed_around()
                 .w(px(196.))
                 .p_2()
                 .flex()
@@ -760,9 +831,9 @@ impl Shell {
                 .gap_1p5()
                 .rounded_lg()
                 .cursor_pointer()
-                .bg(rgb(if on { 0x2d4f8f } else { color::side() }))
-                .border_1()
-                .border_color(rgb(if on { 0x3b6fd8 } else { color::side() }))
+                .bg(rgb(color::side()))
+                .border_2()
+                .border_color(rgb(if on { color::accent() } else { color::line() }))
                 .hover(|s| s.border_color(rgb(color::accent())))
                 .child(
                     div().w_full().h(px(101.)).rounded_md().bg(rgb(0x000000)).overflow_hidden().flex().items_center().justify_center().map(|d| match image {
@@ -827,6 +898,7 @@ impl Shell {
                     let (image, _) = thumbs.get(&(screen, id)).cloned().unwrap_or((None, None));
                     div()
                         .id(SharedString::from(format!("mon-{id}")))
+                        .keyed_around()
                         .absolute()
                         .left(px((rx - x0) as f32 * scale + gap))
                         .top(px((ry - y0) as f32 * scale + gap))
@@ -837,7 +909,7 @@ impl Shell {
                         .cursor_pointer()
                         .bg(rgb(0x000000))
                         .border_2()
-                        .border_color(rgb(if on { 0x3b6fd8 } else { color::rail() }))
+                        .border_color(rgb(if on { color::accent() } else { color::rail() }))
                         .hover(|s| s.border_color(rgb(color::accent())))
                         .when_some(image, |d, i| d.child(img(i).absolute().inset_0().size_full().object_fit(ObjectFit::Cover)))
                         .child(
@@ -848,7 +920,7 @@ impl Shell {
                                 .bottom_0()
                                 .px_2()
                                 .py_1()
-                                .bg(rgba(if on { 0x2d4f8fe0 } else { 0x000000b0 }))
+                                .bg(rgba(0x000000b0))
                                 .flex()
                                 .flex_col()
                                 .child(div().text_color(rgb(color::bright())).whitespace_nowrap().overflow_hidden().child(x.title.clone()))
@@ -867,22 +939,20 @@ impl Shell {
         });
         let audio_row = {
             let opts: Vec<(Audio, SharedString)> = [(Audio::System, t("golive.audio_system")), (Audio::App, t("golive.audio_app")), (Audio::None, t("golive.audio_none"))].into_iter().filter(|(a, _)| *a != Audio::App || !screen).collect();
-            seg_bar().children(opts.into_iter().map(|(a, label)| {
+            ui::choices("audio").children(opts.into_iter().map(|(a, label)| {
                 // While live, sound stays on or off as it started; which sound may change.
                 let locked = g.editing && (g.live_audio_none != (a == Audio::None));
-                seg(SharedString::from(format!("audio-{}", a.key())), label, g.audio == a, locked).when(!locked, |d| {
-                    d.on_click(cx.listener(move |s, _, _, cx| {
-                        if let Some(g) = s.dialogs.golive.as_mut() {
-                            g.audio = a;
-                            g.audio_picked = true;
-                        }
-                        cx.notify();
-                    }))
-                })
+                ui::choice(SharedString::from(format!("audio-{}", a.key())), label, g.audio == a).disabled(locked).on_click(cx.listener(move |s, _, _, cx| {
+                    if let Some(g) = s.dialogs.golive.as_mut() {
+                        g.audio = a;
+                        g.audio_picked = true;
+                    }
+                    cx.notify();
+                }))
             }))
         };
-        let res_row = seg_bar().children(["720", "1080", "1440"].into_iter().map(|r| {
-            seg(SharedString::from(format!("res-{r}")), format!("{r}p"), g.res == r, false).on_click(cx.listener(move |s, _, _, cx| {
+        let res_row = ui::choices("res").children(["720", "1080", "1440"].into_iter().map(|r| {
+            ui::choice(SharedString::from(format!("res-{r}")), format!("{r}p"), g.res == r).on_click(cx.listener(move |s, _, _, cx| {
                 if let Some(g) = s.dialogs.golive.as_mut() {
                     g.res = r;
                     g.res_picked = true;
@@ -891,29 +961,29 @@ impl Shell {
                 cx.notify();
             }))
         }));
-        let fps_row = seg_bar().children(["30", "60"].into_iter().map(|f| {
-            seg(SharedString::from(format!("fps-{f}")), f, g.fps == f, false).on_click(cx.listener(move |s, _, _, cx| {
+        let fps_row = ui::choices("fps").children(["30", "60"].into_iter().map(|f| {
+            ui::choice(SharedString::from(format!("fps-{f}")), f, g.fps == f).on_click(cx.listener(move |s, _, _, cx| {
                 if let Some(g) = s.dialogs.golive.as_mut() {
                     g.fps = f;
                 }
                 cx.notify();
             }))
         }));
-        let kbit_row = seg_bar().children(PRESETS.into_iter().map(|k| {
-            seg(SharedString::from(format!("kbit-{k}")), mbit(k), g.kbit == k, false).on_click(cx.listener(move |s, _, _, cx| {
+        let kbit_row = ui::choices("kbit").children(PRESETS.into_iter().map(|k| {
+            ui::choice(SharedString::from(format!("kbit-{k}")), mbit(k), g.kbit == k).on_click(cx.listener(move |s, _, _, cx| {
                 if let Some(g) = s.dialogs.golive.as_mut() {
                     g.kbit = k;
                 }
                 cx.notify();
             }))
         }));
-        let codec_row = seg_bar().children(codecs.iter().cloned().map(|c| {
+        let codec_row = ui::choices("codec").children(codecs.iter().cloned().map(|c| {
             let label = match c.as_str() {
                 "av1" => "AV1",
                 "h265" => "H.265",
                 _ => "H.264",
             };
-            seg(SharedString::from(format!("codec-{c}")), label, g.codec == c, false).on_click(cx.listener(move |s, _, _, cx| {
+            ui::choice(SharedString::from(format!("codec-{c}")), label, g.codec == c).on_click(cx.listener(move |s, _, _, cx| {
                 if let Some(g) = s.dialogs.golive.as_mut() {
                     // AV1 gives about the same picture with fewer bits: 15 where the others use 20.
                     if c == "av1" && g.codec != "av1" && g.kbit == 20000 {
@@ -933,15 +1003,47 @@ impl Shell {
             "av1" => "golive.codec_av1",
             _ => "golive.codec_h265",
         });
-        let control = |label: SharedString, row: Div| div().flex().flex_col().gap_1().child(small(label)).child(row);
-        let width = (need / if limit > 0.0 { limit } else { need.max(1.0) }).min(1.0) as f32;
-        let up = if limit > 0.0 { tf("up.of", &[("used", &num(need)), ("limit", &num(limit))]) } else { tf("golive.upload_value", &[("mbit", &mbit(g.kbit * n as u32))]) };
+        let control = |label: SharedString, row: ButtonGroup| div().flex().flex_col().gap_1().child(small(label)).child(row);
+        let up = if limit > 0.0 { tf("golive.upload_limit", &[("mbit", &num(need)), ("n", &n), ("limit", &num(limit))]) } else { tf("golive.upload", &[("mbit", &num(need)), ("n", &n)]) };
+        // What is chosen, in one line; its buttons when asked for.
+        let codec_name = match g.codec.as_str() {
+            "av1" => "AV1",
+            "h265" => "H.265",
+            _ => "H.264",
+        };
+        let chosen = tf("golive.chosen", &[("res", &g.res), ("fps", &g.fps), ("codec", &codec_name), ("mbit", &mbit(g.kbit))]);
+        let more = g.more;
+        let summary = div()
+            .id("golive-quality")
+            .keyed()
+            .pl_4()
+            .pr_3()
+            .py(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .rounded_lg()
+            .bg(rgb(color::soft()))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(color::hover())))
+            .child(div().flex_none().text_color(rgb(color::muted())).child(Icon::default().path("icons/sliders-horizontal.svg").small()))
+            .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(chosen)).child(small(t("golive.quality_hint"))))
+            .child(div().flex_none().flex().items_center().gap_1p5().text_color(rgb(color::text())).child(t(if more { "golive.fold" } else { "live.change" })).child(crate::ui::chevron(if more { "icons/chevron-up.svg" } else { "icons/chevron-down.svg" })))
+            .on_click(cx.listener(|s, _, _, cx| {
+                if let Some(g) = s.dialogs.golive.as_mut() {
+                    g.more = !g.more;
+                }
+                cx.notify();
+            }));
+        let wont_see = core::wont_see(&self.snap.peers);
+        let nobody = !g.editing && core::nobody_to_stream(&self.snap);
         let card = div()
             // A click on the card does not reach the dim around it (that closes the dialog).
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .w(px(860.))
             .max_w(relative(0.94))
             .max_h(relative(0.92))
+            .text_size(px(14.))
             .bg(rgb(color::main()))
             .rounded(px(12.))
             .flex()
@@ -956,7 +1058,7 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap_4()
-                        .child(seg_bar().child(seg("tab-screen", t("golive.screen"), screen, false).on_click(cx.listener(|s, _, _, cx| s.golive_tab(true, cx)))).child(seg("tab-window", t("golive.window"), !screen, false).on_click(cx.listener(|s, _, _, cx| s.golive_tab(false, cx)))))
+                        .child(ui::choices("tabs").child(ui::choice("tab-screen", t("golive.screen"), screen).on_click(cx.listener(|s, _, _, cx| s.golive_tab(true, cx)))).child(ui::choice("tab-window", t("golive.window"), !screen).on_click(cx.listener(|s, _, _, cx| s.golive_tab(false, cx)))))
                         .map(|d| match layout {
                             Some(l) => d.child(l),
                             None => d.child(div().flex().flex_wrap().gap_2p5().children(sources)),
@@ -969,23 +1071,20 @@ impl Shell {
                                 .flex_col()
                                 .gap_2()
                                 .child(legend(tu("golive.quality")))
-                                .child(div().flex().flex_wrap().gap_4().child(control(t("golive.resolution"), res_row)).child(control(t("golive.fps"), fps_row)).child(control(t("golive.codec"), codec_row)))
-                                .child(control(t("golive.bitrate"), kbit_row))
-                                .child(small(note)),
-                        )
-                        .child(
-                            div()
-                                .p_3()
-                                .rounded_lg()
-                                .bg(rgb(color::side()))
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(div().flex().justify_between().child(small(tf("golive.upload", &[("n", &n)]))).child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(up)))
-                                .child(div().h_2().rounded(px(4.)).bg(rgb(color::rail())).child(div().h_2().rounded(px(4.)).w(relative(width)).bg(rgb(if over { 0xf0b232 } else { 0x2f9e6e }))))
-                                .child(small(tf("golive.upload_note", &[("kbit", &mbit(g.kbit))])))
-                                .child(div().flex().items_center().gap_3().child(small(t("up.limit"))).child(div().w(px(120.)).rounded_md().bg(rgb(color::rail())).child(Input::new(&g.limit).small())))
-                                .child(small(t("up.limit_hint")))
+                                .child(summary)
+                                .when(more, |d| {
+                                    d.child(
+                                        div()
+                                            .pt_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_3()
+                                            .child(div().flex().flex_wrap().gap_4().child(control(t("golive.resolution"), res_row)).child(control(t("golive.fps"), fps_row)).child(control(t("golive.codec"), codec_row)))
+                                            .child(control(t("golive.bitrate"), kbit_row))
+                                            .child(small(note))
+                                            .child(div().flex().items_center().gap_3().child(small(t("up.limit"))).child(div().w(px(120.)).child(Input::new(&g.limit).small())).child(div().flex_1().min_w_0().child(small(t("up.limit_hint"))))),
+                                    )
+                                })
                                 .when(over, |d| d.child(banner(tf("up.over", &[("need", &num(need)), ("limit", &num(limit))]), true))),
                         ),
                 ), &g.scroll).flex_1().min_h_0(),
@@ -993,16 +1092,22 @@ impl Shell {
             // Above the buttons, not at the end of the scrolled list: a failed Apply showed
             // its reason out of sight, so the dialog only seemed not to close.
             .when_some(g.error.clone(), |d, e| d.child(div().px_6().pb_3().child(banner(e, false))))
+            // Over the relay no stream goes: said before the start, and gone by itself once a
+            // direct connection is found.
+            .when(!g.editing && !wont_see.is_empty(), |d| {
+                d.child(div().px_6().pb_3().child(if nobody { banner(t("relay.nobody_to_stream"), false) } else { banner(tf("relay.wont_see", &[("names", &wont_see.join(", "))]), true) }))
+            })
             .child(
                 div()
                     .px_6()
                     .py_4()
                     .flex()
-                    .justify_end()
+                    .items_center()
                     .gap_2()
                     .bg(rgb(color::side()))
+                    .child(div().flex_1().min_w_0().text_size(px(13.)).text_color(rgb(if over { crate::ui::AMBER } else { color::muted() })).child(up))
                     .child(Button::new("gl-cancel").cursor_pointer().ghost().label(t("golive.cancel")).on_click(cx.listener(|s, _, _, cx| s.close_dialog(cx))))
-                    .child(Button::new("gl-start").cursor_pointer().primary().disabled(g.busy).label(t(if g.busy { "direct.making" } else if g.editing { "live.apply" } else { "golive.start" })).on_click(cx.listener(|s, _, _, cx| s.golive_start(cx)))),
+                    .child(Button::new("gl-start").cursor_pointer().primary().disabled(g.busy || nobody).label(t(if g.busy { "direct.making" } else if g.editing { "live.apply" } else { "golive.start" })).on_click(cx.listener(|s, _, _, cx| s.golive_start(cx)))),
             );
         card.into_any_element()
     }
@@ -1051,7 +1156,7 @@ impl Shell {
             .flex_col()
             .gap_3()
             .child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(tf("rename.title", &[("room", &r.label())])))
-            .child(div().rounded_md().bg(rgb(color::rail())).child(Input::new(&name)))
+            .child(Input::new(&name))
             .child(
                 div()
                     .flex()
@@ -1062,6 +1167,112 @@ impl Shell {
                         let v = name.read(cx).value().to_string();
                         s.dialogs.open = None;
                         s.rename_room(&r, &v, cx);
+                    }))),
+            )
+            .into_any_element()
+    }
+
+    /// The security code with the person whose key is `key`. `held`: they wait to be let in.
+    pub(crate) fn open_security(&mut self, key: &str, name: &str, cx: &mut Context<Self>) {
+        let Some(code) = core::chats::security_code(key) else { return };
+        self.dialogs.security = Some(Security { key: key.into(), name: name.into(), code });
+        self.dialogs.open = Some(Open::Security);
+        cx.notify();
+    }
+
+    fn render_security(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(s) = self.dialogs.security.clone() else { return div().into_any_element() };
+        let compared = core::chats::verified(&s.key);
+        let groups: Vec<SharedString> = s.code.as_bytes().chunks(5).map(|g| String::from_utf8_lossy(g).into_owned().into()).collect();
+        let digits = div()
+            .p_4()
+            .rounded(px(8.))
+            .bg(rgb(color::side()))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(groups.chunks(4).map(|line| div().flex().justify_between().children(line.iter().map(|g| div().w(px(72.)).text_center().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(g.clone())))));
+        div()
+            .w(px(420.))
+            .p_6()
+            .bg(rgb(color::main()))
+            .rounded(px(12.))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(tf("security.title", &[("name", &s.name)])))
+            .child(digits)
+            .child(div().text_size(px(13.)).text_color(rgb(color::muted())).child(t("security.about")))
+            .when(compared, |d| {
+                d.child(div().flex().items_center().gap_2().text_color(rgb(color::green())).child(Icon::default().path("icons/shield-check.svg").small()).child(t("security.compared")))
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(Button::new("sec-close").cursor_pointer().label(t(if compared { "security.close" } else { "security.later" })).on_click(cx.listener(|s, _, _, cx| s.close_dialog(cx))))
+                    .map(|d| {
+                        let key = s.key.clone();
+                        if compared {
+                            return d.child(Button::new("sec-unmark").cursor_pointer().ghost().label(t("security.unmark")).on_click(cx.listener(move |_, _, _, cx| {
+                                core::chats::set_verified(&key, false);
+                                cx.notify();
+                            })));
+                        }
+                        d.child(Button::new("sec-match").cursor_pointer().primary().label(t("security.match")).on_click(cx.listener(move |this, _, _, cx| {
+                            core::chats::set_verified(&key, true);
+                            this.close_dialog(cx);
+                        })))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// Voice or watching, by the person's hand: asked first if it ends the same on another device
+    /// of theirs. Coming back by itself (`come_back`) gives way to it; the local API does not ask.
+    pub(crate) fn start_here(&mut self, what: Start, cx: &mut Context<Self>) {
+        match core::devices::elsewhere(&self.core) {
+            Some(there) => {
+                self.dialogs.take_over = Some((what, there));
+                self.dialogs.open = Some(Open::TakeOver);
+                cx.notify();
+            }
+            None => self.start_now(what, cx),
+        }
+    }
+
+    fn start_now(&mut self, what: Start, cx: &mut Context<Self>) {
+        match what {
+            Start::Voice => self.join_voice_then(cx, None),
+            Start::Watch(id) => self.watch_stream_then(id, None, cx, None),
+        }
+    }
+
+    fn render_take_over(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some((what, there)) = self.dialogs.take_over else { return div().into_any_element() };
+        let text = t(match there {
+            core::devices::Elsewhere::Voice => "take_over.voice",
+            core::devices::Elsewhere::Some => "take_over.some",
+        });
+        div()
+            .w(px(380.))
+            .p_6()
+            .bg(rgb(color::main()))
+            .rounded(px(12.))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().text_color(rgb(color::bright())).child(text))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(Button::new("take-no").cursor_pointer().label(t("take_over.no")).on_click(cx.listener(|s, _, _, cx| s.close_dialog(cx))))
+                    .child(Button::new("take-yes").cursor_pointer().primary().label(t("take_over.yes")).on_click(cx.listener(move |s, _, _, cx| {
+                        s.close_dialog(cx);
+                        s.start_now(what, cx);
                     }))),
             )
             .into_any_element()
@@ -1140,7 +1351,7 @@ impl Shell {
         let update = self.update.clone().or_else(|| self.dialogs.settings.as_ref().and_then(|s| s.update.clone())).or_else(|| self.dialogs.last_update.clone());
         let (threshold, sub) = self.threshold_slider(window, cx);
         subs.push(sub);
-        self.dialogs.settings = Some(SettingsState { tab, server, prefs, status: String::new(), update, scroll: ScrollHandle::new(), _subs: subs, threshold, sounding: Vec::new(), token_shown: false, send_logs: false, profile_history: true, profile_pending: None, profile_status: String::new(), profile_busy: false });
+        self.dialogs.settings = Some(SettingsState { tab, server, prefs, status: String::new(), update, scroll: ScrollHandle::new(), _subs: subs, threshold, sounding: Vec::new(), token_shown: false, send_logs: false, profile_history: true, profile_pending: None, profile_status: String::new(), profile_busy: false, phone: None });
         self.dialogs.open = Some(Open::Settings);
         // Programs playing sound: listed off the UI thread (every speaker's sessions), shown
         // when ready. STREAMER_DEBUG_SOUNDING_SYNC: listed here, as before (the spoiled variant).
@@ -1155,9 +1366,9 @@ impl Shell {
             std::thread::spawn(move || {
                 let _ = tx.send(core::sounding_programs());
             });
-            let task = cx.background_executor().spawn(async move { rx.recv().unwrap_or_default() });
+            let task = background::start(cx, "programs with sound", move || rx.recv().unwrap_or_default());
             cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
-                let list = task.await;
+                let list = task.await.unwrap_or_default();
                 let _ = this.update(cx, |s, cx| {
                     if let Some(st) = s.dialogs.settings.as_mut() {
                         st.sounding = list;
@@ -1193,12 +1404,15 @@ impl Shell {
     fn files_page(&self, cx: &mut Context<Self>) -> AnyElement {
         use core::file_rights::{Right, Scope};
         let mut rights = core::file_rights::list();
+        // The switch above them.
+        rights.retain(|(s, ..)| *s != Scope::Everyone);
         rights.sort_by_key(|(s, r, _)| (*r != Right::Deny, s.clone()));
         let rows = rights.into_iter().enumerate().map(|(i, (scope, right, name))| {
             let (kind, what) = match &scope {
                 Scope::Person(k) => (t("set.files_person"), if name.is_empty() { k.chars().take(8).collect() } else { name.clone() }),
                 Scope::Room(r) => (t("set.files_room"), if name.is_empty() { r.clone() } else { name.clone() }),
                 Scope::Server(s) => (t("set.files_server"), s.clone()),
+                Scope::Everyone => Default::default(),
             };
             let deny = right == Right::Deny;
             div()
@@ -1214,8 +1428,7 @@ impl Shell {
                 .child(div().flex_1().min_w_0().truncate().text_color(rgb(color::bright())).child(what))
                 .child(div().flex_none().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(if deny { 0xff8a8f } else { 0x7ad18f })).child(t(if deny { "set.files_deny" } else { "set.files_allow" })))
                 .child(Button::new(("file-right-remove", i)).cursor_pointer().small().ghost().label(t("set.files_remove")).on_click(cx.listener(move |_, _, _, cx| {
-                    let scope = scope.clone();
-                    cx.background_executor().spawn(async move { core::file_rights::set(&scope, None, "") }).detach();
+                    core::file_rights::change(scope.clone(), None, String::new());
                     cx.notify();
                 })))
         });
@@ -1224,13 +1437,20 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_3()
+            .child(toggle("set-files-full", t("set.files_full"), Some(t("set.files_full_hint")), settings().get("chat.files_full").and_then(|v| v.as_bool()).unwrap_or(false), cx, |_, v, _| set_setting("chat.files_full", serde_json::Value::Bool(v))))
+            // Never by themselves from anyone: over every person's and room's yes. A server's no is
+            // in the list below.
+            .child(toggle("set-files-never", t("set.files_never"), Some(t("set.files_never_hint")), core::file_rights::get(&Scope::Everyone) == Some(Right::Deny), cx, |_, v, _| {
+                core::file_rights::change(Scope::Everyone, v.then_some(Right::Deny), String::new());
+            }))
+            .child(crate::ui::cap(tu("set.files_rights")).pt_2())
             .child(small(t("set.files_hint")))
             .when(rows.is_empty(), |d| d.child(div().text_color(rgb(color::muted())).child(t("set.files_none"))))
             .children(rows)
             .into_any_element()
     }
 
-    /// Settings, General: moving the chat profile (key, and the history if wanted) to another
+    /// Settings, Profile: moving the chat profile (key, and the history if wanted) to another
     /// PC (`core::profile`).
     fn profile_section(&self, cx: &mut Context<Self>) -> Div {
         let Some(st) = self.dialogs.settings.as_ref() else { return div() };
@@ -1241,7 +1461,6 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(color::muted())).child(tu("set.profile")))
             .child(small(tf("set.profile_hint", &[("key", &me)])))
             .child(Checkbox::new("set-profile-history").cursor_pointer().label(t("set.profile_history")).checked(st.profile_history).on_click(cx.listener(|s, v: &bool, _, cx| {
                 if let Some(st) = s.dialogs.settings.as_mut() {
@@ -1285,7 +1504,7 @@ impl Shell {
         if !st.profile_status.is_empty() {
             col = col.child(small(st.profile_status.clone()));
         }
-        col
+        col.child(self.phone_section(cx).pt_2())
     }
 
     /// Export (a place to save to, then the file written) or import (a file, then checked and
@@ -1303,27 +1522,27 @@ impl Shell {
         // The picker sits under the video windows: they hide while it is open (as the chat's).
         self.chat.picking = true;
         self.sync_videos_hidden(cx);
-        let owner = crate::hwnd().0 as isize;
+        let owner = crate::system::window::main();
         let title = t(if import { "set.profile_import" } else { "set.profile_export" }).trim_end_matches('…').to_string();
         const EXT: &str = "backseat-profile";
-        let kind = if import { crate::picker::Kind::One(EXT) } else { crate::picker::Kind::Save(format!("backseat.{EXT}"), EXT) };
+        let kind = if import { crate::system::picker::Kind::One(EXT) } else { crate::system::picker::Kind::Save(format!("backseat.{EXT}"), EXT) };
         let stuck = t("chat.picker_stuck").to_string();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let picked = crate::picker::pick_one(owner, &title, kind);
+            let picked = crate::system::picker::pick_one(owner, &title, kind);
             let r: Result<Option<(std::path::PathBuf, core::profile::Info)>, String> = match picked {
-                Ok(crate::picker::Picked::Files(p)) if !p.is_empty() => {
+                Ok(crate::system::picker::Picked::Files(p)) if !p.is_empty() => {
                     let path = p[0].clone();
                     let r = if import { core::profile::check(&path) } else { core::profile::export(&path, history) };
                     r.map(|info| Some((path, info)))
                 }
-                Ok(crate::picker::Picked::NotShown) => Err(stuck),
+                Ok(crate::system::picker::Picked::NotShown) => Err(stuck),
                 Ok(_) => Ok(None),
                 Err(e) => Err(e),
             };
             let _ = tx.send(r);
         });
-        let task = cx.background_executor().spawn(async move { rx.recv().unwrap_or(Ok(None)) });
+        let task = background::run(cx, "the profile", move || rx.recv().unwrap_or(Ok(None)));
         cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
             let r = task.await;
             let _ = this.update_in(cx, |s, _, cx| {
@@ -1335,7 +1554,7 @@ impl Shell {
                         Ok(Some((path, info))) if import => st.profile_pending = Some((path, info)),
                         Ok(Some((path, _))) => st.profile_status = tf("set.profile_exported", &[("path", &path.display())]).to_string(),
                         Ok(None) => {}
-                        Err(e) => st.profile_status = tf("set.profile_failed", &[("e", &e)]).to_string(),
+                        Err(e) => st.profile_status = profile_failed(&e),
                     }
                 }
                 cx.notify();
@@ -1358,9 +1577,9 @@ impl Shell {
         st.profile_busy = true;
         // Seconds for a big history: said, not a panel that just went.
         st.profile_status = t("set.profile_importing").to_string();
-        let task = cx.background_executor().spawn(async move {
+        let task = background::run(cx, "the import", move || {
             // A half-made import leaves nothing behind (`import` takes its own files away).
-            core::profile::import(&path)?;
+            background::guarded("the import", || core::profile::import(&path)).inspect_err(|_| core::profile::unstage()).and_then(|r| r)?;
             core::profile::restart().inspect_err(|_| core::profile::unstage())
         });
         let app = self.core.clone();
@@ -1377,7 +1596,7 @@ impl Shell {
                     Err(e) => {
                         if let Some(st) = s.dialogs.settings.as_mut() {
                             st.profile_busy = false;
-                            st.profile_status = tf("set.profile_failed", &[("e", &e)]).to_string();
+                            st.profile_status = profile_failed(&e);
                         }
                     }
                 }
@@ -1390,11 +1609,10 @@ impl Shell {
 
     /// Developer mode's part of the settings: open the logs' folder; send the logs and crash
     /// records to someone, privately, after a warning (they hold personal things).
-    fn dev_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn dev_section(&self, cx: &mut Context<Self>) -> Div {
         let asked = self.dialogs.settings.as_ref().is_some_and(|s| s.send_logs);
-        let online: Vec<core::chats::DmItem> = core::chats::chat_dms().into_iter().filter(|d| d.via.is_some()).collect();
+        let online: Vec<core::chats::DmItem> = self.chat.dms.iter().filter(|d| d.via.is_some()).cloned().collect();
         div()
-            .ml_6()
             .flex()
             .flex_col()
             .items_start()
@@ -1403,13 +1621,19 @@ impl Shell {
                 div()
                     .flex()
                     .gap_2()
-                    .child(Button::new("set-logs").cursor_pointer().label(t("set.open_logs")).on_click(cx.listener(|s, _, _, cx| {
-                        if let Err(e) = core::open_logs() {
-                            s.error = Some(e);
-                        }
-                        cx.notify();
+                    .child(Button::new("set-logs").cursor_pointer().label(t("set.open_logs")).on_click(cx.listener(|_, _, _, cx| {
+                        let task = background::run(cx, "the logs", core::open_logs);
+                        cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+                            if let Err(e) = task.await {
+                                let _ = this.update(cx, |s, cx| {
+                                    s.problem(e, None);
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .detach();
                     })))
-                    .when(core::chats::enabled(), |d| {
+                    .when(true, |d| {
                         d.child(Button::new("set-send-logs").cursor_pointer().label(t("set.send_logs")).on_click(cx.listener(|s, _, _, cx| {
                             if let Some(st) = s.dialogs.settings.as_mut() {
                                 st.send_logs = !st.send_logs;
@@ -1456,22 +1680,23 @@ impl Shell {
             return;
         }
         self.close_dialog(cx);
-        self.open_conv(Some(conv), window, cx);
-        let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Backseat").join("reports");
-        let out = dir.join(format!("backseat-logs-{}.tar.gz", chat::now_ms()));
-        let task = cx.background_executor().spawn({
+        self.open_conv(Some(conv.clone()), window, cx);
+        // Packing takes a while: another chat may be open then. What is written stays in the box.
+        let room = self.chat.via();
+        let out = media::paths::reports().join(format!("backseat-logs-{}.tar.gz", chat::now_ms()));
+        let task = background::run(cx, "packing the logs", {
             let out = out.clone();
-            async move { media::logfile::bundle(&out) }
+            move || media::logfile::bundle(&out).map_err(|e| e.to_string())
         });
         cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
             let r = task.await;
-            let _ = this.update_in(cx, |s, window, cx| match r {
+            let _ = this.update(cx, |s, cx| match r {
                 Ok(n) => {
                     eprintln!("logs: packed {n} bytes for a private chat");
-                    s.share_files(vec![out], window, cx);
+                    s.share(room, conv, String::new(), vec![out], cx);
                 }
                 Err(e) => {
-                    s.chat.error = Some(e.to_string());
+                    s.chat.error = Some(e);
                     cx.notify();
                 }
             });
@@ -1506,7 +1731,7 @@ impl Shell {
             s.status = t("set.checking").to_string();
         }
         let core = self.core.clone();
-        let task = cx.background_executor().spawn(async move { core::check_update(&core) });
+        let task = background::run(cx, "looking for an update", move || core::check_update(&core));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let r = task.await;
             let _ = this.update(cx, |s, cx| {
@@ -1530,19 +1755,24 @@ impl Shell {
     }
 
     fn install_update(&mut self, cx: &mut Context<Self>) {
+        if self.installing.is_some() {
+            return;
+        }
         if let Some(s) = self.dialogs.settings.as_mut() {
             s.status = t("set.installing").to_string();
             self.installing = s.update.as_ref().map(|u| u.latest.clone());
         }
         let core = self.core.clone();
-        let task = cx.background_executor().spawn(async move { core::install_update(&core) });
+        let task = background::run(cx, "the update", move || core::install_update(&core));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let r = task.await;
             let _ = this.update(cx, |s, cx| {
                 match r {
                     Ok(true) => cx.quit(),
-                    Ok(false) => {}
+                    Ok(false) => s.installing = None,
                     Err(e) => {
+                        // The bar at the top said "downloading" for good after a failed one.
+                        s.installing = None;
                         if let Some(st) = s.dialogs.settings.as_mut() {
                             st.status = tf("set.failed", &[("e", &e)]).to_string();
                         }
@@ -1639,93 +1869,149 @@ impl Shell {
         let field = |label: SharedString, el: AnyElement| div().flex().flex_col().gap_1p5().child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::muted())).child(label)).child(el);
         let pick = |section: Option<&'static str>, key: &'static str| -> AnyElement {
             match st.prefs.iter().find(|p| p.section == section && p.key == key) {
-                Some(p) => div().rounded_md().bg(rgb(color::rail())).cursor_pointer().child(Select::new(&p.picker)).into_any_element(),
+                Some(p) => div().cursor_pointer().child(Select::new(&p.picker)).into_any_element(),
                 None => div().into_any_element(),
             }
         };
-        let tab_button = |which: SetTab, id: &'static str, label: SharedString, cx: &mut Context<Self>| {
+        let tab_button = |which: SetTab, id: &'static str, icon: &'static str, label: SharedString, cx: &mut Context<Self>| {
             let on = tab == which;
             div()
                 .id(id)
-                .px_3()
-                .py_2()
+                .tab_index(0)
+                .focus_visible(ui::focus_frame)
+                .h(px(36.))
+                .flex_none()
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
                 .rounded_md()
                 .cursor_pointer()
                 .when(on, |d| d.bg(rgb(color::select())).text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD))
-                .when(!on, |d| d.text_color(rgb(color::muted())).hover(|s| s.bg(rgb(color::hover())).text_color(rgb(color::text()))))
-                .child(label)
+                .when(!on, |d| d.text_color(rgb(color::text())).hover(|s| s.bg(rgb(color::hover())).text_color(rgb(color::bright()))))
+                .child(div().flex_none().text_color(rgb(if on { color::bright() } else { color::muted() })).child(Icon::default().path(icon).small()))
+                .child(div().min_w_0().truncate().child(label))
                 .on_click(cx.listener(move |s, _, _, cx| {
                     if let Some(st) = s.dialogs.settings.as_mut() {
                         st.tab = which;
                         // Shown on purpose once, not for the next visit (maybe on a stream).
                         st.token_shown = false;
+                        st.scroll.set_offset(point(px(0.), px(0.)));
                     }
                     cx.notify();
                 }))
         };
+        let name = t(match tab {
+            SetTab::General => "set.general",
+            SetTab::Profile => "set.profile",
+            SetTab::Stream => "set.stream",
+            SetTab::Watch => "set.watch",
+            SetTab::Voice => "set.voice",
+            SetTab::Files => "set.files",
+            SetTab::Updates => "set.updates",
+            SetTab::Remote => "set.remote",
+            SetTab::Dev => "set.dev",
+        });
+        // A setting's name on the left, its list on the right.
+        let line = |label: SharedString, el: AnyElement| div().min_h(px(44.)).flex().items_center().gap_4().child(div().flex_1().min_w(px(130.)).text_color(rgb(color::bright())).child(label)).child(div().w(px(320.)).min_w(px(150.)).child(el));
         let page: AnyElement = match tab {
             SetTab::General => div()
                 .flex()
                 .flex_col()
                 .gap_4()
+                .child(crate::ui::cap(tu("set.g_look")))
+                .child(line(t("set.language"), pick(None, "lang")))
+                .child(div().flex().flex_col().gap_2p5().child(div().text_color(rgb(color::bright())).child(t("set.theme"))).child(div().flex().flex_wrap().gap_2().children(crate::theme::THEMES.iter().map(|p| {
+                    let (id, on) = (p.id, crate::theme::current_id() == p.id);
+                    // The theme itself in small: its background, its accent.
+                    div()
+                        .id(SharedString::from(format!("theme-{id}")))
+                        .keyed()
+                        .w(px(84.))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_1p5()
+                        .cursor_pointer()
+                        .child(
+                            div()
+                                .w(px(76.))
+                                .h(px(42.))
+                                .rounded_lg()
+                                .overflow_hidden()
+                                .border_2()
+                                .border_color(rgb(if on { color::bright() } else { color::line() }))
+                                .flex()
+                                .child(div().flex_1().h_full().bg(rgb(p.main)))
+                                .child(div().flex_1().h_full().bg(rgb(p.accent))),
+                        )
+                        .child(div().text_xs().text_center().text_color(rgb(if on { color::bright() } else { color::muted() })).child(t(&format!("theme.{id}"))))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            set_pref(None, "theme", id);
+                            crate::theme::set(id);
+                            crate::theme::apply(cx);
+                            cx.refresh_windows();
+                        }))
+                }))))
+                .child(crate::ui::hr().mx_0())
+                .child(crate::ui::cap(tu("set.g_start")))
+                .child(toggle("set-autostart", t("set.autostart"), None, crate::autostart::wanted(), cx, |_, v, _| {
+                    set_setting("autostart", serde_json::Value::Bool(v));
+                    crate::autostart::sync();
+                }))
+                // Part of the one above, so indented under it and gone with it.
+                .when(crate::autostart::wanted(), |d| {
+                    d.child(
+                        toggle("set-autostart-window", t("set.autostart_window"), Some(t("set.autostart_window_hint")), crate::autostart::opens_window(), cx, |_, v, _| {
+                            set_setting("autostart_window", serde_json::Value::Bool(v));
+                        })
+                        .ml(px(16.)),
+                    )
+                })
+                .child(toggle("set-tray", t("set.tray"), None, tray, cx, |s, v, _| s.set_tray(v)))
+                .child(crate::ui::hr().mx_0())
+                .child(crate::ui::cap(tu("set.g_seen")))
+                .child(toggle("set-game-status", t("set.game_status"), Some(t("set.game_status_hint")), core::games::status_on(&settings()), cx, |s, v, cx| s.set_game_status(v, cx)))
+                .child(toggle("set-idle-status", t("set.idle_status"), Some(t("set.idle_status_hint")), core::idle::status_on(&settings()), cx, |s, v, cx| {
+                    set_setting("idle_status", serde_json::Value::Bool(v));
+                    s.tick(cx);
+                }))
+                .child(toggle("set-link-previews", t("set.previews"), Some(t("set.previews_hint")), crate::chat_ui::link_previews(&settings()), cx, |_, v, _| set_setting(crate::chat_ui::PREVIEWS, serde_json::Value::Bool(v))))
+                .into_any_element(),
+            SetTab::Profile => self.profile_section(cx).into_any_element(),
+            SetTab::Dev => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(toggle("set-dev", t("set.dev_mode"), Some(t("set.dev_mode_hint")), dev_mode(), cx, |s, v, _| {
+                    set_setting("dev", serde_json::Value::Bool(v));
+                    if let Some(st) = s.dialogs.settings.as_mut() {
+                        st.send_logs = false;
+                    }
+                }))
                 // The server: in developer mode (or a build with none built in, which needs it).
                 .when(dev_mode() || core::built_in().is_none(), |d| {
-                    d.child(field(tu("set.server"), div().rounded_md().bg(rgb(color::rail())).child(Input::new(&st.server).disabled(core::built_in().is_some())).into_any_element())).child(small(match core::built_in() {
+                    d.child(field(tu("set.server"), Input::new(&st.server).disabled(core::built_in().is_some()).into_any_element())).child(small(match core::built_in() {
                         Some(u) => tf("set.server_fixed", &[("url", &u)]),
                         None => t("set.server_hint"),
                     }))
                 })
-                .child(field(tu("connect.language"), pick(None, "lang")))
-                .child(field(tu("set.theme"), pick(None, "theme")))
-                .child(Checkbox::new("set-tray").cursor_pointer().label(t("set.tray")).checked(tray).on_click(cx.listener(|s, v: &bool, _, cx| {
-                    s.set_tray(*v);
-                    cx.notify();
-                })))
-                .child(Checkbox::new("set-game-status").cursor_pointer().label(t("set.game_status")).checked(core::games::status_on(&settings())).on_click(cx.listener(|s, v: &bool, _, cx| {
-                    s.set_game_status(*v, cx);
-                    cx.notify();
-                })))
-                .child(Checkbox::new("set-idle-status").cursor_pointer().label(t("set.idle_status")).checked(core::idle::status_on(&settings())).on_click(cx.listener(|s, v: &bool, _, cx| {
-                    set_setting("idle_status", serde_json::Value::Bool(*v));
-                    s.tick(cx);
-                    cx.notify();
-                })))
-                .child(Checkbox::new("set-files-full").cursor_pointer().label(t("set.files_full")).checked(settings().get("chat.files_full").and_then(|v| v.as_bool()).unwrap_or(false)).on_click(cx.listener(|_, v: &bool, _, cx| {
-                    set_setting("chat.files_full", serde_json::Value::Bool(*v));
-                    cx.notify();
-                })))
-                // Watching: a longer delay against a network that holds streams back (0.5).
-                .child(Checkbox::new("set-high-latency").cursor_pointer().label(t("set.high_latency")).checked(crate::delay_ui::saved()).on_click(cx.listener(|_, v: &bool, _, cx| {
-                    crate::delay_ui::set_saved(*v);
-                    cx.notify();
-                })))
-                .child(small(t("set.high_latency_hint")))
-                .child(Checkbox::new("set-autostart").cursor_pointer().label(t("set.autostart")).checked(crate::autostart::wanted()).on_click(cx.listener(|_, v: &bool, _, cx| {
-                    set_setting("autostart", serde_json::Value::Bool(*v));
-                    crate::autostart::sync();
-                    cx.notify();
-                })))
-                .child(self.profile_section(cx))
-                // Developer mode: the logs, the remote control tab, sending the logs to someone.
-                .child(Checkbox::new("set-dev").cursor_pointer().label(t("set.dev")).checked(dev_mode()).on_click(cx.listener(|s, v: &bool, _, cx| {
-                    set_setting("dev", serde_json::Value::Bool(*v));
-                    if let Some(st) = s.dialogs.settings.as_mut() {
-                        st.send_logs = false;
-                    }
-                    cx.notify();
-                })))
-                .when(dev_mode(), |d| d.child(self.dev_section(cx)))
+                .when(dev_mode(), |d| d.child(crate::ui::cap(tu("set.g_logs")).pt_2()).child(self.dev_section(cx)))
                 .into_any_element(),
             SetTab::Stream => div()
                 .flex()
                 .flex_col()
                 .gap_3()
                 .child(small(t("set.stream_hint")))
-                .child(field(tu("golive.resolution"), pick(Some("stream"), "res")))
-                .child(field(tu("golive.fps"), pick(Some("stream"), "fps")))
-                .child(field(tu("golive.bitrate"), pick(Some("stream"), "kbit")))
-                .child(field(tu("golive.codec"), pick(Some("stream"), "codec")))
-                .child(field(tu("golive.audio"), pick(Some("stream"), "audio")))
+                .child(line(t("golive.resolution"), pick(Some("stream"), "res")))
+                .child(line(t("golive.fps"), pick(Some("stream"), "fps")))
+                .child(line(t("golive.bitrate"), pick(Some("stream"), "kbit")))
+                .child(line(t("golive.codec"), pick(Some("stream"), "codec")))
+                .child(line(t("set.sound"), pick(Some("stream"), "audio")))
+                .child(toggle("set-still", t("set.still"), Some(t("set.still_hint")), crate::still_shared(&settings()), cx, |_, v, _| {
+                    set_setting(crate::STILL, serde_json::Value::Bool(v));
+                    core::stills::set_allowed(v);
+                }))
                 .child({
                     // Programs left out of a stream of the whole system's sound.
                     let ex = audio_exclude();
@@ -1744,6 +2030,7 @@ impl Shell {
                             .child(
                                 div()
                                     .id(("ex-del", i))
+                                    .keyed()
                                     .cursor_pointer()
                                     .px_1()
                                     .text_color(rgb(color::muted()))
@@ -1781,24 +2068,27 @@ impl Shell {
                 .flex_col()
                 .gap_3()
                 .child(small(t("set.watch_hint")))
-                .child(field(tu("set.max_res"), pick(Some("watch"), "res")))
-                .child(field(tu("set.max_fps"), pick(Some("watch"), "fps")))
-                .child(field(tu("set.max_kbit"), pick(Some("watch"), "kbit")))
+                .child(line(t("set.max_res"), pick(Some("watch"), "res")))
+                .child(line(t("set.max_fps"), pick(Some("watch"), "fps")))
+                .child(line(t("set.max_kbit"), pick(Some("watch"), "kbit")))
+                .child(crate::ui::hr().mx_0())
+                // A longer delay against a network that holds streams back (0.5).
+                .child(toggle("set-high-latency", t("set.high_latency"), Some(t("set.high_latency_hint")), crate::delay_ui::saved(), cx, |_, v, _| crate::delay_ui::set_saved(v)))
                 .into_any_element(),
             SetTab::Voice => {
-                let (sounds, ptt_sounds) = (settings().get("voiceSounds").and_then(|v| v.as_bool()) != Some(false), settings().get("pttSounds").and_then(|v| v.as_bool()) != Some(false));
+                let ptt_sounds = settings().get("pttSounds").and_then(|v| v.as_bool()) != Some(false);
                 let ptt = pref("voice", "mode") == "ptt";
                 let on = core::mic_test_on(&self.core);
-                // Two columns side by side, each as wide as the other.
-                let two = |a: AnyElement, b: AnyElement| div().flex().gap_5().child(div().flex_1().min_w_0().child(a)).child(div().flex_1().min_w_0().child(b));
+                // Two columns side by side, each as wide as the other; one under the other
+                // where a list's longest name would not fit.
+                let two = |a: AnyElement, b: AnyElement| div().flex().flex_wrap().gap_x_5().gap_y_3().child(div().flex_1().min_w(px(250.)).child(a)).child(div().flex_1().min_w(px(250.)).child(b));
                 let group = |title: SharedString| div().pt_1().text_size(px(13.)).font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(title);
                 let check = |id: &'static str, label: SharedString, key: &'static str, default: bool, cx: &mut Context<Self>| {
                     let checked = settings().get(key).and_then(|v| v.as_bool()).unwrap_or(default);
-                    Checkbox::new(id).cursor_pointer().label(label).checked(checked).on_click(cx.listener(move |s, v: &bool, _, cx| {
-                        set_setting(key, serde_json::Value::Bool(*v));
+                    toggle(id, label, None, checked, cx, move |s, v, _| {
+                        set_setting(key, serde_json::Value::Bool(v));
                         crate::voice_ui::apply_settings(&s.core);
-                        cx.notify();
-                    }))
+                    })
                 };
                 let test = div()
                     .flex()
@@ -1833,16 +2123,24 @@ impl Shell {
                 let processing = div()
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_3()
                     .child(field(tu("voice.noise"), pick(Some("voice"), "noise")))
                     .when(crate::voice_ui::denoiser_on(&pref("voice", "noise")), |d| d.child(field(tu("voice.dfn"), pick(Some("voice"), "dfn"))))
                     .child(check("set-voice-echo", t("voice.echo"), "voiceEcho", true, cx))
                     .child(check("set-voice-gain", t("voice.gain"), "voiceGain", true, cx));
+                let sound = |id: &'static str, label: SharedString, key: &'static str, cx: &mut Context<Self>| {
+                    toggle(id, label, None, crate::voice_ui::sound_on(key), cx, move |s, v, _| {
+                        crate::voice_ui::set_sound(key, v);
+                        crate::voice_ui::apply_settings(&s.core);
+                    })
+                };
                 let sounds_col = div()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(check("set-voice-sounds", t("voice.sounds"), "voiceSounds", sounds, cx))
+                    .child(sound("set-message-sounds", t("voice.sounds_messages"), "messageSounds", cx))
+                    .child(sound("set-voice-sounds", t("voice.sounds"), "voiceSounds", cx))
+                    .child(sound("set-stream-sounds", t("voice.sounds_streams"), "streamSounds", cx))
                     .child(check("set-ptt-sounds", t("voice.ptt_sounds"), "pttSounds", ptt_sounds, cx));
                 let echo_col = div()
                     .flex()
@@ -1901,23 +2199,12 @@ impl Shell {
                 .flex_col()
                 .gap_3()
                 .child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(tf("set.version", &[("v", &core::app_version())])))
-                .child(Checkbox::new("set-auto").cursor_pointer().label(t("set.auto_update")).checked(auto).on_click(cx.listener(|_, v: &bool, _, cx| {
-                    set_setting("autoUpdate", serde_json::Value::Bool(*v));
-                    cx.notify();
-                })))
+                .child(toggle("set-auto", t("set.auto_update"), None, auto, cx, |_, v, _| set_setting("autoUpdate", serde_json::Value::Bool(v))))
                 // Betas: the next check takes pre-releases too.
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(Checkbox::new("set-betas").cursor_pointer().label(t("set.betas")).checked(betas_setting()).on_click(cx.listener(|_, v: &bool, _, cx| {
-                            set_setting("betas", serde_json::Value::Bool(*v));
-                            *BETAS.lock().unwrap() = Some(*v);
-                            cx.notify();
-                        })))
-                        .child(small(t("set.betas_hint"))),
-                )
+                .child(toggle("set-betas", t("set.betas"), Some(t("set.betas_hint")), betas_setting(), cx, |_, v, _| {
+                    set_setting("betas", serde_json::Value::Bool(v));
+                    *BETAS.lock().unwrap() = Some(v);
+                }))
                 .child(
                     div()
                         .flex()
@@ -1927,6 +2214,9 @@ impl Shell {
                         .when(st.update.is_some(), |d| d.child(Button::new("set-install").cursor_pointer().primary().label(t("set.install")).on_click(cx.listener(|s, _, _, cx| s.install_update(cx))))),
                 )
                 .child(small(st.status.clone()))
+                .child(crate::ui::hr().mx_0())
+                .child(small(t("set.license")))
+                .child(div().flex().child(Button::new("set-source").cursor_pointer().ghost().label(t("set.source")).on_click(cx.listener(|_, _, _, cx| cx.open_url(core::update::SOURCE_PAGE)))))
                 .into_any_element(),
         };
         div()
@@ -1936,24 +2226,76 @@ impl Shell {
             .max_w(relative(0.94))
             .h(px(720.))
             .max_h(relative(0.92))
+            .text_size(px(14.))
             .bg(rgb(color::main()))
             .rounded(px(12.))
             .flex()
-            .flex_col()
             .overflow_hidden()
-            .child(div().px_6().pt_5().pb_3().text_size(px(18.)).font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(t("set.title")))
+            .child(
+                div()
+                    .id("set-nav")
+                    .w(relative(0.33))
+                    .max_w(px(232.))
+                    .flex_none()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .bg(rgb(color::side()))
+                    .px_3()
+                    .py_5()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(div().flex_none().whitespace_nowrap().px(px(10.)).pb_3().text_size(px(18.)).font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(t("set.title")))
+                    .child(tab_button(SetTab::General, "tab-general", "icons/settings.svg", t("set.general"), cx))
+                    .child(tab_button(SetTab::Profile, "tab-profile", "icons/user.svg", t("set.profile"), cx))
+                    .child(tab_button(SetTab::Files, "tab-files", "icons/file.svg", t("set.files"), cx))
+                    .child(crate::ui::cap(tu("set.g_stream")).flex_none().px(px(10.)).pt_4().pb_1())
+                    .child(tab_button(SetTab::Stream, "tab-stream", "icons/screen-share.svg", t("set.stream"), cx))
+                    .child(tab_button(SetTab::Watch, "tab-watch", "icons/eye.svg", t("set.watch"), cx))
+                    .child(tab_button(SetTab::Voice, "tab-voice", "icons/mic.svg", t("set.voice"), cx))
+                    .child(crate::ui::cap("BACKSEAT").flex_none().px(px(10.)).pt_4().pb_1())
+                    .child(tab_button(SetTab::Updates, "tab-updates", "icons/refresh-cw.svg", t("set.updates"), cx))
+                    .child(tab_button(SetTab::Dev, "tab-dev", "icons/code.svg", t("set.dev"), cx))
+                    // On already: its switch and token stay in reach.
+                    .when(dev_mode() || crate::api::load().enabled, |d| d.child(tab_button(SetTab::Remote, "tab-remote", "icons/sliders-horizontal.svg", t("set.remote"), cx))),
+            )
             .child(
                 div()
                     .flex_1()
-                    .min_h_0()
+                    .min_w_0()
+                    .h_full()
+                    .pt_5()
                     .flex()
-                    .gap_4()
-                    .px_6()
-                    .pb_4()
-                    .child(div().w(px(150.)).flex_none().flex().flex_col().gap_1().child(tab_button(SetTab::General, "tab-general", t("set.general"), cx)).child(tab_button(SetTab::Stream, "tab-stream", t("set.stream"), cx)).child(tab_button(SetTab::Watch, "tab-watch", t("set.watch"), cx)).child(tab_button(SetTab::Voice, "tab-voice", t("set.voice"), cx)).child(tab_button(SetTab::Files, "tab-files", t("set.files"), cx)).child(tab_button(SetTab::Updates, "tab-updates", t("set.updates"), cx)).when(dev_mode() || crate::api::load().enabled, |d| d.child(tab_button(SetTab::Remote, "tab-remote", t("set.remote"), cx))))
-                    .child(crate::scroll_y(div().id("set-page").overflow_y_scroll().track_scroll(&st.scroll).child(div().pb_2().pr_3().child(page)), &st.scroll).flex_1().min_w_0()),
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_none()
+                            .pl_8()
+                            .pr_5()
+                            .pb_3()
+                            .flex()
+                            .items_center()
+                            .child(div().flex_1().text_size(px(20.)).font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(name))
+                            .child(
+                                div()
+                                    .id("set-close")
+                                    .keyed()
+                                    .size_8()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(rgb(color::select()))
+                                    .text_color(rgb(color::bright()))
+                                    .hover(|s| s.bg(rgb(color::hover())))
+                                    .tooltip(crate::tip::tip(t("set.close")))
+                                    .child(Icon::default().path("icons/x.svg").small())
+                                    .on_click(cx.listener(|s, _, _, cx| s.close_dialog(cx))),
+                            ),
+                    )
+                    .child(crate::scroll_y(div().id("set-page").overflow_y_scroll().track_scroll(&st.scroll).child(div().pl_8().pr_8().pb_6().child(page)), &st.scroll).flex_1().min_h_0()),
             )
-            .child(div().px_6().py_4().flex().justify_end().bg(rgb(color::side())).child(Button::new("set-close").cursor_pointer().primary().label(t("set.close")).on_click(cx.listener(|s, _, _, cx| s.close_dialog(cx)))))
             .into_any_element()
     }
 
@@ -1962,7 +2304,9 @@ impl Shell {
         let card = match self.dialogs.open? {
             Open::GoLive => self.render_golive(cx),
             Open::Rename => self.render_rename(cx),
+            Open::TakeOver => self.render_take_over(cx),
             Open::Settings => self.render_settings(cx),
+            Open::Security => self.render_security(cx),
         };
         Some(
             div()
@@ -1979,7 +2323,8 @@ impl Shell {
                 // A list open in the card takes that click to close itself only.
                 .when(!self.dialog_inline(), |d| {
                     d.on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| {
-                        if !gpui_kit::component::GlobalState::is_in_deferred_context(cx) {
+                        // (Nor one that only brings our window back in front.)
+                        if !gpui_kit::component::GlobalState::is_in_deferred_context(cx) && !crate::system::dialog::click_returns() {
                             s.close_dialog(cx);
                         }
                     }))
@@ -2112,6 +2457,8 @@ pub fn test_dialogs(window: &mut Window, cx: &mut Context<Shell>) {
                 "updates" => SetTab::Updates,
                 "files" => SetTab::Files,
                 "remote" => SetTab::Remote,
+                "profile" => SetTab::Profile,
+                "dev" => SetTab::Dev,
                 _ => SetTab::General,
             };
             let test = tab_name == "voicetest";
@@ -2119,9 +2466,7 @@ pub fn test_dialogs(window: &mut Window, cx: &mut Context<Shell>) {
                 s.open_settings(tab, window, cx);
                 // "voicetest": the microphone test on (a tone with STREAMER_APP_TEST_VOICE).
                 if test {
-                    if let Err(e) = core::set_mic_test(&s.core, true) {
-                        eprintln!("test: mic test failed: {e}");
-                    }
+                    s.set_mic_test(true, cx);
                 }
             });
             if test {
@@ -2135,7 +2480,7 @@ pub fn test_dialogs(window: &mut Window, cx: &mut Context<Shell>) {
             }
         }
         if let Some(g) = golive {
-            // 3 s after start, as the webview's driver (gates take pictures by that clock);
+            // 3 s after start (gates take pictures by that clock);
             // later only if the app is not in a room yet.
             ex.timer(Duration::from_secs(1)).await;
             for _ in 0..40 {
@@ -2205,4 +2550,17 @@ static BETAS: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
 
 fn betas_setting() -> bool {
     *BETAS.lock().unwrap().get_or_insert_with(core::update_betas)
+}
+
+/// Why a profile was not moved, in the person's language.
+fn profile_failed(e: &str) -> String {
+    use core::profile as p;
+    let why = match e {
+        p::NOT_A_PROFILE => t("set.profile_not_one"),
+        p::NEWER => t("set.profile_newer"),
+        p::DAMAGED => t("set.profile_damaged"),
+        p::TOO_BIG => t("set.profile_too_big"),
+        e => e.to_string().into(),
+    };
+    tf("set.profile_failed", &[("e", &why)]).to_string()
 }

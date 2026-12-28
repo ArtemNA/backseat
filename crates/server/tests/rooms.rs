@@ -34,8 +34,13 @@ impl Client {
     }
 
     async fn join_as(url: &str, room: &str, name: &str, resume: Option<protocol::Resume>) -> (Self, Vec<protocol::PeerInfo>) {
+        Self::join_hidden(url, room, name, resume, None).await
+    }
+
+    /// `hidden` as in `ClientMsg::Join`: None joins as an app from before hidden members.
+    async fn join_hidden(url: &str, room: &str, name: &str, resume: Option<protocol::Resume>, hidden: Option<bool>) -> (Self, Vec<protocol::PeerInfo>) {
         let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-        let join = ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume };
+        let join = ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume, pass: vec![], hidden };
         ws.send(Message::Text(join.to_json().into())).await.unwrap();
         let mut c = Client { ws, id: 0, token: None };
         match c.next().await {
@@ -67,6 +72,15 @@ impl Client {
         }
     }
 
+    async fn quiet(&mut self) {
+        let until = Instant::now() + Duration::from_millis(300);
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            if let Ok(Some(Ok(Message::Text(t)))) = tokio::time::timeout(left, self.ws.next()).await {
+                panic!("told {t}");
+            }
+        }
+    }
+
     /// Skips messages until one matches.
     async fn until(&mut self, f: impl Fn(&ServerMsg) -> bool) -> ServerMsg {
         loop {
@@ -92,7 +106,7 @@ async fn eight_clients_see_each_other() {
         for j in (i + 1)..8 {
             let id = clients[j].id;
             let m = clients[i].until(|m| matches!(m, ServerMsg::PeerJoined { .. })).await;
-            assert_eq!(m, ServerMsg::PeerJoined { peer: protocol::PeerInfo { id, name: format!("p{j}"), streaming: false } });
+            assert_eq!(m, ServerMsg::PeerJoined { peer: protocol::PeerInfo { id, name: format!("p{j}"), streaming: false, hidden: false, meets_hidden: false } });
         }
     }
 }
@@ -131,7 +145,7 @@ async fn rooms_are_isolated() {
     let (mut b, peers) = Client::join(&url, "two", "b").await;
     assert!(peers.is_empty());
     b.send(ClientMsg::Signal { to: a.id, kind: "offer".into(), payload: "x".into() }).await;
-    assert!(matches!(b.next().await, ServerMsg::Error { .. }));
+    assert!(matches!(b.next().await, ServerMsg::Error { message } if protocol::is_no_peer(&message) == Some(a.id)));
     // a got no message (server pings are not messages), checked over a short wait.
     let deadline = Instant::now() + Duration::from_millis(500);
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
@@ -239,7 +253,7 @@ async fn room_title_is_kept_while_the_room_lives() {
         let (url, title) = (url.clone(), title.map(String::from));
         async move {
             let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
-            let m = ClientMsg::Join { room: "K7Q29XMB4TQ1".into(), name: "n".into(), title, resume: None };
+            let m = ClientMsg::Join { room: "K7Q29XMB4TQ1".into(), name: "n".into(), title, resume: None, pass: vec![], hidden: None };
             ws.send(Message::Text(m.to_json().into())).await.unwrap();
             let mut c = Client { ws, id: 0, token: None };
             match c.next().await {
@@ -255,9 +269,17 @@ async fn room_title_is_kept_while_the_room_lives() {
     let (third, t3) = join(Some("Other")).await;
     assert_eq!(t3.as_deref(), Some("Friends RPG"), "a later title does not replace it");
     drop((first, second, third));
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let (_fresh, t4) = join(None).await;
-    assert_eq!(t4, None, "the title goes when the room empties");
+    // Their places are kept for 0.3 s from when the server notices.
+    let t = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let (mut fresh, title) = join(None).await;
+        if title.is_none() {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "the title goes when the room empties, not {title:?}");
+        fresh.send(ClientMsg::Leave).await;
+    }
 }
 
 #[tokio::test]
@@ -314,8 +336,104 @@ async fn long_cyrillic_name_joins() {
 
     let too_long: String = "Олександр".chars().cycle().take(33).collect();
     let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
-    let join = ClientMsg::Join { room: "names".into(), name: too_long, title: None, resume: None };
+    let join = ClientMsg::Join { room: "names".into(), name: too_long, title: None, resume: None, pass: vec![], hidden: None };
     ws.send(Message::Text(join.to_json().into())).await.unwrap();
     let mut c = Client { ws, id: 0, token: None };
     assert!(matches!(c.next().await, ServerMsg::Error { .. }), "a 33-letter name must be refused");
+}
+
+fn member(c: &Client, name: &str, streaming: bool, hidden: bool, meets_hidden: bool) -> protocol::PeerInfo {
+    protocol::PeerInfo { id: c.id, name: name.into(), streaming, hidden, meets_hidden }
+}
+
+/// An app that knows of hidden members sees one marked, an older one hears nothing of them:
+/// neither who came, nor who streams, nor who left, and what it sends them goes nowhere.
+#[tokio::test]
+async fn a_hidden_member_is_not_there_for_older_apps() {
+    let url = start(cfg()).await;
+    let (mut old, _) = Client::join(&url, "r", "old").await;
+    let (mut new, _) = Client::join_hidden(&url, "r", "new", None, Some(false)).await;
+    old.next().await;
+    let (mut hidden, sees) = Client::join_hidden(&url, "r", "h", None, Some(true)).await;
+    // The hidden one sees everybody, and which of them it can reach.
+    assert!(sees.contains(&member(&old, "old", false, false, false)) && sees.contains(&member(&new, "new", false, false, true)), "{sees:?}");
+    assert_eq!(new.next().await, ServerMsg::PeerJoined { peer: member(&hidden, "h", false, true, true) });
+
+    hidden.send(ClientMsg::SetStreaming { streaming: true }).await;
+    assert_eq!(new.next().await, ServerMsg::PeerUpdated { peer: member(&hidden, "h", true, true, true) });
+    new.send(ClientMsg::Signal { to: hidden.id, kind: "chat".into(), payload: "x".into() }).await;
+    assert_eq!(hidden.next().await, ServerMsg::Signal { from: new.id, kind: "chat".into(), payload: "x".into() });
+
+    for m in [ClientMsg::Signal { to: hidden.id, kind: "chat".into(), payload: "x".into() }, ClientMsg::Subscribe { streamer: hidden.id, quality: None }] {
+        old.send(m).await;
+        assert_eq!(old.next().await, ServerMsg::Error { message: protocol::no_peer(hidden.id) }, "as for someone who is not there");
+    }
+    hidden.send(ClientMsg::Signal { to: old.id, kind: "chat".into(), payload: "x".into() }).await;
+    assert_eq!(hidden.next().await, ServerMsg::Error { message: protocol::no_peer(old.id) });
+
+    let (_later, sees) = Client::join(&url, "r", "later").await;
+    assert_eq!(sees.len(), 2, "{sees:?}");
+    old.next().await;
+    hidden.send(ClientMsg::Leave).await;
+    new.until(|m| *m == ServerMsg::PeerLeft { id: hidden.id }).await;
+    old.quiet().await;
+}
+
+/// For an older app hiding is leaving and showing up is coming, and what they watched of each
+/// other ends, for both.
+#[tokio::test]
+async fn hiding_is_leaving_for_older_apps() {
+    let url = start(cfg()).await;
+    let (mut old, _) = Client::join(&url, "r", "old").await;
+    let (mut new, _) = Client::join_hidden(&url, "r", "new", None, Some(false)).await;
+    let (mut me, _) = Client::join_hidden(&url, "r", "me", None, Some(false)).await;
+    (old.next().await, old.next().await, new.next().await);
+    // Both stream and watch each other.
+    me.send(ClientMsg::SetStreaming { streaming: true }).await;
+    old.send(ClientMsg::SetStreaming { streaming: true }).await;
+    old.until(|m| matches!(m, ServerMsg::PeerUpdated { .. })).await;
+    me.until(|m| matches!(m, ServerMsg::PeerUpdated { .. })).await;
+    old.send(ClientMsg::Subscribe { streamer: me.id, quality: None }).await;
+    me.send(ClientMsg::Subscribe { streamer: old.id, quality: None }).await;
+    old.until(|m| matches!(m, ServerMsg::SubscribeRequest { .. })).await;
+    me.until(|m| matches!(m, ServerMsg::SubscribeRequest { .. })).await;
+    (new.next().await, new.next().await);
+
+    me.send(ClientMsg::SetHidden { hidden: true }).await;
+    assert_eq!(old.next().await, ServerMsg::UnsubscribeRequest { viewer: me.id });
+    assert_eq!(old.next().await, ServerMsg::PeerLeft { id: me.id });
+    assert_eq!(me.next().await, ServerMsg::UnsubscribeRequest { viewer: old.id });
+    assert_eq!(new.next().await, ServerMsg::PeerUpdated { peer: member(&me, "me", true, true, true) });
+    // Said twice, told once.
+    me.send(ClientMsg::SetHidden { hidden: true }).await;
+    me.send(ClientMsg::SetHidden { hidden: false }).await;
+    assert_eq!(old.next().await, ServerMsg::PeerJoined { peer: member(&me, "me", true, false, true) });
+    assert_eq!(new.next().await, ServerMsg::PeerUpdated { peer: member(&me, "me", true, false, true) });
+    // The old one's watch did not come back with it.
+    me.quiet().await;
+    // An app that knows of none cannot hide: nobody would show it that it is.
+    old.send(ClientMsg::SetHidden { hidden: true }).await;
+    assert!(matches!(old.next().await, ServerMsg::Error { .. }));
+    new.quiet().await;
+}
+
+/// Hidden or shown while the connection was broken: the place comes back so, and nobody hears of
+/// the break itself.
+#[tokio::test]
+async fn a_place_comes_back_hidden_or_shown() {
+    let url = start(server::Config { resume_grace: Duration::from_secs(5), ..cfg() }).await;
+    let (mut old, _) = Client::join(&url, "r", "old").await;
+    let (me, _) = Client::join_hidden(&url, "r", "me", None, Some(false)).await;
+    old.next().await;
+    let place = protocol::Resume { id: me.id, token: me.token.clone().unwrap() };
+    drop(me);
+    let (me, sees) = Client::join_hidden(&url, "r", "me", Some(place.clone()), Some(true)).await;
+    assert_eq!((me.id, sees), (place.id, vec![member(&old, "old", false, false, false)]));
+    assert_eq!(old.next().await, ServerMsg::PeerLeft { id: place.id });
+    drop(me);
+    let (me, _) = Client::join_hidden(&url, "r", "me", Some(place.clone()), Some(true)).await;
+    old.quiet().await;
+    drop(me);
+    let (me, _) = Client::join_hidden(&url, "r", "me", Some(place), Some(false)).await;
+    assert_eq!(old.next().await, ServerMsg::PeerJoined { peer: member(&me, "me", false, false, true) });
 }

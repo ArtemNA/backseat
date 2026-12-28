@@ -29,11 +29,29 @@ fn tcp(s: &mut MaybeTlsStream<TcpStream>) -> Option<&mut TcpStream> {
     }
 }
 
+/// Reads (and drops) what still comes until the other side closes, 1 s at most. A socket
+/// closed with something unread is reset, and the reset takes away what the server had not
+/// read yet, our Leave too: it then kept our place, a ghost of us in the room, for 20 s
+/// (4 of 16 quick restarts, 2026-12-24).
+fn read_out(s: &mut TcpStream) {
+    use std::io::Read;
+    let until = Instant::now() + Duration::from_secs(1);
+    let mut buf = [0u8; 4096];
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || s.set_read_timeout(Some(left)).is_err() || !matches!(s.read(&mut buf), Ok(n) if n > 0) {
+            return;
+        }
+    }
+}
+
 struct Welcomed {
     id: PeerId,
     peers: Vec<PeerInfo>,
     title: Option<String>,
     token: Option<String>,
+    relay: Option<protocol::relay::Rules>,
+    can_hide: bool,
 }
 
 /// Connects and sends `join`; returns the socket and the server's Welcome.
@@ -44,11 +62,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The WebSocket to `url`, with every step bounded: a server that took the TCP connection
 /// and said nothing hung tungstenite::connect for good, and with it every later join.
-/// STREAMER_DEBUG_NO_CONNECT_TIMEOUT: tungstenite::connect as before (the spoiled variant).
 fn open(url: &str) -> Result<Ws, String> {
-    if std::env::var_os("STREAMER_DEBUG_NO_CONNECT_TIMEOUT").is_some() {
-        return tungstenite::connect(url).map(|(ws, _)| ws).map_err(|e| e.to_string());
-    }
     use std::net::ToSocketAddrs;
     let uri: tungstenite::http::Uri = url.parse().map_err(|e| format!("bad server address: {e}"))?;
     let host = uri.host().ok_or("no host in the server address")?.trim_start_matches('[').trim_end_matches(']');
@@ -83,7 +97,7 @@ fn connect(url: &str, join: &ClientMsg) -> Result<(Ws, Welcomed), String> {
         }
         match ws.read().map_err(|e| e.to_string())? {
             Message::Text(t) => match protocol::parse_server(&t)? {
-                ServerMsg::Welcome { id, peers, title, token, .. } => break Welcomed { id, peers, title, token },
+                ServerMsg::Welcome { id, peers, title, token, relay, can_hide, .. } => break Welcomed { id, peers, title, token, relay, can_hide },
                 ServerMsg::Error { message } => return Err(format!("server refused join: {message}")),
                 _ => continue,
             },
@@ -143,38 +157,20 @@ enum End {
 /// the server freed our place after its 20 s and we learned of it only then.
 const SILENT_FOR: Duration = Duration::from_secs(6);
 
-fn pump(ws: &mut Ws, out_rx: &mpsc::Receiver<ClientMsg>, in_tx: &mpsc::Sender<ServerMsg>, break_at: &mut Option<Instant>, keep_place: &std::sync::atomic::AtomicBool, stall: &mut Option<(Instant, Instant)>, rtt_ms: &std::sync::atomic::AtomicU64) -> End {
+fn pump(ws: &mut Ws, out_rx: &mpsc::Receiver<ClientMsg>, in_tx: &mpsc::Sender<ServerMsg>, break_at: &mut Option<Instant>, keep_place: &std::sync::atomic::AtomicBool, rtt_ms: &std::sync::atomic::AtomicU64) -> End {
     // Our last ping's time: its pong gives the round trip to the server (or its proxy).
     let mut ping_at: Option<Instant> = None;
     // A new connection: the last one's round trip says nothing about it.
     rtt_ms.store(0, std::sync::atomic::Ordering::Relaxed);
     let mut alive = Instant::now() - Duration::from_secs(1);
     let mut heard = Instant::now();
-    let watchdog = std::env::var_os("STREAMER_DEBUG_NO_WATCHDOG").is_none();
-    // Tests: STREAMER_DEBUG_IGNORE_SERVER_PINGS acts as that proxy (the server's pings never
-    // count); STREAMER_DEBUG_NO_CLIENT_PING sends none of ours (0.2.9's way).
-    let ignore_server_pings = std::env::var_os("STREAMER_DEBUG_IGNORE_SERVER_PINGS").is_some();
-    let client_ping = std::env::var_os("STREAMER_DEBUG_NO_CLIENT_PING").is_none();
     loop {
-        if watchdog && heard.elapsed() >= SILENT_FOR {
+        if heard.elapsed() >= SILENT_FOR {
             eprintln!("signaling: nothing from the server for {} s, reconnecting", SILENT_FOR.as_secs());
-            *stall = None;
             if let Some(s) = tcp(ws.get_mut()) {
                 let _ = s.shutdown(std::net::Shutdown::Both);
             }
             return End::Broken;
-        }
-        // Test only: STREAMER_DEBUG_SIGNALING_STALL_AT=<s> (STALL_FOR, default 25 s): the link
-        // passes nothing either way while the socket stays open, as that proxy did.
-        if let Some((from, to)) = *stall {
-            let now = Instant::now();
-            if now >= to {
-                *stall = None;
-                eprintln!("signaling: test: the link passes again");
-            } else if now >= from {
-                std::thread::sleep(Duration::from_millis(10));
-                continue;
-            }
         }
         // Closed with no Leave: the server keeps our place for its grace (20 s), so coming
         // back soon takes it again (`close_keeping_place`).
@@ -200,15 +196,13 @@ fn pump(ws: &mut Ws, out_rx: &mpsc::Receiver<ClientMsg>, in_tx: &mpsc::Sender<Se
                 return End::Broken;
             }
             // Answered by the server or the proxy before it: either way the link carries.
-            if client_ping {
-                if let Err(e) = queued(ws.send(Message::Ping(Vec::new().into()))) {
-                    eprintln!("signaling: send failed: {e}");
-                    return End::Broken;
-                }
-                // The oldest unanswered one (pongs answer in order); one never answered is let go.
-                if ping_at.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
-                    ping_at = Some(Instant::now());
-                }
+            if let Err(e) = queued(ws.send(Message::Ping(Vec::new().into()))) {
+                eprintln!("signaling: send failed: {e}");
+                return End::Broken;
+            }
+            // The oldest unanswered one (pongs answer in order); one never answered is let go.
+            if ping_at.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+                ping_at = Some(Instant::now());
             }
         }
         loop {
@@ -256,7 +250,6 @@ fn pump(ws: &mut Ws, out_rx: &mpsc::Receiver<ClientMsg>, in_tx: &mpsc::Sender<Se
                 eprintln!("signaling: server closed the connection: {f:?}");
                 return End::Broken;
             }
-            Ok(Message::Ping(_)) if ignore_server_pings => {}
             Ok(Message::Pong(_)) => {
                 heard = Instant::now();
                 // STREAMER_DEBUG_NO_SERVER_RTT: never measured (the spoiled variant).
@@ -291,10 +284,16 @@ pub struct ServerClient {
     pub peers: Vec<PeerInfo>,
     /// The room's display name from the server, if it has one.
     pub title: Option<String>,
+    /// The relay (TURN) this room may use and what for, as the server said at the join.
+    pub relay: Option<protocol::relay::Rules>,
     /// For taking this place back later, also from a new start of the app.
     pub resume: Option<Resume>,
     /// The join took back a place kept from an earlier start (`join_resuming`).
     pub resumed: bool,
+    /// The server lets members hide (`ServerMsg::Welcome::can_hide`), as it said last.
+    pub can_hide: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether we are to be hidden in the room, for when the place is taken back (`set_hidden`).
+    hidden: Arc<std::sync::atomic::AtomicBool>,
     /// The connection broke and is being made again.
     pub reconnecting: Arc<std::sync::atomic::AtomicBool>,
     /// The latest round trip to the server (ms; 0 before one), for the UI.
@@ -314,18 +313,33 @@ impl ServerClient {
 
     /// Like `join`; `title` names the room if it is new.
     pub fn join_titled(url: &str, room: &str, name: &str, title: Option<&str>) -> Result<(Arc<Self>, mpsc::Receiver<ServerMsg>), String> {
-        Self::join_resuming(url, room, name, title, None)
+        Self::join_resuming(url, room, name, title, None, false)
     }
 
     /// Like `join_titled`; `resume` takes back the place an earlier start of the app held
     /// (it closed without leaving: an update, a crash), so the room does not see us twice.
     /// The server gives a new place when that one is gone.
-    pub fn join_resuming(url: &str, room: &str, name: &str, title: Option<&str>, resume: Option<Resume>) -> Result<(Arc<Self>, mpsc::Receiver<ServerMsg>), String> {
-        let wanted = resume.as_ref().map(|r| r.id);
-        let first = ClientMsg::Join { room: room.into(), name: name.into(), title: title.map(String::from), resume };
-        let (mut ws, w) = connect(url, &first)?;
-        let join = ClientMsg::Join { room: room.into(), name: name.into(), title: title.map(String::from), resume: None };
+    /// `hidden`: we come in hidden (`protocol::PeerInfo::hidden`), where the server can do that.
+    pub fn join_resuming(url: &str, room: &str, name: &str, title: Option<&str>, resume: Option<Resume>, hidden: bool) -> Result<(Arc<Self>, mpsc::Receiver<ServerMsg>), String> {
+        Self::join_as(url, ClientMsg::Join { room: room.into(), name: name.into(), title: title.map(String::from), resume, pass: vec![], hidden: Some(hidden) })
+    }
+
+    /// Joins a room of `protocol::service`; `pass`: the codes of our rooms on this server.
+    pub fn join_service(url: &str, room: &str, name: &str, pass: Vec<String>) -> Result<(Arc<Self>, mpsc::Receiver<ServerMsg>), String> {
+        Self::join_as(url, ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume: None, pass, hidden: None })
+    }
+
+    /// `join`: a `ClientMsg::Join`.
+    fn join_as(url: &str, mut join: ClientMsg) -> Result<(Arc<Self>, mpsc::Receiver<ServerMsg>), String> {
+        let (mut ws, w) = connect(url, &join)?;
+        let wanted = match &mut join {
+            ClientMsg::Join { resume, .. } => resume.take().map(|r| r.id),
+            _ => None,
+        };
         let (id, token) = (w.id, w.token.clone());
+        let can_hide = Arc::new(std::sync::atomic::AtomicBool::new(w.can_hide));
+        let hidden = Arc::new(std::sync::atomic::AtomicBool::new(w.can_hide && matches!(join, ClientMsg::Join { hidden: Some(true), .. })));
+        let (can, hide) = (can_hide.clone(), hidden.clone());
         let resumed = wanted == Some(id);
         let (out_tx, out_rx) = mpsc::channel::<ClientMsg>();
         let (in_tx, in_rx) = mpsc::channel::<ServerMsg>();
@@ -340,15 +354,10 @@ impl ServerClient {
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .map(|s| Instant::now() + Duration::from_secs(s));
-        let mut stall = std::env::var("STREAMER_DEBUG_SIGNALING_STALL_AT").ok().and_then(|v| v.parse::<u64>().ok()).map(|s| {
-            let from = Instant::now() + Duration::from_secs(s);
-            let secs = std::env::var("STREAMER_DEBUG_SIGNALING_STALL_FOR").ok().and_then(|v| v.parse().ok()).unwrap_or(25);
-            (from, from + Duration::from_secs(secs))
-        });
         let thread = std::thread::Builder::new()
             .name("signaling".into())
             .spawn(move || loop {
-                match pump(&mut ws, &out_rx, &in_tx, &mut break_at, &keep, &mut stall, &rtt) {
+                match pump(&mut ws, &out_rx, &in_tx, &mut break_at, &keep, &rtt) {
                     End::Left | End::Gone => {
                         // What is still queued (our Leave, the close) goes out before the
                         // socket does: it does not block, so the last sends may have waited.
@@ -357,14 +366,17 @@ impl ServerClient {
                             let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
                         }
                         let _ = ws.flush();
+                        if let Some(s) = tcp(ws.get_mut()) {
+                            read_out(s);
+                        }
                         return;
                     }
                     End::Broken => {}
                 }
                 // A server older than 0.1.6 gives no token: nothing to resume.
                 let Some(token) = token.clone() else { return };
-                let ClientMsg::Join { room, name, title, .. } = join.clone() else { return };
-                let again = ClientMsg::Join { room, name, title, resume: Some(Resume { id, token }) };
+                let ClientMsg::Join { room, name, title, pass, hidden: knows, .. } = join.clone() else { return };
+                let mut again = ClientMsg::Join { room, name, title, resume: Some(Resume { id, token }), pass, hidden: knows };
                 let until = Instant::now() + RESUME_FOR;
                 again_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 let resumed = loop {
@@ -372,6 +384,10 @@ impl ServerClient {
                         break None;
                     }
                     std::thread::sleep(Duration::from_millis(700));
+                    // As it is by now.
+                    if let ClientMsg::Join { hidden: Some(h), .. } = &mut again {
+                        *h = hide.load(std::sync::atomic::Ordering::SeqCst);
+                    }
                     match connect(&url, &again) {
                         Ok((s, w)) if w.id == id => break Some((s, w)),
                         Ok((mut s, w)) => {
@@ -388,21 +404,22 @@ impl ServerClient {
                 let Some((s, w)) = resumed else { return };
                 eprintln!("signaling: reconnected, still peer {id}");
                 ws = s;
-                let welcome = ServerMsg::Welcome { id, room: String::new(), peers: w.peers, title: w.title, token: w.token };
+                can.store(w.can_hide, std::sync::atomic::Ordering::SeqCst);
+                let welcome = ServerMsg::Welcome { id, room: String::new(), peers: w.peers, title: w.title, token: w.token, relay: w.relay, can_hide: w.can_hide };
                 if in_tx.send(welcome).is_err() {
                     return;
                 }
             })
             .unwrap();
         let resume = w.token.clone().map(|token| Resume { id, token });
-        Ok((Arc::new(Self { out: out_tx, id, peers: w.peers, title: w.title, resume, resumed, reconnecting, rtt_ms, keep_place, thread: std::sync::Mutex::new(Some(thread)) }), in_rx))
+        Ok((Arc::new(Self { out: out_tx, id, peers: w.peers, title: w.title, relay: w.relay, resume, resumed, can_hide, hidden, reconnecting, rtt_ms, keep_place, thread: std::sync::Mutex::new(Some(thread)) }), in_rx))
     }
 
     /// A client with no server, for a direct session: what it is asked to send comes out of
     /// the returned receiver, for the direct link to carry.
     pub fn local(id: PeerId, peers: Vec<PeerInfo>) -> (Arc<Self>, mpsc::Receiver<ClientMsg>) {
         let (out, rx) = mpsc::channel();
-        (Arc::new(Self { out, id, peers, title: None, resume: None, resumed: false, reconnecting: Arc::default(), rtt_ms: Arc::default(), keep_place: Arc::default(), thread: std::sync::Mutex::new(None) }), rx)
+        (Arc::new(Self { out, id, peers, title: None, relay: None, resume: None, resumed: false, can_hide: Arc::default(), hidden: Arc::default(), reconnecting: Arc::default(), rtt_ms: Arc::default(), keep_place: Arc::default(), thread: std::sync::Mutex::new(None) }), rx)
     }
 
     /// Closes the connection with no Leave: the server keeps our place for a while, and we
@@ -413,6 +430,21 @@ impl ServerClient {
 
     pub fn send(&self, m: ClientMsg) {
         let _ = self.out.send(m);
+    }
+
+    /// Hides us in the room or shows us again, now and when the connection is made again.
+    pub fn set_hidden(&self, hidden: bool) {
+        self.hidden.store(hidden, std::sync::atomic::Ordering::SeqCst);
+        self.send(ClientMsg::SetHidden { hidden });
+    }
+
+    /// The server cannot hide us after all.
+    pub fn set_hidden_lost(&self) {
+        self.hidden.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn hidden(&self) -> bool {
+        self.hidden.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Leaves and waits up to `wait` for the message to go out: the app is about to exit,
@@ -446,7 +478,7 @@ impl Outbox for PeerOutbox {
 #[cfg(test)]
 mod tests {
     /// A server that takes the TCP connection and says nothing: the join gives up within the
-    /// handshake timeout (10 s) instead of hanging. Spoiled: STREAMER_DEBUG_NO_CONNECT_TIMEOUT.
+    /// handshake timeout (10 s) instead of hanging.
     #[test]
     fn a_silent_server_does_not_hang_the_join() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -458,21 +490,50 @@ mod tests {
         });
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let join = protocol::ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None };
+            let join = protocol::ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None, pass: vec![], hidden: None };
             let _ = tx.send(super::connect(&format!("ws://{addr}/ws"), &join).map(|_| ()));
         });
         let r = rx.recv_timeout(std::time::Duration::from_secs(15)).expect("the join still hangs after 15 s");
         assert!(r.is_err());
     }
+
+    /// A server slow to read, with something on its way to us as we leave: our Leave still
+    /// gets there.
+    #[test]
+    fn a_leave_reaches_a_busy_server() {
+        use protocol::{ClientMsg, ServerMsg};
+        use tungstenite::Message;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut ws = tungstenite::accept(l.accept().unwrap().0).unwrap();
+            ws.read().unwrap();
+            let welcome = ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: None, token: None, relay: None, can_hide: false };
+            for _ in 0..100 {
+                let _ = ws.send(Message::Text(welcome.to_json().into()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            loop {
+                match ws.read() {
+                    Ok(Message::Text(t)) if matches!(protocol::parse_client(&t), Ok(ClientMsg::Leave)) => return Ok(()),
+                    Ok(_) => {}
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+        });
+        let (client, _rx) = super::ServerClient::join(&format!("ws://{addr}/ws"), "r", "n").unwrap();
+        client.leave_and_wait(std::time::Duration::from_secs(2));
+        assert_eq!(server.join().unwrap(), Ok(()));
+    }
 }
 
 #[cfg(test)]
 mod wss {
-    /// STREAMER_TEST_WSS=wss://host/ws: the TLS handshake through `open` (no join). Skipped
-    /// without it.
+    /// STREAMER_TEST_WSS=wss://host/ws: the TLS handshake through `open` (no join).
     #[test]
+    #[ignore = "needs STREAMER_TEST_WSS"]
     fn opens_a_wss_server() {
-        let Ok(url) = std::env::var("STREAMER_TEST_WSS") else { return };
+        let url = std::env::var("STREAMER_TEST_WSS").expect("STREAMER_TEST_WSS");
         let t = std::time::Instant::now();
         let mut ws = super::open(&url).expect("wss handshake");
         eprintln!("wss open in {:?}", t.elapsed());

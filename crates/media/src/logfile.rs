@@ -10,14 +10,6 @@ pub const KEEP: usize = 5;
 /// Bytes written to one file at most; the rest of that run is dropped.
 pub const MAX_BYTES: u64 = 20 * 1024 * 1024;
 
-pub fn dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Backseat")
-        .join("logs")
-}
-
 /// The newest log files and crash records in one `.tar.gz` at `out`, to send to someone on
 /// purpose (Settings, developer mode): `logs/` (the newest 3) and `crashes/` (the newest 5).
 /// Its size. STREAMER_DEBUG_LOGS_EMPTY: nothing in it (the gate's spoiled variant).
@@ -42,19 +34,19 @@ pub fn bundle(out: &std::path::Path) -> std::io::Result<u64> {
     let gz = flate2::write::GzEncoder::new(std::fs::File::create(out)?, flate2::Compression::default());
     let mut tar = tar::Builder::new(gz);
     if std::env::var_os("STREAMER_DEBUG_LOGS_EMPTY").is_none() {
-        add(&mut tar, dir(), "logs", 3)?;
-        add(&mut tar, crate::crash::dir(), "crashes", 5)?;
+        add(&mut tar, crate::paths::logs(), "logs", 3)?;
+        add(&mut tar, crate::paths::crashes(), "crashes", 5)?;
         // The last diagnostic recording (its files: `diagrec`, which keeps only the newest), only
         // when made within a day: it holds all the speakers played, and older ones went out with
         // any later bundle (review 2026-12-05).
-        let fresh = std::fs::read_dir(crate::diagrec::dir())
+        let fresh = std::fs::read_dir(crate::paths::diagnostics())
             .into_iter()
             .flatten()
             .flatten()
             .filter_map(|e| e.metadata().and_then(|m| m.modified()).ok())
             .any(|t| t.elapsed().is_ok_and(|a| a < std::time::Duration::from_secs(24 * 3600)));
         if fresh {
-            add(&mut tar, crate::diagrec::dir(), "diag", 3)?;
+            add(&mut tar, crate::paths::diagnostics(), "diag", 3)?;
         }
     }
     tar.into_inner()?.finish()?;
@@ -124,28 +116,18 @@ fn rotate(dir: &std::path::Path) {
 #[cfg(windows)]
 pub fn start() -> Option<PathBuf> {
     use std::io::{Read, Write};
-    use std::os::windows::io::FromRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
-    use windows::Win32::System::Pipes::CreatePipe;
+    use crate::platform::process;
 
-    let attached = unsafe { GetStdHandle(STD_ERROR_HANDLE) }.is_ok_and(|h| !h.is_invalid() && !h.0.is_null());
-    if attached && std::env::var_os("STREAMER_LOG_TO_FILE").is_none() {
+    if process::has_stderr() && std::env::var_os("STREAMER_LOG_TO_FILE").is_none() {
         return None;
     }
-    let dir = dir();
+    let dir = crate::paths::logs();
     std::fs::create_dir_all(&dir).ok()?;
     rotate(&dir);
     let path = dir.join(format!("backseat-{}.log", file_stamp()));
     // Appending: a crash record (`crash`) writes to the end through its own handle.
     let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok()?;
-    let (mut r, mut w) = (HANDLE::default(), HANDLE::default());
-    unsafe { CreatePipe(&mut r, &mut w, None, 64 * 1024) }.ok()?;
-    unsafe {
-        SetStdHandle(STD_ERROR_HANDLE, w).ok()?;
-        let _ = SetStdHandle(STD_OUTPUT_HANDLE, w);
-    }
-    let mut pipe = unsafe { std::fs::File::from_raw_handle(r.0) };
+    let mut pipe = process::output_to_pipe()?;
     let _ = writeln!(file, "Backseat {} log, times UTC, started {}", env!("CARGO_PKG_VERSION"), file_stamp());
     std::thread::Builder::new()
         .name("logfile".into())
@@ -236,18 +218,14 @@ pub fn take_output_breaks() -> Option<(u64, u64)> {
     HOOKED.load(Relaxed).then(|| (OUT_RESYNCS.swap(0, Relaxed), RESAMPLE_BREAKS.swap(0, Relaxed)))
 }
 
-/// At most 3 lines a minute of one warning (was 10: an AV1 stream's loss warnings were most of a log) (its category and first 40 characters with the
-/// numbers left out: a drift or skew value changes every time); the rest are counted and the
-/// count is told with the first line of the next minute. STREAMER_DEBUG_LIMIT_BY_TEXT: the
-/// whole text as it is, numbers too (the spoiled variant: nothing was limited).
+/// At most 3 lines a minute of one warning (was 10: an AV1 stream's loss warnings were most of a
+/// log) (its category and first 40 characters with the numbers left out: a drift or skew value
+/// changes every time); the rest are counted and the count is told with the first line of the next
+/// minute.
 fn limited(category: &str, text: &str) -> bool {
     use std::collections::HashMap;
     static SEEN: std::sync::Mutex<Option<HashMap<String, (std::time::Instant, u32, u64)>>> = std::sync::Mutex::new(None);
-    let words: String = if std::env::var_os("STREAMER_DEBUG_LIMIT_BY_TEXT").is_some() {
-        text.to_string()
-    } else {
-        text.chars().filter(|c| !c.is_ascii_digit() && !"+-:.".contains(*c)).take(40).collect()
-    };
+    let words: String = text.chars().filter(|c| !c.is_ascii_digit() && !"+-:.".contains(*c)).take(40).collect();
     let key = format!("{category} {words}");
     let mut g = SEEN.lock().unwrap();
     let map = g.get_or_insert_with(HashMap::new);
@@ -333,7 +311,7 @@ mod tests {
         }
         assert!(limited("testcat", "the same warning"));
         assert!(!limited("testcat", "another warning"));
-        // A changing number is the same warning. Spoiled: STREAMER_DEBUG_LIMIT_BY_TEXT.
+        // A changing number is the same warning.
         for i in 0..3 {
             assert!(!limited("skewcat", &format!("correct clock skew +0:00:00.0{i}0 > 0:00:00.020")));
         }

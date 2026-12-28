@@ -33,11 +33,11 @@ impl MicTest {
         crate::init();
         let pipeline = gst::Pipeline::new();
         let src = match tone {
-            Some(f) => gst::ElementFactory::make("audiotestsrc").property_from_str("wave", if std::env::var_os("STREAMER_DEBUG_TONE_SQUARE").is_some() { "square" } else { "sine" }).property("freq", f).property("volume", 0.3f64).property("is-live", true).build().map_err(|e| e.to_string())?,
+            Some(f) => gst::ElementFactory::make("audiotestsrc").property_from_str("wave", "sine").property("freq", f).property("volume", 0.3f64).property("is-live", true).build().map_err(|e| e.to_string())?,
             None => {
                 let s = make("wasapi2src")?;
                 if s.has_property("low-latency") {
-                    s.set_property("low-latency", crate::playback::capture_low_latency());
+                    s.set_property("low-latency", false);
                 }
                 if let (Some(d), true) = (&mic, s.has_property("device")) {
                     s.set_property("device", d);

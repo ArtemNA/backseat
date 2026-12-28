@@ -18,6 +18,19 @@ const FORMAT: &str = "backseat-profile";
 /// Biggest profile file read (a chat store can grow; this is far past any real one).
 const MAX_FILE: u64 = 2 << 30;
 
+// What the UI says in the person's language.
+pub const NOT_A_PROFILE: &str = "not a profile";
+pub const NEWER: &str = "a profile from a newer Backseat: update it first";
+pub const DAMAGED: &str = "the profile is damaged";
+pub const TOO_BIG: &str = "the chat history is too big for a profile";
+
+/// What every version of the file has, whatever else it holds.
+#[derive(Deserialize)]
+struct Head {
+    format: String,
+    version: u32,
+}
+
 #[derive(Serialize, Deserialize)]
 struct File {
     format: String,
@@ -33,6 +46,9 @@ struct File {
     /// one is made after the import; members who saw the old one then link without the layer).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pq: Option<String>,
+    /// The saved rooms, as the state file has them: for a phone (`add_phone`) only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rooms: Option<serde_json::Value>,
 }
 
 /// What an export or a check of a file found.
@@ -45,11 +61,24 @@ pub struct Info {
 }
 
 fn chat_dir() -> Result<PathBuf, String> {
-    crate::chats::dir().ok_or_else(|| "no folder for the chat".to_string())
+    crate::paths::chat().ok_or_else(|| "no folder for the chat".to_string())
 }
 
-/// Writes this install's profile to `to`: the key, and the chat history when `history`.
-pub fn export(to: &Path, history: bool) -> Result<Info, String> {
+/// This install's profile for a phone, with the saved rooms: what `export` writes, in memory.
+pub(crate) fn for_phone(history: bool) -> Result<Vec<u8>, String> {
+    let (mut f, _) = pack(history)?;
+    f.rooms = crate::state_load().remove("rooms");
+    // Each with its secret: the phone knows the others there by it, also with no history taken.
+    for r in f.rooms.iter_mut().filter_map(|r| r.as_array_mut()).flatten() {
+        if let Some(s) = r["room"].as_str().and_then(crate::chats::room_secret) {
+            r["secret"] = s.into();
+        }
+    }
+    serde_json::to_vec(&f).map_err(|e| e.to_string())
+}
+
+/// The key, and the chat history when `history`.
+fn pack(history: bool) -> Result<(File, Info), String> {
     let dir = chat_dir()?;
     let key = std::fs::read_to_string(dir.join("chat.key")).map_err(|e| format!("no chat key: {e}"))?;
     let id = chat::Identity::from_secret_hex(&key).ok_or("the chat key is damaged")?;
@@ -70,8 +99,22 @@ pub fn export(to: &Path, history: bool) -> Result<Info, String> {
     // Its post-quantum key with it (members pinned it: a new one would leave the layer off).
     // STREAMER_DEBUG_PROFILE_NO_PQ: left out (the spoiled variant, as a profile from before 0.5).
     let pq = std::fs::read_to_string(chat::model::pq_path(&dir.join("chat.key"))).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && std::env::var_os("STREAMER_DEBUG_PROFILE_NO_PQ").is_none());
-    let f = File { format: FORMAT.into(), version: 1, key: key.trim().to_string(), public: id.public(), db, pq };
+    let f = File { format: FORMAT.into(), version: 1, key: key.trim().to_string(), public: id.public(), db, pq, rooms: None };
+    Ok((f, Info { public: id.public(), db_bytes }))
+}
+
+/// Writes this install's profile to `to`.
+pub fn export(to: &Path, history: bool) -> Result<Info, String> {
+    export_up_to(to, history, MAX_FILE)
+}
+
+fn export_up_to(to: &Path, history: bool, max: u64) -> Result<Info, String> {
+    let (f, info) = pack(history)?;
     let text = serde_json::to_vec(&f).map_err(|e| e.to_string())?;
+    // `read` would refuse it: said now, not on the new PC.
+    if text.len() as u64 > max {
+        return Err(TOO_BIG.into());
+    }
     // Whole or nothing: a half-written profile is never left under the name asked for.
     // Next to it under its own name plus ".part" (not its extension swapped: "x.part" may be
     // someone's file).
@@ -86,29 +129,35 @@ pub fn export(to: &Path, history: bool) -> Result<Info, String> {
         let _ = std::fs::remove_file(&part);
         e.to_string()
     })?;
-    Ok(Info { public: id.public(), db_bytes })
+    // It goes to another device: ours look for each other from now on.
+    // (Not in a test: the state file is the real one there.)
+    #[cfg(not(test))]
+    crate::devices::mark();
+    Ok(info)
 }
 
 /// Reads and checks a profile file: its key, and its history whole.
 fn read(from: &Path) -> Result<(File, Option<Vec<u8>>), String> {
     let len = std::fs::metadata(from).map_err(|e| e.to_string())?.len();
     if len > MAX_FILE {
-        return Err("not a profile (too big)".into());
+        return Err(NOT_A_PROFILE.into());
     }
     let text = std::fs::read(from).map_err(|e| e.to_string())?;
-    let f: File = serde_json::from_slice(&text).map_err(|_| "not a profile".to_string())?;
-    if f.format != FORMAT {
-        return Err("not a profile".into());
+    // The version first: a newer file may be laid out another way.
+    let head: Head = serde_json::from_slice(&text).map_err(|_| NOT_A_PROFILE)?;
+    if head.format != FORMAT {
+        return Err(NOT_A_PROFILE.into());
     }
-    if f.version != 1 {
-        return Err("a profile from a newer Backseat: update it first".into());
+    if head.version != 1 {
+        return Err(NEWER.into());
     }
-    let id = chat::Identity::from_secret_hex(&f.key).ok_or("the key in the profile is damaged")?;
+    let f: File = serde_json::from_slice(&text).map_err(|_| DAMAGED)?;
+    let id = chat::Identity::from_secret_hex(&f.key).ok_or(DAMAGED)?;
     if id.public() != f.public {
-        return Err("the key in the profile is damaged".into());
+        return Err(DAMAGED.into());
     }
     let db = match &f.db {
-        Some(b) => Some(base64::engine::general_purpose::STANDARD.decode(b).map_err(|_| "the history in the profile is damaged".to_string())?),
+        Some(b) => Some(base64::engine::general_purpose::STANDARD.decode(b).map_err(|_| DAMAGED)?),
         None => None,
     };
     Ok((f, db))
@@ -144,7 +193,7 @@ fn stage(dir: &Path, f: File, db: Option<Vec<u8>>) -> Result<Info, String> {
     let _ = std::fs::remove_file(&pq_new);
     if let (Some(pq), Some(_)) = (&f.pq, &key) {
         if !chat::Identity::pq_key_ok(pq) {
-            return Err("the post-quantum key in the profile is damaged".into());
+            return Err(DAMAGED.into());
         }
         std::fs::write(&pq_new, pq).map_err(|e| e.to_string())?;
     }
@@ -155,7 +204,8 @@ fn stage(dir: &Path, f: File, db: Option<Vec<u8>>) -> Result<Info, String> {
             std::fs::write(&db_path, bytes).map_err(|e| e.to_string())?;
             if let Err(e) = chat::store::check_db(&db_path) {
                 let _ = std::fs::remove_file(&db_path);
-                return Err(format!("the history in the profile is damaged ({e})"));
+                eprintln!("profile: its history is damaged: {e}");
+                return Err(DAMAGED.into());
             }
             bytes.len() as u64
         }
@@ -173,9 +223,9 @@ fn stage(dir: &Path, f: File, db: Option<Vec<u8>>) -> Result<Info, String> {
 
 /// First thing at a start, before the chat key is read: an import waiting is put in place
 /// (the old key and store kept as "*.before-import"). Waits up to 10 s for the app before to
-/// let go of its store. Says what it did, if anything.
-pub fn apply_staged() -> Option<Result<(), String>> {
-    let dir = crate::chats::dir()?;
+/// let go of its store. Says what it did, if anything: true when it is another person's.
+pub fn apply_staged() -> Option<Result<bool, String>> {
+    let dir = crate::paths::chat()?;
     let key_new = dir.join("chat.key.import");
     if !key_new.exists() {
         return None;
@@ -183,9 +233,9 @@ pub fn apply_staged() -> Option<Result<(), String>> {
     Some(apply(&dir, &key_new))
 }
 
-fn apply(dir: &Path, key_new: &Path) -> Result<(), String> {
+fn apply(dir: &Path, key_new: &Path) -> Result<bool, String> {
     let key_text = std::fs::read_to_string(key_new).map_err(|e| e.to_string())?;
-    let Some(_) = chat::Identity::from_secret_hex(&key_text) else {
+    let Some(new) = chat::Identity::from_secret_hex(&key_text) else {
         let _ = std::fs::remove_file(key_new);
         return Err("the imported key is damaged".into());
     };
@@ -200,6 +250,7 @@ fn apply(dir: &Path, key_new: &Path) -> Result<(), String> {
     // changes (a full disk lost the old person for good, review round 6); the import waits for
     // the next start. Whole or nothing: a crash midway never leaves an empty key.
     let key = dir.join("chat.key");
+    let before = std::fs::read_to_string(&key).ok().and_then(|k| chat::Identity::from_secret_hex(&k));
     if key.exists() {
         std::fs::copy(&key, backup("chat.key")).map_err(|e| format!("the old key could not be kept: {e}"))?;
     }
@@ -252,7 +303,7 @@ fn apply(dir: &Path, key_new: &Path) -> Result<(), String> {
     let _ = std::fs::remove_file(dir.join("chat.db.import-none"));
     let _ = std::fs::remove_file(dir.join("chat.key.pq.import-none"));
     prune_backups(dir, KEEP_BACKUPS);
-    Ok(())
+    Ok(before.is_none_or(|b| b.public() != new.public()))
 }
 
 /// Backups kept of each kind (`*.before-import-<time>`): they hold old secret keys and whole
@@ -289,7 +340,7 @@ fn prune_backups(dir: &Path, keep: usize) {
 /// An import made ready but not taken (the restart failed): its files go, the current
 /// profile stays.
 pub fn unstage() {
-    let Some(dir) = crate::chats::dir() else { return };
+    let Some(dir) = crate::paths::chat() else { return };
     for x in ["chat.key.import", "chat.db.import", "chat.db.import-none", "chat.key.pq.import", "chat.key.pq.import-none"] {
         let _ = std::fs::remove_file(dir.join(x));
     }
@@ -311,8 +362,7 @@ mod tests {
 
     #[test]
     fn only_the_newest_backups_stay() {
-        let d = std::env::temp_dir().join(format!("backseat-prune-test-{}", chat::model::random_id()));
-        std::fs::create_dir_all(&d).unwrap();
+        let d = chat::test_folder::Folder::new("prune");
         for t in [5, 9, 7] {
             std::fs::write(d.join(format!("chat.key.before-import-{t}")), "k").unwrap();
             std::fs::write(d.join(format!("chat.db.before-import-{t}")), "d").unwrap();
@@ -323,12 +373,11 @@ mod tests {
         left.sort();
         // The oldest (5) and the newest (9) of each kind.
         assert_eq!(left, ["chat.db.before-import-5", "chat.db.before-import-9", "chat.key", "chat.key.before-import-5", "chat.key.before-import-9"]);
-        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
     fn export_then_import_moves_the_key_and_history() {
-        let base = std::env::temp_dir().join(format!("backseat-profile-test-{}", chat::model::random_id()));
+        let base = chat::test_folder::Folder::new("profile");
         let (a, b) = (base.join("a"), base.join("b"));
         std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir_all(&b).unwrap();
@@ -351,19 +400,26 @@ mod tests {
         import(&file).unwrap();
         // Not yet: the key of a running app stays.
         assert_eq!(chat::Identity::load_or_create(&b.join("chat.key")).unwrap().public(), other.public());
-        apply_staged().unwrap().unwrap();
+        assert!(apply_staged().unwrap().unwrap(), "another person");
         assert_eq!(chat::Identity::load_or_create(&b.join("chat.key")).unwrap().public(), id.public());
         chat::store::check_db(&b.join("chat.db")).unwrap();
         assert!(std::fs::read_dir(&b).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with("chat.key.before-import-")));
         assert!(apply_staged().is_none());
-        // Not a profile, and a damaged one, are refused.
+        import(&file).unwrap();
+        assert!(!apply_staged().unwrap().unwrap(), "the same one again");
+        // One that could not be taken back in is not written.
+        assert_eq!(export_up_to(&base.join("big"), true, 1000).unwrap_err(), TOO_BIG);
+        assert!(!base.join("big").exists());
+        // Not a profile, and a damaged one, are refused; a newer one says so, however it is
+        // laid out.
         std::fs::write(base.join("x"), b"{}").unwrap();
-        assert!(check(&base.join("x")).is_err());
+        assert_eq!(check(&base.join("x")).unwrap_err(), NOT_A_PROFILE);
+        std::fs::write(base.join("z"), br#"{"format":"backseat-profile","version":2,"keys":[]}"#).unwrap();
+        assert_eq!(check(&base.join("z")).unwrap_err(), NEWER);
         let mut f: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         f["public"] = serde_json::Value::String("00".repeat(32));
         std::fs::write(base.join("y"), f.to_string()).unwrap();
-        assert!(check(&base.join("y")).is_err());
+        assert_eq!(check(&base.join("y")).unwrap_err(), DAMAGED);
         std::env::remove_var("STREAMER_CHAT_DIR");
-        let _ = std::fs::remove_dir_all(base);
     }
 }

@@ -4,6 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod push;
+
 pub type PeerId = u64;
 
 /// Limits in characters (not bytes).
@@ -19,6 +21,30 @@ pub struct PeerInfo {
     pub id: PeerId,
     pub name: String,
     pub streaming: bool,
+    /// The member asked not to be shown (`ClientMsg::SetHidden`). Told only to apps that know of
+    /// this; to others such a member is not in the room at all.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
+    /// The member's app knows of hidden members (`Join::hidden` was there), so it and they can
+    /// reach each other.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub meets_hidden: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !b
+}
+
+impl PeerInfo {
+    /// Whether the server tells this member of `other`. A hidden one is told of everybody.
+    pub fn sees(&self, other: &PeerInfo) -> bool {
+        !other.hidden || self.meets_hidden
+    }
+
+    /// Whether the server passes on what the two send each other.
+    pub fn meets(&self, other: &PeerInfo) -> bool {
+        self.sees(other) && other.sees(self)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,12 +60,23 @@ pub enum ClientMsg {
         /// Takes back our place after the connection broke: same id, nobody else told.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume: Option<Resume>,
+        /// Into a room of `service` only: codes of rooms we are in on this server. One that
+        /// opens only its owner's rooms opens these for who has one of them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pass: Vec<String>,
+        /// Whether we come in hidden (`PeerInfo::hidden`), and that this app knows of hidden
+        /// members; None: an app from before them, which is told of none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hidden: Option<bool>,
     },
     /// Leaving on purpose: the server drops us at once instead of keeping our place for a
     /// reconnect.
     Leave,
     /// Announces whether this peer offers a stream others can watch.
     SetStreaming { streaming: bool },
+    /// Hides us in the room, or shows us again. Only to a server whose Welcome says
+    /// `can_hide`: an older one answers with an error.
+    SetHidden { hidden: bool },
     /// Asks a streamer to start sending to us, optionally at a lower quality ("720p30 2000"),
     /// so the stream starts there instead of at the host's own quality first.
     Subscribe {
@@ -54,6 +91,9 @@ pub enum ClientMsg {
     /// WebSocket pings itself and keeps a dead client's connection open, which left ghosts
     /// in rooms; a client that sends this is dropped when it stops.
     Alive,
+    /// Asks for a login to the server's relay (TURN), for a pair that found no direct path.
+    /// Only to a server whose Welcome names a relay: an older one answers with an error.
+    Relay,
 }
 
 /// What a client keeps from its Welcome to take its place back after a broken connection.
@@ -76,6 +116,13 @@ pub enum ServerMsg {
         /// Secret for `Join::resume`; servers before 0.1.6 send none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
+        /// The relay (TURN) this room may use and its rules; None: no relay (or a server
+        /// that knows of none).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay: Option<relay::Rules>,
+        /// The server takes `Join::hidden` and `SetHidden`. Without it everyone sees us.
+        #[serde(default, skip_serializing_if = "is_false")]
+        can_hide: bool,
     },
     PeerJoined { peer: PeerInfo },
     PeerUpdated { peer: PeerInfo },
@@ -89,6 +136,13 @@ pub enum ServerMsg {
     /// To a streamer: this viewer no longer wants the stream, or left.
     UnsubscribeRequest { viewer: PeerId },
     Signal { from: PeerId, kind: String, payload: String },
+    /// Answers `ClientMsg::Relay`, and comes again to everyone who asked when the rules
+    /// change (then without `login`: the one they have stays, unless the level is `Off`).
+    Relay {
+        rules: relay::Rules,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login: Option<relay::Login>,
+    },
     Error { message: String },
 }
 
@@ -104,12 +158,171 @@ impl ServerMsg {
     }
 }
 
+/// Error text for a message to a member who is not in the room (any more).
+pub fn no_peer(id: PeerId) -> String {
+    format!("{NO_PEER}{id}{IN_ROOM}")
+}
+
+/// Whom the error text `message` says is not in the room; None: it says something else.
+pub fn is_no_peer(message: &str) -> Option<PeerId> {
+    message.strip_prefix(NO_PEER)?.strip_suffix(IN_ROOM)?.parse().ok()
+}
+
+const NO_PEER: &str = "no peer ";
+const IN_ROOM: &str = " in this room";
+
 pub fn parse_client(s: &str) -> Result<ClientMsg, String> {
     serde_json::from_str(s).map_err(|e| e.to_string())
 }
 
 pub fn parse_server(s: &str) -> Result<ServerMsg, String> {
     serde_json::from_str(s).map_err(|e| e.to_string())
+}
+
+/// The relay (a TURN server) for pairs with no direct path. The signaling server says what may
+/// go through it; the apps keep to that, since a pair's text, voice and stream share one
+/// connection and the relay cannot tell them apart.
+pub mod relay {
+    use serde::{Deserialize, Serialize};
+
+    /// Which way a pair tries first.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Order {
+        /// The relay only after a direct connection and a punched hole both failed; from the
+        /// relay the pair looks for a direct way again (`Rules::retry_secs`).
+        #[default]
+        DirectFirst,
+        /// The relay at once, and it stays; a direct connection only when the relay fails.
+        TurnFirst,
+    }
+
+    /// `Rules::retry_secs` and `retry_max_secs` when a server says none.
+    pub const RETRY_SECS: u32 = 600;
+    pub const RETRY_MAX_SECS: u32 = 3600;
+
+    /// `Rules::phone_idle_secs` when a server says none.
+    pub const PHONE_IDLE_SECS: u32 = 3600;
+
+    /// `Rules::phone_hidden_secs` when a server says none.
+    pub const PHONE_HIDDEN_SECS: u32 = 60;
+
+    fn phone_idle_secs() -> u32 {
+        PHONE_IDLE_SECS
+    }
+
+    fn phone_hidden_secs() -> u32 {
+        PHONE_HIDDEN_SECS
+    }
+
+    /// The word after the version ("m/v") by which a phone says that it is one: "2 phone".
+    pub const PHONE: &str = "phone";
+
+    fn retry_secs() -> u32 {
+        RETRY_SECS
+    }
+
+    fn retry_max_secs() -> u32 {
+        RETRY_MAX_SECS
+    }
+
+    /// What may go through the relay. Direct connections are never limited by this.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Allow {
+        #[serde(default)]
+        pub chat: bool,
+        #[serde(default)]
+        pub voice: bool,
+        #[serde(default)]
+        pub stream: bool,
+        /// The largest file, in bytes; 0: no files.
+        #[serde(default)]
+        pub max_file: u64,
+        /// Streams to a phone, at most this many kbit/s; 0: only as `stream` says. A field of its
+        /// own: an app from before it keeps to `stream` and sends nobody a full stream.
+        #[serde(default)]
+        pub phone_kbit: u32,
+    }
+
+    impl Allow {
+        pub fn nothing(&self) -> bool {
+            !self.chat && !self.voice && !self.stream && self.max_file == 0 && self.phone_kbit == 0
+        }
+    }
+
+    /// How much of the month's traffic is gone.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Level {
+        #[default]
+        Normal,
+        /// Nearly used up: said to people, nothing changes yet.
+        Warn,
+        /// Less may go through (`Rules::allow` says what).
+        Limited,
+        /// Used up: no relay until the next period.
+        Off,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Rules {
+        #[serde(default)]
+        pub order: Order,
+        /// How long a pair stays on the relay before it tries a direct connection beside it.
+        #[serde(default = "retry_secs")]
+        pub retry_secs: u32,
+        /// Each direct connection found that way and lost again makes the next wait longer, up
+        /// to this.
+        #[serde(default = "retry_max_secs")]
+        pub retry_max_secs: u32,
+        /// What may go through now, at the current level.
+        #[serde(default)]
+        pub allow: Allow,
+        #[serde(default)]
+        pub level: Level,
+        /// Percent of the period's traffic used; None: no limit set, or not known yet.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub used_pct: Option<u32>,
+        /// When the period starts over (unix seconds), with a limit set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub resets: Option<u64>,
+        /// A phone that watches under `Allow::phone_kbit` and was not touched for this long asks whether
+        /// someone still watches; 0: never.
+        #[serde(default = "phone_idle_secs")]
+        pub phone_idle_secs: u32,
+        /// One with its screen locked, or the app in the background, for this long stops; 0: never.
+        #[serde(default = "phone_hidden_secs")]
+        pub phone_hidden_secs: u32,
+    }
+
+    impl Default for Rules {
+        fn default() -> Self {
+            Self { order: Order::default(), retry_secs: RETRY_SECS, retry_max_secs: RETRY_MAX_SECS, allow: Allow::default(), level: Level::default(), used_pct: None, resets: None, phone_idle_secs: PHONE_IDLE_SECS, phone_hidden_secs: PHONE_HIDDEN_SECS }
+        }
+    }
+
+    /// A login to the relay. Never logged: `Debug` leaves the secret out.
+    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Login {
+        /// `turn:host:port?transport=udp` and the like (RFC 7065).
+        pub urls: Vec<String>,
+        pub username: String,
+        pub credential: String,
+        /// Unix seconds; None: it does not end.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ends: Option<u64>,
+    }
+
+    impl std::fmt::Debug for Login {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Login").field("urls", &self.urls).field("ends", &self.ends).finish_non_exhaustive()
+        }
+    }
+
+    /// Error text for `ClientMsg::Relay` when no login could be had (the app tries later).
+    pub const UNAVAILABLE: &str = "no relay login now";
+    /// The room may not use the relay, or the server has none.
+    pub const NOT_HERE: &str = "no relay for this room";
 }
 
 /// Temporary rooms. Their code is a token that carries the room's end time and a signature
@@ -189,15 +402,78 @@ pub mod temp {
     }
 }
 
+/// Rooms the apps make for themselves, named by what they are for: no person sees them or is
+/// invited there. The server keeps them small, so that they are of no use as ordinary rooms.
+/// An older server takes them for ordinary ones.
+pub mod service {
+    use super::temp::ABC;
+
+    /// "Add a phone": the profile's way to another device (`chat::handover`).
+    pub const HANDOVER: &str = "handover-";
+    /// Where one person's devices meet (`chat::handover::devices_room`).
+    pub const DEVICES: &str = "devices-";
+    /// Symbols after the prefix.
+    const LEN: usize = 12;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Kind {
+        Handover,
+        Devices,
+    }
+
+    impl Kind {
+        /// Two in a handover, and one more: a second device that read the code is noticed, and
+        /// ends it.
+        pub fn max_members(self) -> usize {
+            match self {
+                Kind::Handover => 3,
+                Kind::Devices => 8,
+            }
+        }
+    }
+
+    /// Offers and answers of one connection.
+    pub const MAX_PAYLOAD_LEN: usize = 32 * 1024;
+    pub const MAX_MSGS_PER_SEC: u32 = 100;
+    /// Codes looked at in `Join::pass`.
+    pub const MAX_PASS: usize = 64;
+
+    /// What `room` is for; None: an ordinary room.
+    pub fn kind(room: &str) -> Option<Kind> {
+        let is = |prefix| room.strip_prefix(prefix).is_some_and(|c: &str| c.len() == LEN && c.bytes().all(|b| ABC.contains(&b)));
+        [(HANDOVER, Kind::Handover), (DEVICES, Kind::Devices)].into_iter().find(|(p, _)| is(*p)).map(|(_, k)| k)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn service_rooms_are_known_by_their_names() {
+        use service::{kind, Kind};
+        assert_eq!(kind("handover-GT7GSGEHZY96"), Some(Kind::Handover));
+        assert_eq!(kind("devices-GT7GSGEHZY96"), Some(Kind::Devices));
+        for other in ["GT7GSGEHZY96", "devices-", "devices-gt7gsgehzy96", "devices-GT7GSGEHZY9", "devices-GT7GSGEHZY966", "handover-devices-GT7G", "Devices-GT7GSGEHZY96"] {
+            assert_eq!(kind(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn who_is_not_in_the_room_is_read_from_the_error() {
+        // The text of the servers that run: it may not change.
+        assert_eq!(no_peer(42), "no peer 42 in this room");
+        assert_eq!(is_no_peer(&no_peer(42)), Some(42));
+        for other in ["no peer  in this room", "no peer x in this room", "no peer 42", "peer 42 is not streaming", relay::NOT_HERE, temp::ENDED, ""] {
+            assert_eq!(is_no_peer(other), None, "{other}");
+        }
+    }
+
+    #[test]
     fn round_trip() {
         let m = ClientMsg::Signal { to: 3, kind: "offer".into(), payload: "v=0\r\n".into() };
         assert_eq!(parse_client(&m.to_json()).unwrap(), m);
-        let s = ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: Some("Friends".into()), token: Some("t".into()) };
+        let s = ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: Some("Friends".into()), token: Some("t".into()), relay: None, can_hide: false };
         assert_eq!(parse_server(&s.to_json()).unwrap(), s);
     }
 
@@ -211,9 +487,43 @@ mod tests {
         assert_eq!(parse_client(r#"{"type":"subscribe","streamer":7}"#).unwrap(), m);
         assert_eq!(
             parse_client(r#"{"type":"join","room":"r","name":"n"}"#).unwrap(),
-            ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None }
+            ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None, pass: vec![], hidden: None }
         );
         assert!(matches!(parse_server(r#"{"type":"welcome","id":1,"room":"r","peers":[]}"#).unwrap(), ServerMsg::Welcome { title: None, .. }));
+    }
+
+    #[test]
+    fn who_does_not_hide_writes_what_older_ones_know() {
+        let p = |hidden, meets_hidden| PeerInfo { id: 1, name: "n".into(), streaming: false, hidden, meets_hidden };
+        assert_eq!(ServerMsg::PeerJoined { peer: p(false, false) }.to_json(), r#"{"type":"peer_joined","peer":{"id":1,"name":"n","streaming":false}}"#);
+        assert_eq!(serde_json::from_str::<PeerInfo>(r#"{"id":1,"name":"n","streaming":false}"#).unwrap(), p(false, false));
+        assert_eq!(serde_json::from_str::<PeerInfo>(&serde_json::to_string(&p(true, true)).unwrap()).unwrap(), p(true, true));
+        // Only a hidden one and an app that knows of none are kept apart.
+        for (a, b, meet) in [(p(false, false), p(false, false), true), (p(true, true), p(false, true), true), (p(true, true), p(true, true), true), (p(true, true), p(false, false), false)] {
+            assert_eq!((a.meets(&b), b.meets(&a)), (meet, meet), "{a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn relay_messages() {
+        assert_eq!(parse_client(r#"{"type":"relay"}"#).unwrap(), ClientMsg::Relay);
+        let login = relay::Login { urls: vec!["turn:t.example:3478?transport=udp".into()], username: "user-name".into(), credential: "s3cret".into(), ends: Some(5) };
+        let rules = relay::Rules { allow: relay::Allow { chat: true, voice: true, stream: false, max_file: 50_000_000, phone_kbit: 4000 }, level: relay::Level::Warn, used_pct: Some(81), ..Default::default() };
+        let m = ServerMsg::Relay { rules: rules.clone(), login: Some(login) };
+        assert_eq!(parse_server(&m.to_json()).unwrap(), m);
+        // A log line with the message never shows the login.
+        let shown = format!("{m:?}");
+        assert!(!shown.contains("s3cret") && !shown.contains("user-name"), "{shown}");
+        // A server without a relay writes the Welcome older clients know.
+        let w = |relay| ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: None, token: None, relay, can_hide: false };
+        assert_eq!(w(None).to_json(), r#"{"type":"welcome","id":1,"room":"r","peers":[]}"#);
+        assert_eq!(parse_server(&w(Some(rules.clone())).to_json()).unwrap(), w(Some(rules)));
+        // An app from before a new rule passes it over, and keeps to those it knows.
+        let r: relay::Rules = serde_json::from_str(r#"{"allow":{"chat":true,"phone_kbit":4000,"later":1},"later":{}}"#).unwrap();
+        assert_eq!((r.allow.chat, r.allow.stream, r.allow.phone_kbit, r.phone_idle_secs, r.phone_hidden_secs), (true, false, 4000, 3600, 60));
+        // Rules with parts missing allow nothing.
+        let r = serde_json::from_str::<relay::Rules>("{}").unwrap();
+        assert!(r.allow.nothing() && r == relay::Rules::default());
     }
 
     #[test]

@@ -25,7 +25,7 @@ pub fn off() -> bool {
     std::env::var_os("STREAMER_DEBUG_NO_RED").is_some()
 }
 
-/// Offers (or, answering, accepts) RED on a transceiver: before the offer or answer is made.
+/// Offers (or, answering, takes) RED on a transceiver: before the offer or answer is made.
 /// Only sound's transceivers: `copies` gives every RED encoder of a connection one copy.
 pub fn sound(t: &WebRTCRTPTransceiver) {
     if off() {
@@ -33,15 +33,6 @@ pub fn sound(t: &WebRTCRTPTransceiver) {
     }
     t.set_property("fec-type", WebRTCFECType::UlpRed);
     t.set_property("fec-percentage", 0u32);
-}
-
-/// Accepts what the other side offers on a transceiver it made from an offer (a viewer's): RED
-/// where offered, nothing more where not.
-pub fn accept(t: &WebRTCRTPTransceiver) {
-    if off() {
-        return;
-    }
-    t.set_property("fec-type", WebRTCFECType::UlpRed);
 }
 
 /// The share of video packets sent again as ULPFEC packets (`video`).
@@ -140,12 +131,7 @@ impl EvenTs {
 
 /// Makes a voice payloader's timestamps even (`EvenTs`), on its way out (its buffers' times
 /// stay the capture's: the delay measured from them is as before).
-/// STREAMER_DEBUG_VOICE_CAPTURE_TS: the capture's as before (the spoiled variant: RED rebuilds
-/// little).
 pub fn voice_timestamps(pay: &gst::Element) {
-    if std::env::var_os("STREAMER_DEBUG_VOICE_CAPTURE_TS").is_some() {
-        return;
-    }
     let Some(pad) = pay.static_pad("src") else { return };
     let even = std::sync::Mutex::new(EvenTs::default());
     let fix = move |b: &mut gst::BufferRef| {

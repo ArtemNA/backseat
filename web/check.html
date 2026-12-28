@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Backseat: перевірка телефона</title>
+  <meta name="robots" content="noindex">
+  <meta name="theme-color" content="#22232f">
+  <link rel="stylesheet" href="app.css">
+  <link rel="stylesheet" href="check.css">
+  <script type="module" src="src/check.js"></script>
+</head>
+<body>
+  <main id="page">
+    <h1>Перевірка телефона</h1>
+    <section>
+      <h2>1. Мікрофон і екран</h2>
+      <p>Натисни «Почати», говори й слухай тихий тон. За 10 секунд заблокуй екран, говори ще 20 секунд, розблокуй і натисни «Готово».</p>
+      <button id="lock" type="button">Почати</button>
+      <div id="heard" hidden>
+        <p>Чи було чути тон, поки екран був заблокований?</p>
+        <button id="heard-yes" type="button">Так</button>
+        <button id="heard-no" type="button">Ні</button>
+      </div>
+      <label><input id="awake" type="checkbox"> Не гасити екран</label>
+    </section>
+    <section>
+      <h2>2. Камера і QR</h2>
+      <p>Підійде будь-який QR: з пакування, з екрана ПК.</p>
+      <button id="qr" type="button">Прочитати QR</button>
+      <video id="camera" hidden></video>
+    </section>
+    <section>
+      <h2>3. Кімната</h2>
+      <p>Зайди в пробну кімнату в Backseat на ПК, у голос, і ввімкни стрім, якщо хочеш перевірити й його. Тут натисни одну кнопку: далі сторінка все зробить сама, це близько хвилини.</p>
+      <button id="join" type="button">Перевірити кімнату</button>
+      <p id="step" role="status"></p>
+      <video id="stream" playsinline muted hidden></video>
+      <details>
+        <summary>Інша кімната</summary>
+        <label>Сервер <input id="server" value="wss://streamer-signaling.onrender.com/ws" autocapitalize="off" autocomplete="off"></label>
+        <label>Код кімнати <input id="room" value="TWTGM4VCTHR7" autocapitalize="characters" autocomplete="off"></label>
+        <label>Ім’я <input id="name" value="phone" autocomplete="off"></label>
+      </details>
+    </section>
+    <section>
+      <h2>4. Сповіщення</h2>
+      <p>Натисни, дозволь сповіщення й одразу заблокуй екран: за 10 секунд має прийти пробне.</p>
+      <button id="notify" type="button">Сповіщення за 10 секунд</button>
+      <p>Справжнє сповіщення, коли застосунок закрито, надсилають ззовні. Для нього потрібна одноразова адреса цього телефона, вона з’явиться у звіті. Хто має звіт, той може надіслати сюди сповіщення, доки адресу не прибрано.</p>
+      <button id="address" type="button">Додати адресу у звіт</button>
+      <button id="forget" type="button">Прибрати адресу</button>
+    </section>
+    <section>
+      <h2>Підсумок</h2>
+      <ul id="results"></ul>
+      <button id="copy" type="button">Скопіювати звіт</button>
+      <button id="again" type="button">Почати звіт заново</button>
+      <details>
+        <summary>Подробиці</summary>
+        <pre id="report"></pre>
+      </details>
+    </section>
+  </main>
+</body>
+</html>

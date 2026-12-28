@@ -8,6 +8,7 @@
 //! frames and window commands over `crate::videolink`; the video process (`run_if_asked`, the
 //! same executable with `--video-process`) decodes, shows and reports back.
 
+use crate::platform::process;
 use crate::present::{AudioHandler, RenderStats, WindowState};
 use crate::videolink::{self, FromVideo, Msg, ToVideo, WindowStateMsg};
 use gst::prelude::*;
@@ -30,9 +31,12 @@ const AV1_GPU_WINDOW: Duration = Duration::from_secs(180);
 /// and its parent); a GPU stalled this long is reset by Windows anyway (TDR, 2 s). The window
 /// thread shows signs of life at least every 500 ms, also while its window is dragged.
 /// STREAMER_DEBUG_VP_HANG_SECS: another limit (the spoiled variant: 5, as before).
-fn hang_limit() -> Duration {
-    static D: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *D.get_or_init(|| Duration::from_secs_f64(std::env::var("STREAMER_DEBUG_VP_HANG_SECS").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(2.0)))
+/// `in_driver`: while it waits for the graphics driver (`present::in_driver`), 5 s: on a loaded
+/// machine that took up to 2.9 s and then went on, and a new process has to do it all again.
+fn hang_limit(in_driver: bool) -> Duration {
+    static D: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    let asked = *D.get_or_init(|| std::env::var("STREAMER_DEBUG_VP_HANG_SECS").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0).map(Duration::from_secs_f64));
+    asked.unwrap_or(Duration::from_secs(if in_driver { 5 } else { 2 }))
 }
 /// Frames waiting for the process; more and frames are dropped until the next keyframe.
 const QUEUE: usize = 120;
@@ -299,6 +303,11 @@ struct Health {
     /// The presentation loop's turns, and when they last moved.
     loops: u64,
     loops_moved: Instant,
+    /// It stands in a call that may take seconds (`hang_limit`).
+    in_driver: bool,
+    /// Reports since they last moved: none, and the whole process stands still (or gets no time
+    /// on an overloaded machine); some, and only its window's thread does.
+    reports: u32,
     /// Frames sent to it and decoded by it, last seen.
     sent: Option<Instant>,
     decoded: Instant,
@@ -310,7 +319,8 @@ struct Health {
     /// pictures (without one it rightly gives none).
     key_sent: Option<Instant>,
     /// Since when its still window has been excused by a busy app window (parent_busy); 6 s
-    /// of that plus the 2 s it stood still before and the watchdog's step keep it under 10 s.
+    /// of that plus the 2 s it stood still before and the watchdog's step keep it under 10 s
+    /// (in the driver 3 s and 5 s: `hang_limit`).
     /// It gave a picture at all: before the first, its decoder may still be in the making
     /// (a slow first build), and only START_GRACE applies (sixth review).
     pictured: bool,
@@ -328,7 +338,7 @@ struct Health {
 impl Health {
     fn new() -> Self {
         let now = Instant::now();
-        Health { started: now, reported: false, loops: 0, loops_moved: now, sent: None, decoded: now, key_asked: now, key_wait: None, key_sent: None, key_since_picture: None, streak: None, excused_since: None, pictured: false, pid: 0 }
+        Health { started: now, reported: false, loops: 0, loops_moved: now, in_driver: false, reports: 0, sent: None, decoded: now, key_asked: now, key_wait: None, key_sent: None, key_since_picture: None, streak: None, excused_since: None, pictured: false, pid: 0 }
     }
 }
 
@@ -560,7 +570,7 @@ impl Remote {
     /// foreground (it is not the active process, so Windows would refuse it otherwise).
     fn command_foreground(&self, m: ToVideo) {
         if let Some(pid) = self.child.lock().unwrap().as_ref().map(|c| c.proc.id()) {
-            allow_foreground(pid);
+            process::allow_foreground(pid);
         }
         self.command(m);
     }
@@ -616,12 +626,7 @@ impl Remote {
         let mut cmd = std::process::Command::new(exe);
         cmd.env("STREAMER_VIDEO_RUN", self.runs.fetch_add(1, Ordering::SeqCst).to_string());
         cmd.arg(SWITCH).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            // No console of its own.
-            cmd.creation_flags(0x0800_0000);
-        }
+        process::no_console(&mut cmd);
         let mut proc = match cmd.spawn() {
             Ok(p) => p,
             Err(e) => {
@@ -631,8 +636,11 @@ impl Remote {
                 return;
             }
         };
-        #[cfg(windows)]
-        end_with_app(&proc);
+        // If the app dies (or is ended) while its video process hangs, Windows ends that too
+        // (review 2026-11-22).
+        if let Err(e) = process::end_with_us(&proc) {
+            eprintln!("video process: not tied to the app's life: {e}");
+        }
         let (stdin, stdout) = (proc.stdin.take().unwrap(), proc.stdout.take().unwrap());
         let (tx, rx) = mpsc::channel::<Out>();
         let want_key = Arc::new(AtomicBool::new(true));
@@ -701,11 +709,11 @@ impl Remote {
         }
         first.push(ToVideo::Place { rect: d.place, under: d.place_under });
         if d.popped {
-            allow_foreground(pid);
+            process::allow_foreground(pid);
             first.push(ToVideo::Popped { on: true });
         }
         if d.fullscreen {
-            allow_foreground(pid);
+            process::allow_foreground(pid);
             first.push(ToVideo::Fullscreen { on: true });
         }
         // The stream last: building its decoder takes a while, and the window should be where
@@ -753,7 +761,7 @@ impl Remote {
 
     fn on_message(&self, m: FromVideo) {
         match m {
-            FromVideo::Report { state, closed, frames, intervals, latencies, presented, skipped, still_drawing, pulled, max_present_us, max_lock_us, size, loops, clicks, moves, theater_keys, offer_keys } => {
+            FromVideo::Report { state, closed, frames, intervals, latencies, presented, skipped, still_drawing, pulled, max_present_us, max_lock_us, size, loops, in_driver, clicks, moves, theater_keys, offer_keys } => {
                 self.render.clicks.fetch_add(clicks, Ordering::Relaxed);
                 self.render.moves.fetch_add(moves, Ordering::Relaxed);
                 self.render.theater_keys.fetch_add(theater_keys, Ordering::Relaxed);
@@ -767,13 +775,15 @@ impl Remote {
                         // Frames that already flow count from here, not from never: cleared, the
                         // mark came back only after a gap of 1 s, and a steady stream has none,
                         // so a stuck decoder went unnoticed (fifth review).
-                        // STREAMER_DEBUG_VP_STREAK_CLEARED: cleared (the spoiled variant).
-                        let flowing = h.sent.is_some_and(|s| s.elapsed() < Duration::from_secs(1)) && std::env::var_os("STREAMER_DEBUG_VP_STREAK_CLEARED").is_none();
+                        let flowing = h.sent.is_some_and(|s| s.elapsed() < Duration::from_secs(1));
                         h.streak = flowing.then(Instant::now);
                     }
                     h.reported = true;
                     // The loop counter stands still: the presentation thread hangs.
+                    h.reports += 1;
+                    h.in_driver = in_driver;
                     if loops != h.loops {
+                        h.reports = 0;
                         h.loops = loops;
                         h.loops_moved = Instant::now();
                         h.excused_since = None;
@@ -1007,11 +1017,11 @@ impl Remote {
                     let decode_watch = std::env::var_os("STREAMER_DEBUG_NO_DECODE_WATCH").is_none();
                     let (why, stood_still, ask, pid) = {
                         let mut h = me.health.lock().unwrap();
-                        let stood_still = h.reported && h.loops_moved.elapsed() > hang_limit();
+                        let stood_still = h.reported && h.loops_moved.elapsed() > hang_limit(h.in_driver && h.excused_since.is_none());
                         let why = if !h.reported {
                             (h.started.elapsed() > START_GRACE).then(|| format!("no report {:.1} s after the start", h.started.elapsed().as_secs_f64()))
                         } else if stood_still {
-                            Some(format!("its window stood still for {:.1} s", h.loops_moved.elapsed().as_secs_f64()))
+                            Some(format!("its window stood still for {:.1} s ({} reports meanwhile)", h.loops_moved.elapsed().as_secs_f64(), h.reports))
                         } else if decode_watch && (h.pictured || h.started.elapsed() > START_GRACE || std::env::var_os("STREAMER_DEBUG_VP_WATCH_BEFORE_PICTURE").is_some()) && h.sent.is_some_and(|s| s.elapsed() < Duration::from_secs(1)) && h.decoded.elapsed() > DECODE_HANG && (h.streak.is_some_and(|s| s.elapsed() > DECODE_HANG) || std::env::var_os("STREAMER_DEBUG_VP_NO_STREAK").is_some()) && (h.key_since_picture.is_some_and(|k| k.elapsed() > Duration::from_secs(3)) || (std::env::var_os("STREAMER_DEBUG_VP_WATCH_WITHOUT_KEY").is_some() && h.started.elapsed() > DECODE_HANG)) {
                             Some(format!("frames went in, none decoded for {:.1} s", h.decoded.elapsed().as_secs_f64()))
                         } else {
@@ -1038,14 +1048,29 @@ impl Remote {
                     // Fullscreen from inside the app is a window of its own too (sixth review).
                     let embedded = { let st = me.state.lock().unwrap(); st.embedded && !st.fullscreen };
                     // Counted apart from loops_moved, which the excuse itself sets anew (fifth review).
-                    let long = me.health.lock().unwrap().excused_since.is_some_and(|t| t.elapsed() > Duration::from_secs(6));
-                    if why.is_some() && stood_still && embedded && !long && parent_busy(me.parent) {
+                    let long = {
+                        let h = me.health.lock().unwrap();
+                        h.excused_since.is_some_and(|t| t.elapsed() > Duration::from_secs(if h.in_driver { 3 } else { 6 }))
+                    };
+                    if why.is_some() && stood_still && embedded && !long && process::window_busy(me.parent) {
                         let mut h = me.health.lock().unwrap();
                         h.loops_moved = Instant::now();
                         h.excused_since.get_or_insert_with(Instant::now);
                         why = None;
                     }
                     if let Some(why) = why {
+                        // Tests only: STREAMER_DEBUG_VP_HANG_DUMP=DIR: what it and the app were
+                        // doing, in a dump of each, before it is ended. The app stands still for
+                        // its own (7 s on a loaded machine): STREAMER_DEBUG_VP_HANG_DUMP_VIDEO_ONLY.
+                        #[cfg(windows)]
+                        if let Some(dir) = std::env::var_os("STREAMER_DEBUG_VP_HANG_DUMP") {
+                            let app = std::process::id();
+                            let both = std::env::var_os("STREAMER_DEBUG_VP_HANG_DUMP_VIDEO_ONLY").is_none();
+                            for (who, of) in [("video", pid), ("app", app)].into_iter().filter(|(who, _)| both || *who == "video") {
+                                let r = crate::crash::dump_running(of, &std::path::Path::new(&dir).join(format!("hang-{pid}-{who}.dmp")));
+                                eprintln!("video process: {why}; dump of the {who}: {r:?}");
+                            }
+                        }
                         // Only if it is still about that process (a new one may have its own by now).
                         {
                             let mut h = me.health.lock().unwrap();
@@ -1073,59 +1098,6 @@ impl Drop for Remote {
     }
 }
 
-/// The app's own window (`hwnd`) does not answer within 300 ms: its thread is busy, and a
-/// video window inside it may wait for it. 0 (no parent): never.
-#[cfg(windows)]
-fn parent_busy(hwnd: isize) -> bool {
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, SMTO_ABORTIFHUNG};
-    if hwnd == 0 || !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(HWND(hwnd as *mut std::ffi::c_void))) }.as_bool() {
-        return false;
-    }
-    let mut r = 0usize;
-    let ok = unsafe { SendMessageTimeoutW(HWND(hwnd as *mut std::ffi::c_void), 0, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 300, Some(&mut r)) };
-    ok.0 == 0
-}
-
-#[cfg(not(windows))]
-fn parent_busy(_hwnd: isize) -> bool {
-    false
-}
-
-/// Puts a video process in a job that ends with the app: if the app dies (or is ended) while
-/// its video process hangs, Windows ends that too (review 2026-11-22). The job's handle is
-/// never closed by us; the app's end closes it.
-#[cfg(windows)]
-fn end_with_app(proc: &std::process::Child) {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::JobObjects::*;
-    static JOB: std::sync::OnceLock<Option<isize>> = std::sync::OnceLock::new();
-    let job = *JOB.get_or_init(|| unsafe {
-        let j = CreateJobObjectW(None, None).ok()?;
-        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(j, JobObjectExtendedLimitInformation, &info as *const _ as *const std::ffi::c_void, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32).ok()?;
-        Some(j.0 as isize)
-    });
-    match job {
-        Some(j) => {
-            if let Err(e) = unsafe { AssignProcessToJobObject(HANDLE(j as *mut std::ffi::c_void), HANDLE(proc.as_raw_handle())) } {
-                eprintln!("video process: not tied to the app's life: {e}");
-            }
-        }
-        None => eprintln!("video process: no job to tie it to the app's life"),
-    }
-}
-
-#[cfg(windows)]
-fn allow_foreground(pid: u32) {
-    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid) };
-}
-
-#[cfg(not(windows))]
-fn allow_foreground(_pid: u32) {}
-
 // ---------------------------------------------------------------------------------------
 // The video process.
 
@@ -1152,10 +1124,8 @@ pub fn run_if_asked() {
 /// STREAMER_DEBUG_VIDEO_NORMAL_PRIORITY: always normal (the comparison).
 #[cfg(windows)]
 fn set_priority(cpu_decode: bool) {
-    use windows::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS};
     let above = !cpu_decode && std::env::var_os("STREAMER_DEBUG_VIDEO_NORMAL_PRIORITY").is_none();
-    let class = if above { ABOVE_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS };
-    match unsafe { SetPriorityClass(GetCurrentProcess(), class) } {
+    match process::above_normal(above) {
         Ok(()) if cpu_decode => eprintln!("video process: decoding on the CPU; normal priority"),
         Ok(()) => {}
         Err(e) => eprintln!("video process: priority not set: {e}"),
@@ -1168,34 +1138,11 @@ fn set_priority(_cpu_decode: bool) {}
 
 #[cfg(windows)]
 fn child_main() -> i32 {
-    use std::os::windows::io::FromRawHandle;
-    use windows::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn SetErrorMode(mode: u32) -> u32;
-    }
     // A fault here ends this process quietly: no "stopped working" box (the app restarts it).
-    unsafe { SetErrorMode(0x0001 | 0x0002) };
+    process::no_fault_box();
     set_priority(false);
     // The link to the app is our stdout; anything else printed goes to stderr (the log).
-    // C code (GStreamer, plugins, drivers) prints through the C runtime's descriptor 1, which
-    // still is the pipe: the link takes a copy of it, and descriptor 1 becomes stderr
-    // (review 2026-11-22: a stray printf would have broken the link).
-    extern "C" {
-        fn _dup(fd: i32) -> i32;
-        fn _dup2(from: i32, to: i32) -> i32;
-        fn _get_osfhandle(fd: i32) -> isize;
-    }
-    let link_out = unsafe {
-        let own = _dup(1);
-        let h = if own >= 0 { _get_osfhandle(own) } else { -1 };
-        let h = if h != -1 && h != -2 { windows::Win32::Foundation::HANDLE(h as *mut std::ffi::c_void) } else { GetStdHandle(STD_OUTPUT_HANDLE).expect("stdout") };
-        let _ = _dup2(2, 1);
-        if let Ok(e) = GetStdHandle(STD_ERROR_HANDLE) {
-            let _ = SetStdHandle(STD_OUTPUT_HANDLE, e);
-        }
-        std::fs::File::from_raw_handle(h.0)
-    };
+    let link_out = process::take_stdout();
     crate::init();
     crate::logfile::gst_warnings();
     // Its stderr is the app's log, which outlives this process.
@@ -1255,6 +1202,8 @@ struct ChildVideo {
     renderer: crate::present::Renderer,
     src: Option<gst_app::AppSrc>,
     stream: Option<(String, String)>,
+    /// Decoders built so far, for the reporter's `WarmUp`.
+    built: Arc<AtomicU64>,
     out: Arc<Mutex<std::io::BufWriter<std::fs::File>>>,
     /// Frame pts -> host capture time; the newest host-minus-counter offset.
     sent: Arc<Mutex<VecDeque<(u64, u64)>>>,
@@ -1349,6 +1298,30 @@ fn file_do(file: &Arc<Mutex<Option<FilePlay>>>, audio: &Arc<Mutex<(bool, f32)>>,
         _ => {}
     }
 }
+/// The first 3 s of every decoder's picture, left out of the measured delay: a stream that
+/// changed its codec or format mid-way starts anew, as the first one did.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct WarmUp {
+    /// The decoder it counts for (`ChildVideo::built`), and when its first frame was shown.
+    built: u64,
+    first_shown: Option<Instant>,
+}
+
+#[cfg(any(windows, test))]
+impl WarmUp {
+    /// Whether it is over at `now`, with `built` decoders so far and frames `shown` just now.
+    fn over(&mut self, built: u64, shown: bool, now: Instant) -> bool {
+        if built != self.built {
+            *self = Self { built, first_shown: None };
+        }
+        if shown {
+            self.first_shown.get_or_insert(now);
+        }
+        self.first_shown.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(3))
+    }
+}
+
 #[cfg(windows)]
 #[derive(Default)]
 struct Acc {
@@ -1407,6 +1380,7 @@ impl ChildVideo {
             renderer,
             src: None,
             stream: None,
+            built: Arc::default(),
             out,
             sent: Arc::default(),
             offset: Arc::default(),
@@ -1594,9 +1568,6 @@ impl ChildVideo {
         let refs: Vec<&gst::Element> = chain.iter().collect();
         self.pipeline.add_many(&refs).map_err(|e| e.to_string())?;
         gst::Element::link_many(&refs).map_err(|e| e.to_string())?;
-        if std::env::var_os("STREAMER_DEBUG_VP_TIMING").is_some() {
-            debug_timing(&src, &parse, &dec);
-        }
         // The decoder asks for a keyframe (it lost its reference): the app asks the streamer.
         let o = self.out.clone();
         src.static_pad("src").unwrap().add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
@@ -1632,7 +1603,7 @@ impl ChildVideo {
                 }
             }
             if let (true, Some(pts)) = (warm, b.pts().map(|p| p.nseconds())) {
-                let host = videolink::qpc_ns() as i64 + offset.load(Ordering::Relaxed);
+                let host = crate::platform::qpc_ns() as i64 + offset.load(Ordering::Relaxed);
                 // The frame it was, by its time: the same, or within 2 ms (frames are 16 ms
                 // apart at most 60 fps): over the one connection a frame's time is when its
                 // first packet came, and the decoder gave it back 0.1-0.3 ms later (why is not
@@ -1649,6 +1620,7 @@ impl ChildVideo {
         self.pipeline.set_state(gst::State::Playing).map_err(|e| e.to_string())?;
         self.src = Some(src);
         self.stream = Some((caps.into(), decoder.into()));
+        self.built.fetch_add(1, Ordering::SeqCst);
         // A new decoder starts at a keyframe (the stream may change between keyframes).
         self.wait_key = true;
         self.wait_since = None;
@@ -1774,41 +1746,39 @@ impl ChildVideo {
     /// Every 100 ms: what happened, for the app.
     fn reporter(&self) {
         let (out, acc, stats, closed, window, stop) = (self.out.clone(), self.acc.clone(), self.renderer.stats.clone(), self.renderer.closed.clone(), self.renderer.window, self.stop.clone());
-        let (sent, offset) = (self.sent.clone(), self.offset.clone());
+        let (sent, offset, built) = (self.sent.clone(), self.offset.clone(), self.built.clone());
         let (file, file_error) = (self.file.clone(), self.file_error.clone());
         let mut tick = 0u64;
-        // STREAMER_DEBUG_LATENCY_AT_DECODER: the delay up to the decoder, as before (shown frames
-        // added the time to the screen: the badge's "latency" is from the streamer's capture to
-        // this screen, 2026-12-05).
-        let at_decoder = std::env::var_os("STREAMER_DEBUG_LATENCY_AT_DECODER").is_some();
         std::thread::Builder::new()
             .name("video-report".into())
             .spawn(move || {
                 let mut last = (0u64, 0u64, 0u64, 0u64);
-                let mut first_shown: Option<Instant> = None;
+                let mut warm_up = WarmUp::default();
+                let mut standing = crate::present::Standing::new(Instant::now());
                 while !stop.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(100));
                     let mut a = std::mem::take(&mut *acc.lock().unwrap());
                     let shown = std::mem::take(&mut *stats.shown.lock().unwrap());
                     // Only frames shown, never mixed with the decoder's (a report with none shown has
-                    // none), and not in the first 3 s after the first one (as the decoder's were not).
-                    if !at_decoder {
-                        if first_shown.is_none() && !shown.is_empty() {
-                            first_shown = Some(Instant::now());
-                        }
-                        let warm = first_shown.is_some_and(|t| t.elapsed() >= Duration::from_secs(3));
-                        let o = offset.load(Ordering::Relaxed);
-                        let s = sent.lock().unwrap();
-                        a.latencies = shown
-                            .iter()
-                            .filter(|_| warm)
-                            .filter_map(|&(pts, qpc)| {
-                                let host = qpc as i64 + o;
-                                // The newest on a tie (a stream begun anew may reuse a time).
-                                let c = s.iter().rev().filter(|(p, _)| p.abs_diff(pts) <= 2_000_000).min_by_key(|(p, _)| p.abs_diff(pts)).map(|(_, c)| *c)?;
-                                (c != 0 && host > c as i64).then(|| host as u64 - c)
-                            })
-                            .collect();
+                    // none), and not in the first 3 s after a decoder's first one (as the decoder's were not).
+                    let warm = warm_up.over(built.load(Ordering::SeqCst), !shown.is_empty(), Instant::now());
+                    let o = offset.load(Ordering::Relaxed);
+                    let s = sent.lock().unwrap();
+                    a.latencies = shown
+                        .iter()
+                        .filter(|_| warm)
+                        .filter_map(|&(pts, qpc)| {
+                            let host = qpc as i64 + o;
+                            // The newest on a tie (a stream begun anew may reuse a time).
+                            let c = s.iter().rev().filter(|(p, _)| p.abs_diff(pts) <= 2_000_000).min_by_key(|(p, _)| p.abs_diff(pts)).map(|(_, c)| *c)?;
+                            (c != 0 && host > c as i64).then(|| host as u64 - c)
+                        })
+                        .collect();
+                    // Before the signs of life: out of the driver, its own one is among them.
+                    let in_driver = crate::present::in_driver();
+                    let loops = stats.loops.load(Ordering::Relaxed) + crate::present::ticks();
+                    if let Some(line) = standing.check(loops, crate::present::step, Instant::now()) {
+                        eprintln!("{line}");
                     }
                     let st = window.state();
                     let (p, s, d, u) = (stats.presented.load(Ordering::Relaxed), stats.skipped.load(Ordering::Relaxed), stats.still_drawing.load(Ordering::Relaxed), stats.pulled.load(Ordering::Relaxed));
@@ -1825,7 +1795,8 @@ impl ChildVideo {
                         max_present_us: stats.max_present_us.swap(0, Ordering::Relaxed),
                         max_lock_us: stats.max_lock_us.swap(0, Ordering::Relaxed),
                         size: a.size,
-                        loops: stats.loops.load(Ordering::Relaxed) + crate::present::ticks(),
+                        loops,
+                        in_driver,
                         clicks: stats.clicks.swap(0, Ordering::Relaxed),
                         moves: stats.moves.swap(0, Ordering::Relaxed),
                         theater_keys: stats.theater_keys.swap(0, Ordering::Relaxed),
@@ -1861,40 +1832,22 @@ impl ChildVideo {
     }
 }
 
-/// Tests only (STREAMER_DEBUG_VP_TIMING): every 2 s, the median time from a frame's arrival
-/// in the video process to the parser's output and to the decoder's output.
-#[cfg(windows)]
-fn debug_timing(src: &gst_app::AppSrc, parse: &gst::Element, dec: &gst::Element) {
-    let arrived: Arc<Mutex<VecDeque<(u64, Instant)>>> = Arc::default();
-    let a = arrived.clone();
-    src.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-        if let Some(p) = info.buffer().and_then(|b| b.pts()) {
-            let mut q = a.lock().unwrap();
-            q.push_back((p.nseconds(), Instant::now()));
-            if q.len() > 300 {
-                q.pop_front();
-            }
-        }
-        gst::PadProbeReturn::Ok
-    });
-    let probe = |e: &gst::Element, label: &'static str| {
-        let a = arrived.clone();
-        let samples = Mutex::new((Vec::<f64>::new(), Instant::now()));
-        e.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-            let Some(p) = info.buffer().and_then(|b| b.pts()) else { return gst::PadProbeReturn::Ok };
-            let at = a.lock().unwrap().iter().rev().find(|(k, _)| *k == p.nseconds()).map(|(_, t)| *t);
-            let mut s = samples.lock().unwrap();
-            if let Some(at) = at {
-                s.0.push(at.elapsed().as_secs_f64() * 1000.0);
-            }
-            if s.1.elapsed() > Duration::from_secs(2) && !s.0.is_empty() {
-                s.0.sort_by(|x, y| x.partial_cmp(y).unwrap());
-                eprintln!("video timing: arrival to {label} median {:.2} ms over {}", s.0[s.0.len() / 2], s.0.len());
-                *s = (Vec::new(), Instant::now());
-            }
-            gst::PadProbeReturn::Ok
-        });
-    };
-    probe(parse, "parser out");
-    probe(dec, "decoder out");
+#[cfg(test)]
+mod warm_up_tests {
+    use super::*;
+
+    #[test]
+    fn every_decoder_warms_up_on_its_own() {
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let mut w = WarmUp::default();
+        assert!(!w.over(1, false, at(0)), "nothing shown yet");
+        assert!(!w.over(1, true, at(10)), "the first frame");
+        assert!(!w.over(1, true, at(12)));
+        assert!(w.over(1, true, at(13)));
+        assert!(w.over(1, false, at(14)), "no frame just now: still over");
+        assert!(!w.over(2, true, at(20)), "a new decoder: its first frame");
+        assert!(!w.over(2, true, at(22)));
+        assert!(w.over(2, true, at(23)));
+    }
 }

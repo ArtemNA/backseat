@@ -1,24 +1,38 @@
-//! Backseat with a native UI: GPUI and gpui-component instead of the webview. Everything
+//! Backseat's window: GPUI and gpui-component. Everything
 //! apart from the window is `backseat-core`. Stage 1: the window, rooms in the rail (from
 //! the state file), people in the open room, a 1 s refresh, the tray.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod chat_ui;
+mod folded;
+mod seek;
 mod seltext;
 mod dialogs;
 mod theme;
+mod thumbs;
+mod attach;
+mod background;
+mod disk;
+mod unsent;
+mod drafts;
 mod layout;
+mod rows;
 mod search_ui;
 mod api_chat;
-mod picker;
+mod phone_ui;
 mod i18n;
 mod join;
 mod room;
 mod testing;
 mod voice_ui;
+mod heard;
 mod mylink;
 mod theater;
+mod tip;
+mod ui;
+mod watch_ui;
+mod notice;
 mod dialog_window;
 mod game_ui;
 mod direct_ui;
@@ -26,21 +40,23 @@ mod delay_ui;
 mod player_ui;
 mod tray;
 mod autostart;
+mod place;
+mod system;
 mod api;
 
+use crate::ui::Keyed as _;
 use backseat_core::{self as core, App as Core, Snapshot};
 use gpui_kit::component::{Sizable as _, Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 actions!(backseat, [VideoBadge, VideoStats, VideoFullscreen, VideoWindowed]);
-use i18n::{t, tf};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use i18n::{t, tf, tu};
+use system::window;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::Duration;
-
-/// The main window's HWND, for showing and hiding it from the tray and other threads.
-static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// The current theme's colours (`theme`), read at each draw.
 pub(crate) mod color {
@@ -50,7 +66,7 @@ pub(crate) mod color {
     c!(rail, side, main, bar, hover, soft, select, line, strong, input, code, popup, text, muted, quiet, bright, accent, accent_hover, on_accent, link, live, green, punching);
 }
 
-/// A saved room, as the Tauri UI keeps it in the state file.
+/// A saved room, as the state file keeps it.
 #[derive(Clone, Debug, PartialEq)]
 struct Room {
     server: String,
@@ -77,7 +93,7 @@ impl Room {
     fn label(&self) -> String {
         self.title.clone().unwrap_or_else(|| self.room.clone())
     }
-    /// Two letters for the rail, like the webview UI: first letters of two words, else the
+    /// Two letters for the rail: first letters of two words, else the
     /// first two characters.
     fn initials(&self) -> String {
         initials(&self.label())
@@ -134,6 +150,8 @@ struct Shell {
     current: Option<Room>,
     /// A join running in the background.
     joining: bool,
+    /// The room asked for during it: opened once it ends.
+    asked: Option<Room>,
     error: Option<String>,
     /// The last line written for tests, so only changes are written.
     reported: String,
@@ -145,6 +163,12 @@ struct Shell {
     room: room::Room,
     /// When the message in `error` came, so a notice in a room goes away after a while.
     error_since: Option<std::time::Instant>,
+    /// What its button does again (`notice`).
+    error_again: Option<notice::Again>,
+    /// The room that could not be opened, with none open behind it (`notice`).
+    failed: Option<notice::Failed>,
+    /// The room whose invite was copied last, and when: its button says so for a moment.
+    copied: Option<(String, std::time::Instant)>,
     dialogs: dialogs::Dialogs,
     subs: Vec<Subscription>,
     /// Refreshes so far, for things done every other second.
@@ -153,6 +177,8 @@ struct Shell {
     room_menu: Option<(Room, Point<Pixels>)>,
     /// A voice member's volume (right click on them).
     voice_menu: Option<voice_ui::VoiceMenu>,
+    /// A watched stream's quality or "…", open from its bar.
+    watch_menu: Option<watch_ui::WatchMenu>,
     /// The menu of where the game we play is shown, at this point (`game_ui`).
     game_menu: Option<Point<Pixels>>,
     /// "My connection" opened from the line under our name, at this point (mylink); what
@@ -165,20 +191,17 @@ struct Shell {
     pub(crate) main_win: Option<AnyWindowHandle>,
     link_at: Option<std::time::Instant>,
     my_link: core::MyLink,
-    /// The tip of a voice member's connection icon under the pointer: its text and where the
-    /// pointer is (drawn to the pointer's left, inside the side panel: a tooltip's usual place,
-    /// to the right, is under the video window there).
-    link_tip: Option<(u64, &'static str, Point<Pixels>)>,
-    /// The voice members the saved volumes were last given to.
-    volumes_for: Vec<u64>,
+    link_steady: core::steady::Steady,
     /// A newer release found by the update check.
     update: Option<core::update::Release>,
     /// The version being downloaded and installed now (the bar at the top says so).
     pub(crate) installing: Option<String>,
     /// The "version X is available" bar was closed (this run).
     update_hidden: bool,
+    /// Members whose "runs an old version" bar was closed.
+    pub(crate) old_hidden: std::collections::HashSet<u64>,
     /// The bar offering the longer delay for this session is up (`delay_ui`).
-    pub(crate) delay_offer: bool,
+    pub(crate) delay_offer: delay_ui::Offer,
     /// Temporary rooms that ended while this app ran: never put back on the rail.
     ended: Vec<String>,
     /// The chat (the middle of the window, or Home's).
@@ -192,6 +215,12 @@ struct Shell {
     over_seen: std::collections::HashMap<String, std::time::Instant>,
     /// Search over the messages (`search_ui`).
     search: search_ui::SearchPanel,
+    /// The bar of the open player.
+    player_seek: Option<seek::Seek>,
+    /// Who had the keyboard when it opened.
+    player_from: Option<FocusHandle>,
+    /// The player's own: while it is open, Tab stays within it.
+    player_focus: FocusHandle,
 }
 
 /// One value of the state file.
@@ -208,12 +237,29 @@ pub(crate) fn settings() -> serde_json::Map<String, serde_json::Value> {
 }
 
 pub(crate) fn set_setting(key: &str, value: serde_json::Value) {
-    let mut state = core::state_load();
-    let mut s = settings();
-    s.insert(key.into(), value);
-    state.insert("settings".into(), serde_json::Value::Object(s));
-    if let Err(e) = core::state_save(&serde_json::Value::Object(state).to_string()) {
-        eprintln!("state: {e}");
+    core::state_update(|state| {
+        let mut s = match state.remove("settings") {
+            Some(serde_json::Value::Object(m)) => m,
+            _ => Default::default(),
+        };
+        s.insert(key.into(), value);
+        state.insert("settings".into(), serde_json::Value::Object(s));
+    });
+}
+
+/// The setting: whether others see a picture of our stream before they watch it.
+pub(crate) const STILL: &str = "stream_still";
+
+/// Unless turned off.
+pub(crate) fn still_shared(settings: &serde_json::Map<String, serde_json::Value>) -> bool {
+    settings.get(STILL).and_then(|v| v.as_bool()) != Some(false)
+}
+
+/// What to say of a state file that gave nothing.
+fn state_lost_text(lost: &core::StateLost) -> SharedString {
+    match lost {
+        core::StateLost::Aside(name) => tf("notice.state_damaged", &[("file", name)]),
+        core::StateLost::NotSaved => t("notice.state_not_read"),
     }
 }
 
@@ -228,6 +274,15 @@ pub(crate) fn set_game_shared(room: &str, on: bool) {
 }
 
 impl Shell {
+    /// The rooms and settings of before are not here: said over the room an invite link opens, and
+    /// with no room, where the join form covers the window, on its first page.
+    fn say_state_lost(&mut self) {
+        let Some(lost) = core::state_lost() else { return };
+        let text = state_lost_text(&lost);
+        self.join.note = Some(text.clone());
+        self.problem(text, None);
+    }
+
     fn new(core: Arc<Core>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = core::state_load();
         let mut rooms: Vec<Room> = state.get("rooms").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(Room::from_json).collect()).unwrap_or_default();
@@ -240,16 +295,16 @@ impl Shell {
         rooms.retain(|r| !copies(r, &all));
         if rooms.len() != before {
             eprintln!("rooms: {} copies with no server dropped", before - rooms.len());
-            let mut st = state.clone();
-            st.insert("rooms".into(), serde_json::Value::Array(rooms.iter().map(Room::to_json).collect()));
-            let _ = core::state_save(&serde_json::Value::Object(st).to_string());
+            core::state_update(|st| {
+                st.insert("rooms".into(), serde_json::Value::Array(rooms.iter().map(Room::to_json).collect()));
+            });
         }
         let last = state.get("lastRoom").and_then(Room::from_json);
         let snap = core::snapshot(&core);
         let join = join::Join::new(window, cx);
         let chat = chat_ui::ChatPanel::new(window, cx);
         let search = search_ui::SearchPanel::new(window, cx);
-        let mut shell = Shell { core, notice_hold: Default::default(), snap, rooms, current: None, joining: false, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, delay_offer: false, voice_menu: None, link_menu: None, dialog_win: None, dialog_win_busy: false, main_win: Some(window.window_handle()), link_at: None, my_link: Default::default(), game_menu: None, link_tip: None, volumes_for: vec![], ended: vec![], chat, layout: Default::default(), act: Default::default(), over_seen: Default::default(), search };
+        let mut shell = Shell { core, watch_menu: None, notice_hold: Default::default(), snap, rooms, current: None, joining: false, asked: None, error: None, reported: String::new(), join, prev_direct: None, reset_pending: false, room: room::Room::default(), error_since: None, error_again: None, failed: None, copied: None, dialogs: Default::default(), subs: vec![], ticks: 0, room_menu: None, update: None, installing: None, update_hidden: false, old_hidden: Default::default(), delay_offer: Default::default(), voice_menu: None, link_menu: None, dialog_win: None, dialog_win_busy: false, main_win: Some(window.window_handle()), link_at: None, my_link: Default::default(), link_steady: Default::default(), game_menu: None, ended: vec![], chat, layout: Default::default(), act: Default::default(), over_seen: Default::default(), search, player_seek: None, player_from: None, player_focus: cx.focus_handle() };
         voice_ui::apply_settings(&shell.core);
         delay_ui::apply();
         // Before any room opens: what the app did when it went down moments ago comes back.
@@ -271,20 +326,21 @@ impl Shell {
         }
         // Started by an invite link: that room. The first snapshot took the link, so the
         // refresh never saw it and a link that started the app opened nothing.
-        // STREAMER_DEBUG_IGNORE_START_LINK: the old way, the spoiled variant.
-        let start_link = shell.snap.link.take().filter(|_| std::env::var_os("STREAMER_DEBUG_IGNORE_START_LINK").is_none());
+        let start_link = shell.snap.link.take();
         if let Some(link) = start_link {
             shell.handle_link(&link, cx);
         // With a saved room, start in the last one opened. Not when a test joins by itself.
         } else if ["STREAMER_APP_AUTOJOIN", "STREAMER_APP_TEST_DIRECT", "STREAMER_APP_TEST_FORM"].iter().all(|k| std::env::var_os(k).is_none() || (*k == "STREAMER_APP_TEST_FORM" && std::env::var(k).is_ok_and(|v| v.starts_with("show")))) {
             // Not a room the user went offline in (or left): it stays so until opened by hand
-            // (0.5); the last one not offline instead. STREAMER_DEBUG_START_OFFLINE: as before.
-            let online = |r: &&Room| std::env::var_os("STREAMER_DEBUG_START_OFFLINE").is_some() || !core::is_offline(&shell.core, &r.server, &r.room, &r.name);
+            // (0.5); the last one not offline instead.
+            let online = |r: &&Room| !core::is_offline(&shell.core, &r.server, &r.room, &r.name);
             let start = last.as_ref().and_then(|l| shell.rooms.iter().find(|r| r.same(l))).filter(online).or_else(|| shell.rooms.iter().rev().find(online)).cloned();
             if let Some(r) = start {
                 shell.open_room(r, cx);
             }
         }
+        // After that: a room being opened clears what was said before.
+        shell.say_state_lost();
         cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let alive = this.update_in(cx, |s, window, cx| {
@@ -316,7 +372,7 @@ impl Shell {
                 s.sync_dialog_window(cx);
                 s.place_dialog_window();
                 // Clicks, mouse moves and T in the videos: at once, not with the 1 s tick.
-                s.poll_video_input(cx);
+                s.poll_video_input(window, cx);
                 // A stream's sound changed (here or in its video window): saved for the next ones.
                 if let Some((muted, volume)) = core::take_stream_sound_change() {
                     set_setting("watch.muted", serde_json::Value::Bool(muted));
@@ -331,7 +387,7 @@ impl Shell {
                 }
                 // Chat: a message in the chat on screen makes no sound while we are in front; new
                 // unread messages while we are not flash the taskbar button (until we come).
-                let front = in_front(window.is_window_active() || dialog_window::dialog_in_front());
+                let front = in_front(window.is_window_active() || system::dialog::in_front());
                 core::chats::set_focused(front);
                 flash_on_unread(front);
                 if !s.snap.connected {
@@ -377,6 +433,8 @@ impl Shell {
         testing::test_theater_dm(window, cx);
         testing::test_dm_direct(window, cx);
         testing::test_settings_again(window, cx);
+        testing::test_entry(window, cx);
+        testing::test_tray_close(window, cx);
         testing::on_main(window, cx);
         // The file rights read once off the UI's thread (a locked file is retried there, never
         // on the first menu drawn: round 4 of the 0.5 review).
@@ -388,6 +446,7 @@ impl Shell {
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
+        place::tick();
         self.snap = core::snapshot(&self.core);
         // Files never crowd out the sound and the picture: limits while live, watching or in voice.
         let full = settings().get("chat.files_full").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -418,7 +477,8 @@ impl Shell {
                 } else if since.get_or_insert(now).elapsed() >= NOTICE_HOLD {
                     (*on, *since) = (!*on, None);
                 }
-                on.then(|| (w.streamer, text.clone()))
+                // The streamer sends nothing now: the last picture stands there.
+                w.held.map(String::from).or_else(|| on.then(|| text.clone())).map(|t| (w.streamer, t))
             }).collect();
             // An error or "reconnecting" is said over the videos too (the line for it floats
             // over the middle and the video windows lie above it): before the frame rate.
@@ -439,11 +499,12 @@ impl Shell {
         }
         if let Some(n) = self.snap.notice.clone() {
             let (kind, rest) = n.split_once(':').unwrap_or((n.as_str(), ""));
-            self.error = Some(match kind {
+            let text = match kind {
                 "direct_ended" => t("notice.direct_ended").to_string(),
                 "direct_punch_failed" => t("direct.punch_failed").to_string(),
                 "lost" => t("notice.lost").to_string(),
                 "live_ended" => t("notice.live_ended").to_string(),
+                "other_device" => t("notice.other_device").to_string(),
                 "temp_ended" => {
                     // It is gone for good: off the rail too.
                     self.ended.push(rest.to_string());
@@ -461,15 +522,24 @@ impl Shell {
                 }
                 // The video process gave up: said in the app's language, not as a raw reason.
                 "watch_ended" if rest == "the video stopped working" => t("notice.video_failed").to_string(),
+                "relay_level" => match rest {
+                    "warn" => t("relay.warn"),
+                    "limited" => t("relay.limited"),
+                    _ => t("relay.off"),
+                }
+                .to_string(),
+                "watch_ended" if rest == core::RELAY_NO_STREAM => t("relay.no_stream").to_string(),
                 "watch_ended" => tf("notice.watch_ended", &[("reason", &rest)]).to_string(),
                 _ => tf("notice.error", &[("msg", &rest)]).to_string(),
-            });
-            self.error_since = Some(std::time::Instant::now());
+            };
+            self.problem(text, None);
         }
-        if self.error.is_some() && self.snap.connected && self.error_since.is_some_and(|t| t.elapsed() > Duration::from_secs(10)) {
-            self.error = None;
-            self.error_since = None;
+        // One with a button stays a little longer: time to read it and get there.
+        let stays = Duration::from_secs(if self.error_again.is_some() { 20 } else { 10 });
+        if self.error.is_some() && self.snap.connected && self.error_since.is_some_and(|t| t.elapsed() > stays) {
+            self.clear_problem();
         }
+        self.entry_tick(cx);
         if let Some(link) = self.snap.link.clone() {
             self.handle_link(&link, cx);
         }
@@ -494,10 +564,9 @@ impl Shell {
         // Joined some other way (tests): remember what we are in.
         if self.snap.connected && !self.joining && !self.join.busy && self.current.as_ref().is_none_or(|c| c.room != self.snap.room) && !self.ended.contains(&self.snap.room) {
             let me = self.snap.peers.iter().find(|p| p.me).map(|p| p.name.clone()).unwrap_or_default();
-            // A saved room with this code is that room (its server is not in the snapshot): a
-            // new entry with no server put it on the rail twice. STREAMER_DEBUG_ROOM_COPY:
-            // the old way (the spoiled variant).
-            let saved = self.rooms.iter().find(|x| x.room == self.snap.room && x.name == me).cloned().filter(|_| std::env::var_os("STREAMER_DEBUG_ROOM_COPY").is_none());
+            // A saved room with this code is that room (its server is not in the snapshot): a new
+            // entry with no server put it on the rail twice.
+            let saved = self.rooms.iter().find(|x| x.room == self.snap.room && x.name == me).cloned();
             let r = match saved {
                 Some(mut x) => {
                     x.title = self.snap.title.clone().or(x.title);
@@ -526,8 +595,11 @@ impl Shell {
     /// `open_room`, telling `done` how the join went (the local API waits for it).
     pub(crate) fn open_room_then(&mut self, r: Room, cx: &mut Context<Self>, done: Option<api::Done>) {
         if self.joining {
-            if let Some(d) = done {
-                d(Err("busy: another room is being joined".into()));
+            match done {
+                Some(d) => d(Err("busy: another room is being joined".into())),
+                // The last room asked for opens once this join ends (it may be the card's own
+                // next try: the click was lost).
+                None => self.asked = Some(r).filter(|r| self.current.as_ref().is_none_or(|c| !c.same(r))),
             }
             return;
         }
@@ -540,23 +612,70 @@ impl Shell {
         // A join that fails leaves the open room as it was (the core keeps it until the new
         // one has joined), so the view goes back to it.
         let prev = self.current.replace(r.clone());
+        let was_open = self.snap.connected || self.snap.reconnecting;
         self.joining = true;
-        self.error = None;
+        self.clear_problem();
+        // Another room's card goes; this one's stays while it is tried again.
+        if self.failed.as_ref().is_some_and(|f| !f.room.same(&r)) {
+            self.failed = None;
+        }
         self.remember(&r);
         let core = self.core.clone();
-        let r_room = r.room.clone();
-        let task = cx.background_executor().spawn(async move { core::connect(&core, &r.server, &r.room, &r.name, r.title.as_deref()) });
+        let (r_room, wanted) = (r.room.clone(), r.clone());
+        let secret = self.secret_for(&r);
+        let task = background::run(cx, "joining", move || {
+            if let Some(s) = secret {
+                core::chats::came_with_secret(&r.room, &s);
+            }
+            core::connect(&core, &r.server, &r.room, &r.name, r.title.as_deref())
+        });
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
-            let result = task.await;
+            let mut result = task.await;
             let _ = this.update(cx, |s, cx| {
                 s.joining = false;
-                if let Err(e) = &result {
-                    s.error = Some(s.join_error(&r_room, e));
-                    if prev.is_some() && s.current.as_ref().is_some_and(|c| c.room == r_room) {
-                        s.current = prev;
+                let mut next = s.asked.take();
+                // Taken off the list meanwhile: not opened, the room before it is.
+                let removed = !s.rooms.iter().any(|x| x.same(&wanted));
+                // Before `join_error`, which takes a room that is over off the list.
+                let here = s.current.as_ref().is_some_and(|c| c.room == r_room);
+                match &result {
+                    Ok(()) if removed => {
+                        core::leave_for_good(&s.core, Duration::from_millis(300));
+                        s.snap = core::snapshot(&s.core);
+                        s.current = None;
+                        // Unless that one was taken off too: opened, it would be back on it.
+                        next = next.or(prev.filter(|p| was_open && s.rooms.iter().any(|x| x.same(p))));
+                        result = Err("the room was removed meanwhile".into());
+                    }
+                    Err(_) if removed => s.current = prev.filter(|_| was_open),
+                    Ok(()) => s.failed = None,
+                    Err(e) => {
+                        let text = s.join_error(&r_room, e);
+                        let known = text != *e;
+                        // Still open, or coming back by itself.
+                        let open = s.snap.connected || s.snap.reconnecting;
+                        // The room open before goes on: said over it, with "Again".
+                        if open && prev.is_some() {
+                            let silent = notice::silent(e);
+                            let text = if silent { tf("lobby.room_silent", &[("room", &wanted.label())]).to_string() } else { text };
+                            s.problem(text, (silent || !known).then(|| notice::Again::Room(wanted.clone())));
+                        } else {
+                            s.problem(text, None);
+                            // Not one that is gone for good (a temporary room over): that says it all.
+                            if here && (!known || notice::silent(e)) {
+                                s.entry_failed(wanted.clone(), e);
+                            }
+                        }
+                        // With none open the view stays on the room that failed: its card.
+                        if open && prev.is_some() && here {
+                            s.current = prev;
+                        }
                     }
                 }
                 s.tick(cx);
+                if let Some(r) = next {
+                    s.open_room(r, cx);
+                }
             });
             if let Some(d) = done {
                 d(result);
@@ -570,13 +689,21 @@ impl Shell {
     fn handle_link(&mut self, link: &str, cx: &mut Context<Self>) {
         let Some(code) = join::parse_code(link) else { return };
         let title = join::parse_title(link);
+        let secret = join::parse_secret(link).map(|s| (code.clone(), s));
         if self.current.as_ref().is_some_and(|c| c.room == code) {
+            self.asked = None;
+            // (Joined by the code before: the link says more.)
+            if let Some((room, s)) = secret {
+                background::start(cx, "keeping an invite's secret", move || core::chats::came_with_secret(&room, &s)).detach();
+            }
             return;
         }
         if let Some(known) = self.rooms.iter().find(|r| r.room == code).cloned() {
+            self.join.secret = secret;
             self.open_room(known, cx);
             return;
         }
+        self.join.secret = secret;
         // The link's own server first (the invite page names it), then the settings'.
         let server = core::built_in()
             .map(String::from)
@@ -598,121 +725,139 @@ impl Shell {
             self.join.pending_server = Some(server.clone());
         }
         // First time: ask for a name; the code goes into the form.
-        self.join.mode = join::Mode::Code;
-        self.join.pending_code = Some(join::fmt_code(&code));
         self.open_join(cx);
+        self.join.mode = join::Mode::Code;
+        self.join.start = false;
+        self.join.invited = true;
+        self.join.pending_code = Some(join::fmt_code(&code));
         if !known {
             self.join.error = Some(i18n::tf("join.other_server", &[("server", &server)]).to_string());
         }
     }
 
-    /// The rail's menu for a room: open it, copy its invite, change my name in it, remove it.
+    /// A room's menu (the right click on the rail, the room's name over its panel): go there
+    /// or its invite, my name in it; its pictures; hiding or going offline there,
+    /// taking it off the list.
     pub(crate) fn render_room_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use core::file_rights::{self, Right, Scope};
         let (r, at) = self.room_menu.clone()?;
         let is_current = self.current.as_ref().is_some_and(|c| c.same(&r)) && self.snap.connected;
-        let item = |id: &'static str, label: SharedString, danger: bool| {
-            div()
-                .id(id)
-                .px_3()
-                .py_1p5()
-                .rounded_md()
-                .cursor_pointer()
-                .text_color(rgb(if danger { 0xff8a8f } else { color::text() }))
-                .hover(move |s| s.bg(rgb(if danger { 0xa1282f } else { 0x3b6fd8 })).text_color(rgb(color::bright())))
-                .child(label)
+        let offline = core::is_offline(&self.core, &r.server, &r.room, &r.name);
+        let close = |this: &mut Shell, cx: &mut Context<Shell>| {
+            this.room_menu = None;
+            cx.notify();
         };
-        let (r1, r2, r3, r4) = (r.clone(), r.clone(), r.clone(), r.clone());
+        // Pictures here: one of three. "Never" from anyone is in the settings; while it
+        // is on, this room's choice waits, and that is said.
+        let scope = Scope::Room(file_rights::room_scope_of(&r.server, &r.room));
+        let server = Scope::Server(core::built_in().map(String::from).unwrap_or(r.server.clone()));
+        let right = file_rights::get(&scope);
+        let all_deny = file_rights::get(&Scope::Everyone) == Some(Right::Deny);
+        let server_deny = all_deny || file_rights::get(&server) == Some(Right::Deny);
+        let choice = |id: &'static str, key: &str, want: Option<Right>, cx: &mut Context<Self>| {
+            let (scope, name) = (scope.clone(), r.label());
+            ui::radio(id, t(key), right == want).when(server_deny, |d| d.opacity(0.5)).on_click(cx.listener(move |this, _, _, cx| {
+                this.room_menu = None;
+                file_rights::change(scope.clone(), want, name.clone());
+                cx.notify();
+            }))
+        };
+        let (r1, r2, r3, r4, r5, r6) = (r.clone(), r.clone(), r.clone(), r.clone(), r.clone(), r.clone());
+        let card = ui::menu("room-menu", 264.)
+            .when(!is_current, |d| {
+                d.child(ui::item("rm-open", "icons/log-in.svg", t("rooms.open"), None).on_click(cx.listener(move |this, _, _, cx| {
+                    this.room_menu = None;
+                    this.open_room(r1.clone(), cx);
+                })))
+            })
+            .child(ui::item("rm-invite", "icons/user-plus.svg", t("rooms.copy_invite"), None).on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                this.room_menu = None;
+                this.copy_invite(&r2, e.position(), cx);
+            })))
+            .child(ui::item("rm-rename", "icons/pencil.svg", t("rooms.rename"), None).on_click(cx.listener(move |this, _, w, cx| this.rename_from_menu(r3.clone(), w, cx))))
+            .child(ui::hr())
+            .child(ui::cap(tu("files.room_pictures")).px_2().py_1())
+            .when(server_deny, |d| {
+                d.child(ui::item("rm-files-server", "icons/triangle-alert.svg", t(if all_deny { "files.all_off" } else { "files.server_off" }), Some(t("files.server_off_hint"))).on_click(cx.listener(|this, _, w, cx| {
+                    this.room_menu = None;
+                    cx.notify();
+                    this.in_main_window(w, cx, |s, w, cx| s.open_settings(dialogs::SetTab::Files, w, cx));
+                })))
+            })
+            .child(choice("rm-files-ask", "files.ask", None, cx))
+            .child(choice("rm-files-allow", "files.allow", Some(Right::Allow), cx))
+            .child(choice("rm-files-deny", "files.deny", Some(Right::Deny), cx))
+            .child(ui::hr())
+            .when(!offline, |d| {
+                // Invisible here: connected as before, and not shown to the others. The hint
+                // says how it is now, not only what was chosen.
+                let (hide, now) = (core::hidden::wanted(&r.room), core::hidden::state(&self.core, &r.room));
+                let hint = match (hide, now) {
+                    (_, Some(h)) if !h.can => "rooms.hidden_old_server",
+                    (true, Some(h)) if !h.now => "rooms.hidden_shown",
+                    _ => "rooms.hidden_hint",
+                };
+                d.child(ui::item("rm-hidden", "icons/eye-off.svg", t("rooms.hidden"), Some(t(hint))).when(hide, |d| d.child(div().flex_none().text_color(rgb(color::green())).child(gpui_kit::component::Icon::default().path("icons/check.svg").small()))).on_click(cx.listener(move |this, _, _, cx| {
+                    this.room_menu = None;
+                    core::hidden::set(&this.core, &r6.room, !hide);
+                    cx.notify();
+                })))
+                // Offline here: no connection at all (not even the chat) until opened.
+                .child(ui::item("rm-offline", "icons/power.svg", t("rooms.offline"), Some(t("rooms.offline_hint"))).on_click(cx.listener(move |this, _, _, cx| {
+                    this.room_menu = None;
+                    this.go_offline(&r5, cx);
+                })))
+                .child(ui::hr())
+            })
+            .child(ui::item_danger("rm-remove", "icons/minus.svg", t("rooms.remove")).on_click(cx.listener(move |this, _, _, cx| {
+                this.room_menu = None;
+                this.forget_room(&r4);
+                cx.notify();
+            })));
         Some(
-            div()
-                .id("room-menu-backdrop")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                    this.room_menu = None;
-                    cx.notify();
-                }))
-                .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
-                    this.room_menu = None;
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .id("room-menu")
-                        .absolute()
-                        .left(at.x)
-                        .top(at.y)
-                        .w(px(220.))
-                        .p_1p5()
-                        .rounded_lg()
-                        .bg(rgb(color::popup()))
-                        .border_1()
-                        .border_color(rgb(color::line()))
-                        .flex()
-                        .flex_col()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .when(!is_current, |d| {
-                            d.child(item("rm-open", t("rooms.open"), false).on_click(cx.listener(move |this, _, _, cx| {
-                                this.room_menu = None;
-                                this.open_room(r1.clone(), cx);
-                            })))
-                        })
-                        .child(item("rm-invite", t("rooms.copy_invite"), false).on_click(cx.listener(move |this, _, _, cx| {
-                            this.room_menu = None;
-                            this.copy_invite(&r2, cx);
-                        })))
-                        .child(item("rm-rename", t("rooms.rename"), false).on_click(cx.listener(move |this, _, w, cx| this.rename_from_menu(r3.clone(), w, cx))))
-                        // Files here (0.5): pictures come by themselves, or never by themselves
-                        // (here, or from the whole server); a second click takes it back.
-                        .child({
-                            let (scope, server) = (core::file_rights::Scope::Room(core::file_rights::room_scope_of(&r.server, &r.room)), core::file_rights::Scope::Server(core::built_in().map(String::from).unwrap_or(r.server.clone())));
-                            let room_right = core::file_rights::get(&scope);
-                            let server_deny = core::file_rights::get(&server) == Some(core::file_rights::Right::Deny);
-                            let mark = |on: bool, s: SharedString| SharedString::from(if on { format!("✓ {s}") } else { s.to_string() });
-                            let label = r.label();
-                            let (s1, s2, s3, l1, l2, l3) = (scope.clone(), scope.clone(), server.clone(), label.clone(), label.clone(), r.server.clone());
-                            let set = move |this: &mut Shell, scope: core::file_rights::Scope, right: Option<core::file_rights::Right>, name: String, cx: &mut Context<Shell>| {
-                                this.room_menu = None;
-                                cx.background_executor().spawn(async move { core::file_rights::set(&scope, right, &name) }).detach();
-                                cx.notify();
-                            };
-                            use core::file_rights::Right::{Allow, Deny};
-                            div()
-                                .flex()
-                                .flex_col()
-                                .child(item("rm-files-allow", mark(room_right == Some(Allow), t("files.room_allow")), false).on_click(cx.listener(move |this, _, _, cx| set(this, s1.clone(), (room_right != Some(Allow)).then_some(Allow), l1.clone(), cx))))
-                                .child(item("rm-files-deny", mark(room_right == Some(Deny), t("files.room_deny")), false).on_click(cx.listener(move |this, _, _, cx| set(this, s2.clone(), (room_right != Some(Deny)).then_some(Deny), l2.clone(), cx))))
-                                .child(item("rm-files-server", mark(server_deny, t("files.server_deny")), false).on_click(cx.listener(move |this, _, _, cx| set(this, s3.clone(), (!server_deny).then_some(Deny), l3.clone(), cx))))
-                        })
-                        // Offline here: no connection at all (not even the chat) until opened.
-                        .when(!core::is_offline(&self.core, &r.server, &r.room, &r.name), |d| {
-                            let r5 = r.clone();
-                            d.child(item("rm-offline", t("rooms.offline"), false).tooltip({
-                                let tip = t("rooms.offline_tip");
-                                move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
-                            }).on_click(cx.listener(move |this, _, _, cx| {
-                                this.room_menu = None;
-                                this.go_offline(&r5, cx);
-                            })))
-                        })
-                        .child(item("rm-remove", t("rooms.remove"), true).on_click(cx.listener(move |this, _, _, cx| {
-                            this.room_menu = None;
-                            this.forget_room(&r4);
-                            cx.notify();
-                        }))),
-                )
+            ui::backdrop("room-menu-backdrop")
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| close(this, cx)))
+                .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| close(this, cx)))
+                .child(ui::at(at, card))
                 .into_any_element(),
         )
     }
 
-    /// Copies a room's invite (a code room: text with the link and code; an older room: its name).
-    pub(crate) fn copy_invite(&mut self, r: &Room, cx: &mut Context<Self>) {
-        let code = if join::is_code(&r.room) { join::fmt_code(&r.room) } else { r.room.clone() };
-        let text = if join::is_code(&r.room) { tf("invite.text", &[("title", &r.label()), ("code", &code), ("link", &join::invite_link(r))]).to_string() } else { code.clone() };
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.error = Some(tf(if join::is_code(&r.room) { "room.copied" } else { "room.copied_plain" }, &[("code", &code)]).to_string());
-        self.error_since = Some(std::time::Instant::now());
-        cx.notify();
+    /// Copies a room's invite (a code room: text with its link; an older room: its name) from a
+    /// click at `at`: "Copied" shows there.
+    pub(crate) fn copy_invite(&mut self, r: &Room, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let (r, is_code) = (r.clone(), join::is_code(&r.room));
+        // The room's secret is in the store. (An older room's name is no link: it carries none.)
+        let room = r.room.clone();
+        let secret = background::start(cx, "an invite's secret", move || is_code.then(|| core::chats::invite_secret(&room)).flatten());
+        cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
+            let secret = secret.await.ok().flatten();
+            let _ = this.update(cx, |s, cx| {
+                let text = if is_code { tf("invite.text", &[("title", &r.label()), ("link", &join::invite_link(&r, secret.as_deref()))]).to_string() } else { r.room.clone() };
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                s.copied = Some((r.room.clone(), std::time::Instant::now()));
+                if core::testing() {
+                    eprintln!("test: invite copied {}", if is_code { join::fmt_code(&r.room) } else { r.room.clone() });
+                }
+                // (No secret: the store did not take it.)
+                let said = match (is_code, &secret) {
+                    (true, Some(_)) => "room.copied",
+                    (true, None) => "room.copied_no_secret",
+                    (false, _) => "room.copied_plain",
+                };
+                tip::flash(&t(said), at, cx);
+                cx.notify();
+            });
+            // The button's check mark goes after a moment.
+            cx.background_executor().timer(notice::COPIED).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    /// This room's invite was copied a moment ago.
+    pub(crate) fn just_copied(&self, room: &str) -> bool {
+        self.copied.as_ref().is_some_and(|(r, at)| r == room && at.elapsed() < notice::COPIED)
     }
 
     /// A temporary room's join error in the user's language, and an ended or forged one off
@@ -744,7 +889,8 @@ impl Shell {
     /// Temporary rooms past their end (by this computer's clock) leave the rail, unless
     /// connected: the server says when those end.
     fn drop_ended_rooms(&mut self) {
-        let connected = |r: &Room| (self.snap.connected && self.snap.room == r.room) || self.snap.background.contains(&r.room);
+        // (Nor one being joined now: the server decides.)
+        let connected = |r: &Room| (self.joining && self.current.as_ref().is_some_and(|c| c.same(r))) || (self.snap.connected && self.snap.room == r.room) || self.snap.background.contains(&r.room);
         let over: Vec<Room> = self.rooms.iter().filter(|r| join::temp_over(&r.room) && !connected(r)).cloned().collect();
         for r in over {
             eprintln!("rooms: a temporary room is over, off the rail");
@@ -755,10 +901,18 @@ impl Shell {
     /// Takes a room off the saved list (the open one stays open).
     fn forget_room(&mut self, r: &Room) {
         self.rooms.retain(|x| !x.same(r));
+        // Its card goes with it (its next try would put the room back on the list).
+        // STREAMER_DEBUG_REMOVED_COMES_BACK: it stays, as before (the spoiled variant).
+        let spoiled = std::env::var_os("STREAMER_DEBUG_REMOVED_COMES_BACK").is_some();
+        self.failed.take_if(|f| !spoiled && f.room.same(r));
+        self.asked.take_if(|a| a.same(r));
+        if !spoiled && !self.snap.connected && !self.snap.reconnecting {
+            self.current.take_if(|c| c.same(r));
+        }
         core::leave_background(&self.core, &r.room);
-        let mut state = core::state_load();
-        state.insert("rooms".into(), serde_json::Value::Array(self.rooms.iter().map(Room::to_json).collect()));
-        let _ = core::state_save(&serde_json::Value::Object(state).to_string());
+        core::state_update(|state| {
+            state.insert("rooms".into(), serde_json::Value::Array(self.rooms.iter().map(Room::to_json).collect()));
+        });
         self.keep_rooms();
     }
 
@@ -771,8 +925,7 @@ impl Shell {
         // Not while a room is being joined: that join (perhaps of this room, under the old
         // name) would end after the rename and bring the old name back, or a second copy.
         if self.joining || self.join.busy {
-            self.error = Some(t("rooms.rename_wait").to_string());
-            self.error_since = Some(std::time::Instant::now());
+            self.problem(t("rooms.rename_wait"), None);
             cx.notify();
             return;
         }
@@ -782,9 +935,9 @@ impl Shell {
         for x in self.rooms.iter_mut().filter(|x| x.same(r)) {
             *x = next.clone();
         }
-        let mut state = core::state_load();
-        state.insert("rooms".into(), serde_json::Value::Array(self.rooms.iter().map(Room::to_json).collect()));
-        let _ = core::state_save(&serde_json::Value::Object(state).to_string());
+        core::state_update(|state| {
+            state.insert("rooms".into(), serde_json::Value::Array(self.rooms.iter().map(Room::to_json).collect()));
+        });
         // Joining again after a lost connection counts too: that rejoin is under the old name.
         let reopen = self.current.as_ref().is_some_and(|c| c.same(r)) && (self.snap.connected || self.snap.reconnecting);
         if reopen {
@@ -814,7 +967,7 @@ impl Shell {
             let mut first = true;
             loop {
                 let Ok(core) = this.update(cx, |s, _| s.core.clone()) else { return };
-                let r = ex.spawn(async move { core::check_update(&core) }).await;
+                let r = cx.update(|cx| background::run(cx, "looking for an update", move || core::check_update(&core))).await;
                 let install = first && settings().get("autoUpdate").and_then(|v| v.as_bool()) != Some(false);
                 let newer = r.as_ref().is_ok_and(|r| r.newer);
                 let _ = this.update(cx, |s, cx| {
@@ -822,26 +975,32 @@ impl Shell {
                     cx.notify();
                 });
                 if newer && install {
+                    // Not while one the user started runs (this check may have been slow): ours
+                    // would be refused, and its end took the "Downloading" off theirs.
                     let Ok(core) = this.update(cx, |s, cx| {
-                        s.installing = s.update.as_ref().map(|u| u.latest.clone());
-                        cx.notify();
-                        s.core.clone()
+                        s.installing.is_none().then(|| {
+                            s.installing = s.update.as_ref().map(|u| u.latest.clone());
+                            cx.notify();
+                            s.core.clone()
+                        })
                     }) else {
                         return;
                     };
-                    let quit = ex.spawn(async move { core::install_update(&core) }).await;
-                    match quit {
-                        Ok(true) => {
-                            let _ = cx.update(|cx| cx.quit());
-                            return;
+                    if let Some(core) = core {
+                        let quit = cx.update(|cx| background::run(cx, "the update", move || core::install_update(&core))).await;
+                        match quit {
+                            Ok(true) => {
+                                let _ = cx.update(|cx| cx.quit());
+                                return;
+                            }
+                            Ok(false) => {}
+                            Err(e) => eprintln!("update: {e}"),
                         }
-                        Ok(false) => {}
-                        Err(e) => eprintln!("update: {e}"),
+                        let _ = this.update(cx, |s, cx| {
+                            s.installing = None;
+                            cx.notify();
+                        });
                     }
-                    let _ = this.update(cx, |s, cx| {
-                        s.installing = None;
-                        cx.notify();
-                    });
                 }
                 first = false;
                 ex.timer(Duration::from_secs(6 * 3600)).await;
@@ -850,13 +1009,11 @@ impl Shell {
         .detach();
     }
 
-    /// Runs a slower core call (`core::in_order`: in the order asked, off the UI thread) and
-    /// draws again once it is done.
-    pub(crate) fn in_order_then_tick(&mut self, f: impl FnOnce() + Send + 'static, cx: &mut Context<Self>) {
-        let rx = core::in_order(f);
+    /// Draws again once an action in a queue (`core::queue`) is done.
+    pub(crate) fn tick_after(&mut self, done: Receiver<()>, cx: &mut Context<Self>) {
+        let done = background::start(cx, "an action", move || done.recv());
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
-            let ex = cx.background_executor().clone();
-            let _ = ex.spawn(async move { rx.recv() }).await;
+            let _ = done.await;
             let _ = this.update(cx, |s, cx| {
                 s.snap.voice = core::voice_view(&s.core);
                 s.tick(cx);
@@ -868,6 +1025,13 @@ impl Shell {
     /// "Go offline here" (the room's menu): left, open or in the background, and not joined in
     /// the background again until opened (`core::go_offline`).
     pub(crate) fn go_offline(&mut self, r: &Room, cx: &mut Context<Self>) {
+        // Not while a room is being joined: that join (of this room) would end after it and
+        // bring the room back.
+        if self.joining || self.join.busy {
+            self.problem(t("rooms.offline_wait"), None);
+            cx.notify();
+            return;
+        }
         let open = self.current.as_ref().is_some_and(|c| c.same(r));
         core::go_offline(&self.core, &r.server, &r.room, &r.name);
         if open {
@@ -888,12 +1052,10 @@ impl Shell {
             Some(x) => *x = r.clone(),
             None => self.rooms.push(r.clone()),
         }
-        let mut state = core::state_load();
-        state.insert("rooms".into(), serde_json::Value::Array(self.rooms.iter().map(Room::to_json).collect()));
-        state.insert("lastRoom".into(), r.to_json());
-        if let Err(e) = core::state_save(&serde_json::Value::Object(state).to_string()) {
-            eprintln!("state: {e}");
-        }
+        core::state_update(|state| {
+            state.insert("rooms".into(), serde_json::Value::Array(self.rooms.iter().map(Room::to_json).collect()));
+            state.insert("lastRoom".into(), r.to_json());
+        });
         self.keep_rooms();
     }
 
@@ -922,7 +1084,7 @@ impl Shell {
             self.snap.connected,
             self.snap.room,
             peers.join(","),
-            window_visible(),
+            window::is_visible(window::main()),
             self.join_shown(),
             self.error.as_deref().unwrap_or("-"),
             self.join.error.as_deref().unwrap_or("-"),
@@ -950,6 +1112,7 @@ impl Shell {
         .child(
             div()
                 .id("home")
+                .keyed_around()
                 .relative()
                 .size_12()
                 .flex_none()
@@ -958,11 +1121,12 @@ impl Shell {
                 .justify_center()
                 .rounded(px(if home { 16. } else { 24. }))
                 .bg(rgb(if home { color::accent() } else { color::main() }))
-                .text_color(rgb(color::bright()))
+                .text_color(rgb(if home { color::on_accent() } else { color::bright() }))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(color::accent())).rounded(px(16.)))
+                .hover(|s| s.bg(rgb(color::accent())).text_color(rgb(color::on_accent())).rounded(px(16.)))
                 .child(gpui_kit::component::Icon::default().path("icons/message-square.svg").size_6())
                 .when(dm_unread > 0, |d| d.child(div().absolute().right(px(-4.)).bottom(px(-4.)).min_w(px(18.)).h(px(18.)).px_1().rounded_full().border_2().border_color(rgb(color::rail())).bg(rgb(color::live())).flex().items_center().justify_center().text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child(dm_unread.min(99).to_string())))
+                .tooltip(tip::tip(t("lay.home")))
                 .on_click(cx.listener(|this, _, w, cx| this.open_home(w, cx))),
         )
         .child(div().w(px(32.)).h(px(2.)).flex_none().rounded_full().bg(rgb(color::line())))
@@ -978,6 +1142,7 @@ impl Shell {
             let room = r.clone();
             div()
                 .id(("room", i))
+                .keyed_around()
                 .relative()
                 .when(unread > 0, |d| d.child(div().absolute().right(px(-4.)).bottom(px(-4.)).min_w(px(18.)).h(px(18.)).px_1().rounded_full().border_2().border_color(rgb(color::rail())).bg(rgb(color::live())).flex().items_center().justify_center().text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(unread.min(99).to_string())))
                 .when(kept && mark.is_none(), |d| d.child(div().absolute().right(px(-2.)).bottom(px(-2.)).size(px(16.)).rounded_full().bg(rgb(color::rail())).flex().items_center().justify_center().child(div().size(px(10.)).rounded_full().bg(rgb(color::green())))))
@@ -1006,12 +1171,18 @@ impl Shell {
                 .items_center()
                 .justify_center()
                 .rounded(px(if on { 16. } else { 24. }))
-                .bg(rgb(if on { color::accent() } else { color::main() }))
-                .text_color(rgb(color::bright()))
+                .bg(rgb(name_colour(&r.label())))
+                .text_color(rgb(0xffffff))
                 .font_weight(FontWeight::SEMIBOLD)
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(color::accent())).rounded(px(16.)))
+                .hover(|s| s.rounded(px(16.)))
+                // At the window's edge: tall by the open room, a dot by one with something new.
+                .when(on || unread > 0, |d| {
+                    let h = if on { 36. } else { 8. };
+                    d.child(div().absolute().left(px(-12.)).top(px((48. - h) / 2.)).w(px(4.)).h(px(h)).rounded_r(px(4.)).bg(rgb(color::bright())))
+                })
                 .child(r.initials())
+                .tooltip(tip::tip(if unread > 0 { format!("{}\n{}", r.label(), tf("room.unread", &[("n", &unread)])) } else { r.label() }))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.chat.home {
                         this.chat.home = false;
@@ -1031,6 +1202,7 @@ impl Shell {
         .child(
             div()
                 .id("add-room")
+                .keyed_around()
                 .size_12()
                 .flex_none()
                 .flex()
@@ -1043,6 +1215,7 @@ impl Shell {
                 .hover(|s| s.bg(rgb(color::green())).text_color(rgb(color::bright())).rounded(px(16.)))
                 // An icon, not a "+" character: a font's plus sits off centre.
                 .child(gpui_kit::component::Icon::default().path("icons/plus.svg").size_6())
+                .tooltip(tip::tip(t("rooms.add")))
                 .on_click(cx.listener(|this, _, _, cx| this.open_join(cx))),
         )
     }
@@ -1085,7 +1258,7 @@ impl Shell {
                     }),
             )
             .child(
-                icon_button("voice-mic", if mic_off { "icons/mic-off.svg" } else { "icons/mic.svg" }, t(if mic_off { "voice.unmute" } else { "voice.mute" }), color::bright())
+                icon_button("voice-mic", if mic_off { "icons/mic-off.svg" } else { "icons/mic.svg" }, t(if mic_off { "voice.unmute" } else { "voice.mute" }))
                     .when(mic_off, |d| d.text_color(rgb(color::live())))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         core::set_mic_muted(&s.core, !mic_off);
@@ -1094,7 +1267,7 @@ impl Shell {
                     })),
             )
             .child(
-                icon_button("voice-deaf", if deaf { "icons/headphone-off.svg" } else { "icons/headphones.svg" }, t(if deaf { "voice.undeafen" } else { "voice.deafen" }), color::bright())
+                icon_button("voice-deaf", if deaf { "icons/headphone-off.svg" } else { "icons/headphones.svg" }, t(if deaf { "voice.undeafen" } else { "voice.deafen" }))
                     .when(deaf, |d| d.text_color(rgb(color::live())))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         core::set_deafened(&s.core, !deaf);
@@ -1102,26 +1275,32 @@ impl Shell {
                         cx.notify();
                     })),
             )
-            .child(icon_button("voice-leave", "icons/phone-off.svg", t("voice.leave"), color::live()).on_click(cx.listener(|s, _, _, cx| {
-                let c = s.core.clone();
-                s.in_order_then_tick(move || core::leave_voice(&c), cx);
+            .child(icon_button("voice-leave", "icons/phone-off.svg", t("voice.leave")).text_color(rgb(ui::DANGER_TEXT)).on_click(cx.listener(|s, _, _, cx| {
+                s.tick_after(core::leave_voice(&s.core), cx);
             })))
     }
 
-    /// Joins the room's voice. Opening the microphone may take a moment: off the UI thread.
+    /// Joins the room's voice (a button).
     pub(crate) fn join_voice(&mut self, cx: &mut Context<Self>) {
-        self.join_voice_then(cx, None);
+        self.start_here(dialogs::Start::Voice, cx);
     }
 
+    /// Opening the microphone may take a moment: off the UI thread.
     pub(crate) fn join_voice_then(&mut self, cx: &mut Context<Self>, done: Option<api::Done>) {
         let core = self.core.clone();
-        let task = cx.background_executor().spawn(async move { core::join_voice(&core) });
+        let task = background::run(cx, "joining voice", move || core::join_voice(&core));
+        let room = self.current.clone();
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
                 if let Err(e) = &result {
-                    s.error = Some(if e == core::SETTLE_BUSY { t("notice.last_action_busy").to_string() } else { tf("voice.failed", &[("e", e)]).to_string() });
-                    s.error_since = Some(std::time::Instant::now());
+                    let text = if e == core::QUEUE_BUSY { t("notice.last_action_busy") } else { tf("voice.failed", &[("e", e)]) };
+                    // Another room is open by now: "again" would join its voice.
+                    let same = match (&room, &s.current) {
+                        (Some(a), Some(b)) => a.same(b),
+                        (a, b) => a.is_none() && b.is_none(),
+                    };
+                    s.problem(text, same.then_some(notice::Again::Voice));
                 }
                 s.snap.voice = core::voice_view(&s.core);
                 cx.notify();
@@ -1172,18 +1351,12 @@ impl Shell {
     /// download has no progress to show), or a newer version to install.
     fn update_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         use gpui_kit::component::button::Button;
+        use gpui_kit::component::progress::Progress;
         let bar = || div().flex_none().flex().items_center().gap_3().px_4().h(px(36.)).text_color(rgb(color::bright()));
         if let Some(v) = &self.installing {
-            let track = div().absolute().left_0().right_0().bottom_0().h(px(3.)).bg(rgb(0x2b4f9e)).overflow_hidden().child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .h_full()
-                    .w(relative(0.3))
-                    .bg(rgb(0xffffff))
-                    .with_animation("update-progress", Animation::new(Duration::from_millis(1400)).repeat(), |d, t| d.left(relative(t * 1.3 - 0.3))),
-            );
-            return Some(bar().relative().bg(rgb(color::accent())).child(tf("update.installing", &[("v", v)])).child(track).into_any_element());
+            let text = tf("update.installing", &[("v", v)]);
+            let track = Progress::new("update-bar").loading(true).accessibility_label(text.clone()).xsmall().color(rgb(color::on_accent())).absolute().bottom_0();
+            return Some(bar().relative().bg(rgb(color::accent())).text_color(rgb(color::on_accent())).child(div().min_w_0().truncate().child(text)).child(track).into_any_element());
         }
         let u = self.update.clone().filter(|_| !self.update_hidden)?;
         Some(
@@ -1192,14 +1365,7 @@ impl Shell {
                 .child(div().flex_1().min_w_0().truncate().child(tf("set.available", &[("v", &u.latest)])))
                 .child(Button::new("update-install").cursor_pointer().small().label(t("set.install")).on_click(cx.listener(|s, _, _, cx| s.install_update_now(cx))))
                 .child(
-                    div()
-                        .id("update-hide")
-                        .cursor_pointer()
-                        .px_1()
-                        .text_color(rgb(0xd7f5df))
-                        .hover(|d| d.text_color(rgb(0xffffff)))
-                        .child("✕")
-                        .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(t("update.later")).build(window, cx))
+                    icon_button("update-hide", "icons/x.svg", t("update.later"))
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.update_hidden = true;
                             cx.notify();
@@ -1211,9 +1377,12 @@ impl Shell {
 
     /// "Update now" from the bar at the top.
     fn install_update_now(&mut self, cx: &mut Context<Self>) {
+        if self.installing.is_some() {
+            return;
+        }
         self.installing = self.update.as_ref().map(|u| u.latest.clone());
         let core = self.core.clone();
-        let task = cx.background_executor().spawn(async move { core::install_update(&core) });
+        let task = background::run(cx, "the update", move || core::install_update(&core));
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let r = task.await;
             let _ = this.update(cx, |s, cx| {
@@ -1222,8 +1391,7 @@ impl Shell {
                     Ok(false) => s.installing = None,
                     Err(e) => {
                         s.installing = None;
-                        s.error = Some(tf("set.failed", &[("e", &e)]).to_string());
-                        s.error_since = Some(std::time::Instant::now());
+                        s.problem(tf("set.failed", &[("e", &e)]), None);
                     }
                 }
                 cx.notify();
@@ -1233,34 +1401,6 @@ impl Shell {
         cx.notify();
     }
 
-    pub(crate) fn main(&self) -> impl IntoElement {
-        let status = if self.joining {
-            t("direct.connecting").to_string()
-        } else if self.snap.reconnecting {
-            // The server lost our place; the room is being joined again.
-            t("notice.reconnecting").to_string()
-        } else if let Some(e) = &self.error {
-            // A temporary room's end says it all by itself.
-            if ["notice.temp_ended", "notice.temp_invalid", "notice.temp_off"].iter().any(|k| t(k).as_ref() == e.as_str()) {
-                e.clone()
-            } else {
-                tf("join.failed", &[("e", e)]).to_string()
-            }
-        } else if self.rooms.is_empty() {
-            t("lobby.pick").to_string()
-        } else {
-            t("lobby.pick").to_string()
-        };
-        let header = self.snap.title.clone().or_else(|| self.current.as_ref().map(Room::label)).unwrap_or_default();
-        div()
-            .flex_1()
-            .h_full()
-            .bg(rgb(color::main()))
-            .flex()
-            .flex_col()
-            .child(div().h_12().px_4().flex().items_center().gap_3().border_b_1().border_color(rgb(color::line())).child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(header)))
-            .child(div().flex_1().flex().items_center().justify_center().text_color(rgb(color::muted())).child(status))
-    }
 }
 
 /// Flashes the window's taskbar button (as Discord does) when there are more unread chat
@@ -1277,46 +1417,32 @@ fn flash_on_unread(front: bool) {
         eprintln!("test: chat would flash the taskbar ({total} unread)");
         return;
     }
-    use windows::Win32::UI::WindowsAndMessaging::{FlashWindowEx, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY};
-    let info = FLASHWINFO { cbSize: std::mem::size_of::<FLASHWINFO>() as u32, hwnd: hwnd(), dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG, uCount: 0, dwTimeout: 0 };
-    unsafe {
-        let _ = FlashWindowEx(&info);
-    }
+    window::flash(window::main());
 }
 
-/// The "BETA" badge, like the webview's: small, bold, on orange.
+/// The "BETA" badge: small, bold, on orange.
 pub(crate) fn beta() -> Div {
     div().ml_1p5().px(px(5.)).py(px(1.)).rounded(px(4.)).bg(rgb(0xb5652a)).text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child("BETA")
 }
 
-/// A small icon button in a header: grey, `hover` colour under the pointer, a tooltip.
-pub(crate) fn icon_button(id: &'static str, icon: &'static str, tip: SharedString, hover: u32) -> Stateful<Div> {
+/// A small icon button with a tooltip.
+pub(crate) fn icon_button(id: &'static str, icon: &'static str, tip: SharedString) -> gpui_kit::component::button::Button {
+    use gpui_kit::component::button::{Button, ButtonVariants as _};
     use gpui_kit::component::{Icon, Sizable as _};
-    div()
-        .id(id)
-        .size_7()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_md()
-        .cursor_pointer()
-        .text_color(rgb(color::muted()))
-        .hover(move |s| s.text_color(rgb(hover)).bg(rgb(color::hover())))
-        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
-        .child(Icon::default().path(icon).small())
+    let mut b = Button::new(id).ghost().small().cursor_pointer().icon(Icon::default().path(icon)).accessibility_label(tip.clone());
+    // (Its own tooltip is drawn in the window, under a video.)
+    b.interactivity().tooltip(tip::tip(tip));
+    b
 }
 
 /// A vertical scroll area with its scrollbar on a layer over it, as gpui-kit's own scrollable
 /// does. Added inside the scrolled element (`vertical_scrollbar`), the bar was part of the
-/// content: it moved away with it, its thumb stuck at the top. The caller sizes the wrapper
-/// this returns (flex_1, a width); `area` fills it. STREAMER_DEBUG_OLD_SCROLLBAR: the old way.
+/// content: it moved away with it, its thumb stuck at the top. The caller sizes the wrapper this
+/// returns (flex_1, a width); `area` fills it.
 #[track_caller]
-pub(crate) fn scroll_y(area: Stateful<Div>, handle: &ScrollHandle) -> Div {
-    use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
+pub(crate) fn scroll_y<H: gpui_kit::component::scroll::ScrollbarHandle + Clone>(area: impl IntoElement + Styled, handle: &H) -> Div {
+    use gpui_kit::component::scroll::Scrollbar;
     let wrap = div().relative().flex().flex_col().min_h_0().min_w_0();
-    if std::env::var_os("STREAMER_DEBUG_OLD_SCROLLBAR").is_some() {
-        return wrap.child(area.flex_1().min_h_0().vertical_scrollbar(handle));
-    }
     let bar = Scrollbar::vertical(handle).id(ElementId::CodeLocation(*std::panic::Location::caller())).viewport_from_layout();
     wrap.child(area.flex_1().min_h_0()).child(div().absolute().inset_0().child(bar))
 }
@@ -1333,6 +1459,8 @@ fn voice_link(v: &backseat_core::VoiceView, id: u64) -> &'static str {
         "connecting"
     } else if v.punched.contains(&id) {
         "punched"
+    } else if v.relayed.contains(&id) {
+        if v.relay_looks.contains(&id) { "relayed_looks" } else { "relayed" }
     } else {
         "direct"
     }
@@ -1345,12 +1473,14 @@ fn link_look(link: &str) -> Option<(&'static str, u32, &'static str)> {
         "punching" => ("icons/zap.svg", color::punching(), "voice.link_punching"),
         "connecting" => ("icons/loader-circle.svg", color::muted(), "voice.link_connecting"),
         "punched" => ("icons/link-2.svg", color::quiet(), "voice.link_punched"),
+        "relayed" => ("icons/server.svg", color::quiet(), "voice.link_relayed"),
+        "relayed_looks" => ("icons/server.svg", color::quiet(), "voice.link_relayed_looks"),
         _ => return None,
     })
 }
 
-/// A small icon for how a connection stands ("connecting", "punching", "punched"), with a
-/// tooltip; nothing when it is up the usual way. Quiet grey while it stays punched.
+/// A small icon for how a connection stands ("connecting", "punching", "punched", "relayed"), with a
+/// tooltip; nothing when it is up the usual way. Quiet grey while it stays punched or relayed.
 pub(crate) fn link_badge(id: String, link: &str) -> Option<Stateful<Div>> {
     use gpui_kit::component::{Icon, Sizable as _};
     let (icon, colour, tip) = link_look(link)?;
@@ -1359,38 +1489,7 @@ pub(crate) fn link_badge(id: String, link: &str) -> Option<Stateful<Div>> {
             .id(SharedString::from(id))
             .flex_none()
             .text_color(rgb(colour))
-            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(t(tip)).build(window, cx))
-            .child(Icon::default().path(icon).xsmall()),
-    )
-}
-
-/// `link_badge` for the side panel: its tip drawn by the shell to the pointer's left
-/// (`Shell::link_tip`), not as a tooltip, which would open to the right, under the video.
-fn side_link_badge(who: u64, link: &str, shell: WeakEntity<Shell>) -> Option<Stateful<Div>> {
-    use gpui_kit::component::{Icon, Sizable as _};
-    let (icon, colour, tip) = link_look(link)?;
-    Some(
-        div()
-            .id(SharedString::from(format!("voice-link-{who}")))
-            .flex_none()
-            .text_color(rgb(colour))
-            .on_mouse_move({
-                let shell = shell.clone();
-                move |e: &MouseMoveEvent, _, app| {
-                    let _ = shell.update(app, |this, cx| {
-                        this.link_tip = Some((who, tip, e.position));
-                        cx.notify();
-                    });
-                }
-            })
-            .on_hover(move |hovered: &bool, _, app| {
-                let _ = shell.update(app, |this, cx| {
-                    if !*hovered && this.link_tip.is_some_and(|(w, _, _)| w == who) {
-                        this.link_tip = None;
-                        cx.notify();
-                    }
-                });
-            })
+            .tooltip(crate::tip::tip(t(tip)))
             .child(Icon::default().path(icon).xsmall()),
     )
 }
@@ -1408,11 +1507,19 @@ fn with_moon(avatar: Div, idle: Option<u64>, bg: u32) -> Div {
 }
 
 /// "Away, 25 min" for a tooltip.
-fn idle_text(secs: u64) -> SharedString {
+pub(crate) fn idle_text(secs: u64) -> SharedString {
     match secs / 60 {
         0 => t("room.idle").into(),
         m @ 1..=59 => i18n::tf("room.idle_min", &[("m", &m)]).to_string().into(),
         m => i18n::tf("room.idle_hours", &[("h", &(m / 60)), ("m", &(m % 60))]).to_string().into(),
+    }
+}
+
+/// "1 h 42 min": how long someone is in voice, or streams.
+pub(crate) fn how_long(secs: u64) -> SharedString {
+    match secs / 60 {
+        m @ 0..=59 => i18n::tf("time.min", &[("m", &m)]).to_string().into(),
+        m => i18n::tf("time.hours", &[("h", &(m / 60)), ("m", &(m % 60))]).to_string().into(),
     }
 }
 
@@ -1422,10 +1529,15 @@ fn voice_avatar(name: &str, speaking: bool) -> Div {
     div().p(px(2.)).flex_none().rounded_full().border_2().border_color(rgb(if speaking { color::green() } else { color::side() })).child(avatar(name).size_6().text_xs())
 }
 
-fn avatar(name: &str) -> Div {
+/// A name's own colour, the same everywhere (people, rooms on the rail): seven of them.
+fn name_colour(name: &str) -> u32 {
     const COLORS: [u32; 7] = [0xc2622d, 0x3a8a5c, 0x5d5fa8, 0x7a4e9a, 0x2f7f95, 0x9a4e6b, 0x7a6a2e];
     let h = name.chars().fold(0u32, |h, c| h.wrapping_mul(31).wrapping_add(c as u32));
-    div().size_8().flex_none().rounded_full().bg(rgb(COLORS[(h % COLORS.len() as u32) as usize])).flex().items_center().justify_center().text_color(rgb(color::bright())).font_weight(FontWeight::BOLD).child(name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default())
+    COLORS[(h % COLORS.len() as u32) as usize]
+}
+
+fn avatar(name: &str) -> Div {
+    div().size_8().flex_none().rounded_full().bg(rgb(name_colour(name))).flex().items_center().justify_center().text_color(rgb(color::bright())).font_weight(FontWeight::BOLD).child(name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default())
 }
 
 impl Render for Shell {
@@ -1442,7 +1554,10 @@ impl Render for Shell {
         self.sync_tiles(window, cx);
         self.theater_chat_to_room(window, cx);
         self.sync_chat(cx);
-        self.chat_images();
+        self.box_to_chat(window, cx);
+        self.give_back_unsent(window, cx);
+        self.look_at_files(cx);
+        self.chat_images(cx);
         self.sync_dialog_window(cx);
         // In its own window (`dialog_window`) unless it is one drawn here.
         let dialog = if self.dialog_inline() { self.render_dialog(cx) } else { None };
@@ -1450,37 +1565,12 @@ impl Render for Shell {
         let inline = self.menus_inline();
         let menu = if inline { self.render_room_menu(cx) } else { None };
         let voice_menu = if inline { self.render_voice_menu(cx) } else { None };
-        let msg_menu = self.render_msg_menu(window, cx);
-        let game_menu = if inline { self.render_game_menu(window, cx) } else { None };
-        let link_menu = if inline { self.render_link_menu(window, cx) } else { None };
+        let msg_menu = if inline { self.render_msg_menu(cx) } else { None };
+        let game_menu = if inline { self.render_game_menu(cx) } else { None };
+        let watch_menu = if inline { self.render_watch_menu(cx) } else { None };
+        let link_menu = if inline { self.render_link_menu(cx) } else { None };
         let theater = self.theater_on();
         let lightbox = self.render_lightbox(cx);
-        // A tip whose icon is gone (the member left, or the connection is up the usual way
-        // now, or another room): no pointer leaves it, so it goes here.
-        if let Some((who, tip, _)) = self.link_tip {
-            let v = &self.snap.voice;
-            let shown = self.snap.connected && !self.join_shown() && v.members.contains(&who) && link_look(voice_link(v, who)).is_some_and(|(_, _, t)| t == tip);
-            if !shown {
-                self.link_tip = None;
-            }
-        }
-        let link_tip = self.link_tip.map(|(_, tip, at)| {
-            let right = (window.viewport_size().width - at.x - px(10.)).max(px(0.));
-            div()
-                .absolute()
-                .top(at.y + px(18.))
-                .right(right)
-                .max_w(px(220.))
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .bg(rgb(color::popup()))
-                .border_1()
-                .border_color(rgb(color::line()))
-                .text_xs()
-                .text_color(rgb(color::text()))
-                .child(t(tip))
-        });
         if self.join_shown() {
             return div().size_full().relative().font_family("Segoe UI").text_size(px(14.)).text_color(rgb(color::text())).child(self.render_join(window, cx)).children(dialog).into_any_element();
         }
@@ -1499,6 +1589,9 @@ impl Render for Shell {
             .children(self.dm_direct_bar(cx))
             // A member whose key is not the one known for their name: "Trust" (round 6).
             .children(self.key_bar(cx))
+            // Members we have no connection with because of their version.
+            .children(self.old_version_bar(cx))
+            .children(self.relay_missed_bar())
             // Theater mode: the highlighted stream on the whole window, nothing else.
             .when(theater, |d| d.child(self.theater_view(window, cx)))
             .when(!theater && self.narrow(), |d| d.child(self.narrow_body(window, cx)))
@@ -1522,25 +1615,25 @@ impl Render for Shell {
                     .child(if self.chat.home {
                         self.center_home(window, cx)
                     } else if self.snap.connected && !self.joining {
-                        if core::chats::enabled() { self.center_room(window, cx) } else { self.render_room(cx) }
+                        self.center_room(window, cx)
                     } else {
-                        self.main().into_any_element()
+                        self.main(cx).into_any_element()
                     })
                     // Search results in place of the people (on Home too).
-                    .when(self.search.open && (self.chat.home || self.snap.connected) && !self.joining && core::chats::enabled(), |d| d.child(self.search_column(cx)))
+                    .when(self.search.open && (self.chat.home || self.snap.connected) && !self.joining, |d| d.child(self.search_column(cx)))
                     // Stream-first with its history open: the chat in place of the people.
                     .when(!self.search.open && self.stream_first() && self.layout.history, |d| d.child(self.col_edge("history-edge", 2, cx)).child(self.history_column(window, cx)))
-                    .when(!self.search.open && !self.chat.home && self.snap.connected && !self.joining && self.people_shown() && self.snap.direct.is_none() && core::chats::enabled(), |d| d.child(self.col_edge("people-edge", 1, cx)).child(self.people_column(cx))),
+                    .when(!self.search.open && !self.chat.home && self.snap.connected && !self.joining && self.people_shown() && self.snap.direct.is_none(), |d| d.child(self.col_edge("people-edge", 1, cx)).child(self.people_column(cx))),
             ))
             .children(menu)
             .children(voice_menu)
+            .children(watch_menu)
             .children(msg_menu)
             .children(game_menu)
             .children(link_menu)
             .children(lightbox)
             // A sound or video file from the chat playing.
             .children(self.player_overlay(window, cx))
-            .children(link_tip)
             .children(dialog)
             .into_any_element()
     }
@@ -1548,7 +1641,104 @@ impl Render for Shell {
 
 // Icons (lucide): gpui-kit's default set for its components, plus the few this app uses that
 // the default set leaves out. Only these are in the exe, not the whole catalog.
-gpui_kit::assets::icon_assets!(ExtraIcons, [UserPlus, LogOut, Volume2, VolumeX, SquareArrowOutUpRight, PictureInPicture, Maximize, Plus, Settings, Monitor, Mic, MicOff, Headphones, HeadphoneOff, PhoneOff, Zap, Link2, MessageSquare, Send, AtSign, Play, Paperclip, File, Image, Users, SlidersHorizontal, MonitorOff, Activity, Gamepad2, ScreenShare, FolderOpen, TvMinimalPlay, Minimize]);
+gpui_kit::assets::icon_assets!(ExtraIcons, [Server, Link, Volume1, Clock, UserPlus, LogOut, Volume2, VolumeX, SquareArrowOutUpRight, PictureInPicture, Maximize, Plus, Settings, Monitor, Mic, MicOff, Headphones, HeadphoneOff, PhoneOff, Zap, Link2, MessageSquare, Send, AtSign, Play, Paperclip, File, Image, Users, SlidersHorizontal, MonitorOff, Activity, Gamepad2, ScreenShare, FolderOpen, TvMinimalPlay, Minimize, WifiOff, RefreshCw, TriangleAlert, X, Power, Pencil, LogIn, EyeOff, Reply, Ticket, Languages, User, Eye, Code, Shield, ShieldCheck]);
+
+/// Every icon the code names is in the exe: one that is not shows as nothing.
+#[cfg(test)]
+mod icon_tests {
+    use super::AssetSource as _;
+
+    // `core::prelude`'s: gpui brings its own `test` attribute.
+    #[::core::prelude::v1::test]
+    fn every_icon_is_there() {
+        let mut missing = std::collections::BTreeSet::new();
+        for (_, text) in super::sources() {
+            for part in text.split("\"icons/").skip(1) {
+                let path = format!("icons/{}", part.split('"').next().unwrap_or_default());
+                if path.ends_with(".svg") && !matches!(super::AppAssets.load(&path), Ok(Some(_))) {
+                    missing.insert(path);
+                }
+            }
+        }
+        assert!(missing.is_empty(), "not in the exe: {missing:?}");
+    }
+
+    /// A tooltip drawn by GPUI lies under a video (another window): each goes through `tip`,
+    /// which has a window of its own.
+    #[::core::prelude::v1::test]
+    fn no_tooltip_inside_the_window() {
+        let mark = concat!(".tool", "tip(");
+        for (path, text) in super::sources() {
+            for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with("//")) {
+                for after in line.split(mark).skip(1) {
+                    assert!(after.starts_with("tip(") || after.starts_with("tip::tip(") || after.starts_with("crate::tip::tip(") || after.starts_with("still("), "{}:{}: {line}", path.display(), n + 1);
+                }
+            }
+        }
+    }
+}
+
+/// Every source file of the app, for tests of the rules in ARCHITECTURE.md.
+#[cfg(test)]
+fn sources() -> Vec<(std::path::PathBuf, String)> {
+    let (mut dirs, mut out) = (vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")], vec![]);
+    while let Some(dir) = dirs.pop() {
+        for file in std::fs::read_dir(dir).unwrap() { // disk: a test's own
+            let path = file.unwrap().path();
+            if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap(); // disk: a test's own
+                out.push((path, text));
+            } else if path.is_dir() { // disk: a test's own
+                dirs.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// Files are touched in `disk` only, which says so when that is done on the window's thread
+/// (`chat::ui_thread`): drawing and clicks must not wait for a slow disk.
+#[cfg(test)]
+mod disk_tests {
+    /// What touches the disk in `text`, but its test modules and lines marked with `KEPT`.
+    fn found(text: &str) -> Vec<(usize, &str)> {
+        // (In two parts: this file is read too.)
+        const DISK: [&str; 11] = [concat!("std::", "fs"), concat!("fs", "::"), concat!("File::", "open"), concat!("File::", "create"), concat!("ImageReader::", "open"), concat!(".is_", "file()"), concat!(".is_", "dir()"), concat!(".exi", "sts()"), concat!(".meta", "data()"), concat!(".read_", "dir()"), concat!("Command::", "new")];
+        const KEPT: &str = "// disk: a test's own";
+        let (mut out, mut test, mut skip) = (vec![], false, false);
+        for (n, line) in text.lines().enumerate() {
+            if skip {
+                skip = line != "}";
+            } else if std::mem::replace(&mut test, line.trim() == "#[cfg(test)]") && line.starts_with("mod ") {
+                skip = !line.ends_with(';');
+            } else if !line.trim_start().starts_with("//") && !line.ends_with(KEPT) && DISK.iter().any(|d| line.contains(d)) {
+                out.push((n + 1, line.trim()));
+            }
+        }
+        out
+    }
+
+    #[::core::prelude::v1::test]
+    fn files_are_touched_in_one_module() {
+        let mut seen = 0;
+        for (path, text) in super::sources() {
+            if path.ends_with("disk.rs") {
+                assert!(!found(&text).is_empty(), "the search finds nothing where files are touched");
+                continue;
+            }
+            seen += 1;
+            assert_eq!(found(&text), [], "{}: files belong in disk.rs, called off the UI thread", path.display());
+        }
+        assert!(seen > 20);
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_search_sees_code_and_not_its_tests() {
+        let read = concat!("std::", "fs::read(p)");
+        let text = format!("fn a() {{\n    {read};\n}}\n// {read}\n#[cfg(test)]\nmod tests {{\n    {read}\n}}\n{read} // disk: a test's own\nfn b() {{ {read} }}\n");
+        assert_eq!(found(&text).iter().map(|f| f.0).collect::<Vec<_>>(), [2, 10]);
+    }
+}
 
 struct AppAssets;
 
@@ -1568,119 +1758,36 @@ impl AssetSource for AppAssets {
     }
 }
 
-/// GPUI (gpui-pre-windows 0.3.12, `handle_size_msg`) does not resize its drawing surface on the
-/// first WM_SIZE after the window was minimized (it counts on a call that is not there): a window
-/// that came back at another size, moved by Windows to another monitor meanwhile (the user's
-/// monitor turned off, 2026-12-06), drew only its old size, the rest see-through, until dragged.
-/// After that first WM_SIZE, the window's size now goes to GPUI once more, as a plain WM_SIZE
-/// (posted: GPUI is done with the first one by then). STREAMER_DEBUG_NO_RESTORE_RESIZE: not.
-fn resize_after_restore(hwnd: isize) {
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
-    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsZoomed, PostMessageW, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, WM_APP, WM_SIZE};
-    const AGAIN: u32 = WM_APP + 0x51;
-    static MINIMIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
-        unsafe {
-            if msg == AGAIN {
-                let mut r = RECT::default();
-                if GetClientRect(h, &mut r).is_ok() && r.right > 0 && r.bottom > 0 {
-                    let kind = if IsZoomed(h).as_bool() { SIZE_MAXIMIZED } else { SIZE_RESTORED };
-                    let size = ((r.bottom as u32 & 0xffff) << 16) | (r.right as u32 & 0xffff);
-                    eprintln!("window: size {}x{} again after a restore", r.right, r.bottom);
-                    return DefSubclassProc(h, WM_SIZE, WPARAM(kind as usize), LPARAM(size as isize));
-                }
-                return LRESULT(0);
-            }
-            let out = DefSubclassProc(h, msg, wp, lp);
-            if msg == WM_SIZE {
-                if wp.0 == SIZE_MINIMIZED as usize {
-                    MINIMIZED.store(true, Ordering::SeqCst);
-                } else if MINIMIZED.swap(false, Ordering::SeqCst) {
-                    let _ = PostMessageW(Some(h), AGAIN, WPARAM(0), LPARAM(0));
-                }
-            }
-            out
-        }
-    }
-    if std::env::var_os("STREAMER_DEBUG_NO_RESTORE_RESIZE").is_some() {
-        return;
-    }
-    unsafe {
-        let _ = SetWindowSubclass(HWND(hwnd as *mut _), Some(proc), 0x5153, 0);
-    }
-}
-
-/// A click in the main window (the chat's box, a button) takes the keyboard back from a video
-/// window: a click on a picture gives the video the keys (its own process: F11, Esc, T), and
-/// GPUI does not ask for them again, so the chat's box took no typing after it (2026-12-06).
-/// STREAMER_DEBUG_KEYS_STAY_IN_VIDEO: not (the spoiled variant).
-fn keys_back_on_click(hwnd: isize) {
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
-    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
-    use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN};
-    unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
-        unsafe {
-            if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) && GetFocus() != h {
-                if std::env::var_os("STREAMER_APP_TEST_GPUI").is_some() {
-                    eprintln!("window: keys back from a video window");
-                }
-                let _ = SetFocus(Some(h));
-            }
-            DefSubclassProc(h, msg, wp, lp)
-        }
-    }
-    if std::env::var_os("STREAMER_DEBUG_KEYS_STAY_IN_VIDEO").is_some() {
-        return;
-    }
-    unsafe {
-        let _ = SetWindowSubclass(HWND(hwnd as *mut _), Some(proc), 0x5155, 0);
-    }
-}
-
-fn hwnd() -> windows::Win32::Foundation::HWND {
-    windows::Win32::Foundation::HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _)
-}
-
 /// Whether we are in front: GPUI's "active" and, on Windows, also Windows' own foreground
 /// window being ours (or a dialog of ours). GPUI's alone could stay on with another program in
-/// front: a room's chat on screen then made no sound for a new message (2026-12-01; on the
-/// hidden desktop of the tests it is on throughout). STREAMER_DEBUG_GPUI_FRONT: GPUI's alone
-/// (the spoiled variant).
+/// front: a room's chat on screen then made no sound for a new message (2026-12-01; on the hidden
+/// desktop of the tests it is on throughout).
 fn in_front(active: bool) -> bool {
-    #[cfg(windows)]
-    if MAIN_HWND.load(Ordering::SeqCst) != 0 && std::env::var_os("STREAMER_DEBUG_GPUI_FRONT").is_none() {
-        use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetForegroundWindow, GA_ROOTOWNER};
-        let fg = unsafe { GetForegroundWindow() };
-        let ours = fg == hwnd() || unsafe { GetAncestor(fg, GA_ROOTOWNER) } == hwnd();
-        return active && ours;
-    }
-    active
+    active && (window::main() == 0 || window::is_front(window::main()))
 }
 
-fn window_visible() -> bool {
-    unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd()).as_bool() }
-}
+/// The main window was not shown yet: `place::first_show` does it.
+static FIRST_SHOW: AtomicBool = AtomicBool::new(true);
 
 /// Brings the main window back (the tray, a later start).
 pub fn show_main_window() {
-    use windows::Win32::UI::WindowsAndMessaging::*;
-    if MAIN_HWND.load(Ordering::SeqCst) == 0 {
+    let h = window::main();
+    if h == 0 {
         return;
     }
-    unsafe {
-        let h = hwnd();
-        let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
-        let _ = SetForegroundWindow(h);
+    if FIRST_SHOW.swap(false, Ordering::SeqCst) {
+        place::first_show(h);
+    } else {
+        window::show(h);
     }
+    window::to_front(h);
 }
 
 pub(crate) fn hide_main_window() {
-    use windows::Win32::UI::WindowsAndMessaging::*;
-    unsafe {
-        let _ = ShowWindow(hwnd(), SW_HIDE);
-    }
+    // A tooltip shown just then stayed on the desktop.
+    tip::clear();
+    place::keep(window::main(), true);
+    window::hide(window::main());
 }
 
 /// Tests only: STREAMER_APP_TEST_GPUI=close asks the window to close at +8 s (as its X
@@ -1691,10 +1798,7 @@ fn test_actions(cx: &mut Context<Shell>) {
     }
     cx.spawn(async move |_, cx: &mut AsyncApp| {
         cx.background_executor().timer(Duration::from_secs(8)).await;
-        unsafe {
-            use windows::Win32::UI::WindowsAndMessaging::*;
-            let _ = PostMessageW(Some(hwnd()), WM_CLOSE, Default::default(), Default::default());
-        }
+        window::ask_to_close(window::main());
         eprintln!("test: close asked");
         cx.background_executor().timer(Duration::from_secs(4)).await;
         show_main_window();
@@ -1704,9 +1808,14 @@ fn test_actions(cx: &mut Context<Shell>) {
 }
 
 fn main() {
+    // Started to write the dump of a crashed one: that and nothing else.
+    media::crash::write_if_asked();
     // Started as the video process of a watched stream: that and nothing else.
     #[cfg(windows)]
     media::videoproc::run_if_asked();
+    // Started to take one picture of our stream: that and nothing else.
+    #[cfg(windows)]
+    media::still::run_if_asked();
     // STREAMER_APP_TEST_PROFILE "export|FILE" (with the history; then quits) or "import|FILE"
     // (taken as "Import and restart" takes it; this start puts it in place): the settings'
     // buttons without Windows' file picker (a crutch, on purpose: no dialog on the hidden
@@ -1733,10 +1842,13 @@ fn main() {
     if settings().get("tray").and_then(|v| v.as_bool()) == Some(false) {
         core.close_to_tray.store(false, Ordering::SeqCst);
     }
+    core::stills::set_allowed(still_shared(&settings()));
     autostart::sync();
-    // Started with Windows: the window stays hidden; the tray (or a later start) shows it.
-    let hidden = autostart::started_by_windows() && std::env::var_os("STREAMER_DEBUG_AUTOSTART_SHOWN").is_none();
+    // Started with Windows and asked to stay in the tray: the window is hidden; the tray (or a
+    // later start) shows it.
+    let hidden = autostart::started_by_windows() && !autostart::opens_window();
     gpui_kit::application().with_assets(AppAssets).run(move |cx: &mut App| {
+        chat::ui_thread::starts_here();
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         // The saved colour theme (Graphite unless chosen), for our own drawing and for the
@@ -1752,32 +1864,30 @@ fn main() {
             t.tokens.button_danger_foreground = h(0xffffff).into();
             t.button_danger_foreground = h(0xffffff);
         }
-        // STREAMER_APP_TEST_SIZE "WxH": the window's size (tests of narrow windows).
-        let (w, h) = std::env::var("STREAMER_APP_TEST_SIZE").ok().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)))).unwrap_or((1280., 800.));
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(size(px(w), px(h)), cx)),
             titlebar: Some(TitlebarOptions { title: Some("Backseat".into()), ..Default::default() }),
-            show: !hidden,
-            focus: !hidden,
+            // Shown below, where it was left (`place`).
+            show: false,
+            focus: false,
             ..Default::default()
         };
         let c = core.clone();
         let opened = gpui_kit::open_window(options, cx, move |window, cx| {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            if let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) {
-                MAIN_HWND.store(h.hwnd.get(), Ordering::SeqCst);
-                resize_after_restore(h.hwnd.get());
-                keys_back_on_click(h.hwnd.get());
+            let main = window::of(window);
+            if main != 0 {
+                window::set_main(main);
+                window::resize_after_restore(main);
+                window::keys_back_on_click(main);
+                window::watch_drags(main);
                 // Video windows go inside the main window (the UI gives each a place).
-                media::present::set_default_parent(h.hwnd.get());
+                media::present::set_default_parent(main);
             }
             // Closing hides the window in the tray (the default); the tray's Quit ends the app.
             let close = c.clone();
             window.on_window_should_close(cx, move |_, cx| {
                 if close.close_to_tray.load(Ordering::SeqCst) {
                     // The window goes, and the microphone test with it.
-                    let c = close.clone();
-                    let _ = core::in_order(move || core::stop_mic_test(&c));
+                    core::set_mic_test(&close, false);
                     hide_main_window();
                     eprintln!("window: hidden in the tray");
                     return false;
@@ -1813,19 +1923,32 @@ fn main() {
             }
             shell
         });
-        if let Err(e) = opened {
-            eprintln!("window: {e}");
-            cx.quit();
-            return;
-        }
-        match tray::start(core.clone()) {
-            Ok(()) => eprintln!("tray: ready"),
-            Err(e) => eprintln!("tray: {e}"),
-        }
-        if hidden {
-            eprintln!("window: started with Windows, hidden in the tray");
-        } else {
-            cx.activate(true);
-        }
+        let core = core.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let opened = opened.await;
+            // Outside the update: showing it sends the window messages that need one.
+            if opened.is_ok() && !hidden && FIRST_SHOW.swap(false, Ordering::SeqCst) {
+                place::first_show(window::main());
+            }
+            cx.update(|cx| {
+                if let Err(e) = opened {
+                    eprintln!("window: {e}");
+                    cx.quit();
+                    return;
+                }
+                match tray::start(core) {
+                    Ok(()) => eprintln!("tray: ready"),
+                    Err(e) => eprintln!("tray: {e}"),
+                }
+                if hidden {
+                    eprintln!("window: started with Windows, hidden in the tray");
+                } else {
+                    cx.activate(true);
+                }
+            });
+        })
+        .detach();
     });
+    // What changed after the rooms were left (`leave_everything` waits for the rest).
+    core::state_written();
 }

@@ -1,7 +1,7 @@
 //! Who may send us files that come by themselves (0.5): nothing comes on its own until the
 //! user allows it, for a person (by their chat key: on every server and in direct
 //! connections), for a room (a direct connection counts as a room of its own: its pair), and
-//! a "no" for a person, a room or a whole server beats any "yes". A "no" stops only files
+//! a "no" for a person, a room, a whole server or everyone beats any "yes". A "no" stops only files
 //! that would come by themselves; "Download" for one file stays (the user's call, 2026-12-08).
 //! What comes by itself once allowed: pictures up to 5 MB (`chat::files::AUTO_IMAGE`).
 //!
@@ -20,6 +20,8 @@ pub enum Scope {
     Room(String),
     /// Every room of a server (its address).
     Server(String),
+    /// Everyone, everywhere, direct connections too: only ever a "no" (the switch in the settings).
+    Everyone,
 }
 
 impl Scope {
@@ -28,6 +30,7 @@ impl Scope {
             Scope::Person(k) => format!("person:{k}"),
             Scope::Room(r) => format!("room:{r}"),
             Scope::Server(s) => format!("server:{s}"),
+            Scope::Everyone => "everyone:".into(),
         }
     }
 
@@ -37,6 +40,7 @@ impl Scope {
             "person" => Some(Scope::Person(v.into())),
             "room" => Some(Scope::Room(v.into())),
             "server" => Some(Scope::Server(v.into())),
+            "everyone" => Some(Scope::Everyone),
             _ => None,
         }
     }
@@ -49,7 +53,7 @@ pub enum Right {
     Deny,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct File {
     #[serde(default)]
     rights: BTreeMap<String, Right>,
@@ -58,13 +62,10 @@ struct File {
     names: BTreeMap<String, String>,
 }
 
-fn path() -> Option<std::path::PathBuf> {
-    Some(crate::state_file()?.parent()?.join("file-rights.json"))
-}
-
 fn store() -> &'static Mutex<File> {
     static S: OnceLock<Mutex<File>> = OnceLock::new();
     S.get_or_init(|| {
+        chat::ui_thread::disk("reading the file rights");
         // A few tries: an antivirus may hold it a moment at the start.
         let read = |p: &std::path::Path| {
             let mut r = std::fs::read(p);
@@ -79,7 +80,7 @@ fn store() -> &'static Mutex<File> {
             }
             r
         };
-        let f = match path().and_then(|p| match read(&p) {
+        let f = match crate::paths::file_rights().and_then(|p| match read(&p) {
             Ok(b) => Some((p, b)),
             // There but not readable now (locked): never written over this run, its "no"s with
             // it (round 2 of the 0.5 review).
@@ -109,7 +110,8 @@ fn save(f: &File) {
     if NO_SAVE.load(std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    let Some(p) = path() else { return };
+    let Some(p) = crate::paths::file_rights() else { return };
+    chat::ui_thread::disk("writing the file rights");
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
     }
@@ -123,8 +125,13 @@ fn save(f: &File) {
     }
 }
 
+/// `set` off this thread, after those asked before: two quick clicks end as the last one.
+pub fn change(scope: Scope, right: Option<Right>, name: String) -> std::sync::mpsc::Receiver<()> {
+    crate::queue::add(crate::queue::Group::FileRights, move || set(&scope, right, &name))
+}
+
 /// Sets (or with None, takes away) a right; `name` is shown with it in the list.
-pub fn set(scope: &Scope, right: Option<Right>, name: &str) {
+fn set(scope: &Scope, right: Option<Right>, name: &str) {
     let mut f = store().lock().unwrap();
     let k = scope.key();
     match right {
@@ -139,7 +146,10 @@ pub fn set(scope: &Scope, right: Option<Right>, name: &str) {
             f.names.remove(&k);
         }
     }
-    save(&f);
+    // Written with the lock let go: menus drawn meanwhile ask for a right. (One writer: `change`.)
+    let now = f.clone();
+    drop(f);
+    save(&now);
     eprintln!("files: {} {}", scope.key().split(':').next().unwrap_or(""), match right {
         Some(Right::Allow) => "allowed",
         Some(Right::Deny) => "denied",
@@ -174,11 +184,12 @@ fn decide(rights: &BTreeMap<String, Right>, author: &str, room_scope: Option<&st
     let person = rights.get(&Scope::Person(author.into()).key()).copied();
     let room = room_scope.and_then(|r| rights.get(&Scope::Room(r.into()).key()).copied());
     let server = server.and_then(|s| rights.get(&Scope::Server(s.into()).key()).copied());
+    let everyone = rights.get(&Scope::Everyone.key()).copied();
     // STREAMER_DEBUG_FILES_ALLOW_WINS: a "yes" beats a "no" (the spoiled variant).
     if std::env::var_os("STREAMER_DEBUG_FILES_ALLOW_WINS").is_some() {
         return person == Some(Right::Allow) || room == Some(Right::Allow);
     }
-    if [person, room, server].contains(&Some(Right::Deny)) {
+    if [person, room, server, everyone].contains(&Some(Right::Deny)) {
         return false;
     }
     person == Some(Right::Allow) || room == Some(Right::Allow)
@@ -230,8 +241,16 @@ mod tests {
     }
 
     #[test]
+    fn a_no_to_everyone_is_for_direct_connections_too() {
+        let all = rights(&[(Scope::Everyone, Right::Deny), (Scope::Person("k".into()), Right::Allow), (Scope::Room("pair:12".into()), Right::Allow)]);
+        for (room, server) in [(Some("s|r"), Some("s")), (Some("pair:12"), None), (None, None)] {
+            assert!(!decide(&all, "k", room, server));
+        }
+    }
+
+    #[test]
     fn scopes_round_trip() {
-        for s in [Scope::Person("ab".into()), Scope::Room("ws://h:1/ws|CODE".into()), Scope::Room("pair:12".into()), Scope::Server("ws://h:1/ws".into())] {
+        for s in [Scope::Person("ab".into()), Scope::Room("ws://h:1/ws|CODE".into()), Scope::Room("pair:12".into()), Scope::Server("ws://h:1/ws".into()), Scope::Everyone] {
             assert_eq!(Scope::from_key(&s.key()), Some(s));
         }
     }

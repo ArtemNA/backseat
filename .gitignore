@@ -30,7 +30,5 @@ node_modules/
 # Local research and plan
 /docs/
 
-# Tauri build output
-
 # Separate repository: the deployable signaling server
 /deploy/

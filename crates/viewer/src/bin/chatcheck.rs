@@ -3,13 +3,17 @@
 //! each link stands and how many texts came from each member. With `--db` and `--key` it runs
 //! the chat itself (`chat::Engine`): `--script` says what to send when, and every message,
 //! delivery and member proven is printed. No windows, no sound.
+//! STREAMER_DEBUG_SCRIPT_FROM_LINK: the script's seconds count from the first member proven, not
+//! from the start: a text sent before anyone is there is refused, and on a slow machine the link
+//! can take longer than the first steps.
 //!
-//! For the stream over the one connection (0.4 O2): `--stream MODE` streams the test pattern;
+//! For the stream over the one connection (`media::link`): `--stream MODE` streams the test pattern;
 //! `--watch NAME --cycles N [--on S --off S]` watches NAME's stream N times (headless), each
 //! for S s, printing the frames each time; `--blast KB` sends that many KB a second of raw data
-//! on each link's file channel beside the texts (received bytes are printed); `--codecs
-//! h264,h265,av1` (with `--stream`): each time the last viewer leaves, the stream starts again
-//! with the next codec.
+//! on each link's file channel beside the texts (received bytes are printed).
+//!
+//! `--stills DIR` (with `--db` and `--key`) asks every member for a picture of their stream every
+//! 3 s; those that come are printed and written there as NUMBER.txt (a JPEG in base64).
 
 use media::chat::LinkState;
 use media::config::IceConfig;
@@ -18,7 +22,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: chatcheck --server ws://HOST:PORT/ws [--room NAME] [--name NAME] [--stun stun://HOST:PORT|none] [--seconds 30] [--leave-after 0] [--stream 720p30] [--watch NAME --cycles 20 --on 6 --off 3] [--blast KB] [--db PATH --key PATH [--script \"T:room:TEXT;T:dm:NAME:TEXT\"]]";
+/// Pictures of streams that came (`--stills`).
+static STILLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+const USAGE: &str = "usage: chatcheck --server ws://HOST:PORT/ws [--room NAME] [--name NAME] [--stun stun://HOST:PORT|none] [--seconds 30] [--leave-after 0] [--stream 720p30] [--watch NAME --cycles 20 --on 6 --off 3] [--blast KB] [--give PROFILE] [--db PATH --key PATH [--script \"T:room:TEXT;T:dm:NAME:TEXT\"] [--stills DIR]]";
 
 /// One scripted step at `at` s: a text to the room (`to` None) or privately to the member
 /// named; `kind` "share" (text: a file's path) or "getall" (download every file seen).
@@ -50,6 +57,39 @@ fn parse_script(s: &str) -> Vec<Step> {
         .collect()
 }
 
+/// `--give FILE`: gives that profile to who reads the code printed (`chat::handover`), as the
+/// app's "Add a phone" does, saying yes by itself. (Elsewhere the chat has no libcrypto.)
+#[cfg(windows)]
+fn give_profile(server: &str, file: &str, pass: Vec<String>) {
+    use chat::handover::{Giver, Invite, Link, Step};
+    struct Files(Weak<media::chat::ChatLinks>);
+    impl Link for Files {
+        fn send_data(&self, peer: u64, data: Vec<u8>) -> bool {
+            self.0.upgrade().is_some_and(|l| l.send_data(peer, data))
+        }
+        fn buffered(&self, peer: u64) -> Option<u64> {
+            self.0.upgrade()?.buffered(peer)
+        }
+    }
+    let invite = Invite::new(server).expect("a key");
+    println!("give: {}", invite.text());
+    let (s, _events) = Session::join_service(server, &invite.room(), "pc", pass).expect("joined");
+    let links = s.start_chat(IceConfig { stun: None, pinned: None, ..Default::default() }).expect("chat links");
+    let file = file.to_string();
+    let giver = Giver::new(invite, Files(Arc::downgrade(&links)), move || std::fs::read(&file).map_err(|e| e.to_string()));
+    let g = giver.clone();
+    links.on_text(move |peer, t| g.on_text(peer, &t));
+    while !giver.over() {
+        if let Step::Asked(who) = giver.step() {
+            println!("give: asked by {who}");
+            giver.answer(true);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    println!("give: {:?}", giver.step());
+    s.leave_and_wait(Duration::from_secs(1));
+}
+
 fn main() {
     media::init();
     let (mut server, mut room, mut name) = (None::<String>, "default".to_string(), "chat".to_string());
@@ -58,11 +98,14 @@ fn main() {
     let (mut db, mut key, mut script, mut downloads) = (None::<String>, None::<String>, String::new(), None::<String>);
     let mut caps: Vec<u64> = vec![];
     let (mut stream, mut watch, mut cycles, mut on, mut off, mut blast) = (None::<String>, None::<String>, 20u32, 6u64, 3u64, 0usize);
-    let mut codecs: Vec<String> = vec!["h264".into()];
-    // Voice: in it all along with a tone (`--voice HZ`), or joined and left N times
-    // (`--voice-cycles N --voice-on S --voice-off S`, a tone of `--voice` or 500 Hz).
-    let (mut voice_tone, mut voice_cycles, mut voice_on, mut voice_off) = (None::<f64>, 0u32, 6u64, 3u64);
+    // Voice: in it all along with a tone (`--voice HZ`).
+    let mut voice_tone = None::<f64>;
     let mut stream_kbit = 3000u32;
+    let mut stills = None::<String>;
+    #[cfg(windows)]
+    let mut give = None::<String>;
+    // Media waits for the chat's link proof, as in the app (`--prove 1`, with --db and --key).
+    let mut prove = false;
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < argv.len() {
@@ -71,13 +114,16 @@ fn main() {
             "--server" => server = Some(val),
             "--room" => room = val,
             "--name" => name = val,
-            "--stun" => ice = IceConfig { stun: (val != "none").then_some(val), turn: None, pinned: None },
+            "--stun" => ice = IceConfig { stun: (val != "none").then_some(val), ..IceConfig::default() },
             "--seconds" => seconds = val.parse().unwrap_or(30),
             "--leave-after" => leave_after = val.parse().unwrap_or(0),
             "--db" => db = Some(val),
             "--key" => key = Some(val),
             "--script" => script = val,
+            #[cfg(windows)]
+            "--give" => give = Some(val),
             "--downloads" => downloads = Some(val),
+            "--stills" => stills = Some(val),
             // File limits as the app sets them while live or in voice: "UP DOWN" bytes a second.
             "--stream" => stream = Some(val),
             "--watch" => watch = Some(val),
@@ -85,15 +131,9 @@ fn main() {
             "--on" => on = val.parse().unwrap_or(6),
             "--off" => off = val.parse().unwrap_or(3),
             "--blast" => blast = val.parse().unwrap_or(0),
-            "--codecs" => codecs = val.split(',').map(|c| c.trim().to_string()).collect(),
             "--voice" => voice_tone = val.parse().ok(),
-            "--voice-cycles" => voice_cycles = val.parse().unwrap_or(0),
-            "--voice-on" => voice_on = val.parse().unwrap_or(6),
-            "--voice-off" => voice_off = val.parse().unwrap_or(3),
+            "--prove" => prove = val == "1",
             "--kbit" => stream_kbit = val.parse().unwrap_or(3000),
-            // Tests only: this member's one connections through a relay capped at KBIT (what the
-            // other side sends waits in its queue), as the viewer's --debug-cap-kbit.
-            "--cap-kbit" => media::netsim::set_link_impairment(media::netsim::Impairment { cap_kbit: val.parse().unwrap_or(0), ..Default::default() }),
             "--caps" => caps = val.split([',', ' ']).filter_map(|x| x.parse().ok()).collect(),
             _ => {
                 eprintln!("{USAGE}");
@@ -106,6 +146,10 @@ fn main() {
         eprintln!("{USAGE}");
         std::process::exit(2);
     };
+    #[cfg(windows)]
+    if let Some(file) = give {
+        return give_profile(&server, &file, vec![room]);
+    }
     let started = Instant::now();
     // Tests only: STREAMER_DEBUG_NET_BLACKOUT and the like put this member's one connections
     // through the test relay (none when nothing is asked: `Impairment::active`).
@@ -118,51 +162,28 @@ fn main() {
         }
     };
     println!("chatcheck: joined as {}", s.id);
-    let chat = s.start_chat(ice.clone()).expect("chat links");
+    let chat = s.start_chat(ice).expect("chat links");
     if let Some(mode) = &stream {
         let cfg = media::config::HostConfig {
             mode: media::config::VideoMode::parse(mode).expect("mode"),
             kbit: stream_kbit,
-            codec: media::config::Codec::parse(&codecs[0]).expect("codec"),
+            codec: media::config::Codec::parse("h264").expect("codec"),
             keyframe_secs: 2,
             audio: true,
             audio_pid: None,
             audio_exclude: Vec::new(),
             source: media::config::Source::Bars,
-            ice: ice.clone(),
         };
-        match s.start_streaming(cfg.clone()) {
-            Ok(_) => println!("chatcheck: streaming {mode} {}", codecs[0]),
+        match s.start_streaming(cfg) {
+            Ok(_) => println!("chatcheck: streaming {mode} h264"),
             Err(e) => {
                 eprintln!("chatcheck: cannot stream: {e}");
                 std::process::exit(1);
             }
         }
-        if codecs.len() > 1 {
-            let (s, codecs) = (s.clone(), codecs.clone());
-            std::thread::spawn(move || {
-                let (mut i, mut had) = (0usize, false);
-                loop {
-                    std::thread::sleep(Duration::from_millis(100));
-                    let n = s.host().map_or(0, |h| h.viewer_count());
-                    if n > 0 {
-                        had = true;
-                    } else if had {
-                        had = false;
-                        i = (i + 1) % codecs.len();
-                        s.stop_streaming();
-                        let cfg = media::config::HostConfig { codec: media::config::Codec::parse(&codecs[i]).expect("codec"), ..cfg.clone() };
-                        match s.start_streaming(cfg) {
-                            Ok(_) => println!("chatcheck: streaming again, {}", codecs[i]),
-                            Err(e) => println!("chatcheck: cannot stream {}: {e}", codecs[i]),
-                        }
-                    }
-                }
-            });
-        }
     }
     if let Some(name) = watch.clone() {
-        let (s, chat, ice) = (s.clone(), chat.clone(), ice.clone());
+        let (s, chat) = (s.clone(), chat.clone());
         std::thread::spawn(move || {
             for k in 1..=cycles {
                 let t = Instant::now();
@@ -183,7 +204,7 @@ fn main() {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 println!("cycle {k} start");
-                let cfg = media::config::ViewerConfig { headless: true, ice: ice.clone(), ..Default::default() };
+                let cfg = media::config::ViewerConfig { headless: true, ..Default::default() };
                 match s.watch(id, cfg, None) {
                     Ok(w) => {
                         std::thread::sleep(Duration::from_secs(1));
@@ -192,10 +213,10 @@ fn main() {
                         let until = Instant::now() + Duration::from_secs(on.saturating_sub(1).max(1));
                         while Instant::now() < until {
                             std::thread::sleep(Duration::from_secs(1).min(until.saturating_duration_since(Instant::now())));
-                            println!("watch {k} at {} s frames {} link {}", started.elapsed().as_secs(), w.viewer.stats.frames.load(std::sync::atomic::Ordering::Relaxed) - f0, w.viewer.on_link());
+                            println!("watch {k} at {} s frames {} link true", started.elapsed().as_secs(), w.viewer.stats.frames.load(std::sync::atomic::Ordering::Relaxed) - f0);
                         }
                         let f1 = w.viewer.stats.frames.load(std::sync::atomic::Ordering::Relaxed);
-                        println!("cycle {k} frames {} in {} s, over the one connection {}", f1 - f0, on.saturating_sub(1).max(1), w.viewer.on_link());
+                        println!("cycle {k} frames {} in {} s, over the one connection true", f1 - f0, on.saturating_sub(1).max(1));
                     }
                     Err(e) => println!("cycle {k} watch failed: {e}"),
                 }
@@ -205,41 +226,24 @@ fn main() {
             println!("cycles done");
         });
     }
-    if voice_tone.is_some() || voice_cycles > 0 {
-        let (s, ice) = (s.clone(), ice.clone());
-        let cfg = media::voice::VoiceConfig { ice, test_tone: Some(voice_tone.unwrap_or(500.0)), silent: true, ..Default::default() };
+    if let Some(tone) = voice_tone {
+        let s = s.clone();
+        let cfg = media::voice::VoiceConfig { test_tone: Some(tone), silent: true, ..Default::default() };
         std::thread::spawn(move || {
-            if voice_cycles == 0 {
-                let v = match s.join_voice(cfg) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        println!("voice: cannot join: {e}");
-                        return;
-                    }
-                };
-                // Each second: each peer's loudest of the last moments, and whether linked.
-                loop {
-                    std::thread::sleep(Duration::from_secs(1));
-                    let heard: Vec<String> = v.peer_db().iter().map(|(id, db)| format!("{id}:{db:.0}:{}", v.is_linked(*id))).collect();
-                    println!("voice at {} s heard [{}]", started.elapsed().as_secs(), heard.join(" "));
+            let v = match s.join_voice(cfg) {
+                Ok(v) => v,
+                Err(e) => {
+                    println!("voice: cannot join: {e}");
+                    return;
                 }
+            };
+            // Each second: each peer's loudest of the last moments ("true": over the pair's
+            // one connection, as every voice is; the gates read it).
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let heard: Vec<String> = v.peer_db().iter().map(|(id, db)| format!("{id}:{db:.0}:true")).collect();
+                println!("voice at {} s heard [{}]", started.elapsed().as_secs(), heard.join(" "));
             }
-            std::thread::sleep(Duration::from_secs(4));
-            for k in 1..=voice_cycles {
-                println!("voice cycle {k} start");
-                match s.join_voice(cfg.clone()) {
-                    Ok(v) => {
-                        std::thread::sleep(Duration::from_secs(voice_on));
-                        // Each peer's loudest of the last moments, and whether over the one connection.
-                        let heard: Vec<String> = v.peer_db().iter().map(|(id, db)| format!("{id}:{db:.0}:{}", v.is_linked(*id))).collect();
-                        println!("voice cycle {k} heard [{}]", heard.join(" "));
-                    }
-                    Err(e) => println!("voice cycle {k} cannot join: {e}"),
-                }
-                s.leave_voice();
-                std::thread::sleep(Duration::from_secs(voice_off));
-            }
-            println!("voice cycles done");
         });
     }
     let data_in = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -251,6 +255,11 @@ fn main() {
             let me = chat::Identity::load_or_create(std::path::Path::new(&key)).expect("chat key");
             let store = chat::SqliteStore::open(std::path::Path::new(&db)).expect("chat store");
             let links: Weak<media::chat::ChatLinks> = Arc::downgrade(&chat);
+            let proofs = links.clone();
+            let stills_to = stills.clone();
+            if prove {
+                chat.require_proof();
+            }
             let e = Arc::new(chat::Engine::new(
                 me,
                 &name,
@@ -261,30 +270,49 @@ fn main() {
                         l.send_text(to, f);
                     }
                 },
-                |ev| match ev {
+                move |ev| match ev {
                     chat::Event::Message { msg, live } => {
                         let conv = if msg.conv.starts_with("dm:") { "dm" } else { "room" };
                         println!("chatmsg {} {conv} {} {}", if live { "live" } else { "sync" }, msg.name, msg.text);
                     }
                     chat::Event::Delivered { id, count } => println!("chatdelivered {id} {count}"),
-                    chat::Event::Peer { peer, name, .. } => println!("chatpeer {peer} {name}"),
-                    chat::Event::PeerGone { peer } => println!("chatpeergone {peer}"),
-                    chat::Event::File { file_id, state } => match state {
-                        chat::FileState::Done { path } => println!("chatfile {} done {}", &file_id[..8], path.display()),
-                        chat::FileState::Failed { why } => println!("chatfile {} failed {why}", &file_id[..8]),
-                        chat::FileState::Waiting { received } => println!("chatfile {} waiting {received}", &file_id[..8]),
-                        chat::FileState::Downloading { received, size, bps, limited } => println!("chatfile {} at {received} of {size} ({} KB/s{})", &file_id[..8], bps / 1024, if limited { ", limited" } else { "" }),
-                        chat::FileState::Remote => {}
-                    },
-                    chat::Event::Upload { file_id, peer, sent, size } => {
-                        if sent == size {
-                            println!("chatupload {} to {peer} done {size}", &file_id[..8]);
+                    chat::Event::Peer { peer, name, .. } => {
+                        println!("chatpeer {peer} {name}");
+                        if let (Some(l), Some(on)) = (proofs.upgrade(), media::chat::current_link()) {
+                            l.proven_on(peer, &on);
                         }
                     }
+                    chat::Event::Invited { peer, name, .. } => println!("chatinvited {peer} {name}"),
+                    chat::Event::PeerGone { peer } => println!("chatpeergone {peer}"),
+                    chat::Event::File { file, state } => match state {
+                        chat::FileState::Done { path } => println!("chatfile {} done {}", file.short(), path.display()),
+                        chat::FileState::Failed { why } => println!("chatfile {} failed {why}", file.short()),
+                        chat::FileState::Waiting { received } => println!("chatfile {} waiting {received}", file.short()),
+                        chat::FileState::Downloading { received, size, bps, limited } => println!("chatfile {} at {received} of {size} ({} KB/s{})", file.short(), bps / 1024, if limited { ", limited" } else { "" }),
+                        chat::FileState::Remote => {}
+                    },
+                    chat::Event::Upload { file, peer, sent, size } => {
+                        if sent == size {
+                            println!("chatupload {} to {peer} done {size}", file.short());
+                        }
+                    }
+                    chat::Event::Cancelled { id } => println!("chatcancelled {id}"),
+                    chat::Event::Read => println!("chatread"),
+                    chat::Event::Folded { .. } => println!("chatfolded"),
+                    chat::Event::Busy { peer, since, now } => println!("chatbusy {peer} {since:?} {now}"),
+                    chat::Event::Hidden { rooms } => println!("chathidden {}", rooms.iter().filter(|r| r.on).count()),
                     chat::Event::Direct { name, what, .. } => println!("chatdirect {what} from {name}"),
+                    chat::Event::StillAsked { peer } => println!("chatstillasked {peer}"),
+                    chat::Event::Still { peer, ms, jpeg } => {
+                        let n = STILLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        println!("chatstill {n} from {peer} taken {ms} ms ago, {} long", jpeg.len());
+                        if let Some(dir) = &stills_to {
+                            let _ = std::fs::write(std::path::Path::new(dir).join(format!("{n}.txt")), jpeg);
+                        }
+                    }
                     chat::Event::KeyChanged { name, .. } => println!("chatkeychanged {name}"),
+                    chat::Event::TooOld { peer } => println!("chattooold {peer}"),
                     chat::Event::InBetween { name, .. } => println!("chatinbetween {name}"),
-                    chat::Event::Seen { .. } => {}
                 },
             ));
             println!("chatcheck: chat as {}", &e.my_key()[..12]);
@@ -309,6 +337,12 @@ fn main() {
                     }
                     fn buffered(&self, peer: u64) -> Option<u64> {
                         self.0.upgrade()?.buffered(peer)
+                    }
+                    fn max_file(&self, peer: u64) -> Option<u64> {
+                        self.0.upgrade()?.relay_limits(peer).map(|a| a.max_file)
+                    }
+                    fn chat(&self, peer: u64) -> bool {
+                        self.0.upgrade().and_then(|l| l.relay_limits(peer)).is_none_or(|a| a.chat)
                     }
                 }
                 e.attach_files(Arc::new(L(Arc::downgrade(&chat))), d.into());
@@ -344,14 +378,27 @@ fn main() {
     }
     let mut steps = parse_script(&script);
     let t0 = Instant::now();
+    // Since when the script runs; None: nobody is there yet.
+    let mut script_t0 = std::env::var_os("STREAMER_DEBUG_SCRIPT_FROM_LINK").is_none().then_some(t0);
     let mut n = 0u64;
+    let mut next_still = Duration::ZERO;
     let mut next_print = Duration::from_secs(1);
     loop {
         std::thread::sleep(Duration::from_millis(500));
         let el = t0.elapsed();
         if let Some(e) = &engine {
             e.tick();
-            for st in steps.iter_mut().filter(|st| !st.done && el.as_secs() >= st.at) {
+            if stills.is_some() && el >= next_still {
+                next_still = el + Duration::from_secs(3);
+                for (peer, _, _) in e.peers() {
+                    println!("chatstill asked {peer} {}", e.ask_still(peer));
+                }
+            }
+            if script_t0.is_none() && !e.peers().is_empty() {
+                script_t0 = Some(Instant::now());
+                println!("chatcheck: the script starts, {:.1} s after the start", el.as_secs_f64());
+            }
+            for st in steps.iter_mut().filter(|st| !st.done && script_t0.is_some_and(|t| t.elapsed().as_secs() >= st.at)) {
                 st.done = true;
                 if st.kind == "share" {
                     // Hashing a big file takes a while: off this loop.
@@ -365,7 +412,7 @@ fn main() {
                 if st.kind == "getall" {
                     for m in e.history(e.room(), None, 1000) {
                         for f in m.files {
-                            match e.download(&f.file_id) {
+                            match e.download(&f.key()) {
                                 Ok(()) => println!("chatget {} {}", &f.file_id[..8], f.name),
                                 Err(err) => println!("chatget err {err}"),
                             }
@@ -431,7 +478,10 @@ fn main() {
             indirect.sort();
             let indirect: Vec<String> = indirect.iter().map(|x| x.to_string()).collect();
             let peers: Vec<String> = s.peers().iter().filter(|p| p.id != s.id).map(|p| format!("{}={}", p.id, p.name)).collect();
-            println!("chat: t {} links [{}] got [{}] away [{}] peers [{}] direct [{}] data out {} KB in {} KB", el.as_secs(), states.join(" "), counts.join(" "), away.join(" "), peers.join(" "), indirect.join(" "), data_out / 1024, data_in.load(std::sync::atomic::Ordering::Relaxed) / 1024);
+            let relayed: Vec<String> = chat.states().iter().filter(|(id, _)| chat.relay_limits(*id).is_some()).map(|(id, _)| id.to_string()).collect();
+            let mut ways: Vec<String> = chat.stream_ways().iter().map(|(id, ok)| format!("{id}:{}", if *ok { "yes" } else { "no" })).collect();
+            ways.sort();
+            println!("chat: t {} links [{}] got [{}] away [{}] peers [{}] direct [{}] relay [{}] data out {} KB in {} KB streams [{}]", el.as_secs(), states.join(" "), counts.join(" "), away.join(" "), peers.join(" "), indirect.join(" "), relayed.join(" "), data_out / 1024, data_in.load(std::sync::atomic::Ordering::Relaxed) / 1024, ways.join(" "));
         }
     }
     if let Some(e) = &engine {

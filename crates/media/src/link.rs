@@ -13,41 +13,17 @@
 //!   the pair's one SRTP encoder ("replay"), and everything in that direction with it;
 //! - the answering side sets each transceiver from the offer to sendrecv before asking for
 //!   its sink pad (`sink_N` binds to m-line N), else webrtcbin refuses the pad.
-//!
-//! Which members have it: "m/v" (`VERSION`) to each member; only 0.4 answers. One that does
-//! not answer in `DECIDE_AFTER` is an older version, and the chat link with it is the old one
-//! (`crate::chat`). STREAMER_DEBUG_NO_UNIFIED: as 0.3.1 (never says it, ignores "m/"): the
-//! spoiled variant for the gate, and a stand-in for an old peer.
 
+use crate::config::Codec;
 use gst::prelude::*;
 use gst_webrtc::{WebRTCRTPTransceiver, WebRTCRTPTransceiverDirection as Dir};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// The version of this connection told to others ("m/v").
-/// What the one connection is, as 0.4 said it: "1".
-pub const VERSION: &str = "1";
-
-static PROOFS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// A tool with no chat (host.exe, viewer.exe: tests only) proves nothing on its links: it says
-/// it is a 0.4 one, whose media goes without proofs.
-pub fn no_proofs() {
-    PROOFS.store(false, Ordering::SeqCst);
-}
-
 /// Our version as told to members ("m/v"): "2" from 0.5 (its media only over a link it proved
-/// itself on: `ChatLinks::strict`), "1" from 0.4 and from tools with no chat.
-pub fn version() -> &'static str {
-    if PROOFS.load(Ordering::SeqCst) {
-        "2"
-    } else {
-        "1"
-    }
-}
-/// A member that has not told its version by then is an older one.
-pub const DECIDE_AFTER: Duration = Duration::from_secs(2);
+/// itself on); 0.4 said "1", and is not talked to.
+pub const VERSION: &str = "2";
 
 pub const VOICE_PT: i32 = 111;
 pub const SOUND_PT: i32 = 110;
@@ -75,6 +51,16 @@ pub fn video_pt(codec: &str) -> u32 {
     }
 }
 
+/// The stream formats both descriptions of a connection name. A program names all three; a
+/// browser only those it shows (Safari on an iPhone 13: no AV1).
+fn video_codecs(ours: &str, theirs: &str) -> Vec<Codec> {
+    let names = |sdp: &str, c: Codec| {
+        let map = format!("a=rtpmap:{} {}/", video_pt(c.short()), c.rtp_name()).to_ascii_lowercase();
+        sdp.lines().any(|l| l.trim().to_ascii_lowercase().starts_with(&map))
+    };
+    [Codec::Av1, Codec::H265, Codec::H264].into_iter().filter(|c| names(ours, *c) && names(theirs, *c)).collect()
+}
+
 /// Which stream a received payload type belongs to.
 pub fn route_of(pt: i32) -> Option<Route> {
     match pt {
@@ -83,16 +69,6 @@ pub fn route_of(pt: i32) -> Option<Route> {
         SOUND_PT => Some(Route::Sound),
         _ => None,
     }
-}
-
-/// Test only: a stream of a payload type nothing takes is left unlinked, as before the fix.
-fn no_drop_unknown() -> bool {
-    std::env::var_os("STREAMER_DEBUG_LINK_KEEP_UNKNOWN_UNLINKED").is_some()
-}
-
-/// No one connection: behave as 0.3.1 (tests).
-pub fn off() -> bool {
-    std::env::var_os("STREAMER_DEBUG_NO_UNIFIED").is_some()
 }
 
 /// The (payload type, its RTX payload type) pairs a description names: "a=fmtp:X apt=Y".
@@ -125,7 +101,7 @@ fn completed_map(map: Option<&gst::StructureRef>, pairs: &[(u32, u32)]) -> Optio
 /// payload types, but webrtcbin gives its retransmission elements a map with one RED of them
 /// (109, AV1's), while the video's RED encoder sends 101 (H.264's) whatever the format: the
 /// sender kept no video packet to resend and answered no NACK (0 of 144 asked, against 56 of
-/// 56 on a stream's own connection, which has one format). Every loss of the pair's video went
+/// 56 on a connection with one format). Every loss of the pair's video went
 /// unrepaired (a friend's 0.1-0.3%, broken frames until a key frame, 2026-12-11). Here each
 /// retransmission element's map gets every pair the descriptions name. Read off the thread
 /// that set the map: webrtcbin may hold its own lock there, and reading its descriptions takes
@@ -264,8 +240,7 @@ impl Media {
         for (i, (r, src)) in self.srcs.iter().enumerate() {
             let t = webrtc.emit_by_name::<Option<WebRTCRTPTransceiver>>("get-transceiver", &[&(i as i32)]).ok_or_else(|| format!("the offer has no m-line {i} ({r:?})"))?;
             t.set_property("direction", Dir::Sendrecv);
-            // What this side sends gets its FEC as the offering side's does (`accept` alone
-            // sends none: the answering side may be the one streaming).
+            // What this side sends gets its FEC as the offering side's does.
             match r {
                 Route::Video => {
                     t.set_property("do-nack", true);
@@ -283,12 +258,6 @@ impl Media {
 /// A key frame request going up (GstForceKeyUnit, as webrtcbin and depayloaders send it).
 pub fn is_key_request(ev: &gst::EventRef) -> bool {
     ev.type_() == gst::EventType::CustomUpstream && ev.structure().is_some_and(|s| s.name() == "GstForceKeyUnit")
-}
-
-/// Key frame requests cross between the pipelines (STREAMER_DEBUG_LINK_NO_KEY_BRIDGE: they
-/// do not, the spoiled variant: the host never heard one).
-pub fn key_bridge() -> bool {
-    std::env::var_os("STREAMER_DEBUG_LINK_NO_KEY_BRIDGE").is_none()
 }
 
 /// Pushes a packet from another pipeline into `src`: its caps when they change, never its
@@ -340,12 +309,13 @@ pub struct Peer {
     sent: [std::sync::atomic::AtomicBool; 3],
     failed: [std::sync::atomic::AtomicBool; 3],
     /// Where each route's packets come from in our other pipeline (the host's branch): key
-    /// frame requests from the other side go up to it, as they go up from webrtcbin to the
-    /// encoder on a connection of its own.
+    /// frame requests from the other side go up to it.
     senders: Mutex<Vec<(Route, gst::glib::WeakRef<gst::Element>)>>,
     /// The current connection sits on a punched hole.
     hole: std::sync::atomic::AtomicBool,
-    /// The current connection is up right now (`crate::ice::live`): read often (the UI), no
+    /// Whether a hole is being punched for the pair now (`crate::chat` sets it).
+    pub(crate) probing: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
+    /// The current connection is up right now (`crate::ice::ready`): read often (the UI), no
     /// property read of webrtcbin.
     live: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// The current connection's other side proved who it is on it (the chat's link proof,
@@ -357,8 +327,13 @@ pub struct Peer {
     /// The connection's jitter buffers and their routes: each watch sets up those there
     /// already (`set_receiver`), not only those made for it.
     jbs: Mutex<Vec<(Route, gst::glib::WeakRef<gst::Element>)>>,
+    /// What may go through while the current connection is on the relay (`crate::chat`'s
+    /// `on_path`); None: a direct one.
+    relay: Mutex<Option<protocol::relay::Allow>>,
     /// When media was last taken in by the current connection (`ms`): the watchdog's half.
     pushed: AtomicU64,
+    /// Since when it has gone in with no second's pause.
+    pushing_since: AtomicU64,
     /// When an RTP or RTCP packet last left the current connection's socket (`crate::ice::rtp_out`).
     rtp_out: Mutex<Option<Arc<AtomicU64>>>,
 }
@@ -393,11 +368,6 @@ fn group(r: Route) -> u8 {
         Route::Voice => 0,
         Route::Video | Route::Sound => 1,
     }
-}
-
-/// STREAMER_DEBUG_LINK_SSRC_PER_WATCH: each watch its own SSRC, as before (tests).
-fn ssrc_per_watch() -> bool {
-    std::env::var_os("STREAMER_DEBUG_LINK_SSRC_PER_WATCH").is_some()
 }
 
 /// `sample` as packet of `c`'s source (`Continuous`); a new one for the route when `c` is None.
@@ -452,32 +422,31 @@ impl Peer {
     pub fn send(&self, route: Route, sample: &gst::Sample) -> bool {
         // Not before the connection is up: before its descriptions its pads are not linked
         // inside, and the first packet in stopped our appsrc for good (not-linked): the voice,
-        // which starts with the join, never went (the stream starts on one already up).
-        // STREAMER_DEBUG_LINK_SEND_EARLY: sent at once, as before (tests).
-        static EARLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        // `live` read under the `now` lock: attach sets `live` before `now`, so a send that
-        // holds the old `now` sees the new connection's (not yet live) flag and drops one
-        // packet, never pushes into an unnegotiated connection (review 2026-12-03).
+        // which starts with the join, never went (the stream starts on one already up). `live` read
+        // under the `now` lock: attach sets `live` before `now`, so a send that holds the old `now`
+        // sees the new connection's (not yet live) flag and drops one packet, never pushes into an
+        // unnegotiated connection (review 2026-12-03).
         let now = self.now.lock().unwrap();
-        if !self.live() && !*EARLY.get_or_init(|| std::env::var_os("STREAMER_DEBUG_LINK_SEND_EARLY").is_some()) {
+        if !self.live() {
             return false;
         }
-        // Not to someone not proven on this connection (STREAMER_DEBUG_MEDIA_UNPROVEN: as before).
-        if !self.proven() {
+        // Not to someone not proven on this connection.
+        if !self.proven() || !self.allows(route) {
             return false;
         }
         let Some(src) = now.as_ref().and_then(|(_, m)| m.srcs.iter().find(|(r, _)| *r == route).map(|(_, s)| s)) else { return false };
         let i = ROUTES.iter().position(|x| *x == route).unwrap_or(0);
-        let r = if ssrc_per_watch() {
-            push(src, sample)
-        } else {
-            match continue_source(&mut self.continuous.lock().unwrap()[i], sample) {
-                Some(s) => push(src, &s),
-                None => push(src, sample),
-            }
+        let r = match continue_source(&mut self.continuous.lock().unwrap()[i], sample) {
+            Some(s) => push(src, &s),
+            None => push(src, sample),
         };
         if r.is_ok() {
-            self.pushed.store(ms(), Ordering::Relaxed);
+            let now = ms();
+            // The start first: `stuck` between the two would see media going in since long ago.
+            if now.saturating_sub(self.pushed.load(Ordering::Acquire)) >= 1000 {
+                self.pushing_since.store(now, Ordering::Relaxed);
+            }
+            self.pushed.store(now, Ordering::Release);
         }
         // The first packet of each route, and each failure while it goes on, said once.
         if !self.sent[i].swap(true, Ordering::Relaxed) || (r.is_err() && !self.failed[i].swap(true, Ordering::Relaxed)) {
@@ -486,16 +455,45 @@ impl Peer {
         r.is_ok()
     }
 
+    /// The current connection is on the relay, and what may go through it.
+    pub fn relay(&self) -> Option<protocol::relay::Allow> {
+        *self.relay.lock().unwrap()
+    }
+
+    pub(crate) fn set_relay(&self, allow: Option<protocol::relay::Allow>) {
+        *self.relay.lock().unwrap() = allow;
+    }
+
+    /// The most kbit/s of our stream that may go now; None: any (`Allow::phone_kbit`).
+    pub fn stream_most(&self) -> Option<u32> {
+        self.relay().map(|a| a.phone_kbit).filter(|k| *k > 0)
+    }
+
+    /// Whether `route`'s media may go now: a relay takes what the server allows on it.
+    pub fn allows(&self, route: Route) -> bool {
+        self.relay().is_none_or(|a| match route {
+            Route::Voice => a.voice,
+            Route::Video | Route::Sound => a.stream,
+        })
+    }
+
     /// The current connection, if any.
     pub fn webrtc(&self) -> Option<gst::Element> {
         self.now.lock().unwrap().as_ref().map(|(w, _)| w.clone())
     }
 
+    /// The stream formats agreed with the other side; None before both descriptions are there.
+    pub fn video_codecs(&self) -> Option<Vec<Codec>> {
+        let w = self.webrtc()?;
+        let sdp = |p: &str| w.property::<Option<gst_webrtc::WebRTCSessionDescription>>(p).and_then(|d| d.sdp().as_text().ok());
+        Some(video_codecs(&sdp("current-local-description")?, &sdp("current-remote-description")?))
+    }
+
     /// The other side proved who it is on the current connection (the chat's link proof); no
     /// media goes to it or is taken from it before (rounds 4 and 5 of the review, the user's
-    /// call). STREAMER_DEBUG_MEDIA_UNPROVEN: always, as before.
+    /// call), where proofs are asked for (`ChatLinks::require_proof`).
     pub fn proven(&self) -> bool {
-        std::env::var_os("STREAMER_DEBUG_MEDIA_UNPROVEN").is_some() || self.proven.lock().unwrap().as_ref().is_some_and(|p| p.load(Ordering::SeqCst))
+        self.proven.lock().unwrap().as_ref().is_some_and(|p| p.load(Ordering::SeqCst))
     }
 
     /// The current connection is up right now, from a flag (for the UI, read often).
@@ -512,6 +510,11 @@ impl Peer {
     /// The current connection sits on a punched hole.
     pub fn on_hole(&self) -> bool {
         self.hole.load(Ordering::Relaxed)
+    }
+
+    /// A hole is being punched for the pair now.
+    pub fn punching(&self) -> bool {
+        self.probing.get().is_some_and(|f| f())
     }
 
     /// `r` takes what comes on `route` and the routes with it (the stream: video and sound;
@@ -556,7 +559,6 @@ impl Peer {
     /// The connection `webrtc` (just made, playing) is the one now.
     pub(crate) fn attach(self: &Arc<Self>, webrtc: &gst::Element, media: &Media, hole: bool, proven: Arc<std::sync::atomic::AtomicBool>) {
         *self.proven.lock().unwrap() = Some(proven);
-        let bridge = key_bridge();
         // Key frame requests (the other side's PLI, which webrtcbin sends up as
         // GstForceKeyUnit) end at our appsrc: on to the sender's pipeline. Without this the
         // host never heard one over the one connection (0 against 136 on its own, 5% loss).
@@ -564,7 +566,7 @@ impl Peer {
             let (me, route) = (Arc::downgrade(self), *route);
             src.static_pad("src").unwrap().add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
                 let Some(ev) = info.event() else { return gst::PadProbeReturn::Ok };
-                if bridge && is_key_request(ev) {
+                if is_key_request(ev) {
                     let to = me.upgrade().and_then(|p| p.senders.lock().unwrap().iter().find(|(r, _)| *r == route).and_then(|(_, w)| w.upgrade()));
                     if let Some(to) = to {
                         to.send_event(ev.clone());
@@ -591,9 +593,12 @@ impl Peer {
             return false;
         }
         let now = ms();
-        let pushed = self.pushed.load(Ordering::Relaxed);
+        let pushed = self.pushed.load(Ordering::Acquire);
         let Some(out) = self.rtp_out.lock().unwrap().as_ref().map(|o| o.load(Ordering::Relaxed)) else { return false };
-        pushed > 0 && now.saturating_sub(pushed) < 1000 && now.saturating_sub(out) >= after.as_millis() as u64
+        // As long as media has gone in: at a start after a pause the last one out is old while
+        // the first packet is still on its way, and a good link was made anew.
+        let since = self.pushing_since.load(Ordering::Relaxed);
+        nothing_leaves(now, pushed, since, out, after.as_millis() as u64)
     }
 
     /// The connection `webrtc` closed: nothing goes to it any more (unless a newer one is in).
@@ -606,7 +611,7 @@ impl Peer {
 
     /// Takes what comes on `webrtc` (the connection with `who`): each stream to whoever
     /// takes its route (`Receiver`), else nowhere; each jitter buffer told its route.
-    pub(crate) fn receive(self: &Arc<Self>, pipeline: &gst::Pipeline, webrtc: &gst::Element, who: u64) {
+    pub(crate) fn receive(self: &Arc<Self>, pipeline: &gst::Pipeline, webrtc: &gst::Element, who: u64, proven: Arc<std::sync::atomic::AtomicBool>) {
         static STREAMS: AtomicU64 = AtomicU64::new(1);
         let (p, me) = (pipeline.downgrade(), Arc::downgrade(self));
         // Each stream's sink here, by its pad: taken away with the pad (the pair's connection
@@ -636,7 +641,7 @@ impl Peer {
                 eprintln!("link: {who} sends payload type {pt}, which is nothing of ours; dropped ({caps})");
                 let sink = gst::ElementFactory::make("fakesink").property("sync", false).property("async", false).build();
                 if let Ok(sink) = sink {
-                    if !no_drop_unknown() && p.add(&sink).is_ok() {
+                    if p.add(&sink).is_ok() {
                         let _ = sink.sync_state_with_parent();
                         let _ = pad.link(&sink.static_pad("sink").unwrap());
                         added.lock().unwrap().insert(pad.name().to_string(), sink);
@@ -647,7 +652,7 @@ impl Peer {
             let stream = STREAMS.fetch_add(1, Ordering::Relaxed);
             eprintln!("link: {who} sends {route:?} (payload type {pt}, stream {stream})");
             let sink = gst_app::AppSink::builder().sync(false).async_(false).enable_last_sample(false).qos(false).build();
-            let me = me.clone();
+            let (me, proven) = (me.clone(), proven.clone());
             sink.set_callbacks(
                 gst_app::AppSinkCallbacks::builder()
                     .new_sample(move |s| {
@@ -655,7 +660,8 @@ impl Peer {
                         let Some(peer) = me.upgrade() else { return Ok(gst::FlowSuccess::Ok) };
                         // Nothing taken from someone not proven on this connection: someone in
                         // between could send its own voice or video under their name.
-                        if !peer.proven() {
+                        // This connection's own word: two are up while the pair moves (`crate::chat`'s relay).
+                        if !proven.load(Ordering::SeqCst) || !peer.allows(route) {
                             return Ok(gst::FlowSuccess::Ok);
                         }
                         match peer.receiver_for(route) {
@@ -761,9 +767,36 @@ pub fn mlines(sdp: &str) -> String {
     sdp.lines().filter_map(|l| l.strip_prefix("m=")).filter_map(|l| l.split(' ').next()).collect::<Vec<_>>().join(" ")
 }
 
+/// `Peer::stuck` in numbers (ms): media went in within the last second and without a pause for
+/// `after`, and nothing went out for `after`.
+fn nothing_leaves(now: u64, pushed: u64, since: u64, out: u64, after: u64) -> bool {
+    pushed > 0 && now.saturating_sub(pushed) < 1000 && now.saturating_sub(since) >= after && now.saturating_sub(out) >= after
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Media that starts after a pause is not "stuck" while its first packet is on its way.
+    #[test]
+    fn a_start_after_a_pause_is_not_stuck() {
+        assert!(!nothing_leaves(100_000, 100_000, 100_000, 90_000, 5000), "just started");
+        assert!(nothing_leaves(105_000, 104_990, 100_000, 90_000, 5000), "5 s in, nothing out");
+        assert!(!nothing_leaves(105_000, 104_990, 100_000, 104_995, 5000), "it goes out");
+        assert!(!nothing_leaves(105_000, 103_000, 100_000, 90_000, 5000), "nothing goes in now");
+    }
+
+    /// A browser without AV1 leaves it out of its description; its other payload types there
+    /// (RED under 101, a "100" that is something else) are not taken for a format.
+    #[test]
+    fn only_the_formats_both_sides_name() {
+        let app = "a=rtpmap:96 H264/90000\r\na=rtpmap:98 H265/90000\r\na=rtpmap:100 AV1/90000\r\n";
+        assert_eq!(video_codecs(app, app), vec![Codec::Av1, Codec::H265, Codec::H264]);
+        let iphone = "a=rtpmap:96 H264/90000\r\na=rtpmap:98 h265/90000\r\na=rtpmap:100 VP8/90000\r\na=rtpmap:101 red/90000\r\n";
+        assert_eq!(video_codecs(app, iphone), vec![Codec::H265, Codec::H264]);
+        assert_eq!(video_codecs(iphone, app), vec![Codec::H265, Codec::H264]);
+        assert_eq!(video_codecs(app, ""), vec![]);
+    }
 
     /// The pairs of the one connection's video m-line (as webrtcbin offered it, 2026-12-11), and
     /// webrtcbin's map completed with the RED payload types it lacked.

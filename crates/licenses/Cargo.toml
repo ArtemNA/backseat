@@ -1,0 +1,10 @@
+[package]
+name = "licenses"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# A tool of the build, never shipped: the license texts of the crates in a program.
+[dependencies]
+serde_json = "1"

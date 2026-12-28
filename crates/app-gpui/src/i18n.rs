@@ -24,14 +24,9 @@ static STRINGS: LazyLock<Table> = LazyLock::new(|| {
 static LANG: Mutex<String> = Mutex::new(String::new());
 
 /// The first of the user's Windows display languages this app has, two letters ("uk" from
-/// "uk-UA"). The display languages, not the regional format: the webview UI follows them too.
+/// "uk-UA"). The display languages, not the regional format.
 fn system_language() -> Option<&'static str> {
-    use windows::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
-    let (mut count, mut len) = (0u32, 0u32);
-    unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, None, &mut len).ok()? };
-    let mut buf = vec![0u16; len as usize];
-    unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, Some(windows::core::PWSTR(buf.as_mut_ptr())), &mut len).ok()? };
-    String::from_utf16_lossy(&buf).split('\0').filter(|l| !l.is_empty()).find_map(|l| known(&l.chars().take(2).collect::<String>().to_lowercase()))
+    crate::system::languages().iter().find_map(|l| known(&l.chars().take(2).collect::<String>().to_lowercase()))
 }
 
 fn known(id: &str) -> Option<&'static str> {
@@ -61,13 +56,13 @@ pub fn current() -> String {
     LANG.lock().unwrap().clone()
 }
 
-/// The language picker: saves it like the webview does ("lang" in the state file).
+/// The language picker: saves it ("lang" in the state file).
 pub fn set_language(id: &str) {
     let Some(id) = known(id) else { return };
     set_current(id);
-    let mut state = core::state_load();
-    state.insert("lang".into(), serde_json::Value::String(id.into()));
-    let _ = core::state_save(&serde_json::Value::Object(state).to_string());
+    core::state_update(|state| {
+        state.insert("lang".into(), serde_json::Value::String(id.into()));
+    });
 }
 
 fn lookup(key: &str) -> String {
@@ -104,7 +99,7 @@ pub fn tf(key: &str, vars: &[(&str, &dyn std::fmt::Display)]) -> SharedString {
     out.into()
 }
 
-/// Upper case, as the webview's CSS shows labels ("text-transform: uppercase").
+/// Upper case, for labels.
 pub fn tu(key: &str) -> SharedString {
     lookup(key).to_uppercase().into()
 }
@@ -137,13 +132,11 @@ mod tests {
             }
         }
         // Keys used in the code: t("..."), tf("...", tu("...").
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        for f in std::fs::read_dir(dir).unwrap().flatten() {
+        for (f, text) in crate::sources() {
             // This file only defines them (and its comments show examples).
-            if f.file_name() == "i18n.rs" {
+            if f.ends_with("i18n.rs") {
                 continue;
             }
-            let text = std::fs::read_to_string(f.path()).unwrap_or_default();
             for call in ["t(\"", "tf(\"", "tu(\""] {
                 for (at, _) in text.match_indices(call) {
                     // A call of its own, not the end of another name ("set_setting(\"").
@@ -152,7 +145,7 @@ mod tests {
                     }
                     let key = text[at + call.len()..].split('"').next().unwrap_or_default();
                     if !STRINGS["en"].contains_key(key) {
-                        missing.push(format!("{}: {key}", f.file_name().to_string_lossy()));
+                        missing.push(format!("{}: {key}", f.display()));
                     }
                 }
             }

@@ -7,6 +7,15 @@ use std::time::Duration;
 /// Empty: off. STREAMER_KEEP_ALIVE_URL overrides it.
 const KEEP_ALIVE_URL: &str = "";
 const KEEP_ALIVE_EVERY: Duration = Duration::from_secs(4 * 60);
+/// A request that has no answer by then is given up, and the next one comes in its time.
+const KEEP_ALIVE_WITHIN: Duration = Duration::from_secs(30);
+
+/// One keep-alive request: the answer's status, or why there is none. The whole of it, from the
+/// name lookup to the answer, takes at most `within`.
+fn keep_alive_once(url: &str, within: Duration) -> Result<u16, String> {
+    let config = ureq::Agent::config_builder().timeout_global(Some(within)).http_status_as_error(false).build();
+    ureq::Agent::new_with_config(config).get(url).call().map(|r| r.status().as_u16()).map_err(|e| e.to_string())
+}
 
 fn keep_alive() {
     let url = std::env::var("STREAMER_KEEP_ALIVE_URL").unwrap_or_else(|_| KEEP_ALIVE_URL.to_string());
@@ -18,12 +27,32 @@ fn keep_alive() {
     println!("server: keep-alive request to {url} every {} s", every.as_secs());
     std::thread::spawn(move || loop {
         std::thread::sleep(every);
-        match ureq::get(&url).call() {
-            Ok(r) if r.status().is_success() => println!("server: keep-alive ok"),
-            Ok(r) => eprintln!("server: keep-alive got {}", r.status()),
+        match keep_alive_once(&url, KEEP_ALIVE_WITHIN) {
+            Ok(200..=299) => println!("server: keep-alive ok"),
+            Ok(status) => eprintln!("server: keep-alive got {status}"),
             Err(e) => eprintln!("server: keep-alive failed: {e}"),
         }
     });
+}
+
+/// How long a stopping server looks for the one that takes its members over; the hosting service
+/// ends the process 30 s after asking it to stop.
+const HAND_OVER_WITHIN: Duration = Duration::from_secs(20);
+
+/// Where the server that replaces this one answers: this server's own public address
+/// (`https://host`). Not set: off.
+fn handoff_url() -> Option<String> {
+    std::env::var("STREAMER_HANDOFF_URL").ok().filter(|u| !u.is_empty())
+}
+
+/// Returns when the hosting service asks the process to stop.
+async fn asked_to_stop() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        term.recv().await;
+        return;
+    }
+    std::future::pending().await
 }
 
 #[tokio::main]
@@ -51,7 +80,26 @@ async fn main() {
             eprintln!("server: owner-only rooms without STREAMER_TEMP_SECRET: only the listed rooms open");
         }
     }
-    let server = server::Server::with_rooms(server::Config::default(), temp, owner_only);
+    // The relay (TURN), off unless STREAMER_TURN is set. A mistake in its settings leaves it off
+    // and the server running: rooms and direct connections need none of it.
+    let relay = match server::turn::Config::from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("server: {e}; the relay is off");
+            None
+        }
+    };
+    match &relay {
+        None => println!("server: relay off"),
+        Some(c) => println!("server: relay on: {:?}, {:?}, a month's limit {}", c.order, protocol::relay::Allow { phone_kbit: c.phone.kbit, ..c.allow }, c.budget.as_ref().map_or("none".into(), |b| format!("{} GB", b.bytes / server::turn::GB))),
+    }
+    if relay.as_ref().is_some_and(|c| matches!(&c.rooms, server::turn::Rooms::Some { codes, signed: false } if codes.is_empty())) {
+        eprintln!("server: relay on, but STREAMER_TURN_ROOMS names no room: none may use it");
+    }
+    let server = server::Server::with_relay(server::Config::default(), temp, owner_only, relay);
+    if let Some(Err(e)) = std::env::var("STREAMER_SOURCE_URL").ok().filter(|u| !u.is_empty()).map(|u| server.set_source(u.trim())) {
+        eprintln!("server: STREAMER_SOURCE_URL: {e}; the pages link to Backseat's own code");
+    }
     let listener = match tokio::net::TcpListener::bind(&listen).await {
         Ok(l) => l,
         Err(e) => {
@@ -71,7 +119,33 @@ async fn main() {
             last = now;
         }
     });
-    if let Err(e) = server::serve(listener, server).await {
-        eprintln!("server: {e}");
+    // Still serving while it hands over: until then nobody's connection breaks.
+    tokio::select! {
+        r = tokio::spawn(server::serve(listener, server.clone())) => eprintln!("server: {r:?}"),
+        _ = asked_to_stop() => {
+            println!("server: asked to stop, {} peers", server.peer_count());
+            if let Some(url) = handoff_url() {
+                server.hand_over(&url, HAND_OVER_WITHIN).await;
+            }
+        }
+    }
+    // Not a return: that would wait for requests still running.
+    std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without a limit the thread waits for good and asks no more.
+    #[test]
+    fn a_keep_alive_request_that_hangs_is_given_up() {
+        // Takes the connection (the system does, before accept) and never answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", silent.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(keep_alive_once(&url, Duration::from_millis(300))));
+        let answer = rx.recv_timeout(Duration::from_secs(10)).expect("still waiting after 10 s");
+        assert!(answer.is_err(), "{answer:?}");
     }
 }

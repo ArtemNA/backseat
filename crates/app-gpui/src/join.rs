@@ -1,14 +1,14 @@
 //! The join form: make a room, join one by its invite code, or a direct connection (beta)
 //! where two people swap two texts (or short codes for them) through any messenger.
-//! Same rules as the webview UI's form (app.js, renderJoinForm and renderDirectSteps).
 
 use crate::i18n::{t, tf, tu};
-use crate::{color, settings, set_setting, Room, Shell};
+use crate::ui::Keyed as _;
+use crate::{background, color, settings, set_setting, Room, Shell};
 use backseat_core as core;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
-use gpui_kit::component::IndexPath;
+use gpui_kit::component::{Icon, IndexPath, Sizable as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::Disableable as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -51,6 +51,11 @@ pub struct Step {
 
 pub struct Join {
     pub open: bool,
+    /// The first page: the name and the two ways in. What a way needs (a code, a room's name)
+    /// is asked for on its own page.
+    pub start: bool,
+    /// A code that came with an invite's link: shown as said, not typed.
+    pub invited: bool,
     pub mode: Mode,
     pub role: Role,
     pub server: Entity<InputState>,
@@ -62,6 +67,8 @@ pub struct Join {
     /// Our text to send, read only.
     pub outgoing: Entity<TextareaState>,
     pub error: Option<String>,
+    /// Said on the first page while there is no room (`Shell::say_state_lost`).
+    pub note: Option<SharedString>,
     pub busy: bool,
     pub step: Step,
     /// The direct connection is ours to close the form for once it connects.
@@ -70,11 +77,14 @@ pub struct Join {
     pub copied: Option<&'static str>,
     /// An invite code to put in the code field at the next draw (it needs the window).
     pub pending_code: Option<String>,
+    /// The secret of the invite we go by, and its room (`invite_secret`): kept with the room before
+    /// the join, which takes it.
+    pub secret: Option<(String, String)>,
     /// A server to put in the server field at the next draw (an invite's unknown server).
     pub pending_server: Option<String>,
     /// The page's scroll, so a tall form (the direct texts) scrolls inside the window.
     pub scroll: ScrollHandle,
-    /// The language, also on the form (as the webview had it), and its listener.
+    /// The language, also on the form, and its listener.
     pub lang: Entity<SelectState<Vec<SharedString>>>,
     _lang_sub: Subscription,
 }
@@ -84,16 +94,19 @@ fn lang_row() -> usize {
     crate::i18n::LANGS.iter().position(|(id, _)| *id == now).unwrap_or(0)
 }
 
+/// The box for the direct connection's long text: four whole lines, and nothing of the
+/// next one under its lower border.
+fn code_box(state: &Entity<TextareaState>) -> Textarea {
+    Textarea::new(state).h(px(90.)).overflow_hidden()
+}
+
 // Rooms made here are named by a random invite code (Crockford base32, 12 symbols, about
 // 60 bits): nobody finds them by guessing. Older rooms are plain names anyone can type.
 const CODE_ABC: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 pub fn new_code() -> String {
     let mut b = [0u8; 12];
-    unsafe {
-        use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
-        let _ = BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-    }
+    crate::system::random(&mut b);
     b.iter().map(|x| CODE_ABC[(x & 31) as usize] as char).collect()
 }
 
@@ -103,17 +116,29 @@ pub fn is_code(room: &str) -> bool {
 }
 
 /// The https page for a room's invite, on the room's own server (ws -> http, wss -> https).
-/// A temporary room's page (`/t/`) also shows when it ends, and names it.
-pub fn invite_link(r: &Room) -> String {
+/// A temporary room's page (`/t/`) also shows when it ends, and names it. The room's `secret`
+/// (`chat::secret`) comes after "#", which no browser sends to a server.
+pub fn invite_link(r: &Room, secret: Option<&str>) -> String {
     let rest = r.server.strip_prefix("ws").unwrap_or(&r.server);
     let host = rest.split("://").nth(1).unwrap_or_default().split('/').next().unwrap_or_default();
     let proto = rest.split("://").next().unwrap_or_default();
     // A temporary room's link (/t/, with its end); a lasting signed one is an ordinary room's.
+    let secret = secret.map(|s| format!("#k={s}")).unwrap_or_default();
     if protocol::temp::ends(&r.room).is_some() {
-        let title = r.title.as_deref().map(|t| format!("?title={}", percent_encode(t))).unwrap_or_default();
-        return format!("http{proto}://{host}/t/{}{title}", fmt_code(&r.room));
+        // The "&" ends the name for a version before 0.6.0-beta.5, which reads on past the "#".
+        let title = r.title.as_deref().map(|t| format!("?title={}{}", percent_encode(t), if secret.is_empty() { "" } else { "&" })).unwrap_or_default();
+        return format!("http{proto}://{host}/t/{}{title}{secret}", fmt_code(&r.room));
     }
-    format!("http{proto}://{host}/j/{}", fmt_code(&r.room))
+    format!("http{proto}://{host}/j/{}{secret}", fmt_code(&r.room))
+}
+
+/// The secret a link carries (`invite_link`; the app's own link has it as `&k=`), also in the
+/// middle of a pasted message.
+pub fn parse_secret(link: &str) -> Option<String> {
+    link.rmatch_indices("k=").filter(|(i, _)| link[..*i].ends_with(['#', '&', '?'])).find_map(|(i, _)| {
+        let v: String = link[i + 2..].chars().take_while(char::is_ascii_alphanumeric).collect();
+        chat::secret::parse_secret(&v)
+    })
 }
 
 fn percent_encode(s: &str) -> String {
@@ -216,11 +241,10 @@ fn looks_like_short(v: &str) -> bool {
 }
 
 /// Whether an invite's server is one we already use (a built-in server, the settings', or a
-/// saved room's): only then the app goes there by itself. Spoiled:
-/// STREAMER_DEBUG_TRUST_ANY_SERVER.
+/// saved room's): only then the app goes there by itself.
 pub fn server_known<'a>(server: &str, built_in: bool, ours: impl IntoIterator<Item = &'a str>) -> bool {
     let same = |a: &str| a.trim().trim_end_matches('/').eq_ignore_ascii_case(server.trim().trim_end_matches('/'));
-    built_in || std::env::var_os("STREAMER_DEBUG_TRUST_ANY_SERVER").is_some() || ours.into_iter().any(same)
+    built_in || ours.into_iter().any(same)
 }
 
 pub fn show_short(c: &str) -> String {
@@ -282,20 +306,24 @@ impl Join {
         });
         Join {
             open: false,
+            start: true,
+            invited: false,
             mode: Mode::Create,
             role: Role::Invite,
             server: cx.new(|cx| InputState::new(window, cx).default_value(server)),
-            name: cx.new(|cx| InputState::new(window, cx).placeholder(t("connect.name")).default_value(name)),
+            name: cx.new(|cx| InputState::new(window, cx).placeholder(t("join.name_hint")).default_value(name)),
             title: cx.new(|cx| InputState::new(window, cx).placeholder(t("join.room_title"))),
             code: cx.new(|cx| InputState::new(window, cx).placeholder("K7Q2-9XMB-4TQ1")),
             incoming: cx.new(|cx| TextareaState::new(window, cx).rows(4)),
             outgoing: cx.new(|cx| TextareaState::new(window, cx).rows(4)),
             error: None,
+            note: None,
             busy: false,
             step: Step::default(),
             direct_open: false,
             copied: None,
             pending_code: None,
+            secret: None,
             pending_server: None,
             scroll: ScrollHandle::new(),
             lang,
@@ -311,8 +339,44 @@ impl Shell {
 
     pub fn open_join(&mut self, cx: &mut Context<Self>) {
         self.join.open = true;
+        self.join.start = true;
+        // Left by the join before (by code, by a link, direct): the form showed that page again.
+        self.join.mode = Mode::Create;
+        self.join.invited = false;
         self.join.error = None;
         cx.notify();
+    }
+
+    /// The form shows its first page: the ways in.
+    pub(crate) fn first_page(&self) -> bool {
+        let j = &self.join;
+        j.start && j.mode == Mode::Create && !j.busy && j.error.is_none()
+    }
+
+    /// "Back": to the first page, then to the rooms there are.
+    pub(crate) fn join_back(&mut self, cx: &mut Context<Self>) {
+        // With no rooms the form stays whatever is pressed: its first page then.
+        if self.join.start && (self.snap.connected || !self.rooms.is_empty()) {
+            self.join.open = false;
+        } else {
+            self.join.start = true;
+            self.join.invited = false;
+            self.join.mode = Mode::Create;
+        }
+        self.join.error = None;
+        cx.notify();
+    }
+
+    /// One of the first page's ways in.
+    fn way_in(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        self.join.start = false;
+        self.join.invited = false;
+        self.set_mode(mode, cx);
+        // Straight to typing: the name first, if there is none yet.
+        let field = if self.field(&self.join.name.clone(), cx).is_empty() { &self.join.name } else { match mode { Mode::Create => &self.join.title, _ => &self.join.code } };
+        if mode != Mode::Direct {
+            field.clone().update(cx, |i, cx| i.focus(window, cx));
+        }
     }
 
     fn field(&self, state: &Entity<InputState>, cx: &App) -> String {
@@ -353,13 +417,19 @@ impl Shell {
                     cx.notify();
                     return;
                 }
-                Room { server, room: new_code(), name, title: Some(title) }
+                let room = new_code();
+                self.join.secret = Some((room.clone(), chat::secret::new_secret()));
+                Room { server, room, name, title: Some(title) }
             }
             Mode::Code => match parse_code(&self.field(&self.join.code.clone(), cx)) {
                 // A pasted link names its server: the room is on that one.
                 Some(code) => {
                     let pasted = self.field(&self.join.code.clone(), cx);
                     let server = core::built_in().map(String::from).or_else(|| parse_server(&pasted)).unwrap_or(server);
+                    // (None in the field: it may be the code of the link that opened this form.)
+                    if let Some(s) = parse_secret(&pasted) {
+                        self.join.secret = Some((code.clone(), s));
+                    }
                     Room { server, room: code, name, title: parse_title(&pasted) }
                 }
                 None => {
@@ -377,12 +447,23 @@ impl Shell {
         self.join_room(room, cx);
     }
 
+    /// The secret of the invite that brought us to `r`, taken for its join.
+    pub(crate) fn secret_for(&mut self, r: &Room) -> Option<String> {
+        self.join.secret.take_if(|(room, _)| *room == r.room).map(|(_, s)| s)
+    }
+
     /// Joins from the form; on success the form closes and the room is saved.
     fn join_room(&mut self, r: Room, cx: &mut Context<Self>) {
         self.join.busy = true;
         let core = self.core.clone();
         let room = r.clone();
-        let task = cx.background_executor().spawn(async move { core::connect(&core, &room.server, &room.room, &room.name, room.title.as_deref()) });
+        let secret = self.secret_for(&r);
+        let task = background::run(cx, "joining", move || {
+            if let Some(s) = secret {
+                core::chats::came_with_secret(&room.room, &s);
+            }
+            core::connect(&core, &room.server, &room.room, &room.name, room.title.as_deref())
+        });
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
@@ -391,11 +472,12 @@ impl Shell {
                     Ok(()) => {
                         s.current = Some(r.clone());
                         s.remember(&r);
-                        let mut state = core::state_load();
-                        state.insert("join".into(), r.to_json());
-                        let _ = core::state_save(&serde_json::Value::Object(state).to_string());
+                        core::state_update(|state| {
+                            state.insert("join".into(), r.to_json());
+                        });
                         s.join.open = false;
-                        s.error = None;
+                        s.clear_problem();
+                        s.failed = None;
                     }
                     Err(e) => s.join.error = Some(s.join_error(&r.room, &e)),
                 }
@@ -417,10 +499,10 @@ impl Shell {
         self.join.error = None;
         self.join.step.making = true;
         let core = self.core.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = background::run(cx, "the invite", move || {
             let text = core::direct_invite(&core, &name)?;
             let code = short_code_for(&text);
-            Ok::<_, String>((text, code))
+            Ok((text, code))
         });
         cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
             let result = task.await;
@@ -448,7 +530,7 @@ impl Shell {
         self.join.error = None;
         self.join.step.making = true;
         let core = self.core.clone();
-        let task = cx.background_executor().spawn(async move { core::direct_accept(&core, &pasted_text(&pasted)?) });
+        let task = background::run(cx, "connecting", move || core::direct_accept(&core, &pasted_text(&pasted)?));
         cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
             let result = task.await;
             let _ = this.update_in(cx, |s, _, cx| {
@@ -479,10 +561,10 @@ impl Shell {
         self.join.error = None;
         self.join.step.making = true;
         let core = self.core.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = background::run(cx, "the answer", move || {
             let text = core::direct_answer(&core, &pasted_text(&pasted)?, &name)?;
             let code = short_code_for(&text);
-            Ok::<_, String>((text, code))
+            Ok((text, code))
         });
         cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| {
             let result = task.await;
@@ -535,55 +617,129 @@ impl Shell {
         let mode = j.mode;
         let back = self.snap.connected || !self.rooms.is_empty();
         let label = |text: SharedString| div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::muted())).child(text);
-        let server_row = core::built_in().is_none() && mode != Mode::Direct;
-        // Like the webview: the darkest page, the form a card on it, fields darker than the card.
-        crate::scroll_y(div().id("join-page").size_full().bg(rgb(color::rail())).overflow_y_scroll().track_scroll(&self.join.scroll).child(div().min_h_full().flex().flex_col().items_center().child(
+        // A test (or a direct connection ending) sets the way itself: its page then.
+        let start = self.first_page();
+        let server_row = core::built_in().is_none() && mode != Mode::Direct && !start;
+        let name = div().flex().flex_col().gap_2().child(label(tu("connect.name"))).child(Input::new(&j.name));
+        let way = |id: &'static str, icon: &'static str, title: &str, about: &str, main: bool| {
             div()
-                .my_auto()
-                .py_8()
-                .flex_none()
+                .id(id)
+                .keyed()
+                .px_4()
+                .py(px(14.))
+                .flex()
+                .items_center()
+                .gap(px(14.))
+                .rounded_lg()
+                .border_1()
+                .border_color(rgb(color::strong()))
+                .bg(rgb(color::soft()))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(color::hover())))
+                .child(div().size_10().flex_none().rounded_full().flex().items_center().justify_center().bg(rgb(if main { color::accent() } else { color::select() })).text_color(rgb(if main { color::on_accent() } else { color::bright() })).child(Icon::default().path(icon).size_5()))
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(t(title))).child(div().text_size(px(13.)).text_color(rgb(color::muted())).child(t(about))))
+                .child(crate::ui::chevron("icons/chevron-right.svg"))
+        };
+        let hero = |title: SharedString, about: Option<SharedString>| div().flex().flex_col().gap_1p5().child(div().text_size(px(22.)).font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(title)).children(about.map(|a| div().text_color(rgb(color::muted())).child(a)));
+        let red = |e: SharedString| div().p_2().rounded_md().bg(rgb(0x3b2326)).text_color(rgb(0xffb4b4)).child(e);
+        let error = j.error.clone().map(|e| red(e.into()));
+        let note = j.note.clone().filter(|_| self.rooms.is_empty()).map(red);
+        let page = if start {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(18.))
+                .child(hero("Backseat".into(), Some(t("join.about"))))
+                .children(note)
+                .child(name)
                 .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(way("m-code", "icons/ticket.svg", "join.code_mode", "join.code_about", true).on_click(cx.listener(|s, _, w, cx| s.way_in(Mode::Code, w, cx))))
+                        .child(way("m-create", "icons/plus.svg", "join.create_mode", "join.create_about", false).on_click(cx.listener(|s, _, w, cx| s.way_in(Mode::Create, w, cx)))),
+                )
+                .child(
+                    div().flex().justify_center().child(
+                        div()
+                            .id("m-direct")
+                            .keyed()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .text_size(px(13.))
+                            .text_color(rgb(color::link()))
+                            .hover(|s| s.underline())
+                            .child(Icon::default().path("icons/zap.svg").small())
+                            .child(t("join.direct"))
+                            .child(crate::beta())
+                            .on_click(cx.listener(|s, _, w, cx| s.way_in(Mode::Direct, w, cx))),
+                    ),
+                )
+        } else {
+            let title = match mode {
+                Mode::Create => t("join.create_mode"),
+                Mode::Code if j.invited => t("join.invited"),
+                Mode::Code => t("join.code_mode"),
+                Mode::Direct => t("join.direct"),
+            };
+            let about = match mode {
+                Mode::Code if j.invited => Some(tf("join.invited_about", &[("code", &j.code.read(cx).value())])),
+                Mode::Create => Some(t("join.create_about")),
+                _ => None,
+            };
+            let submit = (mode != Mode::Direct).then(|| {
+                Button::new("join-submit")
+                    .cursor_pointer()
+                    .primary()
+                    .disabled(self.join.busy)
+                    .label(t(if self.join.busy { "direct.connecting" } else if mode == Mode::Create { "join.create" } else { "join.enter" }))
+                    .on_click(cx.listener(|s, _, _, cx| s.submit(cx)))
+            });
             div()
-                .w(px(440.))
-                .p(px(28.))
-                .rounded(px(12.))
-                .bg(rgb(color::main()))
                 .flex()
                 .flex_col()
                 .gap(px(14.))
-                .child(div().text_size(px(20.)).font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(t("connect.title")))
-                .when(server_row, |d| d.child(label(tu("connect.server"))).child(sunk(Input::new(&j.server))))
-                .child(label(tu("connect.name")))
-                .child(sunk(Input::new(&j.name)))
-                .child(
-                    seg_bar()
-                        .child(seg("m-create", t("join.create_mode"), mode == Mode::Create).on_click(cx.listener(|s, _, _, cx| s.set_mode(Mode::Create, cx))))
-                        .child(seg("m-code", t("join.code_mode"), mode == Mode::Code).on_click(cx.listener(|s, _, _, cx| s.set_mode(Mode::Code, cx))))
-                        .child(seg("m-direct", t("join.direct"), mode == Mode::Direct).child(crate::beta()).on_click(cx.listener(|s, _, _, cx| s.set_mode(Mode::Direct, cx)))),
-                )
-                .when(mode == Mode::Create, |d| d.child(label(tu("join.room_title"))).child(sunk(Input::new(&j.title))))
-                .when(mode == Mode::Code, |d| d.child(label(tu("join.code"))).child(sunk(Input::new(&j.code))))
+                .child(hero(title, about))
+                .when(server_row, |d| d.child(label(tu("connect.server"))).child(Input::new(&j.server)))
+                .child(name)
+                .when(mode == Mode::Create, |d| d.child(label(tu("join.room_title"))).child(Input::new(&j.title)))
+                .when(mode == Mode::Code && !j.invited, |d| d.child(label(tu("join.code"))).child(Input::new(&j.code)))
                 .when(mode == Mode::Direct, |d| d.child(self.render_direct(cx)))
-                .child(label(tu("connect.language")))
-                .child(sunk(Select::new(&j.lang)).cursor_pointer())
-                .when_some(j.error.clone(), |d, e| d.child(div().p_2().rounded_md().bg(rgb(0x3b2326)).text_color(rgb(0xffb4b4)).child(e)))
-                .when(mode != Mode::Direct, |d| {
-                    d.child(
-                        Button::new("join-submit").cursor_pointer()
-                            .primary()
-                            .disabled(self.join.busy)
-                            .label(t(if self.join.busy { "direct.connecting" } else if mode == Mode::Create { "join.create" } else { "join.enter" }))
-                            .on_click(cx.listener(|s, _, _, cx| s.submit(cx))),
-                    )
-                })
-                .when(back, |d| {
-                    d.child(Button::new("join-back").cursor_pointer().label(t("join.back")).on_click(cx.listener(|s, _, _, cx| {
-                        s.join.open = false;
-                        cx.notify();
-                    })))
-                })
-                .child(Button::new("join-settings").cursor_pointer().ghost().label(t("set.open")).on_click(cx.listener(|s, _, w, cx| s.open_settings(crate::dialogs::SetTab::General, w, cx)))),
-                ),
+                .children(error)
+                .children(submit)
+        };
+        // One step back: to the first page, then to the rooms there are.
+        let back = (!start || back).then(|| {
+            Button::new("join-back").cursor_pointer().ghost().small().icon(Icon::default().path("icons/arrow-left.svg")).label(t("join.back")).on_click(cx.listener(|s, _, _, cx| s.join_back(cx)))
+        });
+        // Like the webview: the darkest page, the form a card on it, fields darker than the card.
+        crate::scroll_y(div().id("join-page").size_full().bg(rgb(color::rail())).overflow_y_scroll().track_scroll(&self.join.scroll).child(div().min_h_full().flex().flex_col().items_center().child(
+            div().my_auto().py_8().flex_none().child(
+                div()
+                    .w(px(440.))
+                    .p(px(28.))
+                    .rounded(px(12.))
+                    .bg(rgb(color::main()))
+                    .flex()
+                    .flex_col()
+                    .gap(px(18.))
+                    .when_some(back, |d, b| d.child(div().flex().ml(px(-8.)).child(b)))
+                    .child(page)
+                    .child(div().h(px(1.)).bg(rgb(color::line())))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Icon::default().path("icons/languages.svg").small().text_color(rgb(color::muted())))
+                            .child(div().w(px(150.)).cursor_pointer().child(Select::new(&self.join.lang).small()))
+                            .child(div().flex_1())
+                            .child(Button::new("join-settings").cursor_pointer().ghost().small().icon(Icon::default().path("icons/settings.svg")).label(t("set.open")).on_click(cx.listener(|s, _, w, cx| s.open_settings(crate::dialogs::SetTab::General, w, cx)))),
+                    ),
+            ),
         ))
         , &self.join.scroll).size_full()
     }
@@ -626,7 +782,7 @@ impl Shell {
                 None => {}
             }
             let text = j.outgoing.read(cx).value().to_string();
-            col.child(sunk(Textarea::new(&j.outgoing).h(px(90.)).readonly(true))).child(div().flex().child(Button::new("copy-text").cursor_pointer().label(t(if j.copied == Some("text") { "direct.copied" } else { "direct.copy" })).on_click(cx.listener(move |s, _, _, cx| {
+            col.child(code_box(&j.outgoing).readonly(true)).child(div().flex().child(Button::new("copy-text").cursor_pointer().label(t(if j.copied == Some("text") { "direct.copied" } else { "direct.copy" })).on_click(cx.listener(move |s, _, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                 s.join.copied = Some("text");
                 cx.notify();
@@ -639,9 +795,10 @@ impl Shell {
             .gap_3()
             .child(small(t("direct.about")))
             .child(
-                seg_bar()
-                    .child(seg("r-invite", t("direct.role_invite"), role == Role::Invite).on_click(cx.listener(|s, _, w, cx| s.set_role(Role::Invite, w, cx))))
-                    .child(seg("r-answer", t("direct.role_answer"), role == Role::Answer).on_click(cx.listener(|s, _, w, cx| s.set_role(Role::Answer, w, cx)))),
+                crate::ui::choices("role")
+                    .w_full()
+                    .child(crate::ui::choice("r-invite", t("direct.role_invite"), role == Role::Invite).flex_grow_1().on_click(cx.listener(|s, _, w, cx| s.set_role(Role::Invite, w, cx))))
+                    .child(crate::ui::choice("r-answer", t("direct.role_answer"), role == Role::Answer).flex_grow_1().on_click(cx.listener(|s, _, w, cx| s.set_role(Role::Answer, w, cx)))),
             );
         let busy_label = |idle: &str| t(if making { "direct.making" } else { idle });
         match (role, st.invite.is_some(), st.answer.is_some()) {
@@ -652,7 +809,7 @@ impl Shell {
                 col = col
                     .child(outgoing(t("direct.send_invite"), &st.invite_code, cx))
                     .child(bold(t("direct.paste_answer")))
-                    .child(sunk(Textarea::new(&j.incoming).h(px(90.))))
+                    .child(code_box(&j.incoming))
                     .child(
                         Button::new("connect").cursor_pointer()
                             .primary()
@@ -666,7 +823,7 @@ impl Shell {
                 col = col
                     .child(short)
                     .child(bold(t("direct.paste_invite")))
-                    .child(sunk(Textarea::new(&j.incoming).h(px(90.))))
+                    .child(code_box(&j.incoming))
                     .child(Button::new("make-answer").cursor_pointer().primary().disabled(making).label(busy_label("direct.make_answer")).on_click(cx.listener(|s, _, w, cx| s.make_answer(w, cx))));
             }
             (Role::Answer, _, true) => {
@@ -698,41 +855,9 @@ impl Shell {
     }
 }
 
-/// A field on the darkest colour: gpui-component draws a dark-theme field see-through, so
-/// what is under it makes it darker than the card, as in the webview.
-fn sunk(field: impl IntoElement) -> Div {
-    div().rounded_md().bg(rgb(color::rail())).child(field)
-}
-
-/// A segmented switch like the webview's: options on a sunk strip, the chosen one lighter.
-/// The whole width of the form, the options sharing it; a long name (in a translation)
-/// takes a second line instead of pushing out of the card.
-fn seg_bar() -> Div {
-    div().w_full().flex().gap_1().p_1().rounded_lg().bg(rgb(color::rail()))
-}
-
-fn seg(id: &'static str, label: SharedString, on: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex_1()
-        .min_w_0()
-        .px_2()
-        .py_1p5()
-        .min_h(px(32.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_center()
-        .rounded_md()
-        .cursor_pointer()
-        .when(on, |d| d.bg(rgb(color::select())).text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD))
-        .when(!on, |d| d.text_color(rgb(color::muted())).hover(|s| s.text_color(rgb(color::text()))))
-        .child(label)
-}
-
 /// Tests only: STREAMER_APP_TEST_DIRECT="invite|answer NAME DIR [code|nocode] [leave]" drives
 /// the direct form like a person; the texts go through files in DIR instead of a messenger.
-/// Reports in the same words as the webview's driver, so the same gate reads both.
+/// The gates read the words it reports in.
 pub fn test_direct(window: &mut Window, cx: &mut Context<Shell>) {
     let Ok(spec) = std::env::var("STREAMER_APP_TEST_DIRECT") else { return };
     let parts: Vec<String> = spec.split(' ').map(String::from).collect();
@@ -791,15 +916,15 @@ pub fn test_direct(window: &mut Window, cx: &mut Context<Shell>) {
             } else {
                 text.clone()
             };
-            let _ = std::fs::write(file("invite.txt"), &send);
+            let _ = std::fs::write(file("invite.txt"), &send); // disk: a test's own
             report(format!("direct invite {} chars", send.len()));
-            let Some(answer) = until!(60000, |_, _| std::fs::read_to_string(file("answer.txt")).ok()) else { return };
+            let Some(answer) = until!(60000, |_, _| std::fs::read_to_string(file("answer.txt")).ok()) else { return }; // disk: a test's own
             let _ = this.update_in(cx, |s, window, cx| {
                 s.join.incoming.update(cx, |i, cx| i.set_value(answer.clone(), window, cx));
                 s.accept_answer(window, cx);
             });
         } else {
-            let Some(invite) = until!(60000, |_, _| std::fs::read_to_string(file("invite.txt")).ok()) else { return };
+            let Some(invite) = until!(60000, |_, _| std::fs::read_to_string(file("invite.txt")).ok()) else { return }; // disk: a test's own
             let _ = this.update_in(cx, |s, window, cx| {
                 s.join.incoming.update(cx, |i, cx| i.set_value(invite.clone(), window, cx));
                 s.make_answer(window, cx);
@@ -815,7 +940,7 @@ pub fn test_direct(window: &mut Window, cx: &mut Context<Shell>) {
             } else {
                 text.clone()
             };
-            let _ = std::fs::write(file("answer.txt"), &send);
+            let _ = std::fs::write(file("answer.txt"), &send); // disk: a test's own
             report(format!("direct answer {} chars", send.len()));
         }
         let _ = until!(30000, |s: &mut Shell, _| (s.snap.direct == Some("connected")).then_some(()));
@@ -838,7 +963,7 @@ pub fn test_direct(window: &mut Window, cx: &mut Context<Shell>) {
 
 /// Tests only: STREAMER_APP_TEST_FORM="create|Room title|Name|server" or
 /// "code|K7Q2-...|Name|server" fills the join form and submits it, then reports the room it
-/// is in, in the webview driver's words.
+/// is in.
 pub fn test_form(window: &mut Window, cx: &mut Context<Shell>) {
     let Ok(spec) = std::env::var("STREAMER_APP_TEST_FORM") else { return };
     let p: Vec<String> = spec.split('|').map(String::from).collect();
@@ -929,7 +1054,7 @@ fn test_filled(window: &mut Window, cx: &mut Context<Shell>, len: usize, name: S
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui's prelude brings its own `test` attribute.
-    use super::{invite_link, is_code, parse_code, parse_server, parse_title, temp_over};
+    use super::{invite_link, is_code, parse_code, parse_secret, parse_server, parse_title, temp_over};
     use crate::Room;
 
     #[test]
@@ -951,10 +1076,36 @@ mod tests {
         assert_eq!(parse_server("backseat://join/8TJB5QCWEATF"), None);
         assert_eq!(parse_code("8TJB-5QCW-EATF-0000"), None);
         let r = Room { server: "wss://example.org/ws".into(), room: code.into(), name: "n".into(), title: Some("Fri Ігри".into()) };
-        let link = invite_link(&r);
+        let link = invite_link(&r, None);
         assert_eq!(link, "https://example.org/t/0H4N-1NFB-KRKK-RY8Z-3HVT?title=Fri%20%D0%86%D0%B3%D1%80%D0%B8");
         assert_eq!(parse_title(&link).as_deref(), Some("Fri Ігри"));
         assert!(!temp_over(code) || protocol::temp::ends(code).unwrap() <= protocol::temp::now());
+    }
+
+    /// The secret comes with every link the app makes or opens and never becomes a part of what
+    /// goes to the server: the code, the name, the server's address.
+    #[test]
+    fn links_carry_the_secret_apart() {
+        let s = "0123456789ABCDEFGHJKMNPQRS";
+        let room = |code: &str, title: Option<&str>| Room { server: "wss://example.org/ws".into(), room: code.into(), name: "n".into(), title: title.map(String::from) };
+        let (temp, plain) = ("0H4N1NFBKRKKRY8Z3HVT", "8TJB5QCWEATF");
+        for (link, want, code, title, server) in [
+            (invite_link(&room(plain, Some("Games")), Some(s)), format!("https://example.org/j/8TJB-5QCW-EATF#k={s}"), plain, None, true),
+            (invite_link(&room(temp, None), Some(s)), format!("https://example.org/t/0H4N-1NFB-KRKK-RY8Z-3HVT#k={s}"), temp, None, true),
+            (invite_link(&room(temp, Some("a&k=b #k=c")), Some(s)), format!("https://example.org/t/0H4N-1NFB-KRKK-RY8Z-3HVT?title=a%26k%3Db%20%23k%3Dc&#k={s}"), temp, Some("a&k=b #k=c"), true),
+            (format!("backseat://join/{plain}?server=wss%3A%2F%2Fexample.org%2Fws&k={s}"), String::new(), plain, None, true),
+            (format!("backseat://join/{temp}?title=Fri&server=wss%3A%2F%2Fexample.org%2Fws&k={s}"), String::new(), temp, Some("Fri"), true),
+            (format!("Join me in “x#k=y”: https://example.org/j/8TJB-5QCW-EATF#k={} .", s.to_lowercase()), String::new(), plain, None, false),
+        ] {
+            assert!(want.is_empty() || link == want, "{link}");
+            assert_eq!(parse_secret(&link).as_deref(), Some(s), "{link}");
+            assert_eq!(parse_code(&link).as_deref(), Some(code), "{link}");
+            assert_eq!(parse_title(&link).as_deref(), title, "{link}");
+            assert_eq!(parse_server(&link).as_deref(), Some("wss://example.org/ws").filter(|_| server), "{link}");
+        }
+        for none in ["8TJB-5QCW-EATF", "https://example.org/j/8TJB-5QCW-EATF", "https://example.org/j/8TJB-5QCW-EATF#k=short", "https://example.org/j/8TJB-5QCW-EATF#mark=0123456789ABCDEFGHJKMNPQRS", "k=0123456789ABCDEFGHJKMNPQRS"] {
+            assert_eq!(parse_secret(none), None, "{none}");
+        }
     }
 }
 

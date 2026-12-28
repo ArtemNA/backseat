@@ -14,9 +14,6 @@ const DAY_MS: i64 = 24 * 3600 * 1000;
 
 /// The calls under `/chats`; `p` is the path after it.
 pub fn handle(r: &Request, get: bool, post: bool, p: &[&str], rooms: &[(String, String)]) -> Reply {
-    if !chats::enabled() {
-        return Reply::err(404, "the chat is off in this app");
-    }
     match (get, post, p) {
         (true, _, []) => Reply::ok(list(rooms)),
         (true, _, ["messages"]) => messages(r),
@@ -56,7 +53,8 @@ fn list(rooms: &[(String, String)]) -> Value {
 }
 
 /// The room whose chat engine carries `conv`: a room's own; for a private chat one where that
-/// person is online (`must_reach`), else any (its history is in one store).
+/// person is online or that tells their phone (`must_reach`), else any (its history is in one
+/// store).
 fn via(conv: &str, must_reach: bool) -> Result<String, Reply> {
     if let Some(code) = conv.strip_prefix("room:") {
         return Ok(code.to_string());
@@ -64,12 +62,17 @@ fn via(conv: &str, must_reach: bool) -> Result<String, Reply> {
     if chat::dm_keys(conv).is_none() {
         return Err(Reply::err(400, "\"conv\" is \"room:<code>\" or \"dm:<key>:<key>\" (GET /chats lists them)"));
     }
-    let d = chats::chat_dms().into_iter().find(|d| d.conv == conv);
-    match d.and_then(|d| d.via) {
+    match carrier(&chats::chat_dms(), conv) {
         Some(room) => Ok(room),
-        None if must_reach => Err(Reply::err(409, "that person is not online in any of your rooms now")),
+        // (Kept for them until we are shown: `chats::chat_waits`.)
+        None if must_reach && !chats::chat_waits(conv) => Err(Reply::err(409, "that person is not online in any of your rooms now, and no phone of theirs takes notifications from you")),
         None => chats::chat_any_room().ok_or_else(|| Reply::err(409, "no room is connected")),
     }
+}
+
+/// The room that takes a message to the private chat `conv` now, if one does.
+fn carrier(dms: &[chats::DmItem], conv: &str) -> Option<String> {
+    dms.iter().find(|d| d.conv == conv)?.carrier()
 }
 
 fn conv_of(r: &Request) -> Result<String, Reply> {
@@ -114,12 +117,12 @@ fn send(r: &Request) -> Reply {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let previews = crate::settings().get("chat.previews").and_then(|v| v.as_bool()).unwrap_or(true);
+    let previews = crate::chat_ui::link_previews(&crate::settings());
     // STREAMER_DEBUG_API_CHAT_NO_SEND: answers without sending (the API gate's spoiled run).
     if std::env::var_os("STREAMER_DEBUG_API_CHAT_NO_SEND").is_some() {
         return Reply::ok(json!({ "sent": true }));
     }
-    match chats::chat_send(&room, &conv, &text, previews) {
+    match chats::chat_send(&room, &conv, &text, previews).recv().unwrap_or_else(|_| Err("internal error".into())) {
         Ok(()) => Reply::ok(json!({ "sent": true })),
         Err(e) => Reply::err(409, e),
     }
@@ -130,8 +133,7 @@ fn read(r: &Request) -> Reply {
         Ok(c) => c,
         Err(e) => return e,
     };
-    let room = conv.strip_prefix("room:").unwrap_or("").to_string();
-    chats::chat_mark_read(&room, &conv);
+    chats::chat_mark_read(&conv);
     Reply::ok(json!({ "conv": conv, "unread": 0 }))
 }
 
@@ -184,4 +186,19 @@ fn search(r: &Request) -> Reply {
     let convs = r.query.get("conv").filter(|c| !c.is_empty()).map(|c| vec![c.clone()]).unwrap_or_default();
     let found = chats::chat_search(Search { text, convs, from, has, after, before: None }, 100);
     Reply::ok(json!({ "found": found.iter().map(|f| message(&f.conv, &f.msg)).collect::<Vec<_>>() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_private_message_goes_by_the_phone_of_who_is_away() {
+        let dm = |conv: &str, via: Option<&str>, phone: Option<&str>| chats::DmItem { conv: conv.into(), key: "k".into(), name: "n".into(), unread: 0, via: via.map(Into::into), phone: phone.map(Into::into), quietly: None, history: true };
+        let dms = [dm("dm:a:b", None, Some("PHONE")), dm("dm:a:c", Some("HERE"), Some("PHONE")), dm("dm:a:d", None, None)];
+        assert_eq!(carrier(&dms, "dm:a:b").as_deref(), Some("PHONE"), "away, their phone is told");
+        assert_eq!(carrier(&dms, "dm:a:c").as_deref(), Some("HERE"), "online first");
+        assert_eq!(carrier(&dms, "dm:a:d"), None, "away and no phone");
+        assert_eq!(carrier(&dms, "dm:a:e"), None, "no such chat");
+    }
 }

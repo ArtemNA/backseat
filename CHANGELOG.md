@@ -2,6 +2,310 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.6.0
+
+Backseat on your phone and in the browser, a relay for friends who cannot connect directly, and a new look. All of it since 0.5.4; the sections of the betas in [CHANGELOG.md](https://github.com/ArtemNA/backseat/blob/main/CHANGELOG.md) have the details.
+
+**Before you update**
+
+- **Versions before 0.5 no longer connect with this one.** When a friend in your room still has one, a bar at the top says who. Friends on 0.5.4 and you go on as before. Only someone on 0.5.4 whom you meet for the first time waits for your *Trust*, and what they write does not reach your closed phone.
+- Your rooms, chats, keys and settings stay as they are.
+- When Backseat starts with Windows, it now opens its window. To keep it in the tray: *Settings → General*, under *Start Backseat with Windows*.
+- *Leave room* is gone; *Go offline here* in the room's menu does the same. The server's address and the logs are in *Settings → For developers*, the logs with *Developer mode* on. *Trust* now holds back chat and files too, not only voice and the stream.
+- A server of your own needs an update for the phone, the relay, *Invisible here* and the page an invite opens. Until then someone new who comes by that page's button waits for your *Trust*; with the link pasted in the app they come in at once.
+
+**On your phone.** *Settings → Profile → Add a phone* shows a QR code: scan it with the [web page](https://artemna.github.io/backseat/) and the phone is you too, with your rooms and chats. It has voice, streams, chat with files, its own camera as a stream, and notifications while it is closed. They stay quiet while you use the computer. What you read on one device is read on the other.
+
+**On a Mac or Linux, in the browser.** The same page has voice, chat, notifications and streams, and streams a screen, a window or a tab. A profile can be made on the spot.
+
+**A relay for friends who cannot connect directly.** A server can offer one (TURN). Voice, chat and files up to a limit go over it, a direct way is looked for meanwhile, and the voice moves there without a break. Only where the server's owner set it up: see the README.
+
+**A new look,** calmer, with one bar over a stream, a card for each person, and everything reachable from the keyboard. The window opens where you left it.
+
+**In a room**
+
+- **See what someone streams before you watch:** point at them, and a still picture of the stream comes up. Yours can be turned off in *Settings → Streaming*.
+- **Invisible here,** in a room's menu: you stay connected, and the others do not see you in the list.
+- How long everyone has been in voice, and how long a stream goes on.
+- *My connection* and its advice go by the last 20 seconds and no longer blink.
+
+**Chat**
+
+- A draft for each chat, messages in the order you sent them, *Cancel* on a message nobody has yet, and GIFs that move.
+- Pictures take far less memory, and downloads go on by themselves after a break.
+- *Settings → Files → Never get pictures by themselves* is for everyone, on every server and in direct connections. A "never" for one server that you chose before stays, for that server, in the list below it.
+
+**Protection**
+
+- **An invite link carries a secret of the room** that the server does not get. Someone new who comes without it waits for your *Trust*. A room you already have gets it when its invite is first copied.
+- **Compare the security code** with a person, to be sure that nobody is between you.
+- Messages of people you do not trust are folded.
+
+**Steadier.** Connections between two home routers, after a break, a restart or a server's update; streams on a loaded graphics card; and the end of a connection, which could rarely close the whole program. A crash always leaves a whole report.
+
+**A new license.** Backseat is now under the GNU AGPL v3 instead of MIT: it stays free and open, and whoever shares a changed version or runs one for others gives them its code too.
+
+**For those who have 0.6.0-beta.7**
+
+- The phone stays quiet while you use the computer in any window, not only in Backseat's: a key, the mouse, a gamepad or your voice in the last 2 minutes. With the screen locked, notifications go to the phone as before.
+- *My connection* counts a voice as late from 0.4 seconds instead of 0.3, and its last line no longer runs out of the menu in Ukrainian and Russian.
+- The browser has Backseat in one tab at a time: two wrote over each other's chats and rooms. The second offers to go on there.
+- On the phone and in the browser, voice moved from one room to another keeps its microphone. It was silent there.
+- On the phone and in the browser, a stream watched for the second time that does not come is asked for again.
+- An invite to a direct connection reaches a friend who is on the phone and at the PC at once. It could go to the phone only, which cannot take it.
+- A stream that ended because the connection moved to a relay that takes none comes back by itself if a direct way is found within 20 minutes.
+- After a long break of the server your devices find each other again without a restart of Backseat.
+
+## 0.6.0-beta.7
+
+**See what someone streams before you watch.** Point at a live streamer, beside *Watch*, and a small picture of their stream comes up. It is one still picture of just the screen or window they stream, taken only when somebody asks and at most every 30 seconds, and whoever looks at it is not counted as a viewer. None comes from an older version, from a browser, or while the streamed window is minimized, and the web page does not show them. If you do not want to show yours: *Settings → Streaming → Show a picture of my stream before it is watched*.
+
+**A chat does not stay silent with someone whose connection was very quick.** On a busy computer the connection to a friend could be there before the chat was, and the two programs then never said to each other who they are: no messages went between them until the next connection.
+
+**Files in the chat are told apart by whose they are.** Someone in the room could send a file under the same inner number as another person's file, and that one could then not be downloaded. The program and the web page now go by the owner too. Files and downloads you already have stay as they are.
+
+**A stream started right after Backseat itself uses the best video format.** Pressed before Backseat had found out what the graphics card can encode, "Start streaming" went out in H.265 even where AV1 is possible. It now waits those moments, but not for good.
+
+**A stream's picture is not started over while a busy graphics card makes room for it or draws it.** On a loaded computer that could take more than 2 seconds, and Backseat took its own video window for hung and opened it anew.
+
+**A change of the stream's window or sound that failed can be made again.** After one that did not work out, the next change could say that all was well while viewers stayed without sound or picture.
+
+**A microphone turned off while joining voice stays off.** Turned off (from a Stream Deck, for example) in the moment a voice chat was being joined, or joined again after a change of the microphone, it was shown as off to everybody and went on sending. With push-to-talk, or with the microphone already off, nothing is sent in the first moments of a voice chat either.
+
+## 0.6.0-beta.6
+
+**Backseat does not close by itself as a connection ends.** Three faults around the end of a connection between two people (a restart of the friend's app, a break, a message still on its way) could, rarely, end the whole program.
+
+**A direct connection between two routers does not give up on a wrong way.** A stray packet from the same address, or a way that worked in one direction only, was taken for the connection, and then nothing more was tried. If nobody is heard within 10 seconds, the search for a way now goes on, for up to 5 minutes in all.
+
+**A relay that does not work for the two of you no longer stands in the way of a friend on an older version.** After a break of more than about 40 seconds Backseat offers such a friend the server's relay. Where that did not open, it was offered again and again, and no direct way was tried in between. The two now take turns.
+
+**A saved room opened under another name keeps its chat and voice.** Opened that way just as Backseat started, by an invite for example, the room could be joined a second time in the background, and the one you had open was left without chat and sound.
+
+**A crash always leaves a whole report.** The file about a crash could, rarely, stay empty and the crashed program hang instead of closing. A process of its own writes that file now.
+
+**Backseat finds its media parts at every start.** If Windows did not let it read its own plugin folder at the moment it started, it ran on without a way to connect to anyone until the next start. It now looks again.
+
+**The delay in a voice member's menu does not turn into "?".** On a home network the way to the other person can be too short to measure, and the menu then lost the delay for some seconds.
+
+**The local API comes back after a crash.** Started again right after one, Backseat could find the API's port still taken, and the API stayed off until the next start. It now tries again every 2 seconds.
+
+**Someone's volume holds after their app restarts.** When a friend's app crashed or restarted while you were in voice, the volume you had set for them could come back only some 17 seconds later. It now does as soon as their name is known.
+
+**An invite to a direct connection outlives a short break.** It went away after 15 seconds without the other person, while a broken connection can take up to 30 to be made again. It now waits 45.
+
+**A stream from a browser goes on when your connection becomes direct.** With three people already watching directly, a viewer who moved from the server's relay to a direct connection lost the picture. They now keep it, as small as it was, until a direct place is free.
+
+**Adding a phone goes on through an update of the server.** The phone could be left without the server's relay, and so without a connection where only the relay works. A server of your own needs this update for it.
+
+**A message makes a sound on your own stream's page.** Messages are not shown there, and in the chat you had open they came in silence. The same on the other tabs of a narrow window, and in a private chat under a stream with the history closed.
+
+**A damaged settings file is no longer passed over in silence.** If your rooms and settings cannot be read at the start, Backseat says so, and where it kept the damaged file.
+
+**The offer of a longer delay goes by itself.** *The stream you watch stalls often* stood over the window until you answered it or closed the app. It now goes after a minute without a stall, and at once when you stop watching that stream or the streamer ends or restarts it. If a stream stalls often again, it comes back; closed with ✕, it stays away until the next start.
+
+**Less work while a file is being sent.** The chat measured every message with a file several times a second during a transfer. It now does so only for one whose card changes.
+
+**Sounds are turned off one kind at a time.** *Settings → Voice → Sounds* has a switch each for messages, voice, streams and push-to-talk. There was one for the first three, and its name did not say that it silences messages too. Who had it off still hears none of them. An invite to a direct connection from a private chat now keeps to the switch for messages; it always had a sound.
+
+**Messages of people you do not trust are folded.** In a room's chat one grey line stands for them, *Message from …, whom you do not trust*, with *Show* and *Trust*. They are not counted as unread or found by search, and their pictures do not come by themselves.
+
+- Nothing is lost: once you trust the person, their messages are in the chat like any other.
+- A friend who came by the full invite link and wrote while you were away is folded until the two of you are in the room together, then all of it opens by itself.
+- What was written before you came to the room is shown as before, and so is everyone new in a room without a secret in its invite.
+- The phone and the browser do the same. Friends on older versions see their chat as before.
+
+**A text sent right after a file stays under it.** Sent within the same millisecond, the two could stand in the wrong order.
+
+**Invisible here.** A room's menu has *Invisible here*: you stay connected, chat and notifications go on, and the others do not see you in the room, nor your game or that you are away, and a message you got does not count for its *Delivered*. Your own name has a mark while it is so. It holds after a restart, and your other devices take it over as soon as they are online together. Update them all: one with an older version is still seen.
+
+- In voice, streaming or watching a stream you are shown in that room, and hidden again ten seconds after it ends.
+- What you write is seen as always, with your name. You do not come into the list by it.
+- **Someone on 0.6.0-beta.5 or older** does not see you either, but the chat between the two of you waits while you are hidden, and catches up once you are shown, and you do not see whether they are in voice, away or in a game. The chat says whose waits.
+- It hides you from people's lists, not from everyone: the room's server knows that you are there, and so do the members' apps, which only do not show you. Someone can also guess: a message to you goes while you are not shown online, and once you have it, its author can no longer take it back.
+- A server of your own needs an update. On an older one everybody sees you, and the menu says so.
+- The phone and the browser do the same: the room's menu, on a phone its list of people.
+
+**One way out of a room.** *Leave room* is gone from a room's menu: it did the same as *Go offline here*, and its hint, that chat and notifications stay, was wrong. *Go offline here* now says that neither comes until you open the room. A direct connection still ends with its own button.
+
+## 0.6.0-beta.5
+
+**An invite link carries a secret of the room.** *Copy invite* now gives a link with a secret in it that is not sent to the server, and the QR code on the invite's page has it too. Whoever joins by such a link is let in at once, as before. Someone new who comes without it, by the bare code or an older link, is shown as such, and chat, files, voice and stream between the two of you wait for your *Trust*. People you already know in a room stay known, and rooms, links and friends on 0.5.4 go on working.
+
+- A room you already have gets its secret when its invite is first copied, and whoever is known there by then gets it from you as you meet. For a room where every member came by a link with a secret, make a new one.
+- You are asked for your *Trust* once for someone on 0.5.4 or 0.6.0-beta.4 whom you meet for the first time in a room with a secret.
+- Came by the code and wait? Open the full link, and nobody who has the secret needs to press anything. It does not help once you have copied an invite of that room yourself: then ask for *Trust*.
+- The phone and the browser do the same.
+- A server of your own needs an update for the button and the QR code of the invite's page to pass the secret on; a link pasted in the app has it without one.
+
+**Compare the security code.** *Security code* in a person's card shows 60 digits, the same on both sides. Read them to each other in a call or in person, press *They match*, and the person is marked as compared on this device. If the digits differ, someone may be between you.
+
+**A draft for each chat.** A text you wrote and did not send stayed in the message box when you opened another chat, and *Enter* sent it there. Each room and each private chat now keeps its own text and attached files, and they are back when you open it again, until Backseat closes.
+
+**Messages of a chat go in the order you sent them.** A text sent after a file in the same chat waits until the file is ready to go; other chats do not wait.
+
+**Downloads in the chat no longer get stuck.**
+
+- A download that was running or waiting for its owner goes on by itself after you join the room again, from where it stopped. It went back to *Download*.
+- If the owner's file is moved, changed or cut while it is being sent, the download says so and can be tried again. It showed *Downloading* for good.
+- *Download* pressed just as the file arrives no longer fetches it a second time.
+
+**Catching up on a long chat takes less traffic.** When many missed messages were still on their way, they could be asked for again and come twice. Each now comes once.
+
+**A volume and a mute are a person's, not a name's.** With two people of one name in voice, muting one muted both. Each now has their own, and keeps it under another name. What you have set by name stays until you change it.
+
+**Set how loud someone is before they join voice.** The volume and the mute are on a person's card (right click on them) again also while they are not in voice, as in 0.5.4. They hold once you are in voice together.
+
+**Link previews can be turned off.** *Settings → General → Previews of the links I send.* A preview is made on your PC, which asks the link's site for its title and picture as you send. On, as before, unless you turn it off.
+
+**The window does not wait for the disk.** Reading and writing files now goes on beside the window. With the disk busy, changing settings held the window for about a tenth of a second at a time. And an error in one background task no longer closes the app: it is written to the log, and the rest goes on.
+
+**The window's place, once more.** The window also opens maximized on the monitor it was dragged to, and a window moved right after the start is remembered.
+
+**The picture of a stream is even again after its sound was turned off.** With the stream's sound kept out of your microphone, the picture kept no reserve against holds on the network until the stream was opened anew, also when the streamer had turned the sound off. And the first 3 seconds after a stream changed its codec no longer count into the delay shown.
+
+**The delay shown in a voice member's menu is nearer to the real one.** It left out the time the sound waits at your speakers for a late piece and counted a device buffer larger than the real one, so it reads some tens of milliseconds more now. The delay itself is the same.
+
+**A new try for a direct way between two routers starts with fresh addresses.** When a direct connection broke seconds after it was made, the next try could go to the friend's old address and lose 15 seconds.
+
+## 0.6.0-beta.4
+
+**How long in voice, how long live.** Beside everyone in voice you now see for how long they have been there, beside *Voice* for how long there has been someone at all, and under a stream for how long it goes on: in the Windows app, on the phone and in the browser. The time goes on over a lost connection, a restart or update of the app that brings the voice back, and a move from the PC to the phone; it starts again after leaving voice or ending the stream. For someone on an older version it shows only when they began while you were there. The server needs no update. The app's API has the times too.
+
+**"Add a phone" also works where the phone finds no direct way to the PC.** After the QR code was read, the phone could stay on three dots for two minutes and then give up, even on the same Wi-Fi. It now looks for a direct way and for one over the server's relay at once and takes the one that works; the profile stays sealed with the code's key. It says what it is doing, and if neither works, says so after 45 seconds and what to try. The Windows app needs no update for it (from 0.6.0-beta.2 on); a server of your own does.
+
+**Stream the phone's camera.** In a room on the phone press the camera at the top: look, choose the front or the back camera, the sound and the best quality, then *Go live*. Friends watch it as any stream, in the Windows app from 0.5.4 on and in the browser. Up to 3 people watch at once over direct connections, and one over the server's relay, where it allows streams for phones, in 720p at up to 4 Mbit/s. With the screen locked or the app in the background the stream is paused, and those who watch see that.
+
+**Stream from a Mac or Linux.** In the browser, *Start streaming* over your name shows a screen, a window or a tab, up to 1080p at 60 fps and 20 Mbit/s. You see it before the others do, and can pick another while live. Its sound goes along where the browser gives it without the room's own voices in it: in Chrome that of a tab, and on a Mac of the whole system. Viewers and the relay as with the phone's camera.
+
+**The interface on the official GPUI.** The Windows app now draws with GPUI as its authors publish it, and its switches, choices, buttons, fields and progress bars are the library's own instead of ours. They look a little different, and text on a button in the *Graphite* and *Mocha* themes is dark and easier to read. A chat with a hundred pictures takes about half the memory it took.
+
+**The app from the keyboard.** *Tab* and *Shift+Tab* go through the rooms, the chats, the voice and stream controls, the menus, the settings and the player, *Enter* or *Space* presses, and a frame shows where you are.
+
+- The player's bar can be dragged, and the arrow keys move it.
+- A long line of code in a message scrolls sideways: by its bar, or with *Shift* and the wheel.
+- Text selected over several screens of the chat is copied whole.
+
+**The window opens where you left it.** The Windows app remembers its window's place, size, monitor and whether it was maximized. If that monitor is off or unplugged, the window opens in the middle of the main one, and goes back to its own monitor at a later start when that is on again, unless you moved the window meanwhile.
+
+**A direct connection through a home router no longer stands still now and then.** After the way between two routers was found, voice and chat could still wait about 20 seconds and then go another way, when some other program on the PC used the same port number. More likely with many programs running.
+
+**Coming back to a room, the connection comes back too.** Chat, voice and stream with a friend could stay away for 10 to 20 seconds when someone's connection to the server broke for a moment just as one of the two came back to the room, and with a friend on 0.6.0-beta.1 until one of the two joined again. It is now back within a few seconds, also with friends on 0.5.4 and 0.6.0-beta.1. (That a room taken off the list and added again had no connection at all was fixed in 0.6.0-beta.2.) Between some home routers it can still take up to half a minute.
+
+**Messages of a room no longer wait as the app starts.** When someone was met right after the start, the room's messages could stand for up to half a second while the app loaded what a connection needs. It now loads that beforehand.
+
+**Small fixes.**
+
+- An invite to a direct connection goes away when the person it is with has left the room, instead of standing for two minutes. If the connection does not start on one side, the other is told at once, and why in your language and only once.
+- The voice no longer gets lost when the microphone is changed twice in a row, or when you switch rooms in that moment.
+- Messages that come while the chat is not on screen stay unread until you open it, and it opens at the first of them: under a stream with the chat history closed, in theater, on your own stream's page, and on the other tabs of a narrow window. In the browser on a computer, a page that you have not touched for two minutes no longer counts as in front of you: what comes stays unread, and your phone is told.
+- With people in the room whose connection is still being made, the chat says so instead of *Nobody it is for is online*.
+- A file with a very long name keeps its ending, so a picture still comes as a picture.
+- Importing a profile made by a newer Backseat says that this one needs an update, and a history too big for a profile file is said at the export, not on the new PC.
+- The rooms and settings are no longer lost when their file cannot be read at the start: one another program holds for a moment is read again, one that stays closed is left as it is, and a damaged one is kept aside as `state.json.damaged`, beside the app's other files.
+- A message or a file that could not be sent comes back to the chat it was written in, also when another chat was opened meanwhile.
+- A picture or a link's preview that cannot be unpacked no longer closes the app: only that picture is missing.
+- The 30-second sound recording for a bug report no longer takes the hum of the mains for a crackle.
+
+**A new license.** Backseat is now under the GNU AGPL v3 instead of MIT: it stays free and open, and whoever shares a changed version or runs one for others gives them its code too. Versions up to 0.6.0-beta.3 stay under MIT. The settings say so and link to the source code, in the Windows app and in the browser, and the invite pages of a server link to its code. The installer and the web page now also carry the license texts of every library in them.
+
+**One viewer too many is told so.** A phone or a browser can stream to 3 people at once. In the Windows app the next one saw only *Connecting…* with no end; now it says that the stream has as many viewers as it can, and the picture comes by itself when someone leaves.
+
+**A video format no longer goes missing after one failure.** When the graphics card's encoder failed once, for example because it was busy, its format was gone from the *Start streaming* window until Backseat was started again. It is now tried again when the window opens.
+
+**Pictures in the chat take far less memory.** A photo was kept unpacked at its full size to be shown small. It is now made as small as it is shown, and pictures scrolled far away are let go and read again when you come back to them. Click one and it opens whole, as before.
+
+**GIFs in the chat move.** They stood still at their first picture. They move while they are on screen and Backseat is the window you are in.
+
+**Newer libraries.** GStreamer 1.28.10 instead of 1.28.9, with the fix of an error of its own: a connection closed in the middle of a transfer could leave a thread behind that used a whole processor core and more and more memory. OpenSSL, which encrypts the connections, is now 3.5.10 instead of 3.5.0, with the security fixes of the versions between.
+
+**The app's file no longer names folders of the PC it was built on.**
+
+## 0.6.0-beta.3
+
+**A phone connects and shows a stream sooner.** Where only the server's relay gets through, the page now goes over it after 2 seconds instead of 8 and looks for a direct way beside it at once: the pair moves there when there is one. With a friend's app older than 0.6.0-beta.2 it takes as long as before. The sign over a stream that is starting leaves with the first picture, and a slow start is not begun again. A tap on the stream no longer presses what is behind it.
+
+**Cancel a message nobody has yet.** Your own message that is not delivered has *Cancel* beside it, on the PC and on the phone. It goes from both of your devices and is never sent. Once someone has it, or a notification with it went to their phone, it can no longer be cancelled; if it turns out that they got it while you cancelled it, it comes back.
+
+**Read on one device, read on the other.** What you read on the phone is no longer unread on the PC, and the other way round, in private chats and in rooms: at once when both are online, else as soon as they meet. What is unread now also stays unread after a restart of the app. For both of these your two devices need this version; your friends do not.
+
+**One person with two devices is one in the list at once.** After an update or a restart, a friend with a PC and a phone was shown twice until both had connected directly, which a phone may never do. Each device now signs, through the server, which member it is, and an app that already knows the friend's key shows one row right away. The server sees no key, and the signature lets nobody in: chat, voice and streams wait for the connection's own proof as before. Someone whose key your app does not know yet is still two rows until the first connection. Both sides need this version; older ones ignore the signature and need no update of the server.
+
+**Backseat on a Mac or Linux, in the browser.** The [web page](https://artemna.github.io/backseat/) now opens there at once and looks like the Windows app: voice, chat with files, watching streams and notifications, with a new profile made on the spot or the one from your PC. It can be installed as an app, but does not have to be. A profile made in a browser is only there, so the page offers to save its file.
+
+**Invites for phones, Macs and Linux.** The page of an invite link now has a QR code with the same link: on a phone press *+*, *Scan a QR code*. Opened on Android, a Mac or Linux, the page's button brings the invite into the web app, also while you still make a profile there. On an iPhone, where no link can open an installed web app, the page says how to copy it over. The QR code and the button need the server's new version, behind HTTPS.
+
+**A new profile on a phone.** Without Backseat on a PC, a phone can now start with a profile of its own. The QR code stays the first choice, and the app asks before it makes a second person of you.
+
+- On a phone, the list of members shows one row for each person, and closing and opening the page quickly no longer lists you several times.
+- On a phone, a swipe from the left edge does what the *back* button at the top left does, the same on an iPhone and on Android. The page goes with the finger, over the one it leads to. The main screens have no such button, and a swipe does nothing there.
+- On an iPhone, letters no longer grow in parts of the page after the phone has been on its side.
+- On a phone and in the browser, a stream's bitrate can be chosen apart from its size: 2 to 20 Mbit/s directly, never more than the streamer's own, and on a phone 2 or 4 Mbit/s through the relay, where the server allows it. Works with streamers on older versions.
+- On a phone, the page that scans the QR code no longer jumps to its top, and *Cancel* is always in sight.
+- On a phone, your PC is in your own row of that list (*You · in voice on your other device*), also while it is still being connected, and a friend who is in the room is no longer listed again under *Others who wrote here*. Works with friends and PCs on older versions.
+
+In the Windows app:
+
+- When a phone or a friend leaves the room, the app no longer shows the error "no peer … in this room".
+- The tooltip of a button no longer stays over the video, or over full screen after a click on "Fullscreen (F11)".
+- After the network held a stream back for about 0.6 s, the picture could stand for up to 0.68 s; now it is about half a second again.
+- A room removed from the list no longer comes back when two are removed while one of them is connecting.
+- After a start with the chat's files locked by another program, a room joined again keeps its chat and voice.
+- "My connection" no longer shows "-0.0 Mbit/s".
+- "Start streaming" now checks the video encoder again. If the chosen format no longer works (the graphics card or its driver changed), the stream starts in another one, and if none works, the app says so.
+- "Showing 25 of 60 fps" over a stream now appears only when the window itself does not keep up, not when the network delivers the frames in bunches.
+- A hidden spoiler in text you select in the chat is copied as "[spoiler]".
+- The click that brings Backseat back in front from a game no longer closes the open settings or the "Start streaming" dialog.
+
+## 0.6.0-beta.2
+
+**Chat and files wait for your *Trust* too.** Someone who comes under a name you know, but with another security key, or whose name is not the one the room shows, now gets nothing from you until you press *Trust*: no room history, no new messages, no files. Before, only their voice and stream waited. Once you trust them (and they you, if they are asked too), both of you catch up on what was missed. Each person decides for their own app: the room's chat still passes through those in the room who trust them, or who have not updated.
+
+**Nobody passes for someone you know.** A new message is taken only under the name its sender proved. One in the room's history whose name you know in that room with another security key, or that is your own, shows the start of its author's key next to the name (*Bob · 1a2b3c4d*). That can also be your friend from before a reinstall, so nothing is hidden.
+
+**Backseat on a phone.** *Settings → Profile → Add a phone* shows a QR code: open the page it is for on a phone or a tablet, scan it, and the same profile is there, with your rooms and chats. The phone has voice, streams, chat with files, and notifications while it is closed. Voice and watching are on one of your devices at a time: the last one to start has it, the other leaves. Pictures download by themselves only from the people and in the rooms you allow there, as on the PC. A file your friend's one device does not have is asked of the other. On a server that opens only its owner's rooms, adding a phone needs the server of this version; an older one refuses, and the app says so.
+
+**A viewer whose device shows no H.265 or AV1 gets another format it does show**, without a change for the others.
+
+- When Backseat starts with Windows, it now opens its window instead of going straight to the tray. To keep it in the tray, turn off "Open the window at that start" in Settings, under "Start Backseat with Windows".
+- For those who run a server: an update of it can keep everyone's voice and streams going (`STREAMER_HANDOFF_URL`, see the README).
+
+**A way for friends who cannot connect directly.** A server can now offer a relay (TURN) for a pair with no direct connection: voice, chat and files up to a limit go through it, streams do not. The app says "over the server" beside such a friend, looks for a direct way again in the background, and moves back to it with no break in the voice. It works only on servers whose owner set it up (see the README), and both friends need this version for the way back.
+
+- A friend connected over the relay has an icon of their own (a server), apart from the one for a hole punched in the NAT.
+- When the relay takes no streams and nobody in the room is connected directly, "Start streaming" says so at once and works again by itself with the first direct connection. With someone connected directly the stream starts, and you see who will not get it; they see why instead of "Watch".
+- After a quick restart of Backseat, voice with a friend could stay at "connecting" until you left voice and joined it again. It now comes back by itself, also with a friend on 0.6.0-beta.1. The friend's "away from the computer" mark, their game and "in another room" show again too. And someone who left no longer stays in the room for 20 seconds now and then.
+- The server's owner can let phones, and only them, watch over the relay at a low bitrate (4000 kbit/s, for example), until a set part of the month's traffic is used. Between two computers no stream goes that way.
+- When a connection through a hole punched in the NAT broke and the first new punch failed, Backseat went over the relay and did not answer the friend's next punch. It answers now, and with a friend on 0.6.0-beta.1 punches for up to 40 seconds before the relay. On the relay a direct way is tried after 3, 15, 30 and 60 seconds (between two PCs that punch) and then every ten minutes for as long as it lasts. Only a direct way that breaks within ten minutes again and again is tried less often, up to once an hour. The icon's tip promises that only where it happens.
+
+- The local API (beta) sends a private message to someone who is away when their phone takes notifications from you, as the app's window does. Before, it refused.
+
+## 0.6.0-beta.1
+
+**Only 0.5 and later talk to each other now.** Versions before 0.5 no longer connect with this one: no chat, voice or stream with them. When a friend in your room still has one, a bar at the top says who, so you can ask them to update (in their app: Settings, Updates). Your own rooms, chat history, keys and settings stay as they are, whatever version you update from.
+
+**A new look.** The app is calmer and closer to what you know from Discord.
+
+- Menus and tooltips now open in windows of their own, so none of them hides under a video.
+- One bar over a stream: quality and bitrate in one list, sound, stats on the picture, fullscreen, and the rest under "...".
+- The sound and fullscreen buttons over the picture show only in fullscreen or a separate window, and only with the mouse near the bottom.
+- A click on someone in voice, or a right click on anyone in the people list, opens their card; the room's name opens the room's menu.
+- The first page asks one thing: do you have an invite, or do you want a room of your own.
+- Settings have a list of sections on the left; "Start streaming" shows its quality in one line.
+- The chat has dates between days and a small toolbar on a message. When the server does not answer, one plain card says so.
+
+**Fixed**
+
+- A connection with a friend that took long to open was sometimes closed right after it opened, or a later break of it went unnoticed.
+- A stream could stop for everyone when a viewer left just as their quality changed.
+- Turning the sound off just as someone joined voice did not always silence them.
+- "Go offline" while the room was still opening brought it back; settings changed at the same moment as a room was left could be lost.
+- After a failed update the bar kept saying "Downloading"; pressing the button twice no longer installs twice.
+- A direct connection that failed to start no longer blocks the next one.
+- A chat key file that cannot be read is never replaced by a new one; a damaged one is kept beside it.
+- On a new installation with several rooms, one of them could be left without chat until a restart.
+- When another program (an antivirus, say) held the chat's files as the app started, the room had no chat, voice or streams until a restart. Now it starts them once the files are free.
+
 ## 0.5.4
 
 **Back together sooner after a break.** Some pairs of friends can only reach each other through a hole punched in both routers' protection. When the network between them lost packets for a few minutes, the app tried twice, then waited 3 minutes and meanwhile made only direct tries, which cannot work for such a pair. Now it keeps punching, with short pauses (10 seconds at first, a minute at most), joins in when the friend's app starts first, and does so even when only one side noticed the break. It works best when both have 0.5.4.
