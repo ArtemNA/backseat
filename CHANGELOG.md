@@ -2,6 +2,10 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.6.0-beta.8
+
+**Your phone stays quiet while you are at the computer.** A message came to the phone as well whenever another window was in front of Backseat: a game, a browser. Now it is enough that you use the computer: a key, the mouse, a gamepad or your voice in the last 2 minutes. With the screen locked, or 2 minutes after the last sign of you, notifications go to the phone as before.
+
 ## 0.6.0-beta.7
 
 **See what someone streams before you watch.** Point at a live streamer, beside *Watch*, and a small picture of their stream comes up. It is one still picture of just the screen or window they stream, taken only when somebody asks and at most every 30 seconds, and whoever looks at it is not counted as a viewer. None comes from an older version, from a browser, or while the streamed window is minimized, and the web page does not show them. If you do not want to show yours: *Settings → Streaming → Show a picture of my stream before it is watched*.

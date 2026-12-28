@@ -4,8 +4,8 @@
 //! the notification: the server and the push service see neither its text nor whose it is.
 //!
 //! Whether to send is the sender's to decide, as an iPhone must show every one that comes: not
-//! while a device with the member's key has them in front of it (`Frame::Here`) and has the
-//! message. Several in a row go as one.
+//! while a device with the member's key has them at it (`Frame::Here`) and has the message.
+//! Several in a row go as one.
 //!
 //! The engine makes the notification (`Job`); the request to the service is the app's
 //! (`webpush`) or the page's (web/src/push.js).
@@ -397,8 +397,8 @@ impl Engine {
         }
     }
 
-    /// Whether the person has this device in front of them: then what comes here needs no
-    /// notification on their phone.
+    /// Whether the person is at this device (on a PC: whatever window they use): then what comes
+    /// here needs no notification on their phone.
     pub fn set_here(&self, here: bool) {
         if std::mem::replace(&mut self.push.state.lock().unwrap().here, here) != here {
             self.tell_here(here);
