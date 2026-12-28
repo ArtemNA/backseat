@@ -134,7 +134,10 @@ impl Server {
     /// up to `within`; members stay connected here meanwhile. The process should end right after:
     /// what they do from here on is not passed on. False: nobody took them.
     pub async fn hand_over(self: &Arc<Self>, url: &str, within: Duration) -> bool {
-        let Some(key) = self.temp.clone() else { return false };
+        let Some(key) = self.temp.clone() else {
+            eprintln!("server: the places are not handed over: that takes STREAMER_TEMP_SECRET");
+            return false;
+        };
         self.me.stopping.store(true, Ordering::SeqCst);
         let url = format!("{}/handoff", url.trim_end_matches('/'));
         let until = tokio::time::Instant::now() + within;

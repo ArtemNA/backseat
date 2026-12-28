@@ -97,7 +97,7 @@ pub enum Step {
     Sending(u8),
     Done,
     /// "expired", "refused", "twice" (two devices read the code), "gone" (it did not say it has
-    /// it all), or an error's words.
+    /// it all), "lost" (our connection to the server broke), or an error's words.
     Failed(String),
 }
 
@@ -145,6 +145,16 @@ impl Giver {
     /// It is over, one way or the other.
     pub fn over(&self) -> bool {
         matches!(self.step(), Step::Done | Step::Failed(_))
+    }
+
+    /// Nobody can come any more (`why`, as in `Step::Failed`): it is over if nobody has. One who is
+    /// here has a link of their own.
+    pub fn nobody_comes(&self, why: &str) {
+        let mut s = self.state.lock().unwrap();
+        if s.step == Step::Waiting {
+            s.run += 1;
+            s.step = Step::Failed(why.into());
+        }
     }
 
     /// The person here says whether the device that asks gets the profile.
@@ -396,6 +406,15 @@ mod tests {
         g.answer(false);
         g.answer(true);
         assert_eq!(g.step(), Step::Failed("refused".into()));
+        g.nobody_comes("lost");
+        assert_eq!(g.step(), Step::Failed("refused".into()), "over already");
+        let (_, _, g) = giver(vec![1]);
+        g.nobody_comes("lost");
+        assert_eq!(g.step(), Step::Failed("lost".into()));
+        let (i, _, g) = giver(vec![1]);
+        g.on_text(7, &word(&i, 0, "{\"device\":\"a\"}"));
+        g.nobody_comes("lost");
+        assert!(matches!(g.step(), Step::Asked(_)), "the device is here already");
         let (i, third, g) = giver(vec![1]);
         g.state.lock().unwrap().since = Instant::now().checked_sub(GOOD_FOR).unwrap();
         g.on_text(7, &word(&i, 0, "{\"device\":\"a\"}"));

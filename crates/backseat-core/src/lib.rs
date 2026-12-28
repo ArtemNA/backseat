@@ -3091,7 +3091,8 @@ pub fn go_live(app: &Arc<App>, req: GoLive) -> Result<(), String> {
 
 fn go_live_now(app: &Arc<App>, s: Arc<Session>, req: GoLive) -> Result<(), String> {
     // Another room opened before its turn came: it must not start there.
-    if !app.session.lock().unwrap().as_ref().is_some_and(|o| Arc::ptr_eq(o, &s)) {
+    let is_open = |s: &Arc<Session>| app.session.lock().unwrap().as_ref().is_some_and(|o| Arc::ptr_eq(o, s));
+    if !is_open(&s) {
         return Err("not in a room".into());
     }
     let ways = s.chat().map(|c| c.stream_ways()).unwrap_or_default();
@@ -3102,7 +3103,6 @@ fn go_live_now(app: &Arc<App>, s: Arc<Session>, req: GoLive) -> Result<(), Strin
     if reaches_nobody(told_ways(ways, &ours, &unseen), &hidden::waiting(&s)) {
         return Err(NOBODY_TO_STREAM.into());
     }
-    quiet_background(app);
     let mut cfg = live_config(&req)?;
     // STREAMER_DEBUG_NO_ENCODER_CHECK: what worked as the app started, as before (spoiled).
     if std::env::var_os("STREAMER_DEBUG_NO_ENCODER_CHECK").is_none() {
@@ -3111,7 +3111,13 @@ fn go_live_now(app: &Arc<App>, s: Arc<Session>, req: GoLive) -> Result<(), Strin
             eprintln!("live: no {} encoder works now, {} instead", cfg.codec.short(), codec.short());
             cfg.codec = codec;
         }
+        // (The look at the encoders takes a moment.)
+        if !is_open(&s) {
+            return Err("not in a room".into());
+        }
     }
+    // Only now, when nothing is in our stream's way: what goes on in another room ends for it.
+    quiet_background(app);
     eprintln!("live: {}x{}@{} {} kbit/s {} audio {}", cfg.mode.width, cfg.mode.height, cfg.mode.fps, cfg.kbit, cfg.codec.short(), if !cfg.audio { "none" } else if cfg.audio_pid.is_some() { "app" } else { "system" });
     s.start_streaming(cfg).inspect_err(|e| eprintln!("go_live failed: {e}"))?;
     chats::push_event(&s.room, chat::push::STREAM);

@@ -5,8 +5,9 @@
 //! or taken a profile: nobody else opens a second place on the server.
 
 use crate::{chats, state_load, state_update, App};
-use media::session::Session;
+use media::session::{Event, Session};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once, Weak};
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,8 @@ pub(crate) fn is_ours(room: &str) -> bool {
 struct Meeting {
     room: String,
     session: Option<Arc<Session>>,
+    /// The session's connection is gone for good (`Event::Lost`): `Session::left` does not say it.
+    lost: Arc<AtomicBool>,
     /// Not tried again before; the wait after the next failure.
     next: Instant,
     wait: Duration,
@@ -258,8 +261,8 @@ fn meet(app: &App) {
         let old: Vec<String> = all.keys().filter(|s| !servers.contains(s)).cloned().collect();
         gone.extend(old.iter().filter_map(|s| all.remove(s)?.session));
         for server in servers {
-            let m = all.entry(server.clone()).or_insert_with(|| Meeting { room: room.clone(), session: None, next: Instant::now(), wait: FIRST_RETRY });
-            if m.session.as_ref().is_some_and(|s| s.left()) {
+            let m = all.entry(server.clone()).or_insert_with(|| Meeting { room: room.clone(), session: None, lost: Default::default(), next: Instant::now(), wait: FIRST_RETRY });
+            if m.session.as_ref().is_some_and(|s| s.left() || m.lost.load(Ordering::SeqCst)) {
                 gone.extend(m.session.take());
             }
             if m.session.is_none() && Instant::now() >= m.next {
@@ -275,12 +278,19 @@ fn meet(app: &App) {
         match Session::join_service(&server, &room, NAME, rooms_on(app, &server)) {
             Ok((s, events)) => {
                 chats::attach(&s, NAME);
-                // Its end is seen by `left`: the events are read so that they do not pile up.
-                std::thread::spawn(move || events.iter().for_each(drop));
+                // Read so that they do not pile up, too.
+                let lost = Arc::new(AtomicBool::new(false));
+                let end = lost.clone();
+                std::thread::spawn(move || {
+                    if events.iter().any(|e| matches!(e, Event::Lost)) {
+                        end.store(true, Ordering::SeqCst);
+                    }
+                    events.iter().for_each(drop);
+                });
                 let mut all = MEETING.lock().unwrap();
                 if let Some(m) = all.get_mut(&server) {
-                    m.session = Some(s);
-                    m.wait = FIRST_RETRY;
+                    (m.session, m.lost) = (Some(s), lost);
+                    (m.next, m.wait) = (Instant::now() + FIRST_RETRY, FIRST_RETRY);
                 }
             }
             // One that opens only its owner's rooms and is older than this, or none now.

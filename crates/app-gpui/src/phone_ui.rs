@@ -83,6 +83,7 @@ fn failed(why: &str) -> SharedString {
         "refused" => t("phone.refused").into(),
         "twice" => t("phone.twice").into(),
         "gone" => t("phone.gone").into(),
+        "lost" => t("phone.lost").into(),
         e => tf("set.profile_failed", &[("e", &e)]).to_string().into(),
     }
 }

@@ -9,7 +9,7 @@
 //! capture never starts by itself in an app just started.
 
 use super::{App, GoLive};
-use media::session::Session;
+use media::session::{Session, RELAY_NO_STREAM};
 use media::since::{self, Began, Ms};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +18,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// A connection gone for longer than this: the room may come back, what we did there does not.
 pub(crate) const OUTAGE: Duration = Duration::from_secs(600);
+/// A stream that a relay does not take waits this long for a direct way: the first tries of one
+/// are over in 2 minutes, the next is 10 minutes later (`media::chat::relay`).
+const DIRECT_WAY: Duration = Duration::from_secs(1200);
 /// An app started again later than this after it went down starts as usual.
 const RESTART: Duration = Duration::from_secs(300);
 /// The file is written at least this often while we do something: its time is how long ago
@@ -83,21 +86,23 @@ struct Want<T> {
     missing: Option<Instant>,
     tries: u32,
     last_try: Option<Instant>,
+    /// Missing for longer than this: given up.
+    patience: Duration,
 }
 
 impl<T> Want<T> {
     fn running(what: T) -> Self {
-        Self { what, missing: None, tries: 0, last_try: None }
+        Self { what, missing: None, tries: 0, last_try: None, patience: OUTAGE }
     }
     fn lost(what: T) -> Self {
-        Self { what, missing: Some(Instant::now()), tries: 0, last_try: None }
+        Self { what, missing: Some(Instant::now()), tries: 0, last_try: None, patience: OUTAGE }
     }
     fn seen(&mut self) {
-        (self.missing, self.tries, self.last_try) = (None, 0, None);
+        (self.missing, self.tries, self.last_try, self.patience) = (None, 0, None, OUTAGE);
     }
     /// Missing for too long, or tried in vain too often.
     fn over(&self) -> bool {
-        self.missing.is_some_and(|t| t.elapsed() > OUTAGE) || self.tries >= TRIES && self.last_try.is_some_and(|t| t.elapsed() > BETWEEN_TRIES)
+        self.missing.is_some_and(|t| t.elapsed() > self.patience) || self.tries >= TRIES && self.last_try.is_some_and(|t| t.elapsed() > BETWEEN_TRIES)
     }
     fn due(&self) -> bool {
         self.missing.is_some_and(|t| t.elapsed() >= SETTLE) && self.tries < TRIES && self.last_try.is_none_or(|t| t.elapsed() > BETWEEN_TRIES)
@@ -261,6 +266,7 @@ fn tick(app: &Arc<App>) {
     {
         // The keys are read before the lock below is taken.
         let keys: Vec<Vec<(u64, String, String)>> = all.iter().map(|(_, s)| super::chats::chat_linked(&s.room)).collect();
+        let ways: Vec<_> = all.iter().map(|(_, s)| s.chat().map(|c| c.stream_ways()).unwrap_or_default()).collect();
         let mut st = cb.state.lock().unwrap();
         // Set before `quit` takes the lock: nothing is noted or written after it.
         if app.quitting.load(Ordering::SeqCst) {
@@ -360,7 +366,8 @@ fn tick(app: &Arc<App>) {
                     lost = Some(st.lost_at(since));
                 }
             }
-            let keys = all.iter().position(|(_, x)| Arc::ptr_eq(x, &s)).map(|i| &keys[i]);
+            let at = all.iter().position(|(_, x)| Arc::ptr_eq(x, &s));
+            let (keys, ways) = (at.map(|i| &keys[i]), at.map(|i| &ways[i]));
             let live_now: Vec<_> = s.peers().into_iter().filter(|p| p.streaming && p.id != s.id).collect();
             let mut watch_lost = None;
             for w in st.watches.iter_mut().filter(|w| w.due()) {
@@ -370,6 +377,11 @@ fn tick(app: &Arc<App>) {
                 });
                 // The newest of them: an older one may be a place of theirs still kept.
                 let Some(p) = them.max_by_key(|p| p.id) else { continue };
+                // On a relay that takes no streams: it waits for a direct way, and is not tried in vain.
+                if ways.and_then(|w| w.get(&p.id)) == Some(&false) {
+                    w.patience = DIRECT_WAY;
+                    continue;
+                }
                 if cb.watch_busy.swap(true, Ordering::SeqCst) {
                     break;
                 }
@@ -500,10 +512,16 @@ pub(crate) fn unwatched(app: &App, streamer: u64) {
     app.come_back.state.lock().unwrap().watches.retain(|w| w.what.id != streamer);
 }
 
-/// A watch of `streamer` in the room of `s` ended. It comes back only if the streamer dropped
-/// out of the room, or the room went with its watches; not after our Stop or theirs.
+/// Whether a watch that ended for this `reason` is over. Not when the streamer dropped out of the
+/// room, the room went with its watches, or the pair is on a relay that takes no streams until it
+/// finds a direct way again.
+fn for_good(reason: &str) -> bool {
+    !matches!(reason, "the streamer left" | "left the room" | RELAY_NO_STREAM)
+}
+
+/// A watch of `streamer` in the room of `s` ended: after our Stop or theirs it does not come back.
 pub(crate) fn watch_ended(app: &App, s: Option<&Session>, streamer: u64, reason: &str) {
-    if matches!(reason, "the streamer left" | "left the room") {
+    if !for_good(reason) {
         return;
     }
     let mut st = app.come_back.state.lock().unwrap();
@@ -619,6 +637,14 @@ mod tests {
     }
 
     #[test]
+    fn a_watch_ended_by_the_way_there_comes_back() {
+        for reason in ["the streamer left", "left the room", RELAY_NO_STREAM] {
+            assert!(!for_good(reason), "{reason}");
+        }
+        assert!(for_good("stopped") && for_good("the streamer stopped"));
+    }
+
+    #[test]
     fn a_known_key_is_not_replaced_by_a_name() {
         let w = |key: Option<&str>| Watched { key: key.map(String::from), name: "Taras".into(), quality: None };
         assert!(is_them(&w(Some("k1")), Some("k1"), "Renamed"));
@@ -641,6 +667,21 @@ mod tests {
         assert!(w.over());
         w.seen();
         assert!(!w.over() && !w.due());
+    }
+
+    #[test]
+    fn a_watch_waits_for_a_direct_way_longer_than_for_a_room() {
+        let ago = |s| Instant::now().checked_sub(Duration::from_secs(s));
+        let mut w = Want::lost(());
+        w.missing = ago(740);
+        assert!(w.over());
+        w.patience = DIRECT_WAY;
+        assert!(!w.over() && w.due(), "the direct try 10 minutes after the first ones found a way");
+        w.missing = ago(1201);
+        assert!(w.over());
+        w.seen();
+        w.missing = ago(740);
+        assert!(w.over(), "the next break is a new one");
     }
 
     /// An update quits as Quit does, but what went on is kept for the new version.

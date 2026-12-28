@@ -5,7 +5,7 @@ use crate::{devices, profile, App};
 use chat::handover::{Giver, Invite, Link};
 pub use chat::handover::{Step, GOOD_FOR};
 use media::chat::ChatLinks;
-use media::session::Session;
+use media::session::{Event, Session};
 use protocol::temp::OWNER_ONLY;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -67,7 +67,12 @@ pub fn start(app: &App, history: bool) -> Result<Adding, String> {
         // `session` and `links` live here, until it is over or nobody looks at it any more.
         while g.upgrade().is_some_and(|g| !g.over()) && !session.left() {
             std::thread::sleep(Duration::from_millis(200));
-            while events.try_recv().is_ok() {}
+            // The server is gone for good: nobody new can come with this code.
+            if events.try_iter().any(|e| matches!(e, Event::Lost)) {
+                if let Some(g) = g.upgrade() {
+                    g.nobody_comes("lost");
+                }
+            }
         }
         if g.upgrade().is_some_and(|g| g.step() == Step::Done) {
             devices::mark();

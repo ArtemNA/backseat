@@ -1758,7 +1758,12 @@ impl Session {
         // never waited for here: this thread is every viewer's (round 7 of the review). One wait
         // a viewer; an unsubscribe ends it.
         let peer = self.chat().and_then(|c| c.peer(viewer));
-        let undecided = peer.is_none() && self.chat().is_some_and(|c| !c.is_old(viewer));
+        // One moving off a relay that takes no streams is asked again too: they may know of the
+        // direct way before we do.
+        let undecided = match &peer {
+            Some(p) => !p.allows(crate::link::Route::Video),
+            None => self.chat().is_some_and(|c| !c.is_old(viewer)),
+        };
         // A newer subscribe from the viewer, an unsubscribe, or another stream of ours ends an
         // older wait (round 8 of the review).
         let ours = Arc::as_ptr(&host) as usize;
