@@ -18,7 +18,8 @@ impl Shell {
         Some(
             row()
                 .id("game-bar")
-                .h(px(48.))
+                // Taller where a line under the name needs another one (a translation, a narrow panel).
+                .min_h(px(48.))
                 .flex_none()
                 .bg(rgb(color::bar()))
                 .border_b_1()
@@ -38,14 +39,18 @@ impl Shell {
                             d.child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap_x_1p5()
+                                    .gap_y_0p5()
                                     .text_xs()
-                                    .child(div().text_color(rgb(color::muted())).child(t("game.guess")))
+                                    .child(div().min_w_0().truncate().text_color(rgb(color::muted())).child(t("game.guess")))
                                     .child(
                                         div()
                                             .id("game-mark")
                                             .keyed_around()
+                                            .min_w_0()
+                                            .truncate()
                                             .px_1p5()
                                             .rounded_sm()
                                             .cursor_pointer()
@@ -70,7 +75,7 @@ impl Shell {
                                 .text_xs()
                                 .text_color(rgb(if g.shared { color::green() } else { color::muted() }))
                                 .hover(|s| s.text_color(rgb(color::bright())))
-                                .child(t(if g.shared { "game.shared" } else { "game.not_shared" }))
+                                .child(div().min_w_0().truncate().child(t(if g.shared { "game.shared" } else { "game.not_shared" })))
                                 .child(Icon::default().path("icons/chevron-down.svg").xsmall())
                                 .on_click(cx.listener(|s, e: &ClickEvent, _, cx| {
                                     s.game_menu = Some(e.position());

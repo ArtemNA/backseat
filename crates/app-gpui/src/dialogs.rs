@@ -2234,7 +2234,7 @@ impl Shell {
                 div()
                     .id("set-nav")
                     .w(relative(0.33))
-                    .max_w(px(210.))
+                    .max_w(px(232.))
                     .flex_none()
                     .h_full()
                     .overflow_y_scroll()
