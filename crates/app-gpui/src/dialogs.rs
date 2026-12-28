@@ -140,6 +140,8 @@ pub enum SetTab {
     Watch,
     Voice,
     Updates,
+    /// What we play: whether and where it is shown, and which programs are games.
+    Games,
     /// Who may send files that come by themselves (0.5, `core::file_rights`).
     Files,
     /// Remote control (the local API): apart from the rest, so its token is not on screen
@@ -292,7 +294,7 @@ pub fn dev_mode() -> bool {
 
 /// A setting that is on or off: the switch with its name, and in small under it what that
 /// means. `f` gets what it is switched to.
-fn toggle(id: &'static str, label: SharedString, sub: Option<SharedString>, on: bool, cx: &mut Context<Shell>, f: impl Fn(&mut Shell, bool, &mut Context<Shell>) + 'static) -> Div {
+pub(crate) fn toggle(id: &'static str, label: SharedString, sub: Option<SharedString>, on: bool, cx: &mut Context<Shell>, f: impl Fn(&mut Shell, bool, &mut Context<Shell>) + 'static) -> Div {
     let switch = Switch::new(id).label(label).checked(on).cursor_pointer().on_click(cx.listener(move |s, on: &bool, _, cx| {
         f(s, *on, cx);
         cx.notify();
@@ -300,7 +302,7 @@ fn toggle(id: &'static str, label: SharedString, sub: Option<SharedString>, on: 
     div().flex().flex_col().gap_1().child(switch).children(sub.map(|s| small(s).pl(px(44.))))
 }
 
-fn small(t: impl Into<SharedString>) -> Div {
+pub(crate) fn small(t: impl Into<SharedString>) -> Div {
     div().text_xs().text_color(rgb(color::muted())).child(t.into())
 }
 
@@ -857,7 +859,9 @@ impl Shell {
             // Ticked: a game the others may see (in a library or marked). A guess from a window
             // over its whole monitor is not ticked (it showed ticked and was never shown to
             // the others, 2026-12-04): a note says a tick makes it one.
-            let guess = x.game && !x.shown;
+            // One hidden in the settings is a game all the same.
+            let hidden = x.game && core::games::Marks::from_settings(&settings()).hidden.contains(&exe.to_lowercase());
+            let guess = x.game && !x.shown && !hidden;
             div()
                 .flex()
                 .flex_col()
@@ -866,7 +870,7 @@ impl Shell {
                     Checkbox::new("golive-game")
                         .cursor_pointer()
                         .label(tf("golive.is_game", &[("exe", &exe)]))
-                        .checked(x.shown)
+                        .checked(x.shown || hidden)
                         .on_click(cx.listener(move |s, v: &bool, _, cx| {
                             set_setting("games", core::games::Marks::from_settings(&settings()).with(&exe, Some(*v)));
                             if let Some(g) = s.dialogs.golive.as_mut() {
@@ -1908,6 +1912,7 @@ impl Shell {
             SetTab::Watch => "set.watch",
             SetTab::Voice => "set.voice",
             SetTab::Files => "set.files",
+            SetTab::Games => "set.games",
             SetTab::Updates => "set.updates",
             SetTab::Remote => "set.remote",
             SetTab::Dev => "set.dev",
@@ -1971,7 +1976,6 @@ impl Shell {
                 .child(toggle("set-tray", t("set.tray"), None, tray, cx, |s, v, _| s.set_tray(v)))
                 .child(crate::ui::hr().mx_0())
                 .child(crate::ui::cap(tu("set.g_seen")))
-                .child(toggle("set-game-status", t("set.game_status"), Some(t("set.game_status_hint")), core::games::status_on(&settings()), cx, |s, v, cx| s.set_game_status(v, cx)))
                 .child(toggle("set-idle-status", t("set.idle_status"), Some(t("set.idle_status_hint")), core::idle::status_on(&settings()), cx, |s, v, cx| {
                     set_setting("idle_status", serde_json::Value::Bool(v));
                     s.tick(cx);
@@ -2194,6 +2198,7 @@ impl Shell {
             }
             SetTab::Remote => self.render_api_settings(cx),
             SetTab::Files => self.files_page(cx),
+            SetTab::Games => self.games_page(cx),
             SetTab::Updates => div()
                 .flex()
                 .flex_col()
@@ -2249,6 +2254,7 @@ impl Shell {
                     .child(tab_button(SetTab::General, "tab-general", "icons/settings.svg", t("set.general"), cx))
                     .child(tab_button(SetTab::Profile, "tab-profile", "icons/user.svg", t("set.profile"), cx))
                     .child(tab_button(SetTab::Files, "tab-files", "icons/file.svg", t("set.files"), cx))
+                    .child(tab_button(SetTab::Games, "tab-games", "icons/gamepad-2.svg", t("set.games"), cx))
                     .child(crate::ui::cap(tu("set.g_stream")).flex_none().px(px(10.)).pt_4().pb_1())
                     .child(tab_button(SetTab::Stream, "tab-stream", "icons/screen-share.svg", t("set.stream"), cx))
                     .child(tab_button(SetTab::Watch, "tab-watch", "icons/eye.svg", t("set.watch"), cx))
@@ -2456,6 +2462,7 @@ pub fn test_dialogs(window: &mut Window, cx: &mut Context<Shell>) {
                 "voice" | "voicetest" => SetTab::Voice,
                 "updates" => SetTab::Updates,
                 "files" => SetTab::Files,
+                "games" => SetTab::Games,
                 "remote" => SetTab::Remote,
                 "profile" => SetTab::Profile,
                 "dev" => SetTab::Dev,

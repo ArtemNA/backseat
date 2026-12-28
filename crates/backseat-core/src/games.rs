@@ -4,7 +4,8 @@
 //! A window is a game when its user marked the program so, else when the program is
 //! installed in a game library (Steam, Epic, GOG...), else when it runs borderless over its
 //! whole monitor (how games run full screen) and is not a known non-game (a browser or a
-//! video player full screen). A program marked "not a game" never is.
+//! video player full screen). A program marked "not a game" never is. A game the user hid is
+//! still a game (first in the list, streamed by the button), only never shown to the others.
 //! The main game is the first game in the list, which Windows keeps in the order the windows
 //! were last active: the game in front, else the one left last.
 
@@ -41,29 +42,53 @@ const NOT_GAMES_FULLSCREEN: [&str; 8] = ["opera.exe", "brave.exe", "vivaldi.exe"
 pub struct Marks {
     pub yes: Vec<String>,
     pub no: Vec<String>,
+    /// Games never shown to the others.
+    pub hidden: Vec<String>,
 }
 
 impl Marks {
-    /// From the settings' `"games": {"yes": [...], "no": [...]}`.
+    /// From the settings' `"games": {"yes": [...], "no": [...], "hidden": [...]}`.
     pub fn from_settings(settings: &serde_json::Map<String, serde_json::Value>) -> Marks {
         let list = |k: &str| -> Vec<String> {
             settings.get("games").and_then(|g| g.get(k)).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()).map(|x| x.to_lowercase()).collect()).unwrap_or_default()
         };
-        Marks { yes: list("yes"), no: list("no") }
+        Marks { yes: list("yes"), no: list("no"), hidden: list("hidden") }
     }
 
-    /// The settings' value with `exe` marked a game (true), not a game (false) or unmarked.
+    /// The settings' value with `exe` marked a game (true), not a game (false) or unmarked;
+    /// hidden no more either way.
     pub fn with(&self, exe: &str, game: Option<bool>) -> serde_json::Value {
         let exe = exe.to_lowercase();
         let mut m = self.clone();
         m.yes.retain(|x| *x != exe);
         m.no.retain(|x| *x != exe);
+        m.hidden.retain(|x| *x != exe);
         match game {
             Some(true) => m.yes.push(exe),
             Some(false) => m.no.push(exe),
             None => {}
         }
-        serde_json::json!({ "yes": m.yes, "no": m.no })
+        m.value()
+    }
+
+    /// The settings' value with `exe` never shown to the others; a game it stays.
+    pub fn hide(&self, exe: &str) -> serde_json::Value {
+        let exe = exe.to_lowercase();
+        let mut m = self.clone();
+        if !m.hidden.contains(&exe) {
+            m.hidden.push(exe);
+        }
+        m.value()
+    }
+
+    /// The settings' value with `exe` a game that may be shown: one found in a library needs no
+    /// mark for that, any other is marked.
+    pub fn show(&self, exe: &str, library: bool) -> serde_json::Value {
+        self.with(exe, (!library).then_some(true))
+    }
+
+    fn value(&self) -> serde_json::Value {
+        serde_json::json!({ "yes": self.yes, "no": self.no, "hidden": self.hidden })
     }
 }
 
@@ -143,10 +168,147 @@ pub fn name_of(w: &WindowInfo) -> String {
 
 /// Whether the game may be shown to the others: only one in a game library or marked a game
 /// by its user, never a guess from a window over its whole monitor (a browser, a document, a
-/// remote desktop full screen; user's decision 2026-12-04).
+/// remote desktop full screen; user's decision 2026-12-04), and none the user hid.
 pub fn shown_to_others(w: &WindowInfo, marks: &Marks) -> bool {
+    if marks.hidden.contains(&w.exe.to_lowercase()) {
+        return false;
+    }
     let r = reason(&w.path, &w.exe, w.fullscreen, marks);
     matches!(r, Some("library" | "marked"))
+}
+
+/// Why Backseat itself takes a program for a game, whatever its user marked: `reason`'s
+/// "library" or "fullscreen".
+fn found(w: &WindowInfo) -> Option<&'static str> {
+    reason(&w.path, &w.exe, w.fullscreen, &Marks::default())
+}
+
+/// Of two reasons for the same program the one that says more.
+fn stronger(a: Option<&'static str>, b: Option<&'static str>) -> Option<&'static str> {
+    [a, b].into_iter().flatten().max_by_key(|r| *r == "library")
+}
+
+/// A game that ran on this computer, kept in the state's `"games_seen"` so the settings can
+/// list it while it does not run. Never leaves the computer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Seen {
+    pub exe: String,
+    pub name: String,
+    pub found: Option<&'static str>,
+}
+
+/// How many games are kept, the ones started last.
+const SEEN_MAX: usize = 60;
+
+impl Seen {
+    pub fn of(w: &WindowInfo) -> Seen {
+        Seen { exe: w.exe.clone(), name: name_of(w), found: found(w) }
+    }
+
+    /// From the state's `"games_seen"`, the last started first.
+    pub fn load(state: &serde_json::Map<String, serde_json::Value>) -> Vec<Seen> {
+        let text = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+        let one = |v: &serde_json::Value| Seen {
+            exe: text(v, "exe"),
+            name: text(v, "name"),
+            found: ["library", "fullscreen"].into_iter().find(|f| v.get("found").and_then(|x| x.as_str()) == Some(f)),
+        };
+        state.get("games_seen").and_then(|v| v.as_array()).map(|a| a.iter().map(one).filter(|s| !s.exe.is_empty() && !s.name.is_empty()).collect()).unwrap_or_default()
+    }
+
+    pub fn value(list: &[Seen]) -> serde_json::Value {
+        list.iter().map(|s| serde_json::json!({ "exe": s.exe, "name": s.name, "found": s.found })).collect()
+    }
+}
+
+/// `seen` with the games that just `started` in front; None: nothing to change.
+pub fn remember(seen: &[Seen], started: &[Seen]) -> Option<Vec<Seen>> {
+    let mut list = seen.to_vec();
+    for s in started.iter().rev() {
+        let mut s = s.clone();
+        while let Some(i) = list.iter().position(|x| x.exe.eq_ignore_ascii_case(&s.exe)) {
+            // Seen in a library or full screen once: that stays known when it runs in a window.
+            s.found = stronger(s.found, list.remove(i).found);
+        }
+        list.insert(0, s);
+    }
+    list.truncate(SEEN_MAX);
+    (list != seen).then_some(list)
+}
+
+/// A program in the settings' list of games.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Program {
+    pub exe: String,
+    pub name: String,
+    pub running: bool,
+    /// Why Backseat itself takes it for a game: "library", "fullscreen" or not at all.
+    pub found: Option<&'static str>,
+    /// What the user said: a game, not a game, nothing.
+    pub mark: Option<bool>,
+    /// The user hid it from the others.
+    pub hidden: bool,
+}
+
+impl Program {
+    pub fn game(&self) -> bool {
+        self.mark.unwrap_or(self.found.is_some())
+    }
+
+    /// Whether the others may see it, where games are shown at all (as `shown_to_others`).
+    pub fn shown(&self) -> bool {
+        self.game() && !self.hidden && (self.mark == Some(true) || self.library())
+    }
+
+    pub fn library(&self) -> bool {
+        self.found == Some("library")
+    }
+
+    /// The user chose something for it, so there is something to undo.
+    pub fn changed(&self) -> bool {
+        self.mark.is_some() || self.hidden
+    }
+}
+
+/// The settings' list: the games running now, then those that ran before, then what is only
+/// marked. Neither found nor marked: not in it (a program added by hand leaves it when undone).
+pub fn programs(windows: &[WindowInfo], seen: &[Seen], marks: &Marks) -> Vec<Program> {
+    let mut list: Vec<Program> = vec![];
+    let mut add = |exe: &str, name: String, found: Option<&'static str>, running: bool| {
+        if exe.is_empty() {
+            return;
+        }
+        let key = exe.to_lowercase();
+        if let Some(p) = list.iter_mut().find(|p| p.exe.to_lowercase() == key) {
+            p.found = stronger(p.found, found);
+            return;
+        }
+        let mark = if marks.no.contains(&key) { Some(false) } else { marks.yes.contains(&key).then_some(true) };
+        list.push(Program { exe: exe.to_string(), name, running, found, mark, hidden: marks.hidden.contains(&key) });
+    };
+    for w in windows {
+        add(&w.exe, name_of(w), found(w), true);
+    }
+    for s in seen {
+        add(&s.exe, s.name.clone(), s.found, false);
+    }
+    for exe in marks.yes.iter().chain(&marks.no).chain(&marks.hidden) {
+        add(exe, exe.strip_suffix(".exe").unwrap_or(exe).to_string(), None, false);
+    }
+    list.retain(|p| p.found.is_some() || p.changed());
+    list
+}
+
+/// The open programs that are not in the settings' list, one window of each, to add by hand.
+pub fn others<'a>(windows: &'a [WindowInfo], list: &[Program]) -> Vec<&'a WindowInfo> {
+    let mut out: Vec<&WindowInfo> = vec![];
+    for w in windows {
+        let same = |exe: &str| exe.to_lowercase() == w.exe.to_lowercase();
+        if !w.exe.is_empty() && !list.iter().any(|p| same(&p.exe)) && !out.iter().any(|x| same(&x.exe)) {
+            out.push(w);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -178,7 +340,7 @@ mod tests {
         assert!(shown_to_others(&win(1, "eldenring.exe", r"D:\SteamLibrary\steamapps\common\Elden Ring\eldenring.exe", false, false), &none));
         // A guess from full screen: streamed first, never shown to others.
         assert!(!shown_to_others(&win(2, "browser.exe", r"C:\Apps\Yandexrowser.exe", true, false), &none));
-        let marked = Marks { yes: vec!["browser.exe".into()], no: vec![] };
+        let marked = Marks { yes: vec!["browser.exe".into()], ..Default::default() };
         assert!(shown_to_others(&win(2, "browser.exe", r"C:\Apps\Yandexrowser.exe", true, false), &marked));
     }
 
@@ -201,7 +363,7 @@ mod tests {
         assert_eq!(reason(r"C:\Program Files\Google\Chrome\Application\chrome.exe", "chrome.exe", true, &none), None);
         assert_eq!(reason(r"C:\Program Files\VideoLAN\VLC\vlc.exe", "vlc.exe", true, &none), None);
         // The user's marks win, in any case of letters.
-        let m = Marks { yes: vec!["notes.exe".into()], no: vec!["eldenring.exe".into()] };
+        let m = Marks { yes: vec!["notes.exe".into()], no: vec!["eldenring.exe".into()], ..Default::default() };
         assert_eq!(reason(r"C:\Apps\Notes.exe", "Notes.exe", false, &m), Some("marked"));
         assert_eq!(reason(r"D:\steamapps\common\ER\eldenring.exe", "EldenRing.exe", true, &m), None);
         assert_eq!(reason("", "", true, &none), None);
@@ -272,9 +434,86 @@ mod tests {
         let mut s = serde_json::Map::new();
         s.insert("games".into(), serde_json::json!({ "yes": ["Notes.exe"], "no": ["x.exe"] }));
         let m = Marks::from_settings(&s);
-        assert_eq!(m, Marks { yes: vec!["notes.exe".into()], no: vec!["x.exe".into()] });
-        assert_eq!(m.with("X.EXE", Some(true)), serde_json::json!({ "yes": ["notes.exe", "x.exe"], "no": [] }));
-        assert_eq!(m.with("notes.exe", None), serde_json::json!({ "yes": [], "no": ["x.exe"] }));
+        assert_eq!(m, Marks { yes: vec!["notes.exe".into()], no: vec!["x.exe".into()], hidden: vec![] });
+        assert_eq!(m.with("X.EXE", Some(true)), serde_json::json!({ "yes": ["notes.exe", "x.exe"], "no": [], "hidden": [] }));
+        assert_eq!(m.with("notes.exe", None), serde_json::json!({ "yes": [], "no": ["x.exe"], "hidden": [] }));
         assert_eq!(Marks::from_settings(&serde_json::Map::new()), Marks::default());
+    }
+
+    fn marks(v: serde_json::Value) -> Marks {
+        Marks::from_settings(&serde_json::Map::from_iter([("games".to_string(), v)]))
+    }
+
+    #[test]
+    fn a_hidden_game_is_a_game_nobody_sees() {
+        let lib = win(1, "Hades.exe", r"D:\steamapps\common\Hades\Hades.exe", false, false);
+        let m = marks(Marks::default().hide("HADES.exe"));
+        assert_eq!(m.hidden, ["hades.exe"]);
+        assert_eq!(marks(m.hide("hades.exe")), m);
+        let mut v = vec![win(2, "Code.exe", r"C:\VS Code\Code.exe", false, false), lib.clone()];
+        classify(&mut v, &m);
+        assert!(v[0].game && !v[0].shown);
+        assert_eq!(main_game(&v).map(|w| w.hwnd), Some(1));
+        // Shown again without a mark (a library's), a program marked by hand with one.
+        assert_eq!(marks(m.show("Hades.exe", true)), Marks::default());
+        let m = marks(marks(Marks::default().with("tool.exe", Some(true))).hide("tool.exe"));
+        assert_eq!((m.yes.len(), m.hidden.len()), (1, 1));
+        assert!(!shown_to_others(&win(3, "tool.exe", "", false, false), &m));
+        let m = marks(m.show("tool.exe", false));
+        assert!(shown_to_others(&win(3, "tool.exe", "", false, false), &m));
+        // Undone, or no game: nothing stays hidden. Another program's choice is not touched.
+        let m = marks(marks(Marks::default().hide("a.exe")).hide("b.exe"));
+        assert_eq!(marks(m.with("a.exe", None)).hidden, ["b.exe"]);
+        assert_eq!(marks(m.with("a.exe", Some(false))).hidden, ["b.exe"]);
+    }
+
+    #[test]
+    fn games_that_ran_are_remembered() {
+        let seen = |exe: &str, found| Seen { exe: exe.into(), name: exe.trim_end_matches(".exe").into(), found };
+        let a = seen("a.exe", Some("library"));
+        let list = remember(&[], &[a.clone(), seen("b.exe", Some("fullscreen"))]).unwrap();
+        assert_eq!(list.iter().map(|s| s.exe.as_str()).collect::<Vec<_>>(), ["a.exe", "b.exe"]);
+        // Kept in the state and read back; the same one started again changes nothing.
+        let state = serde_json::Map::from_iter([("games_seen".to_string(), Seen::value(&list))]);
+        assert_eq!(Seen::load(&state), list);
+        assert_eq!(remember(&list, &[a]), None);
+        // Another one started comes first, and stays known as full screen when it is in a window.
+        let list = remember(&list, &[seen("B.exe", None)]).unwrap();
+        assert_eq!((list[0].exe.as_str(), list[0].found, list.len()), ("B.exe", Some("fullscreen"), 2));
+        let many: Vec<Seen> = (0..80).map(|i| seen(&format!("{i}.exe"), None)).collect();
+        let list = remember(&list, &many).unwrap();
+        assert_eq!((list.len(), list[0].exe.as_str()), (SEEN_MAX, "0.exe"));
+        // A state from elsewhere with something else in it: no games.
+        assert!(Seen::load(&serde_json::Map::from_iter([("games_seen".to_string(), serde_json::json!([1, {"exe": "x.exe"}, {"name": "x"}]))])).is_empty());
+    }
+
+    #[test]
+    fn the_settings_list() {
+        let windows = [
+            win(1, "Code.exe", r"C:\VS Code\Code.exe", false, false),
+            win(2, "Hades.exe", r"D:\steamapps\common\Hades\Hades.exe", false, false),
+            win(3, "tool.exe", r"C:\Tool\tool.exe", false, false),
+            win(4, "code.exe", r"C:\VS Code\Code.exe", false, false),
+        ];
+        let seen = [Seen { exe: "HADES.exe".into(), name: "Hades".into(), found: Some("library") }, Seen { exe: "dolphin.exe".into(), name: "Dolphin".into(), found: Some("fullscreen") }, Seen { exe: "old.exe".into(), name: "Old".into(), found: None }];
+        let m = Marks { yes: vec!["tool.exe".into()], no: vec!["paper.exe".into()], hidden: vec!["hades.exe".into()] };
+        let list = programs(&windows, &seen, &m);
+        let row = |p: &Program| (p.name.clone(), p.running, p.game(), p.shown(), p.changed());
+        assert_eq!(
+            list.iter().map(row).collect::<Vec<_>>(),
+            [("Hades".into(), true, true, false, true), ("tool".into(), true, true, true, true), ("Dolphin".into(), false, true, false, false), ("paper".into(), false, false, false, true)]
+        );
+        assert_eq!(others(&windows, &list).iter().map(|w| w.hwnd).collect::<Vec<_>>(), [1]);
+        // All undone: the tool added by hand is one of the others again.
+        let list = programs(&windows, &seen, &Marks::default());
+        assert_eq!(list.iter().map(row).collect::<Vec<_>>(), [("Hades".into(), true, true, true, false), ("Dolphin".into(), false, true, false, false)]);
+        assert_eq!(others(&windows, &list).iter().map(|w| w.hwnd).collect::<Vec<_>>(), [1, 3]);
+        // What the list says of a running program is what the others get.
+        for m in [Marks::default(), m] {
+            for w in &windows {
+                let listed = programs(std::slice::from_ref(w), &[], &m).iter().any(|p| p.exe == w.exe && p.shown());
+                assert_eq!(listed, shown_to_others(w, &m), "{}", w.exe);
+            }
+        }
     }
 }

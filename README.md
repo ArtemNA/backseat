@@ -102,7 +102,8 @@ good connection) and the picture as sharp as your upload allows.
   own player.
 - **Your game, as in Discord:** Backseat shows the others the game you play (from your
   Steam, Epic, GOG, Xbox or other library), and its button streams that game in one click.
-  Shown per room, or turned off everywhere.
+  Shown per room, or turned off everywhere; any one game can be hidden, and any program
+  marked a game or not a game.
 - **One connection per friend:** voice, streams, chat and files share it, so joining voice
   or opening a stream starts at once, and after a network drop it all comes back together.
 - **Themes:** Dusk (the default), Slate, Graphite, Mocha and the classic look.

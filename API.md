@@ -198,7 +198,7 @@ No token needed. Use it to check that the address is right.
 | `members[].voice_secs`, `live_secs` | For how many seconds they have been in voice and streaming (0.6), as they say themselves; `null` when they are not. Also `null` when it is not known: someone with a version before 0.6.0-beta.4 who began before you came. |
 | `members[].voice_link` | Our voice connection with them, while we are both in voice (else null): `connecting`, `punching` (no direct connection, a hole is being punched in the NAT), `punched` (connected through that hole), `relayed` (over the server's TURN relay: nothing direct worked, or the server puts the relay first) or `direct`. While `relayed`, streams go between you only if the server's owner allowed them on the relay (by default not). |
 | `members[].volume` | How loud they are for you, percent (100: as they speak); `null` for you, for those not in voice, and for everyone while your voice is in another room. |
-| `game` | The game you play (0.4; the bar above your name in the app), `null` when none: `name`, and `shared`: shown to the open room's members (see `/game/share`). |
+| `game` | The game you play (0.4; the bar above your name in the app), `null` when none: `name`, and `shared`: shown to the open room's members (see `/game/share`); false for one hidden in Settings → Games. |
 | `background_rooms` | Codes of rooms in the background with something going on there (you switched away while watching, streaming or in voice there). Every saved room stays connected; only these are listed. |
 | `voice.joined`, `voice.room` | You are in voice, and in which room's (it may be a background room). |
 | `voice.mic_muted`, `voice.deafened` | Your microphone and sound switches; `mic_muted` is true while deafened too (the microphone sends nothing then). They are kept between voice joins, so they are valid outside voice too. |
@@ -308,7 +308,7 @@ What can be streamed and how.
 
 `windows` come games first, then the rest, each part with the most recently active first.
 `game` (0.4): the window counts as a game: its program is marked a game in the go-live
-dialog, or is installed in a game library (Steam, Epic, GOG, Riot, Xbox, EA, Ubisoft,
+dialog or in Settings → Games, or is installed in a game library (Steam, Epic, GOG, Riot, Xbox, EA, Ubisoft,
 Battle.net, Rockstar, a `Games` folder), or runs borderless over its whole monitor (not a
 browser or video player). Top-level `game`: the game being played, `null` when none: the
 first game not minimized, else the first game.
