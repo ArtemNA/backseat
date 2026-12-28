@@ -633,7 +633,8 @@ export class Backseat extends EventTarget {
   get sound() { return this.#sound; }
 
   joinVoice(place, track) {
-    if (this.speaking !== place) this.leaveVoice();
+    // The microphone of the room before may be the one for this: it goes on.
+    if (this.speaking !== place) this.leaveVoice(track);
     this.#take(track);
     // (Hidden, we do not hear whether someone with an older app is in it.)
     if (!place.voice.members.size && !this.members(place).some(m => m.waits)) place.chat.firstInVoice();
@@ -661,7 +662,8 @@ export class Backseat extends EventTarget {
     this.#track = track;
   }
 
-  leaveVoice() {
+  /** `next`: the microphone that voice goes on with elsewhere. */
+  leaveVoice(next = null) {
     const place = this.speaking;
     if (!place) return;
     this.speaking = null;
@@ -669,7 +671,7 @@ export class Backseat extends EventTarget {
     // Muted, or heard only while a button is held: it does not come on in our stream by itself.
     if (this.#picked === undefined && (!this.mic || this.#hold)) this.#heard = false;
     // Our stream goes on with it.
-    if (!this.live || !this.#heard || this.#picked !== undefined) this.#take(null);
+    if (!this.live || !this.#heard || this.#picked !== undefined) this.#take(next);
     this.#state();
   }
 

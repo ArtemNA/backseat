@@ -45,8 +45,11 @@ export class Stream extends EventTarget {
     [this.#room, this.#links, this.#times, this.#lets, this.#hears] = [room, links, times, lets, hears];
     room.addEventListener('subscribe', ({ detail: { viewer, quality } }) => {
       if (!this.on) return;
-      clearTimeout(this.#viewers.get(viewer)?.held);
-      this.#viewers.set(viewer, { asked: quality ?? null, gets: null, state: null, held: null });
+      const before = this.#viewers.get(viewer);
+      clearTimeout(before?.held);
+      // Asked again: given anew if there is still a place, which they keep; else it ends.
+      if (before?.gets) links.send(viewer, null);
+      this.#viewers.set(viewer, { asked: quality ?? null, gets: null, state: before?.state ?? null, relayed: before?.relayed, held: null });
       // Older apps (0.5.4) wait for this word.
       room.signal(viewer, 's/via', '2');
       this.relet();

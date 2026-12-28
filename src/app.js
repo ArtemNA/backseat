@@ -1256,7 +1256,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   const setHold = hold => {
     setSettings({ hold });
     app.setHold(hold);
-    if (hold) app.setMic(true);
+    // Not with the sound off: the microphone on turns that on too.
+    if (hold && app.sound) app.setMic(true);
   };
   const leave = () => {
     const place = app.speaking;
@@ -1749,6 +1750,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     loudness.wake();
     playAll();
     update();
+    // One the page was opened with, or that came to a page that only says that Backseat is open here.
+    openInvite();
     const tag = await kept.get('open').catch(() => null);
     if (!tag) return;
     await kept.set({ open: null });
@@ -1823,5 +1826,4 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   // As the program opens: in the room one was in last.
   else if (computer && same(trail(), [{ screen: 'home' }])) kept.get('lastRoom').then(last => { if (at.screen === 'home') goRoom(app.places.find(p => p.conv === last) ?? app.places[0], true); }).catch(() => {});
   front();
-  openInvite();
 }
