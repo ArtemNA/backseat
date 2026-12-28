@@ -4,6 +4,8 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 ## 0.6.0-beta.8
 
+**Your phone stays quiet while you are at the computer.** A message came to the phone as well whenever another window was in front of Backseat: a game, a browser. Now it is enough that you use the computer: a key, the mouse, a gamepad or your voice in the last 2 minutes. With the screen locked, or 2 minutes after the last sign of you, notifications go to the phone as before.
+
 ***My connection* does not blink.** The line under your name went from "connection good" to "delays on the way" and back every few seconds, and the advice about a cable came and went, on connections that were well: both followed each single reading. They now go by the last 20 seconds, come on only for a delay you can hear (a voice that takes 0.4 seconds or more, instead of 0.3), and go off only once it is clearly better. The number beside a person is evened out the same way.
 
 **The last line of *My connection* fits.** In Ukrainian and Russian the note beside the room server's time ran out of the menu.

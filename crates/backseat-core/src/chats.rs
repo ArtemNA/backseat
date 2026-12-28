@@ -1251,7 +1251,7 @@ fn read_viewed() {
     if FOCUSED.load(Ordering::Relaxed) {
         let conv = state().lock().unwrap().viewing_unread();
         // Asked only then: what it takes is not for every draw.
-        if let Some(conv) = conv.filter(|_| crate::idle::at_hand()) {
+        if let Some(conv) = conv.filter(|_| crate::idle::at_window()) {
             // One at a time (a slow or full disk): asked again by the next draw, or the ticker.
             static READING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !READING.swap(true, Ordering::SeqCst) {
