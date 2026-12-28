@@ -160,7 +160,7 @@ fn section(text: String) -> Div {
 }
 
 fn badge(n: u32) -> Div {
-    div().px_1p5().rounded_full().bg(rgb(color::live())).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child(n.min(99).to_string())
+    div().flex_none().px_1p5().rounded_full().bg(rgb(color::live())).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child(n.min(99).to_string())
 }
 
 /// A channel-like row in the side panel.
@@ -617,7 +617,7 @@ impl Shell {
                                         .text_color(rgb(0x8fe3bd))
                                         .hover(|s| s.bg(rgb(0x24493b)).text_color(rgb(0xb5f2d6)))
                                         .child(Icon::default().path("icons/headphones.svg").small())
-                                        .child(t("voice.join"))
+                                        .child(div().min_w_0().truncate().child(t("voice.join")))
                                         .on_click(cx.listener(|s, _, _, cx| s.join_voice(cx))),
                                 )
                             })
@@ -650,20 +650,31 @@ impl Shell {
             let tip = crate::room::live_for(l.since_secs);
             div()
                 .flex()
+                // How many watch goes under it in a panel too narrow for both.
+                .flex_wrap()
                 .items_center()
-                .gap_1p5()
+                .justify_between()
+                .gap_x_1p5()
                 .pb_2()
-                .child(div().size_2().flex_none().rounded_full().bg(rgb(color::live())))
-                .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(t("live.on_air")))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().size_2().flex_none().rounded_full().bg(rgb(color::live())))
+                        .child(div().whitespace_nowrap().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(t("live.on_air"))),
+                )
                 .child(div().id("live-time").flex_none().text_xs().text_color(rgb(color::muted())).tooltip(crate::tip::tip(tip)).child(format!("{} · {}", tf("live.watching", &[("n", &l.viewers.len())]), crate::room::clock(l.since_secs))))
         });
         Some(
             block.children(head).child(
                 div()
                     .flex()
+                    // As wide as their words; one under the other where both do not fit.
+                    .flex_wrap()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().child(Button::new("change-live").cursor_pointer().w_full().label(t("live.change")).on_click(cx.listener(|s, _, w, cx| s.open_golive(true, w, cx)))))
-                    .child(div().flex_1().min_w_0().child(Button::new("end-live").cursor_pointer().danger().w_full().label(t("live.finish")).on_click(cx.listener(|s, _, _, cx| {
+                    .child(div().flex_auto().child(Button::new("change-live").cursor_pointer().w_full().label(t("live.change")).on_click(cx.listener(|s, _, w, cx| s.open_golive(true, w, cx)))))
+                    .child(div().flex_auto().child(Button::new("end-live").cursor_pointer().danger().w_full().label(t("live.finish")).on_click(cx.listener(|s, _, _, cx| {
                         s.tick_after(core::end_live_anywhere(&s.core), cx);
                     })))),
             ),
@@ -767,9 +778,11 @@ impl Shell {
             .when_some(d.clone(), |h, d| {
                 // "Online in <room>": a room of ours (shared with them); a click opens it.
                 let via = d.via.clone();
-                h.child(avatar(&d.name).size_6().text_xs()).child(div().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(d.name.clone())).child(
+                h.child(avatar(&d.name).size_6().text_xs()).child(div().min_w_0().truncate().font_weight(FontWeight::BOLD).text_color(rgb(color::bright())).child(d.name.clone())).child(
                     div()
                         .id("dm-online-in")
+                        .min_w_0()
+                        .truncate()
                         .text_xs()
                         .text_color(rgb(if via.is_some() { color::green() } else { color::quiet() }))
                         .when(via.is_some(), |x| x.keyed().cursor_pointer().hover(|s| s.underline()))
@@ -854,12 +867,15 @@ impl Shell {
         // Watching (not narrow): "Stream" and "Chat only" in place of the room's chat tab.
         let watch_tabs = !watched.is_empty() && !self.narrow();
         let chat_only = self.layout.chat_only;
+        // Three tabs in a window that is not wide: closer together, so their words stay whole.
+        let tight = watch_tabs && live.is_some() && self.layout.width < MEDIUM;
         let tab = |id: &'static str, label: String, on: bool| {
             div()
                 .id(id)
                 .keyed()
+                .min_w_0()
                 .h(px(30.))
-                .px_3()
+                .px(px(if tight { 8. } else { 12. }))
                 .flex()
                 .items_center()
                 .gap_1p5()
@@ -867,7 +883,7 @@ impl Shell {
                 .cursor_pointer()
                 .when(on, |d| d.bg(rgb(color::select())).text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD))
                 .when(!on, |d| d.text_color(rgb(color::muted())).hover(|s| s.bg(rgb(color::hover()))))
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
         };
         let header = div()
             .h_12()
@@ -889,15 +905,15 @@ impl Shell {
                     .child(tab("tab-chat-only", format!("# {}", t("lay.tab_chat_only")), !studio && chat_only).when(unread > 0 && !chat_only, |d| d.child(badge(unread))).on_click(cx.listener(|s, _, _, cx| s.set_chat_only(true, cx))))
             })
             .when(live.is_some(), |d| {
-                d.child(tab("tab-studio", t("lay.studio").to_string(), studio).child(div().px_1().rounded_sm().bg(rgb(color::live())).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child("LIVE")).on_click(cx.listener(|s, _, _, cx| {
+                d.child(tab("tab-studio", t("lay.studio").to_string(), studio).child(div().flex_none().px_1().rounded_sm().bg(rgb(color::live())).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child("LIVE")).on_click(cx.listener(|s, _, _, cx| {
                     s.layout.studio = true;
                     cx.notify();
                 })))
             })
             // Changing and ending the stream: in our bar at the bottom left, where it starts. The
             // stream's quality here ends with "…" when the header is short.
-            .child(div().flex_1().min_w_0().flex().justify_end().px_2().when_some(live.clone().filter(|_| studio), |d, l| {
-                d.child(div().min_w_0().truncate().text_xs().text_color(rgb(color::muted())).child(format!("{} {} · {}", crate::room::short_quality(&l.ceiling), t("unit.mbit"), l.encoder)))
+            .child(div().flex_1().min_w_0().flex().justify_end().when_some(live.clone().filter(|_| studio), |d, l| {
+                d.px_2().child(div().min_w_0().truncate().text_xs().text_color(rgb(color::muted())).child(format!("{} {} · {}", crate::room::short_quality(&l.ceiling), t("unit.mbit"), l.encoder)))
             }))
             .child(self.search_box())
             .when(self.snap.direct.is_none(), |d| {
@@ -1180,15 +1196,16 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_1p5()
+                    .max_w_full()
                     .h(px(26.))
                     .px_2p5()
                     .rounded_full()
                     .bg(rgb(color::code()))
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(color::hover())))
-                    .child(div().size_2().rounded_full().bg(rgb(color::live())))
-                    .child(div().text_color(rgb(color::text())).child(p.name.clone()))
-                    .child(if p.streams == Some(false) { no_stream_mark(id).into_any_element() } else { div().text_color(rgb(color::accent())).child(t("card.watch")).into_any_element() })
+                    .child(div().size_2().flex_none().rounded_full().bg(rgb(color::live())))
+                    .child(div().min_w_0().truncate().text_color(rgb(color::text())).child(p.name.clone()))
+                    .child(if p.streams == Some(false) { no_stream_mark(id).into_any_element() } else { div().flex_none().text_color(rgb(color::accent())).child(t("card.watch")).into_any_element() })
                     .when(still_shown(p), |d| crate::tip::with_still(d, self.core.clone(), id))
                     .on_click(cx.listener(move |s, _, _, cx| s.watch_stream(id, cx)))
             }))
@@ -1206,6 +1223,7 @@ impl Shell {
                 .id(id)
                 .keyed()
                 .flex_1()
+                .min_w_0()
                 .h(px(30.))
                 .flex()
                 .items_center()
@@ -1215,7 +1233,7 @@ impl Shell {
                 .cursor_pointer()
                 .when(on, |d| d.bg(rgb(color::select())).text_color(rgb(color::bright())).font_weight(FontWeight::SEMIBOLD))
                 .when(!on, |d| d.text_color(rgb(color::muted())).hover(|s| s.bg(rgb(color::hover()))))
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
                 .on_click(cx.listener(move |s, _, _, cx| {
                     s.layout.tab = n;
                     s.layout.studio = false;

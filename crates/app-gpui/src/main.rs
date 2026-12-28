@@ -1349,7 +1349,7 @@ impl Shell {
         if let Some(v) = &self.installing {
             let text = tf("update.installing", &[("v", v)]);
             let track = Progress::new("update-bar").loading(true).accessibility_label(text.clone()).xsmall().color(rgb(color::on_accent())).absolute().bottom_0();
-            return Some(bar().relative().bg(rgb(color::accent())).text_color(rgb(color::on_accent())).child(text).child(track).into_any_element());
+            return Some(bar().relative().bg(rgb(color::accent())).text_color(rgb(color::on_accent())).child(div().min_w_0().truncate().child(text)).child(track).into_any_element());
         }
         let u = self.update.clone().filter(|_| !self.update_hidden)?;
         Some(

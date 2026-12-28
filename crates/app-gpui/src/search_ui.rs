@@ -147,9 +147,9 @@ impl Shell {
         cx.notify();
     }
 
-    /// The box in a header.
+    /// The box in a header: the first to give way where the header is short.
     pub fn search_box(&self) -> impl IntoElement {
-        div().w(px(220.)).flex_none().child(Input::new(&self.search.input).small().prefix(Icon::default().path("icons/search.svg").small()))
+        div().w(px(220.)).min_w(px(72.)).flex_shrink(100.).child(Input::new(&self.search.input).small().prefix(Icon::default().path("icons/search.svg").small()))
     }
 
     /// A chat's name for a result: "# room" or "@person".

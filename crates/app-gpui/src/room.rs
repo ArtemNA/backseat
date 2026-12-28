@@ -523,7 +523,7 @@ impl Shell {
                     .children(l.viewers.iter().map(|v| {
                         let q = v.problems.iter().find(|p| p.starts_with("queue:"));
                         let loss = v.problems.iter().find(|p| p.starts_with("loss:"));
-                        let dot = |c: u32| div().size_2().rounded_full().bg(rgb(c));
+                        let dot = |c: u32| div().size_2().flex_none().rounded_full().bg(rgb(c));
                         let state = if let Some(q) = q {
                             let secs = q[6..].parse::<f64>().unwrap_or(0.0) / 1000.0;
                             div().flex().flex_col().child(div().flex().items_center().gap_1p5().text_color(rgb(0xf0b232)).child(dot(0xf0b232)).child(tf("live.queue", &[("s", &num(secs))]))).child(small_text(t("live.queue_note")))
@@ -532,7 +532,7 @@ impl Shell {
                         } else {
                             div().flex().items_center().gap_1p5().text_color(rgb(0x3fbf7f)).child(dot(0x3fbf7f)).child(t("live.ok"))
                         };
-                        row([div().flex().items_center().gap_2p5().child(crate::avatar(&v.name)).child(v.name.clone()).children(crate::link_badge(format!("viewer-link-{}", v.id), v.link)).into_any_element(), div().child(short_quality(&v.quality)).into_any_element(), div().child(ms(v.rtt_ms)).into_any_element(), state.into_any_element()], false)
+                        row([div().flex().items_center().gap_2p5().child(crate::avatar(&v.name)).child(div().min_w_0().truncate().child(v.name.clone())).children(crate::link_badge(format!("viewer-link-{}", v.id), v.link)).into_any_element(), div().child(short_quality(&v.quality)).into_any_element(), div().child(ms(v.rtt_ms)).into_any_element(), state.into_any_element()], false)
                     }))
                     .into_any_element()
             })
