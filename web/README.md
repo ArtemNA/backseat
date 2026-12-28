@@ -1,7 +1,7 @@
-# Backseat in a browser (in the making)
+# Backseat in a browser
 
-The start of a phone version: voice, chat and watching, installed from a link. In beta, with the
-app 0.6.0-beta.2 and later.
+Voice, chat, watching and streams on a phone, a Mac or Linux, installed from a link or just opened.
+"Add a phone" is in the app 0.6 and later.
 
 What is here:
 

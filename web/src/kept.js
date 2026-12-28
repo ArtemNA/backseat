@@ -14,7 +14,12 @@ const open = () => opened ??= new Promise((resolve, reject) => {
   ask.onerror = () => { opened = undefined; reject(ask.error); };
 });
 
+let over = false;
+/** Another page has the rooms now (only.js): nothing of this one is written any more. */
+export const giveUp = () => { over = true; };
+
 async function run(mode, act) {
+  if (over && mode === 'readwrite') throw new Error('another page has the rooms');
   const db = await open();
   return new Promise((resolve, reject) => {
     const deal = db.transaction('kept', mode);

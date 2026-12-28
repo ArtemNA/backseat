@@ -162,6 +162,20 @@ test('one microphone at a time, and none after voice', () => {
   assert.deepEqual([second.stopped, late.stopped], [true, true]);
 });
 
+test('voice moved to another room goes on with the same microphone', () => {
+  const [one, two] = [place({}), place({})], a = app(one, two), mic = { enabled: true, stopped: 0, stop() { this.stopped++; } };
+  a.files = {};
+  for (const room of [one, two]) {
+    Object.assign(room.voice, { join(track) { this.track = track; }, setMic() {}, setState() {}, leave() { this.left = true; } });
+    room.chat = { firstInVoice() {}, setBusy() {} };
+  }
+  a.joinVoice(one, mic);
+  a.joinVoice(two, a.track);
+  assert.deepEqual([one.voice.left, a.speaking, two.voice.track, a.track, mic.enabled, mic.stopped], [true, two, mic, mic, true, 0]);
+  a.leaveVoice();
+  assert.deepEqual([a.track, mic.stopped], [null, 1]);
+});
+
 test('a muted microphone does not come on in our stream when voice is left', () => {
   const a = app(place({})), [room] = a.places;
   a.files = {};

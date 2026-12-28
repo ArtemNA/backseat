@@ -1404,12 +1404,15 @@ impl Shell {
     fn files_page(&self, cx: &mut Context<Self>) -> AnyElement {
         use core::file_rights::{Right, Scope};
         let mut rights = core::file_rights::list();
+        // The switch above them.
+        rights.retain(|(s, ..)| *s != Scope::Everyone);
         rights.sort_by_key(|(s, r, _)| (*r != Right::Deny, s.clone()));
         let rows = rights.into_iter().enumerate().map(|(i, (scope, right, name))| {
             let (kind, what) = match &scope {
                 Scope::Person(k) => (t("set.files_person"), if name.is_empty() { k.chars().take(8).collect() } else { name.clone() }),
                 Scope::Room(r) => (t("set.files_room"), if name.is_empty() { r.clone() } else { name.clone() }),
                 Scope::Server(s) => (t("set.files_server"), s.clone()),
+                Scope::Everyone => Default::default(),
             };
             let deny = right == Right::Deny;
             div()
@@ -1435,14 +1438,11 @@ impl Shell {
             .flex_col()
             .gap_3()
             .child(toggle("set-files-full", t("set.files_full"), Some(t("set.files_full_hint")), settings().get("chat.files_full").and_then(|v| v.as_bool()).unwrap_or(false), cx, |_, v, _| set_setting("chat.files_full", serde_json::Value::Bool(v))))
-            // Never by themselves from anyone on our server: over every person's and room's yes.
-            .child({
-                let server = Scope::Server(core::built_in().map(String::from).unwrap_or_else(|| self.current.as_ref().map(|r| r.server.clone()).unwrap_or_else(|| self.join.server.read(cx).value().trim().to_string())));
-                let never = core::file_rights::get(&server) == Some(Right::Deny);
-                toggle("set-files-never", t("set.files_never"), Some(t("set.files_never_hint")), never, cx, move |_, v, _| {
-                    core::file_rights::change(server.clone(), v.then_some(Right::Deny), String::new());
-                })
-            })
+            // Never by themselves from anyone: over every person's and room's yes. A server's no is
+            // in the list below.
+            .child(toggle("set-files-never", t("set.files_never"), Some(t("set.files_never_hint")), core::file_rights::get(&Scope::Everyone) == Some(Right::Deny), cx, |_, v, _| {
+                core::file_rights::change(Scope::Everyone, v.then_some(Right::Deny), String::new());
+            }))
             .child(crate::ui::cap(tu("set.files_rights")).pt_2())
             .child(small(t("set.files_hint")))
             .when(rows.is_empty(), |d| d.child(div().text_color(rgb(color::muted())).child(t("set.files_none"))))

@@ -132,7 +132,13 @@ export class Files extends EventTarget {
       if (await this.#store.free() < file.size - down.received + SPARE) return this.#fail(down, 'space');
       const { file_id, sha256, name, size, mime, owner } = file;
       const info = { file_id, sha256, name, size, mime, owner, at: this.#at(id), conv, wanted, done: false, mine: false };
+      if (this.#downs.get(id) !== down) return;
       await this.#store.put(info);
+      // (Asked for once more meanwhile: that one has put its own.)
+      if (this.#downs.get(id) !== down) {
+        if (!this.#downs.has(id)) await this.#store.remove(this.#at(id));
+        return;
+      }
       this.#kept.set(id, info);
     } catch (error) {
       return this.#fail(down, 'space', error);

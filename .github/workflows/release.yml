@@ -135,7 +135,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          # Notes: the "## X.Y.Z" section of CHANGELOG.md, else generated from the commits.
+          # Notes: the "## X.Y.Z" section of CHANGELOG.md; for a beta without one, generated from the commits.
           $notes = ''
           if (Test-Path CHANGELOG.md) {
             $in = $false
@@ -154,6 +154,8 @@ jobs:
           if ($notes) {
             Set-Content -Path notes.md -Value $notes -Encoding utf8NoBOM
             $ghArgs += @('--notes-file', 'notes.md')
+          } elseif ($env:VERSION -notlike '*-*') {
+            throw "CHANGELOG.md has no '## $env:VERSION' section: a stable version is not published without its notes"
           } else {
             $ghArgs += '--generate-notes'
           }

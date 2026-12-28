@@ -747,12 +747,13 @@ impl Shell {
             this.room_menu = None;
             cx.notify();
         };
-        // Pictures here: one of three. "Never" for the whole server is in the settings; while it
+        // Pictures here: one of three. "Never" from anyone is in the settings; while it
         // is on, this room's choice waits, and that is said.
         let scope = Scope::Room(file_rights::room_scope_of(&r.server, &r.room));
         let server = Scope::Server(core::built_in().map(String::from).unwrap_or(r.server.clone()));
         let right = file_rights::get(&scope);
-        let server_deny = file_rights::get(&server) == Some(Right::Deny);
+        let all_deny = file_rights::get(&Scope::Everyone) == Some(Right::Deny);
+        let server_deny = all_deny || file_rights::get(&server) == Some(Right::Deny);
         let choice = |id: &'static str, key: &str, want: Option<Right>, cx: &mut Context<Self>| {
             let (scope, name) = (scope.clone(), r.label());
             ui::radio(id, t(key), right == want).when(server_deny, |d| d.opacity(0.5)).on_click(cx.listener(move |this, _, _, cx| {
@@ -777,7 +778,7 @@ impl Shell {
             .child(ui::hr())
             .child(ui::cap(tu("files.room_pictures")).px_2().py_1())
             .when(server_deny, |d| {
-                d.child(ui::item("rm-files-server", "icons/triangle-alert.svg", t("files.server_off"), Some(t("files.server_off_hint"))).on_click(cx.listener(|this, _, w, cx| {
+                d.child(ui::item("rm-files-server", "icons/triangle-alert.svg", t(if all_deny { "files.all_off" } else { "files.server_off" }), Some(t("files.server_off_hint"))).on_click(cx.listener(|this, _, w, cx| {
                     this.room_menu = None;
                     cx.notify();
                     this.in_main_window(w, cx, |s, w, cx| s.open_settings(dialogs::SetTab::Files, w, cx));
@@ -1288,12 +1289,18 @@ impl Shell {
     pub(crate) fn join_voice_then(&mut self, cx: &mut Context<Self>, done: Option<api::Done>) {
         let core = self.core.clone();
         let task = background::run(cx, "joining voice", move || core::join_voice(&core));
+        let room = self.current.clone();
         cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
                 if let Err(e) = &result {
                     let text = if e == core::QUEUE_BUSY { t("notice.last_action_busy") } else { tf("voice.failed", &[("e", e)]) };
-                    s.problem(text, Some(notice::Again::Voice));
+                    // Another room is open by now: "again" would join its voice.
+                    let same = match (&room, &s.current) {
+                        (Some(a), Some(b)) => a.same(b),
+                        (a, b) => a.is_none() && b.is_none(),
+                    };
+                    s.problem(text, same.then_some(notice::Again::Voice));
                 }
                 s.snap.voice = core::voice_view(&s.core);
                 cx.notify();

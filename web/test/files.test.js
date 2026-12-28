@@ -214,6 +214,19 @@ test('a busy owner is asked again; a cancelled file is forgotten', async () => {
   assert.equal(bobStore.files.has(keyOf(big)), false);
 });
 
+test('cancelled while the disk is asked, a file does not come back at the next start', async () => {
+  const store = new Store(), put = store.put.bind(store);
+  let go;
+  store.put = async info => { await new Promise(done => { go = done; }); await put(info); };
+  const files = new Files({ store, sha, carriers: () => [] }), file = { file_id: 'f', owner: 'o', sha256: '', name: 'a', size: 5, mime: '' };
+  const got = files.get(file, 'room:R');
+  await until(() => go);
+  await files.cancel(file);
+  go();
+  await got;
+  assert.deepEqual([await store.all(), files.state(file)], [[], { is: 'remote' }]);
+});
+
 test('in voice big files go slower, small ones do not', async () => {
   const { ann, bob, anns, bobs } = two();
   const [big, small] = [await share(anns, randomBytes(9 * MB)), await share(anns, randomBytes(1000))];

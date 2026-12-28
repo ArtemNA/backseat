@@ -4,6 +4,7 @@ import { way as wayIn } from './desktop.js';
 import { takeInvites } from './invite.js';
 import { here, Installing, isComputer, pickLanguage, way } from './install.js';
 import * as kept from './kept.js';
+import { rooms } from './only.js';
 import { newProfile } from './profile.js';
 import { scan } from './qr.js';
 import { keepProfile, readCode, signIn } from './signin.js';
@@ -17,6 +18,13 @@ const PUBLISHED = 'https://artemna.github.io/backseat/';
 
 /** Before the first `await` here: the browser's offer does not wait. */
 const installing = new Installing();
+
+const takeRooms = rooms();
+/**
+ * `steal`: from the page that has them; false when another has them. The one that lost them writes
+ * nothing more: the browser may have stopped it long ago, and what it has is old.
+ */
+const ours = steal => takeRooms(() => { kept.giveUp(); location.reload(); }, { steal });
 
 /** An invite that comes while the rooms are open (app.js). */
 const inviting = new EventTarget();
@@ -110,6 +118,9 @@ function askNew() {
 async function createProfile() {
   try {
     const engine = await loadEngine(), made = newProfile(engine);
+    // Made in another tab meanwhile.
+    if (await kept.get('profile')) return location.reload();
+    await ours(true);
     await kept.set({ profile: { ...made, public: engine.publicKey(made.key, made.pq) }, onlyHere: true, saved: [], history: null, unread: {}, ids: {}, hiddenRooms: [], damaged: false });
   } catch (error) {
     console.warn('new profile:', error);
@@ -145,8 +156,9 @@ async function showApp(said) {
   );
 }
 
-async function openRooms() {
+async function openRooms(steal = false) {
   let engine, app;
+  if (!await ours(steal)) return show(element('p', text.elsewhere), button(text.useHere, event => { event.target.disabled = true; openRooms(true); }));
   const wait = startWait();
   if (wait) {
     console.warn(`rooms: started too often, waiting ${wait} ms`);
@@ -180,7 +192,9 @@ function takeFile() {
   if (update) update.busy = () => 'signing in';
   field.addEventListener('change', async () => {
     try {
-      await keepProfile(await field.files[0].text(), await loadEngine());
+      const file = await field.files[0].text(), engine = await loadEngine();
+      await ours(true);
+      await keepProfile(file, engine);
       location.reload();
     } catch (error) {
       console.warn('profile file:', error);
@@ -218,7 +232,9 @@ async function showCamera() {
     const awake = await navigator.wakeLock?.request('screen').catch(() => null);
     try {
       const code = readCode(read);
-      await keepProfile(await signIn(code, device(), { progress, iceServers: ICE }), engine, code.server);
+      const file = await signIn(code, device(), { progress, iceServers: ICE });
+      await ours(true);
+      await keepProfile(file, engine, code.server);
     } finally {
       awake?.release();
     }

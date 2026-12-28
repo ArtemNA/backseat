@@ -303,7 +303,8 @@ impl Relay {
             (None, Some(at)) => now.saturating_duration_since(at) >= STALE_AFTER,
             (None, None) => false,
         };
-        if stale {
+        // A traffic that turns nothing off need not be known.
+        if stale && (b.limit.is_some() || b.off.is_some()) {
             r.level = r.level.max(Level::Limited);
         }
         match r.level {
@@ -581,6 +582,7 @@ mod tests {
         let r = Relay::new(vars(&[&CF[..], &METER[..], &only_warns[..]].concat()).unwrap().unwrap());
         r.used.lock().unwrap().read = Some((5000 * GB, now, unix_of(2026, 12, 1)));
         assert_eq!((r.rules_at(unix, now).level, r.rules_at(unix, now).allow), (Level::Warn, r.cfg.allow));
+        assert_eq!(r.rules_at(unix, now + STALE_AFTER).allow, r.cfg.allow, "nor when its count stops coming");
     }
 
     /// Streams to phones: off unless asked for, in the rooms named only, and over from the percent

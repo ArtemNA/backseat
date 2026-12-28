@@ -1333,16 +1333,19 @@ impl Engine {
         self.name.lock().unwrap().clone()
     }
 
-    /// Sends a direct connection's step (`Frame::Direct`) to the member whose proven key is
-    /// `key`; false when nobody with it is here.
+    /// Sends a direct connection's step (`Frame::Direct`) to the person whose proven key is
+    /// `key`, on every device of theirs: a page takes no notice of it, and which one is the PC
+    /// is not known here. False when nobody with that key is here.
     pub fn send_direct(&self, key: &str, what: &str, id: &str, text: &str) -> bool {
-        let peer = {
+        let theirs: Vec<PeerId> = {
             let i = self.inner.lock().unwrap();
-            i.peers.iter().find(|(_, p)| p.admitted && p.key.as_deref() == Some(key)).map(|(id, _)| *id)
+            i.peers.iter().filter(|(_, p)| p.admitted && p.key.as_deref() == Some(key)).map(|(id, _)| *id).collect()
         };
-        let Some(peer) = peer else { return false };
-        self.send_frame(peer, &frame(&Frame::Direct { what: what.into(), id: id.into(), text: text.into() }));
-        true
+        let step = frame(&Frame::Direct { what: what.into(), id: id.into(), text: text.into() });
+        for peer in &theirs {
+            self.send_frame(*peer, &step);
+        }
+        !theirs.is_empty()
     }
 
     /// Asks the member `peer` for one picture of their stream (`Event::Still`); false when chat
@@ -1869,6 +1872,12 @@ impl Engine {
         }
         if !p.admitted {
             if matches!(f, Frame::Here { .. } | Frame::Push { .. } | Frame::Secrets { .. } | Frame::Busy { .. } | Frame::Hidden { .. } | Frame::Read { .. } | Frame::Unread { .. } | Frame::Cancel { .. } | Frame::Kept { .. }) {
+                // What is of now only: the last word counts, however many came before it.
+                p.early.retain(|e| match (e, &f) {
+                    (Frame::Here { .. }, Frame::Here { .. }) | (Frame::Busy { .. }, Frame::Busy { .. }) => false,
+                    (Frame::Push { device: a, .. }, Frame::Push { device: b, .. }) => a != b,
+                    _ => true,
+                });
                 if p.proven && p.early.len() < MAX_EARLY {
                     p.early.push(f);
                 }
@@ -2562,6 +2571,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_direct_step_goes_to_every_device_of_theirs() {
+        let mut n = ann_twice(Identity::generate());
+        let (pc, bob) = (n.engines[&1].clone(), n.engines[&2].clone());
+        n.link(1, 2);
+        n.link(2, 3);
+        assert!(bob.send_direct(pc.my_key(), "invite", "1", "x"));
+        n.pump();
+        let heard = |id: PeerId| n.events[&id].lock().unwrap().iter().filter(|e| matches!(e, Event::Direct { .. })).count();
+        assert_eq!((heard(1), heard(3), heard(2)), (1, 1, 0));
+    }
+
+    #[test]
     fn our_devices_hear_where_we_are_hidden() {
         let mut n = ann_twice(Identity::generate());
         let (pc, bob, phone) = (n.engines[&1].clone(), n.engines[&2].clone(), n.engines[&3].clone());
@@ -2931,6 +2952,11 @@ pub(crate) mod tests {
         n.add(3, "B", "r", SqliteStore::memory().unwrap(), Identity::generate());
         n.link(1, 3);
         let key = n.engines[&3].my_key().to_string();
+        // What they said of themselves meanwhile: the last word counts.
+        for here in (0..=MAX_EARLY).map(|i| i % 2 == 1).chain([false]) {
+            n.engines[&3].set_here(!here);
+            n.engines[&3].set_here(here);
+        }
         n.engines[&1].send(&room, "new", None).unwrap();
         n.engines[&3].send(&room, "from the other B", None).unwrap();
         n.pump();
@@ -2952,6 +2978,7 @@ pub(crate) mod tests {
         assert_eq!(n.engines[&1].peers().len(), 1);
         n.engines[&1].admit(3, &key, "B");
         n.pump();
+        assert!(!n.engines[&1].active_keys().contains(&key), "not at that device, by their last word");
         for id in [1, 3] {
             let mut t = n.texts(id, &room);
             t.sort();

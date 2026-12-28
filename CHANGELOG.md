@@ -2,13 +2,59 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
-## 0.6.0-beta.8
+## 0.6.0
 
-**Your phone stays quiet while you are at the computer.** A message came to the phone as well whenever another window was in front of Backseat: a game, a browser. Now it is enough that you use the computer: a key, the mouse, a gamepad or your voice in the last 2 minutes. With the screen locked, or 2 minutes after the last sign of you, notifications go to the phone as before.
+Backseat on your phone and in the browser, a relay for friends who cannot connect directly, and a new look. All of it since 0.5.4; the sections of the betas in [CHANGELOG.md](https://github.com/ArtemNA/backseat/blob/main/CHANGELOG.md) have the details.
 
-***My connection* does not blink.** The line under your name went from "connection good" to "delays on the way" and back every few seconds, and the advice about a cable came and went, on connections that were well: both followed each single reading. They now go by the last 20 seconds, come on only for a delay you can hear (a voice that takes 0.4 seconds or more, instead of 0.3), and go off only once it is clearly better. The number beside a person is evened out the same way.
+**Before you update**
 
-**The last line of *My connection* fits.** In Ukrainian and Russian the note beside the room server's time ran out of the menu.
+- **Versions before 0.5 no longer connect with this one.** When a friend in your room still has one, a bar at the top says who. Friends on 0.5.4 and you go on as before. Only someone on 0.5.4 whom you meet for the first time waits for your *Trust*, and what they write does not reach your closed phone.
+- Your rooms, chats, keys and settings stay as they are.
+- When Backseat starts with Windows, it now opens its window. To keep it in the tray: *Settings → General*, under *Start Backseat with Windows*.
+- *Leave room* is gone; *Go offline here* in the room's menu does the same. The server's address and the logs are in *Settings → For developers*, the logs with *Developer mode* on. *Trust* now holds back chat and files too, not only voice and the stream.
+- A server of your own needs an update for the phone, the relay, *Invisible here* and the page an invite opens. Until then someone new who comes by that page's button waits for your *Trust*; with the link pasted in the app they come in at once.
+
+**On your phone.** *Settings → Profile → Add a phone* shows a QR code: scan it with the [web page](https://artemna.github.io/backseat/) and the phone is you too, with your rooms and chats. It has voice, streams, chat with files, its own camera as a stream, and notifications while it is closed. They stay quiet while you use the computer. What you read on one device is read on the other.
+
+**On a Mac or Linux, in the browser.** The same page has voice, chat, notifications and streams, and streams a screen, a window or a tab. A profile can be made on the spot.
+
+**A relay for friends who cannot connect directly.** A server can offer one (TURN). Voice, chat and files up to a limit go over it, a direct way is looked for meanwhile, and the voice moves there without a break. Only where the server's owner set it up: see the README.
+
+**A new look,** calmer, with one bar over a stream, a card for each person, and everything reachable from the keyboard. The window opens where you left it.
+
+**In a room**
+
+- **See what someone streams before you watch:** point at them, and a still picture of the stream comes up. Yours can be turned off in *Settings → Streaming*.
+- **Invisible here,** in a room's menu: you stay connected, and the others do not see you in the list.
+- How long everyone has been in voice, and how long a stream goes on.
+- *My connection* and its advice go by the last 20 seconds and no longer blink.
+
+**Chat**
+
+- A draft for each chat, messages in the order you sent them, *Cancel* on a message nobody has yet, and GIFs that move.
+- Pictures take far less memory, and downloads go on by themselves after a break.
+- *Settings → Files → Never get pictures by themselves* is for everyone, on every server and in direct connections. A "never" for one server that you chose before stays, for that server, in the list below it.
+
+**Protection**
+
+- **An invite link carries a secret of the room** that the server does not get. Someone new who comes without it waits for your *Trust*. A room you already have gets it when its invite is first copied.
+- **Compare the security code** with a person, to be sure that nobody is between you.
+- Messages of people you do not trust are folded.
+
+**Steadier.** Connections between two home routers, after a break, a restart or a server's update; streams on a loaded graphics card; and the end of a connection, which could rarely close the whole program. A crash always leaves a whole report.
+
+**A new license.** Backseat is now under the GNU AGPL v3 instead of MIT: it stays free and open, and whoever shares a changed version or runs one for others gives them its code too.
+
+**For those who have 0.6.0-beta.7**
+
+- The phone stays quiet while you use the computer in any window, not only in Backseat's: a key, the mouse, a gamepad or your voice in the last 2 minutes. With the screen locked, notifications go to the phone as before.
+- *My connection* counts a voice as late from 0.4 seconds instead of 0.3, and its last line no longer runs out of the menu in Ukrainian and Russian.
+- The browser has Backseat in one tab at a time: two wrote over each other's chats and rooms. The second offers to go on there.
+- On the phone and in the browser, voice moved from one room to another keeps its microphone. It was silent there.
+- On the phone and in the browser, a stream watched for the second time that does not come is asked for again.
+- An invite to a direct connection reaches a friend who is on the phone and at the PC at once. It could go to the phone only, which cannot take it.
+- A stream that ended because the connection moved to a relay that takes none comes back by itself if a direct way is found within 20 minutes.
+- After a long break of the server your devices find each other again without a restart of Backseat.
 
 ## 0.6.0-beta.7
 

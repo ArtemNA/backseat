@@ -31,15 +31,18 @@ test('what comes of a stream: the link\u2019s bytes a second, the losses, the wa
   assert.equal(flow.look([], 12_000), null);
 });
 
-function setup(t, stats = []) {
+/** `stats`: what the link says; what it had brought when the stream was asked for is `before`. */
+function setup(t, stats = [], before = []) {
   t.mock.timers.enable({ apis: ['setInterval', 'Date'] });
   const [room, links] = [new EventTarget(), new EventTarget()];
   const sent = [], refused = [];
   room.peers = new Map([[7, { id: 7, streaming: true }]]);
   room.send = m => sent.push(m);
   room.signal = (to, kind, payload) => sent.push([to, kind, payload]);
-  Object.assign(links, { quality: '720p30 2000', up: () => true, stats: async () => new Map(stats.map((s, i) => [i, s])), formats: () => ['H264', 'H265'], refuse: (peer, names) => refused.push([peer, names]) });
+  Object.assign(links, { quality: '720p30 2000', up: () => true, stats: async () => new Map((asked ? stats : before).map((s, i) => [i, s])), formats: () => ['H264', 'H265'], refuse: (peer, names) => refused.push([peer, names]) });
+  let asked = false;
   const watch = new Watch(room, links, 7, () => links.quality);
+  asked = true;
   t.after(() => watch.stop());
   const tick = async () => { t.mock.timers.tick(2000); await new Promise(setImmediate); };
   return { room, links, sent, refused, watch, tick };
@@ -103,6 +106,21 @@ test('packets with no picture three times in a row: made anew without the format
   assert.deepEqual(refused, []);
   await tick();
   assert.deepEqual(refused, [[7, ['H265']]]);
+});
+
+test('what was watched before on the same link is not the picture of now', async t => {
+  const came = (packetsReceived, framesDecoded) => [{ type: 'inbound-rtp', kind: 'video', packetsReceived, framesDecoded, codecId: 'c' }, { id: 'c', mimeType: 'video/H264' }];
+  const stats = came(900, 300), { sent, refused, tick } = setup(t, stats, came(900, 300));
+  sent.length = 0;
+  for (let i = 0; i < 2; i++) await tick();
+  assert.deepEqual(sent, ask.slice(1), 'nothing came: asked for again');
+  [stats[0]] = came(1300, 300);
+  for (let i = 0; i < 3; i++) await tick();
+  assert.deepEqual(refused, [[7, ['H265']]], 'the format said may be of before');
+  [stats[0]] = came(400, 2);
+  sent.length = 0;
+  for (let i = 0; i < 20; i++) await tick();
+  assert.deepEqual([sent, refused.length], [[], 1], 'a new link, which counts from nothing');
 });
 
 test('a page out of sight, where nothing is decoded, gives up no format', async t => {

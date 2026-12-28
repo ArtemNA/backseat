@@ -58,6 +58,8 @@ export function notShown(codec, formats) {
   return bad.length < formats.length ? bad : [];
 }
 
+const NOTHING = { packets: 0, frames: 0 };
+
 /** More than any stream has: a page that streams gives its own quality then. */
 const MOST = '2160p120 50000';
 
@@ -67,6 +69,8 @@ const MOST = '2160p120 50000';
  */
 export class Watch extends EventTarget {
   #room; #links; #quality; #asked; #timer; #stop = new AbortController(); #last = null; #dark = 0; #quiet = 0; #patience = ANEW_LOOKS;
+  /** What the link had brought when the stream was asked for: it counts on over all that was watched on it. */
+  #before = NOTHING;
   /** The streamer is a page, not an app: it says what is of ours. */
   #page = false;
 
@@ -139,9 +143,15 @@ export class Watch extends EventTarget {
   #ask() {
     this.#last = null;
     this.#dark = this.#quiet = 0;
+    this.#count();
     this.#asked = this.#quality();
     this.#room.send({ type: 'unsubscribe', streamer: this.streamer });
     this.#subscribe();
+  }
+
+  async #count() {
+    const before = this.#before = { ...NOTHING }, stats = await this.#links.stats(this.streamer);
+    if (stats) Object.assign(before, picture([...stats.values()]));
   }
 
   #subscribe() {
@@ -154,13 +164,17 @@ export class Watch extends EventTarget {
     if (!stats || this.#stop.signal.aborted) return;
     const [last, seen] = [this.#last, { ...picture([...stats.values()]), at: Date.now() }];
     this.#last = seen;
+    // A link made anew counts from nothing.
+    if (seen.frames < this.#before.frames || seen.packets < this.#before.packets) this.#before = NOTHING;
+    const [frames, packets] = [seen.frames - this.#before.frames, seen.packets - this.#before.packets];
     // Out of sight a phone may decode nothing: that says nothing of the format.
     if (globalThis.document?.hidden) this.#dark = this.#quiet = 0;
-    else if (seen.frames) {
+    else if (frames) {
       this.#dark = this.#quiet = 0;
       if (last) this.now = { height: seen.height, fps: Math.max(0, Math.round((seen.frames - last.frames) * 1000 / (seen.at - last.at))) };
-    } else if (seen.packets > DARK_PACKETS && ++this.#dark >= DARK_LOOKS) {
-      const names = notShown(seen.codec, this.#links.formats(this.streamer));
+    } else if (packets > DARK_PACKETS && ++this.#dark >= DARK_LOOKS) {
+      // The format of what was shown before may only be said still.
+      const names = notShown(seen.codec === this.#before.codec ? undefined : seen.codec, this.#links.formats(this.streamer));
       this.#dark = 0;
       if (names.length) {
         this.dispatchEvent(new CustomEvent('refused', { detail: { names } }));
