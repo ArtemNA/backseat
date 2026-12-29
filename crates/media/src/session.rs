@@ -1167,9 +1167,10 @@ impl Session {
         }
     }
 
-    /// Tells `id` that we are in voice, and for how long.
+    /// Tells `id` that we are in voice, for how long, and what is off.
     fn tell_voice(&self, id: PeerId, how: &str) {
         self.voice_link(id).send("hi", how);
+        self.send_voice_state(id);
         let said = self.state.lock().unwrap().times.say_voice(since::now());
         if let Some(said) = said {
             self.client.to_peer(id).send(&format!("{SINCE}voice"), &said);
@@ -1279,9 +1280,10 @@ impl Session {
         self.state.lock().unwrap().voice_states.clone()
     }
 
-    /// Tells the others in voice whether our microphone and sound are off.
+    /// Tells everyone here, in voice or not, whether our microphone and sound are off: who is
+    /// not in voice sees it in the list too.
     pub fn set_voice_state(&self, mic_off: bool, sound_off: bool) {
-        let members = {
+        {
             let mut st = self.state.lock().unwrap();
             if st.voice_state == (mic_off, sound_off) {
                 return;
@@ -1290,9 +1292,8 @@ impl Session {
             if st.voice.is_none() {
                 return;
             }
-            st.voice_members.iter().copied().collect::<Vec<_>>()
-        };
-        for id in members {
+        }
+        for id in self.others() {
             self.send_voice_state(id);
         }
     }
@@ -1399,8 +1400,9 @@ impl Session {
                         // Our answer first, so it reaches them before our "via" does.
                         self.tell_voice(from, "");
                         self.voice_connect(&v, from);
+                    } else {
+                        self.send_voice_state(from);
                     }
-                    self.send_voice_state(from);
                 }
             }
             "state" => {
@@ -1938,6 +1940,42 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!((mins(s.live_since(3)), s.voice_since(2)), (Some(0), None), "its stream began while we were here");
+    }
+
+    /// One on a phone who only looks at who is in voice, and one in voice.
+    #[test]
+    fn who_is_not_in_voice_is_told_what_is_off_too() {
+        let peer = |id| PeerInfo { id, name: format!("P{id}"), streaming: false, hidden: false, meets_hidden: true };
+        let (client, out) = ServerClient::local(1, vec![peer(2), peer(3)]);
+        let (_server, rx) = mpsc::channel();
+        let (s, _events) = Session::run(client, rx, "room", "Ann", false).unwrap();
+        let states = || {
+            let mut said = vec![];
+            while let Ok(m) = out.try_recv() {
+                if let ClientMsg::Signal { to, kind, payload } = m {
+                    if kind == "c/state" {
+                        said.push((to, payload));
+                    }
+                }
+            }
+            said.sort();
+            said
+        };
+        s.set_voice_state(true, false);
+        assert!(states().is_empty(), "not in voice, nothing is said of it");
+        let cfg = VoiceConfig {
+            test_tone: Some(440.0),
+            silent: true,
+            dsp: crate::voice::DspConfig { echo_cancel: false, deepfilter: false, ..Default::default() },
+            mic_off: true,
+            ..Default::default()
+        };
+        s.join_voice(cfg).unwrap();
+        let both = |said: &str| [(2, said.to_string()), (3, said.to_string())];
+        assert_eq!(states(), both("1 0"), "with the word that we are in voice");
+        s.set_voice_state(true, true);
+        assert_eq!(states(), both("1 1"), "and when it changes");
+        s.leave_voice();
     }
 
     /// A friend whose app knows of hidden members and one on 0.5.4 (`protocol::PeerInfo`).

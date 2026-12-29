@@ -105,6 +105,9 @@ export function face(name, key, size = 40, colour = COLOURS[parseInt((key ?? '0'
   return h('span', { class: 'face', 'aria-hidden': 'true', style: `--size: ${size}px; background: ${colour}` }, ([...name][0] ?? '').toUpperCase());
 }
 
+/** Beside or on someone in voice: whether their microphone or sound is off. `what`: {mic, sound}, false when it is off. */
+export const offMarks = ({ mic, sound }, size = 16) => [!mic && h('span', { class: 'off' }, icon('micoff', size)), !sound && h('span', { class: 'off' }, icon('headoff', size))];
+
 /** A text's pieces: strings and links (http and https only). */
 export function linked(text) {
   const out = [];

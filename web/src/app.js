@@ -4,7 +4,7 @@
 // screens are laid out in desktop.js.
 
 import { desktop, face as namedFace, startsGroup } from './desktop.js';
-import { face as keyFace, h, icon, iconButton, initials, linked, part } from './dom.js';
+import { face as keyFace, h, icon, iconButton, initials, linked, offMarks, part } from './dom.js';
 import { byOwner, maybeHere, persons } from './backseat.js';
 import { atHand, awaySince, Still } from './idle.js';
 import { minutes } from './times.js';
@@ -506,12 +506,14 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   for (const type of ['pointerup', 'pointercancel', 'blur']) addEventListener(type, () => talk(false));
   document.addEventListener('visibilitychange', () => { if (document.hidden) talk(false); });
   const talkOrMic = (more = '') => settings.hold ? talkButton(more) : micButton(more === 'round' ? '' : more);
-  const faces = place => [...place.voice.members.keys()].slice(0, 3).map(id => ({ id, name: place.room.peers.get(id)?.name ?? '', key: place.known.get(id)?.key ?? null }));
+  const faces = (place, most = 3) => [...place.voice.members].slice(0, most).map(([id, s]) => ({ id, ...s, name: place.room.peers.get(id)?.name ?? '', key: place.known.get(id)?.key ?? null }));
+  /** One in voice, as small as in the bar: of what is off, the sound says more, as the microphone is off with it. */
+  const voiceFace = (f, size) => h('span', { class: 'who', 'data-who': f.id }, face(f.name, f.key, size), (!f.mic || !f.sound) && h('span', { class: 'off' }, icon(f.sound ? 'micoff' : 'headoff', 12)));
   const joinButton = (place, said) => h('button', { type: 'button', class: 'main', 'aria-label': text.joinVoice, onclick: () => joinVoice(place) }, icon('head', 20), said);
   const bar = part('div', { class: 'bar' }, () => app.speaking ? { label: app.speaking.label, n: app.speaking.voice.members.size + 1, mic: app.mic, hold: settings.hold, faces: faces(app.speaking), relayed: [...app.speaking.voice.members.keys()].some(id => app.speaking.links.limits(id) !== null) }
     : at.screen === 'room' && at.place.state === 'in' ? { join: true, n: at.place.voice.members.size, time: lasting(at.place.times.anyone), faces: faces(at.place), at: at.place.conv } : null, now => now && [
-    now.faces.length > 0 && h('span', { class: 'faces' }, now.faces.map(f => { const one = face(f.name, f.key, 30); one.dataset.who = f.id; return one; })),
-    now.join ? h('div', { class: 'now' }, h('span', {}, now.n ? text.inVoice(now.n) : text.noVoice), now.time && h('span', { class: 'time' }, now.time))
+    now.faces.length > 0 && h('span', { class: 'faces' }, now.faces.map(f => voiceFace(f, 30))),
+    now.join ? h(now.n ? 'button' : 'div', { type: now.n > 0 && 'button', class: 'now', onclick: () => now.n && openVoice(at.place) }, h('span', {}, now.n ? text.inVoice(now.n) : text.noVoice), now.time && h('span', { class: 'time' }, now.time))
       : h('button', { type: 'button', class: 'now', onclick: () => openVoice() }, h('strong', {}, text.speaking), h('span', {}, now.relayed && icon('server', 13), part('span', { class: 'says' }, () => says(now), said => said))),
     ...now.join ? [joinButton(at.place, text.joinVoice)] : [talkOrMic(), iconButton('out', text.leaveVoice, () => leave(), 'red')],
   ]);
@@ -1162,7 +1164,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     const hole = h('div', { class: 'hole' });
     placed.observe(hole);
     const timed = m => m.time && h('span', { class: 'time' }, m.time);
-    const strip = part('div', { class: 'strip' }, () => ({ live: app.members(place).filter(m => m.streaming && m.id !== watched()?.streamer).map(m => ({ ...m, time: lasting(place.times.live(m.id)) })), voice: [...place.voice.members.keys()].map(id => ({ name: place.room.peers.get(id)?.name ?? '', key: place.known.get(id)?.key })), here: app.speaking === place, elsewhere: app.speaking !== null, state: place.state, why: place.why, warnings: warnings(place).length, missed: app.members(place).filter(m => m.missed).map(m => m.name), waits: app.members(place).filter(m => m.waits).map(m => m.name) }), ({ live, voice, here, elsewhere, state, why, warnings: n, missed, waits }) => [
+    const strip = part('div', { class: 'strip' }, () => ({ live: app.members(place).filter(m => m.streaming && m.id !== watched()?.streamer).map(m => ({ ...m, time: lasting(place.times.live(m.id)) })), voice: faces(place, 4), inVoice: place.voice.members.size, here: app.speaking === place, elsewhere: app.speaking !== null, state: place.state, why: place.why, warnings: warnings(place).length, missed: app.members(place).filter(m => m.missed).map(m => m.name), waits: app.members(place).filter(m => m.waits).map(m => m.name) }), ({ live, voice, inVoice, here, elsewhere, state, why, warnings: n, missed, waits }) => [
       state !== 'in' && h('p', { class: 'quiet' }, { joining: text.joining, lost: text.lost, refused: text.refused }[state], state === 'refused' && why ? `: ${why}` : ''),
       n > 0 && h('button', { type: 'button', class: 'warn', onclick: () => go({ screen: 'people', place }) }, icon('people'), warnings(place)[0].trusted === false ? whyNot(warnings(place)[0]) : warnings(place)[0].between ? text.between : text.tooOld),
       missed.length > 0 && h('p', { class: 'quiet' }, icon('server', 20), h('span', {}, h('strong', {}, text.noWay(missed.join(', '))), ` ${text.noWayHint}`)),
@@ -1170,7 +1172,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       ...live.map(m => !m.trusted && !m.waits ? h('div', { class: 'stream' }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name), linking(m) ? h('span', { class: 'sub' }, text.linking) : timed(m)), linking(m) && h('span', { class: 'spin' }))
         : !m.streams ? h('div', { class: 'stream' }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name), timed(m)), h('button', { type: 'button', class: 'plain', 'aria-label': text.noStream, onclick: () => toast(text.noStream) }, icon('server', 20))) : h('button', { type: 'button', class: 'stream', onclick: () => watch(place, m.id) }, face(m.name, m.key, 44), h('span', { class: 'live' }, text.live(m.name), timed(m)), h('span', { class: 'main' }, text.watch))),
       // Not in voice at all: the bar below asks to join.
-      !here && elsewhere && h('div', { class: 'voices' }, voice.slice(0, 4).map(v => face(v.name, v.key, 28)), h('span', { class: 'space' }, voice.length ? text.inVoice(voice.length) : text.noVoice), h('button', { type: 'button', class: 'plain', disabled: state !== 'in', onclick: () => joinVoice(place) }, icon('head', 20), text.joinVoice)),
+      !here && elsewhere && h('div', { class: 'voices' }, h(inVoice ? 'button' : 'div', { type: inVoice > 0 && 'button', class: 'look', onclick: () => inVoice && openVoice(place) }, voice.map(v => voiceFace(v, 28)), h('span', {}, inVoice ? text.inVoice(inVoice) : text.noVoice)), h('button', { type: 'button', class: 'plain', disabled: state !== 'in', onclick: () => joinVoice(place) }, icon('head', 20), text.joinVoice)),
     ]);
     const head = part('div', {}, () => ({ label: place.label, n: app.headcount(place), state: place.state, more: elsewhere() }), ({ label, n, state }) => top(label, state === 'in' ? text.here(n) : '', canStream && state === 'in' && iconButton('camera', text.camera, openOwn(place)), iconButton('invite', text.invite, () => invite(place)), iconButton('people', text.members, () => go({ screen: 'people', place }))));
     const [log, composer] = chat(place.conv, text.roomChat);
@@ -1265,14 +1267,16 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     toast(text.left, text.comeBack, () => joinVoice(place));
   };
 
-  const openVoice = () => {
-    loudness.ready(alone);
-    const place = app.speaking;
+  /** Who is in voice in `place`; what is ours only while we are in it too. */
+  const openVoice = (place = app.speaking) => {
+    const here = app.speaking === place;
+    if (here) loudness.ready(alone);
     const close = act => () => { box.close(); act(); };
     // Who talks changes all the time: only the words then, or a tap on the button beside is lost.
     const people = part('div', {}, () => [...place.voice.members].map(([id, s]) => ({ id, ...s, name: place.room.peers.get(id)?.name ?? '', key: place.known.get(id)?.key ?? null, trusted: place.known.get(id)?.trusted ?? false, relayed: place.links.limits(id) !== null, away: place.away(id), time: lasting(place.times.voice(id)) })), all => all.map(o => h('div', { class: 'line', 'data-who': o.id },
       h('span', { class: `who${o.away !== null ? ' away' : ''}` }, face(o.name, o.key, 38)),
-      h('div', { class: 'titles' }, h('strong', {}, o.name), h('div', { class: 'sub' }, part('span', {}, () => !o.sound ? text.soundOff : !o.mic ? text.micOff : talking.has(o.id) ? text.talks : text.silent, said => said), o.relayed && overServer())),
+      h('div', { class: 'titles' }, h('strong', {}, o.name), h('div', { class: 'sub' }, part('span', {}, () => !o.sound ? text.soundOff : !o.mic ? text.micOff : !here ? '' : talking.has(o.id) ? text.talks : text.silent, said => said), here && o.relayed && overServer())),
+      offMarks(o, 20),
       o.time && h('span', { class: 'time' }, o.time),
       o.key && o.trusted && o.key !== app.me && iconButton('chat', text.write(o.name), close(() => goPrivate(app.privateWith(o.key)))))));
     const modes = part('div', { class: 'modes', role: 'group', 'aria-label': text.mic }, () => settings.hold, hold => [false, true].map(on =>
@@ -1283,16 +1287,16 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       h('button', { type: 'button', class: 'plain red', 'aria-label': text.leaveVoice, onclick: close(leave) }, icon('out', 20), text.leave)]);
     const total = part('p', { class: 'sub total' }, () => ({ mine: lasting(place.times.mine), all: lasting(place.times.anyone) }), ({ mine, all }) => [
       h('span', {}, [place.label, mine && text.youFor(mine)].filter(Boolean).join(' \u00b7 ')), all && h('span', { class: 'time' }, all)]);
-    const box = openSheet(text.voice, total, people, ...levels(), modes, buttons, h('p', { class: 'sub' }, text.awake));
+    const box = openSheet(text.voice, total, people, ...here ? [...levels(), modes, buttons, h('p', { class: 'sub' }, text.awake)] : [h('button', { type: 'button', class: 'main', onclick: close(() => joinVoice(place)) }, icon('head', 20), text.joinVoice)]);
     const { update: again } = box;
     box.update = () => {
-      if (app.speaking !== place) return box.close();
+      if ((app.speaking === place) !== here || (!here && (place.state !== 'in' || !place.voice.members.size))) return box.close();
       again();
       box.speak();
     };
     box.speak = () => {
       for (const line of people.children) {
-        line.classList.toggle('talks', talking.has(Number(line.dataset.who)));
+        line.classList.toggle('talks', here && talking.has(Number(line.dataset.who)));
         line.querySelector('.sub > span').update();
       }
     };
@@ -1358,10 +1362,11 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     // Who wrote here, by the keys in the history. One under the name of a member with no link yet is
     // most likely that member, and is not listed twice.
     const wrote = [...new Set(app.history(place.conv, { limit: 500 }).map(m => m.author))].filter(key => key !== app.me);
-    const people = part('div', { class: 'scroll' }, () => (({ ours, others }) => ({ ours, members: persons(others), hides: app.hides(place.saved.room), hidden: place.room.hidden, hint: hiddenHint(place) }))(byOwner(app.members(place), app.myName)), ({ ours, members, hides, hidden, hint }) => [
+    const people = part('div', { class: 'scroll' }, () => (({ ours, others }) => ({ ours, members: persons(others).map(m => ({ ...m, voice: place.voice.members.get(m.id) })), hides: app.hides(place.saved.room), hidden: place.room.hidden, hint: hiddenHint(place) }))(byOwner(app.members(place), app.myName)), ({ ours, members, hides, hidden, hint }) => [
       h('div', { class: 'member' }, h('div', { class: 'line' }, face(app.myName, app.me, 44), h('div', { class: 'titles' }, h('strong', {}, app.myName), h('div', { class: 'sub' }, text.thisIsYou, ours.some(m => m.streaming) ? ` · ${text.liveElsewhere}` : ours.some(m => m.speaking) && ` · ${text.voiceElsewhere}`, hidden && ` · ${text.hidden.mark}`)))),
       h('button', { type: 'button', class: 'set', 'aria-pressed': String(hides), onclick: () => app.setHides(place, !hides) }, icon('unseen', 20), h('span', { class: 'space' }, h('strong', {}, text.hidden.here), h('div', { class: 'sub' }, hint)), hides && h('span', { class: 'dot' })),
       ...members.map(m => h('div', { class: 'member' }, h('div', { class: 'line' }, h('span', { class: `who${m.away !== null ? ' away' : ''}` }, face(m.name, m.key, 44)), h('div', { class: 'titles' }, h('strong', {}, m.name), h('div', { class: 'sub' }, m.streaming ? text.live(m.name) : m.speaking ? text.speaking : m.away !== null ? text.away(m.away) : m.trusted !== null || m.old || m.waits ? text.online : text.connecting, (m.streaming || m.speaking) && m.trusted === null && !m.old && !m.between && !m.missed && ` · ${text.connecting}`, m.relayed && overServer())),
+        m.voice && offMarks(m.voice, 20),
         m.key && m.trusted && m.key !== app.me && iconButton(m.compared ? 'shielded' : 'shield', text.security, () => openSecurity(m)),
         m.key && m.trusted && m.key !== app.me && iconButton('chat', text.write(m.name), () => goPrivate(app.privateWith(m.key)))), warned(m, place))),
       members.some(m => m.relayed) && h('p', { class: 'quiet' }, text.relayed),

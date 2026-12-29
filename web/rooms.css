@@ -97,7 +97,10 @@ body.in #page { display: none; }
 #app .tabs [aria-current] { color: var(--bright); font-weight: 650; }
 .tabs .badge { position: absolute; top: 3px; left: calc(50% + 6px); min-width: 20px; height: 20px; padding: 0 6px; font-size: 12px; }
 .faces { display: flex; margin-right: 8px; }
-.faces .face + .face { margin-left: -8px; }
+.faces .who + .who { margin-left: 5px; }
+.off { flex: none; display: inline-flex; color: var(--live); }
+/* On a small face, in its corner. */
+.who > .off { position: absolute; right: -5px; bottom: -4px; padding: 2px; border-radius: 50%; background: var(--bar); }
 .now .icon { display: inline-flex; margin-right: 4px; vertical-align: -2px; }
 #app .talk { min-height: 48px; padding: 0 14px; display: inline-flex; align-items: center; gap: 8px; border-radius: 24px; background: var(--select); color: var(--bright); font-size: 15px; font-weight: 650; white-space: nowrap; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 .talk .held, .talking .talk .let { display: none; }
@@ -176,7 +179,7 @@ body.in #page { display: none; }
 .stream .sub { display: block; font-size: 14px; font-weight: 400; }
 .stream .spin { margin-right: 8px; flex: none; }
 .voices { display: flex; align-items: center; gap: 4px; font-size: 15px; }
-.voices .space { padding-left: 4px; }
+#app .look { flex: 1; min-width: 0; min-height: 44px; display: flex; align-items: center; gap: 8px; text-align: left; }
 #app .warn { padding: 10px 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; border-radius: 12px; background: var(--select); font-size: 15px; }
 #app .security .digits { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; padding: 14px 8px; border-radius: 12px; background: var(--main); font-size: 17px; font-weight: 600; text-align: center; font-variant-numeric: tabular-nums; }
 #app .security .done { display: flex; align-items: center; gap: 8px; color: var(--green); }
