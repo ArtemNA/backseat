@@ -1,11 +1,11 @@
 //! Signaling server: rooms, presence, subscriptions and SDP/ICE relay over WebSocket.
 //! It never carries media; it only forwards small JSON messages between peers in a room.
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::ws::{Message, WebSocketUpgrade};
+use axum::extract::{RawQuery, State};
 use axum::routing::get;
 use axum::Router;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use protocol::{service, ClientMsg, PeerId, PeerInfo, Resume, ServerMsg, MAX_NAME_LEN, MAX_PAYLOAD_LEN, MAX_ROOM_LEN, MAX_TITLE_LEN};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -14,6 +14,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 mod handoff;
+mod many;
 mod push;
 pub mod temp;
 pub mod turn;
@@ -844,7 +845,7 @@ else if(win)setTimeout(function(){location.href=app},300);
 </body></html>
 "##;
 
-async fn upgrade(ws: WebSocketUpgrade, State(server): State<Arc<Server>>) -> axum::response::Response {
+async fn upgrade(ws: WebSocketUpgrade, RawQuery(query): RawQuery, State(server): State<Arc<Server>>) -> axum::response::Response {
     use axum::response::IntoResponse;
     if server.connections.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
         return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "server is full").into_response();
@@ -853,11 +854,24 @@ async fn upgrade(ws: WebSocketUpgrade, State(server): State<Arc<Server>>) -> axu
     // this limit (16 MiB by default) a 14-byte header made the server hold 16 MiB.
     let ws = ws.max_message_size(MAX_PAYLOAD_LEN * 2);
     let ws = ws.max_frame_size(MAX_PAYLOAD_LEN * 2);
-    ws.on_upgrade(move |socket| session(server, socket))
+    if query.is_some_and(|q| q.split('&').any(|p| p == protocol::many::ASK)) {
+        return ws.on_upgrade(move |socket| many::many(server, socket));
+    }
+    ws.on_upgrade(move |socket| {
+        let (sink, stream) = socket.split();
+        session(server, sink, stream)
+    })
 }
 
 /// Counts an open connection while it lives.
 struct Open(Arc<Server>);
+
+impl Open {
+    fn new(server: &Arc<Server>) -> Self {
+        server.connections.fetch_add(1, Ordering::SeqCst);
+        Self(server.clone())
+    }
+}
 
 impl Drop for Open {
     fn drop(&mut self) {
@@ -865,12 +879,14 @@ impl Drop for Open {
     }
 }
 
-/// One client connection: Join first, then messages until close or silence.
-async fn session(server: Arc<Server>, socket: WebSocket) {
-    server.connections.fetch_add(1, Ordering::SeqCst);
-    let _open = Open(server.clone());
+/// One client connection, or one line of it (`many`): Join first, then messages until close or silence.
+async fn session<S, R, E>(server: Arc<Server>, mut sink: S, mut stream: R)
+where
+    S: Sink<Message> + Unpin + Send + 'static,
+    R: Stream<Item = Result<Message, E>> + Unpin,
+{
+    let _open = Open::new(&server);
     let server = &server;
-    let (mut sink, mut stream) = socket.split();
     let (raw, mut rx) = mpsc::unbounded_channel::<(String, bool)>();
     let tx = Outbox { tx: raw, queued: Arc::new(AtomicUsize::new(0)), overflow: Arc::new(tokio::sync::Notify::new()) };
     let cfg = server.cfg;
@@ -895,6 +911,7 @@ async fn session(server: Arc<Server>, socket: WebSocket) {
                 _ = ping.tick() => if sink.send(Message::Ping(Vec::new().into())).await.is_err() { break },
             }
         }
+        let _ = sink.send(Message::Close(None)).await;
         let _ = sink.close().await;
     });
 
@@ -985,6 +1002,8 @@ async fn session(server: Arc<Server>, socket: WebSocket) {
             }
         }
     }
+    // Nothing more is taken: whoever hands a line its messages does not wait for that.
+    drop(stream);
     // STREAMER_DEBUG_NO_RESUME drops a broken peer at once, as before: the spoiled variant.
     match id {
         Some(me) if left || std::env::var_os("STREAMER_DEBUG_NO_RESUME").is_some() => server.leave(me),

@@ -272,6 +272,7 @@ test('the places this phone had before it was closed are its own', t => {
   t.after(async () => { await a.stop().catch(() => {}); globalThis.WebSocket = real; });
   const [place] = a.places, member = (id, name) => ({ id, name, streaming: false });
   const say = m => sockets[0].onmessage({ data: JSON.stringify(m) });
+  sockets[0].onopen();
   say({ type: 'welcome', id: 10, token: 't', peers: [member(4, 'Me'), member(5, 'Ann'), member(6, 'Me'), member(9, 'Me')] });
   assert.deepEqual(a.members(place).map(m => m.id), [5, 6], 'a number given to someone else is theirs, and a name alone proves nothing');
   assert.equal(a.headcount(place), 2);
