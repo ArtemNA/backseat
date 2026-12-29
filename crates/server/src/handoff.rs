@@ -46,6 +46,11 @@ struct Places {
     from: String,
     titles: HashMap<String, String>,
     places: Vec<Place>,
+    /// The owner's list of rooms (`list`): the store may give the new server an older one.
+    #[serde(default)]
+    list: crate::list::Records,
+    #[serde(default)]
+    seen: HashSet<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -93,9 +98,10 @@ async fn take(State(server): State<Arc<Server>>, request: Request) -> (StatusCod
 }
 
 impl Rooms {
-    fn places(&self, from: &str) -> Places {
+    fn places(&self, from: &str, list: &crate::list::List) -> Places {
         let place = |p: &Peer| Place { info: p.info.clone(), room: p.room.clone(), token: p.token.clone(), watching: p.watching.clone(), relay_told: p.relay_told, lent: p.lent };
-        Places { from: from.into(), titles: self.titles.clone(), places: self.peers.values().map(place).collect() }
+        let (list, seen) = list.all();
+        Places { from: from.into(), titles: self.titles.clone(), places: self.peers.values().map(place).collect(), list, seen }
     }
 }
 
@@ -103,6 +109,7 @@ impl Server {
     /// Each place waits for its member as after a broken connection. Who joined here already hears
     /// of them now.
     fn take_places(self: &Arc<Self>, given: Places) -> usize {
+        self.list.take(given.list, given.seen);
         let mut taken = vec![];
         {
             let mut rooms = self.rooms.lock().unwrap();
@@ -127,6 +134,7 @@ impl Server {
         for (id, conn) in &taken {
             self.broke(*id, *conn);
         }
+        self.end_closed();
         taken.len()
     }
 
@@ -143,8 +151,8 @@ impl Server {
         let until = tokio::time::Instant::now() + within;
         let mut why = String::new();
         while tokio::time::Instant::now() < until {
-            let places = self.rooms.lock().unwrap().places(&self.me.name);
-            if places.places.is_empty() {
+            let places = self.rooms.lock().unwrap().places(&self.me.name, &self.list);
+            if places.places.is_empty() && places.list.is_empty() {
                 return true;
             }
             let (n, url, key) = (places.places.len(), url.clone(), key.clone());
@@ -173,5 +181,24 @@ fn give(url: &str, key: &TempKey, places: &Places) -> Result<(), String> {
         Ok(r) if r.status().as_u16() == 200 => Ok(()),
         Ok(r) => Err(format!("answered {}", r.status())),
         Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Config;
+
+    /// The store may give the new server a list from before the last change.
+    #[tokio::test]
+    async fn the_new_server_gets_the_list_too() {
+        let server = || Server::with_rooms(Config::default(), TempKey::new(b"test-secret-only-for-these-tests"), Some(HashSet::from(["K7Q29XMB4TQ1".to_string()])));
+        let (old, new) = (server(), server());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(crate::serve(l, new.clone()));
+        assert!(old.list.change("K7Q29XMB4TQ1", |r| r.closed = true));
+        assert!(old.hand_over(&url, Duration::from_secs(5)).await);
+        assert!(new.deleted("K7Q29XMB4TQ1"), "with nobody in a room as well");
     }
 }
