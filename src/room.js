@@ -4,6 +4,7 @@
 import { dial } from './lines.js';
 
 const ALIVE_MS = 1000;
+/** After a good connection the first try is at once. */
 const RETRY_MS = [500, 1000, 2000, 5000, 10000];
 /** A connection that lasted so long was a good one: the next tries are quick again. */
 const GOOD_MS = 30_000;
@@ -14,7 +15,7 @@ const GOOD_MS = 30_000;
  * `relay` {rules, login} (crates/protocol, `relay`), `subscribe` {viewer, quality} and `unsubscribe` {viewer} (to our stream), `left` (an id), `signal` {from, kind, payload}, `error` (text), `down` (ms until the next try).
  */
 export class Room extends EventTarget {
-  #url; #join; #pass; #ws; #alive; #retry; #resume = null; #tries = 0; #since = null; #closed = false; #away = false; #hide; #came = false;
+  #url; #join; #pass; #ws; #alive; #retry; #resume = null; #tries = 0; #since = null; #closed = false; #quick = false; #away = false; #waits = false; #hide; #came = false;
 
   /** This member's id; null before the first `welcome`. */
   id = null;
@@ -92,11 +93,19 @@ export class Room extends EventTarget {
     this.#later();
   }
 
+  /** The person is back at the page: a try that waits is made now. */
+  hurry() {
+    if (this.#closed || this.#away || !this.#waits) return;
+    clearTimeout(this.#retry);
+    this.#connect();
+  }
+
   #emit(type, detail) {
     this.dispatchEvent(new CustomEvent(type, { detail }));
   }
 
   #connect() {
+    this.#waits = false;
     let ws;
     try { ws = this.#ws = dial(this.#url); } catch (error) {
       // An address no page may ask: a plain ws:// from one that came over https. The other rooms go on.
@@ -118,14 +127,16 @@ export class Room extends EventTarget {
 
   #lost() {
     clearInterval(this.#alive);
-    if (this.#since !== null && Date.now() - this.#since >= GOOD_MS) this.#tries = 0;
+    if (this.#since !== null && Date.now() - this.#since >= GOOD_MS) [this.#tries, this.#quick] = [0, true];
     this.#since = null;
   }
 
   #later() {
-    const wait = RETRY_MS[Math.min(this.#tries++, RETRY_MS.length - 1)];
+    const wait = this.#quick ? 0 : RETRY_MS[Math.min(this.#tries++, RETRY_MS.length - 1)];
+    this.#quick = false;
     this.#emit('down', wait);
     clearTimeout(this.#retry);
+    this.#waits = true;
     this.#retry = setTimeout(() => this.#connect(), wait);
   }
 
