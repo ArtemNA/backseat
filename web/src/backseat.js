@@ -8,6 +8,7 @@ import { Idle } from './idle.js';
 import { Times } from './times.js';
 import * as kept from './kept.js';
 import { here, isPhone } from './install.js';
+import { remember } from './lines.js';
 import { Links } from './links.js';
 import { sender } from './push.js';
 import { Room } from './room.js';
@@ -215,6 +216,7 @@ export class Backseat extends EventTarget {
     }
     const app = new Backseat({ engine, profile, saved: saved.filter(r => /^wss?:\/\//.test(r.server) && URL.canParse(r.server)), push, without, names: { ...names }, ids, hiddenRooms });
     // Who wrote what is kept, for those no link was made with here.
+    remember(app.places.map(p => p.saved.server));
     app.#names = { ...app.places[0]?.chat.authors(), ...app.#names };
     app.#devices = await devicesRoom(profile);
     app.#meet();
@@ -261,7 +263,10 @@ export class Backseat extends EventTarget {
     this.#recount();
   }
 
-  #keepRooms() { return this.#keep(kept.set({ saved: this.places.map(p => p.saved) })); }
+  #keepRooms() {
+    remember(this.places.map(p => p.saved.server));
+    return this.#keep(kept.set({ saved: this.places.map(p => p.saved) }));
+  }
 
   #open(saved) {
     const place = new Place(saved, { engine: this.#engine, profile: this.#profile, push: this.#push, without: this.#without, hide: this.hides(saved.room) });
@@ -827,6 +832,9 @@ export class Backseat extends EventTarget {
     this.unwatch();
     for (const { room } of [...this.places, ...this.#meetings.values()]) room.pause();
   }
+
+  /** The person is back at the page: no room waits for its next try. */
+  hurry() { for (const { room } of [...this.places, ...this.#meetings.values()]) room.hurry(); }
 
   /** The page is come back to after `quit`: the rooms again, voice and the stream not by themselves. */
   again() {

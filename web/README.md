@@ -39,6 +39,7 @@ What is here:
 - `src/room.js`: a place in a room on the signaling server, taken back after a break.
 - `src/lines.js`: all rooms on a server over one connection, as a browser opens only one at a time
   (`crates/protocol/src/many.rs`); to an older server, one for each.
+  `src/early.js` begins it before the rest of the page is loaded.
 - `src/links.js`: the one connection with each member, as `crates/media` makes it.
 - `src/loudness.js`: voice and the stream each as loud as set, on an iPhone too.
 - `src/starts.js`: how often the page may start and reload by itself.
