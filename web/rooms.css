@@ -96,11 +96,7 @@ body.in #page { display: none; }
 #app .tabs button { position: relative; flex: 1; min-height: 52px; display: flex; flex-direction: column; align-items: center; justify-content: center; font-size: 12.5px; color: var(--muted); }
 #app .tabs [aria-current] { color: var(--bright); font-weight: 650; }
 .tabs .badge { position: absolute; top: 3px; left: calc(50% + 6px); min-width: 20px; height: 20px; padding: 0 6px; font-size: 12px; }
-.faces { display: flex; margin-right: 8px; }
-.faces .who + .who { margin-left: 5px; }
 .off { flex: none; display: inline-flex; color: var(--live); }
-/* On a small face, in its corner. */
-.who > .off { position: absolute; right: -5px; bottom: -4px; padding: 2px; border-radius: 50%; background: var(--bar); }
 .now .icon { display: inline-flex; margin-right: 4px; vertical-align: -2px; }
 #app .talk { min-height: 48px; padding: 0 14px; display: inline-flex; align-items: center; gap: 8px; border-radius: 24px; background: var(--select); color: var(--bright); font-size: 15px; font-weight: 650; white-space: nowrap; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 .talk .held, .talking .talk .let { display: none; }
@@ -127,6 +123,28 @@ body.in #page { display: none; }
 .inside { display: flex; flex-direction: column; gap: 8px; padding: 0 16px calc(16px + env(safe-area-inset-bottom)); }
 .inside h2 { font-size: 18px; color: var(--bright); }
 .inside .line { min-height: 50px; }
+/* The list of who is in voice: it begins under the stream, `--under`, or stands beside it; the stream
+   stays as it is and its buttons work. */
+#app { --beside: calc(292px + env(safe-area-inset-right)); }
+.shade { position: absolute; z-index: 4; inset: max(var(--under, 0px), 0px) 0 0; background: rgb(10 11 16 / .6); }
+#app .sheet.list-of { position: absolute; z-index: 4; inset: auto 0 0; max-height: calc(100% - var(--under, 20%)); overflow: hidden; }
+.list-of[open] { display: flex; flex-direction: column; }
+.list-of .inside { flex: 1; min-height: 0; padding-bottom: 0; }
+.list-of .grip, .list-of .head, .list-of .total { flex: none; }
+.middle { flex: 1 1 auto; min-height: 0; margin: 0 -16px; padding: 0 16px; overflow-y: auto; overscroll-behavior: contain; }
+.loud { display: flex; flex-direction: column; gap: 8px; padding-bottom: 8px; }
+.loud[hidden] { display: none; }
+.under-list { flex: none; margin: 0 -16px; padding: 8px 16px calc(14px + env(safe-area-inset-bottom)); display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--line); }
+#app .under-list .set { padding: 0; }
+.under-list .set > .icon:last-child { transform: rotate(-90deg); }
+.under-list .set[aria-expanded=true] > .icon:last-child { transform: rotate(90deg); }
+#app[data-voice=beside] { padding-right: var(--beside); }
+[data-voice=beside] .shade, [data-voice=beside] .grip { display: none; }
+#app[data-voice=beside] .sheet.list-of { inset: 0 0 0 auto; width: var(--beside); height: 100%; max-height: none; margin: 0; padding-right: env(safe-area-inset-right); border-radius: 0; border-left: 1px solid var(--line); }
+[data-voice=beside] .head { margin-right: -12px; padding-top: max(8px, env(safe-area-inset-top)); }
+#app[data-voice=beside] .people .ib { display: none; }
+[data-voice] .over { display: none !important; }
+
 /* The swipe from the edge that goes back (swipe.js): the page goes with the finger, over what was before it. */
 #app.slides { overflow: hidden; }
 .slides .screen { position: relative; z-index: 1; background: var(--main); box-shadow: -12px 0 32px #0007; }
@@ -161,6 +179,20 @@ body.in #page { display: none; }
 #app .now { flex: 1; min-width: 0; min-height: 44px; display: flex; flex-direction: column; justify-content: center; }
 .now strong { font-size: 15px; font-weight: 600; color: var(--green); }
 .now span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: var(--muted); }
+/* The button to the list of who is in voice. */
+#app .to-list { height: 44px; margin: 0 6px 0 -6px; padding: 0 8px 0 6px; flex-direction: row; align-items: center; justify-content: flex-start; gap: 9px; border: 1px solid var(--strong); border-radius: 12px; background: var(--input); }
+.to-list strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--bright); }
+.to-list .both { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.25; }
+.to-list .icon { margin: 0; color: var(--muted); }
+.to-list > .icon { transform: rotate(-90deg); }
+.to-list .says .icon, .to-list .both .icon { margin-right: 4px; }
+.to-list .sign { width: 32px; height: 32px; flex: none; display: flex; align-items: center; justify-content: center; border-radius: 9px; background: var(--accent); }
+.to-list .sign .icon { color: var(--on-accent); }
+.to-list.ours .sign { background: var(--green); }
+.to-list.ours .sign .icon { color: #0f2119; }
+/* The wide button to talk leaves the words their place. */
+.bar:has(.talk) .sign { display: none; }
+#app .bar:has(.talk) .to-list { padding-left: 10px; }
 
 .top { display: flex; align-items: center; gap: 2px; min-height: 52px; padding: 4px 8px; border-bottom: 1px solid var(--line); }
 .titles { flex: 1; min-width: 0; }
@@ -179,7 +211,6 @@ body.in #page { display: none; }
 .stream .sub { display: block; font-size: 14px; font-weight: 400; }
 .stream .spin { margin-right: 8px; flex: none; }
 .voices { display: flex; align-items: center; gap: 4px; font-size: 15px; }
-#app .look { flex: 1; min-width: 0; min-height: 44px; display: flex; align-items: center; gap: 8px; text-align: left; }
 #app .warn { padding: 10px 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; border-radius: 12px; background: var(--select); font-size: 15px; }
 #app .security .digits { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; padding: 14px 8px; border-radius: 12px; background: var(--main); font-size: 17px; font-weight: 600; text-align: center; font-variant-numeric: tabular-nums; }
 #app .security .done { display: flex; align-items: center; gap: 8px; color: var(--green); }
@@ -312,6 +343,8 @@ form label { display: flex; flex-direction: column; gap: 6px; font-size: 15px; }
 #app .over .ask { min-height: 44px; min-width: 210px; padding: 0 14px; border-radius: 12px; border: 1px solid #ffffff4d; background: rgb(10 11 16 / .78); color: #dcdde8; font-size: 15px; }
 #app .over textarea { flex: 0 1 420px; height: 44px; border: 1px solid #ffffff4d; background: rgb(10 11 16 / .85); }
 .full .stage { inset: 0; }
+#app[data-voice=beside].full .stage { right: var(--beside); }
+#app .count { height: 44px; padding: 0 12px; display: inline-flex; align-items: center; gap: 7px; border-radius: 12px; background: rgb(10 11 16 / .78); color: #fff; font-weight: 600; font-size: 15px; }
 .full .up { top: max(14px, env(safe-area-inset-top)); }
 .full .down { bottom: max(24px, env(safe-area-inset-bottom)); }
 .full .controls { left: max(16px, env(safe-area-inset-left)); right: max(16px, env(safe-area-inset-right)); }
@@ -323,6 +356,16 @@ form label { display: flex; flex-direction: column; gap: 6px; font-size: 15px; }
 @media (orientation: portrait) {
   .full.tall:not(.typing) .over { bottom: calc(80px + env(safe-area-inset-bottom)); width: 75%; }
   .full:not(.tall) :is(.picture, .layer) { position: absolute; inset: auto; top: 50%; left: 50%; width: var(--height, 100dvh); height: 100dvw; transform: translate(-50%, -50%) rotate(90deg); }
+  /* Beside a turned picture is under it. */
+  #app[data-voice=beside].full:not(.tall) { --beside: calc(292px + env(safe-area-inset-bottom)); }
+  #app[data-voice=beside].full:not(.tall) .stage { inset: 0 0 var(--beside); }
+  [data-voice=beside].full:not(.tall) .picture { width: calc(var(--height, 100dvh) - var(--beside)); }
+  #app[data-voice=beside].full:not(.tall) .sheet.list-of { inset: calc(100% - var(--beside) / 2) auto auto 50%; width: var(--beside); height: 100dvw; max-height: none; padding-right: env(safe-area-inset-bottom); transform-origin: 50% 50%; transform: translate(-50%, -50%) rotate(90deg); }
+  [data-voice=beside].full:not(.tall) .list-of .inside { overflow-y: auto; }
+  [data-voice=beside].full:not(.tall) .list-of .middle { flex: none; overflow: visible; }
+  /* An upright one gives the list the lower half. */
+  #app[data-voice=below].full { --under: 45% !important; }
+  #app[data-voice=below].full .stage { bottom: 55%; }
   .full:not(.tall) .controls, .full:not(.tall) .over { --edge: max(16px, env(safe-area-inset-top)); left: var(--edge); }
   .full:not(.tall) .controls { right: max(16px, env(safe-area-inset-bottom)); }
   .full:not(.tall) .up { top: 14px; }
@@ -338,9 +381,19 @@ form label { display: flex; flex-direction: column; gap: 6px; font-size: 15px; }
   .typing .top, .typing .news, #app.typing .foot { display: none; }
 }
 
+/* On its side a phone has no height for a foot of its own: that goes with the list. */
+@media (orientation: landscape) and (max-height: 499px) {
+  .list-of .inside { overflow-y: auto; }
+  .list-of .middle { flex: none; overflow: visible; }
+}
+
 /* A tablet: the list and the voice bar at the left, the room beside, its chat at the right. */
 @media (min-width: 900px) and (min-height: 500px) {
   #app { grid-template-columns: 300px minmax(0, 1fr); }
+  /* The list of who is in voice lies on the chat beside a stream, which keeps its size. */
+  #app { --beside: calc(320px + env(safe-area-inset-right)); }
+  #app[data-voice=beside]:has(.stage[data-mode=room]) { padding-right: env(safe-area-inset-right); }
+  #app[data-voice=beside] .people .ib { display: flex; }
   .list { background: var(--side); border-right: 1px solid var(--line); }
   .who.online::after { border-color: var(--side); }
   /* Nothing is behind them: the list is there. */
