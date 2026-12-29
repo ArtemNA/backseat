@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sentStates, smallOnes, wanted } from '../src/app.js';
+import { listPlace, sentStates, smallOnes, voiceList, wanted } from '../src/app.js';
 import { Backseat, byOwner, heads, maybeHere, persons, privateKeys, yields, laterHidden } from '../src/backseat.js';
 import { initials } from '../src/dom.js';
 import { ALL, USUAL, toAsk, usual } from '../src/push.js';
@@ -347,4 +347,22 @@ test('comparing the code lets in one who is not shown too', () => {
   app.places.push({ conv: 'room:R', known, keyOf: id => known.get(id).key, ours: new Set(), between: new Map(), old: new Map(), links: { missed: [], limits: () => null }, voice: { members: new Map() }, streams: () => true, away: () => null, room: { id: 1, reaches: () => true, peers: new Map([[7, { id: 7, name: 'Bob', hidden: true }], [8, { id: 8, name: 'Cid' }]]) }, chat: { setVerified() {}, verified: () => [], trust: (...who) => letIn.push(who) } });
   app.setVerified('bob', true);
   assert.deepEqual(letIn, [[7, 'bob']]);
+});
+
+test('the list of who is in voice has us first, and what is off', () => {
+  const place = { voice: { members: new Map([[7, { mic: false, sound: true }], [8, { mic: false, sound: false }]]) }, room: { peers: new Map([[7, { name: 'Bob' }]]) }, known: new Map([[7, { key: 'bob', trusted: true }]]) };
+  const own = { name: 'Ann', key: 'ann', mic: true, sound: true, time: null };
+  assert.deepEqual(voiceList(place, own).map(o => [o.name, o.own ?? false, o.mic, o.sound]), [['Ann', true, true, true], ['Bob', false, false, true], ['', false, false, false]]);
+  assert.deepEqual(voiceList({ ...place, voice: { members: new Map() } }, own).map(o => o.name), ['Ann'], 'alone, but not nobody');
+  assert.deepEqual(voiceList(place, null).map(o => [o.id, o.key, o.trusted]), [[7, 'bob', true], [8, null, false]], 'only looked at');
+});
+
+test('the list of who is in voice never lies on the stream', () => {
+  const at = { full: false, tall: false, upright: true, wide: false, lying: false };
+  assert.equal(listPlace(at), 'below');
+  assert.equal(listPlace({ ...at, full: true }), 'beside', 'a turned picture');
+  assert.equal(listPlace({ ...at, full: true, tall: true }), 'below', 'a phone\u2019s camera');
+  assert.equal(listPlace({ ...at, upright: false, lying: true }), 'beside');
+  assert.equal(listPlace({ ...at, full: true, tall: true, upright: false, lying: true }), 'beside');
+  assert.equal(listPlace({ ...at, upright: false, wide: true }), 'beside', 'a tablet');
 });
