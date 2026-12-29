@@ -1,6 +1,8 @@
 // A place in a room on the signaling server (crates/protocol): joins, says it is alive, and
 // takes the same place back when the connection breaks.
 
+import { dial } from './lines.js';
+
 const ALIVE_MS = 1000;
 const RETRY_MS = [500, 1000, 2000, 5000, 10000];
 /** A connection that lasted so long was a good one: the next tries are quick again. */
@@ -96,7 +98,7 @@ export class Room extends EventTarget {
 
   #connect() {
     let ws;
-    try { ws = this.#ws = new WebSocket(this.#url); } catch (error) {
+    try { ws = this.#ws = dial(this.#url); } catch (error) {
       // An address no page may ask: a plain ws:// from one that came over https. The other rooms go on.
       queueMicrotask(() => this.#emit('error', error.message));
       return;
