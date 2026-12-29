@@ -30,7 +30,7 @@ export class Voice extends EventTarget {
     // said in the break was lost.
     room.addEventListener('welcome', () => {
       for (const peer of room.peers.keys()) {
-        if (this.on) { this.#hi(peer); this.#say(peer, 'state', this.#state); } else if (this.#left) this.#say(peer, 'bye');
+        if (this.on) this.#hi(peer); else if (this.#left) this.#say(peer, 'bye');
       }
     });
     links.addEventListener('open', e => this.#via(e.detail.peer));
@@ -71,10 +71,10 @@ export class Voice extends EventTarget {
     this.#changed();
   }
 
-  /** What the others are told: whether the microphone and the sound are on here. */
+  /** What everyone in the room is told, in voice or not: whether the microphone and the sound are on here. */
   setState(mic, sound) {
     this.#state = `${mic ? 0 : 1} ${sound ? 0 : 1}`;
-    if (this.on) for (const peer of this.members.keys()) this.#say(peer, 'state', this.#state);
+    if (this.on) for (const peer of this.#room.peers.keys()) this.#say(peer, 'state', this.#state);
   }
 
   #say(peer, kind, payload = '') { this.#room.signal(peer, `c/${kind}`, payload); }
@@ -82,6 +82,7 @@ export class Voice extends EventTarget {
   #hi(peer, payload) {
     this.#told.add(peer);
     this.#say(peer, 'hi', payload);
+    this.#say(peer, 'state', this.#state);
     this.#times.tell(peer);
   }
 
@@ -94,8 +95,7 @@ export class Voice extends EventTarget {
       if (!this.on) this.#say(peer, 'bye');
       else {
         if (payload === JOIN) this.#with.delete(peer);
-        this.#connect(peer, true);
-        this.#say(peer, 'state', this.#state);
+        if (this.#with.has(peer)) this.#say(peer, 'state', this.#state); else this.#connect(peer, true);
       }
       if (!known) this.#changed();
     } else if (kind === 'state') {

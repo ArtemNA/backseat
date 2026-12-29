@@ -88,7 +88,7 @@ test('who comes into the room is told of voice once', () => {
   const { room, voice } = one(1, []);
   voice.join('mic');
   for (const streaming of [false, true]) room.emit('peer', { id: 3, streaming });
-  assert.deepEqual(room.said, [[3, 'c/hi', ''], [3, 'e/voice', '0 0']]);
+  assert.deepEqual(room.said, [[3, 'c/hi', ''], [3, 'c/state', '0 0'], [3, 'e/voice', '0 0']]);
 });
 
 test('microphone and sound off are told and shown', () => {
@@ -104,6 +104,20 @@ test('microphone and sound off are told and shown', () => {
   assert.deepEqual([[...a.voice.members], a.links.hears], [[], []]);
 });
 
+test('who is not in voice sees what is off there too', () => {
+  const [a, b] = pair();
+  a.voice.setState(false, true);
+  a.voice.join('mic a');
+  assert.deepEqual(b.voice.members.get(1), { mic: false, sound: true }, 'off before they joined');
+  a.voice.setState(false, false);
+  assert.deepEqual([b.voice.on, b.voice.members.get(1)], [false, { mic: false, sound: false }]);
+  a.voice.setState(true, true);
+  assert.deepEqual(b.voice.members.get(1), { mic: true, sound: true });
+  a.voice.leave();
+  a.voice.setState(false, true);
+  assert.equal(b.voice.members.size, 0, 'nothing is told out of voice');
+});
+
 test('left voice while the server was away: said again when it is back', () => {
   const { room, voice } = one(1, [2]);
   room.emit('welcome', {});
@@ -117,5 +131,5 @@ test('left voice while the server was away: said again when it is back', () => {
   voice.setState(false, true);
   room.said.length = 0;
   room.emit('welcome', {});
-  assert.deepEqual(room.said, [[2, 'c/hi', ''], [2, 'e/voice', '0 0'], [2, 'c/state', '1 0']]);
+  assert.deepEqual(room.said, [[2, 'c/hi', ''], [2, 'c/state', '1 0'], [2, 'e/voice', '0 0']]);
 });

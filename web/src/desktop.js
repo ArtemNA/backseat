@@ -4,7 +4,7 @@
 // element and the chat's log are app.js's own, given here as `ui`.
 
 import { byOwner, persons } from './backseat.js';
-import { face as drawFace, h, icon, iconButton, initials, linked, nameColour, part } from './dom.js';
+import { face as drawFace, h, icon, iconButton, initials, linked, nameColour, offMarks, part } from './dom.js';
 import { readInvite } from './invite.js';
 import * as kept from './kept.js';
 
@@ -106,7 +106,6 @@ export function desktop(root, app, ui) {
   // ---- The side: the open room's streams and voice, or the private chats
 
   const place = () => at().screen === 'room' ? at().place : null;
-  const micOff = (mic, sound) => [!mic && h('span', { class: 'off' }, icon('micoff', 14)), !sound && h('span', { class: 'off' }, icon('headoff', 14))];
   const sideHead = part('header', { class: 'head' }, () => place() ? { room: place().label } : { home: true }, now => now.home ? h('h1', {}, text.privates) : [
     h('button', { type: 'button', class: 'room-name', 'aria-label': own.roomMenu, onclick: e => roomMenu(under(e.currentTarget), place()) }, h('h1', {}, now.room), icon('min', 14)),
     small('invite', text.invite, () => ui.invite(place())),
@@ -128,8 +127,8 @@ export function desktop(root, app, ui) {
       m.on ? h('span', { class: 'sub' }, own.watching) : !m.trusted && !m.waits ? m.linking && h('span', { class: 'sub' }, text.linking) : !m.streams ? small('server', text.noStream, () => ui.toast(text.noStream)) : h('button', { type: 'button', class: 'main tiny', onclick: () => ui.watch(place(), m.id) }, text.watch))),
     !now.live.length && !now.ours && h('p', { class: 'none' }, own.nobodyLive),
     caption(own.voice(now.voice.length + (now.mine ? 1 : 0)), now.time),
-    now.mine && h('div', { class: 'voice-row', 'data-who': 'me' }, face(now.mine.name, null, 24), h('span', { class: 'space' }, now.mine.name), micOff(now.mine.mic, now.mine.sound), time(now.mine.time)),
-    ...now.voice.map(m => h('button', { type: 'button', class: 'voice-row', 'data-who': m.id, onclick: e => { const one = app.members(place()).find(o => o.id === m.id); if (one) personCard(pointer(e), one, place()); } }, face(m.name, null, 24), h('span', { class: 'space' }, m.name), micOff(m.mic, m.sound), time(m.time))),
+    now.mine && h('div', { class: 'voice-row', 'data-who': 'me' }, face(now.mine.name, null, 24), h('span', { class: 'space' }, now.mine.name), offMarks(now.mine, 14), time(now.mine.time)),
+    ...now.voice.map(m => h('button', { type: 'button', class: 'voice-row', 'data-who': m.id, onclick: e => { const one = app.members(place()).find(o => o.id === m.id); if (one) personCard(pointer(e), one, place()); } }, face(m.name, null, 24), h('span', { class: 'space' }, m.name), offMarks(m, 14), time(m.time))),
     !now.mine && h('button', { type: 'button', class: 'join-voice', disabled: now.state !== 'in', onclick: () => ui.joinVoice(place()) }, icon('head', 16), text.joinVoice),
   ].filter(Boolean));
   const homeSide = part('div', { class: 'part' }, () => !place() && { all: app.privates().map(({ last, ...p }) => ({ ...p, where: app.where(p.key)?.label ?? null, here: at().conv === p.conv })) }, now => now && [
@@ -138,7 +137,7 @@ export function desktop(root, app, ui) {
     !now.all.length && h('p', { class: 'none wrap' }, own.noPrivates),
   ].filter(Boolean));
   const voiceBar = part('div', { class: 'voice-bar' }, () => app.speaking && { label: app.speaking !== place() && app.speaking.label, mic: app.mic, sound: app.sound, hold: settings.hold }, now => now && [
-    h('button', { type: 'button', class: 'in-voice', title: text.voice, onclick: ui.openVoice }, h('strong', {}, text.speaking), now.label && h('span', { class: 'sub' }, now.label)),
+    h('button', { type: 'button', class: 'in-voice', title: text.voice, onclick: () => ui.openVoice() }, h('strong', {}, text.speaking), now.label && h('span', { class: 'sub' }, now.label)),
     now.hold ? ui.talkButton('small') : small(now.mic ? 'mic' : 'micoff', now.mic ? text.turnMicOff : text.turnMicOn, () => app.setMic(!now.mic), now.mic ? '' : 'off'),
     small(now.sound ? 'head' : 'headoff', now.sound ? text.turnSoundOff : text.turnSoundOn, () => app.setSound(!now.sound), now.sound ? '' : 'off'),
     small('out', text.leaveVoice, ui.leave, 'off'),
