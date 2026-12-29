@@ -17,8 +17,8 @@ class FakeSocket {
 
 const peer = (id, streaming = false) => ({ id, name: `p${id}`, streaming });
 
-function setup(t) {
-  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+function setup(t, more = []) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', ...more] });
   const before = globalThis.WebSocket;
   globalThis.WebSocket = FakeSocket;
   t.after(() => { globalThis.WebSocket = before; });
@@ -220,5 +220,31 @@ test('asked to hide before the server answered, it is not taken for hidden', t =
   socket().say({ type: 'welcome', id: 5, room: 'R', peers: [peer(2)], token: 'x', can_hide: true });
   assert.deepEqual(socket().sent.filter(m => 'hidden' in m).map(m => m.hidden), [false, true], 'the server is told');
   assert.equal(room.hidden, true);
+  room.leave();
+});
+
+test('after a good connection the first try is at once, and a person who is back waits for none', t => {
+  const { room, events, socket } = setup(t, ['Date']);
+  const downs = () => events.filter(e => e[0] === 'down').map(e => e[1]);
+  socket().open();
+  socket().say({ type: 'welcome', id: 5, room: 'R', peers: [], token: 'x' });
+  t.mock.timers.tick(30_000);
+  socket().close();
+  t.mock.timers.tick(0);
+  assert.equal(FakeSocket.made.length, 2);
+  for (const wait of [500, 1000, 2000]) {
+    socket().close();
+    if (wait < 2000) t.mock.timers.tick(wait);
+  }
+  assert.deepEqual(downs(), [0, 500, 1000, 2000]);
+  const made = FakeSocket.made.length;
+  room.hurry();
+  assert.equal(FakeSocket.made.length, made + 1);
+  room.hurry();
+  t.mock.timers.tick(60_000);
+  assert.equal(FakeSocket.made.length, made + 1, 'one try, not two');
+  room.pause();
+  room.hurry();
+  assert.equal(FakeSocket.made.length, made + 1, 'not while the page is left');
   room.leave();
 });

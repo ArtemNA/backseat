@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
 import { dial } from '../src/lines.js';
 import { Room } from '../src/room.js';
 
@@ -143,4 +145,55 @@ test('rooms all come back over one connection, each to its own place', t => {
   assert.equal(made[1].readyState, 2);
   t.mock.timers.tick(60_000);
   assert.equal(made.length, 2);
+});
+
+/** Runs early.js as the page does, with what the browser kept. */
+function early({ servers, starts = [] }) {
+  const code = readFileSync(new URL('../src/early.js', import.meta.url), 'utf8');
+  const store = values => ({ getItem: name => JSON.stringify(values[name] ?? null) });
+  const page = { WebSocket: FakeSocket, URL, localStorage: store({ servers }), sessionStorage: store({ starts }), Date, JSON, Map };
+  page.globalThis = page;
+  vm.runInNewContext(code, page);
+  globalThis.early = page.early;
+}
+
+test('a connection begun before the page was loaded is taken, with what it said', async t => {
+  const { url, line, take, made } = setup(t);
+  t.after(() => { delete globalThis.early; });
+  early({ servers: [url, 'not an address'] });
+  assert.deepEqual(made.map(s => s.url), [`${url}?many=1`]);
+  made[0].readyState = 1;
+  made[0].say(HELLO);
+  const a = line('a');
+  line('b');
+  assert.deepEqual(take(), []);
+  await later();
+  assert.deepEqual(take(), ['a open', 'b open']);
+  a.send('A');
+  made[0].say('1 {"b":1}');
+  assert.deepEqual([made.length, made[0].sent, take()], [1, ['A'], ['b {"b":1}']]);
+  made[0].end();
+  line('c');
+  assert.equal(made.length, 2, 'taken once');
+});
+
+test('one on its way is waited for, and one that broke meanwhile is not taken', t => {
+  const { url, line, take, made } = setup(t);
+  t.after(() => { delete globalThis.early; });
+  early({ servers: [url] });
+  line('a');
+  made[0].open();
+  assert.deepEqual([made.length, take()], [1, ['a open']]);
+  const other = setup(t);
+  early({ servers: [other.url] });
+  other.made[0].readyState = 3;
+  other.line('b');
+  assert.equal(other.made.length, 2);
+});
+
+test('nothing is begun for a page that starts again and again', t => {
+  const { url, made } = setup(t);
+  t.after(() => { delete globalThis.early; });
+  early({ servers: [url], starts: [1, 2, 3].map(n => Date.now() - n) });
+  assert.equal(made.length, 0);
 });

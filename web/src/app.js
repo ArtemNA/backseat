@@ -1746,6 +1746,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   /** The page came to the front: what the phone stopped goes on. */
   const front = async () => {
     if (document.hidden) return;
+    app.hurry();
     app.view(at.conv ?? null);
     loudness.wake();
     playAll();

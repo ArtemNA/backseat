@@ -19,6 +19,18 @@ export function dial(url) {
   return new Shared(url).line();
 }
 
+/** The servers of the rooms here, for the next start (early.js). */
+export function remember(urls) {
+  try { localStorage.setItem('servers', JSON.stringify([...new Set(urls)])); } catch { /* that start is slower */ }
+}
+
+/** The connection to `url` that was begun before the page was loaded, once; undefined: none, or it is over. */
+function begun(url) {
+  const early = globalThis.early?.get(url);
+  globalThis.early?.delete(url);
+  return early?.ws.readyState <= 1 ? early : undefined;
+}
+
 class Line {
   onopen = null; onmessage = null; onclose = null;
   #state = 0;
@@ -67,9 +79,9 @@ class Shared {
 
   constructor(url) {
     this.#url = url;
-    const asking = new URL(url);
+    const early = begun(url), asking = new URL(url);
     asking.searchParams.set('many', '1');
-    const ws = this.#ws = new WebSocket(asking.href);
+    const ws = this.#ws = early?.ws ?? new WebSocket(asking.href);
     // The first room asks to be let in at once: any server takes that.
     ws.onopen = () => this.#lines.get(0)?.opened();
     ws.onmessage = event => this.#take(event);
@@ -80,6 +92,11 @@ class Shared {
       for (const line of lines) line.closed();
     };
     if (!alone.has(url)) open.set(url, this);
+    // What it said meanwhile, when the first room listens.
+    if (early && ws.readyState === 1) queueMicrotask(() => {
+      ws.onopen();
+      for (const event of early.said) this.#take(event);
+    });
   }
 
   get readyState() { return this.#ws.readyState; }
