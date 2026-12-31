@@ -1,11 +1,12 @@
-//! Blocking client for the signaling server. One thread owns the WebSocket: it sends queued
-//! messages and reads with a short timeout, which also answers the server's pings.
+//! Blocking client for the signaling server. A thread for each room sends its queued messages and
+//! reads what comes; all rooms on a server share one WebSocket where it can do that (`lines`).
 //!
 //! A broken connection is not the end: the thread reconnects for a while and takes our place
 //! back with the token from Welcome (`Join::resume`), so our id stays and nobody in the room
 //! is told we left. Direct streams never pass through the server and go on meanwhile; a
 //! friend's stream ended (and the app crashed) when the hosting's TLS connection broke once.
 
+use crate::lines::{dial, Conn, Got};
 use crate::signal::Outbox;
 use protocol::{ClientMsg, PeerId, PeerInfo, Resume, ServerMsg};
 use std::net::TcpStream;
@@ -13,15 +14,15 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tungstenite::stream::MaybeTlsStream;
-use tungstenite::{Message, WebSocket};
+use tungstenite::WebSocket;
 
-type Ws = WebSocket<MaybeTlsStream<TcpStream>>;
+pub(crate) type Ws = WebSocket<MaybeTlsStream<TcpStream>>;
 
 /// How long to keep trying to take our place back; the server keeps it for 20 s.
 const RESUME_FOR: Duration = Duration::from_secs(15);
 
 /// The TCP socket under a plain or TLS WebSocket stream.
-fn tcp(s: &mut MaybeTlsStream<TcpStream>) -> Option<&mut TcpStream> {
+pub(crate) fn tcp(s: &mut MaybeTlsStream<TcpStream>) -> Option<&mut TcpStream> {
     match s {
         MaybeTlsStream::Plain(t) => Some(t),
         MaybeTlsStream::NativeTls(t) => Some(t.get_mut()),
@@ -33,7 +34,7 @@ fn tcp(s: &mut MaybeTlsStream<TcpStream>) -> Option<&mut TcpStream> {
 /// closed with something unread is reset, and the reset takes away what the server had not
 /// read yet, our Leave too: it then kept our place, a ghost of us in the room, for 20 s
 /// (4 of 16 quick restarts, 2026-12-24).
-fn read_out(s: &mut TcpStream) {
+pub(crate) fn read_out(s: &mut TcpStream) {
     use std::io::Read;
     let until = Instant::now() + Duration::from_secs(1);
     let mut buf = [0u8; 4096];
@@ -58,11 +59,11 @@ struct Welcomed {
 /// How long the TCP connect may take, and then each read or write of the TLS and WebSocket
 /// handshakes and of the Welcome.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The WebSocket to `url`, with every step bounded: a server that took the TCP connection
 /// and said nothing hung tungstenite::connect for good, and with it every later join.
-fn open(url: &str) -> Result<Ws, String> {
+pub(crate) fn open(url: &str) -> Result<Ws, String> {
     use std::net::ToSocketAddrs;
     let uri: tungstenite::http::Uri = url.parse().map_err(|e| format!("bad server address: {e}"))?;
     let host = uri.host().ok_or("no host in the server address")?.trim_start_matches('[').trim_end_matches(']');
@@ -81,59 +82,37 @@ fn open(url: &str) -> Result<Ws, String> {
     Err(last)
 }
 
-fn connect(url: &str, join: &ClientMsg) -> Result<(Ws, Welcomed), String> {
-    let mut ws = open(url).map_err(|e| format!("cannot reach server {url}: {e}"))?;
-    if let Some(s) = tcp(ws.get_mut()) {
-        s.set_nodelay(true).ok();
-        // Bounded, so a stalled reconnect cannot hang the thread.
-        s.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).ok();
-    }
-    ws.send(Message::Text(join.to_json().into())).map_err(|e| e.to_string())?;
+fn connect(url: &str, join: &ClientMsg) -> Result<(Conn, Welcomed), String> {
+    let mut conn = dial(url, &join.to_json())?;
     // A server that keeps talking but never welcomes us is no server either.
     let until = Instant::now() + HANDSHAKE_TIMEOUT;
     let w = loop {
         if Instant::now() > until {
             return Err(format!("no welcome from {url}"));
         }
-        match ws.read().map_err(|e| e.to_string())? {
-            Message::Text(t) => match protocol::parse_server(&t)? {
+        match conn.read()? {
+            Got::Text(t) => match protocol::parse_server(&t)? {
                 ServerMsg::Welcome { id, peers, title, token, relay, can_hide, .. } => break Welcomed { id, peers, title, token, relay, can_hide },
                 ServerMsg::Error { message } => return Err(format!("server refused join: {message}")),
                 _ => continue,
             },
-            _ => continue,
+            Got::Nothing => continue,
         }
     };
-    // From here the socket does not block: a read with nothing to read says so at once
-    // (`pump` waits 1 ms then). It had a 1 ms read timeout instead, and on Windows a receive
-    // cut short by its timeout leaves the connection "in an indeterminate state" (Microsoft,
-    // SO_RCVTIMEO): it also reported ERROR_IO_PENDING, and the TLS session broke with
-    // "The specified data could not be decrypted" every 10-40 minutes, for everyone
-    // (2026-11-28 logs). STREAMER_DEBUG_SIGNALING_READ_TIMEOUT: the old way.
-    if let Some(s) = tcp(ws.get_mut()) {
-        if read_timeouts() {
-            // A long timeout delays our pings one way only, which skews the clock estimate
-            // (10 ms gave 0 ms "latency" in stage 2).
-            s.set_read_timeout(Some(Duration::from_millis(1))).ok();
-        } else {
-            s.set_read_timeout(None).ok();
-            s.set_write_timeout(None).ok();
-            s.set_nonblocking(true).ok();
-        }
-    }
-    Ok((ws, w))
+    conn.no_waiting();
+    Ok((conn, w))
 }
 
 /// The old way: reads wait 1 ms for data (a socket read timeout) instead of a socket that
 /// does not block. Tests only (the spoiled variant).
-fn read_timeouts() -> bool {
+pub(crate) fn read_timeouts() -> bool {
     static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OLD.get_or_init(|| std::env::var_os("STREAMER_DEBUG_SIGNALING_READ_TIMEOUT").is_some())
 }
 
 /// A send that could not go out at once on a socket that does not block is queued (it goes
 /// with the next flush): not a failure.
-fn queued(r: Result<(), tungstenite::Error>) -> Result<(), tungstenite::Error> {
+pub(crate) fn queued(r: Result<(), tungstenite::Error>) -> Result<(), tungstenite::Error> {
     match r {
         Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
         r => r,
@@ -155,28 +134,22 @@ enum End {
 /// for it, and it may also keep the server's own pings from us): the link is dead even if
 /// the socket says nothing. A proxy once passed nothing for ~25 s while the socket stayed open;
 /// the server freed our place after its 20 s and we learned of it only then.
-const SILENT_FOR: Duration = Duration::from_secs(6);
+pub(crate) const SILENT_FOR: Duration = Duration::from_secs(6);
 
-fn pump(ws: &mut Ws, out_rx: &mpsc::Receiver<ClientMsg>, in_tx: &mpsc::Sender<ServerMsg>, break_at: &mut Option<Instant>, keep_place: &std::sync::atomic::AtomicBool, rtt_ms: &std::sync::atomic::AtomicU64) -> End {
-    // Our last ping's time: its pong gives the round trip to the server (or its proxy).
-    let mut ping_at: Option<Instant> = None;
-    // A new connection: the last one's round trip says nothing about it.
-    rtt_ms.store(0, std::sync::atomic::Ordering::Relaxed);
+fn pump(conn: &mut Conn, out_rx: &mpsc::Receiver<ClientMsg>, in_tx: &mpsc::Sender<ServerMsg>, break_at: &mut Option<Instant>, keep_place: &std::sync::atomic::AtomicBool, rtt_ms: &std::sync::atomic::AtomicU64) -> End {
     let mut alive = Instant::now() - Duration::from_secs(1);
-    let mut heard = Instant::now();
     loop {
-        if heard.elapsed() >= SILENT_FOR {
+        // A new connection: the last one's round trip says nothing about it.
+        rtt_ms.store(conn.rtt_ms(), std::sync::atomic::Ordering::Relaxed);
+        if conn.silent() {
             eprintln!("signaling: nothing from the server for {} s, reconnecting", SILENT_FOR.as_secs());
-            if let Some(s) = tcp(ws.get_mut()) {
-                let _ = s.shutdown(std::net::Shutdown::Both);
-            }
+            conn.cut();
             return End::Broken;
         }
         // Closed with no Leave: the server keeps our place for its grace (20 s), so coming
         // back soon takes it again (`close_keeping_place`).
         if keep_place.load(std::sync::atomic::Ordering::SeqCst) {
-            let _ = ws.close(None);
-            let _ = ws.flush();
+            conn.close();
             return End::Left;
         }
         // Test only: STREAMER_DEBUG_SIGNALING_BREAK_AT cuts the connection once, as a
@@ -184,59 +157,46 @@ fn pump(ws: &mut Ws, out_rx: &mpsc::Receiver<ClientMsg>, in_tx: &mpsc::Sender<Se
         if break_at.is_some_and(|t| Instant::now() >= t) {
             *break_at = None;
             eprintln!("signaling: test: cutting the connection");
-            if let Some(s) = tcp(ws.get_mut()) {
-                let _ = s.shutdown(std::net::Shutdown::Both);
-            }
+            conn.cut();
         }
-        // Proves to the server that we are here; see ClientMsg::Alive.
+        // Proves to the server that we are here; see ClientMsg::Alive. The ping beside it is
+        // answered by the server or the proxy before it: either way the link carries.
         if alive.elapsed() >= Duration::from_secs(1) && std::env::var_os("STREAMER_DEBUG_NO_ALIVE").is_none() {
             alive = Instant::now();
-            if let Err(e) = queued(ws.send(Message::Text(ClientMsg::Alive.to_json().into()))) {
+            if let Err(e) = conn.send(ClientMsg::Alive.to_json()).and_then(|()| conn.beat()) {
                 eprintln!("signaling: send failed: {e}");
                 return End::Broken;
-            }
-            // Answered by the server or the proxy before it: either way the link carries.
-            if let Err(e) = queued(ws.send(Message::Ping(Vec::new().into()))) {
-                eprintln!("signaling: send failed: {e}");
-                return End::Broken;
-            }
-            // The oldest unanswered one (pongs answer in order); one never answered is let go.
-            if ping_at.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
-                ping_at = Some(Instant::now());
             }
         }
         loop {
             match out_rx.try_recv() {
                 Ok(m) => {
                     let leave = m == ClientMsg::Leave;
-                    if let Err(e) = queued(ws.send(Message::Text(m.to_json().into()))) {
+                    if let Err(e) = conn.send(m.to_json()) {
                         eprintln!("signaling: send failed: {e}");
                         return if leave { End::Left } else { End::Broken };
                     }
                     if leave {
-                        let _ = ws.close(None);
-                        let _ = ws.flush();
+                        conn.close();
                         return End::Left;
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    let _ = ws.send(Message::Text(ClientMsg::Leave.to_json().into()));
-                    let _ = ws.close(None);
-                    let _ = ws.flush();
+                    let _ = conn.send(ClientMsg::Leave.to_json());
+                    conn.close();
                     return End::Left;
                 }
             }
         }
-        match ws.read() {
-            Ok(Message::Text(t)) => match { heard = Instant::now(); protocol::parse_server(&t) } {
+        match conn.read() {
+            Ok(Got::Text(t)) => match protocol::parse_server(&t) {
                 // A temporary room ended: the server drops us and keeps no place, so there
                 // is nothing to reconnect to.
                 Ok(ServerMsg::Error { message }) if message == protocol::temp::ENDED => {
                     eprintln!("signaling: the temporary room ended");
                     let _ = in_tx.send(ServerMsg::Error { message });
-                    let _ = ws.close(None);
-                    let _ = ws.flush();
+                    conn.close();
                     return End::Left;
                 }
                 Ok(m) => {
@@ -246,32 +206,9 @@ fn pump(ws: &mut Ws, out_rx: &mpsc::Receiver<ClientMsg>, in_tx: &mpsc::Sender<Se
                 }
                 Err(e) => eprintln!("signaling: bad server message: {e}"),
             },
-            Ok(Message::Close(f)) => {
-                eprintln!("signaling: server closed the connection: {f:?}");
-                return End::Broken;
-            }
-            Ok(Message::Pong(_)) => {
-                heard = Instant::now();
-                // STREAMER_DEBUG_NO_SERVER_RTT: never measured (the spoiled variant).
-                if let Some(at) = ping_at.take().filter(|_| std::env::var_os("STREAMER_DEBUG_NO_SERVER_RTT").is_none()) {
-                    rtt_ms.store((at.elapsed().as_millis() as u64).max(1), std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-            // Pongs to our pings, pings from the server: the link carries.
-            Ok(_) => heard = Instant::now(),
-            // On Windows a read that times out can also report ERROR_IO_PENDING (997);
-            // treating it as a lost connection dropped a host after ~5 min of churn.
-            Err(tungstenite::Error::Io(e))
-                if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) || e.raw_os_error() == Some(997) =>
-            {
-                // Flushes a queued pong (or a send that waited), if any.
-                let _ = ws.flush();
-                if !read_timeouts() {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
+            Ok(Got::Nothing) => {}
             Err(e) => {
-                eprintln!("signaling: connection lost: {e}");
+                eprintln!("signaling: {e}");
                 return End::Broken;
             }
         }
@@ -331,7 +268,7 @@ impl ServerClient {
 
     /// `join`: a `ClientMsg::Join`.
     fn join_as(url: &str, mut join: ClientMsg) -> Result<(Arc<Self>, mpsc::Receiver<ServerMsg>), String> {
-        let (mut ws, w) = connect(url, &join)?;
+        let (mut conn, w) = connect(url, &join)?;
         let wanted = match &mut join {
             ClientMsg::Join { resume, .. } => resume.take().map(|r| r.id),
             _ => None,
@@ -357,18 +294,9 @@ impl ServerClient {
         let thread = std::thread::Builder::new()
             .name("signaling".into())
             .spawn(move || loop {
-                match pump(&mut ws, &out_rx, &in_tx, &mut break_at, &keep, &rtt) {
+                match pump(&mut conn, &out_rx, &in_tx, &mut break_at, &keep, &rtt) {
                     End::Left | End::Gone => {
-                        // What is still queued (our Leave, the close) goes out before the
-                        // socket does: it does not block, so the last sends may have waited.
-                        if let Some(s) = tcp(ws.get_mut()) {
-                            let _ = s.set_nonblocking(false);
-                            let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
-                        }
-                        let _ = ws.flush();
-                        if let Some(s) = tcp(ws.get_mut()) {
-                            read_out(s);
-                        }
+                        conn.finish();
                         return;
                     }
                     End::Broken => {}
@@ -393,8 +321,8 @@ impl ServerClient {
                         Ok((mut s, w)) => {
                             // The server no longer had our place: this is a new member.
                             eprintln!("signaling: our place was gone (new id {}), giving up", w.id);
-                            let _ = s.send(Message::Text(ClientMsg::Leave.to_json().into()));
-                            let _ = s.close(None);
+                            let _ = s.send(ClientMsg::Leave.to_json());
+                            s.close();
                             break None;
                         }
                         Err(e) => eprintln!("signaling: reconnecting: {e}"),
@@ -403,7 +331,7 @@ impl ServerClient {
                 again_flag.store(false, std::sync::atomic::Ordering::SeqCst);
                 let Some((s, w)) = resumed else { return };
                 eprintln!("signaling: reconnected, still peer {id}");
-                ws = s;
+                conn = s;
                 can.store(w.can_hide, std::sync::atomic::Ordering::SeqCst);
                 let welcome = ServerMsg::Welcome { id, room: String::new(), peers: w.peers, title: w.title, token: w.token, relay: w.relay, can_hide: w.can_hide };
                 if in_tx.send(welcome).is_err() {

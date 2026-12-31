@@ -10,6 +10,7 @@ pub mod host;
 pub mod ice;
 pub mod link;
 pub mod instance;
+mod lines;
 pub mod logfile;
 pub mod playout;
 pub mod marker;
