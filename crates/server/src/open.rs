@@ -23,8 +23,9 @@ pub const SITES: &str = "https://artemna.github.io";
 pub const WRONG_PER_MINUTE: u32 = 60;
 /// A wrong password counts as so many wrong codes: ten of them in a minute.
 pub(crate) const WRONG_PASSWORD: u32 = 6;
-/// Connections one address may hold, each line of `many` too: a tenth of all.
+/// Connections one address may hold, and lines of them (`many`): a tenth of all.
 pub const HELD: usize = crate::MAX_CONNECTIONS / 10;
+pub const HELD_LINES: usize = crate::MAX_LINES_IN_ALL / 10;
 /// Addresses kept count of; those with nothing left to count go first.
 const MAX_ADDRESSES: usize = 20_000;
 
@@ -49,7 +50,8 @@ const MINUTE: Duration = Duration::from_secs(60);
 struct Seen {
     made: Count,
     wrong: Count,
-    held: usize,
+    /// Connections, and lines of them.
+    held: [usize; 2],
 }
 
 pub struct Open {
@@ -57,6 +59,7 @@ pub struct Open {
     header: Option<HeaderName>,
     /// Origins of the pages rooms are made from.
     sites: Vec<String>,
+    pub(crate) home: u8,
     seen: Mutex<HashMap<IpAddr, Seen>>,
 }
 
@@ -68,7 +71,7 @@ impl Open {
             Some(h) => Some(h.parse().ok()?),
             None => None,
         };
-        Some(Self { header, sites: Self::read_sites(SITES), seen: Mutex::default() })
+        Some(Self { header, sites: Self::read_sites(SITES), home: 0, seen: Mutex::default() })
     }
 
     fn read_sites(sites: &str) -> Vec<String> {
@@ -78,6 +81,11 @@ impl Open {
     /// `sites`: origins (`https://host`), comma-separated.
     pub fn with_sites(self, sites: &str) -> Self {
         Self { sites: Self::read_sites(sites), ..self }
+    }
+
+    /// This server's number among those that share a secret: the codes made here carry it. None: too big.
+    pub fn with_home(self, home: u8) -> Option<Self> {
+        (home <= protocol::temp::MAX_HOME).then_some(Self { home, ..self })
     }
 
     /// Whether who asks is no browser, or one on a page of ours: a browser always names the page.
@@ -107,13 +115,13 @@ impl Open {
         let mut seen = self.seen.lock().unwrap();
         if seen.len() >= MAX_ADDRESSES && !seen.contains_key(&who) {
             let over = |c: &Count, per| c.n == 0 || now.duration_since(c.since) >= per;
-            seen.retain(|_, s| s.held > 0 || !over(&s.made, HOUR) || !over(&s.wrong, MINUTE));
+            seen.retain(|_, s| s.held != [0, 0] || !over(&s.made, HOUR) || !over(&s.wrong, MINUTE));
             if seen.len() >= MAX_ADDRESSES {
                 return None;
             }
         }
         let none = Count { since: now, n: 0 };
-        Some(f(seen.entry(who).or_insert(Seen { made: none, wrong: none, held: 0 })))
+        Some(f(seen.entry(who).or_insert(Seen { made: none, wrong: none, held: [0, 0] })))
     }
 
     /// The task for `who`'s next room, in bits; None: no more rooms for now.
@@ -144,16 +152,18 @@ impl Open {
         }
     }
 
-    /// A place for one more connection of `who`, for as long as it is kept; None: it holds enough.
-    pub(crate) fn hold(self: &Arc<Self>, who: Option<IpAddr>, now: Instant) -> Option<Held> {
+    /// A place for one more connection of `who`, or `line` of one, for as long as it is kept; None:
+    /// it holds enough.
+    pub(crate) fn hold(self: &Arc<Self>, who: Option<IpAddr>, line: bool, now: Instant) -> Option<Held> {
         let Some(who) = who else { return Some(Held(None)) };
         let taken = self.with(who, now, |s| {
-            let free = s.held < HELD;
-            s.held += usize::from(free);
+            let held = &mut s.held[line as usize];
+            let free = *held < if line { HELD_LINES } else { HELD };
+            *held += usize::from(free);
             free
         });
         match taken {
-            Some(true) => Some(Held(Some((self.clone(), who)))),
+            Some(true) => Some(Held(Some((self.clone(), who, line)))),
             Some(false) => None,
             // Not counted.
             None => Some(Held(None)),
@@ -161,13 +171,13 @@ impl Open {
     }
 }
 
-pub(crate) struct Held(Option<(Arc<Open>, IpAddr)>);
+pub(crate) struct Held(Option<(Arc<Open>, IpAddr, bool)>);
 
 impl Drop for Held {
     fn drop(&mut self) {
-        if let Some((open, who)) = &self.0 {
+        if let Some((open, who, line)) = &self.0 {
             if let Some(s) = open.seen.lock().unwrap().get_mut(who) {
-                s.held -= 1;
+                s.held[*line as usize] -= 1;
             }
         }
     }
@@ -219,12 +229,14 @@ mod tests {
         (0..WRONG_PER_MINUTE).for_each(|_| o.wrong(a, t, 1));
         assert!(!o.may_try(a, t) && o.may_try(b, t) && o.may_try(a, t + MINUTE));
 
-        let mut held: Vec<Held> = (0..HELD).map(|_| o.hold(a, t).unwrap()).collect();
-        assert!(o.hold(a, t).is_none() && o.hold(b, t).is_some());
-        held.pop();
-        assert!(o.hold(a, t).is_some());
+        let mut held: Vec<Held> = (0..HELD).map(|_| o.hold(a, false, t).unwrap()).collect();
+        assert!(o.hold(a, false, t).is_none() && o.hold(b, false, t).is_some());
+        assert!((0..HELD_LINES).all(|_| o.hold(a, true, t).map(|h| held.push(h)).is_some()) && o.hold(a, true, t).is_none(), "lines have their own");
+        assert!(o.hold(a, false, t).is_none() && o.hold(b, true, t).is_some());
+        held.clear();
+        assert!(o.hold(a, false, t).is_some() && o.hold(a, true, t).is_some());
 
-        assert!((0..1000).all(|_| o.make(None, t) && o.hold(None, t).is_some()), "nobody known: no limit");
+        assert!((0..1000).all(|_| o.make(None, t) && o.hold(None, false, t).is_some()), "nobody known: no limit");
     }
 
     #[test]

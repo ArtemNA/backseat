@@ -51,6 +51,8 @@ pub(crate) enum Has {
 struct Kept {
     records: Records,
     read: bool,
+    /// Other servers have yet to give theirs (`Server::await_passwords`).
+    awaited: bool,
     changes: u64,
     stored: u64,
 }
@@ -91,9 +93,13 @@ impl Locks {
         match k.records.get(room) {
             Some(Lock { is: Some(is), .. }) => Has::Password(is.clone()),
             Some(_) => Has::Off,
-            None if store && !k.read => Has::Starting,
+            None if k.awaited || store && !k.read => Has::Starting,
             None => Has::Nothing,
         }
+    }
+
+    pub fn awaited(&self, on: bool) {
+        self.kept.lock().unwrap().awaited = on;
     }
 
     /// False: there are too many, all in use.
@@ -244,6 +250,16 @@ mod tests {
         assert!(l.set_on("new", is, 160));
         assert_eq!((l.of("1", false), l.of("5", false), l.of("50", false)), (Has::Nothing, Has::Off, Has::Password("x".into())));
         assert_eq!(l.of("1", true), Has::Starting);
+    }
+
+    #[test]
+    fn a_password_on_its_way_is_not_called_missing() {
+        let l = Locks::default();
+        l.awaited(true);
+        assert!(l.set("a", Some("1".into())));
+        assert_eq!((l.of("a", false), l.of("b", false)), (Has::Password("1".into()), Has::Starting));
+        l.awaited(false);
+        assert_eq!(l.of("b", false), Has::Nothing);
     }
 
     #[test]

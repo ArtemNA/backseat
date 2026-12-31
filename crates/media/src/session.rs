@@ -707,9 +707,17 @@ impl Session {
             // Tests only: STREAMER_DEBUG_PING_DELAY_MS: the server's ping goes that much after it
             // is stamped (an uneven way, as through a far server): a clock from it is off by half.
             let ping_delay = std::env::var("STREAMER_DEBUG_PING_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok());
+            // STREAMER_DEBUG_CLOCK_VIA_SERVER: the server's pings only, each time, as before.
+            let server_only = std::env::var_os("STREAMER_DEBUG_CLOCK_VIA_SERVER").is_some();
+            let mut server_ping: Option<Instant> = None;
             while !w2.stop.load(Ordering::SeqCst) {
+                let due = w2.clock.server_ping_due(server_ping.map(|t| t.elapsed()));
+                if due {
+                    server_ping = Some(Instant::now());
+                }
                 let stamp = w2.clock.local_ns().to_string();
                 match ping_delay {
+                    _ if !due => {}
                     Some(ms) => {
                         let l = w2.link.clone();
                         std::thread::spawn(move || {
@@ -720,13 +728,13 @@ impl Session {
                     None => w2.link.send("ping", &stamp),
                 }
                 // Also over the pair's own link, where it is up (a direct round trip, not the
-                // server's ~400 ms). STREAMER_DEBUG_CLOCK_VIA_SERVER: the server's only, as before.
-                if std::env::var_os("STREAMER_DEBUG_CLOCK_VIA_SERVER").is_none() {
+                // server's ~400 ms): while it answers, the server carries few (`server_ping_due`).
+                if !server_only {
                     if let Some(c) = weak.upgrade().and_then(|s| s.chat()) {
                         c.send_text(w2.streamer, &format!("{}{}", crate::chat::CLOCK_PING, w2.clock.local_ns()));
                     }
                 }
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(crate::clock::PING_EVERY);
                 // Ended meanwhile (Stop closes its window): not "window closed" now. A new watch
                 // of the same streamer, started within these 200 ms, was ended by this thread.
                 if w2.stop.load(Ordering::SeqCst) {
@@ -915,7 +923,7 @@ impl Session {
                 }
                 if let Some(p) = text.strip_prefix(crate::chat::CLOCK_PONG) {
                     if let Some(w) = s.state.lock().unwrap().watches.get(&from).cloned() {
-                        w.clock.on_pong(p);
+                        w.clock.on_link_pong(p);
                     }
                 }
                 None

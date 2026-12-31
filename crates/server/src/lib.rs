@@ -32,6 +32,11 @@ pub struct Config {
     /// A client silent for this long is dropped from its room.
     pub idle_timeout: Duration,
     pub max_room_size: usize,
+    /// Connections held at once; more are refused. One with many rooms (`many`) is one.
+    pub max_connections: usize,
+    /// Rooms on connections of `many`, all together; one more is closed as soon as it is opened,
+    /// alone. Apart from `max_connections`: a line costs far less than a connection.
+    pub max_lines: usize,
     /// A peer whose connection broke keeps its place this long, so it can come back with
     /// `Join::resume` while its direct streams go on; nobody is told it went.
     pub resume_grace: Duration,
@@ -45,7 +50,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         // Detects a vanished client in 4-6 s, inside the 10 s stage 2 target.
-        Self { ping_interval: Duration::from_secs(2), idle_timeout: Duration::from_secs(4), max_room_size: 16, resume_grace: Duration::from_secs(20), handover: Duration::from_secs(600), write_locks: Duration::from_secs(120) }
+        Self { ping_interval: Duration::from_secs(2), idle_timeout: Duration::from_secs(4), max_room_size: 16, max_connections: MAX_CONNECTIONS, max_lines: MAX_LINES_IN_ALL, resume_grace: Duration::from_secs(20), handover: Duration::from_secs(600), write_locks: Duration::from_secs(120) }
     }
 }
 
@@ -53,8 +58,10 @@ impl Default for Config {
 /// one that is flooded through it) is cut off at this, instead of the server's memory
 /// growing with the flood.
 pub const MAX_QUEUED_BYTES: usize = 1024 * 1024;
-/// Connections the server holds at once; more are refused.
+/// `Config::max_connections` by default.
 pub const MAX_CONNECTIONS: usize = 1000;
+/// `Config::max_lines` by default.
+pub const MAX_LINES_IN_ALL: usize = 4 * MAX_CONNECTIONS;
 /// Messages a client may send in one second.
 pub const MAX_MSGS_PER_SEC: u32 = 600;
 /// A connection must join a room within this.
@@ -239,6 +246,8 @@ pub struct Server {
     source: std::sync::OnceLock<String>,
     /// Connections open now.
     connections: AtomicUsize,
+    /// Lines open now on those of `many`.
+    lines: AtomicUsize,
     /// Bytes received from all clients, for checking that no media passes through.
     pub bytes_in: AtomicU64,
 }
@@ -271,7 +280,7 @@ impl Server {
     /// traffic is watched only inside a tokio runtime (`watch_relay`, started by `serve`).
     pub fn with_relay(cfg: Config, temp: Option<TempKey>, owner_only: Option<std::collections::HashSet<String>>, relay: Option<turn::Config>) -> Arc<Self> {
         let relay = relay.map(|c| Arc::new(turn::Relay::new(c)));
-        Arc::new(Self { cfg, temp, owner_only, relay, open: Default::default(), admin: Default::default(), list: Default::default(), locks: Default::default(), rooms: Mutex::default(), next_id: AtomicU64::new(first_id()), next_conn: AtomicU64::new(1), me: Default::default(), source: Default::default(), connections: AtomicUsize::new(0), bytes_in: AtomicU64::new(0) })
+        Arc::new(Self { cfg, temp, owner_only, relay, open: Default::default(), admin: Default::default(), list: Default::default(), locks: Default::default(), rooms: Mutex::default(), next_id: AtomicU64::new(first_id()), next_conn: AtomicU64::new(1), me: Default::default(), source: Default::default(), connections: AtomicUsize::new(0), lines: AtomicUsize::new(0), bytes_in: AtomicU64::new(0) })
     }
 
     /// Lets anyone make a room, by codes signed with the owner's secret: it takes `temp`, and means
@@ -349,7 +358,7 @@ impl Server {
 
     /// Answers `ClientMsg::Create`. Nothing is kept: the room is there once someone joins it.
     /// `task`: the one given on this connection, taken with whatever answer comes to it.
-    fn create(&self, place: &Open, task: &mut Option<(String, u32)>, answer: Option<u64>, locked: bool) -> Result<ServerMsg, String> {
+    fn create(&self, place: &Place, task: &mut Option<(String, u32)>, answer: Option<u64>, locked: bool) -> Result<ServerMsg, String> {
         let Some(open) = self.open.get() else {
             if self.owner_only.is_some() {
                 return Err(protocol::temp::OWNER_ONLY.into());
@@ -378,7 +387,7 @@ impl Server {
         if !open.make(place.who, Instant::now()) {
             return Err(protocol::temp::WAIT.into());
         }
-        let room = key.make_open(locked);
+        let room = key.make_open(locked, open.home);
         Ok(ServerMsg::Created { key: Some(key.maker_key(&room)), room })
     }
 
@@ -401,6 +410,12 @@ impl Server {
             return Err(WAIT.into());
         }
         Ok(ServerMsg::Locked { room, locked })
+    }
+
+    /// Where servers copy the passwords to each other: whether some of them have yet to come. Until
+    /// they all did, a room with none here says that the server is starting.
+    pub fn await_passwords(&self, on: bool) {
+        self.locks.awaited(on);
     }
 
     /// Why `lock` does not open `room`, if it does not. Who takes a place back needs none: a changed
@@ -1010,12 +1025,12 @@ else if(win)setTimeout(function(){location.href=app},300);
 
 async fn upgrade(ws: WebSocketUpgrade, RawQuery(query): RawQuery, socket: Option<axum::Extension<ConnectInfo<SocketAddr>>>, headers: axum::http::HeaderMap, State(server): State<Arc<Server>>) -> axum::response::Response {
     use axum::response::IntoResponse;
-    if server.connections.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+    if server.connections.load(Ordering::SeqCst) >= server.cfg.max_connections {
         return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "server is full").into_response();
     }
     let who = server.open.get().and_then(|o| o.who(&headers, socket.map(|s| s.0 .0.ip())));
     let ours = server.open.get().is_none_or(|o| o.from_ours(&headers));
-    let Some(place) = Open::new(&server, who, ours) else {
+    let Some(place) = Place::new(&server, who, ours, false) else {
         return (axum::http::StatusCode::TOO_MANY_REQUESTS, "too many connections from this address").into_response();
     };
     // A frame's header names its length and the reader reserves that much at once: without
@@ -1025,15 +1040,15 @@ async fn upgrade(ws: WebSocketUpgrade, RawQuery(query): RawQuery, socket: Option
     if query.is_some_and(|q| q.split('&').any(|p| p == protocol::many::ASK)) {
         return ws.on_upgrade(move |socket| many::many(server, socket, place));
     }
-    ws.on_upgrade(move |socket| {
+    ws.on_upgrade(move |socket| async move {
+        let _open = Open::new(&server, |s| &s.connections);
         let (sink, stream) = socket.split();
-        session(server, sink, stream, place)
+        session(server, sink, stream, place).await
     })
 }
 
-/// Counts an open connection while it lives.
-struct Open {
-    server: Arc<Server>,
+/// Who is at the other end of a connection, for each line of it too.
+struct Place {
     /// Whose it is, where that is asked (`open`).
     who: Option<IpAddr>,
     /// Not from another site's page (`open::Open::from_ours`).
@@ -1041,26 +1056,35 @@ struct Open {
     _held: Option<open::Held>,
 }
 
-impl Open {
-    /// None: that address holds as many as it may.
-    fn new(server: &Arc<Server>, who: Option<IpAddr>, ours: bool) -> Option<Self> {
+impl Place {
+    /// None: that address holds as many connections, or lines, as it may.
+    fn new(server: &Server, who: Option<IpAddr>, ours: bool, line: bool) -> Option<Self> {
         let _held = match server.open.get() {
-            Some(o) => Some(o.hold(who, Instant::now())?),
+            Some(o) => Some(o.hold(who, line, Instant::now())?),
             None => None,
         };
-        server.connections.fetch_add(1, Ordering::SeqCst);
-        Some(Self { server: server.clone(), who, ours, _held })
+        Some(Self { who, ours, _held })
+    }
+}
+
+/// Counts an open connection, or a line of one, while it lives.
+struct Open(Arc<Server>, fn(&Server) -> &AtomicUsize);
+
+impl Open {
+    fn new(server: &Arc<Server>, of: fn(&Server) -> &AtomicUsize) -> Self {
+        of(server).fetch_add(1, Ordering::SeqCst);
+        Self(server.clone(), of)
     }
 }
 
 impl Drop for Open {
     fn drop(&mut self) {
-        self.server.connections.fetch_sub(1, Ordering::SeqCst);
+        (self.1)(&self.0).fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 /// One client connection, or one line of it (`many`): Join first, then messages until close or silence.
-async fn session<S, R, E>(server: Arc<Server>, mut sink: S, mut stream: R, place: Open)
+async fn session<S, R, E>(server: Arc<Server>, mut sink: S, mut stream: R, place: Place)
 where
     S: Sink<Message> + Unpin + Send + 'static,
     R: Stream<Item = Result<Message, E>> + Unpin,

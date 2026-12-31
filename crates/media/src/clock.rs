@@ -6,10 +6,19 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Pings sent every 200 ms, so this is about 10 s.
 const WINDOW: usize = 50;
+
+/// The pause between two pings.
+pub const PING_EVERY: Duration = Duration::from_millis(200);
+/// While the pair's own link answers, the signaling server carries a ping only this often, for its
+/// own round trip in the stream's details: each one is two messages through it, and at every
+/// `PING_EVERY` the viewers were most of a busy server's work.
+const SERVER_PING_EVERY: Duration = Duration::from_secs(5);
+/// The pair's own link counts as answering for this long after a pong over it.
+const LINK_ANSWERS: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct HostClock {
@@ -19,6 +28,8 @@ pub struct HostClock {
     samples: Arc<Mutex<VecDeque<(u64, i64)>>>,
     /// The latest round trip of a ping through the signaling server (u64::MAX: none yet).
     server_rtt_ns: Arc<AtomicU64>,
+    /// When the pair's own link last answered a ping (`local_ns`; u64::MAX: never).
+    link_pong_ns: Arc<AtomicU64>,
 }
 
 impl Default for HostClock {
@@ -29,6 +40,7 @@ impl Default for HostClock {
             best_rtt_ns: Arc::new(AtomicU64::new(u64::MAX)),
             samples: Arc::default(),
             server_rtt_ns: Arc::new(AtomicU64::new(u64::MAX)),
+            link_pong_ns: Arc::new(AtomicU64::new(u64::MAX)),
         }
     }
 }
@@ -64,6 +76,21 @@ impl HostClock {
         Some(rtt)
     }
 
+    /// A pong over the pair's own link.
+    pub fn on_link_pong(&self, payload: &str) {
+        if self.on_pong(payload).is_some() {
+            self.link_pong_ns.store(self.local_ns(), Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a ping is due through the signaling server too, `last` ago the one before: each
+    /// time while the pair's own link does not answer, seldom while it does.
+    pub fn server_ping_due(&self, last: Option<Duration>) -> bool {
+        let answered = self.link_pong_ns.load(Ordering::Relaxed);
+        let answers = answered != u64::MAX && self.local_ns().saturating_sub(answered) < LINK_ANSWERS.as_nanos() as u64;
+        !answers || last.is_none_or(|l| l >= SERVER_PING_EVERY)
+    }
+
     pub fn note_server_rtt(&self, rtt: u64) {
         self.server_rtt_ns.store(rtt, Ordering::Relaxed);
     }
@@ -88,4 +115,28 @@ impl HostClock {
 pub fn running_time(pipeline: &gst::Pipeline) -> Option<u64> {
     use gst::prelude::*;
     Some(pipeline.clock()?.time().nseconds() - pipeline.base_time()?.nseconds())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_server_carries_few_pings_while_the_link_answers() {
+        let c = HostClock::default();
+        let ms = |n| Some(Duration::from_millis(n));
+        // No word over the link yet, or a friend's app that never answers there: as ever.
+        assert!(c.server_ping_due(None) && c.server_ping_due(ms(200)));
+        // Not a pong: the link does not answer by that.
+        c.on_link_pong("nonsense");
+        assert!(c.server_ping_due(ms(200)));
+        c.on_link_pong(&format!("{} 5000", c.local_ns()));
+        assert_eq!(c.host_now().map(|n| n / 1_000_000_000), Some(0));
+        assert!(!c.server_ping_due(ms(200)) && !c.server_ping_due(ms(4900)));
+        assert!(c.server_ping_due(ms(5000)) && c.server_ping_due(None));
+        // The link broke: the clock goes on by the server's pings.
+        c.link_pong_ns.store(0, Ordering::Relaxed);
+        let late = HostClock { base: Instant::now().checked_sub(Duration::from_secs(3)).unwrap(), ..c };
+        assert!(late.server_ping_due(ms(200)));
+    }
 }

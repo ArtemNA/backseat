@@ -17,8 +17,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// A place takes under 1 KB, and a server has at most `MAX_CONNECTIONS` of them; the passwords 2 MB.
-const MAX_BODY: usize = 6 * 1024 * 1024;
+/// A place takes under 1 KB, and a server has at most `MAX_CONNECTIONS` and `MAX_LINES_IN_ALL` of them; the passwords 2 MB.
+const MAX_BODY: usize = 8 * 1024 * 1024;
 /// An older one is refused (both servers' clocks are the host's).
 const VALID_FOR: u64 = 60;
 /// How long a request's body may take.

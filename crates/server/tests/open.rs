@@ -3,7 +3,7 @@
 
 use futures_util::{SinkExt, StreamExt};
 use protocol::{make, temp, ClientMsg, Resume, ServerMsg};
-use server::open::{Open, HELD, MADE_PER_HOUR, TASK_BITS, WRONG_PER_MINUTE};
+use server::open::{Open, HELD, HELD_LINES, MADE_PER_HOUR, TASK_BITS, WRONG_PER_MINUTE};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -112,8 +112,9 @@ async fn anyone_makes_a_room_and_friends_come_by_its_code() {
 async fn a_made_up_code_opens_nothing() {
     let url = start(true).await;
     let mut ws = connect(&url, "198.51.100.1").await.unwrap();
-    let o = temp::decode_open(&key().make_open(false)).unwrap();
-    let near = temp::encode_open(temp::Open { id: o.id ^ 1, ..o });
+    let o = temp::decode_open(&key().make_open(false, 0)).unwrap();
+    // (One in 32,768 is good by chance.)
+    let near = (1..).map(|n| temp::encode_open(temp::Open { id: o.id ^ n, ..o })).find(|c| !key().check_open(c)).unwrap();
     assert_eq!(error(ask(&mut ws, join(&near)).await), temp::INVALID);
     assert_eq!(error(ask(&mut ws, join("K7Q29XMB4TQ1")).await), temp::OWNER_ONLY, "a code an app made by itself");
     assert_eq!(error(ask(&mut ws, join("a room's name")).await), temp::OWNER_ONLY);
@@ -126,7 +127,7 @@ async fn where_only_the_owner_makes_rooms_nobody_else_does() {
     let url = start(false).await;
     let mut ws = connect(&url, "198.51.100.1").await.unwrap();
     assert_eq!(make(&mut ws, false).await.unwrap_err(), temp::OWNER_ONLY);
-    assert_eq!(error(ask(&mut ws, join(&key().make_open(false))).await), temp::INVALID, "of a time when they did");
+    assert_eq!(error(ask(&mut ws, join(&key().make_open(false, 0))).await), temp::INVALID, "of a time when they did");
 }
 
 #[tokio::test]
@@ -190,35 +191,34 @@ async fn one_address_holds_so_many_connections() {
     panic!("still no place 5 s after one closed");
 }
 
-/// The lines of `/ws?many=1` count as the connections they stand for.
+/// The lines of `/ws?many=1` have a limit of their own, and take no place of a connection.
 #[tokio::test]
-async fn lines_count_as_connections() {
+async fn one_address_holds_so_many_lines() {
     let url = format!("{}?{}", start(true).await, protocol::many::ASK);
     let mut open = vec![];
     let mut lines = 0;
-    // Each: one for itself and as many lines as it may have, until an address has its share.
     'all: loop {
-        let mut ws = match connect(&url, "198.51.100.1").await {
-            Ok(ws) => ws,
-            Err(_) => break,
-        };
+        let mut ws = connect(&url, "198.51.100.1").await.unwrap();
         for n in 1..=protocol::many::MAX_LINES as u32 {
             ws.send(Message::Text(protocol::many::write(n, &CREATE.to_json()).into())).await.unwrap();
-            loop {
+            let refused = loop {
                 let Some(Ok(m)) = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.expect("no answer in 5 s") else { panic!("closed") };
                 let Message::Text(t) = m else { continue };
                 match protocol::many::read(&t) {
-                    Some((l, Some(_))) if l == n => break,
-                    Some((l, None)) if l == n => break 'all,
+                    Some((l, answer)) if l == n => break answer.is_none(),
                     _ => {}
                 }
+            };
+            if refused {
+                break 'all;
             }
             lines += 1;
         }
         open.push(ws);
     }
-    // (The last connection is `ws` of the loop, gone by now.)
-    assert_eq!(open.len() + 1 + lines, HELD);
+    assert_eq!(lines, HELD_LINES);
+    assert!(open.len() < HELD);
+    connect(&url, "198.51.100.1").await.expect("connections are counted apart");
 }
 
 /// What is put together by hand, sent again or answered on another connection makes no room.

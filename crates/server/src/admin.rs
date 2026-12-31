@@ -343,7 +343,7 @@ impl Server {
             "store_error": why,
             "max_people": self.cfg.max_room_size,
             "grace": self.cfg.resume_grace.as_secs(),
-            "max_connections": crate::MAX_CONNECTIONS,
+            "max_connections": self.cfg.max_connections,
             "smooth_updates": self.admin.get().is_some_and(|a| a.smooth_updates),
             "relay": self.relay.as_ref().map(|r| relay_state(r)),
         })

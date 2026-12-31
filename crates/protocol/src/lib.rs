@@ -413,30 +413,34 @@ pub mod temp {
 
     /// A room anyone may make (STREAMER_OPEN_ROOMS): to the apps a lasting signed code, the server
     /// tells it from its owner's. The 65 bits a lasting code has beside its end are here 1 bit that
-    /// says it has a password, 44 random and 20 of signature. All of them have to be guessed to find
+    /// says it has a password, 44 random, 5 that name the server it was made on (its home, among those
+    /// that share a secret) and 15 of signature. All but the home have to be guessed to find
     /// someone's room, and among 100,000 rooms two get one code with a chance of 1 in 3500.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Open {
         pub locked: bool,
+        pub home: u8,
         pub id: u64,
         pub mac: u32,
     }
 
     pub const OPEN_ID_BITS: u32 = 44;
-    pub const OPEN_MAC_BITS: u32 = 20;
+    const HOME_BITS: u32 = 5;
+    pub const MAX_HOME: u8 = (1 << HOME_BITS) - 1;
+    pub const OPEN_MAC_BITS: u32 = 15;
     /// The part of `Open::id` that is not in `Parts::nonce`.
-    const OPEN_LOW: u32 = MAC_BITS - OPEN_MAC_BITS;
+    const OPEN_LOW: u32 = MAC_BITS - HOME_BITS - OPEN_MAC_BITS;
 
     pub fn encode_open(o: Open) -> String {
         let id = (o.locked as u64) << OPEN_ID_BITS | o.id;
-        encode(Parts { nonce: (id >> OPEN_LOW) as u32, ends: FOREVER, mac: (id & ((1 << OPEN_LOW) - 1)) << OPEN_MAC_BITS | o.mac as u64 })
+        encode(Parts { nonce: (id >> OPEN_LOW) as u32, ends: FOREVER, mac: ((id & ((1 << OPEN_LOW) - 1)) << HOME_BITS | o.home as u64) << OPEN_MAC_BITS | o.mac as u64 })
     }
 
     /// The signature is not checked: an owner's lasting code reads as one of these too.
     pub fn decode_open(room: &str) -> Option<Open> {
         let p = decode(room).filter(|p| is_forever(p.ends))?;
-        let id = (p.nonce as u64) << OPEN_LOW | p.mac >> OPEN_MAC_BITS;
-        Some(Open { locked: id >> OPEN_ID_BITS == 1, id: id & ((1 << OPEN_ID_BITS) - 1), mac: (p.mac & ((1 << OPEN_MAC_BITS) - 1)) as u32 })
+        let id = (p.nonce as u64) << OPEN_LOW | p.mac >> (HOME_BITS + OPEN_MAC_BITS);
+        Some(Open { locked: id >> OPEN_ID_BITS == 1, home: (p.mac >> OPEN_MAC_BITS) as u8 & MAX_HOME, id: id & ((1 << OPEN_ID_BITS) - 1), mac: (p.mac & ((1 << OPEN_MAC_BITS) - 1)) as u32 })
     }
 
     /// Shaped like a temporary room's code (the signature is not checked).

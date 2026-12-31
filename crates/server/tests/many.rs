@@ -10,9 +10,13 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 async fn start() -> String {
+    start_with(server::Config::default()).await
+}
+
+async fn start_with(cfg: server::Config) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let cfg = server::Config { resume_grace: Duration::from_millis(300), idle_timeout: Duration::from_secs(1), ping_interval: Duration::from_millis(300), ..server::Config::default() };
+    let cfg = server::Config { resume_grace: Duration::from_millis(300), idle_timeout: Duration::from_secs(1), ping_interval: Duration::from_millis(300), ..cfg };
     tokio::spawn(server::serve(listener, server::Server::new(cfg)));
     format!("ws://{addr}/ws")
 }
@@ -188,6 +192,33 @@ async fn no_more_lines_than_allowed() {
     assert_eq!(a.next().await, (7, None));
     a.send(n + 1, &join("R", "a")).await;
     assert_eq!(a.welcome().await.0, n + 1);
+}
+
+/// Lines have a limit of their own, all connections together: one more is closed alone, its
+/// connection goes on, and a line that ends makes room. They take no place of a connection.
+#[tokio::test]
+async fn lines_are_counted_apart_from_connections() {
+    let url = start_with(server::Config { max_connections: 2, max_lines: 5, ..server::Config::default() }).await;
+    let (mut a, mut b) = (Client::open(&url).await, Client::open(&url).await);
+    for line in 0..4 {
+        a.send(line, &join(&format!("room {line}"), "Ann")).await;
+        assert_eq!(a.welcome().await.0, line);
+    }
+    b.send(0, &join("room 0", "Bob")).await;
+    b.welcome().await;
+    assert!(matches!(a.next().await, (0, Some(ServerMsg::PeerJoined { .. }))));
+    b.send(1, &join("room 1", "Bob")).await;
+    assert_eq!(b.next().await, (1, None), "one line too many");
+    b.send(0, &ClientMsg::SetStreaming { streaming: true }).await;
+    assert!(matches!(a.next().await, (0, Some(ServerMsg::PeerUpdated { .. }))), "the rest of the connection goes on");
+    a.send(3, &ClientMsg::Leave).await;
+    assert_eq!(a.next().await, (3, None));
+    b.send(2, &join("room 1", "Bob")).await;
+    assert_eq!(b.welcome().await.0, 2);
+    // Two connections are all there may be, whichever way they come.
+    for ask in ["", "?many=1"] {
+        assert!(tokio_tungstenite::connect_async(format!("{url}{ask}")).await.is_err(), "a third connection");
+    }
 }
 
 /// A flood on one line closes it, one over lines that are closed closes the connection.

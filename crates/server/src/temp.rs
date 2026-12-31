@@ -56,23 +56,24 @@ impl TempKey {
         temp::encode(Parts { nonce, ends, mac: self.mac(nonce, ends) })
     }
 
-    fn open_mac(&self, locked: bool, id: u64) -> u32 {
+    fn open_mac(&self, locked: bool, home: u8, id: u64) -> u32 {
         let mut m = Hmac::<Sha256>::new_from_slice(&self.0).expect("any key length");
         m.update(b"backseat-open-v1:");
-        m.update(&[locked as u8]);
+        m.update(&[locked as u8, home]);
         m.update(&id.to_be_bytes());
         let out = m.finalize().into_bytes();
         u32::from_be_bytes(out[..4].try_into().unwrap()) >> (32 - temp::OPEN_MAC_BITS)
     }
 
     /// A new room's code for whoever asks (`open`). Unlike `make`, it says nothing of other rooms:
-    /// its id is random and long, so that codes neither meet nor can be collected by making rooms. `locked`: it has a password.
-    pub fn make_open(&self, locked: bool) -> String {
+    /// its id is random and long, so that codes neither meet nor can be collected by making rooms.
+    /// `locked`: it has a password; `home`: the number of this server.
+    pub fn make_open(&self, locked: bool, home: u8) -> String {
         loop {
             let mut b = [0u8; 8];
             getrandom::getrandom(&mut b).expect("the system's random");
             let id = u64::from_be_bytes(b) >> (64 - temp::OPEN_ID_BITS);
-            let code = temp::encode_open(Open { locked, id, mac: self.open_mac(locked, id) });
+            let code = temp::encode_open(Open { locked, home, id, mac: self.open_mac(locked, home, id) });
             if self.check(&code).is_none() {
                 return code;
             }
@@ -81,7 +82,7 @@ impl TempKey {
 
     /// Whether `make_open` gave `room`, and not the owner.
     pub fn check_open(&self, room: &str) -> bool {
-        temp::decode_open(room).is_some_and(|o| self.open_mac(o.locked, o.id) ^ o.mac == 0) && self.check(room).is_none()
+        temp::decode_open(room).is_some_and(|o| self.open_mac(o.locked, o.home, o.id) ^ o.mac == 0) && self.check(room).is_none()
     }
 
     fn open_room_mac(&self, what: &[u8], room: &str) -> Hmac<Sha256> {
@@ -138,18 +139,39 @@ mod tests {
     #[test]
     fn a_code_for_anyone_is_not_the_owners() {
         let k = TempKey::new(b"0123456789abcdef-test").unwrap();
-        let codes: std::collections::HashSet<String> = (0..5000).map(|i| k.make_open(i % 2 == 1)).collect();
+        let codes: std::collections::HashSet<String> = (0..5000).map(|i| k.make_open(i % 2 == 1, (i % 32) as u8)).collect();
         assert_eq!(codes.len(), 5000, "with the 20 bits of the owner's codes about 12 would meet");
+        // One in 32,768 changed ones passes by chance: four of these 400 never do.
+        let mut passed = 0;
         for c in codes.iter().take(100) {
             assert!(k.check_open(c) && k.check(c).is_none(), "{c}");
             assert!(temp::looks_temp(c) && temp::ends(c).is_none(), "a lasting room to every app: {c}");
             let o = temp::decode_open(c).unwrap();
             assert_eq!(temp::encode_open(o), *c);
-            assert!(!k.check_open(&temp::encode_open(Open { id: o.id ^ 1, ..o })), "a changed one");
-            assert!(!k.check_open(&temp::encode_open(Open { locked: !o.locked, ..o })), "with the password taken out of the code");
-            assert!(!TempKey::new(b"another-secret-0123").unwrap().check_open(c));
+            passed += k.check_open(&temp::encode_open(Open { id: o.id ^ 1, ..o })) as u32;
+            // With the password taken out of the code, or sent to another server.
+            passed += k.check_open(&temp::encode_open(Open { locked: !o.locked, ..o })) as u32;
+            passed += k.check_open(&temp::encode_open(Open { home: o.home ^ 1, ..o })) as u32;
+            passed += TempKey::new(b"another-secret-0123").unwrap().check_open(c) as u32;
         }
-        assert!((0..100).all(|_| !k.check_open(&k.make(temp::FOREVER)) && !k.check_open(&k.make(2_000_000_000))));
+        assert!(passed < 4, "{passed}");
+        assert_eq!((0..=temp::MAX_HOME).map(|h| temp::decode_open(&k.make_open(true, h)).unwrap().home).collect::<Vec<_>>(), (0..32).collect::<Vec<u8>>());
+    }
+
+    /// The signature of `Open` is short: some of the owner's codes fit it by chance.
+    #[test]
+    fn no_code_of_the_owner_is_taken_for_anyones() {
+        let k = TempKey::new(b"0123456789abcdef-test").unwrap();
+        let mut fit = 0;
+        for nonce in 0..200_000 {
+            let c = temp::encode(Parts { nonce, ends: temp::FOREVER, mac: k.mac(nonce, temp::FOREVER) });
+            let o = temp::decode_open(&c).unwrap();
+            if k.open_mac(o.locked, o.home, o.id) == o.mac {
+                fit += 1;
+                assert!(!k.check_open(&c), "{c}");
+            }
+        }
+        assert!(fit > 0, "nothing was tried");
     }
 
     #[test]

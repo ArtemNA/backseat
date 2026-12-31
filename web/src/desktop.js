@@ -7,6 +7,7 @@ import { byOwner, persons } from './backseat.js';
 import { face as drawFace, h, icon, iconButton, initials, linked, nameColour, offMarks, part } from './dom.js';
 import { readInvite } from './invite.js';
 import * as kept from './kept.js';
+import { outside } from './strings.js';
 
 /** One author's messages within this long are under one name (as in the program). */
 export const GROUP_MS = 5 * 60_000;
@@ -182,7 +183,7 @@ export function desktop(root, app, ui) {
   ]);
 
   const notes = here => part('div', { class: 'notes' }, () => ({ state: here.state, why: here.why, bad: ui.warnings(here).map(m => m.id), missed: app.members(here).filter(m => m.missed).map(m => m.name), waits: app.members(here).filter(m => m.waits).map(m => m.name) }), ({ state, why, bad, missed, waits }) => [
-    state !== 'in' && h('p', {}, { joining: text.joining, lost: text.lost, refused: text.refused }[state], state === 'refused' && why ? `: ${why}` : ''),
+    state !== 'in' && h('p', {}, outside(text, { state, why })),
     ...bad.map(id => { const m = app.members(here).find(o => o.id === id); return m && h('button', { type: 'button', onclick: e => personCard(pointer(e), m, here) }, h('strong', {}, `${m.name}: `), m.trusted === false ? ui.whyNot(m) : m.between ? text.between : text.tooOld); }),
     missed.length > 0 && h('p', {}, h('strong', {}, text.noWay(missed.join(', '))), ` ${text.noWayHint}`),
     waits.length > 0 && h('p', {}, text.hidden.waits(waits.join(', '))),
