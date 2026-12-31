@@ -1,7 +1,7 @@
 //! Many rooms over one connection (`protocol::many`): each line is a `session` of its own, as if it
 //! had come over its own connection.
 
-use crate::{session, Open, Server, JOIN_WITHIN, MAX_CONNECTIONS, MAX_MSGS_PER_SEC};
+use crate::{session, Open, Server, JOIN_WITHIN, MAX_MSGS_PER_SEC};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{sink, stream, SinkExt, StreamExt};
 use protocol::many::{read, write, HELLO, MAX_LINES};
@@ -21,7 +21,7 @@ const WAITING: usize = 64;
 type Lines = Arc<Mutex<HashMap<u32, mpsc::Sender<Message>>>>;
 
 pub(crate) async fn many(server: Arc<Server>, socket: WebSocket) {
-    let _open = Open::new(&server);
+    let _open = Open::new(&server, |s| &s.connections);
     let cfg = server.cfg;
     let (mut sink, mut stream) = socket.split();
     // One at a time: what a slow client has not taken stays queued, and counted, in its line.
@@ -86,7 +86,7 @@ pub(crate) async fn many(server: Arc<Server>, socket: WebSocket) {
         };
         if n >= next {
             next = n.saturating_add(1);
-            if lines.lock().unwrap().len() >= MAX_LINES || server.connections.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+            if lines.lock().unwrap().len() >= MAX_LINES || server.lines.load(Ordering::SeqCst) >= cfg.max_lines {
                 // Not waited for here: the writer may be held up by the client.
                 let out = out.clone();
                 tokio::spawn(async move { out.send(Message::Text(n.to_string().into())).await });
@@ -132,5 +132,9 @@ fn open(server: &Arc<Server>, lines: &Lines, n: u32, out: mpsc::Sender<Message>)
             Ok::<_, ()>(out)
         }
     });
-    tokio::spawn(session(server.clone(), Box::pin(to), Box::pin(from)));
+    let (server, counted) = (server.clone(), Open::new(server, |s| &s.lines));
+    tokio::spawn(async move {
+        session(server, Box::pin(to), Box::pin(from)).await;
+        drop(counted);
+    });
 }
