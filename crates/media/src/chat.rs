@@ -274,6 +274,9 @@ type OnClock = Arc<dyn Fn(PeerId, &str) -> Option<String> + Send + Sync>;
 /// no chat frame: earlier versions' chat drops what it cannot parse.
 pub const CLOCK_PING: &str = "clk? ";
 pub const CLOCK_PONG: &str = "clk! ";
+/// Our part of the voice's delay ("clk! lat 23", ms), every 2 s to everyone in voice: too much for the
+/// signaling server. It passes for a pong that says nothing, which every version drops in silence.
+pub const VOICE_DELAY: &str = "clk! lat ";
 
 /// A data channel message's most bytes (128 KB and more are dropped without a word: zond
 /// 2026-11-28).
