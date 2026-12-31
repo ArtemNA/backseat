@@ -126,7 +126,7 @@ impl Server {
                 rooms.tell_of(&p.room, &p.info, &protocol::ServerMsg::PeerJoined { peer: p.info.clone() });
                 rooms.peers.insert(
                     id,
-                    Peer { info: p.info, room: p.room, tx: Outbox::nowhere(), watching: p.watching, token: p.token, conn, away: true, relay: None, lent: p.lent, relay_told: p.relay_told, relay_asked: false },
+                    Peer { info: p.info, room: p.room, tx: Outbox::nowhere(), watching: p.watching, token: p.token, conn, away: true, relay: None, lent: p.lent, relay_told: p.relay_told, relay_asked: false, anew: None },
                 );
                 taken.push((id, conn));
             }

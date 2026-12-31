@@ -483,7 +483,9 @@ impl Shell {
             // An error or "reconnecting" is said over the videos too (the line for it floats
             // over the middle and the video windows lie above it): before the frame rate.
             // STREAMER_DEBUG_LINE_IN_FLOW: only in the line, as before (the spoiled variant).
-            let line = self.error.clone().or_else(|| self.snap.reconnecting.then(|| t("notice.reconnecting").to_string()));
+            // A picture that goes on without the server is left alone.
+            let dark = self.snap.reconnecting && self.snap.watches.iter().all(|w| w.received_fps < 1.0);
+            let line = self.error.clone().or_else(|| dark.then(|| t("notice.reconnecting").to_string()));
             let notices = match line.filter(|_| std::env::var_os("STREAMER_DEBUG_LINE_IN_FLOW").is_none()) {
                 Some(l) => self.snap.watches.iter().map(|w| (w.streamer, l.clone())).collect(),
                 None => notices,

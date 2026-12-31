@@ -28,11 +28,9 @@ export class Voice extends EventTarget {
     room.addEventListener('peer', e => { if (this.on && !this.#told.has(e.detail.id)) this.#hi(e.detail.id); });
     // Back after a break: whoever joined or left voice meanwhile says so, and so do we, as what we
     // said in the break was lost.
-    room.addEventListener('welcome', () => {
-      for (const peer of room.peers.keys()) {
-        if (this.on) this.#hi(peer); else if (this.#left) this.#say(peer, 'bye');
-      }
-    });
+    const back = peer => { if (this.on) this.#hi(peer); else if (this.#left) this.#say(peer, 'bye'); };
+    room.addEventListener('welcome', () => { for (const peer of room.peers.keys()) back(peer); });
+    room.addEventListener('back', e => back(e.detail));
     links.addEventListener('open', e => this.#via(e.detail.peer));
   }
 

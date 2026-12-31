@@ -531,7 +531,7 @@ mod tests {
     use crate::server_client::ServerClient;
     use protocol::{ClientMsg, PeerId, ServerMsg};
     use std::io::{Read, Write};
-    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::net::{Shutdown, SocketAddr as TcpAddr, TcpListener, TcpStream};
     use std::sync::{mpsc, Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -693,6 +693,199 @@ mod tests {
             ServerMsg::PeerLeft { .. } | ServerMsg::PeerJoined { .. } => panic!("Bob was told of the break"),
             _ => None,
         });
+    }
+
+    /// A server at an address of its own; it dies when dropped.
+    struct Mortal(TcpAddr, Option<tokio::runtime::Runtime>);
+
+    const SECRET: &[u8] = b"test-secret-only-for-these-tests";
+
+    impl Mortal {
+        fn at(addr: &str) -> Self {
+            Self::of(addr, server::Server::with_temp(server::Config::default(), server::TempKey::new(SECRET)))
+        }
+
+        fn of(addr: &str, server: Arc<server::Server>) -> Self {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let end = Instant::now() + Duration::from_secs(10);
+            // The port of one that just died may not be free at once.
+            let l = loop {
+                match rt.block_on(tokio::net::TcpListener::bind(addr)) {
+                    Ok(l) => break l,
+                    Err(e) => assert!(Instant::now() < end, "{e}"),
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            let at = l.local_addr().unwrap();
+            rt.spawn(server::serve(l, server));
+            Self(at, Some(rt))
+        }
+    }
+
+    impl Drop for Mortal {
+        fn drop(&mut self) {
+            self.1.take().unwrap().shutdown_background();
+        }
+    }
+
+    /// Down for longer than the 15 s after which every room was given up before.
+    #[test]
+    fn a_server_that_died_is_waited_for() {
+        let first = Mortal::at("127.0.0.1:0");
+        let at = first.0.to_string();
+        let url = format!("ws://{at}/ws");
+        let [ann, bob, eve] = ["Ann", "Bob", "Eve"].map(|n| Member::of(ServerClient::join(&url, "room", n).unwrap()));
+        ann.client.send(ClientMsg::SetStreaming { streaming: true });
+        bob.until("stream", |m| matches!(m, ServerMsg::PeerUpdated { peer } if peer.streaming).then_some(()));
+        bob.client.send(ClientMsg::Subscribe { streamer: ann.client.id, quality: None });
+        ann.until("viewer", |m| matches!(m, ServerMsg::SubscribeRequest { .. }).then_some(()));
+        drop(first);
+        std::thread::sleep(Duration::from_secs(1));
+        ann.say(bob.client.id, "old news");
+        std::thread::sleep(Duration::from_secs(22));
+        // Left long after the break: nobody is told, and it does not come back for that.
+        eve.client.leave_and_wait(Duration::from_secs(2));
+        let end = Instant::now() + Duration::from_secs(20);
+        while eve.rx.recv_timeout(Duration::from_millis(50)) != Err(mpsc::RecvTimeoutError::Disconnected) {
+            assert!(Instant::now() < end, "it goes on trying");
+        }
+        for m in [&ann, &bob] {
+            assert!(m.client.reconnecting.load(std::sync::atomic::Ordering::SeqCst));
+        }
+        ann.client.send(ClientMsg::SetStreaming { streaming: false });
+        let _second = Mortal::at(&at);
+        let back = |m: &Member| {
+            m.until("same place", |s| match s {
+                ServerMsg::Welcome { id, restored, peers, .. } => {
+                    assert_eq!((id, restored), (m.client.id, true));
+                    Some(peers)
+                }
+                _ => None,
+            })
+        };
+        back(&ann);
+        // What was asked for while it was away is done now, and an old word is not said.
+        let end = Instant::now() + Duration::from_secs(8);
+        let mut stopped = back(&bob).iter().any(|p| p.id == ann.client.id && !p.streaming);
+        if stopped {
+            ann.say(bob.client.id, "last");
+        }
+        while let Ok(m) = bob.rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            match m {
+                ServerMsg::PeerJoined { peer } | ServerMsg::PeerUpdated { peer } => stopped = !peer.streaming,
+                ServerMsg::Signal { payload, .. } if payload == "last" => break,
+                ServerMsg::Signal { payload, .. } => panic!("told {payload}"),
+                _ => {}
+            }
+            if stopped {
+                ann.say(bob.client.id, "last");
+            }
+        }
+        assert!(stopped, "her stream still shows");
+    }
+
+    /// A server that is there and takes nobody, for longer than 15 s: who talks with someone goes on.
+    #[test]
+    fn a_refusal_ends_no_talk() {
+        let first = Mortal::at("127.0.0.1:0");
+        let at = first.0.to_string();
+        let [ann, bob] = ["Ann", "Bob"].map(|n| Member::of(ServerClient::join(&format!("ws://{at}/ws"), "room", n).unwrap()));
+        ann.client.go_on_while(|| true);
+        drop(first);
+        let full = server::Config { max_room_size: 0, ..server::Config::default() };
+        let second = Mortal::of(&at, server::Server::with_temp(full, server::TempKey::new(SECRET)));
+        let end = Instant::now() + Duration::from_secs(25);
+        while bob.rx.recv_timeout(Duration::from_millis(50)) != Err(mpsc::RecvTimeoutError::Disconnected) {
+            assert!(Instant::now() < end, "with nobody to talk to, it goes on trying");
+        }
+        drop(second);
+        let _third = Mortal::at(&at);
+        ann.until("same place", |m| matches!(m, ServerMsg::Welcome { id, .. } if id == ann.client.id).then_some(()));
+    }
+
+    /// Two who watch and talk, with no server for longer than 15 s: the link between them is the
+    /// same one all the while, and the server that comes back is told who watches.
+    #[test]
+    fn a_pair_goes_on_with_no_server() {
+        use crate::{chat::LinkState, config, session::Session};
+        gst::init().unwrap();
+        let first = Mortal::at("127.0.0.1:0");
+        let at = first.0.to_string();
+        // Ann's: every request for her stream is seen on its way.
+        let (asked, seen) = mpsc::channel();
+        let [ann, bob] = ["Ann", "Bob"].map(|name| {
+            let (client, from) = ServerClient::join(&format!("ws://{at}/ws"), "room", name).unwrap();
+            let ((to, rx), asked) = (mpsc::channel(), asked.clone());
+            std::thread::spawn(move || {
+                for m in from {
+                    match &m {
+                        ServerMsg::SubscribeRequest { quality, .. } => drop(asked.send(quality.clone())),
+                        ServerMsg::Signal { kind, payload, .. } if kind == "v/quality" => drop(asked.send(Some(format!("now {payload}")))),
+                        _ => {}
+                    }
+                    let _ = to.send(m);
+                }
+            });
+            let s = Session::run(client, rx, "room", name, false).unwrap().0;
+            s.start_chat(config::IceConfig { stun: None, ..Default::default() }).unwrap();
+            s
+        });
+        let up = || [(&ann, bob.id), (&bob, ann.id)].iter().all(|(s, other)| s.chat().unwrap().states().contains(&(*other, LinkState::Open)));
+        let until = |what: &str, f: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(30);
+            while !f() {
+                assert!(Instant::now() < end, "{what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        until("no link", &up);
+        ann.client.send(ClientMsg::SetStreaming { streaming: true });
+        until("no stream", &|| bob.peers().iter().any(|p| p.id == ann.id && p.streaming));
+        let cfg = config::ViewerConfig { headless: true, audio: false, ..Default::default() };
+        bob.watch(ann.id, cfg, Some("720p30 2000".into())).unwrap();
+        assert_eq!(seen.recv_timeout(Duration::from_secs(5)).unwrap().as_deref(), Some("720p30 2000"));
+        let link = || Arc::as_ptr(&bob.chat().unwrap().peer(ann.id).unwrap()) as usize;
+        let before = link();
+        drop(first);
+        let end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < end {
+            assert!(up(), "the link went with the server");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(ann.reconnecting() && bob.reconnecting());
+        bob.set_watch_quality(ann.id, "720p30 4000");
+        // That word gets old and is dropped.
+        std::thread::sleep(Duration::from_secs(22));
+        let _second = Mortal::at(&at);
+        for said in ["720p30 4000", "now 720p30 4000"] {
+            assert_eq!(seen.recv_timeout(Duration::from_secs(20)).unwrap().as_deref(), Some(said));
+        }
+        until("not back", &|| !ann.reconnecting() && !bob.reconnecting());
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(up() && link() == before, "the link was made anew");
+        assert!(bob.watching().iter().any(|w| w.streamer == ann.id), "the watch ended");
+        ann.leave();
+        bob.leave();
+    }
+
+    /// It ran on, and let us go: no waiting then, and nobody sees someone new come and go.
+    #[test]
+    fn a_place_let_go_ends_it_at_once() {
+        let first = Mortal::at("127.0.0.1:0");
+        let at = first.0.to_string();
+        let ann = Member::of(ServerClient::join(&format!("ws://{at}/ws"), "room", "Ann").unwrap());
+        drop(first);
+        // Bob is there by another address before Ann can come.
+        let long_ago = server::Config { restore_for: Duration::ZERO, ..server::Config::default() };
+        let again = server::Server::with_temp(long_ago, server::TempKey::new(SECRET));
+        let theirs = Mortal::of("127.0.0.1:0", again.clone());
+        let bob = Member::of(ServerClient::join(&format!("ws://{}/ws", theirs.0), "room", "Bob").unwrap());
+        let _ours = Mortal::of(&at, again);
+        let end = Instant::now() + Duration::from_secs(10);
+        while ann.rx.recv_timeout(Duration::from_millis(50)) != Err(mpsc::RecvTimeoutError::Disconnected) {
+            assert!(Instant::now() < end, "it goes on trying");
+        }
+        assert_eq!(bob.rx.recv_timeout(Duration::from_millis(300)), Err(mpsc::RecvTimeoutError::Timeout));
     }
 
     #[test]
