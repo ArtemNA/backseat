@@ -181,6 +181,11 @@ enum Change {
     Rename { room: String, name: String },
     Delete { room: String },
     Restore { room: String },
+    /// Rooms anyone made, known here by `TempKey::alias`, for the page does not get their codes.
+    /// `Unlock` takes the password off.
+    Unlock { alias: String },
+    Close { alias: String },
+    Reopen { alias: String },
 }
 
 async fn room(State(server): State<Arc<Server>>, headers: HeaderMap, body: String) -> Response {
@@ -226,6 +231,19 @@ impl Server {
             return Err("any room opens here");
         }
         let (room, done) = match change {
+            Change::Unlock { alias } => {
+                let room = self.by_alias(&alias).ok_or("no such room")?;
+                let done = self.locks.of(&room, false) != crate::locks::Has::Nothing && self.locks.set(&room, None);
+                (room, done)
+            }
+            Change::Close { alias } => {
+                let room = self.by_alias(&alias).ok_or("no such room")?;
+                (room.clone(), self.list.change(&room, |r| r.closed = true))
+            }
+            Change::Reopen { alias } => {
+                let room = self.by_alias(&alias).ok_or("no such room")?;
+                (room.clone(), self.list.change(&room, |r| r.closed = false))
+            }
             Change::Create { name, hours } => {
                 let key = self.temp.as_ref().ok_or("no secret")?;
                 let ends = match hours {
@@ -250,6 +268,25 @@ impl Server {
         if done { Ok(None) } else { Err("too many rooms") }
     }
 
+    /// Rooms anyone made that there is something to say of: with people in them, a password, or
+    /// closed. The rest the server does not know.
+    fn rooms_of_all(&self) -> std::collections::BTreeSet<String> {
+        let mut all: std::collections::BTreeSet<String> = self.rooms.lock().unwrap().peers.values().filter(|p| !p.info.hidden).map(|p| p.room.clone()).collect();
+        all.extend(self.locks.locked());
+        all.extend(self.list.all().0.into_iter().filter(|(_, r)| r.closed).map(|(room, _)| room));
+        all.retain(|r| self.made_by_anyone(r));
+        all
+    }
+
+    /// (Or by its code, from an invite the owner was sent.)
+    fn by_alias(&self, alias: &str) -> Option<String> {
+        if self.made_by_anyone(alias) {
+            return Some(alias.into());
+        }
+        let key = self.temp.as_ref()?;
+        self.rooms_of_all().into_iter().find(|r| key.alias(r) == alias)
+    }
+
     /// What the page shows.
     fn admin_state(&self) -> Value {
         // Who is hidden is not told of here either.
@@ -264,7 +301,7 @@ impl Server {
         let mut rooms = vec![];
         if let Some(listed) = &self.owner_only {
             let (records, seen) = self.list.all();
-            let codes: std::collections::BTreeSet<&String> = listed.iter().chain(records.keys()).chain(&seen).filter(|r| self.ours(r)).collect();
+            let codes: std::collections::BTreeSet<&String> = listed.iter().chain(records.keys()).chain(&seen).filter(|r| self.ours(r) && !self.made_by_anyone(r)).collect();
             for code in codes {
                 let r = records.get(code);
                 let from = if listed.contains(code) { "settings" } else if r.is_some_and(|r| r.made) { "here" } else { "seen" };
@@ -273,6 +310,19 @@ impl Server {
                     "room": code, "name": name, "from": from, "ends": protocol::temp::ends(code), "people": people.get(code).unwrap_or(&0),
                     "deleted": r.is_some_and(|r| r.closed), "at": r.map_or(0, |r| r.at),
                 }));
+            }
+        }
+        // Empty ones with a password are only counted: there may be thousands.
+        let (mut open, mut empty) = (vec![], 0);
+        if let (Some(_), Some(key)) = (self.open.get(), &self.temp) {
+            for code in self.rooms_of_all() {
+                let (n, closed) = (people.get(&code).copied().unwrap_or(0), self.list.closed(&code));
+                if n == 0 && !closed {
+                    empty += 1;
+                    continue;
+                }
+                let locked = matches!(self.locks.of(&code, false), crate::locks::Has::Password(_));
+                open.push(json!({ "alias": key.alias(&code), "begins": code[..4], "people": n, "locked": locked, "closed": closed }));
             }
         }
         let (store, why) = match self.list.state() {
@@ -288,6 +338,7 @@ impl Server {
             "listed": self.owner_only.as_ref().map(|l| l.len()),
             "people": people.values().sum::<usize>(),
             "rooms": rooms,
+            "open": self.open.get().map(|_| json!({ "rooms": open, "empty_locked": empty })),
             "store": store,
             "store_error": why,
             "max_people": self.cfg.max_room_size,

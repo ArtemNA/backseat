@@ -52,6 +52,7 @@ struct Welcomed {
     token: Option<String>,
     relay: Option<protocol::relay::Rules>,
     can_hide: bool,
+    can_create: Option<bool>,
 }
 
 /// Connects and sends `join`; returns the socket and the server's Welcome.
@@ -97,7 +98,7 @@ fn connect(url: &str, join: &ClientMsg) -> Result<(Ws, Welcomed), String> {
         }
         match ws.read().map_err(|e| e.to_string())? {
             Message::Text(t) => match protocol::parse_server(&t)? {
-                ServerMsg::Welcome { id, peers, title, token, relay, can_hide, .. } => break Welcomed { id, peers, title, token, relay, can_hide },
+                ServerMsg::Welcome { id, peers, title, token, relay, can_hide, can_create, .. } => break Welcomed { id, peers, title, token, relay, can_hide, can_create },
                 ServerMsg::Error { message } => return Err(format!("server refused join: {message}")),
                 _ => continue,
             },
@@ -321,12 +322,12 @@ impl ServerClient {
     /// The server gives a new place when that one is gone.
     /// `hidden`: we come in hidden (`protocol::PeerInfo::hidden`), where the server can do that.
     pub fn join_resuming(url: &str, room: &str, name: &str, title: Option<&str>, resume: Option<Resume>, hidden: bool) -> Result<(Arc<Self>, mpsc::Receiver<ServerMsg>), String> {
-        Self::join_as(url, ClientMsg::Join { room: room.into(), name: name.into(), title: title.map(String::from), resume, pass: vec![], hidden: Some(hidden) })
+        Self::join_as(url, ClientMsg::Join { room: room.into(), name: name.into(), title: title.map(String::from), resume, pass: vec![], hidden: Some(hidden), lock: None })
     }
 
     /// Joins a room of `protocol::service`; `pass`: the codes of our rooms on this server.
     pub fn join_service(url: &str, room: &str, name: &str, pass: Vec<String>) -> Result<(Arc<Self>, mpsc::Receiver<ServerMsg>), String> {
-        Self::join_as(url, ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume: None, pass, hidden: None })
+        Self::join_as(url, ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume: None, pass, hidden: None, lock: None })
     }
 
     /// `join`: a `ClientMsg::Join`.
@@ -375,8 +376,8 @@ impl ServerClient {
                 }
                 // A server older than 0.1.6 gives no token: nothing to resume.
                 let Some(token) = token.clone() else { return };
-                let ClientMsg::Join { room, name, title, pass, hidden: knows, .. } = join.clone() else { return };
-                let mut again = ClientMsg::Join { room, name, title, resume: Some(Resume { id, token }), pass, hidden: knows };
+                let ClientMsg::Join { room, name, title, pass, hidden: knows, lock, .. } = join.clone() else { return };
+                let mut again = ClientMsg::Join { room, name, title, resume: Some(Resume { id, token }), pass, hidden: knows, lock };
                 let until = Instant::now() + RESUME_FOR;
                 again_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 let resumed = loop {
@@ -405,7 +406,7 @@ impl ServerClient {
                 eprintln!("signaling: reconnected, still peer {id}");
                 ws = s;
                 can.store(w.can_hide, std::sync::atomic::Ordering::SeqCst);
-                let welcome = ServerMsg::Welcome { id, room: String::new(), peers: w.peers, title: w.title, token: w.token, relay: w.relay, can_hide: w.can_hide };
+                let welcome = ServerMsg::Welcome { id, room: String::new(), peers: w.peers, title: w.title, token: w.token, relay: w.relay, can_hide: w.can_hide, can_create: w.can_create };
                 if in_tx.send(welcome).is_err() {
                     return;
                 }
@@ -490,7 +491,7 @@ mod tests {
         });
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let join = protocol::ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None, pass: vec![], hidden: None };
+            let join = protocol::ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None, pass: vec![], hidden: None, lock: None };
             let _ = tx.send(super::connect(&format!("ws://{addr}/ws"), &join).map(|_| ()));
         });
         let r = rx.recv_timeout(std::time::Duration::from_secs(15)).expect("the join still hangs after 15 s");
@@ -508,7 +509,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let mut ws = tungstenite::accept(l.accept().unwrap().0).unwrap();
             ws.read().unwrap();
-            let welcome = ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: None, token: None, relay: None, can_hide: false };
+            let welcome = ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: None, token: None, relay: None, can_hide: false, can_create: None };
             for _ in 0..100 {
                 let _ = ws.send(Message::Text(welcome.to_json().into()));
             }

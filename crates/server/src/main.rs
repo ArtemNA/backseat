@@ -81,7 +81,11 @@ async fn main() {
             return None;
         }
         let header = std::env::var("STREAMER_ADDRESS_HEADER").ok().map(|h| h.trim().to_string()).filter(|h| !h.is_empty());
-        let open = server::open::Open::new(header.as_deref());
+        let sites = std::env::var("STREAMER_SITES").ok().filter(|s| !s.trim().is_empty());
+        let open = server::open::Open::new(header.as_deref()).map(|o| match &sites {
+            Some(s) => o.with_sites(s),
+            None => o,
+        });
         match &open {
             None => eprintln!("server: STREAMER_ADDRESS_HEADER is not a header's name; making rooms is off"),
             Some(_) => println!("server: anyone may make rooms; who asks is known by {}", header.as_deref().unwrap_or("their address (behind a proxy set STREAMER_ADDRESS_HEADER, or nobody is limited)")),
@@ -160,8 +164,12 @@ async fn main() {
         _ = asked_to_stop() => {
             println!("server: asked to stop, {} peers", server.peer_count());
             if let Some(url) = handoff_url() {
-                server.hand_over(&url, HAND_OVER_WITHIN).await;
+                // The new server has them all now, and perhaps newer ones.
+                if server.hand_over(&url, HAND_OVER_WITHIN).await {
+                    std::process::exit(0);
+                }
             }
+            server.save_locks().await;
         }
     }
     // Not a return: that would wait for requests still running.

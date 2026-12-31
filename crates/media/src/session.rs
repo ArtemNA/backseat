@@ -257,7 +257,9 @@ fn msg_kind(m: &ServerMsg) -> String {
         ServerMsg::UnsubscribeRequest { .. } => "unsubscribe".into(),
         ServerMsg::Welcome { .. } => "welcome".into(),
         ServerMsg::Relay { .. } => "relay".into(),
+        ServerMsg::Task { .. } => "task".into(),
         ServerMsg::Created { .. } => "created".into(),
+        ServerMsg::Locked { .. } => "locked".into(),
         ServerMsg::Error { .. } => "error".into(),
     }
 }
@@ -1578,7 +1580,7 @@ impl Session {
                 }
             }
             // Taken before the queue (`run`).
-            ServerMsg::Relay { .. } | ServerMsg::Created { .. } => {}
+            ServerMsg::Relay { .. } | ServerMsg::Task { .. } | ServerMsg::Created { .. } | ServerMsg::Locked { .. } => {}
             ServerMsg::Error { message } => match protocol::is_no_peer(&message) {
                 // Something of ours was still on its way to someone who just left (a link being
                 // made anew to a phone whose app was closed, mostly): no news for the person. A

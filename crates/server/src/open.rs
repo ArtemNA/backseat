@@ -12,9 +12,17 @@ use std::time::{Duration, Instant};
 
 /// Rooms one address may make in an hour.
 pub const MADE_PER_HOUR: u32 = 20;
+/// The task before a room is made (`protocol::make`): so many zero bits, about 130,000 tries.
+pub const TASK_BITS: u32 = 17;
+/// One bit more, twice the work, after each so many rooms the address made in the hour.
+const HARDER_EVERY: u32 = 5;
+/// The pages rooms are made from, unless the settings name others.
+pub const SITES: &str = "https://artemna.github.io";
 /// Codes that open nothing, from one address in a minute; then none of its codes is looked at until
 /// the minute is over.
 pub const WRONG_PER_MINUTE: u32 = 60;
+/// A wrong password counts as so many wrong codes: ten of them in a minute.
+pub(crate) const WRONG_PASSWORD: u32 = 6;
 /// Connections one address may hold, each line of `many` too: a tenth of all.
 pub const HELD: usize = crate::MAX_CONNECTIONS / 10;
 /// Addresses kept count of; those with nothing left to count go first.
@@ -47,6 +55,8 @@ struct Seen {
 pub struct Open {
     /// The header in which the proxy in front of us names who asks.
     header: Option<HeaderName>,
+    /// Origins of the pages rooms are made from.
+    sites: Vec<String>,
     seen: Mutex<HashMap<IpAddr, Seen>>,
 }
 
@@ -58,7 +68,22 @@ impl Open {
             Some(h) => Some(h.parse().ok()?),
             None => None,
         };
-        Some(Self { header, seen: Mutex::default() })
+        Some(Self { header, sites: Self::read_sites(SITES), seen: Mutex::default() })
+    }
+
+    fn read_sites(sites: &str) -> Vec<String> {
+        sites.split(',').map(|s| s.trim().trim_end_matches('/').to_ascii_lowercase()).filter(|s| !s.is_empty()).collect()
+    }
+
+    /// `sites`: origins (`https://host`), comma-separated.
+    pub fn with_sites(self, sites: &str) -> Self {
+        Self { sites: Self::read_sites(sites), ..self }
+    }
+
+    /// Whether who asks is no browser, or one on a page of ours: a browser always names the page.
+    /// Another program can name what it likes; this only keeps other sites' visitors from it.
+    pub(crate) fn from_ours(&self, headers: &HeaderMap) -> bool {
+        headers.get(axum::http::header::ORIGIN).is_none_or(|o| o.to_str().is_ok_and(|o| self.sites.iter().any(|s| s.eq_ignore_ascii_case(o))))
     }
 
     /// Who asks. None: not known, so not limited; a private address is a proxy's, and all who come
@@ -91,6 +116,12 @@ impl Open {
         Some(f(seen.entry(who).or_insert(Seen { made: none, wrong: none, held: 0 })))
     }
 
+    /// The task for `who`'s next room, in bits; None: no more rooms for now.
+    pub(crate) fn task(&self, who: Option<IpAddr>, now: Instant) -> Option<u32> {
+        let made = who.map_or(Some(0), |who| self.with(who, now, |s| *s.made.now(now, HOUR)))?;
+        (made < MADE_PER_HOUR).then_some(TASK_BITS + made / HARDER_EVERY)
+    }
+
     /// Whether `who` may make one more room; counts it.
     pub(crate) fn make(&self, who: Option<IpAddr>, now: Instant) -> bool {
         let Some(who) = who else { return true };
@@ -106,9 +137,10 @@ impl Open {
         who.is_none_or(|who| self.with(who, now, |s| *s.wrong.now(now, MINUTE) < WRONG_PER_MINUTE).unwrap_or(true))
     }
 
-    pub(crate) fn wrong(&self, who: Option<IpAddr>, now: Instant) {
+    /// `by`: how many wrong codes it counts for.
+    pub(crate) fn wrong(&self, who: Option<IpAddr>, now: Instant, by: u32) {
         if let Some(who) = who {
-            self.with(who, now, |s| *s.wrong.now(now, MINUTE) += 1);
+            self.with(who, now, |s| *s.wrong.now(now, MINUTE) += by);
         }
     }
 
@@ -179,9 +211,12 @@ mod tests {
         let (a, b) = (ip("198.51.100.1"), ip("198.51.100.2"));
         assert!((0..MADE_PER_HOUR).all(|_| o.make(a, t)));
         assert!(!o.make(a, t) && o.make(b, t));
+        assert_eq!((o.task(a, t), o.task(b, t), o.task(None, t)), (None, Some(TASK_BITS), Some(TASK_BITS)));
+        (1..HARDER_EVERY).for_each(|_| assert!(o.make(b, t)));
+        assert_eq!(o.task(b, t), Some(TASK_BITS + 1));
         assert!(!o.make(a, t + MINUTE) && o.make(a, t + HOUR));
 
-        (0..WRONG_PER_MINUTE).for_each(|_| o.wrong(a, t));
+        (0..WRONG_PER_MINUTE).for_each(|_| o.wrong(a, t, 1));
         assert!(!o.may_try(a, t) && o.may_try(b, t) && o.may_try(a, t + MINUTE));
 
         let mut held: Vec<Held> = (0..HELD).map(|_| o.hold(a, t).unwrap()).collect();
@@ -190,6 +225,16 @@ mod tests {
         assert!(o.hold(a, t).is_some());
 
         assert!((0..1000).all(|_| o.make(None, t) && o.hold(None, t).is_some()), "nobody known: no limit");
+    }
+
+    #[test]
+    fn a_browser_makes_rooms_on_our_pages_only() {
+        let o = Open::new(None).unwrap();
+        let from = |o: &Open, origin: &str| o.from_ours(&HeaderMap::from_iter([(axum::http::header::ORIGIN, origin.parse().unwrap())]));
+        assert!(o.from_ours(&HeaderMap::new()), "the app names none");
+        assert!(from(&o, "https://artemna.github.io") && !from(&o, "https://artemna.github.io.example.org") && !from(&o, "null"));
+        let o = o.with_sites("https://a.example/, http://localhost:8000");
+        assert!(from(&o, "https://a.example") && from(&o, "http://localhost:8000") && !from(&o, "https://artemna.github.io"));
     }
 
     #[test]

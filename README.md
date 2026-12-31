@@ -350,7 +350,17 @@ A server that opens only its owner's rooms can also let everyone make their own:
 makes the code of each new room and signs it, so a made-up code opens nothing, and it keeps no list:
 a room nobody is in takes no space. Friends with 0.6 come by such an invite as by any other.
 
-One address may make 20 rooms an hour, try 60 wrong codes a minute and hold 100 connections. Behind a
+Before a room is made the server gives the app a small task, solved unseen in a moment. So a request
+put together by hand or sent again makes no room, and each few rooms the task gets harder. In a browser
+rooms are made only from the pages in `STREAMER_SITES` (origins, comma-separated; without it Backseat's
+own web app). This does not stop someone who writes a program out of Backseat's own code.
+
+A room may have a password, set by who makes it. The server checks it and keeps only a signature of it,
+in the store of the admin page; without a store a restart loses it, and the room stays shut until its
+maker sets one again. Friends need 0.7 for such a room. Your admin page shows neither these rooms' names
+and codes nor passwords, only how many people are in, and lets you take a password off or close a room.
+
+One address may make 20 rooms an hour, try 60 wrong codes or 10 wrong passwords a minute and hold 100 connections. Behind a
 proxy, as on a hosting service, set `STREAMER_ADDRESS_HEADER` to the header in which it names the
 visitor's address (at Cloudflare `cf-connecting-ip`). Take one that the proxy always sets itself: a
 header a visitor can send lets them around the limits, and without any nobody is limited.

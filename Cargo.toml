@@ -18,6 +18,17 @@ media = { path = "crates/media" }
 
 # Line numbers in the PDB (the exe stays the same size): a crash record's "app.exe+0x..."
 # and a minidump then read as file and line, not only a function.
+# Making a room and opening one with a password count thousands of hashes (`protocol::make`): twenty
+# times longer without this.
+[profile.dev.package.protocol]
+opt-level = 2
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.digest]
+opt-level = 3
+
 [profile.release]
 debug = "line-tables-only"
 # No paths of the PC that built it (C:\Users\<name>\.cargo\...) in the exe.

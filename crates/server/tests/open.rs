@@ -2,8 +2,8 @@
 //! one opens nothing, and one address takes only its share.
 
 use futures_util::{SinkExt, StreamExt};
-use protocol::{temp, ClientMsg, ServerMsg};
-use server::open::{Open, HELD, MADE_PER_HOUR, WRONG_PER_MINUTE};
+use protocol::{make, temp, ClientMsg, Resume, ServerMsg};
+use server::open::{Open, HELD, MADE_PER_HOUR, TASK_BITS, WRONG_PER_MINUTE};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,8 +54,33 @@ async fn ask(ws: &mut Ws, message: ClientMsg) -> ServerMsg {
     }
 }
 
+const CREATE: ClientMsg = ClientMsg::Create { answer: None, locked: false };
+
+/// As the app makes one: the room and its maker's key, or why not.
+async fn make(ws: &mut Ws, locked: bool) -> Result<(String, String), String> {
+    let (task, bits) = match ask(ws, ClientMsg::Create { answer: None, locked }).await {
+        ServerMsg::Task { task, bits } => (task, bits),
+        other => return Err(error(other)),
+    };
+    match ask(ws, ClientMsg::Create { answer: make::solve(&task, bits), locked }).await {
+        ServerMsg::Created { room, key } => Ok((room, key.unwrap())),
+        other => Err(error(other)),
+    }
+}
+
 fn join(room: &str) -> ClientMsg {
-    ClientMsg::Join { room: room.into(), name: "Ann".into(), title: None, resume: None, pass: vec![], hidden: None }
+    join_with(room, None, None)
+}
+
+fn join_with(room: &str, lock: Option<String>, resume: Option<Resume>) -> ClientMsg {
+    ClientMsg::Join { room: room.into(), name: "Ann".into(), title: None, resume, pass: vec![], hidden: None, lock }
+}
+
+fn place(m: ServerMsg) -> Resume {
+    match m {
+        ServerMsg::Welcome { id, token, .. } => Resume { id, token: token.unwrap() },
+        other => panic!("not in: {other:?}"),
+    }
 }
 
 fn error(m: ServerMsg) -> String {
@@ -69,7 +94,7 @@ fn error(m: ServerMsg) -> String {
 async fn anyone_makes_a_room_and_friends_come_by_its_code() {
     let url = start(true).await;
     let mut a = connect(&url, "198.51.100.1").await.unwrap();
-    let ServerMsg::Created { room } = ask(&mut a, ClientMsg::Create).await else { panic!("no room") };
+    let (room, _) = make(&mut a, false).await.unwrap();
     // The same connection goes in.
     assert!(matches!(ask(&mut a, join(&room)).await, ServerMsg::Welcome { .. }));
     let mut b = connect(&url, "198.51.100.2").await.unwrap();
@@ -77,7 +102,7 @@ async fn anyone_makes_a_room_and_friends_come_by_its_code() {
         ServerMsg::Welcome { peers, .. } => assert_eq!(peers.len(), 1),
         other => panic!("{other:?}"),
     }
-    assert!(error(ask(&mut b, ClientMsg::Create).await).contains("already joined"));
+    assert!(error(ask(&mut b, CREATE).await).contains("already joined"));
     // The server keeps no list of them: another one with the same secret opens it too.
     let mut c = connect(&start(true).await, "198.51.100.3").await.unwrap();
     assert!(matches!(ask(&mut c, join(&room)).await, ServerMsg::Welcome { .. }));
@@ -87,7 +112,7 @@ async fn anyone_makes_a_room_and_friends_come_by_its_code() {
 async fn a_made_up_code_opens_nothing() {
     let url = start(true).await;
     let mut ws = connect(&url, "198.51.100.1").await.unwrap();
-    let o = temp::decode_open(&key().make_open()).unwrap();
+    let o = temp::decode_open(&key().make_open(false)).unwrap();
     let near = temp::encode_open(temp::Open { id: o.id ^ 1, ..o });
     assert_eq!(error(ask(&mut ws, join(&near)).await), temp::INVALID);
     assert_eq!(error(ask(&mut ws, join("K7Q29XMB4TQ1")).await), temp::OWNER_ONLY, "a code an app made by itself");
@@ -100,15 +125,15 @@ async fn a_made_up_code_opens_nothing() {
 async fn where_only_the_owner_makes_rooms_nobody_else_does() {
     let url = start(false).await;
     let mut ws = connect(&url, "198.51.100.1").await.unwrap();
-    assert_eq!(error(ask(&mut ws, ClientMsg::Create).await), temp::OWNER_ONLY);
-    assert_eq!(error(ask(&mut ws, join(&key().make_open())).await), temp::INVALID, "of a time when they did");
+    assert_eq!(make(&mut ws, false).await.unwrap_err(), temp::OWNER_ONLY);
+    assert_eq!(error(ask(&mut ws, join(&key().make_open(false))).await), temp::INVALID, "of a time when they did");
 }
 
 #[tokio::test]
 async fn a_server_for_any_room_gives_a_code_too() {
     let url = serve(server::Server::new(server::Config::default())).await;
     let mut ws = connect(&url, "198.51.100.1").await.unwrap();
-    let ServerMsg::Created { room } = ask(&mut ws, ClientMsg::Create).await else { panic!("no room") };
+    let ServerMsg::Created { room, .. } = ask(&mut ws, CREATE).await else { panic!("no room") };
     assert!(room.len() == 12 && room.bytes().all(|c| temp::ABC.contains(&c)), "{room}");
     assert!(matches!(ask(&mut ws, join(&room)).await, ServerMsg::Welcome { .. }));
 }
@@ -131,11 +156,15 @@ async fn guessing_is_stopped_for_a_while_and_only_who_guesses() {
 async fn one_address_makes_so_many_rooms() {
     let url = start(true).await;
     let mut ws = connect(&url, "2001:db8:1:2::1").await.unwrap();
-    for _ in 0..MADE_PER_HOUR {
-        assert!(matches!(ask(&mut ws, ClientMsg::Create).await, ServerMsg::Created { .. }));
+    let ServerMsg::Task { bits: first, .. } = ask(&mut ws, CREATE).await else { panic!("no task") };
+    for _ in 0..MADE_PER_HOUR - 1 {
+        make(&mut ws, false).await.unwrap();
     }
+    let ServerMsg::Task { bits: last, .. } = ask(&mut ws, CREATE).await else { panic!("no task") };
+    assert_eq!((first, last), (TASK_BITS, TASK_BITS + 3), "each few rooms are harder");
+    make(&mut ws, false).await.unwrap();
     let mut same_home = connect(&url, "2001:db8:1:2::ffff").await.unwrap();
-    assert_eq!(error(ask(&mut same_home, ClientMsg::Create).await), temp::WAIT);
+    assert_eq!(make(&mut same_home, false).await.unwrap_err(), temp::WAIT);
 }
 
 #[tokio::test]
@@ -174,7 +203,7 @@ async fn lines_count_as_connections() {
             Err(_) => break,
         };
         for n in 1..=protocol::many::MAX_LINES as u32 {
-            ws.send(Message::Text(protocol::many::write(n, &ClientMsg::Create.to_json()).into())).await.unwrap();
+            ws.send(Message::Text(protocol::many::write(n, &CREATE.to_json()).into())).await.unwrap();
             loop {
                 let Some(Ok(m)) = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.expect("no answer in 5 s") else { panic!("closed") };
                 let Message::Text(t) = m else { continue };
@@ -190,4 +219,120 @@ async fn lines_count_as_connections() {
     }
     // (The last connection is `ws` of the loop, gone by now.)
     assert_eq!(open.len() + 1 + lines, HELD);
+}
+
+/// What is put together by hand, sent again or answered on another connection makes no room.
+#[tokio::test]
+async fn a_room_takes_the_answer_to_its_own_task_once() {
+    let url = start(true).await;
+    let mut ws = connect(&url, "198.51.100.1").await.unwrap();
+    let is_task = |m: ServerMsg| match m {
+        ServerMsg::Task { task, bits } => (task, bits),
+        other => panic!("not a task: {other:?}"),
+    };
+    let with = |answer| ClientMsg::Create { answer, locked: false };
+    is_task(ask(&mut ws, with(Some(1))).await);
+    let (task, bits) = is_task(ask(&mut ws, CREATE).await);
+    let right = make::solve(&task, bits).unwrap();
+    let mut other = connect(&url, "198.51.100.2").await.unwrap();
+    is_task(ask(&mut other, CREATE).await);
+    is_task(ask(&mut other, with(Some(right))).await);
+    assert!(matches!(ask(&mut ws, with(Some(right))).await, ServerMsg::Created { .. }));
+    is_task(ask(&mut ws, with(Some(right))).await);
+    // A wrong answer takes the task with it: the right one is late.
+    let (task, bits) = is_task(ask(&mut ws, CREATE).await);
+    let right = make::solve(&task, bits).unwrap();
+    is_task(ask(&mut ws, with(Some(right + 1))).await);
+    is_task(ask(&mut ws, with(Some(right))).await);
+}
+
+#[tokio::test]
+async fn another_sites_page_makes_no_room_and_comes_in_as_before() {
+    let url = start(true).await;
+    let page = |origin: &'static str| {
+        let mut r = url.as_str().into_client_request().unwrap();
+        r.headers_mut().insert("origin", origin.parse().unwrap());
+        async { tokio_tungstenite::connect_async(r).await.unwrap().0 }
+    };
+    let mut theirs = page("https://example.org").await;
+    assert_eq!(make(&mut theirs, false).await.unwrap_err(), temp::NOT_FROM_HERE);
+    let mut ours = page("https://artemna.github.io").await;
+    let (room, _) = make(&mut ours, false).await.unwrap();
+    place(ask(&mut theirs, join(&room)).await);
+}
+
+#[tokio::test]
+async fn a_password_lets_in_who_knows_it() {
+    let url = start(true).await;
+    let mut ann = connect(&url, "198.51.100.1").await.unwrap();
+    let (room, key) = make(&mut ann, true).await.unwrap();
+    // Shut until there is a password, and only the maker sets it.
+    assert_eq!(error(ask(&mut ann, join(&room)).await), temp::NO_PASSWORD);
+    let (one, two) = (make::lock(&room, "first password"), make::lock(&room, "second password"));
+    let set = |key: &str, lock: Option<&String>| ClientMsg::Lock { room: room.clone(), key: key.into(), lock: lock.cloned() };
+    let (_, others) = make(&mut ann, true).await.unwrap();
+    assert_eq!(error(ask(&mut ann, set(&others, Some(&one))).await), temp::NOT_YOURS);
+    assert_eq!(ask(&mut ann, set(&key, Some(&one))).await, ServerMsg::Locked { room: room.clone(), locked: true });
+    let at = place(ask(&mut ann, join_with(&room, Some(one.clone()), None)).await);
+
+    let mut bob = connect(&url, "198.51.100.2").await.unwrap();
+    assert_eq!(error(ask(&mut bob, join(&room)).await), temp::LOCKED);
+    assert_eq!(error(ask(&mut bob, join_with(&room, Some(two.clone()), None)).await), temp::WRONG_PASSWORD);
+    // Who takes a place back that is not theirs is asked too.
+    let made_up = Resume { id: at.id, token: "0".repeat(32) };
+    assert_eq!(error(ask(&mut bob, join_with(&room, None, Some(made_up))).await), temp::LOCKED);
+    place(ask(&mut bob, join_with(&room, Some(one.clone()), None)).await);
+
+    // Changed from inside the room: a broken connection comes back, a newcomer needs the new one.
+    // (Ann hears of Bob first.)
+    assert!(matches!(ask(&mut ann, set(&key, Some(&two))).await, ServerMsg::PeerJoined { .. }));
+    assert_eq!(hear(&mut ann).await, ServerMsg::Locked { room: room.clone(), locked: true });
+    drop(ann);
+    let mut ann = connect(&url, "198.51.100.1").await.unwrap();
+    assert_eq!(place(ask(&mut ann, join_with(&room, None, Some(at.clone()))).await).id, at.id);
+    let mut eve = connect(&url, "198.51.100.3").await.unwrap();
+    assert_eq!(error(ask(&mut eve, join_with(&room, Some(one), None)).await), temp::WRONG_PASSWORD);
+    // Taken off.
+    assert_eq!(ask(&mut ann, set(&key, None)).await, ServerMsg::Locked { room: room.clone(), locked: false });
+    place(ask(&mut eve, join(&room)).await);
+}
+
+async fn hear(ws: &mut Ws) -> ServerMsg {
+    loop {
+        if let Message::Text(t) = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.expect("nothing in 5 s").unwrap().unwrap() {
+            return protocol::parse_server(&t).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn passwords_are_guessed_ten_times_a_minute() {
+    let url = start(true).await;
+    let mut ann = connect(&url, "198.51.100.1").await.unwrap();
+    let (room, key) = make(&mut ann, true).await.unwrap();
+    let right = make::lock(&room, "right password");
+    ask(&mut ann, ClientMsg::Lock { room: room.clone(), key, lock: Some(right.clone()) }).await;
+    let mut eve = connect(&url, "198.51.100.2").await.unwrap();
+    // One who gives none (an older app, or one that does not know yet) is not guessing.
+    for _ in 0..WRONG_PER_MINUTE {
+        assert_eq!(error(ask(&mut eve, join(&room)).await), temp::LOCKED);
+    }
+    for _ in 0..10 {
+        assert_eq!(error(ask(&mut eve, join_with(&room, Some("0".repeat(64)), None)).await), temp::WRONG_PASSWORD);
+    }
+    assert_eq!(error(ask(&mut eve, join_with(&room, Some(right.clone()), None)).await), temp::WAIT);
+    place(ask(&mut ann, join_with(&room, Some(right), None)).await);
+}
+
+/// A slow phone gets longer than one that asks for nothing.
+#[tokio::test]
+async fn who_makes_a_room_is_waited_for() {
+    let url = start(true).await;
+    let mut ws = connect(&url, "198.51.100.1").await.unwrap();
+    let ServerMsg::Task { task, bits } = ask(&mut ws, CREATE).await else { panic!("no task") };
+    let until = tokio::time::Instant::now() + server::JOIN_WITHIN + Duration::from_secs(1);
+    while let Ok(m) = tokio::time::timeout_at(until, ws.next()).await {
+        assert!(matches!(m, Some(Ok(Message::Ping(_)))), "{m:?}");
+    }
+    assert!(matches!(ask(&mut ws, ClientMsg::Create { answer: make::solve(&task, bits), locked: false }).await, ServerMsg::Created { .. }));
 }

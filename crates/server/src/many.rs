@@ -86,7 +86,7 @@ pub(crate) async fn many(server: Arc<Server>, socket: WebSocket, place: Open) {
         if n >= next {
             next = n.saturating_add(1);
             let full = lines.lock().unwrap().len() >= MAX_LINES || server.connections.load(Ordering::SeqCst) >= MAX_CONNECTIONS;
-            let Some(place) = (!full).then(|| Open::new(&server, place.who)).flatten() else {
+            let Some(place) = (!full).then(|| Open::new(&server, place.who, place.ours)).flatten() else {
                 // Not waited for here: the writer may be held up by the client.
                 let out = out.clone();
                 tokio::spawn(async move { out.send(Message::Text(n.to_string().into())).await });
