@@ -3,7 +3,7 @@
 #![cfg(unix)]
 
 use futures_util::{SinkExt, StreamExt};
-use protocol::{ClientMsg, PeerId, PeerInfo, Resume, ServerMsg};
+use protocol::{Back, ClientMsg, PeerId, PeerInfo, Resume, ServerMsg};
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -92,7 +92,7 @@ impl Client {
 
     async fn join_hidden(port: u16, name: &str, title: Option<&str>, resume: Option<Resume>, hidden: Option<bool>) -> Self {
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws")).await.unwrap();
-        let join = ClientMsg::Join { room: ROOM.into(), name: name.into(), title: title.map(String::from), resume, pass: vec![], hidden, lock: None };
+        let join = ClientMsg::Join { room: ROOM.into(), name: name.into(), title: title.map(String::from), resume, pass: vec![], hidden, lock: None, back: None };
         ws.send(Message::Text(join.to_json().into())).await.unwrap();
         match next(&mut ws).await {
             Some(ServerMsg::Welcome { id, token, peers, title, .. }) => Self { ws, id, token: token.unwrap(), peers, title },
@@ -215,6 +215,67 @@ async fn an_update_keeps_the_hidden_hidden() {
     let back = Client::join_hidden(address.port, "hidden", None, Some(Resume { id: hidden.id, token: hidden.token.clone() }), Some(true)).await;
     assert_eq!((back.id, back.peers.len()), (hidden.id, 2));
     early.quiet().await;
+}
+
+/// The next message to `room` as one who lost its server: its place, made anew or refused.
+async fn restore(port: u16, room: &str, name: &str, place: &Resume, back: Back) -> (WebSocketStream<MaybeTlsStream<TcpStream>>, ServerMsg) {
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws")).await.unwrap();
+    let join = ClientMsg::Join { room: room.into(), name: name.into(), title: Some("Friends".into()), resume: Some(place.clone()), pass: vec![], hidden: None, lock: None, back: Some(back) };
+    ws.send(Message::Text(join.to_json().into())).await.unwrap();
+    let said = next(&mut ws).await.unwrap();
+    (ws, said)
+}
+
+/// The server is killed: no place is given away. The next one knows them by their tokens.
+#[tokio::test]
+async fn a_server_that_died_gives_everyone_the_same_place() {
+    let old = Process::start(None, SECRET).await;
+    let (mut host, mut viewer) = two(old.1).await;
+    drop(old);
+    host.broken().await;
+    viewer.broken().await;
+    let new = Process::start(None, SECRET).await;
+    let place = |c: &Client| Resume { id: c.id, token: c.token.clone() };
+
+    // The viewer first, and it stopped watching meanwhile: the streamer is yet to come.
+    let (mut v, said) = restore(new.1, ROOM, "viewer", &place(&viewer), Back { only: true, ..Back::default() }).await;
+    let ServerMsg::Welcome { id, peers, title, restored, token, .. } = said else { panic!("{said:?}") };
+    assert_eq!((id, peers, title.as_deref(), restored), (viewer.id, vec![], Some("Friends"), true));
+    assert_eq!(token.as_ref(), Some(&viewer.token), "good for the next time too");
+    v.send(Message::Text(ClientMsg::Unsubscribe { streamer: host.id }.to_json().into())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Its first answer may have been lost with the connection: said once more.
+    drop(v);
+    let (mut v, said) = restore(new.1, ROOM, "viewer", &place(&viewer), Back { only: true, ..Back::default() }).await;
+    assert!(matches!(&said, ServerMsg::Welcome { id, restored: true, .. } if *id == viewer.id), "{said:?}");
+    let (mut h, said) = restore(new.1, ROOM, "host", &place(&host), Back { only: true, streaming: true, ..Back::default() }).await;
+    assert!(matches!(&said, ServerMsg::Welcome { id, peers, restored: true, .. } if *id == host.id && peers == &[peer(&viewer, "viewer", false)]), "{said:?}");
+    assert_eq!(next(&mut v).await, Some(ServerMsg::PeerJoined { peer: peer(&host, "host", true) }));
+    assert_eq!(next(&mut h).await, Some(ServerMsg::UnsubscribeRequest { viewer: viewer.id }));
+    // Watched on: asked for again, and stopped now that both are here.
+    v.send(Message::Text(ClientMsg::Subscribe { streamer: host.id, quality: None }.to_json().into())).await.unwrap();
+    assert_eq!(next(&mut h).await, Some(ServerMsg::SubscribeRequest { viewer: viewer.id, quality: None }));
+    for _ in 0..2 {
+        v.send(Message::Text(ClientMsg::Unsubscribe { streamer: host.id }.to_json().into())).await.unwrap();
+        assert_eq!(next(&mut h).await, Some(ServerMsg::UnsubscribeRequest { viewer: viewer.id }), "also where this server knows of no watching");
+    }
+    // Who left this server has no place any more.
+    v.send(Message::Text(ClientMsg::Leave.to_json().into())).await.unwrap();
+    assert_eq!(next(&mut h).await, Some(ServerMsg::PeerLeft { id: viewer.id }));
+    let said = restore(new.1, ROOM, "viewer", &place(&viewer), Back { only: true, ..Back::default() }).await.1;
+    assert_eq!(said, ServerMsg::Error { message: protocol::PLACE_GONE.into() });
+
+    // Not in another room, not with a word changed, and not under another's id.
+    let mut forged = place(&host);
+    forged.token.pop();
+    let other = Resume { id: host.id + 1000, token: host.token.clone() };
+    let left = Resume { id: viewer.id, token: viewer.token.clone() };
+    for (room, place) in [("GT7GSGEHZY96", &left), (ROOM, &forged), (ROOM, &other)] {
+        let only = restore(new.1, room, "x", place, Back { only: true, ..Back::default() }).await.1;
+        assert_eq!(only, ServerMsg::Error { message: protocol::PLACE_GONE.into() }, "{room}");
+    }
+    let (_ws, said) = restore(new.1, "GT7GSGEHZY96", "x", &left, Back { streaming: true, ..Back::default() }).await;
+    assert!(matches!(&said, ServerMsg::Welcome { id, restored: false, .. } if *id != viewer.id), "{said:?}");
 }
 
 /// Another secret at the address, or an unsigned request: no places, and the old one still ends.

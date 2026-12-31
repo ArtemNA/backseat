@@ -130,7 +130,7 @@ impl Server {
                 rooms.tell_of(&p.room, &p.info, &protocol::ServerMsg::PeerJoined { peer: p.info.clone() });
                 rooms.peers.insert(
                     id,
-                    Peer { info: p.info, room: p.room, tx: Outbox::nowhere(), watching: p.watching, token: p.token, conn, away: true, relay: None, lent: p.lent, relay_told: p.relay_told, relay_asked: false },
+                    Peer { info: p.info, room: p.room, tx: Outbox::nowhere(), watching: p.watching, token: p.token, conn, away: true, relay: None, lent: p.lent, relay_told: p.relay_told, relay_asked: false, anew: None },
                 );
                 taken.push((id, conn));
             }
@@ -205,6 +205,6 @@ mod tests {
         assert!(old.locks.set("LOCKED", Some("sealed".into())));
         assert!(old.hand_over(&url, Duration::from_secs(5)).await);
         assert!(new.deleted("K7Q29XMB4TQ1"), "with nobody in a room as well");
-        assert_eq!(new.locks.of("LOCKED", true), crate::locks::Has::Password("sealed".into()));
+        assert!(matches!(new.locks.of("LOCKED", true), crate::locks::Has::Password { is, .. } if is == "sealed"));
     }
 }

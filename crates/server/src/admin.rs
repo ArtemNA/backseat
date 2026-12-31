@@ -321,7 +321,7 @@ impl Server {
                     empty += 1;
                     continue;
                 }
-                let locked = matches!(self.locks.of(&code, false), crate::locks::Has::Password(_));
+                let locked = matches!(self.locks.of(&code, false), crate::locks::Has::Password { .. });
                 open.push(json!({ "alias": key.alias(&code), "begins": code[..4], "people": n, "locked": locked, "closed": closed }));
             }
         }

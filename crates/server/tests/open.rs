@@ -73,7 +73,7 @@ fn join(room: &str) -> ClientMsg {
 }
 
 fn join_with(room: &str, lock: Option<String>, resume: Option<Resume>) -> ClientMsg {
-    ClientMsg::Join { room: room.into(), name: "Ann".into(), title: None, resume, pass: vec![], hidden: None, lock }
+    ClientMsg::Join { room: room.into(), name: "Ann".into(), title: None, resume, pass: vec![], hidden: None, lock, back: None }
 }
 
 fn place(m: ServerMsg) -> Resume {
@@ -335,4 +335,48 @@ async fn who_makes_a_room_is_waited_for() {
         assert!(matches!(m, Some(Ok(Message::Ping(_)))), "{m:?}");
     }
     assert!(matches!(ask(&mut ws, ClientMsg::Create { answer: make::solve(&task, bits), locked: false }).await, ServerMsg::Created { .. }));
+}
+
+/// Who was in a room as its server died comes into the same place on the next one with no password,
+/// unless it was changed since.
+#[tokio::test]
+async fn a_place_outlives_the_server_but_not_a_changed_password() {
+    let (first, next) = (start(true).await, start(true).await);
+    let mut maker = connect(&first, "198.51.100.1").await.unwrap();
+    let (room, key) = make(&mut maker, true).await.unwrap();
+    let lock = make::lock(&room, "a password");
+    let set = |lock: &str| ClientMsg::Lock { room: room.clone(), key: key.clone(), lock: Some(lock.into()) };
+    // As both know it, from before Ann came.
+    let mut there = connect(&next, "198.51.100.1").await.unwrap();
+    for ws in [&mut maker, &mut there] {
+        assert!(matches!(ask(ws, set(&lock)).await, ServerMsg::Locked { locked: true, .. }));
+    }
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let mut ann = connect(&first, "198.51.100.2").await.unwrap();
+    let hers = place(ask(&mut ann, join_with(&room, Some(lock.clone()), None)).await);
+    let back = |room: &str, place: &Resume, only| match join_with(room, None, Some(place.clone())) {
+        ClientMsg::Join { room, name, title, resume, pass, hidden, lock, .. } => ClientMsg::Join { room, name, title, resume, pass, hidden, lock, back: Some(protocol::Back { only, ..Default::default() }) },
+        _ => unreachable!(),
+    };
+
+    let mut ws = connect(&next, "198.51.100.3").await.unwrap();
+    let forged = Resume { id: hers.id + 1, ..hers.clone() };
+    for only in [false, true] {
+        assert_eq!(error(ask(&mut ws, back(&room, &forged, only)).await), temp::LOCKED, "another place");
+    }
+    let (other, key) = make(&mut connect(&next, "198.51.100.4").await.unwrap(), true).await.unwrap();
+    assert!(matches!(ask(&mut ws, ClientMsg::Lock { room: other.clone(), key, lock: Some(lock.clone()) }).await, ServerMsg::Locked { .. }));
+    assert_eq!(error(ask(&mut ws, back(&other, &hers, false)).await), temp::LOCKED, "another room");
+    match ask(&mut ws, back(&room, &hers, true)).await {
+        ServerMsg::Welcome { id, restored: true, .. } => assert_eq!(id, hers.id),
+        other => panic!("not back: {other:?}"),
+    }
+
+    // The same on a server where it was changed after Ann came in.
+    let changed = start(true).await;
+    let mut ws = connect(&changed, "198.51.100.1").await.unwrap();
+    ask(&mut ws, set(&make::lock(&room, "another password"))).await;
+    for only in [false, true] {
+        assert_eq!(error(ask(&mut ws, back(&room, &hers, only)).await), temp::LOCKED);
+    }
 }

@@ -141,7 +141,7 @@ test('back at the server with the same place: asked for once more, as the word m
   room.dispatchEvent(new CustomEvent('welcome', { detail: { resumed: false } }));
   assert.deepEqual(sent, [], 'someone new: the new link asks');
   room.dispatchEvent(new CustomEvent('welcome', { detail: { resumed: true } }));
-  assert.deepEqual(sent.splice(0), ask.slice(1));
+  assert.deepEqual(sent.splice(0), [ask[1], [7, 'v/quality', '720p30 2000']]);
   watch.stop();
   sent.length = 0;
   room.dispatchEvent(new CustomEvent('welcome', { detail: { resumed: true } }));
@@ -202,4 +202,11 @@ test('the streamer\u2019s own quality is asked of a page without giving up the p
   assert.deepEqual(sent, [[7, 'v/quality', '2160p120 50000']]);
   watch.fit();
   assert.equal(sent.length, 1);
+});
+
+test('a streamer who is back after the server went down is asked once more', t => {
+  const { room, sent } = setup(t);
+  sent.length = 0;
+  for (const id of [8, 7]) room.dispatchEvent(new CustomEvent('back', { detail: id }));
+  assert.deepEqual(sent, [ask[1], [7, 'v/quality', '720p30 2000']], 'and not told that we stopped');
 });

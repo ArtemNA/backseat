@@ -78,6 +78,7 @@ export class Idle extends EventTarget {
     room.addEventListener('left', e => { if (this.members.delete(e.detail)) this.#changed(); });
     // They hear nothing when we are here: so it is for who just came.
     room.addEventListener('peer', e => { if (this.#since !== null) this.#tell(e.detail.id); });
+    room.addEventListener('back', e => this.#tell(e.detail));
     room.addEventListener('welcome', () => {
       for (const id of this.members.keys()) if (!room.peers.has(id)) this.members.delete(id);
       if (this.#since !== null) this.#tellAll();

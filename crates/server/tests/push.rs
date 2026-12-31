@@ -25,7 +25,7 @@ fn ask(id: u64, token: &str, endpoint: &str, body: &str) -> String {
 
 /// Joins `room`: the place's id and token.
 async fn place(ws: &mut (impl SinkExt<Message> + StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin), room: &str) -> (u64, String) {
-    let join = ClientMsg::Join { room: room.into(), name: "a".into(), title: None, resume: None, pass: vec![], hidden: None, lock: None };
+    let join = ClientMsg::Join { room: room.into(), name: "a".into(), title: None, resume: None, pass: vec![], hidden: None, lock: None, back: None };
     assert!(ws.send(Message::Text(join.to_json().into())).await.is_ok());
     loop {
         if let Some(Ok(Message::Text(t))) = ws.next().await {

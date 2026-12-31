@@ -44,7 +44,8 @@ pub(crate) enum Has {
     /// No password was set.
     Nothing,
     Off,
-    Password(String),
+    /// `at`: when it was set (unix milliseconds).
+    Password { is: String, at: u64 },
 }
 
 #[derive(Default)]
@@ -91,7 +92,7 @@ impl Locks {
     pub fn of(&self, room: &str, store: bool) -> Has {
         let k = self.kept.lock().unwrap();
         match k.records.get(room) {
-            Some(Lock { is: Some(is), .. }) => Has::Password(is.clone()),
+            Some(Lock { is: Some(is), at, .. }) => Has::Password { is: is.clone(), at: *at },
             Some(_) => Has::Off,
             None if k.awaited || store && !k.read => Has::Starting,
             None => Has::Nothing,
@@ -240,6 +241,10 @@ impl Server {
 mod tests {
     use super::*;
 
+    fn holds(l: &Locks, room: &str, what: &str) -> bool {
+        matches!(l.of(room, false), Has::Password { is, .. } if is == what)
+    }
+
     #[test]
     fn unused_ones_make_place_and_used_ones_do_not() {
         let l = Locks::default();
@@ -248,7 +253,8 @@ mod tests {
         assert!(!l.set_on("new", is.clone(), 159), "nobody's is taken off while it is in use");
         assert!(l.set_on("5", None, 159), "one that is there changes all the same");
         assert!(l.set_on("new", is, 160));
-        assert_eq!((l.of("1", false), l.of("5", false), l.of("50", false)), (Has::Nothing, Has::Off, Has::Password("x".into())));
+        assert_eq!((l.of("1", false), l.of("5", false)), (Has::Nothing, Has::Off));
+        assert!(holds(&l, "50", "x"));
         assert_eq!(l.of("1", true), Has::Starting);
     }
 
@@ -257,7 +263,7 @@ mod tests {
         let l = Locks::default();
         l.awaited(true);
         assert!(l.set("a", Some("1".into())));
-        assert_eq!((l.of("a", false), l.of("b", false)), (Has::Password("1".into()), Has::Starting));
+        assert!(holds(&l, "a", "1") && l.of("b", false) == Has::Starting);
         l.awaited(false);
         assert_eq!(l.of("b", false), Has::Nothing);
     }
@@ -269,6 +275,6 @@ mod tests {
         let first = l.all();
         assert!(l.set("a", Some("2".into())));
         l.take(first);
-        assert_eq!(l.of("a", false), Has::Password("2".into()));
+        assert!(holds(&l, "a", "2"));
     }
 }

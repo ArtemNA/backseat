@@ -40,7 +40,7 @@ impl Client {
     /// `hidden` as in `ClientMsg::Join`: None joins as an app from before hidden members.
     async fn join_hidden(url: &str, room: &str, name: &str, resume: Option<protocol::Resume>, hidden: Option<bool>) -> (Self, Vec<protocol::PeerInfo>) {
         let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-        let join = ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume, pass: vec![], hidden, lock: None };
+        let join = ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume, pass: vec![], hidden, lock: None, back: None };
         ws.send(Message::Text(join.to_json().into())).await.unwrap();
         let mut c = Client { ws, id: 0, token: None };
         match c.next().await {
@@ -253,7 +253,7 @@ async fn room_title_is_kept_while_the_room_lives() {
         let (url, title) = (url.clone(), title.map(String::from));
         async move {
             let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
-            let m = ClientMsg::Join { room: "K7Q29XMB4TQ1".into(), name: "n".into(), title, resume: None, pass: vec![], hidden: None, lock: None };
+            let m = ClientMsg::Join { room: "K7Q29XMB4TQ1".into(), name: "n".into(), title, resume: None, pass: vec![], hidden: None, lock: None, back: None };
             ws.send(Message::Text(m.to_json().into())).await.unwrap();
             let mut c = Client { ws, id: 0, token: None };
             match c.next().await {
@@ -336,7 +336,7 @@ async fn long_cyrillic_name_joins() {
 
     let too_long: String = "Олександр".chars().cycle().take(33).collect();
     let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
-    let join = ClientMsg::Join { room: "names".into(), name: too_long, title: None, resume: None, pass: vec![], hidden: None, lock: None };
+    let join = ClientMsg::Join { room: "names".into(), name: too_long, title: None, resume: None, pass: vec![], hidden: None, lock: None, back: None };
     ws.send(Message::Text(join.to_json().into())).await.unwrap();
     let mut c = Client { ws, id: 0, token: None };
     assert!(matches!(c.next().await, ServerMsg::Error { .. }), "a 33-letter name must be refused");
@@ -436,4 +436,34 @@ async fn a_place_comes_back_hidden_or_shown() {
     drop(me);
     let (me, _) = Client::join_hidden(&url, "r", "me", Some(place), Some(false)).await;
     assert_eq!(old.next().await, ServerMsg::PeerJoined { peer: member(&me, "me", false, false, true) });
+}
+
+/// Who was away for longer than its place was kept left for everyone: the place is not made anew
+/// by the server that let it go.
+#[tokio::test]
+async fn a_place_let_go_is_not_made_anew() {
+    let key = server::TempKey::new(b"test-secret-only-for-these-tests");
+    let cfg = server::Config { resume_grace: Duration::from_millis(100), ..server::Config::default() };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    tokio::spawn(server::serve(listener, server::Server::with_temp(cfg, key)));
+    let (mut stays, _) = Client::join(&url, "r", "stays").await;
+    let (me, _) = Client::join(&url, "r", "me").await;
+    let place = protocol::Resume { id: me.id, token: me.token.clone().unwrap() };
+    stays.next().await;
+    drop(me);
+    assert_eq!(stays.next().await, ServerMsg::PeerLeft { id: place.id });
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let back = Some(protocol::Back { only: true, ..Default::default() });
+    let join = ClientMsg::Join { room: "r".into(), name: "me".into(), title: None, resume: Some(place), pass: vec![], hidden: None, lock: None, back };
+    ws.send(Message::Text(join.to_json().into())).await.unwrap();
+    // The first ping may come before it.
+    let said = loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(t))) => break protocol::parse_server(&t).unwrap(),
+            Some(Ok(_)) => {}
+            end => panic!("nothing said: {end:?}"),
+        }
+    };
+    assert_eq!(said, ServerMsg::Error { message: protocol::PLACE_GONE.into() });
 }
