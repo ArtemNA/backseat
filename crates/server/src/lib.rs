@@ -1200,17 +1200,22 @@ where
                         let n = text.len();
                         let sent = sink.send(Message::Text(text.into())).await;
                         queued.fetch_sub(n, Ordering::SeqCst);
-                        if sent.is_err() || last {
+                        // One that took no message takes no goodbye either (`many`'s lines panic at it).
+                        if sent.is_err() {
+                            return;
+                        }
+                        if last {
                             break;
                         }
                     }
                     None => break,
                 },
-                _ = ping.tick() => if sink.send(Message::Ping(Vec::new().into())).await.is_err() { break },
+                _ = ping.tick() => if sink.send(Message::Ping(Vec::new().into())).await.is_err() { return },
             }
         }
-        let _ = sink.send(Message::Close(None)).await;
-        let _ = sink.close().await;
+        if sink.send(Message::Close(None)).await.is_ok() {
+            let _ = sink.close().await;
+        }
     });
 
     let mut id: Option<PeerId> = None;

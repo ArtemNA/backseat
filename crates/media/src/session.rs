@@ -90,6 +90,22 @@ impl Outbox for Tagged {
     }
 }
 
+/// Voice's messages to one member: all go through the server but the delay (`Session::tell_delay`).
+struct VoiceOut {
+    server: Tagged,
+    session: std::sync::Weak<Session>,
+    id: PeerId,
+}
+
+impl Outbox for VoiceOut {
+    fn send(&self, kind: &str, payload: &str) {
+        match self.session.upgrade() {
+            Some(s) if kind == crate::voice::DELAY => s.tell_delay(self.id, payload),
+            _ => self.server.send(kind, payload),
+        }
+    }
+}
+
 /// Why a streamer sends us nothing for now. Only a browser says so (web/src/stream.js), which
 /// encodes for each viewer apart and so has few; it sends by itself once it can.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +164,8 @@ struct State {
     left_voice: bool,
     /// Other members who said they are in voice.
     voice_members: std::collections::BTreeSet<PeerId>,
+    /// Members who say their part of the voice's delay over the pair's link (`tell_delay`).
+    delay_by_link: std::collections::HashSet<PeerId>,
     /// Members whose voice waits for the pair's link (`voice_connect`): one wait at a time.
     voice_waiting: std::collections::HashSet<(PeerId, usize)>,
     /// Our microphone off and sound off, as the others are told ("c/state").
@@ -955,6 +973,13 @@ impl Session {
                     let now = s.host()?.running_time()?;
                     return Some(format!("{}{sent} {now}", crate::chat::CLOCK_PONG));
                 }
+                if let Some(ms) = text.strip_prefix(crate::chat::VOICE_DELAY) {
+                    s.state.lock().unwrap().delay_by_link.insert(from);
+                    if let Some(v) = s.voice() {
+                        v.on_message(from, crate::voice::DELAY, ms);
+                    }
+                    return None;
+                }
                 if let Some(p) = text.strip_prefix(crate::chat::CLOCK_PONG) {
                     if let Some(w) = s.state.lock().unwrap().watches.get(&from).cloned() {
                         w.clock.on_link_pong(p);
@@ -1173,6 +1198,7 @@ impl Session {
             c.gone(id);
         }
         let mut st = self.state.lock().unwrap();
+        st.delay_by_link.remove(&id);
         st.away_peers.remove(&id);
         st.direct_peers.remove(&id);
         st.game_peers.remove(&id);
@@ -1350,8 +1376,21 @@ impl Session {
     }
 
     fn voice_link(&self, id: PeerId) -> Arc<dyn Outbox> {
-        let inner: Arc<dyn Outbox> = Arc::new(Tagged { inner: self.client.to_peer(id), tag: VOICE });
-        inner
+        Arc::new(VoiceOut { server: Tagged { inner: self.client.to_peer(id), tag: VOICE }, session: self.me.get().cloned().unwrap_or_default(), id })
+    }
+
+    /// Our part of the voice's delay, over the pair's own link. Through the server only until `id`
+    /// says theirs over the link too: versions before that listen for it there. A browser shows none.
+    fn tell_delay(&self, id: PeerId, ms: &str) {
+        if let Some(c) = self.chat() {
+            if c.is_page(id) {
+                return;
+            }
+            c.send_text(id, &format!("{}{ms}", crate::chat::VOICE_DELAY));
+        }
+        if !self.state.lock().unwrap().delay_by_link.contains(&id) {
+            self.client.to_peer(id).send(&format!("{VOICE}{}", crate::voice::DELAY), ms);
+        }
     }
 
     /// Voice with `id` over the pair's one connection. The lower id starts it once that is up,
@@ -2152,6 +2191,66 @@ mod tests {
         sent();
         s.set_hide(false);
         assert_eq!(sent(), (vec![false], vec![3]));
+    }
+
+    /// The delay is said over the pair's link; through the server only to who may not know that.
+    #[test]
+    fn the_voices_delay_leaves_the_server() {
+        gst::init().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let l = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let url = format!("ws://{}/ws", l.local_addr().unwrap());
+        rt.spawn(server::serve(l, server::Server::new(server::Config::default())));
+        // What comes to each through the server is counted.
+        let (said, heard) = mpsc::channel();
+        let [ann, bob] = ["Ann", "Bob"].map(|name| {
+            let (client, from) = ServerClient::join(&url, "room", name).unwrap();
+            let ((to, rx), said, me) = (mpsc::channel(), said.clone(), client.id);
+            std::thread::spawn(move || {
+                for m in from {
+                    if let ServerMsg::Signal { kind, payload, .. } = &m {
+                        if kind == "c/lat" {
+                            let _ = said.send((me, payload.clone()));
+                        }
+                    }
+                    let _ = to.send(m);
+                }
+            });
+            let s = Session::run(client, rx, "room", name, false).unwrap().0;
+            s.start_chat(crate::config::IceConfig { stun: None, ..Default::default() }).unwrap();
+            s
+        });
+        let until = |what: &str, f: &dyn Fn() -> bool| {
+            let wait = Instant::now();
+            while !f() {
+                assert!(wait.elapsed() < Duration::from_secs(30), "{what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let open = |s: &Session, id| s.chat().unwrap().states().contains(&(id, crate::chat::LinkState::Open));
+        until("no link", &|| open(&ann, bob.id) && open(&bob, ann.id));
+        let tell = |s: &Session, id, ms| s.voice_link(id).send(crate::voice::DELAY, ms);
+        tell(&ann, bob.id, "21");
+        assert_eq!(heard.recv_timeout(Duration::from_secs(5)), Ok((bob.id, "21".into())), "Bob may be of an older version");
+        until("not over the link", &|| bob.state.lock().unwrap().delay_by_link.contains(&ann.id));
+        tell(&bob, ann.id, "22");
+        until("not over the link", &|| ann.state.lock().unwrap().delay_by_link.contains(&bob.id));
+        tell(&ann, bob.id, "23");
+        ann.voice_link(bob.id).send("state", "0 0");
+        until("the rest goes as before", &|| bob.voice_states().contains_key(&ann.id));
+        assert_eq!(heard.try_recv(), Err(mpsc::TryRecvError::Empty));
+        // A browser has no use for it.
+        let as_one_who = |can| {
+            ann.state.lock().unwrap().delay_by_link.remove(&bob.id);
+            ann.chat().unwrap().note_back(bob.id, "x-can", can);
+            tell(&ann, bob.id, "24");
+        };
+        as_one_who("punch");
+        assert_eq!(heard.recv_timeout(Duration::from_secs(5)), Ok((bob.id, "24".into())));
+        as_one_who("1");
+        assert_eq!(heard.recv_timeout(Duration::from_millis(300)), Err(mpsc::RecvTimeoutError::Timeout));
+        ann.leave();
+        bob.leave();
     }
 
     /// The server went down; we are the first one back. Ann talked with us and streamed, Bob only
