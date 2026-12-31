@@ -131,7 +131,7 @@ impl Client {
     async fn join_or_back(url: &str, room: &str, pass: &[&str], resume: Option<Resume>) -> (Self, Option<protocol::relay::Rules>, Resume) {
         let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
         let mut c = Self(ws);
-        c.send(ClientMsg::Join { room: room.into(), name: "n".into(), title: None, resume, pass: pass.iter().map(|p| p.to_string()).collect(), hidden: None, lock: None, back: None }).await;
+        c.send(ClientMsg::Join { room: room.into(), name: "n".into(), title: None, resume, pass: pass.iter().map(|p| p.to_string()).collect(), hidden: None, lock: None, back: None, tried: None }).await;
         match c.next().await {
             ServerMsg::Welcome { relay, id, token, .. } => (c, relay, Resume { id, token: token.unwrap() }),
             m => panic!("{m:?}"),

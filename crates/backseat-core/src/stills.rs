@@ -262,7 +262,7 @@ mod tests {
             came(room, id, 0, &j);
         }
         // As the room says who streams (its events, a direct connection's too).
-        let peers = |ids: &[u64]| media::session::Event::Peers(ids.iter().map(|id| protocol::PeerInfo { id: *id, name: String::new(), streaming: true, hidden: false, meets_hidden: false }).collect());
+        let peers = |ids: &[u64]| media::session::Event::Peers(ids.iter().map(|id| protocol::PeerInfo { id: *id, name: String::new(), streaming: true, hidden: false, meets_hidden: false, about: None }).collect());
         crate::event_cue(&App::default(), "stills-live", &peers(&[2]), &mut crate::Heard::default(), false);
         let here = |room: &str, id| theirs(|t| t.contains_key(&(room.to_string(), id)));
         assert_eq!((here("stills-live", 1), here("stills-live", 2), here("stills-other", 1)), (false, true, true));

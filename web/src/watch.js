@@ -58,6 +58,11 @@ export function notShown(codec, formats) {
   return bad.length < formats.length ? bad : [];
 }
 
+/** Only a page says so. */
+const OF_PAGES = ['live', 'paused', 'many'];
+/** 'many': it has as many viewers as it can; 'relay': not over the server's relay; 'nolink', 'failed': an app cannot send. */
+const TOLD = [...OF_PAGES, 'relay', 'nolink', 'failed'];
+
 const NOTHING = { packets: 0, frames: 0 };
 
 /** More than any stream has: a page that streams gives its own quality then. */
@@ -71,10 +76,10 @@ export class Watch extends EventTarget {
   #room; #links; #quality; #asked; #timer; #stop = new AbortController(); #last = null; #dark = 0; #quiet = 0; #patience = ANEW_LOOKS;
   /** What the link had brought when the stream was asked for: it counts on over all that was watched on it. */
   #before = NOTHING;
-  /** The streamer is a page, not an app: it says what is of ours. */
+  /** The streamer is a page, not an app: it says what is of ours, and sends by itself once it can. */
   #page = false;
 
-  /** What a page that streams says of ours: 'live', 'paused', 'many' (it has as many viewers as it can), 'relay' (not over the server's relay); null: nothing, as an app. */
+  /** What the streamer says of ours, one of `TOLD` or 'unknown'; null: nothing, as an app that sends. */
   told = null;
   /** The stream's height and frames a second, as shown now; null before the first picture. */
   now = null;
@@ -105,9 +110,13 @@ export class Watch extends EventTarget {
     links.addEventListener('open', e => { if (e.detail.peer === streamer && !e.detail.moved) this.#ask(); }, { signal });
     links.addEventListener('path', e => { if (e.detail.peer === streamer && links.up(streamer)) this.fit(); }, { signal });
     room.addEventListener('signal', ({ detail: { from, kind, payload } }) => {
-      if (from !== streamer || kind !== 's/state') return;
-      this.#page = true;
-      this.told = payload;
+      if (from !== streamer) return;
+      // An app sends after all.
+      if (kind === 's/via' && !this.#page) this.told = null;
+      if (kind !== 's/state') return;
+      if (OF_PAGES.includes(payload)) this.#page = true;
+      // A word from a newer app: whatever it is, this page cannot show that.
+      this.told = TOLD.includes(payload) ? payload : 'unknown';
       this.dispatchEvent(new Event('look'));
     }, { signal });
     this.#ask();
@@ -135,7 +144,7 @@ export class Watch extends EventTarget {
   }
 
   /** Whether there is nothing to come for now, by the streamer's own word. */
-  get #waits() { return ['paused', 'many', 'relay'].includes(this.told); }
+  get #waits() { return this.#page && this.told !== null && this.told !== 'live'; }
 
   #end() {
     this.stop();

@@ -18,6 +18,8 @@ pub enum Again {
     Voice,
     Watch(u64),
     Room(Room),
+    /// To a room that is on another server: the user agrees to go there.
+    There(Room, core::group::Another),
 }
 
 /// A room that could not be opened, with none open behind it.
@@ -40,7 +42,17 @@ pub const COPIED: Duration = Duration::from_secs(2);
 
 /// The error of a server that gave no answer.
 pub fn silent(e: &str) -> bool {
-    e == core::BUSY || e.contains("cannot reach server") || e.contains("no welcome from")
+    e == core::BUSY || e.contains("cannot reach server") || e.contains("no welcome from") || e.ends_with(protocol::temp::STARTING) || e.ends_with(protocol::LEAVING)
+}
+
+/// The question whether to go to another server.
+pub fn where_to(a: &core::group::Another) -> String {
+    if a.silent { tf("notice.other_silent", &[("server", &a.to), ("from", &a.from)]).to_string() } else { tf("notice.other_server", &[("server", &a.to)]).to_string() }
+}
+
+/// Says yes to it; the connection that is being made again goes there by itself then.
+fn go_there(a: core::group::Another) -> Button {
+    Button::new("notice-there").cursor_pointer().small().label(t("notice.go_there")).on_click(move |_, _, _| a.agree())
 }
 
 impl Shell {
@@ -97,6 +109,10 @@ impl Shell {
             Again::Voice => self.join_voice(cx),
             Again::Watch(id) => self.watch_stream(id, cx),
             Again::Room(r) => self.open_room(r, cx),
+            Again::There(r, a) => {
+                a.agree();
+                self.open_room(r, cx);
+            }
         }
         cx.notify();
     }
@@ -121,6 +137,7 @@ impl Shell {
         };
         if let Some(e) = &self.error {
             let again = self.error_again.clone();
+            let label = t(if matches!(again, Some(Again::There(..))) { "notice.go_there" } else { "notice.again" });
             return Some(
                 row(0x3b2326, ui::DANGER_TEXT, e.clone().into())
                     .when_some(again, |d, a| {
@@ -129,7 +146,7 @@ impl Shell {
                                 .cursor_pointer()
                                 .danger()
                                 .small()
-                                .label(t("notice.again"))
+                                .label(label)
                                 .on_click(cx.listener(move |s, _, _, cx| s.again(a.clone(), cx))),
                         )
                     })
@@ -138,6 +155,9 @@ impl Shell {
                         cx.notify();
                     }))),
             );
+        }
+        if let Some(a) = self.snap.asks.clone() {
+            return Some(row(0x3a3220, ui::AMBER, where_to(&a).into()).child(go_there(a)));
         }
         self.snap.reconnecting.then(|| row(0x3a3220, ui::AMBER, t("notice.reconnecting")))
     }
@@ -149,6 +169,10 @@ impl Shell {
         let body = match &self.failed {
             Some(f) => self.failed_card(f, cx),
             None if self.joining => plain(t("direct.connecting")),
+            None if self.snap.asks.is_some() => {
+                let a = self.snap.asks.clone().unwrap();
+                div().flex().flex_col().items_center().gap_4().child(plain(where_to(&a).into())).child(go_there(a)).into_any_element()
+            }
             None if self.snap.reconnecting => plain(t("notice.reconnecting")),
             None => match &self.error {
                 Some(e) => plain(e.clone().into()),
@@ -169,6 +193,11 @@ impl Shell {
     fn failed_card(&self, f: &Failed, cx: &mut Context<Self>) -> AnyElement {
         let left = f.next.map(|n| n.saturating_duration_since(Instant::now()).as_secs_f64().ceil() as u64);
         let line = |s: SharedString| div().text_center().text_color(rgb(color::muted())).child(s);
+        let there = core::group::another(&f.raw).map(|a| (f.room.clone(), a));
+        let hint = match &there {
+            Some((_, a)) => where_to(a).into(),
+            None => t(if f.silent { "lobby.silent_hint" } else { "lobby.refused_hint" }),
+        };
         div()
             .id("no-connection")
             .max_w(px(460.))
@@ -185,7 +214,7 @@ impl Shell {
                     .items_center()
                     .gap_1p5()
                     .child(div().text_center().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(color::bright())).child(t(if f.silent { "lobby.silent" } else { "lobby.refused" })))
-                    .child(line(t(if f.silent { "lobby.silent_hint" } else { "lobby.refused_hint" }))),
+                    .child(line(hint)),
             )
             .child(
                 div()
@@ -202,6 +231,7 @@ impl Shell {
                             .label(t("lobby.again"))
                             .on_click(cx.listener(|s, _, _, cx| s.try_entry(cx))),
                     )
+                    .when_some(there, |d, (r, a)| d.child(Button::new("entry-there").cursor_pointer().label(t("notice.go_there")).on_click(cx.listener(move |s, _, _, cx| s.again(Again::There(r.clone(), a.clone()), cx)))))
                     .when(f.silent, |d| {
                         d.child(Button::new("entry-direct").cursor_pointer().icon(Icon::default().path("icons/zap.svg")).label(t("lobby.direct")).on_click(cx.listener(|s, _, _, cx| {
                             s.open_join(cx);

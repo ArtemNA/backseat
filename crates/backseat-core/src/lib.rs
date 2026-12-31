@@ -20,6 +20,7 @@ pub mod steady;
 pub mod stills;
 pub mod devices;
 pub mod add_phone;
+pub use media::group;
 pub use media::session::{OLD_VERSION, RELAY_NO_STREAM};
 
 /// `go_live`'s refusal: everyone connected here is over a relay that takes no streams.
@@ -62,6 +63,8 @@ pub struct App {
     /// The server lost our place (its connection broke for longer than it keeps one): we
     /// join the same room again (`rejoin`).
     rejoining: std::sync::atomic::AtomicBool,
+    /// Why that does not go on: `Snapshot::asks`.
+    rejoin_asks: Mutex<Option<group::Another>>,
     /// Left on purpose meanwhile: the rejoin stops (it joined again within 2 s, after Leave).
     rejoin_cancelled: std::sync::atomic::AtomicBool,
     /// The direct connection (beta) and our name in it, while there is one.
@@ -503,6 +506,8 @@ pub struct Snapshot {
     pub voice: VoiceView,
     /// The connection to the server broke and is being made again (our place is kept).
     pub reconnecting: bool,
+    /// The user's word is missing to go on at another server.
+    pub asks: Option<group::Another>,
     /// Room codes of rooms kept connected in the background (watching or streaming there).
     pub background: Vec<String>,
     /// The game we play, if any.
@@ -1524,7 +1529,7 @@ fn snapshot_with(app: &App, take: bool) -> Snapshot {
     let s = app.session.lock().unwrap().clone();
     let (notice, link) = if take { (app.notice.lock().unwrap().take(), app.link.lock().unwrap().take()) } else { (None, None) };
     let Some(s) = s else {
-        return Snapshot { connected: false, room: String::new(), title: None, me: 0, peers: vec![], watches: vec![], live: None, notice, link, direct: None, voice: voice_view(app), reconnecting: app.rejoining.load(std::sync::atomic::Ordering::SeqCst), background: background_rooms(app), game, voice_secs: None, hidden_waits: vec![] };
+        return Snapshot { connected: false, room: String::new(), title: None, me: 0, peers: vec![], watches: vec![], live: None, notice, link, direct: None, voice: voice_view(app), reconnecting: app.rejoining.load(std::sync::atomic::Ordering::SeqCst), asks: app.rejoin_asks.lock().unwrap().clone().filter(|_| app.rejoining.load(std::sync::atomic::Ordering::SeqCst)), background: background_rooms(app), game, voice_secs: None, hidden_waits: vec![] };
     };
     let watching: Vec<u64> = s.watching().iter().map(|w| w.streamer).collect();
     let away = s.away_peers();
@@ -1563,6 +1568,7 @@ fn snapshot_with(app: &App, take: bool) -> Snapshot {
         notice,
         link,
         reconnecting: s.reconnecting(),
+        asks: s.asks(),
         background: background_rooms(app),
         game,
         // "connected", "punching" (no direct way: a hole is being punched, waiting for the
@@ -1755,6 +1761,21 @@ const BUILT_IN_SERVER: Option<&str> = option_env!("STREAMER_SERVER_URL");
 /// Such a build has no server field and ignores any other address.
 pub fn built_in() -> Option<&'static str> {
     BUILT_IN_SERVER.filter(|s| !s.is_empty())
+}
+
+/// The servers that work as one (`media::group`), kept over starts of the app; ours may always
+/// send people to one another.
+fn keep_groups() {
+    let known = state_load().get("groups").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    group::keep(known, |k| {
+        let k = serde_json::to_value(k).expect("serializable");
+        state_update(|state| {
+            state.insert("groups".into(), k);
+        });
+    });
+    if let Some(ours) = built_in() {
+        group::trust(ours);
+    }
 }
 
 /// Test runs (STREAMER_APP_* variables) never look for updates, unless STREAMER_UPDATE_URL
@@ -2388,6 +2409,7 @@ fn watch_events(app: &Arc<App>, s: &Arc<Session>, events: std::sync::mpsc::Recei
                             // a Leave meanwhile marks it left (it found no open room and no key).
                             if again {
                                 if let Some(k) = &k {
+                                    *a.rejoin_asks.lock().unwrap() = None;
                                     a.rejoining.store(true, std::sync::atomic::Ordering::SeqCst);
                                     *a.rejoin_key.lock().unwrap() = Some(k.clone());
                                     // From here on, not after the slow teardown: an older rejoin
@@ -2530,7 +2552,12 @@ fn rejoin(app: &Arc<App>, key: String, gen: u64) {
                     keep_again(&a, &key);
                     return;
                 }
-                Err(e) => eprintln!("rooms: rejoining {room}: {e}"),
+                Err(e) => {
+                    eprintln!("rooms: rejoining {room}: {e}");
+                    if a.rejoin_gen.load(std::sync::atomic::Ordering::SeqCst) == gen {
+                        *a.rejoin_asks.lock().unwrap() = group::another(&e);
+                    }
+                }
             }
         }
         a.rejoining.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -3613,6 +3640,7 @@ pub fn start(on_message: impl Fn(&Arc<App>, String) + Send + Sync + 'static) -> 
         Some(Err(e)) => eprintln!("profile: the import was not taken: {e}"),
         None => {}
     }
+    keep_groups();
     let app = Arc::new(App::default());
     dm_direct::set_app(&app);
     // STREAMER_DEBUG_NO_TRAY: closing quits (the spoiled variant for the tray gate).

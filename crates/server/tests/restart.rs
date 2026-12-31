@@ -92,7 +92,7 @@ impl Client {
 
     async fn join_hidden(port: u16, name: &str, title: Option<&str>, resume: Option<Resume>, hidden: Option<bool>) -> Self {
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws")).await.unwrap();
-        let join = ClientMsg::Join { room: ROOM.into(), name: name.into(), title: title.map(String::from), resume, pass: vec![], hidden, lock: None, back: None };
+        let join = ClientMsg::Join { room: ROOM.into(), name: name.into(), title: title.map(String::from), resume, pass: vec![], hidden, lock: None, back: None, tried: None };
         ws.send(Message::Text(join.to_json().into())).await.unwrap();
         match next(&mut ws).await {
             Some(ServerMsg::Welcome { id, token, peers, title, .. }) => Self { ws, id, token: token.unwrap(), peers, title },
@@ -136,13 +136,13 @@ async fn next(ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) -> Option<Ser
 }
 
 fn peer(c: &Client, name: &str, streaming: bool) -> PeerInfo {
-    PeerInfo { id: c.id, name: name.into(), streaming, hidden: false, meets_hidden: false }
+    PeerInfo { id: c.id, name: name.into(), streaming, hidden: false, meets_hidden: false, about: None }
 }
 
 /// A streamer and a viewer in a named room.
 async fn two(port: u16) -> (Client, Client) {
     let mut host = Client::join(port, "host", Some("Friends"), None).await;
-    host.send(ClientMsg::SetStreaming { streaming: true }).await;
+    host.send(ClientMsg::SetStreaming { streaming: true, about: None }).await;
     let mut viewer = Client::join(port, "viewer", None, None).await;
     if !viewer.peers[0].streaming {
         assert!(matches!(viewer.next().await, ServerMsg::PeerUpdated { .. }));
@@ -220,7 +220,7 @@ async fn an_update_keeps_the_hidden_hidden() {
 /// The next message to `room` as one who lost its server: its place, made anew or refused.
 async fn restore(port: u16, room: &str, name: &str, place: &Resume, back: Back) -> (WebSocketStream<MaybeTlsStream<TcpStream>>, ServerMsg) {
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws")).await.unwrap();
-    let join = ClientMsg::Join { room: room.into(), name: name.into(), title: Some("Friends".into()), resume: Some(place.clone()), pass: vec![], hidden: None, lock: None, back: Some(back) };
+    let join = ClientMsg::Join { room: room.into(), name: name.into(), title: Some("Friends".into()), resume: Some(place.clone()), pass: vec![], hidden: None, lock: None, back: Some(back), tried: None };
     ws.send(Message::Text(join.to_json().into())).await.unwrap();
     let said = next(&mut ws).await.unwrap();
     (ws, said)

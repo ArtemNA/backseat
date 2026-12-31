@@ -178,6 +178,21 @@ test('a streamer who says there is nothing for now is not asked again and again'
   assert.deepEqual(sent, ask.slice(1), 'now it should come');
 });
 
+test('an app that cannot send says why, is asked on, and sends after all', async t => {
+  const { room, sent, watch, tick } = setup(t);
+  const say = (kind, payload) => room.dispatchEvent(new CustomEvent('signal', { detail: { from: 7, kind, payload } }));
+  say('s/state', 'nolink');
+  assert.equal(watch.told, 'nolink');
+  sent.length = 0;
+  for (let i = 0; i < 2; i++) await tick();
+  assert.deepEqual(sent, ask.slice(1));
+  say('s/via', '2');
+  assert.equal(watch.told, null);
+  say('s/state', 'for friends only');
+  assert.equal(watch.told, 'unknown', 'a word from a newer app');
+  watch.stop();
+});
+
 test('what a page that streams said before a break is not believed after it', t => {
   const { room, links, watch, sent } = setup(t);
   room.dispatchEvent(new CustomEvent('signal', { detail: { from: 7, kind: 's/state', payload: 'paused' } }));

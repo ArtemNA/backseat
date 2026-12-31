@@ -55,6 +55,9 @@ const GAME_NAME_MAX: usize = 80;
 const VIA: &str = "via";
 /// "s/state", from a streamer in a browser: whether its picture comes now (`Held`).
 const STATE: &str = "state";
+/// Its words of an app that cannot send: no connection with the viewer, or something broke.
+const NO_LINK: &str = "nolink";
+const FAILED: &str = "failed";
 
 /// What changed, for the UI or a command-line report.
 #[derive(Debug, Clone)]
@@ -106,14 +109,20 @@ impl Outbox for VoiceOut {
     }
 }
 
-/// Why a streamer sends us nothing for now. Only a browser says so (web/src/stream.js), which
-/// encodes for each viewer apart and so has few; it sends by itself once it can.
+/// Why a streamer sends us nothing for now. A browser (web/src/stream.js) encodes for each viewer
+/// apart and so has few; it sends by itself once it can. Apps before 0.6.5 say nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Held {
     /// It has as many viewers as it can.
     Many,
     /// We are connected over the relay, which takes no streams now.
     Relay,
+    /// The two have no connection.
+    NoLink,
+    /// Its computer could not send us one more.
+    Failed,
+    /// Something this app does not know: a kind of stream from a newer one.
+    Unknown,
 }
 
 impl Held {
@@ -122,7 +131,10 @@ impl Held {
         match word {
             "many" => Some(Self::Many),
             "relay" => Some(Self::Relay),
-            _ => None,
+            NO_LINK => Some(Self::NoLink),
+            FAILED => Some(Self::Failed),
+            "live" | "paused" | "" => None,
+            _ => Some(Self::Unknown),
         }
     }
 }
@@ -291,6 +303,7 @@ fn msg_kind(m: &ServerMsg) -> String {
         ServerMsg::Task { .. } => "task".into(),
         ServerMsg::Created { .. } => "created".into(),
         ServerMsg::Locked { .. } => "locked".into(),
+        ServerMsg::Moved { .. } => "moved".into(),
         ServerMsg::Error { .. } => "error".into(),
     }
 }
@@ -373,7 +386,7 @@ impl Session {
     /// A session over `client`, with server messages arriving on `rx`.
     pub(crate) fn run(client: Arc<ServerClient>, rx: mpsc::Receiver<ServerMsg>, room: &str, name: &str, direct: bool) -> Result<(Arc<Self>, mpsc::Receiver<Event>), String> {
         let (tx, events) = mpsc::channel();
-        let me = PeerInfo { id: client.id, name: name.into(), streaming: false, hidden: client.hidden(), meets_hidden: true };
+        let me = PeerInfo { id: client.id, name: name.into(), streaming: false, hidden: client.hidden(), meets_hidden: true, about: None };
         // Names as shown: cleaned (`shown_name`), from the first list on (round 10 of the review).
         let mut peers: Vec<PeerInfo> = client.peers.iter().cloned().map(|mut p| {
             p.name = shown_name(&p.name, p.id);
@@ -491,7 +504,7 @@ impl Session {
     /// ways. Ends (Event::Lost) when the control connection closes.
     pub fn direct(control: Arc<crate::direct::Control>, name: &str, other_name: &str, inviter: bool) -> Result<(Arc<Self>, mpsc::Receiver<Event>), String> {
         let (me, other) = if inviter { (DIRECT_INVITER, DIRECT_INVITED) } else { (DIRECT_INVITED, DIRECT_INVITER) };
-        let (client, out) = ServerClient::local(me, vec![PeerInfo { id: other, name: shown_name(other_name, other), streaming: false, hidden: false, meets_hidden: true }]);
+        let (client, out) = ServerClient::local(me, vec![PeerInfo { id: other, name: shown_name(other_name, other), streaming: false, hidden: false, meets_hidden: true, about: None }]);
         let (tx, rx) = mpsc::channel::<ServerMsg>();
         // Ours to them, as the server's protocol.
         let c = control.clone();
@@ -509,7 +522,7 @@ impl Session {
         control.on_message(move |text| {
             let Ok(m) = protocol::parse_client(&text) else { return };
             let msg = match m {
-                ClientMsg::SetStreaming { streaming } => ServerMsg::PeerUpdated { peer: PeerInfo { id: other, name: other_name.clone(), streaming, hidden: false, meets_hidden: true } },
+                ClientMsg::SetStreaming { streaming, about } => ServerMsg::PeerUpdated { peer: PeerInfo { id: other, name: other_name.clone(), streaming, hidden: false, meets_hidden: true, about } },
                 ClientMsg::Subscribe { streamer, quality } if streamer == me => ServerMsg::SubscribeRequest { viewer: other, quality },
                 ClientMsg::Unsubscribe { streamer } if streamer == me => ServerMsg::UnsubscribeRequest { viewer: other },
                 ClientMsg::Signal { to, kind, payload } if to == me => ServerMsg::Signal { from: other, kind, payload },
@@ -531,6 +544,11 @@ impl Session {
             tx.lock().unwrap().take();
         });
         Self::run(client, rx, "direct", name, true)
+    }
+
+    /// `ServerClient::asks`.
+    pub fn asks(&self) -> Option<crate::group::Another> {
+        self.client.asks()
     }
 
     /// The connection to the server broke and is being made again.
@@ -614,7 +632,7 @@ impl Session {
             st.times.stream(Some(began.unwrap_or_else(since::now)));
         }
         self.sync_hidden(false);
-        self.client.send(ClientMsg::SetStreaming { streaming: true });
+        self.client.send(ClientMsg::SetStreaming { streaming: true, about: None });
         for id in self.others() {
             self.tell_live(id);
         }
@@ -659,7 +677,7 @@ impl Session {
             st.times.stream(None);
             st.host.take()
         };
-        self.client.send(ClientMsg::SetStreaming { streaming: false });
+        self.client.send(ClientMsg::SetStreaming { streaming: false, about: None });
         self.set_streaming_flag(false);
         if let Some(h) = host {
             h.stop();
@@ -1664,6 +1682,7 @@ impl Session {
                     if let Some(w) = w {
                         if k == VIA {
                             eprintln!("viewer: the stream of {from} comes over the one connection");
+                            *w.held.lock().unwrap() = None;
                         } else if k == STATE {
                             let held = Held::told(&payload);
                             if std::mem::replace(&mut *w.held.lock().unwrap(), held) != held {
@@ -1676,7 +1695,7 @@ impl Session {
                 }
             }
             // Taken before the queue (`run`).
-            ServerMsg::Relay { .. } | ServerMsg::Task { .. } | ServerMsg::Created { .. } | ServerMsg::Locked { .. } => {}
+            ServerMsg::Relay { .. } | ServerMsg::Task { .. } | ServerMsg::Created { .. } | ServerMsg::Locked { .. } | ServerMsg::Moved { .. } => {}
             ServerMsg::Error { message } => match protocol::is_no_peer(&message) {
                 // Something of ours was still on its way to someone who just left (a link being
                 // made anew to a phone whose app was closed, mostly): no news for the person. A
@@ -1971,10 +1990,12 @@ impl Session {
         let out: Arc<dyn Outbox> = Arc::new(Tagged { inner: self.client.to_peer(viewer), tag: TO_VIEWER });
         let Some(peer) = peer else {
             eprintln!("host: no pair's connection with {viewer}: no stream to it");
+            out.send(STATE, NO_LINK);
             return;
         };
         if !peer.allows(crate::link::Route::Video) {
             eprintln!("host: {viewer}: {RELAY_NO_STREAM}");
+            out.send(STATE, "relay");
             return;
         }
         let quality = want.map(|w| host.quality_for(Some(w), &peer));
@@ -2000,6 +2021,7 @@ impl Session {
             }
             Err(e) if host.refusal_quiet() => eprintln!("session: viewer {viewer} not added: {e}"),
             Err(e) => {
+                out.send(STATE, FAILED);
                 let _ = self.events.send(Event::Error(format!("cannot add viewer {viewer}: {e}")));
             }
         }
@@ -2042,7 +2064,7 @@ mod tests {
     /// of it is not shown, and what is really wrong is.
     #[test]
     fn a_message_to_who_just_left_is_no_error_to_show() {
-        let phone = PeerInfo { id: 2, name: "Ann".into(), streaming: false, hidden: false, meets_hidden: true };
+        let phone = PeerInfo { id: 2, name: "Ann".into(), streaming: false, hidden: false, meets_hidden: true, about: None };
         let (client, _out) = ServerClient::local(1, vec![phone]);
         let (server, rx) = mpsc::channel();
         let (_s, events) = Session::run(client, rx, "room", "Ann", false).unwrap();
@@ -2062,13 +2084,13 @@ mod tests {
     /// The words are those of web/src/stream.js (`relet`).
     #[test]
     fn a_streamer_says_why_no_picture_comes() {
-        assert_eq!(["many", "relay", "live", "paused", ""].map(Held::told), [Some(Held::Many), Some(Held::Relay), None, None, None]);
+        assert_eq!(["many", "relay", NO_LINK, FAILED, "for friends", "live", "paused", ""].map(Held::told), [Some(Held::Many), Some(Held::Relay), Some(Held::NoLink), Some(Held::Failed), Some(Held::Unknown), None, None, None]);
     }
 
     /// A friend on this version and one on 0.5.4, both in voice and one streaming before we came.
     #[test]
     fn times_are_taken_from_who_tells_them() {
-        let peer = |id, streaming| PeerInfo { id, name: format!("P{id}"), streaming, hidden: false, meets_hidden: true };
+        let peer = |id, streaming| PeerInfo { id, name: format!("P{id}"), streaming, hidden: false, meets_hidden: true, about: None };
         let (client, _out) = ServerClient::local(1, vec![peer(2, true), peer(3, true)]);
         let (server, rx) = mpsc::channel();
         let (s, _events) = Session::run(client, rx, "room", "Ann", false).unwrap();
@@ -2101,7 +2123,7 @@ mod tests {
     #[test]
     fn who_is_not_in_voice_is_told_what_is_off_too() {
         gst::init().unwrap();
-        let peer = |id| PeerInfo { id, name: format!("P{id}"), streaming: false, hidden: false, meets_hidden: true };
+        let peer = |id| PeerInfo { id, name: format!("P{id}"), streaming: false, hidden: false, meets_hidden: true, about: None };
         let (client, out) = ServerClient::local(1, vec![peer(2), peer(3)]);
         let (_server, rx) = mpsc::channel();
         let (s, _events) = Session::run(client, rx, "room", "Ann", false).unwrap();
@@ -2137,7 +2159,7 @@ mod tests {
     /// A friend whose app knows of hidden members and one on 0.5.4 (`protocol::PeerInfo`).
     #[test]
     fn a_hidden_one_is_gone_for_older_apps_and_shown_while_doing_something() {
-        let peer = |id, meets_hidden| PeerInfo { id, name: format!("P{id}"), streaming: false, hidden: false, meets_hidden };
+        let peer = |id, meets_hidden| PeerInfo { id, name: format!("P{id}"), streaming: false, hidden: false, meets_hidden, about: None };
         let (client, out) = ServerClient::local(1, vec![peer(2, true), peer(3, false)]);
         client.can_hide.store(true, Ordering::SeqCst);
         let (server, rx) = mpsc::channel();
@@ -2257,7 +2279,7 @@ mod tests {
     /// sat there, Eve left while there was no server.
     #[test]
     fn who_is_not_back_yet_is_still_here() {
-        let peer = |id, streaming| PeerInfo { id, name: format!("P{id}"), streaming, hidden: false, meets_hidden: true };
+        let peer = |id, streaming| PeerInfo { id, name: format!("P{id}"), streaming, hidden: false, meets_hidden: true, about: None };
         let all = vec![peer(2, true), peer(3, false), peer(4, false)];
         let (client, out) = ServerClient::local(1, all.clone());
         let (server, rx) = mpsc::channel();
@@ -2292,7 +2314,7 @@ mod tests {
             byes.set(byes.get() + out.try_iter().filter(|m| matches!(m, ClientMsg::Signal { kind, .. } if kind == "c/bye")).count());
             byes.get() == 2 && s.voice_members() == [2, 4]
         });
-        let welcome = |peers, restored| ServerMsg::Welcome { id: 1, room: String::new(), peers, title: None, token: None, relay: None, can_hide: true, can_create: None, restored };
+        let welcome = |peers, restored| ServerMsg::Welcome { id: 1, room: String::new(), peers, title: None, token: None, relay: None, can_hide: true, can_create: None, restored, others: vec![], sfu: None };
         server.send(welcome(vec![], true)).unwrap();
         // Once more, before all are back: a server that keeps places knows no more than this.
         server.send(welcome(vec![peer(3, false)], false)).unwrap();

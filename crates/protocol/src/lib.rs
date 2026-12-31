@@ -15,6 +15,8 @@ pub const MAX_NAME_LEN: usize = 32;
 pub const MAX_ROOM_LEN: usize = 64;
 /// A room's display name; the room itself is its code (or, in older clients, its name).
 pub const MAX_TITLE_LEN: usize = 48;
+/// What a member says of its stream (`PeerInfo::about`).
+pub const MAX_ABOUT_LEN: usize = 256;
 /// SDP offers are a few KB; anything far larger is not signaling.
 pub const MAX_PAYLOAD_LEN: usize = 64 * 1024;
 
@@ -31,6 +33,9 @@ pub struct PeerInfo {
     /// reach each other.
     #[serde(default, skip_serializing_if = "is_false")]
     pub meets_hidden: bool,
+    /// What the member said of its stream (`ClientMsg::SetStreaming`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -77,6 +82,10 @@ pub enum ClientMsg {
         /// it anew (`Welcome::restored`). An older server passes it over.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         back: Option<Back>,
+        /// This app goes where `ServerMsg::Moved` sends it; None: an app from before 0.6.5. In it,
+        /// the addresses of this group's servers that did not answer just now.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tried: Option<Vec<String>>,
     },
     /// Before `Join`: asks for a new room's code. The server answers with a task (`ServerMsg::Task`),
     /// and to the same with its `answer`, with `ServerMsg::Created`. A server before 0.7 answers with
@@ -100,7 +109,13 @@ pub enum ClientMsg {
     /// reconnect.
     Leave,
     /// Announces whether this peer offers a stream others can watch.
-    SetStreaming { streaming: bool },
+    /// `about`: what kind of stream it is, for the other apps: the server passes it on unread, so that
+    /// new kinds need no new server. One longer than `MAX_ABOUT_LEN` is passed over.
+    SetStreaming {
+        streaming: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        about: Option<String>,
+    },
     /// Hides us in the room, or shows us again. Only to a server whose Welcome says
     /// `can_hide`: an older one answers with an error.
     SetHidden { hidden: bool },
@@ -141,10 +156,16 @@ pub struct Back {
     pub only: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub streaming: bool,
+    /// Of the stream, as `ClientMsg::SetStreaming` says it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
     /// We asked for the relay: its rules are told to us when they change.
     #[serde(skip_serializing_if = "is_false")]
     pub relay: bool,
 }
+
+/// To an app that does not know `ServerMsg::Moved`: this server is being taken out of use.
+pub const LEAVING: &str = "this server is going away, try again later";
 
 /// The refusal of a `Back::only` whose place is gone.
 pub const PLACE_GONE: &str = "that place is gone";
@@ -176,7 +197,18 @@ pub enum ServerMsg {
         /// Whoever is not in `peers` yet may be on the way back too (`GATHER`).
         #[serde(default, skip_serializing_if = "is_false")]
         restored: bool,
+        /// Other servers of this one's group, the next for this room first: where to ask for it
+        /// when this one does not answer.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        others: Vec<String>,
+        /// The server has an SFU for us; None: it has none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sfu: Option<Sfu>,
     },
+    /// The room is on another server of the group (`wss://host/ws`): the answer to a `Join`, or
+    /// comes to everyone in a room that goes there, with their places in it. Nothing comes after it.
+    /// Only to an app that said `Join::tried`.
+    Moved { to: String },
     /// To make a room, find the answer to this (`make::solve`): it is taken once, here.
     Task { task: String, bits: u32 },
     /// Answers `ClientMsg::Create`: nobody else has this code. The connection still waits for a `Join`.
@@ -208,6 +240,14 @@ pub enum ServerMsg {
         login: Option<relay::Login>,
     },
     Error { message: String },
+}
+
+/// A server that takes a stream once and gives it to all who watch. No server has one yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sfu {
+    /// We may send our stream through it.
+    #[serde(default)]
+    pub publish: bool,
 }
 
 impl ClientMsg {
@@ -328,9 +368,23 @@ pub mod relay {
         Off,
     }
 
+    /// A word from a newer server that this app does not know is taken for `careful`: it would
+    /// fail the whole Welcome, and so the way into the room.
+    fn known<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D, careful: T) -> Result<T, D::Error> {
+        Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or(careful))
+    }
+
+    fn order<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Order, D::Error> {
+        known(d, Order::DirectFirst)
+    }
+
+    fn level<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Level, D::Error> {
+        known(d, Level::Limited)
+    }
+
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub struct Rules {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "order")]
         pub order: Order,
         /// How long a pair stays on the relay before it tries a direct connection beside it.
         #[serde(default = "retry_secs")]
@@ -342,7 +396,7 @@ pub mod relay {
         /// What may go through now, at the current level.
         #[serde(default)]
         pub allow: Allow,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "level")]
         pub level: Level,
         /// Percent of the period's traffic used; None: no limit set, or not known yet.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -561,6 +615,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn new_words_of_a_newer_server_do_not_keep_us_out() {
+        let ServerMsg::Welcome { peers, relay: Some(r), sfu, .. } = parse_server(r#"{"type":"welcome","id":1,"room":"r","peers":[{"id":2,"name":"A","streaming":true,"about":"friends","new":[1]}],"relay":{"order":"by_moon","level":"frozen","allow":{"chat":true}},"sfu":{"publish":true,"kind":"new"}}"#).unwrap() else { panic!() };
+        assert_eq!((r.order, r.level, r.allow.chat), (relay::Order::DirectFirst, relay::Level::Limited, true));
+        assert_eq!((sfu, peers[0].about.as_deref()), (Some(Sfu { publish: true }), Some("friends")));
+        let r: relay::Rules = serde_json::from_str(r#"{"order":"turn_first","level":"off"}"#).unwrap();
+        assert_eq!((r.order, r.level), (relay::Order::TurnFirst, relay::Level::Off));
+    }
+
+    #[test]
     fn service_rooms_are_known_by_their_names() {
         use service::{kind, Kind};
         assert_eq!(kind("handover-GT7GSGEHZY96"), Some(Kind::Handover));
@@ -583,14 +646,14 @@ mod tests {
     /// What a place was like is said only beside one, and what older sides write is unchanged.
     #[test]
     fn a_place_on_the_way_back() {
-        let back = Back { only: true, streaming: true, relay: false };
-        let join = |back| ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None, pass: vec![], hidden: None, lock: None, back };
+        let back = Back { only: true, streaming: true, about: None, relay: false };
+        let join = |back| ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None, pass: vec![], hidden: None, lock: None, back, tried: None };
         assert_eq!(join(None).to_json(), r#"{"type":"join","room":"r","name":"n"}"#);
         assert_eq!(join(Some(back.clone())).to_json(), r#"{"type":"join","room":"r","name":"n","back":{"only":true,"streaming":true}}"#);
         assert_eq!(parse_client(&join(Some(back.clone())).to_json()).unwrap(), join(Some(back)));
         // As the web app writes it, and with something newer in it.
         assert_eq!(parse_client(r#"{"type":"join","room":"r","name":"n","back":{"newer":1}}"#).unwrap(), join(Some(Back::default())));
-        let w = |restored| ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: None, token: None, relay: None, can_hide: false, can_create: None, restored };
+        let w = |restored| ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: None, token: None, relay: None, can_hide: false, can_create: None, restored, others: vec![], sfu: None };
         assert_eq!(w(false).to_json(), r#"{"type":"welcome","id":1,"room":"r","peers":[]}"#);
         assert_eq!(parse_server(&w(true).to_json()).unwrap(), w(true));
     }
@@ -599,7 +662,7 @@ mod tests {
     fn round_trip() {
         let m = ClientMsg::Signal { to: 3, kind: "offer".into(), payload: "v=0\r\n".into() };
         assert_eq!(parse_client(&m.to_json()).unwrap(), m);
-        let s = ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: Some("Friends".into()), token: Some("t".into()), relay: None, can_hide: false, can_create: None, restored: false };
+        let s = ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: Some("Friends".into()), token: Some("t".into()), relay: None, can_hide: false, can_create: None, restored: false, others: vec![], sfu: None };
         assert_eq!(parse_server(&s.to_json()).unwrap(), s);
     }
 
@@ -613,7 +676,7 @@ mod tests {
         assert_eq!(parse_client(r#"{"type":"subscribe","streamer":7}"#).unwrap(), m);
         assert_eq!(
             parse_client(r#"{"type":"join","room":"r","name":"n"}"#).unwrap(),
-            ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None, pass: vec![], hidden: None, lock: None, back: None }
+            ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None, pass: vec![], hidden: None, lock: None, back: None, tried: None }
         );
         assert_eq!(parse_client(r#"{"type":"create"}"#).unwrap(), ClientMsg::Create { answer: None, locked: false });
         assert!(matches!(parse_server(r#"{"type":"welcome","id":1,"room":"r","peers":[]}"#).unwrap(), ServerMsg::Welcome { title: None, .. }));
@@ -621,7 +684,7 @@ mod tests {
 
     #[test]
     fn who_does_not_hide_writes_what_older_ones_know() {
-        let p = |hidden, meets_hidden| PeerInfo { id: 1, name: "n".into(), streaming: false, hidden, meets_hidden };
+        let p = |hidden, meets_hidden| PeerInfo { id: 1, name: "n".into(), streaming: false, hidden, meets_hidden, about: None };
         assert_eq!(ServerMsg::PeerJoined { peer: p(false, false) }.to_json(), r#"{"type":"peer_joined","peer":{"id":1,"name":"n","streaming":false}}"#);
         assert_eq!(serde_json::from_str::<PeerInfo>(r#"{"id":1,"name":"n","streaming":false}"#).unwrap(), p(false, false));
         assert_eq!(serde_json::from_str::<PeerInfo>(&serde_json::to_string(&p(true, true)).unwrap()).unwrap(), p(true, true));
@@ -642,7 +705,7 @@ mod tests {
         let shown = format!("{m:?}");
         assert!(!shown.contains("s3cret") && !shown.contains("user-name"), "{shown}");
         // A server without a relay writes the Welcome older clients know.
-        let w = |relay| ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: None, token: None, relay, can_hide: false, can_create: None, restored: false };
+        let w = |relay| ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: None, token: None, relay, can_hide: false, can_create: None, restored: false, others: vec![], sfu: None };
         assert_eq!(w(None).to_json(), r#"{"type":"welcome","id":1,"room":"r","peers":[]}"#);
         assert_eq!(parse_server(&w(Some(rules.clone())).to_json()).unwrap(), w(Some(rules)));
         // An app from before a new rule passes it over, and keeps to those it knows.

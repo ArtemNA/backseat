@@ -735,7 +735,7 @@ mod tests {
         let at = first.0.to_string();
         let url = format!("ws://{at}/ws");
         let [ann, bob, eve] = ["Ann", "Bob", "Eve"].map(|n| Member::of(ServerClient::join(&url, "room", n).unwrap()));
-        ann.client.send(ClientMsg::SetStreaming { streaming: true });
+        ann.client.send(ClientMsg::SetStreaming { streaming: true, about: None });
         bob.until("stream", |m| matches!(m, ServerMsg::PeerUpdated { peer } if peer.streaming).then_some(()));
         bob.client.send(ClientMsg::Subscribe { streamer: ann.client.id, quality: None });
         ann.until("viewer", |m| matches!(m, ServerMsg::SubscribeRequest { .. }).then_some(()));
@@ -752,7 +752,7 @@ mod tests {
         for m in [&ann, &bob] {
             assert!(m.client.reconnecting.load(std::sync::atomic::Ordering::SeqCst));
         }
-        ann.client.send(ClientMsg::SetStreaming { streaming: false });
+        ann.client.send(ClientMsg::SetStreaming { streaming: false, about: None });
         let _second = Mortal::at(&at);
         let back = |m: &Member| {
             m.until("same place", |s| match s {
@@ -839,7 +839,7 @@ mod tests {
             }
         };
         until("no link", &up);
-        ann.client.send(ClientMsg::SetStreaming { streaming: true });
+        ann.client.send(ClientMsg::SetStreaming { streaming: true, about: None });
         until("no stream", &|| bob.peers().iter().any(|p| p.id == ann.id && p.streaming));
         let cfg = config::ViewerConfig { headless: true, audio: false, ..Default::default() };
         bob.watch(ann.id, cfg, Some("720p30 2000".into())).unwrap();

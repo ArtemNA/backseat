@@ -1,13 +1,22 @@
 // A place in a room on the signaling server (crates/protocol): joins, says it is alive, and
 // takes the same place back when the connection breaks.
 
+import { asking, Way } from './group.js';
 import { dial } from './lines.js';
 
 const ALIVE_MS = 1000;
+/** Rooms the apps make for themselves (crates/protocol, `service`). */
+const SERVICE = /^(devices|handover)-[0-9A-Z]{12}$/;
 /** After a good connection the first try is at once. */
 const RETRY_MS = [500, 1000, 2000, 5000, 10000];
 /** What the server says as a room ends or was deleted (crates/protocol, `temp::ENDED`); then it drops everyone. */
 export const ENDED = 'temporary room ended';
+/** What a server says that cannot let anyone in for now (`temp::STARTING`, `LEAVING`): asked again, or another one is. */
+const NOT_NOW = ['the server is starting, try again', 'this server is going away, try again later'];
+/** One of several servers that says nothing for so long is taken for down. */
+const SILENT_MS = 5000;
+/** A server with no answer for so long: the user is asked whether to go to another of its group. */
+const ASK_AFTER_MS = 8000;
 /** A connection that lasted so long was a good one: the next tries are quick again. */
 const GOOD_MS = 30_000;
 /** For so long after a server that had to make our place anew, whoever is not back there yet is taken for here (the app's `GATHER`). */
@@ -20,7 +29,7 @@ const GATHER_MS = 60_000;
  * `relay` {rules, login} (crates/protocol, `relay`), `subscribe` {viewer, quality} and `unsubscribe` {viewer} (to our stream), `left` (an id), `signal` {from, kind, payload}, `error` (text), `ended` (the room did, with us in it: everyone is said to have left), `down` (ms until the next try).
  */
 export class Room extends EventTarget {
-  #url; #join; #pass; #ws; #alive; #retry; #resume = null; #tries = 0; #since = null; #closed = false; #quick = false; #away = false; #waits = false; #hide; #came = false;
+  #way; #join; #pass; #ws; #alive; #retry; #resume = null; #tries = 0; #since = null; #closed = false; #quick = false; #away = false; #waits = false; #hide; #came = false; #silent; #silentSince = null; #asked = false;
   /** What the server knows of our place, and those not back on it since it went down. */
   #streaming = false; #relay = false; #awaited = new Set(); #gather;
 
@@ -38,10 +47,13 @@ export class Room extends EventTarget {
     super();
     this.#hide = hide;
     this.#pass = pass;
-    this.#url = url;
+    this.#way = new Way(url, SERVICE.test(room));
     this.#join = { type: 'join', room, name, ...(title ? { title } : {}) };
     this.#connect();
   }
+
+  /** The address of the server the room is on: not always the one it is saved with. */
+  get url() { return this.#way.url; }
 
   /** What tells the server that a request is this member's: {id, token}; null when not in. */
   get place() { return this.#resume; }
@@ -78,6 +90,7 @@ export class Room extends EventTarget {
     this.#closed = true;
     clearTimeout(this.#retry);
     clearTimeout(this.#gather);
+    clearTimeout(this.#silent);
     this.send({ type: 'leave' });
     this.#ws?.close();
   }
@@ -86,6 +99,7 @@ export class Room extends EventTarget {
   pause() {
     if (this.#closed || this.#away) return;
     this.#away = true;
+    this.#silentSince = null;
     clearTimeout(this.#retry);
     this.send({ type: 'leave' });
     this.#resume = null;
@@ -103,6 +117,20 @@ export class Room extends EventTarget {
     this.#later();
   }
 
+  /** The user agreed to go to the other server (`group.js`, `another`). */
+  agree() {
+    if (this.#closed || this.#away || !this.#asked) return;
+    this.#asked = false;
+    this.#way.agree();
+    clearTimeout(this.#retry);
+    // One that is on its way still.
+    const ws = this.#ws;
+    this.#ws = null;
+    this.#lost();
+    this.#connect();
+    ws?.close();
+  }
+
   /** The person is back at the page: a try that waits is made now. */
   hurry() {
     if (this.#closed || this.#away || !this.#waits) return;
@@ -116,23 +144,42 @@ export class Room extends EventTarget {
 
   #connect() {
     this.#waits = false;
+    clearTimeout(this.#silent);
     let ws;
-    try { ws = this.#ws = dial(this.#url); } catch (error) {
+    try { ws = this.#ws = dial(this.#way.at); } catch (error) {
       // An address no page may ask: a plain ws:// from one that came over https. The other rooms go on.
       queueMicrotask(() => this.#emit('error', error.message));
       return;
     }
     ws.onopen = () => {
+      if (ws !== this.#ws) return;
       this.#came = this.#hide;
-      this.send({ ...this.#join, hidden: this.#came, ...this.#resume && { resume: this.#resume, back: this.#back }, ...this.#pass && { pass: this.#pass() } });
+      this.send({ ...this.#join, hidden: this.#came, tried: this.#way.tried, ...this.#resume && { resume: this.#resume, back: this.#back }, ...this.#pass && { pass: this.#pass() } });
       this.#alive = setInterval(() => this.send({ type: 'alive' }), ALIVE_MS);
     };
-    ws.onmessage = event => this.#take(event.data);
-    ws.onclose = () => {
+    ws.onmessage = event => ws === this.#ws && this.#take(event.data);
+    const over = () => {
       if (ws !== this.#ws) return;
+      const was = this.#since !== null;
+      this.#ws = null;
       this.#lost();
-      if (!this.#closed && !this.#away) this.#later();
+      if (this.#closed || this.#away) return;
+      if (!was && this.#way.failed()) return this.#connect();
+      this.#later();
+      // Not for a server that is back in a moment, nor with no network here. It is tried on meanwhile.
+      if (globalThis.navigator?.onLine === false) this.#silentSince = null;
+      else this.#silentSince ??= Date.now();
+      const other = !this.#asked && this.#silentSince !== null && Date.now() - this.#silentSince >= ASK_AFTER_MS && this.#way.other;
+      if (other) {
+        this.#asked = true;
+        this.#emit('error', asking(other, true));
+      }
     };
+    ws.onclose = over;
+    if (this.#way.more || this.#way.other) this.#silent = setTimeout(() => {
+      over();
+      ws.close();
+    }, SILENT_MS);
   }
 
   /** Our place, for a server that has to make it anew (crates/protocol, `Back`). */
@@ -152,8 +199,25 @@ export class Room extends EventTarget {
     this.#emit('left', id);
   }
 
+  /** The room is on the server `to`. */
+  #moved(to) {
+    const ws = this.#ws;
+    this.#ws = null;
+    this.#lost();
+    const how = this.#way.sent(to);
+    if (how === 'go') this.#connect();
+    else this.#later();
+    // (Asked again meanwhile: the room may come back.)
+    if (how === 'asked') {
+      this.#asked = true;
+      this.#emit('error', asking(new URL(to).host, false));
+    }
+    ws.close();
+  }
+
   #lost() {
     clearInterval(this.#alive);
+    clearTimeout(this.#silent);
     // Nobody can come back while there is no server.
     clearTimeout(this.#gather);
     if (this.#since !== null && Date.now() - this.#since >= GOOD_MS) [this.#tries, this.#quick] = [0, true];
@@ -172,6 +236,9 @@ export class Room extends EventTarget {
   #take(text) {
     let m;
     try { m = JSON.parse(text); } catch { return; }
+    // It is there, whatever it says.
+    clearTimeout(this.#silent);
+    this.#silentSince = null;
     if (m.type === 'welcome') {
       const resumed = m.id === this.id;
       const before = this.peers;
@@ -180,6 +247,8 @@ export class Room extends EventTarget {
       this.hidden = this.canHide && this.#came;
       this.id = m.id;
       this.#since = Date.now();
+      this.#asked = false;
+      this.#way.arrived(m.others);
       this.#resume = m.token ? { id: m.id, token: m.token } : null;
       this.peers = new Map(m.peers.filter(p => p.id !== m.id).map(p => [p.id, p]));
       // The server went down: who was here is on the way back too, and what goes between us goes on.
@@ -209,6 +278,10 @@ export class Room extends EventTarget {
       this.#emit('unsubscribe', { viewer: m.viewer });
     } else if (m.type === 'relay') {
       this.#emit('relay', { rules: m.rules, login: m.login ?? null });
+    } else if (m.type === 'moved') {
+      this.#moved(m.to);
+    } else if (m.type === 'error' && NOT_NOW.includes(m.message)) {
+      this.#ws.close();
     } else if (m.type === 'error') {
       // The server says nothing more after it, not even who left. Tried on: it may be opened again.
       if (m.message === ENDED && this.id !== null) {
@@ -217,6 +290,8 @@ export class Room extends EventTarget {
         for (const id of [...this.peers.keys()]) this.#gone(id);
         [this.id, this.#resume] = [null, null];
       }
+      // (It takes the place of a question.)
+      this.#asked = false;
       this.#emit('error', m.message);
     }
   }

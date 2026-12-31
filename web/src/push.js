@@ -106,15 +106,15 @@ export async function authorization(to, now = Date.now()) {
 }
 
 /**
- * What `RoomChat` takes as `sender`: gives a notification to the signaling server at `url`
- * (ws:// or wss://) as the member who is in `room`; {status, retryAfter} of the push service.
+ * What `RoomChat` takes as `sender`: gives a notification to the signaling server of `room`
+ * as the member who is in it; {status, retryAfter} of the push service.
  */
-export function sender(url, room) {
-  const to = new URL('push', url.replace(/^ws/, 'http'));
+export function sender(room) {
   return async job => {
     if (!room.place) return { status: 0 };
     const body = await encrypt(job.to, toBytes(job.body));
     const ask = { ...room.place, endpoint: job.to.endpoint, authorization: await authorization(job.to), ttl: job.ttl, body: Array.from(body, b => b.toString(16).padStart(2, '0')).join('') };
+    const to = new URL('push', room.url.replace(/^ws/, 'http'));
     // As plain text: another type would make the browser ask the server first.
     const answer = await fetch(to, { method: 'POST', body: JSON.stringify(ask), credentials: 'omit', referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(30_000) });
     // The server's own refusal ("too many", "busy", not in the room yet): later.

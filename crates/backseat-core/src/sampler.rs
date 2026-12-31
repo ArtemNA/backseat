@@ -319,6 +319,15 @@ fn held_text(held: Held) -> &'static str {
         (Held::Relay, "uk") => "Ви з'єднані через сервер, а він зараз стрімів не пропускає.",
         (Held::Relay, "ru") => "Вы соединены через сервер, а он сейчас стримов не пропускает.",
         (Held::Relay, _) => "You are connected over the relay server, and it takes no streams now.",
+        (Held::NoLink, "uk") => "Немає з'єднання зі стримером, тож показати стрім не вийшло.",
+        (Held::NoLink, "ru") => "Нет соединения со стримером, поэтому показать стрим не вышло.",
+        (Held::NoLink, _) => "There is no connection with the streamer, so the stream cannot be shown.",
+        (Held::Failed, "uk") => "Комп'ютер стримера не зміг надіслати цей стрім.",
+        (Held::Failed, "ru") => "Компьютер стримера не смог отправить этот стрим.",
+        (Held::Failed, _) => "The streamer's computer could not send this stream.",
+        (Held::Unknown, "uk") => "Цей стрім тут не показати. Онови Backseat.",
+        (Held::Unknown, "ru") => "Этот стрим здесь не показать. Обнови Backseat.",
+        (Held::Unknown, _) => "This stream cannot be shown here. Update Backseat.",
     }
 }
 

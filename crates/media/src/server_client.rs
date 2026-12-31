@@ -7,6 +7,7 @@
 //! it is away; a friend's stream ended (and the app crashed) when the hosting's TLS connection
 //! broke once. Only a server that is there and no longer has our place ends it.
 
+use crate::group::Way;
 use crate::lines::{dial, Conn, Got};
 use crate::signal::Outbox;
 use protocol::{Back, ClientMsg, PeerId, PeerInfo, Resume, ServerMsg};
@@ -24,8 +25,13 @@ pub(crate) type Ws = WebSocket<MaybeTlsStream<TcpStream>>;
 /// message to someone that waited longer says nothing any more, and a refusal later is final if we
 /// have a link with nobody.
 const RESUME_FOR: Duration = Duration::from_secs(15);
+/// How long a join waits for servers that are starting.
+const STARTING_FOR: Duration = Duration::from_secs(15);
 /// With no server for longer than this we go on only while a link with someone is up (`linked`).
 const OUTAGE: Duration = Duration::from_secs(600);
+
+/// So long after a server went silent the user is asked whether to go to another (`group::Another`).
+const ASKED_AFTER: Duration = Duration::from_secs(8);
 
 /// How long until the next try, `gone` after the break. Not the same for all: everybody's
 /// connection breaks at once when a server goes down.
@@ -64,7 +70,7 @@ pub(crate) fn read_out(s: &mut TcpStream) {
     }
 }
 
-struct Welcomed {
+pub(crate) struct Welcomed {
     id: PeerId,
     peers: Vec<PeerInfo>,
     title: Option<String>,
@@ -73,14 +79,20 @@ struct Welcomed {
     can_hide: bool,
     can_create: Option<bool>,
     restored: bool,
+    /// The other servers of its group (`group`).
+    pub others: Vec<String>,
 }
 
 /// Why there is no place for us.
-enum No {
+pub(crate) enum No {
     /// The server said so.
     Refused(String),
-    /// It was not reached, or said nothing.
+    /// It was not reached, said nothing, or cannot say yet.
     Server(String),
+    /// The room is on the server at this address.
+    Elsewhere(String),
+    /// It is on another host, or may be, which the user has not agreed to (`group::Another`): the whole error.
+    Asks(String),
 }
 
 impl From<No> for String {
@@ -88,6 +100,8 @@ impl From<No> for String {
         match n {
             No::Refused(m) => format!("server refused join: {m}"),
             No::Server(e) => e,
+            No::Elsewhere(to) => format!("the room is on another server, {to}"),
+            No::Asks(e) => e,
         }
     }
 }
@@ -125,7 +139,7 @@ pub(crate) fn open(url: &str) -> Result<Ws, String> {
     Err(last)
 }
 
-fn connect(url: &str, join: &ClientMsg) -> Result<(Conn, Welcomed), No> {
+pub(crate) fn connect(url: &str, join: &ClientMsg) -> Result<(Conn, Welcomed), No> {
     let mut conn = dial(url, &join.to_json())?;
     // A server that keeps talking but never welcomes us is no server either.
     let until = Instant::now() + HANDSHAKE_TIMEOUT;
@@ -135,7 +149,9 @@ fn connect(url: &str, join: &ClientMsg) -> Result<(Conn, Welcomed), No> {
         }
         match conn.read()? {
             Got::Text(t) => match protocol::parse_server(&t)? {
-                ServerMsg::Welcome { id, peers, title, token, relay, can_hide, can_create, restored, .. } => break Welcomed { id, peers, title, token, relay, can_hide, can_create, restored },
+                ServerMsg::Welcome { id, peers, title, token, relay, can_hide, can_create, restored, others, .. } => break Welcomed { id, peers, title, token, relay, can_hide, can_create, restored, others },
+                ServerMsg::Moved { to } => return Err(No::Elsewhere(to)),
+                ServerMsg::Error { message } if message == protocol::temp::STARTING || message == protocol::LEAVING => return Err(No::Server(message)),
                 ServerMsg::Error { message } => return Err(No::Refused(message)),
                 _ => continue,
             },
@@ -168,6 +184,8 @@ enum End {
     Left,
     /// The connection broke.
     Broken,
+    /// The room went to the server at this address, and our place with it.
+    Moved(String),
     /// Nobody reads server messages any more.
     Gone,
 }
@@ -179,7 +197,7 @@ struct Place(Back);
 impl Place {
     fn sent(&mut self, m: &ClientMsg) {
         match m {
-            ClientMsg::SetStreaming { streaming } => self.0.streaming = *streaming,
+            ClientMsg::SetStreaming { streaming, about } => (self.0.streaming, self.0.about) = (*streaming, about.clone()),
             ClientMsg::Relay => self.0.relay = true,
             _ => {}
         }
@@ -285,6 +303,10 @@ fn pump(conn: &mut Conn, out: &mut Out, in_tx: &mpsc::Sender<ServerMsg>, break_a
                     conn.close();
                     return End::Left;
                 }
+                Ok(ServerMsg::Moved { to }) => {
+                    conn.close();
+                    return End::Moved(to);
+                }
                 Ok(m) => {
                     if in_tx.send(m).is_err() {
                         return End::Gone;
@@ -325,6 +347,8 @@ pub struct ServerClient {
     keep_place: Arc<std::sync::atomic::AtomicBool>,
     /// Whether a link with someone in the room is up (`OUTAGE`).
     linked: Arc<std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>>,
+    /// While the connection is made again (`asks`).
+    asks: Arc<std::sync::Mutex<Option<crate::group::Another>>>,
     thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -346,17 +370,25 @@ impl ServerClient {
     /// The server gives a new place when that one is gone.
     /// `hidden`: we come in hidden (`protocol::PeerInfo::hidden`), where the server can do that.
     pub fn join_resuming(url: &str, room: &str, name: &str, title: Option<&str>, resume: Option<Resume>, hidden: bool) -> Result<(Arc<Self>, mpsc::Receiver<ServerMsg>), String> {
-        Self::join_as(url, ClientMsg::Join { room: room.into(), name: name.into(), title: title.map(String::from), resume, pass: vec![], hidden: Some(hidden), lock: None, back: None })
+        Self::join_as(url, ClientMsg::Join { room: room.into(), name: name.into(), title: title.map(String::from), resume, pass: vec![], hidden: Some(hidden), lock: None, back: None, tried: None })
     }
 
     /// Joins a room of `protocol::service`; `pass`: the codes of our rooms on this server.
     pub fn join_service(url: &str, room: &str, name: &str, pass: Vec<String>) -> Result<(Arc<Self>, mpsc::Receiver<ServerMsg>), String> {
-        Self::join_as(url, ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume: None, pass, hidden: None, lock: None, back: None })
+        Self::join_as(url, ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume: None, pass, hidden: None, lock: None, back: None, tried: None })
     }
 
     /// `join`: a `ClientMsg::Join`.
     fn join_as(url: &str, mut join: ClientMsg) -> Result<(Arc<Self>, mpsc::Receiver<ServerMsg>), String> {
-        let (mut conn, w) = connect(url, &join)?;
+        let mut way = Way::new(url).free(matches!(&join, ClientMsg::Join { room, .. } if protocol::service::kind(room).is_some()));
+        let begun = Instant::now();
+        let (mut conn, w) = loop {
+            match way.enter(&join) {
+                // It has just started, or the servers are finding out who takes the room.
+                Err(No::Server(m)) if m == protocol::temp::STARTING && begun.elapsed() < STARTING_FOR => std::thread::sleep(Duration::from_millis(500)),
+                r => break r?,
+            }
+        };
         let wanted = match &mut join {
             ClientMsg::Join { resume, .. } => resume.take().map(|r| r.id),
             _ => None,
@@ -368,7 +400,6 @@ impl ServerClient {
         let resumed = wanted == Some(id);
         let (out_tx, out_rx) = mpsc::channel::<ClientMsg>();
         let (in_tx, in_rx) = mpsc::channel::<ServerMsg>();
-        let url = url.to_string();
         let reconnecting = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let again_flag = reconnecting.clone();
         let keep_place = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -377,6 +408,8 @@ impl ServerClient {
         let rtt = rtt_ms.clone();
         let linked: Arc<std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>> = Arc::default();
         let links = linked.clone();
+        let asks: Arc<std::sync::Mutex<Option<crate::group::Another>>> = Arc::default();
+        let ask = asks.clone();
         let mut out = Out { rx: out_rx, waiting: VecDeque::new(), place: Place::default() };
         let mut title = w.title.clone();
         let mut break_at = std::env::var("STREAMER_DEBUG_SIGNALING_BREAK_AT")
@@ -386,23 +419,32 @@ impl ServerClient {
         let thread = std::thread::Builder::new()
             .name("signaling".into())
             .spawn(move || loop {
+                // Sent to another server: there at once.
+                let mut at_once = false;
                 match pump(&mut conn, &mut out, &in_tx, &mut break_at, &keep, &rtt) {
                     End::Left | End::Gone => {
                         conn.finish();
                         return;
                     }
                     End::Broken => {}
+                    End::Moved(to) => {
+                        eprintln!("signaling: the room goes to the server {}", crate::group::host(&to));
+                        // (Not there without the user's word: then that is asked for at once.)
+                        way.sent(&to);
+                        at_once = true;
+                    }
                 }
                 // A server older than 0.1.6 gives no token: nothing to resume.
                 let Some(token) = token.clone() else { return };
                 let ClientMsg::Join { room, name, title: asked, pass, hidden: knows, lock, .. } = join.clone() else { return };
                 let back = Some(Back { only: true, ..out.place.0.clone() });
-                let mut again = ClientMsg::Join { room, name, title: title.clone().or(asked), resume: Some(Resume { id, token }), pass, hidden: knows, lock, back };
+                let mut again = ClientMsg::Join { room, name, title: title.clone().or(asked), resume: Some(Resume { id, token }), pass, hidden: knows, lock, back, tried: None };
                 let broke = Instant::now();
                 let mut said = broke;
+                let sent = at_once;
                 again_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 let resumed = 'tries: loop {
-                    let next = Instant::now() + pause(broke.elapsed());
+                    let next = Instant::now() + if std::mem::take(&mut at_once) { Duration::ZERO } else { pause(broke.elapsed()) };
                     while Instant::now() < next {
                         std::thread::sleep(Duration::from_millis(50));
                         // Left meanwhile. The server may still have our place, and is told if it
@@ -420,7 +462,13 @@ impl ServerClient {
                     if let ClientMsg::Join { hidden: Some(h), .. } = &mut again {
                         *h = hide.load(std::sync::atomic::Ordering::SeqCst);
                     }
-                    match connect(&url, &again) {
+                    let got = way.enter(&again);
+                    *ask.lock().unwrap() = match &got {
+                        // (Not for a server that is back in a moment.)
+                        Err(No::Asks(e)) if sent || broke.elapsed() >= ASKED_AFTER => crate::group::another(e),
+                        _ => None,
+                    };
+                    match got {
                         Ok((s, w)) if w.id == id => break Some((s, w)),
                         Ok((mut s, w)) => {
                             // A server before 0.6.5 that no longer had our place: this is a new member.
@@ -457,26 +505,31 @@ impl ServerClient {
                 conn = s;
                 title = w.title.clone().or(title);
                 can.store(w.can_hide, std::sync::atomic::Ordering::SeqCst);
-                let welcome = ServerMsg::Welcome { id, room: String::new(), peers: w.peers, title: w.title, token: w.token, relay: w.relay, can_hide: w.can_hide, can_create: w.can_create, restored: w.restored };
+                let welcome = ServerMsg::Welcome { id, room: String::new(), peers: w.peers, title: w.title, token: w.token, relay: w.relay, can_hide: w.can_hide, can_create: w.can_create, restored: w.restored, others: vec![], sfu: None };
                 if in_tx.send(welcome).is_err() {
                     return;
                 }
             })
             .unwrap();
         let resume = w.token.clone().map(|token| Resume { id, token });
-        Ok((Arc::new(Self { out: out_tx, id, peers: w.peers, title: w.title, relay: w.relay, resume, resumed, can_hide, hidden, reconnecting, rtt_ms, keep_place, linked, thread: std::sync::Mutex::new(Some(thread)) }), in_rx))
+        Ok((Arc::new(Self { out: out_tx, id, peers: w.peers, title: w.title, relay: w.relay, resume, resumed, can_hide, hidden, reconnecting, rtt_ms, keep_place, linked, asks, thread: std::sync::Mutex::new(Some(thread)) }), in_rx))
     }
 
     /// A client with no server, for a direct session: what it is asked to send comes out of
     /// the returned receiver, for the direct link to carry.
     pub fn local(id: PeerId, peers: Vec<PeerInfo>) -> (Arc<Self>, mpsc::Receiver<ClientMsg>) {
         let (out, rx) = mpsc::channel();
-        (Arc::new(Self { out, id, peers, title: None, relay: None, resume: None, resumed: false, can_hide: Arc::default(), hidden: Arc::default(), reconnecting: Arc::default(), rtt_ms: Arc::default(), keep_place: Arc::default(), linked: Arc::default(), thread: std::sync::Mutex::new(None) }), rx)
+        (Arc::new(Self { out, id, peers, title: None, relay: None, resume: None, resumed: false, can_hide: Arc::default(), hidden: Arc::default(), reconnecting: Arc::default(), rtt_ms: Arc::default(), keep_place: Arc::default(), linked: Arc::default(), asks: Arc::default(), thread: std::sync::Mutex::new(None) }), rx)
     }
 
     /// `up`: whether a link with someone in the room is up; without the server we go on for it.
     pub(crate) fn go_on_while(&self, up: impl Fn() -> bool + Send + Sync + 'static) {
         let _ = self.linked.set(Box::new(up));
+    }
+
+    /// The server is gone, and only the user's word is missing to go on at another.
+    pub fn asks(&self) -> Option<crate::group::Another> {
+        self.asks.lock().unwrap().clone()
     }
 
     /// Closes the connection with no Leave: the server keeps our place for a while, and we
@@ -547,7 +600,7 @@ mod tests {
         });
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let join = protocol::ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None, pass: vec![], hidden: None, lock: None, back: None };
+            let join = protocol::ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None, pass: vec![], hidden: None, lock: None, back: None, tried: None };
             let _ = tx.send(super::connect(&format!("ws://{addr}/ws"), &join).map(|_| ()).map_err(String::from));
         });
         let r = rx.recv_timeout(std::time::Duration::from_secs(15)).expect("the join still hangs after 15 s");
@@ -565,7 +618,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let mut ws = tungstenite::accept(l.accept().unwrap().0).unwrap();
             ws.read().unwrap();
-            let welcome = ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: None, token: None, relay: None, can_hide: false, can_create: None, restored: false };
+            let welcome = ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: None, token: None, relay: None, can_hide: false, can_create: None, restored: false, others: vec![], sfu: None };
             for _ in 0..100 {
                 let _ = ws.send(Message::Text(welcome.to_json().into()));
             }

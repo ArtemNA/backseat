@@ -654,17 +654,18 @@ impl Shell {
                     Err(e) => {
                         let text = s.join_error(&r_room, e);
                         let known = text != *e;
+                        let there = core::group::another(e).map(|a| notice::Again::There(wanted.clone(), a));
                         // Still open, or coming back by itself.
                         let open = s.snap.connected || s.snap.reconnecting;
                         // The room open before goes on: said over it, with "Again".
                         if open && prev.is_some() {
-                            let silent = notice::silent(e);
+                            let silent = there.is_none() && notice::silent(e);
                             let text = if silent { tf("lobby.room_silent", &[("room", &wanted.label())]).to_string() } else { text };
-                            s.problem(text, (silent || !known).then(|| notice::Again::Room(wanted.clone())));
+                            s.problem(text, there.or_else(|| (silent || !known).then(|| notice::Again::Room(wanted.clone()))));
                         } else {
-                            s.problem(text, None);
+                            s.problem(text, there);
                             // Not one that is gone for good (a temporary room over): that says it all.
-                            if here && (!known || notice::silent(e)) {
+                            if here && (!known || notice::silent(e) || core::group::another(e).is_some()) {
                                 s.entry_failed(wanted.clone(), e);
                             }
                         }
@@ -877,6 +878,8 @@ impl Shell {
             "notice.owner_only"
         } else if e == core::BUSY {
             return t("notice.server_slow").to_string();
+        } else if let Some(a) = core::group::another(e) {
+            return notice::where_to(&a);
         } else {
             return e.to_string();
         };

@@ -83,7 +83,7 @@ class Place {
       // Who hears our microphone in voice, from this device or another of ours, does not get it twice.
       hears: id => !(this.voice.members.has(id) && (this.voice.on || [...this.ours].some(o => this.voice.members.has(o)))),
     });
-    this.chat = new RoomChat(engine, { profile, name: saved.name, room: saved.room, links: this.links, title: saved.title ?? saved.room, push, sender: sender(saved.server, this.room), shows: id => this.room.peers.get(id)?.name ?? null, secret: saved.secret });
+    this.chat = new RoomChat(engine, { profile, name: saved.name, room: saved.room, links: this.links, title: saved.title ?? saved.room, push, sender: sender(this.room), shows: id => this.room.peers.get(id)?.name ?? null, secret: saved.secret });
     this.room.addEventListener('peer', () => this.chat.relist());
     const tell = () => this.chat.setHidden([...this.room.peers.values()].filter(p => p.hidden).map(p => p.id), [...this.room.peers.keys()]);
     for (const type of ['welcome', 'peer', 'list', 'left']) this.room.addEventListener(type, tell);
