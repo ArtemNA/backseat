@@ -67,6 +67,8 @@ pub(super) struct Relay {
     back: HashMap<PeerId, Back>,
     /// Members that can look for a direct way beside the relay; true: and punch holes ("m/x-can").
     can: HashMap<PeerId, bool>,
+    /// Members who are browsers, by their own word ("m/x-can" with "1").
+    pages: std::collections::HashSet<PeerId>,
     /// Members neither a direct try nor a hole got through to while the relay was off for want of
     /// traffic (`ChatLinks::relay_missed`).
     missed: std::collections::HashSet<PeerId>,
@@ -412,6 +414,7 @@ impl ChatLinks {
         r.no_use.remove(&id);
         r.back.remove(&id);
         r.can.remove(&id);
+        r.pages.remove(&id);
     }
 
     /// Tells `id` that we can look for a direct way beside the relay; older versions drop it.
@@ -424,14 +427,22 @@ impl ChatLinks {
 
     /// What `kind` from `id` says about it: "x-can", and any message of the relay's or of a trial.
     /// True: there is nothing more in it.
-    pub(super) fn note_back(&self, id: PeerId, kind: &str, payload: &str) -> bool {
+    pub(crate) fn note_back(&self, id: PeerId, kind: &str, payload: &str) -> bool {
         let said = kind == "x-can";
         if said || kind == "relay" || kind.starts_with("x-") {
             let mut r = self.relay.lock().unwrap();
             let can = r.can.entry(id).or_default();
             *can |= said && payload == "punch";
+            if said && payload == "1" {
+                r.pages.insert(id);
+            }
         }
         said
+    }
+
+    /// Whether `id` is a browser.
+    pub(crate) fn is_page(&self, id: PeerId) -> bool {
+        self.relay.lock().unwrap().pages.contains(&id)
     }
 
     /// Whether a direct way to `id`, on the relay now, is looked for beside it.

@@ -269,6 +269,8 @@ impl LatNow {
     }
 }
 
+/// The message with our part of the delay to them, in ms.
+pub(crate) const DELAY: &str = "lat";
 /// How often our part of the delay is told and the parts renewed.
 const LAT_EVERY: Duration = Duration::from_secs(2);
 /// Their part older than this is not shown (they stopped telling: no sound goes out, say).
@@ -939,10 +941,11 @@ impl Voice {
     }
 
     /// One signaling message from `id`: their part of the delay to us (`report_latency`).
+    /// Never waits: it comes on the data channel's thread too (one being added hears it in 2 s).
     pub fn on_message(&self, id: PeerId, kind: &str, payload: &str) {
-        if kind == "lat" {
+        if kind == DELAY {
             if let Ok(ms) = payload.trim().parse::<f64>() {
-                if ms.is_finite() && (0.0..10_000.0).contains(&ms) && self.has(id) {
+                if ms.is_finite() && (0.0..10_000.0).contains(&ms) && self.peers.lock().unwrap().contains_key(&id) {
                     self.lat.lock().unwrap().entry(id).or_default().theirs = Some((ms, Instant::now()));
                 }
             }
@@ -1049,7 +1052,7 @@ impl Voice {
             let sent = if s.1 > 0 { mic + s.0 / s.1 as f64 } else { 0.0 };
             // STREAMER_DEBUG_NO_LAT: not told (the spoiled variant: as an older version).
             if sent > 0.0 && std::env::var_os("STREAMER_DEBUG_NO_LAT").is_none() {
-                link.send("lat", &format!("{sent:.0}"));
+                link.send(DELAY, &format!("{sent:.0}"));
             }
             // No connection at all: nothing known.
             let rtt = webrtc.as_ref().map_or(Some(None), round_trip_ms);
