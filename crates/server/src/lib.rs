@@ -29,6 +29,11 @@ pub struct Config {
     /// A client silent for this long is dropped from its room.
     pub idle_timeout: Duration,
     pub max_room_size: usize,
+    /// Connections held at once; more are refused. One with many rooms (`many`) is one.
+    pub max_connections: usize,
+    /// Rooms on connections of `many`, all together; one more is closed as soon as it is opened,
+    /// alone. Apart from `max_connections`: a line costs far less than a connection.
+    pub max_lines: usize,
     /// A peer whose connection broke keeps its place this long, so it can come back with
     /// `Join::resume` while its direct streams go on; nobody is told it went.
     pub resume_grace: Duration,
@@ -40,7 +45,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         // Detects a vanished client in 4-6 s, inside the 10 s stage 2 target.
-        Self { ping_interval: Duration::from_secs(2), idle_timeout: Duration::from_secs(4), max_room_size: 16, resume_grace: Duration::from_secs(20), handover: Duration::from_secs(600) }
+        Self { ping_interval: Duration::from_secs(2), idle_timeout: Duration::from_secs(4), max_room_size: 16, max_connections: MAX_CONNECTIONS, max_lines: MAX_LINES_IN_ALL, resume_grace: Duration::from_secs(20), handover: Duration::from_secs(600) }
     }
 }
 
@@ -48,8 +53,10 @@ impl Default for Config {
 /// one that is flooded through it) is cut off at this, instead of the server's memory
 /// growing with the flood.
 pub const MAX_QUEUED_BYTES: usize = 1024 * 1024;
-/// Connections the server holds at once; more are refused.
+/// `Config::max_connections` by default.
 pub const MAX_CONNECTIONS: usize = 1000;
+/// `Config::max_lines` by default.
+pub const MAX_LINES_IN_ALL: usize = 4 * MAX_CONNECTIONS;
 /// Messages a client may send in one second.
 pub const MAX_MSGS_PER_SEC: u32 = 600;
 /// A connection must join a room within this.
@@ -226,6 +233,8 @@ pub struct Server {
     source: std::sync::OnceLock<String>,
     /// Connections open now.
     connections: AtomicUsize,
+    /// Lines open now on those of `many`.
+    lines: AtomicUsize,
     /// Bytes received from all clients, for checking that no media passes through.
     pub bytes_in: AtomicU64,
 }
@@ -258,7 +267,7 @@ impl Server {
     /// traffic is watched only inside a tokio runtime (`watch_relay`, started by `serve`).
     pub fn with_relay(cfg: Config, temp: Option<TempKey>, owner_only: Option<std::collections::HashSet<String>>, relay: Option<turn::Config>) -> Arc<Self> {
         let relay = relay.map(|c| Arc::new(turn::Relay::new(c)));
-        Arc::new(Self { cfg, temp, owner_only, relay, admin: Default::default(), list: Default::default(), rooms: Mutex::default(), next_id: AtomicU64::new(first_id()), next_conn: AtomicU64::new(1), me: Default::default(), source: Default::default(), connections: AtomicUsize::new(0), bytes_in: AtomicU64::new(0) })
+        Arc::new(Self { cfg, temp, owner_only, relay, admin: Default::default(), list: Default::default(), rooms: Mutex::default(), next_id: AtomicU64::new(first_id()), next_conn: AtomicU64::new(1), me: Default::default(), source: Default::default(), connections: AtomicUsize::new(0), lines: AtomicUsize::new(0), bytes_in: AtomicU64::new(0) })
     }
 
     pub fn router(self: &Arc<Self>) -> Router {
@@ -866,7 +875,7 @@ else if(win)setTimeout(function(){location.href=app},300);
 
 async fn upgrade(ws: WebSocketUpgrade, RawQuery(query): RawQuery, State(server): State<Arc<Server>>) -> axum::response::Response {
     use axum::response::IntoResponse;
-    if server.connections.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+    if server.connections.load(Ordering::SeqCst) >= server.cfg.max_connections {
         return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "server is full").into_response();
     }
     // A frame's header names its length and the reader reserves that much at once: without
@@ -876,25 +885,26 @@ async fn upgrade(ws: WebSocketUpgrade, RawQuery(query): RawQuery, State(server):
     if query.is_some_and(|q| q.split('&').any(|p| p == protocol::many::ASK)) {
         return ws.on_upgrade(move |socket| many::many(server, socket));
     }
-    ws.on_upgrade(move |socket| {
+    ws.on_upgrade(move |socket| async move {
+        let _open = Open::new(&server, |s| &s.connections);
         let (sink, stream) = socket.split();
-        session(server, sink, stream)
+        session(server, sink, stream).await
     })
 }
 
-/// Counts an open connection while it lives.
-struct Open(Arc<Server>);
+/// Counts an open connection, or a line of one, while it lives.
+struct Open(Arc<Server>, fn(&Server) -> &AtomicUsize);
 
 impl Open {
-    fn new(server: &Arc<Server>) -> Self {
-        server.connections.fetch_add(1, Ordering::SeqCst);
-        Self(server.clone())
+    fn new(server: &Arc<Server>, of: fn(&Server) -> &AtomicUsize) -> Self {
+        of(server).fetch_add(1, Ordering::SeqCst);
+        Self(server.clone(), of)
     }
 }
 
 impl Drop for Open {
     fn drop(&mut self) {
-        self.0.connections.fetch_sub(1, Ordering::SeqCst);
+        (self.1)(&self.0).fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -904,7 +914,6 @@ where
     S: Sink<Message> + Unpin + Send + 'static,
     R: Stream<Item = Result<Message, E>> + Unpin,
 {
-    let _open = Open::new(&server);
     let server = &server;
     let (raw, mut rx) = mpsc::unbounded_channel::<(String, bool)>();
     let tx = Outbox { tx: raw, queued: Arc::new(AtomicUsize::new(0)), overflow: Arc::new(tokio::sync::Notify::new()) };

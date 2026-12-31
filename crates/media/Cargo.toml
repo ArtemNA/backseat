@@ -70,5 +70,9 @@ windows = { version = "0.62", features = [
 ] }
 windows-numerics = "0.3"
 
+[dev-dependencies]
+server = { path = "../server" }
+tokio = { version = "1", features = ["rt-multi-thread", "net"] }
+
 [build-dependencies]
 pkg-config = "0.3"
