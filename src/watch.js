@@ -92,13 +92,15 @@ export class Watch extends EventTarget {
     for (const type of ['left', 'peer', 'welcome']) room.addEventListener(type, check, { signal });
     // Asked for while the server was away: that word was lost. Watched already, it takes no second one.
     // What the streamer said meanwhile was lost too: 'paused' stayed over a picture that moves.
-    room.addEventListener('welcome', e => {
-      if (!e.detail.resumed) return;
+    const back = () => {
       this.told = null;
       this.#subscribe();
-      // To its quality, said once more, a page answers with that anew.
-      if (this.#page) this.#say();
-    }, { signal });
+      // To its quality, said once more, a page answers with that anew. An app that has us as a
+      // viewer still passes over the word before; the quality may be another by now.
+      if (this.#page || this.#asked) this.#say();
+    };
+    room.addEventListener('welcome', e => { if (e.detail.resumed) back(); }, { signal });
+    room.addEventListener('back', e => { if (e.detail === streamer) back(); }, { signal });
     // Moved from the relay: the stream moves by itself.
     links.addEventListener('open', e => { if (e.detail.peer === streamer && !e.detail.moved) this.#ask(); }, { signal });
     links.addEventListener('path', e => { if (e.detail.peer === streamer && links.up(streamer)) this.fit(); }, { signal });
