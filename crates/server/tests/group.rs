@@ -462,6 +462,22 @@ async fn a_home_that_was_cut_off_takes_back_whom_it_let_go() {
     a.until(SOON, "home", |a| a.url == home).await;
 }
 
+/// It has places for them still, but nobody in them: the room stays where they went.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_that_was_away_for_a_moment_does_not_call_its_people_back() {
+    let c = Cluster::new(3, LONG).await;
+    let (room, home) = (c.room(1), c.ws(1));
+    let mut a = Person::come(&home, &room, "a").await;
+    c.at[1].off.send_replace(true);
+    a.until(SOON, "elsewhere", |a| a.url != home).await;
+    assert_eq!(c.people(1), 1, "its place there");
+    c.at[1].off.send_replace(false);
+    let there = a.url.clone();
+    let still = Instant::now() + Duration::from_secs(3);
+    a.until(SOON, "done", |_| Instant::now() > still).await;
+    assert_eq!(a.url, there);
+}
+
 /// One taken out of use and stopped has no say in whether another is down.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_goes_down_after_another_was_retired() {

@@ -423,6 +423,9 @@ impl Server {
 
     fn hello(&self, g: &Group, to: u8, question: bool) -> Option<Hello> {
         let here = self.occupied();
+        // Places kept for those whose connection broke claim nothing: a server that hung for a while has
+        // only these, and their people went on elsewhere.
+        let live: HashSet<String> = self.rooms.lock().unwrap().peers.values().filter(|p| !p.away).map(|p| p.room.clone()).collect();
         let k = g.known.lock().unwrap();
         let m = k.members.get(&to)?;
         let seen = m.has.clone().filter(|h| h.start == g.start).unwrap_or_default();
@@ -435,7 +438,8 @@ impl Server {
         for (room, stays) in here.iter().filter(|_| tell) {
             match m.keeps.get(room) {
                 Some(true) => {}
-                Some(false) => claims.push(room.clone()),
+                Some(false) if live.contains(room) => claims.push(room.clone()),
+                Some(false) => {}
                 None if k.keeper(g.n, room, self.home(g, &k, room)) == Some(to) || *stays && self.home(g, &k, room) != g.n => drop(keeps.insert(room.clone(), *stays)),
                 None => {}
             }
