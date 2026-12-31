@@ -93,7 +93,7 @@ test('a room only the apps use: our rooms of now are named each time', t => {
   socket().close();
   t.mock.timers.tick(500);
   socket().open();
-  assert.deepEqual(socket().sent[0], { type: 'join', room: 'devices-X', name: 'device', hidden: false, resume: { id: 5, token: 't' }, pass: ['B'] });
+  assert.deepEqual(socket().sent[0], { type: 'join', room: 'devices-X', name: 'device', hidden: false, resume: { id: 5, token: 't' }, back: {}, pass: ['B'] });
   room.leave();
 });
 
@@ -263,5 +263,69 @@ test('after a good connection the first try is at once, and a person who is back
   room.pause();
   room.hurry();
   assert.equal(FakeSocket.made.length, made + 1, 'not while the page is left');
+  room.leave();
+});
+
+/** A server that went down has let us in again under the same id, and knows of `peers` only. */
+function restored(t, { socket }, peers, more = {}) {
+  socket().close();
+  t.mock.timers.tick(10_000);
+  socket().open();
+  socket().say({ type: 'welcome', id: 5, room: 'R', peers, token: 'secret', restored: true, ...more });
+}
+
+test('after the server went down, who is not back yet is still here, for a minute', t => {
+  const all = setup(t), { room, events, socket } = all;
+  room.addEventListener('back', e => events.push(['back', e.detail]));
+  socket().open();
+  socket().say({ type: 'welcome', id: 5, room: 'R', peers: [peer(2, true), peer(3), peer(4)], token: 'secret' });
+  events.length = 0;
+  restored(t, all, [peer(3)]);
+  assert.deepEqual(events.map(e => e[0]), ['down', 'welcome'], 'nobody left');
+  assert.deepEqual(events[1][1].peers.map(p => p.id), [3], 'to greet');
+  assert.deepEqual([...room.peers.keys()].sort(), [2, 3, 4]);
+  assert.equal(room.peers.get(2).streaming, true);
+  assert.deepEqual([room.signal(2, 'c/hi'), room.signal(3, 'c/hi')], [false, true], 'there is nobody to hear it');
+  socket().say({ type: 'peer_joined', peer: peer(2, true) });
+  assert.deepEqual(events.slice(2), [['peer', peer(2, true)], ['back', 2]]);
+  assert.equal(room.signal(2, 'c/hi'), true);
+  t.mock.timers.tick(59_000);
+  // Down again before all were back: they get their minute anew.
+  socket().close();
+  t.mock.timers.tick(500);
+  t.mock.timers.tick(120_000);
+  assert.ok(room.peers.has(4), 'nobody can come back with no server');
+  socket().open();
+  socket().say({ type: 'welcome', id: 5, room: 'R', peers: [peer(2, true), peer(3)], token: 'secret' });
+  t.mock.timers.tick(59_000);
+  assert.ok(room.peers.has(4));
+  events.length = 0;
+  t.mock.timers.tick(1_000);
+  assert.deepEqual([events, room.peers.has(4)], [[['left', 4]], false]);
+  socket().say({ type: 'peer_joined', peer: peer(4) });
+  assert.deepEqual(events.slice(1), [['peer', peer(4)]], 'someone new then');
+  room.leave();
+});
+
+test('what its place was like is said on the way back, as the server knew it', t => {
+  const { room, socket } = setup(t);
+  const again = () => {
+    socket().close();
+    t.mock.timers.tick(10_000);
+    socket().open();
+    return socket().sent[0].back;
+  };
+  const welcome = (id, peers) => socket().say({ type: 'welcome', id, room: 'R', peers, token: 'secret' });
+  socket().open();
+  welcome(5, [peer(2, true), peer(3, true), peer(4, true)]);
+  assert.deepEqual(again(), {});
+  welcome(5, [peer(2, true), peer(3, true), peer(4, true)]);
+  room.send({ type: 'set_streaming', streaming: true });
+  room.send({ type: 'relay' });
+  socket().close();
+  room.send({ type: 'set_streaming', streaming: false });
+  assert.deepEqual(again(), { streaming: true, relay: true }, 'the last word did not get there');
+  welcome(9, [peer(2, true)]);
+  assert.deepEqual(again(), {}, 'a new place');
   room.leave();
 });

@@ -76,6 +76,7 @@ export class Links extends EventTarget {
       this.#tries.clear();
       e.detail.peers.forEach(p => this.#greet(p.id));
     });
+    room.addEventListener('back', e => this.#tries.delete(e.detail));
     room.addEventListener('relay', e => this.#told(e.detail.rules, e.detail.login));
     room.addEventListener('peer', e => this.#greet(e.detail.id));
     room.addEventListener('left', e => { this.#known.delete(e.detail); this.#can.delete(e.detail); this.#tries.delete(e.detail); this.#close(e.detail); this.#relay.gone(e.detail); });

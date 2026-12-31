@@ -34,7 +34,7 @@ export function clampTo(want, most) {
 
 /** `change`: it started or stopped, or who watches changed. */
 export class Stream extends EventTarget {
-  #room; #links; #times; #lets; #hears; #viewers = new Map(); #most = null; #video = null; #sound = null; #forAll = false; #card = null; #began = 0;
+  #room; #links; #times; #lets; #hears; #viewers = new Map(); #most = null; #video = null; #sound = null; #forAll = false; #card = null; #began = 0; #unsaid = false;
 
   /**
    * `lets(id)`: whether a member is let in (`RoomChat`): nobody else gets anything. `hears(id)`:
@@ -59,12 +59,18 @@ export class Stream extends EventTarget {
     room.addEventListener('signal', ({ detail: { from, kind, payload } }) => { if (kind.startsWith('v/')) this.#take(from, kind.slice(2), payload); });
     // In again, maybe as someone new: the server knows nothing of a stream then.
     room.addEventListener('welcome', () => {
-      if (!this.on) return;
+      // Stopped while the server was away: that word was lost.
+      if (!this.on) return void (this.#unsaid && (this.#unsaid = room.send({ type: 'set_streaming', streaming: false }) === false));
       room.send({ type: 'set_streaming', streaming: true });
       // Said before that word, it was not taken from someone who does not stream.
       this.#times.streams(this.#times.stream);
       // What was told while it was away may be lost.
       for (const viewer of this.#viewers.values()) viewer.said = null;
+      this.relet();
+    });
+    room.addEventListener('back', ({ detail: id }) => {
+      if (!this.#viewers.has(id)) return;
+      this.#viewers.get(id).said = null;
       this.relet();
     });
     links.addEventListener('text', ({ detail: { peer, text } }) => {
@@ -97,7 +103,7 @@ export class Stream extends EventTarget {
       this.#links.send(id, null);
     }
     this.#viewers.clear();
-    this.#room.send({ type: 'set_streaming', streaming: false });
+    this.#unsaid = this.#room.send({ type: 'set_streaming', streaming: false }) === false;
     this.#times.streams(null);
     this.#changed();
   }

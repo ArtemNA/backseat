@@ -50,6 +50,20 @@ impl TempKey {
         crate::push::unhex(mac).is_some_and(|m| self.handoff_mac(parts).verify_slice(&m).is_ok())
     }
 
+    /// The secret of a place in `room` (`Join::resume`), which the next server knows for its own
+    /// without being told of the place (`Config::restore_for`). It says when it was given.
+    pub(crate) fn place_token(&self, room: &str, id: protocol::PeerId) -> String {
+        let given = format!("{}.{}", crate::new_token(id), temp::now());
+        format!("{given}.{}", self.sign(&[b"place:", id.to_string().as_bytes(), b":", given.as_bytes(), b":", room.as_bytes()]))
+    }
+
+    /// When `token` was given for that place (unix seconds), if it is one of `place_token`.
+    pub(crate) fn placed(&self, room: &str, id: protocol::PeerId, token: &str) -> Option<u64> {
+        let (given, mac) = token.rsplit_once('.')?;
+        let ours = self.signed(&[b"place:", id.to_string().as_bytes(), b":", given.as_bytes(), b":", room.as_bytes()], mac);
+        given.rsplit_once('.').filter(|_| ours)?.1.parse().ok()
+    }
+
     /// A new room's code that ends at `ends` (unix seconds).
     pub fn make(&self, ends: u64) -> String {
         let nonce = random_nonce();

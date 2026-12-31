@@ -254,3 +254,25 @@ test('a window of another size is sent anew to those who get it', t => {
   stream.resized();
   assert.deepEqual(given, [2, 3, 4], 'not to the one who waits');
 });
+
+test('a stream stopped while the server was away is stopped there too, once', t => {
+  const { stream, room, emit } = setup(t, [2]);
+  stream.start({ video: 'camera' }, MOST);
+  const { send } = room;
+  room.send = () => false;
+  stream.stop();
+  room.send = send;
+  room.sent.length = 0;
+  emit('welcome', { resumed: true });
+  emit('welcome', { resumed: true });
+  assert.deepEqual(room.sent, [{ type: 'set_streaming', streaming: false }]);
+});
+
+test('a viewer who is back after the server went down hears how it goes', t => {
+  const { stream, ask, told, emit } = setup(t, [2]);
+  stream.start({ video: 'camera' }, MOST);
+  ask(2);
+  assert.deepEqual(told(2), ['live']);
+  emit('back', 2);
+  assert.deepEqual(told(2), ['live', 'live']);
+});
