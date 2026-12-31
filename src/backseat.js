@@ -11,7 +11,7 @@ import { here, isPhone } from './install.js';
 import { remember } from './lines.js';
 import { Links } from './links.js';
 import { sender } from './push.js';
-import { Room } from './room.js';
+import { ENDED, Room } from './room.js';
 import { Signed } from './signed.js';
 import { devicesRoom } from './signin.js';
 import { Stream } from './stream.js';
@@ -251,9 +251,7 @@ export class Backseat extends EventTarget {
   }
 
   async remove(place) {
-    if (this.speaking === place) this.leaveVoice();
-    if (this.watching?.place === place) this.unwatch();
-    if (this.live === place) this.endStream();
+    this.#quiet(place);
     this.places = this.places.filter(p => p !== place);
     delete this.#ids[`${place.saved.server}|${place.saved.room}`];
     await this.#keepRooms();
@@ -261,6 +259,13 @@ export class Backseat extends EventTarget {
     this.#meet();
     // Not read by this: our other device may still have the room, and its count.
     this.#recount();
+  }
+
+  /** Nothing of ours goes on in `place`. */
+  #quiet(place) {
+    if (this.speaking === place) this.leaveVoice();
+    if (this.watching?.place === place) this.unwatch();
+    if (this.live === place) this.endStream();
   }
 
   #keepRooms() {
@@ -287,6 +292,12 @@ export class Backseat extends EventTarget {
     });
     room.addEventListener('down', () => {
       if (place.state !== 'refused') place.state = 'lost';
+      this.#changed();
+    });
+    // Not by itself again in voice, should the room be opened anew.
+    room.addEventListener('ended', () => {
+      [place.state, place.why] = ['refused', ENDED];
+      this.#quiet(place);
       this.#changed();
     });
     room.addEventListener('error', e => {
