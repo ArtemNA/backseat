@@ -10,14 +10,19 @@ const RETRY_MS = [500, 1000, 2000, 5000, 10000];
 export const ENDED = 'temporary room ended';
 /** A connection that lasted so long was a good one: the next tries are quick again. */
 const GOOD_MS = 30_000;
+/** For so long after a server that had to make our place anew, whoever is not back there yet is taken for here (the app's `GATHER`). */
+const GATHER_MS = 60_000;
 
 /**
  * Events (`detail`): `welcome` {id, peers, title, resumed, relay}, `peer` (joined or changed),
+ * `back` (an id, after its `peer`: the server went down, and carries messages between us again),
  * `list` (only who is here changed, for someone we do not reach),
  * `relay` {rules, login} (crates/protocol, `relay`), `subscribe` {viewer, quality} and `unsubscribe` {viewer} (to our stream), `left` (an id), `signal` {from, kind, payload}, `error` (text), `ended` (the room did, with us in it: everyone is said to have left), `down` (ms until the next try).
  */
 export class Room extends EventTarget {
   #url; #join; #pass; #ws; #alive; #retry; #resume = null; #tries = 0; #since = null; #closed = false; #quick = false; #away = false; #waits = false; #hide; #came = false;
+  /** What the server knows of our place, and those not back on it since it went down. */
+  #streaming = false; #relay = false; #awaited = new Set(); #gather;
 
   /** This member's id; null before the first `welcome`. */
   id = null;
@@ -45,11 +50,13 @@ export class Room extends EventTarget {
   send(message) {
     if (this.#ws?.readyState !== WebSocket.OPEN) return false;
     this.#ws.send(JSON.stringify(message));
+    if (message.type === 'set_streaming') this.#streaming = message.streaming;
+    else if (message.type === 'relay') this.#relay = true;
     return true;
   }
 
   signal(to, kind, payload = '') {
-    if (!this.reaches(to)) return false;
+    if (!this.reaches(to) || this.#awaited.has(to)) return false;
     return this.send({ type: 'signal', to, kind, payload });
   }
 
@@ -70,6 +77,7 @@ export class Room extends EventTarget {
   leave() {
     this.#closed = true;
     clearTimeout(this.#retry);
+    clearTimeout(this.#gather);
     this.send({ type: 'leave' });
     this.#ws?.close();
   }
@@ -116,7 +124,7 @@ export class Room extends EventTarget {
     }
     ws.onopen = () => {
       this.#came = this.#hide;
-      this.send({ ...this.#join, hidden: this.#came, ...this.#resume && { resume: this.#resume }, ...this.#pass && { pass: this.#pass() } });
+      this.send({ ...this.#join, hidden: this.#came, ...this.#resume && { resume: this.#resume, back: this.#back }, ...this.#pass && { pass: this.#pass() } });
       this.#alive = setInterval(() => this.send({ type: 'alive' }), ALIVE_MS);
     };
     ws.onmessage = event => this.#take(event.data);
@@ -127,8 +135,27 @@ export class Room extends EventTarget {
     };
   }
 
+  /** Our place, for a server that has to make it anew (crates/protocol, `Back`). */
+  get #back() {
+    return { ...this.#streaming && { streaming: true }, ...this.#relay && { relay: true } };
+  }
+
+  /** Whoever is not back by now has left. */
+  #wait() {
+    clearTimeout(this.#gather);
+    if (this.#awaited.size) this.#gather = setTimeout(() => { for (const id of [...this.#awaited]) this.#gone(id); }, GATHER_MS);
+  }
+
+  #gone(id) {
+    this.#awaited.delete(id);
+    this.peers.delete(id);
+    this.#emit('left', id);
+  }
+
   #lost() {
     clearInterval(this.#alive);
+    // Nobody can come back while there is no server.
+    clearTimeout(this.#gather);
     if (this.#since !== null && Date.now() - this.#since >= GOOD_MS) [this.#tries, this.#quick] = [0, true];
     this.#since = null;
   }
@@ -147,25 +174,32 @@ export class Room extends EventTarget {
     try { m = JSON.parse(text); } catch { return; }
     if (m.type === 'welcome') {
       const resumed = m.id === this.id;
-      const before = [...this.peers.keys()];
+      const before = this.peers;
+      if (!resumed) [this.#streaming, this.#relay, this.#awaited] = [false, false, new Set()];
       this.canHide = m.can_hide === true;
       this.hidden = this.canHide && this.#came;
       this.id = m.id;
       this.#since = Date.now();
       this.#resume = m.token ? { id: m.id, token: m.token } : null;
       this.peers = new Map(m.peers.filter(p => p.id !== m.id).map(p => [p.id, p]));
-      const gone = before.filter(id => !resumed || !this.peers.has(id) || !this.reaches(id));
+      // The server went down: who was here is on the way back too, and what goes between us goes on.
+      this.#awaited = new Set([...before.keys()].filter(id => !this.peers.has(id) && resumed && (m.restored || this.#awaited.has(id))));
+      for (const id of this.#awaited) this.peers.set(id, before.get(id));
+      this.#wait();
+      const gone = [...before.keys()].filter(id => !resumed || !this.peers.has(id) || !this.reaches(id));
       for (const id of gone) this.#emit('left', id);
-      this.#emit('welcome', { id: m.id, peers: [...this.peers.values()].filter(p => this.reaches(p.id)), title: m.title ?? null, resumed, relay: m.relay ?? null });
+      this.#emit('welcome', { id: m.id, peers: [...this.peers.values()].filter(p => this.reaches(p.id) && !this.#awaited.has(p.id)), title: m.title ?? null, resumed, relay: m.relay ?? null });
       // Asked for while the answer was on its way.
       this.setHidden(this.#hide);
     } else if (m.type === 'peer_joined' || m.type === 'peer_updated') {
+      const back = this.#awaited.delete(m.peer.id);
       this.peers.set(m.peer.id, m.peer);
-      if (this.reaches(m.peer.id)) this.#emit('peer', m.peer);
-      else this.#emit('list');
+      if (this.reaches(m.peer.id)) {
+        this.#emit('peer', m.peer);
+        if (back) this.#emit('back', m.peer.id);
+      } else this.#emit('list');
     } else if (m.type === 'peer_left') {
-      this.peers.delete(m.id);
-      this.#emit('left', m.id);
+      this.#gone(m.id);
     } else if (m.type === 'signal') {
       // On its way as we hid from them: they are gone for us.
       if (this.reaches(m.from)) this.#emit('signal', { from: m.from, kind: m.kind, payload: m.payload });
@@ -179,7 +213,8 @@ export class Room extends EventTarget {
       // The server says nothing more after it, not even who left. Tried on: it may be opened again.
       if (m.message === ENDED && this.id !== null) {
         this.#emit('ended');
-        for (const id of [...this.peers.keys()]) { this.peers.delete(id); this.#emit('left', id); }
+        clearTimeout(this.#gather);
+        for (const id of [...this.peers.keys()]) this.#gone(id);
         [this.id, this.#resume] = [null, null];
       }
       this.#emit('error', m.message);

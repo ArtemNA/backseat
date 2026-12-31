@@ -668,15 +668,14 @@ impl ChatLinks {
         }
     }
 
-    /// We are back on the server, under the same id: whoever is not in `here` is gone, the others
-    /// are greeted anew, and what the break took is made up for.
-    pub fn back(&self, here: &[PeerId]) {
-        self.keep(here);
+    /// We and `ids` are on the server again, under the same ids, after a break: they are greeted
+    /// anew, and what the break took is made up for. (Who left meanwhile: `keep`.)
+    pub fn back(&self, ids: &[PeerId]) {
         if settle_on() {
             // One told just before the break may be lost with it.
-            self.told.lock().unwrap().clear();
+            self.told.lock().unwrap().retain(|id, _| !ids.contains(id));
         }
-        for id in here.iter().copied().filter(|id| *id != self.me) {
+        for id in ids.iter().copied().filter(|id| *id != self.me) {
             self.hello(id);
             if settle_on() {
                 self.hi_unknown(id);

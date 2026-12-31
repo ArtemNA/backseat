@@ -134,6 +134,8 @@ pub struct Watch {
     pub clock: HostClock,
     /// The quality last asked for ("720p30 2000"), None for the streamer's own.
     pub quality: Mutex<Option<String>>,
+    /// It was changed while the server did not carry that word to the streamer.
+    unsaid: AtomicBool,
     /// Why no picture comes now, by the streamer's own word; None: one comes, or is to come.
     pub held: Mutex<Option<Held>>,
     link: Arc<dyn Outbox>,
@@ -158,6 +160,8 @@ struct State {
     starting: std::collections::HashSet<PeerId>,
     /// Our voice chat, while we are in it.
     voice: Option<Arc<Voice>>,
+    /// We were in it before.
+    left_voice: bool,
     /// Other members who said they are in voice.
     voice_members: std::collections::BTreeSet<PeerId>,
     /// Members who say their part of the voice's delay over the pair's link (`tell_delay`).
@@ -194,13 +198,18 @@ struct State {
     hide: bool,
     /// Since when nothing is going on here that others see (`Session::tend_hidden`).
     quiet_since: Option<Instant>,
+    /// Who was here before the server went down and is not back on the new one yet: shown and
+    /// linked with as before, for `GATHER`.
+    awaited: std::collections::HashSet<PeerId>,
+    awaited_until: Option<Instant>,
 }
 
 impl State {
-    /// The others that what we send reaches: not those who may not know of us while we are hidden.
+    /// The others that what we send reaches: not those who may not know of us while we are hidden,
+    /// nor who is not back on the server yet.
     fn reached(&self, me: PeerId) -> Vec<PeerId> {
         let Some(mine) = self.peers.iter().find(|p| p.id == me) else { return vec![] };
-        self.peers.iter().filter(|p| p.id != me && p.meets(mine)).map(|p| p.id).collect()
+        self.peers.iter().filter(|p| p.id != me && p.meets(mine) && !self.awaited.contains(&p.id)).map(|p| p.id).collect()
     }
 
     /// What is said and seen of us here: voice, our stream, a stream we watch or are about to.
@@ -213,6 +222,10 @@ impl State {
 /// the microphone ends the voice and starts it again, and the links with members who may not
 /// know of a hidden one go with every hiding.
 const HIDE_AFTER: Duration = Duration::from_secs(10);
+
+/// Members of a room on a server that went down come to the new one within this: each app tries
+/// every few seconds (`server_client`). Who does not has left meanwhile.
+const GATHER: Duration = Duration::from_secs(60);
 
 /// How it is with hiding in a room (`Session::hiding`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -291,7 +304,7 @@ pub const OLD_VERSION: &str = "runs a version before 0.5";
 pub const RELAY_NO_STREAM: &str = "connected over the relay, which takes no streams here";
 
 pub struct Session {
-    client: Arc<ServerClient>,
+    pub(crate) client: Arc<ServerClient>,
     /// A direct session: the server's part is played by a control connection to the one
     /// other person (`crate::direct`).
     pub direct: bool,
@@ -355,7 +368,7 @@ impl Session {
     }
 
     /// A session over `client`, with server messages arriving on `rx`.
-    fn run(client: Arc<ServerClient>, rx: mpsc::Receiver<ServerMsg>, room: &str, name: &str, direct: bool) -> Result<(Arc<Self>, mpsc::Receiver<Event>), String> {
+    pub(crate) fn run(client: Arc<ServerClient>, rx: mpsc::Receiver<ServerMsg>, room: &str, name: &str, direct: bool) -> Result<(Arc<Self>, mpsc::Receiver<Event>), String> {
         let (tx, events) = mpsc::channel();
         let me = PeerInfo { id: client.id, name: name.into(), streaming: false, hidden: client.hidden(), meets_hidden: true };
         // Names as shown: cleaned (`shown_name`), from the first list on (round 10 of the review).
@@ -438,7 +451,21 @@ impl Session {
         std::thread::Builder::new()
             .name("session".into())
             .spawn(move || {
-                while let Ok(m) = rx.recv() {
+                loop {
+                    let until = weak.upgrade().and_then(|s| s.state.lock().unwrap().awaited_until);
+                    let m = match until {
+                        None => rx.recv().ok(),
+                        Some(t) => match rx.recv_timeout(t.saturating_duration_since(Instant::now())) {
+                            Ok(m) => Some(m),
+                            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                let Some(s) = weak.upgrade() else { return };
+                                s.wait_no_more();
+                                continue;
+                            }
+                        },
+                    };
+                    let Some(m) = m else { break };
                     let Some(s) = weak.upgrade() else { return };
                     let (kind, t) = (msg_kind(&m), Instant::now());
                     s.dispatch(m);
@@ -708,6 +735,7 @@ impl Session {
             viewer,
             clock,
             quality: Mutex::new(quality.clone()),
+            unsaid: AtomicBool::new(false),
             held: Mutex::new(None),
             link,
             stop: Arc::new(AtomicBool::new(false)),
@@ -777,8 +805,12 @@ impl Session {
 
     /// Asks the streamer for another quality for this watch.
     pub fn set_watch_quality(&self, streamer: PeerId, quality: &str) {
-        if let Some(w) = self.state.lock().unwrap().watches.get(&streamer) {
+        let st = self.state.lock().unwrap();
+        if let Some(w) = st.watches.get(&streamer) {
             w.link.send(crate::host::QUALITY_MSG, quality);
+            if self.reconnecting() || st.awaited.contains(&streamer) {
+                w.unsaid.store(true, Ordering::SeqCst);
+            }
             *w.quality.lock().unwrap() = Some(quality.to_string());
         }
     }
@@ -913,6 +945,8 @@ impl Session {
             crate::chat::ChatLinks::new(self.id, ice, self.puncher.clone(), move |to| client.to_peer(to))
         });
         if new {
+            let up = Arc::downgrade(&chat);
+            self.client.go_on_while(move || up.upgrade().is_some_and(|c| c.states().iter().any(|(_, s)| *s == crate::chat::LinkState::Open)));
             let client = self.client.clone();
             chat.use_relay(self.client.relay.clone(), move || client.send(ClientMsg::Relay));
             // Streams going when their pair's connection moves to a relay that takes none, or less.
@@ -1284,6 +1318,7 @@ impl Session {
         let v = {
             let mut st = self.state.lock().unwrap();
             let Some(v) = st.voice.take() else { return };
+            st.left_voice = true;
             st.times.left();
             v
         };
@@ -1499,9 +1534,22 @@ impl Session {
         match m {
             ServerMsg::PeerJoined { peer } => {
                 let id = peer.id;
+                let streams = peer.streaming;
+                let awaited = {
+                    let mut st = self.state.lock().unwrap();
+                    st.awaited.remove(&id)
+                };
                 self.update_peer(peer);
+                // Back on the server after it went down, as someone we never stopped talking to.
+                if awaited && !streams {
+                    self.end_watch(id, "the streamer stopped", false);
+                }
                 if self.others().contains(&id) {
-                    self.greet(id);
+                    if awaited {
+                        self.meet_again(&[id]);
+                    } else {
+                        self.greet(id);
+                    }
                 }
             }
             ServerMsg::PeerUpdated { peer } => {
@@ -1521,6 +1569,7 @@ impl Session {
                 let peers = {
                     let mut st = self.state.lock().unwrap();
                     st.peers.retain(|p| p.id != id);
+                    st.awaited.remove(&id);
                     st.peers.clone()
                 };
                 let _ = self.events.send(Event::Peers(peers));
@@ -1629,6 +1678,8 @@ impl Session {
                 // Something of ours was still on its way to someone who just left (a link being
                 // made anew to a phone whose app was closed, mostly): no news for the person. A
                 // stream of theirs asked for in that moment ends as it does when they leave.
+                // Not back on the server yet: the link with them carries what we have with them.
+                Some(id) if self.state.lock().unwrap().awaited.contains(&id) => {}
                 Some(id) => {
                     eprintln!("session: {message}");
                     self.end_watch(id, "the streamer left", false);
@@ -1639,7 +1690,7 @@ impl Session {
             },
             // The connection broke and we took our place back (see ServerClient): the room
             // may have changed meanwhile, and messages about it were lost.
-            ServerMsg::Welcome { peers: others, relay, can_hide, .. } => {
+            ServerMsg::Welcome { peers: others, relay, can_hide, restored, .. } => {
                 // Another server, one that cannot hide us: we are seen, and say so.
                 if !can_hide {
                     self.client.set_hidden_lost();
@@ -1665,6 +1716,21 @@ impl Session {
                         })
                         .collect();
                     peers.extend(me);
+                    // A server that went down knows only who is back already: the others are on
+                    // their way too, and what we have with them goes on meanwhile. (Again broken
+                    // before all were back: only those waited for then.)
+                    let mut awaited = std::collections::HashSet::new();
+                    for p in &st.peers {
+                        if (restored || st.awaited.contains(&p.id)) && !peers.iter().any(|x| x.id == p.id) {
+                            awaited.insert(p.id);
+                            peers.push(p.clone());
+                        }
+                    }
+                    if restored {
+                        eprintln!("session: the server went down; {} members are still to come back", awaited.len());
+                    }
+                    st.awaited_until = (!awaited.is_empty()).then(|| Instant::now() + GATHER);
+                    st.awaited = awaited;
                     let live = |id: &PeerId| peers.iter().any(|p| p.id == *id && p.streaming);
                     let gone_watches: Vec<PeerId> = st.watches.keys().filter(|id| !live(id)).copied().collect();
                     let was = std::mem::replace(&mut st.peers, peers.clone());
@@ -1698,35 +1764,74 @@ impl Session {
                     st.idle_peers.retain(|id, _| peers.iter().any(|p| p.id == *id));
                     st.signed_peers.retain(|id, _| peers.iter().any(|p| p.id == *id));
                 }
-                let reached = self.others();
-                for id in reached.iter().copied() {
-                    self.tell_away(id);
-                    self.tell_in_direct(id);
-                    self.tell_game(id);
-                    self.tell_idle(id);
-                    self.tell_member(id);
-                    self.tell_live(id);
-                }
-                // Chat: links with who left meanwhile go; the others hear "hi" again. A link
-                // that was being made is looked after (`ChatLinks::back`), one that broke
-                // meanwhile is made anew by its keepalive.
+                // Chat and voice: what we had with who left meanwhile goes.
+                let here: Vec<PeerId> = peers.iter().map(|p| p.id).collect();
                 if let Some(c) = self.chat() {
-                    c.back(&reached);
+                    c.keep(&here);
                 }
-                // Voice: who left meanwhile is gone; the others hear "hi" again, so whoever
-                // joined meanwhile (their "hi" to us was lost) connects with us now, and whoever
-                // left voice meanwhile answers "bye".
-                if self.voice().is_some() {
-                    let members: Vec<PeerId> = self.voice_members();
-                    let here: Vec<PeerId> = peers.iter().map(|p| p.id).collect();
-                    for id in members.into_iter().filter(|id| !here.contains(id)) {
-                        self.voice_gone(id);
-                    }
-                    for id in reached {
-                        self.tell_voice(id, "");
-                    }
+                for id in self.voice_members().into_iter().filter(|id| !here.contains(id)) {
+                    self.voice_gone(id);
                 }
+                self.meet_again(&self.others());
             }
+        }
+    }
+
+    /// The server carries messages between us and `ids` again: what was lost meanwhile is told anew.
+    fn meet_again(&self, ids: &[PeerId]) {
+        for id in ids.iter().copied() {
+            self.tell_away(id);
+            self.tell_in_direct(id);
+            self.tell_game(id);
+            self.tell_idle(id);
+            self.tell_member(id);
+            self.tell_live(id);
+        }
+        // Chat: they hear "hi" again. A link that was being made is looked after
+        // (`ChatLinks::back`), one that broke meanwhile is made anew by its keepalive.
+        if let Some(c) = self.chat() {
+            c.back(ids);
+        }
+        // Voice: they hear "hi" again, so whoever joined meanwhile (their "hi" to us was lost)
+        // connects with us now, and whoever left voice meanwhile answers "bye".
+        if self.voice().is_some() {
+            for id in ids.iter().copied() {
+                self.tell_voice(id, "");
+            }
+        } else if self.state.lock().unwrap().left_voice {
+            // Who is not in voice says no "hi", and would show us in it for good.
+            for id in ids.iter().copied() {
+                self.voice_link(id).send("bye", "");
+            }
+        }
+        // The stream we watch goes on by itself, but a server that went down knows nothing of it,
+        // and it may be another one by now. One that knows passes over a second word.
+        let watched: Vec<_> = self.state.lock().unwrap().watches.values().filter(|w| ids.contains(&w.streamer)).cloned().collect();
+        for w in watched {
+            let quality = w.quality.lock().unwrap().clone();
+            self.client.send(ClientMsg::Subscribe { streamer: w.streamer, quality: quality.clone() });
+            // One who has us as a viewer still passes over that.
+            if let Some(q) = quality.filter(|_| w.unsaid.swap(false, Ordering::SeqCst)) {
+                w.link.send(crate::host::QUALITY_MSG, &q);
+            }
+        }
+    }
+
+    /// `GATHER` is over: who is not back has left.
+    fn wait_no_more(&self) {
+        let gone: Vec<PeerId> = {
+            let mut st = self.state.lock().unwrap();
+            // Down again: nobody can come back.
+            if self.client.reconnecting.load(Ordering::SeqCst) {
+                st.awaited_until = Some(Instant::now() + GATHER);
+                return;
+            }
+            st.awaited_until = None;
+            st.awaited.iter().copied().collect()
+        };
+        for id in gone {
+            eprintln!("session: {id} did not come back to the server");
+            self.dispatch(ServerMsg::PeerLeft { id });
         }
     }
 
@@ -1874,13 +1979,10 @@ impl Session {
             Ok(()) => {
                 // Checked and kept in one step: our stream may have ended (or another
                 // started) while this waited its turn; then it is not ours now.
-                let ours = {
+                let (ours, new) = {
                     let mut st = self.state.lock().unwrap();
                     let ours = st.host.as_ref().is_some_and(|h| Arc::ptr_eq(h, &host));
-                    if ours {
-                        st.viewers.insert(viewer, out.clone());
-                    }
-                    ours
+                    (ours, ours && st.viewers.insert(viewer, out.clone()).is_none())
                 };
                 if !ours {
                     eprintln!("session: viewer {viewer} added to a stream that has ended; dropped");
@@ -1888,7 +1990,10 @@ impl Session {
                     return;
                 }
                 out.send(VIA, crate::link::VERSION);
-                let _ = self.events.send(Event::ViewerJoined { viewer, quality });
+                // Asked again by one who gets it: the server went down meanwhile.
+                if new {
+                    let _ = self.events.send(Event::ViewerJoined { viewer, quality });
+                }
             }
             Err(e) if host.refusal_quiet() => eprintln!("session: viewer {viewer} not added: {e}"),
             Err(e) => {
@@ -1992,6 +2097,7 @@ mod tests {
     /// One on a phone who only looks at who is in voice, and one in voice.
     #[test]
     fn who_is_not_in_voice_is_told_what_is_off_too() {
+        gst::init().unwrap();
         let peer = |id| PeerInfo { id, name: format!("P{id}"), streaming: false, hidden: false, meets_hidden: true };
         let (client, out) = ServerClient::local(1, vec![peer(2), peer(3)]);
         let (_server, rx) = mpsc::channel();
@@ -2142,5 +2248,77 @@ mod tests {
         assert_eq!(heard.recv_timeout(Duration::from_millis(300)), Err(mpsc::RecvTimeoutError::Timeout));
         ann.leave();
         bob.leave();
+    }
+
+    /// The server went down; we are the first one back. Ann talked with us and streamed, Bob only
+    /// sat there, Eve left while there was no server.
+    #[test]
+    fn who_is_not_back_yet_is_still_here() {
+        let peer = |id, streaming| PeerInfo { id, name: format!("P{id}"), streaming, hidden: false, meets_hidden: true };
+        let all = vec![peer(2, true), peer(3, false), peer(4, false)];
+        let (client, out) = ServerClient::local(1, all.clone());
+        let (server, rx) = mpsc::channel();
+        let (s, _events) = Session::run(client, rx, "room", "Me", false).unwrap();
+        let until = |what: &str, f: &dyn Fn() -> bool| {
+            let wait = Instant::now();
+            while !f() {
+                assert!(wait.elapsed() < Duration::from_secs(5), "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let here = || {
+            let mut ids: Vec<_> = s.peers().iter().map(|p| p.id).collect();
+            ids.sort();
+            ids
+        };
+        let reached = || {
+            let mut ids = s.others();
+            ids.sort();
+            ids
+        };
+        let told = || {
+            let ids: std::collections::BTreeSet<_> = out.try_iter().filter_map(|m| if let ClientMsg::Signal { to, .. } = m { Some(to) } else { None }).collect();
+            ids.into_iter().collect::<Vec<_>>()
+        };
+        for from in [2, 4] {
+            server.send(ServerMsg::Signal { from, kind: "c/hi".into(), payload: String::new() }).unwrap();
+        }
+        // Each is told that we are in none.
+        let byes = std::cell::Cell::new(0);
+        until("no voice", &|| {
+            byes.set(byes.get() + out.try_iter().filter(|m| matches!(m, ClientMsg::Signal { kind, .. } if kind == "c/bye")).count());
+            byes.get() == 2 && s.voice_members() == [2, 4]
+        });
+        let welcome = |peers, restored| ServerMsg::Welcome { id: 1, room: String::new(), peers, title: None, token: None, relay: None, can_hide: true, restored };
+        server.send(welcome(vec![], true)).unwrap();
+        // Once more, before all are back: a server that keeps places knows no more than this.
+        server.send(welcome(vec![peer(3, false)], false)).unwrap();
+        until("Bob is not back", &|| reached() == [3]);
+        assert_eq!((here(), s.voice_members()), (vec![1, 2, 3, 4], vec![2, 4]));
+        assert!(s.peers().contains(&peer(2, true)), "her stream goes on");
+        s.set_game(Some("Quake".into()));
+        assert_eq!(told(), [3], "nothing to who is not there to hear it");
+        server.send(ServerMsg::PeerJoined { peer: peer(2, true) }).unwrap();
+        until("Ann is not back", &|| reached() == [2, 3]);
+        until("Ann was not told what she missed", &|| told().contains(&2));
+        // Time is up for Eve, but not while there is no server again.
+        let time_is_up = |away| {
+            s.client.reconnecting.store(away, Ordering::SeqCst);
+            s.state.lock().unwrap().awaited_until = Some(Instant::now());
+            server.send(ServerMsg::PeerUpdated { peer: peer(3, false) }).unwrap();
+        };
+        time_is_up(true);
+        until("not put off", &|| s.state.lock().unwrap().awaited_until.is_some_and(|t| t > Instant::now() + GATHER / 2));
+        assert_eq!(here(), [1, 2, 3, 4]);
+        time_is_up(false);
+        until("Eve is still there", &|| here() == [1, 2, 3]);
+        until("Eve is still in voice", &|| s.voice_members() == [2]);
+        // A server that kept our place knows who left. (We left voice while it was away.)
+        s.state.lock().unwrap().left_voice = true;
+        out.try_iter().count();
+        server.send(welcome(vec![peer(3, false)], false)).unwrap();
+        until("Ann is still there", &|| here() == [1, 3]);
+        until("Ann is still in voice", &|| s.voice_members().is_empty());
+        until("Bob was not told", &|| out.try_iter().any(|m| matches!(m, ClientMsg::Signal { to: 3, kind, .. } if kind == "c/bye")));
     }
 }

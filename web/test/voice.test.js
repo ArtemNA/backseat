@@ -133,3 +133,19 @@ test('left voice while the server was away: said again when it is back', () => {
   room.emit('welcome', {});
   assert.deepEqual(room.said, [[2, 'c/hi', ''], [2, 'c/state', '1 0'], [2, 'e/voice', '0 0']]);
 });
+
+test('who is back after the server went down hears whether we are in voice', () => {
+  const { room, voice } = one(1, [2]);
+  room.emit('back', 2);
+  assert.deepEqual(room.said, [], 'never was');
+  voice.join('mic');
+  room.said.length = 0;
+  room.emit('peer', { id: 2 });
+  assert.deepEqual(room.said, [], 'told before');
+  room.emit('back', 2);
+  assert.ok(room.said.some(([to, kind]) => to === 2 && kind === 'c/hi'));
+  voice.leave();
+  room.said.length = 0;
+  room.emit('back', 2);
+  assert.deepEqual(room.said, [[2, 'c/bye', '']]);
+});

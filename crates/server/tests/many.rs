@@ -22,7 +22,7 @@ async fn start_with(cfg: server::Config) -> String {
 }
 
 fn join(room: &str, name: &str) -> ClientMsg {
-    ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume: None, pass: vec![], hidden: Some(false) }
+    ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume: None, pass: vec![], hidden: Some(false), back: None }
 }
 
 struct Client(WebSocketStream<MaybeTlsStream<TcpStream>>);
@@ -166,7 +166,7 @@ async fn every_place_is_taken_back() {
     let mut a = Client::open(&url).await;
     for (line, place) in places.iter().enumerate() {
         let ClientMsg::Join { room, name, title, pass, hidden, .. } = join(&format!("R{line}"), "a") else { unreachable!() };
-        a.send(line as u32 + 4, &ClientMsg::Join { room, name, title, resume: Some(place.clone()), pass, hidden }).await;
+        a.send(line as u32 + 4, &ClientMsg::Join { room, name, title, resume: Some(place.clone()), pass, hidden, back: None }).await;
         assert_eq!(a.welcome().await.1, place.id);
     }
     other.quiet(600).await;

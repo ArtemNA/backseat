@@ -149,7 +149,7 @@ impl Site {
 
     async fn join(&self, room: &str, hidden: Option<bool>) -> (Ws, Result<(), String>) {
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", self.host)).await.unwrap();
-        let m = ClientMsg::Join { room: room.into(), name: "Ann".into(), title: None, resume: None, pass: vec![], hidden };
+        let m = ClientMsg::Join { room: room.into(), name: "Ann".into(), title: None, resume: None, pass: vec![], hidden, back: None };
         ws.send(Message::Text(m.to_json().into())).await.unwrap();
         let r = match next(&mut ws).await {
             Some(ServerMsg::Welcome { .. }) => Ok(()),

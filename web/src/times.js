@@ -25,6 +25,10 @@ export class Times extends EventTarget {
       else if (!this.#live.has(id)) this.#live.set(id, Date.now());
       this.#tellLive(id);
     });
+    room.addEventListener('back', ({ detail: id }) => {
+      this.#told.delete(id);
+      this.#tellLive(id);
+    });
     room.addEventListener('welcome', ({ detail: { resumed } = {} }) => {
       for (const { id, streaming } of room.peers.values()) {
         if (!streaming) this.#live.delete(id);

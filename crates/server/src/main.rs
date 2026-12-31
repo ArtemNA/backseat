@@ -68,7 +68,7 @@ async fn main() {
             None
         }
     };
-    println!("server: temporary rooms {}", if temp.is_some() { "on" } else { "off (no STREAMER_TEMP_SECRET)" });
+    println!("server: temporary rooms {}", if temp.is_some() { "on" } else { "off (no STREAMER_TEMP_SECRET; nor do people get their places back if the server goes down)" });
     // A public server: only rooms its owner made (signed codes, `maketemp --forever`) and
     // the rooms listed in STREAMER_ALLOWED_ROOMS (codes, comma-separated) open.
     let owner_only = std::env::var("STREAMER_OWNER_ROOMS").ok().filter(|v| matches!(v.trim(), "1" | "on" | "true")).map(|_| {
