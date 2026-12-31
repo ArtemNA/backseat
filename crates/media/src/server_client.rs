@@ -471,7 +471,7 @@ impl ServerClient {
                     match got {
                         Ok((s, w)) if w.id == id => break Some((s, w)),
                         Ok((mut s, w)) => {
-                            // A server before 0.6.5 that no longer had our place: this is a new member.
+                            // A server before 0.6.1 that no longer had our place: this is a new member.
                             eprintln!("signaling: our place was gone (new id {}), giving up", w.id);
                             let _ = s.send(ClientMsg::Leave.to_json());
                             s.close();

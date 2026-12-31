@@ -281,3 +281,37 @@ async fn a_client_that_stops_reading_is_cut_off() {
     };
     tokio::time::timeout(Duration::from_secs(3), gone).await.expect("not cut off");
 }
+
+/// A connection breaks while its lines have something to say: they end in silence. (Each panicked, as
+/// it still said goodbye to a connection that had refused a message.)
+#[tokio::test]
+async fn a_break_amid_messages_is_no_panic() {
+    static PANICS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |p| {
+        if p.location().is_some_and(|l| l.file().contains("unfold")) {
+            PANICS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        before(p);
+    }));
+    let url = start().await;
+    let mut a = Client::open(&url).await;
+    a.send(0, &join("breaks", "a")).await;
+    a.welcome().await;
+    let payload = "x".repeat(20_000);
+    for _ in 0..5 {
+        let mut b = Client::open(&url).await;
+        b.send(0, &join("breaks", "b")).await;
+        let id = b.welcome().await.1;
+        for _ in 0..10 {
+            a.send(0, &ClientMsg::Signal { to: id, kind: "x".into(), payload: payload.clone() }).await;
+        }
+        drop(b);
+        for _ in 0..10 {
+            a.send(0, &ClientMsg::Signal { to: id, kind: "x".into(), payload: payload.clone() }).await;
+        }
+        // Its place goes, and with it what is still to be sent there.
+        while !matches!(a.next().await, (0, Some(ServerMsg::PeerLeft { id: gone })) if gone == id) {}
+    }
+    assert_eq!(PANICS.load(std::sync::atomic::Ordering::SeqCst), 0);
+}

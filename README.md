@@ -401,7 +401,7 @@ people in the rooms to the new one, and an update does not interrupt voice or st
 this, everyone comes back by themselves after a few seconds.
 
 A server that stops with no warning gives nobody away. With `STREAMER_TEMP_SECRET` set, those with
-the next version of Backseat after 0.6.0 get their places back once it runs again (with the same
+Backseat 0.6.1 or newer get their places back once it runs again (with the same
 secret), and voice, streams and chat between them go on meanwhile.
 
 ### Several servers as one (optional)

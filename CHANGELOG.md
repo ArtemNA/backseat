@@ -2,6 +2,27 @@
 
 Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`.
 
+## 0.6.1
+
+Voice, streams and chat go on when the server goes down, and the server has far less to do.
+
+- **A server that goes down no longer ends a talk.** Voice, streams and chat go straight between you, so they now go on for as long as you are connected with someone. Before, everything stopped after 15 seconds. Once the server is there again everyone gets their place back; until then you cannot be joined by anyone new. Who has 0.6.0 or older still drops out as before.
+- *Reconnecting* no longer covers a stream that goes on, and says that it is the server that is missing.
+- **Less traffic through the server.** All your rooms on a server share one connection, and what voice and streams measure all the time goes straight between you. In a talk of three the server carries 48 bytes a second for it instead of 220.
+- The list of a room shows whose microphone or sound is off to everyone in it, not only to those in voice.
+
+**On your phone and in the browser**
+
+- Rooms open faster, and the page also goes on without the server.
+- A button at the bottom shows who is in voice, before you join too, and whose microphone or sound is off.
+- A room that has ended says so.
+
+**For those who run a server**
+
+- **Update it to get all of this.** Backseat 0.6.1 works with an older server as 0.6.0 does, with a connection for each room. For places to come back after it went down, `STREAMER_TEMP_SECRET` has to be set and stay the same.
+- A page for the owner's rooms: make, name, delete and restore them at `/admin`. It is off until you set a password: see the [README](https://github.com/ArtemNA/backseat#the-admin-page-optional).
+- The limit of 1000 counts connections, no longer the rooms on them.
+
 ## 0.6.0
 
 Backseat on your phone and in the browser, a relay for friends who cannot connect directly, and a new look. All of it since 0.5.4; the sections of the betas in [CHANGELOG.md](https://github.com/ArtemNA/backseat/blob/main/CHANGELOG.md) have the details.
