@@ -3,7 +3,7 @@
 //! See `protocol::temp` for the layout.
 
 use hmac::{Hmac, Mac};
-use protocol::temp::{self, Parts};
+use protocol::temp::{self, Open, Parts};
 use sha2::Sha256;
 
 /// The shortest secret accepted, in bytes.
@@ -56,6 +56,33 @@ impl TempKey {
         temp::encode(Parts { nonce, ends, mac: self.mac(nonce, ends) })
     }
 
+    fn open_mac(&self, id: u64) -> u32 {
+        let mut m = Hmac::<Sha256>::new_from_slice(&self.0).expect("any key length");
+        m.update(b"backseat-open-v1:");
+        m.update(&id.to_be_bytes());
+        let out = m.finalize().into_bytes();
+        u32::from_be_bytes(out[..4].try_into().unwrap()) >> (32 - temp::OPEN_MAC_BITS)
+    }
+
+    /// A new room's code for whoever asks (`open`). Unlike `make`, it says nothing of other rooms:
+    /// its id is random and long, so that codes neither meet nor can be collected by making rooms.
+    pub fn make_open(&self) -> String {
+        loop {
+            let mut b = [0u8; 8];
+            getrandom::getrandom(&mut b).expect("the system's random");
+            let id = u64::from_be_bytes(b) >> (64 - temp::OPEN_ID_BITS);
+            let code = temp::encode_open(Open { id, mac: self.open_mac(id) });
+            if self.check(&code).is_none() {
+                return code;
+            }
+        }
+    }
+
+    /// Whether `make_open` gave `room`, and not the owner.
+    pub fn check_open(&self, room: &str) -> bool {
+        temp::decode_open(room).is_some_and(|o| self.open_mac(o.id) ^ o.mac == 0) && self.check(room).is_none()
+    }
+
     /// The room's end time (unix seconds) if `room` is a code signed with this key.
     pub fn check(&self, room: &str) -> Option<u64> {
         let p = temp::decode(room)?;
@@ -75,6 +102,22 @@ fn random_nonce() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_code_for_anyone_is_not_the_owners() {
+        let k = TempKey::new(b"0123456789abcdef-test").unwrap();
+        let codes: std::collections::HashSet<String> = (0..5000).map(|_| k.make_open()).collect();
+        assert_eq!(codes.len(), 5000, "with the 20 bits of the owner's codes about 12 would meet");
+        for c in codes.iter().take(100) {
+            assert!(k.check_open(c) && k.check(c).is_none(), "{c}");
+            assert!(temp::looks_temp(c) && temp::ends(c).is_none(), "a lasting room to every app: {c}");
+            let o = temp::decode_open(c).unwrap();
+            assert_eq!(temp::encode_open(o), *c);
+            assert!(!k.check_open(&temp::encode_open(Open { id: o.id ^ 1, ..o })), "a changed one");
+            assert!(!TempKey::new(b"another-secret-0123").unwrap().check_open(c));
+        }
+        assert!((0..100).all(|_| !k.check_open(&k.make(temp::FOREVER)) && !k.check_open(&k.make(2_000_000_000))));
+    }
 
     #[test]
     fn signed_code_checks_and_a_changed_one_does_not() {

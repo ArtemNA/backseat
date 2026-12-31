@@ -341,6 +341,22 @@ like any invite. The server keeps no list: the end time and a signature are in t
 `--forever` instead of `--hours` it is a room that does not end, for a server that opens only its
 owner's rooms (`STREAMER_OWNER_ROOMS=1`).
 
+### Rooms anyone can make (optional)
+
+*The app takes part in this from 0.7.*
+
+A server that opens only its owner's rooms can also let everyone make their own: set
+`STREAMER_OPEN_ROOMS=1` beside `STREAMER_OWNER_ROOMS=1` and `STREAMER_TEMP_SECRET`. The server then
+makes the code of each new room and signs it, so a made-up code opens nothing, and it keeps no list:
+a room nobody is in takes no space. Friends with 0.6 come by such an invite as by any other.
+
+One address may make 20 rooms an hour, try 60 wrong codes a minute and hold 100 connections. Behind a
+proxy, as on a hosting service, set `STREAMER_ADDRESS_HEADER` to the header in which it names the
+visitor's address (at Cloudflare `cf-connecting-ip`). Take one that the proxy always sets itself: a
+header a visitor can send lets them around the limits, and without any nobody is limited.
+
+These rooms do not use the relay, also with `STREAMER_TURN_ROOMS=all`, until you add `open` there.
+
 ### The admin page (optional)
 
 For a server that opens only its owner's rooms (`STREAMER_OWNER_ROOMS=1`) there is a page to manage
@@ -450,7 +466,7 @@ A mistake in them turns the relay off and is named in the log; the rooms go on w
 | `STREAMER_TURN` | `cloudflare`, `fixed` (any TURN server with one login) or `off` | `off` |
 | `STREAMER_TURN_KEY_ID`, `STREAMER_TURN_KEY_TOKEN` | Cloudflare: the TURN key | |
 | `STREAMER_TURN_URLS`, `STREAMER_TURN_USERNAME`, `STREAMER_TURN_CREDENTIAL` | `fixed`: addresses like `turn:HOST:3478?transport=udp` (comma-separated) and the login | |
-| `STREAMER_TURN_ROOMS` | which rooms may use it: their codes, comma-separated (dashes allowed), `signed` (rooms made with your secret), or `all` (every room on this server) | no room |
+| `STREAMER_TURN_ROOMS` | which rooms may use it: their codes, comma-separated (dashes allowed), `signed` (rooms made with your secret), or `all` (every room on this server); `open` adds the [rooms anyone made](#rooms-anyone-can-make-optional) | no room |
 | `STREAMER_TURN_ORDER` | `direct-first` (the relay only when nothing direct works) or `turn-first` | `direct-first` |
 | `STREAMER_TURN_DIRECT_RETRY_MINUTES` | `direct-first`: how long a pair stays on the relay before it tries a direct connection beside it | `10` |
 | `STREAMER_TURN_DIRECT_RETRY_MAX_MINUTES` | that wait grows up to this when the direct connection keeps breaking | `60` |

@@ -20,8 +20,7 @@ const WAITING: usize = 64;
 /// Where what comes for each open line goes. A line is over once it is not here.
 type Lines = Arc<Mutex<HashMap<u32, mpsc::Sender<Message>>>>;
 
-pub(crate) async fn many(server: Arc<Server>, socket: WebSocket) {
-    let _open = Open::new(&server);
+pub(crate) async fn many(server: Arc<Server>, socket: WebSocket, place: Open) {
     let cfg = server.cfg;
     let (mut sink, mut stream) = socket.split();
     // One at a time: what a slow client has not taken stays queued, and counted, in its line.
@@ -86,13 +85,14 @@ pub(crate) async fn many(server: Arc<Server>, socket: WebSocket) {
         };
         if n >= next {
             next = n.saturating_add(1);
-            if lines.lock().unwrap().len() >= MAX_LINES || server.connections.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+            let full = lines.lock().unwrap().len() >= MAX_LINES || server.connections.load(Ordering::SeqCst) >= MAX_CONNECTIONS;
+            let Some(place) = (!full).then(|| Open::new(&server, place.who)).flatten() else {
                 // Not waited for here: the writer may be held up by the client.
                 let out = out.clone();
                 tokio::spawn(async move { out.send(Message::Text(n.to_string().into())).await });
                 continue;
-            }
-            open(&server, &lines, n, out.clone());
+            };
+            open(&server, &lines, n, out.clone(), place);
         }
         // None: closed by us, and they do not know yet.
         let line = lines.lock().unwrap().get(&n).cloned();
@@ -109,7 +109,7 @@ pub(crate) async fn many(server: Arc<Server>, socket: WebSocket) {
     }
 }
 
-fn open(server: &Arc<Server>, lines: &Lines, n: u32, out: mpsc::Sender<Message>) {
+fn open(server: &Arc<Server>, lines: &Lines, n: u32, out: mpsc::Sender<Message>, place: Open) {
     let (tx, rx) = mpsc::channel(WAITING);
     lines.lock().unwrap().insert(n, tx);
     let from = stream::unfold(rx, |mut rx: mpsc::Receiver<Message>| async move { rx.recv().await.map(|m| (Ok::<_, ()>(m), rx)) });
@@ -132,5 +132,5 @@ fn open(server: &Arc<Server>, lines: &Lines, n: u32, out: mpsc::Sender<Message>)
             Ok::<_, ()>(out)
         }
     });
-    tokio::spawn(session(server.clone(), Box::pin(to), Box::pin(from)));
+    tokio::spawn(session(server.clone(), Box::pin(to), Box::pin(from), place));
 }

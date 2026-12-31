@@ -70,6 +70,9 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hidden: Option<bool>,
     },
+    /// Before `Join`: asks for a new room's code (`ServerMsg::Created`). An older server answers with
+    /// an error ("bad message"); it opens any code, or only its owner's.
+    Create,
     /// Leaving on purpose: the server drops us at once instead of keeping our place for a
     /// reconnect.
     Leave,
@@ -125,6 +128,8 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "is_false")]
         can_hide: bool,
     },
+    /// Answers `ClientMsg::Create`: nobody else has this code. The connection still waits for a `Join`.
+    Created { room: String },
     PeerJoined { peer: PeerInfo },
     PeerUpdated { peer: PeerInfo },
     PeerLeft { id: PeerId },
@@ -344,6 +349,9 @@ pub mod temp {
     /// The server opens only rooms its owner made (signed codes, and the rooms it lists).
     pub const OWNER_ONLY: &str = "this server opens only rooms made by its owner";
 
+    /// Too much from one address (rooms made, wrong codes): it has to wait.
+    pub const WAIT: &str = "too many tries, wait a little";
+
     /// A signed code's end that never comes (all its bits set: the year 3058): a lasting room
     /// made by the server's owner (`maketemp --forever`).
     pub const FOREVER: u64 = (1 << END_BITS) - 1;
@@ -358,6 +366,32 @@ pub mod temp {
         /// Unix seconds.
         pub ends: u64,
         pub mac: u64,
+    }
+
+    /// A room anyone may make (STREAMER_OPEN_ROOMS): to the apps a lasting signed code, the server
+    /// tells it from its owner's. The 65 bits a lasting code has beside its end are here 1 bit that
+    /// is 0 (for later), 44 random and 20 of signature. All of them have to be guessed to find
+    /// someone's room, and among 100,000 rooms two get one code with a chance of 1 in 3500.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Open {
+        pub id: u64,
+        pub mac: u32,
+    }
+
+    pub const OPEN_ID_BITS: u32 = 44;
+    pub const OPEN_MAC_BITS: u32 = 20;
+    /// The part of `Open::id` that is not in `Parts::nonce`.
+    const OPEN_LOW: u32 = MAC_BITS - OPEN_MAC_BITS;
+
+    pub fn encode_open(o: Open) -> String {
+        encode(Parts { nonce: (o.id >> OPEN_LOW) as u32, ends: FOREVER, mac: (o.id & ((1 << OPEN_LOW) - 1)) << OPEN_MAC_BITS | o.mac as u64 })
+    }
+
+    /// The signature is not checked: an owner's lasting code reads as one of these too.
+    pub fn decode_open(room: &str) -> Option<Open> {
+        let p = decode(room).filter(|p| is_forever(p.ends))?;
+        let id = (p.nonce as u64) << OPEN_LOW | p.mac >> OPEN_MAC_BITS;
+        (id >> OPEN_ID_BITS == 0).then_some(Open { id, mac: (p.mac & ((1 << OPEN_MAC_BITS) - 1)) as u32 })
     }
 
     /// Shaped like a temporary room's code (the signature is not checked).

@@ -213,11 +213,11 @@ impl Server {
         self.list.set_store(store);
     }
 
-    /// Opens on this server but for being deleted: listed in the settings, or signed and not ended.
+    /// Opens on this server but for being deleted: listed in the settings, signed and not ended, or made by anyone where they may.
     fn ours(&self, room: &str) -> bool {
         match self.temp.as_ref().and_then(|k| k.check(room)) {
             Some(ends) => protocol::temp::is_forever(ends) || ends > protocol::temp::now(),
-            None => self.owner_only.as_ref().is_some_and(|l| l.contains(room)),
+            None => self.owner_only.as_ref().is_some_and(|l| l.contains(room)) || self.made_by_anyone(room),
         }
     }
 
@@ -303,7 +303,7 @@ fn relay_state(r: &turn::Relay) -> Value {
     let (c, rules) = (&r.cfg, r.rules());
     json!({
         "provider": match c.provider { turn::Provider::Cloudflare { .. } => "Cloudflare", turn::Provider::Fixed { .. } => "TURN" },
-        "rooms": match &c.rooms { turn::Rooms::All => json!("all"), turn::Rooms::Some { codes, signed } => json!({ "listed": codes.len(), "signed": signed }) },
+        "rooms": match &c.rooms { turn::Rooms::All { .. } => json!("all"), turn::Rooms::Some { codes, signed, .. } => json!({ "listed": codes.len(), "signed": signed }) },
         "chat": rules.allow.chat, "voice": rules.allow.voice, "stream": rules.allow.stream,
         "phone_kbit": rules.allow.phone_kbit, "file_mb": rules.allow.max_file / turn::MB,
         "used_pct": rules.used_pct, "limit_gb": c.budget.as_ref().map(|b| b.bytes / turn::GB),

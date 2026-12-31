@@ -2,21 +2,23 @@
 //! It never carries media; it only forwards small JSON messages between peers in a room.
 
 use axum::extract::ws::{Message, WebSocketUpgrade};
-use axum::extract::{RawQuery, State};
+use axum::extract::{ConnectInfo, RawQuery, State};
 use axum::routing::get;
 use axum::Router;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use protocol::{service, ClientMsg, PeerId, PeerInfo, Resume, ServerMsg, MAX_NAME_LEN, MAX_PAYLOAD_LEN, MAX_ROOM_LEN, MAX_TITLE_LEN};
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 pub mod admin;
 mod handoff;
 pub mod list;
 mod many;
+pub mod open;
 mod push;
 pub mod temp;
 pub mod turn;
@@ -212,6 +214,8 @@ pub struct Server {
     /// Owner-only rooms (STREAMER_OWNER_ROOMS, for a public server): only signed codes and
     /// these rooms open; None: any room opens (the default, for one's own server).
     owner_only: Option<std::collections::HashSet<String>>,
+    /// Anyone may make a room here; None: only the owner, where `owner_only` is on.
+    open: std::sync::OnceLock<Arc<open::Open>>,
     /// The owner's page; None: there is none.
     admin: std::sync::OnceLock<admin::Admin>,
     /// What the owner made, named and deleted there.
@@ -258,7 +262,13 @@ impl Server {
     /// traffic is watched only inside a tokio runtime (`watch_relay`, started by `serve`).
     pub fn with_relay(cfg: Config, temp: Option<TempKey>, owner_only: Option<std::collections::HashSet<String>>, relay: Option<turn::Config>) -> Arc<Self> {
         let relay = relay.map(|c| Arc::new(turn::Relay::new(c)));
-        Arc::new(Self { cfg, temp, owner_only, relay, admin: Default::default(), list: Default::default(), rooms: Mutex::default(), next_id: AtomicU64::new(first_id()), next_conn: AtomicU64::new(1), me: Default::default(), source: Default::default(), connections: AtomicUsize::new(0), bytes_in: AtomicU64::new(0) })
+        Arc::new(Self { cfg, temp, owner_only, relay, open: Default::default(), admin: Default::default(), list: Default::default(), rooms: Mutex::default(), next_id: AtomicU64::new(first_id()), next_conn: AtomicU64::new(1), me: Default::default(), source: Default::default(), connections: AtomicUsize::new(0), bytes_in: AtomicU64::new(0) })
+    }
+
+    /// Lets anyone make a room, by codes signed with the owner's secret: it takes `temp`, and means
+    /// something only with `owner_only`. Only the first call counts.
+    pub fn set_open(&self, open: open::Open) {
+        let _ = self.open.set(Arc::new(open));
     }
 
     pub fn router(self: &Arc<Self>) -> Router {
@@ -287,7 +297,7 @@ impl Server {
     /// handover's may, and only when `lent`.
     fn relay_for(&self, room: &str, lent: bool) -> Option<&Arc<turn::Relay>> {
         self.relay.as_ref().filter(|r| match service::kind(room) {
-            None => r.room_may(room, self.signed(room)),
+            None => r.room_may(room, self.made_by(room)),
             Some(kind) => kind == service::Kind::Handover && lent,
         })
     }
@@ -296,7 +306,7 @@ impl Server {
     /// to it: one of those rooms may use it. So nobody gets a login here who could not have one there.
     fn lends(&self, room: &str, pass: &[String]) -> bool {
         service::kind(room) == Some(service::Kind::Handover)
-            && self.relay.as_ref().is_some_and(|r| pass.iter().take(service::MAX_PASS).any(|p| service::kind(p).is_none() && self.temp_ends(p).is_ok() && r.room_may(p, self.signed(p))))
+            && self.relay.as_ref().is_some_and(|r| pass.iter().take(service::MAX_PASS).any(|p| service::kind(p).is_none() && self.temp_ends(p).is_ok() && r.room_may(p, self.made_by(p))))
     }
 
     /// Made with the owner's secret.
@@ -304,10 +314,57 @@ impl Server {
         self.temp.as_ref().is_some_and(|k| k.check(room).is_some())
     }
 
+    /// Made here for someone who asked (`create`), while anyone may.
+    fn made_by_anyone(&self, room: &str) -> bool {
+        self.open.get().is_some() && self.temp.as_ref().is_some_and(|k| k.check_open(room))
+    }
+
+    fn made_by(&self, room: &str) -> turn::By {
+        if self.signed(room) {
+            turn::By::Owner
+        } else if self.made_by_anyone(room) {
+            turn::By::Anyone
+        } else {
+            turn::By::Unknown
+        }
+    }
+
+    /// Answers `ClientMsg::Create`. Nothing is kept: the room is there once someone joins it.
+    fn create(&self, who: Option<IpAddr>) -> Result<String, String> {
+        let Some(open) = self.open.get() else {
+            if self.owner_only.is_some() {
+                return Err(protocol::temp::OWNER_ONLY.into());
+            }
+            // Any code opens here; one as the apps make them themselves.
+            let mut b = [0u8; 12];
+            getrandom::getrandom(&mut b).map_err(|e| e.to_string())?;
+            return Ok(b.iter().map(|x| protocol::temp::ABC[(x & 31) as usize] as char).collect());
+        };
+        let key = self.temp.as_ref().ok_or(protocol::temp::OFF)?;
+        if !open.make(who, Instant::now()) {
+            return Err(protocol::temp::WAIT.into());
+        }
+        Ok(key.make_open())
+    }
+
+    /// `join` for someone at `who`: after too many wrong codes none is looked at for a while.
+    fn join_from(self: &Arc<Self>, who: Option<IpAddr>, room: String, name: String, title: Option<String>, resume: Option<Resume>, pass: &[String], hidden: Option<bool>, tx: Outbox) -> Result<(PeerId, u64), String> {
+        use protocol::temp::{INVALID, OWNER_ONLY, WAIT};
+        let Some(open) = self.open.get() else { return self.join(room, name, title, resume, pass, hidden, tx) };
+        if !open.may_try(who, Instant::now()) {
+            return Err(WAIT.into());
+        }
+        let joined = self.join(room, name, title, resume, pass, hidden, tx);
+        if joined.as_ref().is_err_and(|e| e == INVALID || e == OWNER_ONLY) {
+            open.wrong(who, Instant::now());
+        }
+        joined
+    }
+
     /// `rules` of the relay as they are in `room`.
     fn relay_rules(&self, relay: &turn::Relay, rules: &protocol::relay::Rules, room: &str) -> protocol::relay::Rules {
         match service::kind(room) {
-            None => relay.rules_in(rules, room, self.signed(room)),
+            None => relay.rules_in(rules, room, self.made_by(room)),
             Some(_) => turn::Relay::rules_for_handover(rules),
         }
     }
@@ -426,7 +483,7 @@ impl Server {
             return Some("no streams in this room".into());
         }
         match msg {
-            ClientMsg::Join { .. } => Some("already joined".into()),
+            ClientMsg::Join { .. } | ClientMsg::Create => Some("already joined".into()),
             ClientMsg::Alive | ClientMsg::Leave | ClientMsg::Relay => None,
             ClientMsg::SetStreaming { streaming } => {
                 let p = rooms.peers.get_mut(&id)?;
@@ -525,6 +582,9 @@ impl Server {
             return Ok(None);
         }
         let key = self.temp.as_ref().ok_or(protocol::temp::OFF)?;
+        if self.made_by_anyone(room) {
+            return Ok(None);
+        }
         let ends = key.check(room).ok_or(protocol::temp::INVALID)?;
         if protocol::temp::is_forever(ends) {
             return Ok(None);
@@ -864,47 +924,60 @@ else if(win)setTimeout(function(){location.href=app},300);
 </body></html>
 "##;
 
-async fn upgrade(ws: WebSocketUpgrade, RawQuery(query): RawQuery, State(server): State<Arc<Server>>) -> axum::response::Response {
+async fn upgrade(ws: WebSocketUpgrade, RawQuery(query): RawQuery, socket: Option<axum::Extension<ConnectInfo<SocketAddr>>>, headers: axum::http::HeaderMap, State(server): State<Arc<Server>>) -> axum::response::Response {
     use axum::response::IntoResponse;
     if server.connections.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
         return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "server is full").into_response();
     }
+    let who = server.open.get().and_then(|o| o.who(&headers, socket.map(|s| s.0 .0.ip())));
+    let Some(place) = Open::new(&server, who) else {
+        return (axum::http::StatusCode::TOO_MANY_REQUESTS, "too many connections from this address").into_response();
+    };
     // A frame's header names its length and the reader reserves that much at once: without
     // this limit (16 MiB by default) a 14-byte header made the server hold 16 MiB.
     let ws = ws.max_message_size(MAX_PAYLOAD_LEN * 2);
     let ws = ws.max_frame_size(MAX_PAYLOAD_LEN * 2);
     if query.is_some_and(|q| q.split('&').any(|p| p == protocol::many::ASK)) {
-        return ws.on_upgrade(move |socket| many::many(server, socket));
+        return ws.on_upgrade(move |socket| many::many(server, socket, place));
     }
     ws.on_upgrade(move |socket| {
         let (sink, stream) = socket.split();
-        session(server, sink, stream)
+        session(server, sink, stream, place)
     })
 }
 
 /// Counts an open connection while it lives.
-struct Open(Arc<Server>);
+struct Open {
+    server: Arc<Server>,
+    /// Whose it is, where that is asked (`open`).
+    who: Option<IpAddr>,
+    _held: Option<open::Held>,
+}
 
 impl Open {
-    fn new(server: &Arc<Server>) -> Self {
+    /// None: that address holds as many as it may.
+    fn new(server: &Arc<Server>, who: Option<IpAddr>) -> Option<Self> {
+        let _held = match server.open.get() {
+            Some(o) => Some(o.hold(who, Instant::now())?),
+            None => None,
+        };
         server.connections.fetch_add(1, Ordering::SeqCst);
-        Self(server.clone())
+        Some(Self { server: server.clone(), who, _held })
     }
 }
 
 impl Drop for Open {
     fn drop(&mut self) {
-        self.0.connections.fetch_sub(1, Ordering::SeqCst);
+        self.server.connections.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 /// One client connection, or one line of it (`many`): Join first, then messages until close or silence.
-async fn session<S, R, E>(server: Arc<Server>, mut sink: S, mut stream: R)
+async fn session<S, R, E>(server: Arc<Server>, mut sink: S, mut stream: R, place: Open)
 where
     S: Sink<Message> + Unpin + Send + 'static,
     R: Stream<Item = Result<Message, E>> + Unpin,
 {
-    let _open = Open::new(&server);
     let server = &server;
     let (raw, mut rx) = mpsc::unbounded_channel::<(String, bool)>();
     let tx = Outbox { tx: raw, queued: Arc::new(AtomicUsize::new(0)), overflow: Arc::new(tokio::sync::Notify::new()) };
@@ -999,7 +1072,11 @@ where
                 left = true;
                 break;
             }
-            (None, ClientMsg::Join { room, name, title, resume, pass, hidden }) => match server.join(room.clone(), name, title, resume, &pass, hidden, tx.clone()) {
+            (None, ClientMsg::Create) => tx.send(match server.create(place.who) {
+                Ok(room) => ServerMsg::Created { room },
+                Err(message) => ServerMsg::Error { message },
+            }),
+            (None, ClientMsg::Join { room, name, title, resume, pass, hidden }) => match server.join_from(place.who, room.clone(), name, title, resume, &pass, hidden, tx.clone()) {
                 Ok((new_id, c)) => {
                     if service::kind(&room).is_some() {
                         max_msgs = service::MAX_MSGS_PER_SEC;
@@ -1039,5 +1116,5 @@ pub async fn serve(listener: tokio::net::TcpListener, server: Arc<Server>) -> st
     if let Some(relay) = &server.relay {
         tokio::spawn(Server::watch_relay(Arc::downgrade(&server), relay.clone()));
     }
-    axum::serve(listener, server.router()).await
+    axum::serve(listener, server.router().into_make_service_with_connect_info::<SocketAddr>()).await
 }
