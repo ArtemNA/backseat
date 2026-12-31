@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Room } from '../src/room.js';
+import { ENDED, Room } from '../src/room.js';
 
 /** Stands in for the server: what was sent, and a way to answer. */
 class FakeSocket {
@@ -46,6 +46,23 @@ test('joins, says it is alive each second, and follows who is here', t => {
   socket().say({ type: 'something_newer' });
   assert.deepEqual([...room.peers.keys()], [7]);
   assert.deepEqual(events.map(e => e[0]), ['welcome', 'peer', 'peer', 'left']);
+  room.leave();
+});
+
+test('a room that ends has nobody in it, and opens again as for one who is new', t => {
+  const { room, events, socket } = setup(t);
+  room.addEventListener('ended', () => events.push(['ended']));
+  socket().open();
+  socket().say({ type: 'welcome', id: 5, room: 'R', peers: [peer(2), peer(3)], token: 'secret' });
+  socket().say({ type: 'error', message: ENDED });
+  assert.deepEqual(events.slice(1), [['ended'], ['left', 2], ['left', 3], ['error', ENDED]]);
+  assert.deepEqual([room.id, room.place, room.peers.size], [null, null, 0]);
+  socket().close();
+  t.mock.timers.tick(500);
+  socket().open();
+  assert.equal(socket().sent[0].resume, undefined);
+  socket().say({ type: 'error', message: ENDED });
+  assert.equal(events.filter(e => e[0] === 'ended').length, 1, 'told once');
   room.leave();
 });
 

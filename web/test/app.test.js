@@ -5,7 +5,8 @@ import { Backseat, byOwner, heads, maybeHere, persons, privateKeys, yields, late
 import { initials } from '../src/dom.js';
 import { ALL, USUAL, toAsk, usual } from '../src/push.js';
 import { shown } from '../src/pushed.js';
-import { STRINGS } from '../src/strings.js';
+import { ENDED } from '../src/room.js';
+import { outside, STRINGS } from '../src/strings.js';
 import { seen } from '../src/zoom.js';
 
 test('the last device to start stays', () => {
@@ -280,6 +281,29 @@ test('the places this phone had before it was closed are its own', t => {
   say({ type: 'peer_joined', peer: member(4, 'Me') });
   assert.deepEqual(a.members(place).map(m => m.id), [5, 6, 4], 'gone is gone');
   assert.deepEqual(sockets[0].sent.filter(m => m.kind === 'k/member').map(m => m.to), [4, 5, 6, 9, 4]);
+});
+
+test('a room that ended with us in it leaves nothing of ours going on', async t => {
+  const [real, sockets] = [globalThis.WebSocket, []];
+  globalThis.WebSocket = class { static OPEN = 1; readyState = 1; constructor() { sockets.push(this); } send() {} close() {} };
+  const chat = { room: () => 'room:R', setLimits() {}, setPusher() {}, setHere() {}, setBusy() {}, setHidden() {}, setHiddenRooms() {}, tick() {}, free() {}, signMember: () => 'mine', signedMember: () => undefined };
+  const a = new Backseat({ engine: { Chat: function () { return chat; }, sameName: (x, y) => x === y }, profile: { public: ME }, saved: [{ server: 'wss://s/ws', room: 'R', name: 'Me' }], push: null, without: [], names: {}, unread: {} });
+  t.after(async () => { await a.stop().catch(() => {}); globalThis.WebSocket = real; });
+  const [place] = a.places, say = m => sockets[0].onmessage({ data: JSON.stringify(m) });
+  sockets[0].onopen();
+  say({ type: 'welcome', id: 10, token: 't', peers: [{ id: 5, name: 'Ann', streaming: false }] });
+  const left = [];
+  place.voice.leave = () => left.push('voice');
+  place.stream.stop = () => left.push('stream');
+  [a.speaking, a.live] = [place, place];
+  say({ type: 'error', message: 'some other trouble' });
+  assert.deepEqual([place.state, left], ['in', []]);
+  say({ type: 'error', message: ENDED });
+  assert.deepEqual([place.state, a.speaking, a.live, left, a.members(place)], ['refused', null, null, ['voice', 'stream'], []]);
+  assert.equal(outside(STRINGS.en.ui, place), 'This room has ended.');
+  assert.equal(outside(STRINGS.en.ui, { state: 'refused', why: 'room is full' }), 'The server did not let you in: room is full');
+  sockets[0].onclose();
+  assert.equal(place.state, 'refused', 'not "trying again"');
 });
 
 test('of two choices to hide in a room the later holds, on every device', () => {

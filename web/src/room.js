@@ -6,13 +6,15 @@ import { dial } from './lines.js';
 const ALIVE_MS = 1000;
 /** After a good connection the first try is at once. */
 const RETRY_MS = [500, 1000, 2000, 5000, 10000];
+/** What the server says as a room ends or was deleted (crates/protocol, `temp::ENDED`); then it drops everyone. */
+export const ENDED = 'temporary room ended';
 /** A connection that lasted so long was a good one: the next tries are quick again. */
 const GOOD_MS = 30_000;
 
 /**
  * Events (`detail`): `welcome` {id, peers, title, resumed, relay}, `peer` (joined or changed),
  * `list` (only who is here changed, for someone we do not reach),
- * `relay` {rules, login} (crates/protocol, `relay`), `subscribe` {viewer, quality} and `unsubscribe` {viewer} (to our stream), `left` (an id), `signal` {from, kind, payload}, `error` (text), `down` (ms until the next try).
+ * `relay` {rules, login} (crates/protocol, `relay`), `subscribe` {viewer, quality} and `unsubscribe` {viewer} (to our stream), `left` (an id), `signal` {from, kind, payload}, `error` (text), `ended` (the room did, with us in it: everyone is said to have left), `down` (ms until the next try).
  */
 export class Room extends EventTarget {
   #url; #join; #pass; #ws; #alive; #retry; #resume = null; #tries = 0; #since = null; #closed = false; #quick = false; #away = false; #waits = false; #hide; #came = false;
@@ -174,6 +176,12 @@ export class Room extends EventTarget {
     } else if (m.type === 'relay') {
       this.#emit('relay', { rules: m.rules, login: m.login ?? null });
     } else if (m.type === 'error') {
+      // The server says nothing more after it, not even who left. Tried on: it may be opened again.
+      if (m.message === ENDED && this.id !== null) {
+        this.#emit('ended');
+        for (const id of [...this.peers.keys()]) { this.peers.delete(id); this.#emit('left', id); }
+        [this.id, this.#resume] = [null, null];
+      }
       this.#emit('error', m.message);
     }
   }
