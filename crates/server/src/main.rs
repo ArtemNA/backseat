@@ -96,9 +96,27 @@ async fn main() {
     if relay.as_ref().is_some_and(|c| matches!(&c.rooms, server::turn::Rooms::Some { codes, signed: false } if codes.is_empty())) {
         eprintln!("server: relay on, but STREAMER_TURN_ROOMS names no room: none may use it");
     }
+    let smooth = temp.is_some();
     let server = server::Server::with_relay(server::Config::default(), temp, owner_only, relay);
     if let Some(Err(e)) = std::env::var("STREAMER_SOURCE_URL").ok().filter(|u| !u.is_empty()).map(|u| server.set_source(u.trim())) {
         eprintln!("server: STREAMER_SOURCE_URL: {e}; the pages link to Backseat's own code");
+    }
+    // The owner's page, off without a password.
+    match std::env::var("STREAMER_ADMIN_PASSWORD").ok().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()) {
+        None => println!("server: admin page off (no STREAMER_ADMIN_PASSWORD)"),
+        Some(p) => match server::admin::Admin::new(&p, smooth && handoff_url().is_some()) {
+            Some(a) => {
+                server.set_admin(a);
+                println!("server: admin page on, at /admin");
+            }
+            None => eprintln!("server: STREAMER_ADMIN_PASSWORD is shorter than {} characters; the admin page is off", server::admin::MIN_PASSWORD),
+        },
+    }
+    // Also without the page: rooms deleted there stay deleted.
+    match server::list::Store::from_env() {
+        Ok(Some(s)) => server.set_store(s),
+        Ok(None) => {}
+        Err(e) => eprintln!("server: {e}; the list of rooms is not kept over a restart"),
     }
     let listener = match tokio::net::TcpListener::bind(&listen).await {
         Ok(l) => l,

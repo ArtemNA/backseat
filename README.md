@@ -341,6 +341,32 @@ like any invite. The server keeps no list: the end time and a signature are in t
 `--forever` instead of `--hours` it is a room that does not end, for a server that opens only its
 owner's rooms (`STREAMER_OWNER_ROOMS=1`).
 
+### The admin page (optional)
+
+For a server that opens only its owner's rooms (`STREAMER_OWNER_ROOMS=1`) there is a page to manage
+them: `https://YOUR-SERVICE-ADDRESS/admin`. You make lasting and temporary rooms there, copy their
+invites, name, delete and restore them. Whoever is in a deleted room is taken out at once. On a server
+that opens any room the page only shows its settings. It never shows keys or passwords, and of the
+people in a room only how many there are, without those who are *Invisible here*.
+
+There is no page until you set `STREAMER_ADMIN_PASSWORD`, at least 16 characters. Take a long random
+one: the page is open to the internet. After 30 wrong passwords in a minute it takes none until the
+minute is over. Use it over HTTPS.
+
+Making rooms needs `STREAMER_TEMP_SECRET`, as above. Rooms made with `maketemp` come into the list
+once somebody joins them.
+
+The invite of a room made there has the room's secret, which stays in that browser: the server does
+not get it. An invite copied in another browser has none, and who comes by it has to be let in.
+
+The list is kept in memory. To keep it over a restart, make a Workers KV namespace at Cloudflare (the
+free plan is enough) and an API token with the *Workers KV Storage: Edit* permission, then set
+`STREAMER_ADMIN_KV_ACCOUNT_ID`, `STREAMER_ADMIN_KV_NAMESPACE_ID` and `STREAMER_ADMIN_KV_TOKEN`.
+It holds the rooms' codes and names. The server reads it at the start and writes to it only when you
+change something, so rooms do not depend on it: while it does not answer, everyone joins as before
+and the server tries again. Only a deleted room can open again if the server restarts just then,
+until the storage answers. Without a storage, deleted rooms open again after every restart.
+
 ### Updates without a break
 
 If your service starts the new server before it stops the old one, set `STREAMER_HANDOFF_URL` to

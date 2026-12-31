@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+pub mod admin;
 mod handoff;
+pub mod list;
 mod many;
 mod push;
 pub mod temp;
@@ -210,6 +212,10 @@ pub struct Server {
     /// Owner-only rooms (STREAMER_OWNER_ROOMS, for a public server): only signed codes and
     /// these rooms open; None: any room opens (the default, for one's own server).
     owner_only: Option<std::collections::HashSet<String>>,
+    /// The owner's page; None: there is none.
+    admin: std::sync::OnceLock<admin::Admin>,
+    /// What the owner made, named and deleted there.
+    list: list::List,
     rooms: Mutex<Rooms>,
     next_id: AtomicU64,
     next_conn: AtomicU64,
@@ -252,11 +258,13 @@ impl Server {
     /// traffic is watched only inside a tokio runtime (`watch_relay`, started by `serve`).
     pub fn with_relay(cfg: Config, temp: Option<TempKey>, owner_only: Option<std::collections::HashSet<String>>, relay: Option<turn::Config>) -> Arc<Self> {
         let relay = relay.map(|c| Arc::new(turn::Relay::new(c)));
-        Arc::new(Self { cfg, temp, owner_only, relay, rooms: Mutex::default(), next_id: AtomicU64::new(first_id()), next_conn: AtomicU64::new(1), me: Default::default(), source: Default::default(), connections: AtomicUsize::new(0), bytes_in: AtomicU64::new(0) })
+        Arc::new(Self { cfg, temp, owner_only, relay, admin: Default::default(), list: Default::default(), rooms: Mutex::default(), next_id: AtomicU64::new(first_id()), next_conn: AtomicU64::new(1), me: Default::default(), source: Default::default(), connections: AtomicUsize::new(0), bytes_in: AtomicU64::new(0) })
     }
 
     pub fn router(self: &Arc<Self>) -> Router {
+        let admin = self.admin.get().map_or_else(Router::new, |_| admin::routes());
         Router::new()
+            .merge(admin)
             .route("/ws", get(upgrade))
             // Health check for the host, and the target of the keep-alive request.
             .route("/live", get(|| async { "ok" }))
@@ -489,6 +497,13 @@ impl Server {
         };
         let lends = self.lends(&room, pass);
         let joined = self.join_checked(room.clone(), name, title, resume, lends, hidden, tx)?;
+        if self.owner_only.is_some() && self.signed(&room) {
+            self.list.see(&room);
+        }
+        // Deleted since it was looked at above.
+        if self.deleted(&room) {
+            self.end_room(&room);
+        }
         if let Some(ends) = ends {
             self.schedule_end(room, ends);
         }
@@ -499,6 +514,10 @@ impl Server {
     /// other room, and for a lasting signed one. With owner-only rooms on, any other room
     /// must be on the list.
     fn temp_ends(&self, room: &str) -> Result<Option<u64>, String> {
+        // The apps know this answer: they say so and take the room off their list.
+        if self.deleted(room) {
+            return Err(protocol::temp::ENDED.into());
+        }
         if !protocol::temp::looks_temp(room) {
             if self.owner_only.as_ref().is_some_and(|allow| !allow.contains(room)) {
                 return Err(protocol::temp::OWNER_ONLY.into());
@@ -560,7 +579,7 @@ impl Server {
         for id in ids {
             rooms.remove(id);
         }
-        println!("server: a temporary room ended");
+        println!("server: a room ended");
     }
 
     fn join_checked(&self, room: String, name: String, title: Option<String>, resume: Option<Resume>, lends: bool, hidden: Option<bool>, tx: Outbox) -> Result<(PeerId, u64), String> {
@@ -724,7 +743,7 @@ fn clean_code(code: &str) -> String {
 fn page(server: &Server, headers: &axum::http::HeaderMap, kind: char, href: &str, code: &str, ends: Option<u64>, title: Option<&str>) -> axum::response::Response {
     use axum::response::IntoResponse;
     let shown = code.as_bytes().chunks(4).map(|x| String::from_utf8_lossy(x).into_owned()).collect::<Vec<_>>().join("-");
-    let ended = ends.is_some_and(|e| protocol::temp::now() >= e);
+    let ended = ends.is_some_and(|e| protocol::temp::now() >= e) || server.deleted(code);
     let own = own_address(headers);
     // The web app is an https page, which may not ask a server without it: no way there then.
     let link = own.as_ref().filter(|(https, _)| *https && !ended).map(|(_, host)| format!("https://{host}/{kind}/{shown}{}", href.strip_prefix(code).unwrap_or_default()));
@@ -1016,6 +1035,7 @@ where
 
 /// Serves until the process ends.
 pub async fn serve(listener: tokio::net::TcpListener, server: Arc<Server>) -> std::io::Result<()> {
+    tokio::spawn(Server::keep_list(Arc::downgrade(&server)));
     if let Some(relay) = &server.relay {
         tokio::spawn(Server::watch_relay(Arc::downgrade(&server), relay.clone()));
     }

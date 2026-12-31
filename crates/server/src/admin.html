@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Backseat</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:#1e1f22;color:#dbdee1;font:16px/1.5 "Segoe UI",system-ui,sans-serif}
+[hidden]{display:none!important}
+h1,h2,h3,p,dl,dd{margin:0}
+h1,h2,h3,strong{color:#f2f3f5}
+h1{font-size:32px;line-height:1.15}h2{font-size:20px}h3{font-size:18px;line-height:1.3;overflow-wrap:anywhere}
+button,input{font:inherit;min-height:44px;border-radius:8px}
+button{padding:0 14px;border:0;background:#41434a;color:#f2f3f5;cursor:pointer}
+button:hover{background:#4e5058}
+button.main{padding:0 20px;background:#3b6fd8;font-weight:600}
+button.main:hover{background:#4a7de4}
+button.red{background:none;color:#ff9a9c;box-shadow:inset 0 0 0 1px #7a4447}
+button.red.main{background:#b9383d;color:#fff;box-shadow:none}
+button.text{padding:0;background:none;color:#9db4ff;text-decoration:underline}
+button[aria-pressed=true]{background:#3b6fd8;color:#fff}
+button:disabled{opacity:.6;cursor:default}
+:focus-visible{outline:3px solid #f2f3f5;outline-offset:2px}
+input{width:100%;padding:0 12px;border:1px solid #6a6d76;background:#1e1f22;color:#f2f3f5}
+label{display:grid;gap:6px}
+.wrap{max-width:1240px;margin:0 auto;padding:0 24px}
+.row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.card{background:#313338;border-radius:12px;padding:16px 20px;display:grid;gap:12px}
+.quiet{color:#b5bac1;font-size:15px}
+.code{color:#b5bac1;font:14px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.warn{background:#4a3c22;color:#ffe9bf;border-radius:8px;padding:12px 16px}
+#login{min-height:100vh;display:grid;place-items:center;padding:24px 16px}
+#login form{width:100%;max-width:380px;padding:28px;gap:16px}
+#login h1{font-size:24px}
+#wrong{color:#ff9a9c}
+header{background:#2b2d31}
+header .wrap{display:flex;flex-wrap:wrap;align-items:center;gap:0 24px;padding-top:8px;padding-bottom:8px}
+#mode{flex:1 1 200px;color:#b5bac1}
+main{display:flex;flex-wrap:wrap;align-items:flex-start;gap:28px;padding-top:28px!important;padding-bottom:40px!important}
+#manage{flex:999 1 560px;min-width:0;display:grid;gap:16px}
+#top{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px}
+#said{min-height:24px;color:#8fdcb0;overflow-wrap:anywhere}
+#said.bad{color:#ff9a9c}
+#list,#gone{display:grid;gap:16px}
+.about{flex:1 1 240px;min-width:0}
+.people{font-weight:600;color:#b5bac1;margin:0 12px}
+.people.some{color:#8fdcb0}
+.ask{background:#46292c;color:#ffe3e3;border-radius:8px;padding:14px 16px}
+.ask p{flex:1 1 280px}
+.row input{flex:1 1 220px;width:auto;min-width:0}
+.deleted{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px 16px;padding:8px 20px;border:1px solid #45474e;border-radius:12px;overflow-wrap:anywhere}
+aside{flex:1 1 300px;min-width:0}
+main.open{display:block;max-width:760px}
+main.open aside{background:none;padding:24px 0}
+dl div{display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 16px;padding:10px 0;border-top:1px solid #45474e}
+dt{color:#b5bac1}dd{color:#f2f3f5;font-weight:600}
+code{color:#f2f3f5}
+@media(max-width:600px){.wrap{padding:0 16px}.people{flex-basis:100%;margin:0}}
+</style></head>
+<body>
+<div id="login" hidden><form class="card">
+<h1 data-t="manage"></h1>
+<label><span data-t="password"></span><input id="password" type="password" autocomplete="current-password" required></label>
+<p id="wrong" role="alert" hidden></p>
+<button class="main" data-t="enter"></button>
+</form></div>
+<div id="app" hidden>
+<header><div class="wrap"><strong data-t="server"></strong><span id="mode"></span><button class="text" id="out" type="button" data-t="leave"></button></div></header>
+<main class="wrap">
+<section id="info" hidden><h1 data-t="openTitle"></h1><p id="openText" style="margin-top:12px"></p></section>
+<section id="manage">
+<div id="top"><h1 data-t="rooms"></h1><button class="main" id="new" type="button" data-t="create"></button></div>
+<p id="store" class="warn" hidden></p>
+<p id="nosecret" class="warn" hidden></p>
+<form id="making" class="card" hidden>
+<label><span data-t="name"></span><input id="name" maxlength="60" autocomplete="off"></label>
+<div class="row" id="terms" role="group"></div>
+<div class="row"><button class="main" data-t="make"></button><button type="button" id="cancel" data-t="cancel"></button></div>
+</form>
+<p id="said" role="status"></p>
+<div id="list"></div>
+<h2 id="goneTitle" data-t="gone" hidden></h2>
+<div id="gone"></div>
+</section>
+<aside class="card"><h2 data-t="settings"></h2><dl id="settings"></dl><p class="quiet" data-t="where"></p></aside>
+</main>
+</div>
+<script>
+"use strict";
+const L = {
+en: { manage: "Manage the server", password: "Password", enter: "Sign in", server: "Backseat server", leave: "Sign out", rooms: "Rooms", create: "New room", name: "Name", make: "Create and copy the invite", cancel: "Cancel", gone: "Deleted", settings: "Server settings", where: "They change in the hosting service's environment variables. Keys and passwords are not shown here.",
+  wrong: "Wrong password.", many: "Too many wrong passwords. Try again in a minute.", failed: "The server does not answer. Try again.", refused: "The server refused this. The list is up to date again.", full: "There are too many rooms on the list.",
+  mode: "Only its owner's rooms open", openTitle: "Anyone can make a room here", openText: "So there is nothing to manage: any code opens a room. For only yours to open, set {} on the hosting service, and the list of rooms will be here.",
+  h6: "6 hours", h24: "24 hours", h72: "3 days", h168: "7 days", forever: "No end", term: "How long it lasts",
+  unnamed: "No name", lasting: "Lasting", until: "Until ", settingsFrom: "from the server's settings", here: "made here", seen: "made elsewhere, seen when someone joined",
+  nobody: "Empty", people: "People now: ", invite: "Invite", rename: "Name", newName: "New name", done: "Done", del: "Delete", yes: "Yes, delete", no: "No", back: "Restore",
+  askPeople: "People now: {}. They leave the room at once. ", ask: "The invite stops working.", goneNote: "Nobody gets in by its invite", created: "The room is made, its invite is copied.", createdOnly: "The room is made. Press Invite to copy its link.",
+  copied: "Invite copied.", copiedNoSecret: "Invite copied without the room's secret, which this browser does not have: who comes by it has to be let in. An invite copied in the app has it.", notCopied: "Copy it yourself: ", deleted: "Deleted: ", restored: "Open again: ",
+  storeNone: "This list ends with a restart of the server: no storage is set. Rooms made here go on working, but deleted ones open again.", storeReading: "The list is being read from the storage. Rooms work.", storeFailed: "The storage does not answer, so the last changes may not be saved. Rooms work, and the server tries again by itself. ",
+  noSecret: "To make rooms here, set STREAMER_TEMP_SECRET on the hosting service.",
+  sRooms: "Rooms", sOwner: "only the owner's", sAny: "any", sListed: "From the settings", sSigned: "Signed invites", on: "on", off: "off", sStore: "List of rooms", stNone: "until a restart", stStored: "saved", stReading: "being read", stWriting: "saving", stFailed: "not saved", sPeople: "People now", sMax: "People in a room", upTo: "up to ", sGrace: "Place kept after a break", sec: " s", sConn: "Connections", sSmooth: "Updates without a break",
+  tRooms: "TURN rooms", all: "all", none: "none", tSigned: "signed", tAllow: "Over TURN", chat: "chat", voice: "voice", stream: "streams", tPhone: "Streams to phones", kbit: " kbit/s", tFile: "File over TURN", mb: " MB", tUsed: "Month's traffic", of: " of ", gb: " GB" },
+uk: { manage: "Керування сервером", password: "Пароль", enter: "Увійти", server: "Backseat, сервер", leave: "Вийти", rooms: "Кімнати", create: "Створити кімнату", name: "Назва", make: "Створити й скопіювати запрошення", cancel: "Скасувати", gone: "Видалені", settings: "Налаштування сервера", where: "Змінюються у змінних середовища на хостингу. Ключі й паролі тут не показуються.",
+  wrong: "Пароль неправильний.", many: "Забагато неправильних паролів. Спробуй за хвилину.", failed: "Сервер не відповідає. Спробуй ще раз.", refused: "Сервер відмовив. Список уже оновлено.", full: "У списку забагато кімнат.",
+  mode: "Відкриваються лише кімнати власника", openTitle: "Тут кожен може створити кімнату", openText: "Тому керувати нічим: будь-який код відкриває кімнату. Щоб відкривалися лише твої, задай на хостингу {}, і тут з’явиться список кімнат.",
+  h6: "6 годин", h24: "24 години", h72: "3 дні", h168: "7 днів", forever: "Постійна", term: "Скільки діє",
+  unnamed: "Без назви", lasting: "Постійна", until: "До ", settingsFrom: "зі змінних сервера", here: "створена тут", seen: "створена деінде, помічена при вході",
+  nobody: "Порожня", people: "Зараз людей: ", invite: "Запрошення", rename: "Назва", newName: "Нова назва", done: "Готово", del: "Видалити", yes: "Так, видалити", no: "Ні", back: "Повернути",
+  askPeople: "Людей зараз: {}. Вони одразу вийдуть із кімнати. ", ask: "Запрошення перестане діяти.", goneNote: "За цим запрошенням ніхто не зайде", created: "Кімнату створено, запрошення скопійовано.", createdOnly: "Кімнату створено. Натисни «Запрошення», щоб скопіювати посилання.",
+  copied: "Запрошення скопійовано.", copiedNoSecret: "Запрошення скопійовано без секрету кімнати, бо цей браузер його не має: людину треба буде впустити. Запрошення, скопійоване в програмі, має секрет.", notCopied: "Скопіюй вручну: ", deleted: "Видалено: ", restored: "Знову відкрита: ",
+  storeNone: "Список зникне після перезапуску сервера: сховище не налаштоване. Створені тут кімнати працюватимуть, але видалені знову відкриються.", storeReading: "Список читається зі сховища. Кімнати працюють.", storeFailed: "Сховище не відповідає, тож останні зміни можуть бути не збережені. Кімнати працюють, сервер пробує знову сам. ",
+  noSecret: "Щоб створювати кімнати тут, задай на хостингу STREAMER_TEMP_SECRET.",
+  sRooms: "Кімнати", sOwner: "лише власника", sAny: "будь-які", sListed: "Зі змінних сервера", sSigned: "Підписані запрошення", on: "увімкнено", off: "вимкнено", sStore: "Список кімнат", stNone: "до перезапуску", stStored: "збережено", stReading: "читається", stWriting: "зберігається", stFailed: "не збережено", sPeople: "Зараз людей", sMax: "Людей у кімнаті", upTo: "до ", sGrace: "Місце після обриву", sec: " с", sConn: "З’єднань разом", sSmooth: "Оновлення без обриву",
+  tRooms: "Кімнати з TURN", all: "усі", none: "жодної", tSigned: "підписані", tAllow: "Через TURN", chat: "чат", voice: "голос", stream: "стріми", tPhone: "Стріми телефонам", kbit: " кбіт/с", tFile: "Файл через TURN", mb: " МБ", tUsed: "Трафік за місяць", of: " з ", gb: " ГБ" },
+ru: { manage: "Управление сервером", password: "Пароль", enter: "Войти", server: "Backseat, сервер", leave: "Выйти", rooms: "Комнаты", create: "Создать комнату", name: "Название", make: "Создать и скопировать приглашение", cancel: "Отмена", gone: "Удалённые", settings: "Настройки сервера", where: "Меняются в переменных среды на хостинге. Ключи и пароли здесь не показываются.",
+  wrong: "Неверный пароль.", many: "Слишком много неверных паролей. Попробуй через минуту.", failed: "Сервер не отвечает. Попробуй ещё раз.", refused: "Сервер отказал. Список уже обновлён.", full: "В списке слишком много комнат.",
+  mode: "Открываются только комнаты владельца", openTitle: "Здесь каждый может создать комнату", openText: "Поэтому управлять нечем: любой код открывает комнату. Чтобы открывались только твои, задай на хостинге {}, и здесь появится список комнат.",
+  h6: "6 часов", h24: "24 часа", h72: "3 дня", h168: "7 дней", forever: "Постоянная", term: "Сколько действует",
+  unnamed: "Без названия", lasting: "Постоянная", until: "До ", settingsFrom: "из переменных сервера", here: "создана здесь", seen: "создана в другом месте, замечена при входе",
+  nobody: "Пустая", people: "Сейчас людей: ", invite: "Приглашение", rename: "Название", newName: "Новое название", done: "Готово", del: "Удалить", yes: "Да, удалить", no: "Нет", back: "Вернуть",
+  askPeople: "Людей сейчас: {}. Они сразу выйдут из комнаты. ", ask: "Приглашение перестанет действовать.", goneNote: "По этому приглашению никто не войдёт", created: "Комната создана, приглашение скопировано.", createdOnly: "Комната создана. Нажми «Приглашение», чтобы скопировать ссылку.",
+  copied: "Приглашение скопировано.", copiedNoSecret: "Приглашение скопировано без секрета комнаты, потому что у этого браузера его нет: человека придётся впустить. Приглашение, скопированное в программе, содержит секрет.", notCopied: "Скопируй вручную: ", deleted: "Удалено: ", restored: "Снова открыта: ",
+  storeNone: "Список пропадёт после перезапуска сервера: хранилище не настроено. Созданные здесь комнаты будут работать, но удалённые снова откроются.", storeReading: "Список читается из хранилища. Комнаты работают.", storeFailed: "Хранилище не отвечает, поэтому последние изменения могут быть не сохранены. Комнаты работают, сервер пробует снова сам. ",
+  noSecret: "Чтобы создавать комнаты здесь, задай на хостинге STREAMER_TEMP_SECRET.",
+  sRooms: "Комнаты", sOwner: "только владельца", sAny: "любые", sListed: "Из переменных сервера", sSigned: "Подписанные приглашения", on: "включено", off: "выключено", sStore: "Список комнат", stNone: "до перезапуска", stStored: "сохранён", stReading: "читается", stWriting: "сохраняется", stFailed: "не сохранён", sPeople: "Сейчас людей", sMax: "Людей в комнате", upTo: "до ", sGrace: "Место после обрыва", sec: " с", sConn: "Соединений всего", sSmooth: "Обновления без обрыва",
+  tRooms: "Комнаты с TURN", all: "все", none: "ни одной", tSigned: "подписанные", tAllow: "Через TURN", chat: "чат", voice: "голос", stream: "стримы", tPhone: "Стримы телефонам", kbit: " кбит/с", tFile: "Файл через TURN", mb: " МБ", tUsed: "Трафик за месяц", of: " из ", gb: " ГБ" },
+};
+const lang = L[(navigator.language || "").slice(0, 2)] ? navigator.language.slice(0, 2) : "en", t = L[lang], $ = id => document.getElementById(id);
+document.documentElement.lang = lang;
+for (const e of document.querySelectorAll("[data-t]")) e.textContent = t[e.dataset.t];
+document.title = t.server;
+$("terms").setAttribute("aria-label", t.term);
+
+/** Every value from the server goes in as text. */
+function el(tag, props, ...kids) {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids.filter(k => k != null));
+  return e;
+}
+const button = (text, onclick, className = "") => el("button", { type: "button", textContent: text, onclick, className });
+
+let state = null, drawn = "", asking = "", renaming = "", term = 24, busy = false;
+
+/** The answer's body; null: it did not come. `status` is 0 then. */
+async function ask(path, body) {
+  try {
+    const r = await fetch("/admin/" + path, body === undefined ? { cache: "no-store" } : { method: "POST", headers: { "X-Backseat-Admin": "1" }, body: JSON.stringify(body) });
+    return { status: r.status, body: await r.json().catch(() => null) };
+  } catch { return { status: 0, body: null }; }
+}
+
+function say(text, bad = false) { $("said").textContent = text; $("said").classList.toggle("bad", bad); }
+
+function showLogin() {
+  state = null; drawn = "";
+  $("app").hidden = true;
+  if ($("login").hidden) { $("login").hidden = false; $("password").focus(); }
+}
+
+$("login").querySelector("form").onsubmit = async e => {
+  e.preventDefault();
+  if (busy) return;
+  busy = true;
+  const { status, body } = await ask("login", { password: $("password").value.trim() });
+  busy = false;
+  $("wrong").hidden = status === 200;
+  if (status === 200) { $("password").value = ""; $("login").hidden = true; say(""); return show(body); }
+  $("wrong").textContent = status === 403 ? t.wrong : status === 429 ? t.many : t.failed;
+  $("password").select();
+};
+$("out").onclick = async () => {
+  const { status } = await ask("logout", {});
+  if (status === 200 || status === 401) showLogin(); else say(t.failed, true);
+};
+
+/** Makes a change; what the server says of the rooms after it, or null. */
+async function change(body) {
+  if (busy) return null;
+  busy = true;
+  const r = await ask("room", body);
+  busy = false;
+  if (r.status === 200) { state = r.body; draw(true); return r.body; }
+  if (r.status === 401) { showLogin(); return null; }
+  say(r.status === 0 ? t.failed : r.body?.error === "too many rooms" ? t.full : t.refused, true);
+  if (r.status !== 0) load();
+  return null;
+}
+
+async function load() {
+  const { status, body } = await ask("state");
+  if (status === 200) show(body); else if (status === 401) showLogin(); else if (state) say(t.failed, true); else setTimeout(load, 3000);
+}
+
+// The room's secret: made here for a room made here, and kept by this browser alone. The server does not get it.
+const secretOf = room => { try { return localStorage.getItem("secret:" + room); } catch { return null; } };
+function newSecret(room) {
+  const abc = "0123456789ABCDEFGHJKMNPQRSTVWXYZ", k = Array.from(crypto.getRandomValues(new Uint8Array(26)), x => abc[x & 31]).join("");
+  try { localStorage.setItem("secret:" + room, k); } catch { return; }
+}
+const shown = room => room.match(/.{1,4}/g).join("-");
+function invite(r) {
+  const k = secretOf(r.room), q = r.name ? "?title=" + encodeURIComponent(r.name) : "";
+  // ("&" before the secret: the title ends there also for apps that do not know of it.)
+  return location.origin + (r.ends ? "/t/" : "/j/") + shown(r.room) + q + (k ? (q ? "&" : "") + "#k=" + k : "");
+}
+async function copy(r, done) {
+  const link = invite(r);
+  try { await navigator.clipboard.writeText(link); say(done || (secretOf(r.room) ? t.copied : t.copiedNoSecret)); }
+  catch { say((done ? t.createdOnly + " " : "") + t.notCopied + link); }
+}
+
+$("new").onclick = () => { $("making").hidden = false; $("name").focus(); say(""); };
+$("cancel").onclick = () => { $("making").hidden = true; $("new").focus(); };
+for (const [hours, text] of [[6, t.h6], [24, t.h24], [72, t.h72], [168, t.h168], [null, t.forever]]) {
+  const b = button(text, () => { term = hours; for (const x of $("terms").children) x.setAttribute("aria-pressed", x === b); });
+  b.setAttribute("aria-pressed", hours === term);
+  $("terms").append(b);
+}
+$("making").onsubmit = async e => {
+  e.preventDefault();
+  const s = await change({ do: "create", name: $("name").value, hours: term });
+  if (!s) return;
+  $("making").hidden = true;
+  $("name").value = "";
+  newSecret(s.created);
+  copy(s.rooms.find(r => r.room === s.created), t.created);
+};
+
+function drawRoom(r) {
+  const name = r.name || t.unnamed;
+  const term = r.ends ? t.until + new Date(r.ends * 1000).toLocaleString(navigator.language, { dateStyle: "medium", timeStyle: "short" }) : t.lasting;
+  const card = el("article", { className: "card" },
+    el("div", { className: "row" },
+      el("div", { className: "about" }, el("h3", { textContent: name }), el("p", { className: "quiet", textContent: term + " · " + { settings: t.settingsFrom, here: t.here, seen: t.seen }[r.from] }), el("p", { className: "code", textContent: shown(r.room) })),
+      el("span", { className: "people" + (r.people ? " some" : ""), textContent: r.people ? t.people + r.people : t.nobody }),
+      button(t.invite, () => copy(r)),
+      button(t.rename, () => { renaming = r.room; asking = ""; draw(true); $("renaming")?.focus(); }),
+      button(t.del, () => { asking = r.room; renaming = ""; draw(true); $("asking")?.focus(); }, "red")));
+  if (renaming === r.room) {
+    const input = el("input", { id: "renaming", value: r.name, maxLength: 60, ariaLabel: t.newName, autocomplete: "off" });
+    card.append(el("form", { className: "row", onsubmit: async e => { e.preventDefault(); const to = input.value; if (busy) return; renaming = ""; if (!await change({ do: "rename", room: r.room, name: to })) draw(true); } }, input, el("button", { className: "main", textContent: t.done })));
+  }
+  if (asking === r.room) {
+    card.append(el("div", { className: "row ask" }, el("p", { textContent: (r.people ? t.askPeople.replace("{}", r.people) : "") + t.ask }),
+      button(t.yes, async () => { if (busy) return; asking = ""; if (await change({ do: "delete", room: r.room })) say(t.deleted + name); else draw(true); }, "red main"),
+      Object.assign(button(t.no, () => { asking = ""; draw(true); }), { id: "asking" })));
+  }
+  return card;
+}
+
+function drawSettings(s) {
+  const yes = b => b ? t.on : t.off, rows = [[t.sRooms, s.owner_only ? t.sOwner : t.sAny]];
+  if (s.owner_only) rows.push([t.sListed, s.listed]);
+  rows.push([t.sSigned, yes(s.signed)]);
+  if (s.owner_only) rows.push([t.sStore, { none: t.stNone, stored: t.stStored, reading: t.stReading, writing: t.stWriting, failed: t.stFailed }[s.store]]);
+  rows.push([t.sPeople, s.people], [t.sMax, t.upTo + s.max_people], [t.sGrace, s.grace + t.sec], [t.sConn, t.upTo + s.max_connections], [t.sSmooth, yes(s.smooth_updates)]);
+  const r = s.relay;
+  rows.push(["TURN", r ? r.provider : t.off]);
+  if (r) {
+    rows.push([t.tRooms, r.rooms === "all" ? t.all : [r.rooms.listed || null, r.rooms.signed ? t.tSigned : null].filter(x => x).join(" + ") || t.none]);
+    rows.push([t.tAllow, [r.chat && t.chat, r.voice && t.voice, r.stream && t.stream].filter(x => x).join(", ") || t.none]);
+    if (r.phone_kbit) rows.push([t.tPhone, t.upTo + r.phone_kbit + t.kbit]);
+    rows.push([t.tFile, r.file_mb ? t.upTo + r.file_mb + t.mb : t.none]);
+    if (r.limit_gb) rows.push([t.tUsed, (r.used_pct ?? "?") + "%" + t.of + r.limit_gb + t.gb]);
+  }
+  $("settings").replaceChildren(...rows.map(([a, b]) => el("div", {}, el("dt", { textContent: a }), el("dd", { textContent: b }))));
+}
+
+function draw(again) {
+  const s = state;
+  if (!s) return;
+  $("app").hidden = false;
+  // Only what changed: a drawing anew would take the focus and what is being typed.
+  const now = JSON.stringify(s);
+  if (now === drawn && !again) return;
+  if (!again && document.activeElement?.id === "renaming") return;
+  drawn = now;
+  $("mode").textContent = s.owner_only ? t.mode : "";
+  $("info").hidden = s.owner_only;
+  $("manage").hidden = !s.owner_only;
+  document.querySelector("main").classList.toggle("open", !s.owner_only);
+  drawSettings(s);
+  if (!s.owner_only) {
+    const [a, b] = t.openText.split("{}");
+    $("openText").replaceChildren(a, el("code", { textContent: "STREAMER_OWNER_ROOMS=1" }), b);
+    return;
+  }
+  $("new").hidden = !s.signed;
+  $("nosecret").hidden = s.signed;
+  $("nosecret").textContent = t.noSecret;
+  const store = { none: t.storeNone, reading: t.storeReading, failed: t.storeFailed + (s.store_error ? "(" + s.store_error + ")" : "") }[s.store];
+  $("store").hidden = !store;
+  $("store").textContent = store || "";
+  // Those with people first, then the newest.
+  const rooms = [...s.rooms].sort((a, b) => (b.people > 0) - (a.people > 0) || b.at - a.at);
+  $("list").replaceChildren(...rooms.filter(r => !r.deleted).map(drawRoom));
+  const gone = rooms.filter(r => r.deleted);
+  $("goneTitle").hidden = !gone.length;
+  $("gone").replaceChildren(...gone.map(r => el("div", { className: "deleted" },
+    el("div", {}, el("div", { textContent: r.name || shown(r.room) }), el("p", { className: "quiet", textContent: t.goneNote })),
+    button(t.back, async () => { if (await change({ do: "restore", room: r.room })) say(t.restored + (r.name || shown(r.room))); }))));
+}
+
+function show(s) { state = s; draw(false); }
+
+load();
+setInterval(() => { if (state && !busy && !document.hidden) load(); }, 5000);
+document.addEventListener("visibilitychange", () => { if (state && !document.hidden) load(); });
+</script>
+</body></html>
