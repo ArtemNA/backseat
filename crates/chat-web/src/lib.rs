@@ -49,6 +49,17 @@ pub fn security_code(a: &str, b: &str) -> Option<String> {
     chat::secret::security_code(a, b)
 }
 
+/// The answer to a server's task (`protocol::make`) among `tries` from `from` on; none: not among
+/// those. Throws when it asks for too much.
+#[wasm_bindgen(js_name = solveTask)]
+pub fn solve_task(task: &str, bits: u32, from: f64, tries: u32) -> Result<Option<f64>, JsValue> {
+    if bits > protocol::make::MAX_BITS {
+        return Err(error("the server asks for too much"));
+    }
+    let from = from as u64;
+    Ok(protocol::make::solve_among(task, bits, from..from + tries as u64).map(|n| n as f64))
+}
+
 /// Takes a store's bytes (a profile's history, or what `save` gave) in place of the one here.
 /// Before any `Chat` is made.
 #[wasm_bindgen]

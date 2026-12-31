@@ -10,6 +10,7 @@ import * as kept from './kept.js';
 import { here, isPhone } from './install.js';
 import { remember } from './lines.js';
 import { Links } from './links.js';
+import { lockOf } from './make.js';
 import { sender } from './push.js';
 import { Room } from './room.js';
 import { Signed } from './signed.js';
@@ -55,9 +56,12 @@ export const laterHidden = (ours, theirs) => {
   return changed ? [...all.values()].sort((a, b) => b.at - a.at || (a.room < b.room ? -1 : 1)).slice(0, MAX_HIDDEN) : null;
 };
 
+/** Whether the room was made for those with its password (crates/protocol, `temp::Open`). `key`: its maker's; a room of another kind has none. */
+export const takesPassword = ({ room, key }) => Boolean(key) && !/[0-9A-F]/.test(room[0]);
+
 /** One saved room: its place on the server, links, chat and voice. */
 class Place {
-  /** 'joining', 'in', 'lost' (tried again) or 'refused' (`why`: the server's words). */
+  /** 'joining', 'in', 'lost' (tried again), 'refused' (`why`: the server's words) or 'shut' (by a password; `why`: `Room`'s `shut`). */
   state = 'joining';
   why = null;
   /** Members whose key is proven: id to {key, name, trusted, uninvited}. */
@@ -73,7 +77,7 @@ class Place {
 
   constructor(saved, { engine, profile, push, without, hide = false }) {
     this.saved = saved;
-    this.room = new Room(saved.server, { room: saved.room, name: saved.name, title: saved.title, pass: saved.pass, hide });
+    this.room = new Room(saved.server, { room: saved.room, name: saved.name, title: saved.title, pass: saved.pass, hide, lock: saved.lock, key: saved.key });
     this.links = new Links(this.room, { iceServers: ICE, without, phone: isPhone(here()), streams: true });
     this.idle = new Idle(this.room);
     this.times = new Times(this.room);
@@ -237,17 +241,36 @@ export class Backseat extends EventTarget {
   // ---- Rooms
 
   /** Adds a room (or finds it) and joins it; its place. */
-  async add({ server, room, title = null, secret = null, name }) {
+  async add({ server, room, title = null, secret = null, name, key = null, lock = null }) {
     const there = this.places.find(p => p.saved.room === room && p.saved.server === server);
     if (there) {
       // Joined by the code before: the link says more.
       if (secret) there.chat.cameWithSecret(secret);
       return there;
     }
-    const place = this.#open({ server, room, name, ...title ? { title } : {}, ...secret ? { secret } : {} });
+    const place = this.#open({ server, room, name, ...title ? { title } : {}, ...secret ? { secret } : {}, ...key ? { key } : {}, ...lock ? { lock } : {} });
     await this.#keepRooms();
     this.#meet();
     return place;
+  }
+
+  /** Comes into a room with the password a person typed; whether it is right, the place says. */
+  async unlock(place, password) {
+    const lock = await lockOf(place.saved.room, password);
+    place.saved.lock = lock;
+    await this.#keepRooms();
+    [place.state, place.why] = ['joining', null];
+    place.room.unlock(lock);
+    this.#changed();
+  }
+
+  /** Sets the password of a room made here, or none (null). Throws as `Room.setLock`. */
+  async setPassword(place, password) {
+    const lock = password === null ? null : await lockOf(place.saved.room, password);
+    await place.room.setLock(lock);
+    if (lock) place.saved.lock = lock; else delete place.saved.lock;
+    await this.#keepRooms();
+    this.#changed();
   }
 
   async remove(place) {
@@ -285,8 +308,17 @@ export class Backseat extends EventTarget {
       this.#meet();
       this.#changed();
     });
+    room.addEventListener('shut', e => {
+      [place.state, place.why] = ['shut', e.detail];
+      // Asked for anew at the next start, not called wrong.
+      if (e.detail === 'wrong' && saved.lock) {
+        delete saved.lock;
+        this.#keepRooms();
+      }
+      this.#changed();
+    });
     room.addEventListener('down', () => {
-      if (place.state !== 'refused') place.state = 'lost';
+      if (!['refused', 'shut'].includes(place.state)) place.state = 'lost';
       this.#changed();
     });
     room.addEventListener('error', e => {

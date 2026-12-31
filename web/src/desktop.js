@@ -3,10 +3,12 @@
 // the people at the right; settings in a window over them. What the buttons do, the stream's
 // element and the chat's log are app.js's own, given here as `ui`.
 
-import { byOwner, persons } from './backseat.js';
+import { byOwner, persons, takesPassword } from './backseat.js';
 import { face as drawFace, h, icon, iconButton, initials, linked, nameColour, offMarks, part } from './dom.js';
 import { readInvite } from './invite.js';
 import * as kept from './kept.js';
+import { community, refusal } from './newroom.js';
+import { OFFICIAL } from './servers.js';
 
 /** One author's messages within this long are under one name (as in the program). */
 export const GROUP_MS = 5 * 60_000;
@@ -74,6 +76,7 @@ export function desktop(root, app, ui) {
 
   const roomMenu = (point, place) => menu(point, own.roomMenu, [
     ['invite', own.copyInvite, () => ui.invite(place)],
+    takesPassword(place.saved) && place.state === 'in' && ['lock', text.newRoom.change, () => ui.changePassword(place)],
     null,
     ['unseen', h('span', { class: 'two' }, h('span', {}, text.hidden.here), h('span', { class: 'sub' }, ui.hiddenHint(place))), () => app.setHides(place, !app.hides(place.saved.room)), app.hides(place.saved.room) ? 'on' : ''],
     null,
@@ -94,20 +97,21 @@ export function desktop(root, app, ui) {
   const railMark = r => r.watching ? h('span', { class: 'mark play' }, icon('play', 11)) : r.live ? h('span', { class: 'mark live-mark' }, icon('screen', 11)) : r.voice ? h('span', { class: 'mark voice-mark' }, icon('head', 11)) : null;
   const rail = part('nav', { class: 'rail', 'aria-label': text.rooms }, () => ({
     home: ['home', 'private'].includes(at().screen), private: app.privates().reduce((n, p) => n + p.unread, 0),
-    rooms: app.places.map(place => ({ label: place.label, here: at().place === place, unread: app.unread[place.conv] ?? 0, watching: watching(place), live: app.members(place).some(m => m.streaming), voice: app.speaking === place || place.voice.members.size > 0 })),
+    rooms: app.places.map(place => ({ label: place.label, from: ui.from(place), here: at().place === place, unread: app.unread[place.conv] ?? 0, watching: watching(place), live: app.members(place).some(m => m.streaming), voice: app.speaking === place || place.voice.members.size > 0 })),
   }), now => [
     h('button', { type: 'button', class: 'tile home-tile', title: text.privates, 'aria-label': text.privates, 'aria-current': now.home && 'page', onclick: ui.goHome }, icon('chat', 22), badge(now.private)),
     h('hr'),
-    ...now.rooms.map((r, i) => h('button', { type: 'button', class: `tile${r.unread ? ' new' : ''}`, style: `--colour: ${nameColour(r.label)}`, title: r.label, 'aria-label': r.label, 'aria-current': r.here && 'page',
-      onclick: () => ui.goRoom(app.places[i], true), oncontextmenu: e => { e.preventDefault(); roomMenu(pointer(e), app.places[i]); } }, initials(r.label), r.unread ? badge(r.unread) : railMark(r))),
+    ...now.rooms.map((r, i) => h('button', { type: 'button', class: `tile${r.unread ? ' new' : ''}`, style: `--colour: ${nameColour(r.label)}`, title: r.from ? `${r.label}\n${text.newRoom.community(r.from)}` : r.label, 'aria-label': r.from ? `${r.label}. ${text.newRoom.community(r.from)}` : r.label, 'aria-current': r.here && 'page',
+      onclick: () => ui.goRoom(app.places[i], true), oncontextmenu: e => { e.preventDefault(); roomMenu(pointer(e), app.places[i]); } }, initials(r.label), r.unread ? badge(r.unread) : railMark(r), r.from && h('span', { class: 'mark foreign' }, icon('globe', 11)))),
     h('button', { type: 'button', class: 'tile add', title: text.add, 'aria-label': text.add, onclick: ui.goAdd }, icon('plus', 22)),
   ]);
 
   // ---- The side: the open room's streams and voice, or the private chats
 
   const place = () => at().screen === 'room' ? at().place : null;
-  const sideHead = part('header', { class: 'head' }, () => place() ? { room: place().label } : { home: true }, now => now.home ? h('h1', {}, text.privates) : [
+  const sideHead = part('header', { class: 'head' }, () => place() ? { room: place().label, from: ui.from(place()) } : { home: true }, now => now.home ? h('h1', {}, text.privates) : [
     h('button', { type: 'button', class: 'room-name', 'aria-label': own.roomMenu, onclick: e => roomMenu(under(e.currentTarget), place()) }, h('h1', {}, now.room), icon('min', 14)),
+    now.from && community(now.from, text.newRoom),
     small('invite', text.invite, () => ui.invite(place())),
   ]);
   const roomSide = part('div', { class: 'part' }, () => {
@@ -182,7 +186,7 @@ export function desktop(root, app, ui) {
   ]);
 
   const notes = here => part('div', { class: 'notes' }, () => ({ state: here.state, why: here.why, bad: ui.warnings(here).map(m => m.id), missed: app.members(here).filter(m => m.missed).map(m => m.name), waits: app.members(here).filter(m => m.waits).map(m => m.name) }), ({ state, why, bad, missed, waits }) => [
-    state !== 'in' && h('p', {}, { joining: text.joining, lost: text.lost, refused: text.refused }[state], state === 'refused' && why ? `: ${why}` : ''),
+    !['in', 'shut'].includes(state) && h('p', {}, { joining: text.joining, lost: text.lost, refused: text.refused }[state], state === 'refused' && why ? `: ${refusal(why, text.newRoom) ?? why}` : ''),
     ...bad.map(id => { const m = app.members(here).find(o => o.id === id); return m && h('button', { type: 'button', onclick: e => personCard(pointer(e), m, here) }, h('strong', {}, `${m.name}: `), m.trusted === false ? ui.whyNot(m) : m.between ? text.between : text.tooOld); }),
     missed.length > 0 && h('p', {}, h('strong', {}, text.noWay(missed.join(', '))), ` ${text.noWayHint}`),
     waits.length > 0 && h('p', {}, text.hidden.waits(waits.join(', '))),
@@ -225,11 +229,11 @@ export function desktop(root, app, ui) {
       folkBeside = !on;
       if (folkBeside && open.history) toggle('history'); else ui.update();
     }, on ? 'lit' : ''));
-    const parts = [tabs, folkButton, here && notes(here), here && watchBar(here), here && onlyBar(here), here && folkColumn(here), results()].filter(Boolean);
-    const [, , noted, watched, chatOnly] = here ? parts : [];
-    const node = h('section', { class: 'middle' }, h('header', { class: 'head' }, burger(), tabs, h('span', { class: 'space' }), searchBox(), folkButton), here && noted, here && watched, here && chatOnly, hole,
+    const parts = [tabs, folkButton, here && notes(here), here && ui.shutOut(here), here && watchBar(here), here && onlyBar(here), here && folkColumn(here), results()].filter(Boolean);
+    const [, , noted, shut, watched, chatOnly] = here ? parts : [];
+    const node = h('section', { class: 'middle' }, h('header', { class: 'head' }, burger(), tabs, h('span', { class: 'space' }), searchBox(), folkButton), here && h('div', { class: 'told' }, noted, shut), here && watched, here && chatOnly, hole,
       h('header', { class: 'head history-head' }, h('h2', {}, `# ${own.chat}`), h('button', { type: 'button', class: 'fold', onclick: () => toggle('history') }, '\u25c2 ', own.hide)),
-      log, h('div', { class: 'write' }, composer, h('button', { type: 'button', class: 'fold', onclick: () => toggle('history') }, own.history, ' \u25b8')), ...parts.slice(here ? 5 : 1));
+      log, h('div', { class: 'write' }, composer, h('button', { type: 'button', class: 'fold', onclick: () => toggle('history') }, own.history, ' \u25b8')), ...parts.slice(here ? 6 : 1));
     node.update = () => {
       for (const one of parts) one.update();
       log.update();
@@ -248,11 +252,10 @@ export function desktop(root, app, ui) {
 
   /** As the program's first window: two ways into a room. */
   const addScreen = () => {
-    const server = app.places[0]?.saved.server ?? null, first = !app.places.length;
+    const server = app.places[0]?.saved.server ?? OFFICIAL[0].url, first = !app.places.length;
     const name = h('input', { value: app.myName, required: true, maxlength: ui.nameMax, autocomplete: 'nickname', placeholder: own.nameHint });
     const code = h('input', { autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', required: true, value: at().invite ?? '' });
     const to = ui.invitedTo(code);
-    const title = h('input', { maxlength: ui.titleMax, autocomplete: 'off', required: true });
     const field = (said, input) => h('label', { class: 'field-of' }, h('span', { class: 'caption' }, said), input);
     const steps = h('div', { class: 'steps' });
     const form = (act, ...fields) => {
@@ -265,13 +268,17 @@ export function desktop(root, app, ui) {
       if (!said()) return;
       const read = readInvite(code.value);
       if (!read) return ui.toast(text.badCode);
-      if (!read.server && !server) return ui.toast(text.noServer);
       ui.enter({ ...read, server: read.server ?? server }, name.value.trim());
     };
     const ends = go => h('div', { class: 'ends' }, h('button', { type: 'button', class: 'plain', onclick: start }, text.back), h('button', { class: 'main' }, go));
     const invited = () => form(enter, field(text.code, code), to, ends(own.enter));
     const start = () => steps.replaceChildren(way('chat', own.invited, own.invitedHow, () => said() && invited()),
-      ...server ? [way('plus', own.make, own.makeHow, () => said() && form(() => ui.make(server, title.value.trim(), name.value.trim()), field(text.roomName, title), ends(own.create)))] : []);
+      way('plus', own.make, own.makeHow, () => said() && making()));
+    const making = () => {
+      const made = ui.make({ name: () => said() ? name.value.trim() : null, more: [h('button', { type: 'button', class: 'plain', onclick: start }, text.back)] });
+      steps.replaceChildren(made);
+      made.querySelector('input').focus();
+    };
     if (at().invite) invited(); else start();
     const node = h('section', { class: 'join' }, h('div', { class: 'card-of' }, h('h1', {}, 'Backseat'), h('p', { class: 'about' }, own.about), field(text.name, name), steps,
       h('footer', {}, !first && h('button', { type: 'button', class: 'plain', onclick: ui.back }, text.cancel), h('span', { class: 'space' }), h('button', { type: 'button', class: 'plain', onclick: () => openSettings() }, icon('cog', 16), text.settings))));

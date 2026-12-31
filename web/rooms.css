@@ -296,7 +296,8 @@ body.in #page { display: none; }
 .line { display: flex; align-items: center; gap: 12px; }
 form { display: flex; flex-direction: column; gap: 14px; }
 form + form { margin-top: 12px; padding-top: 18px; border-top: 1px solid var(--line); }
-form h2 { font-size: 17px; color: var(--bright); }
+form h2, .or { font-size: 17px; color: var(--bright); }
+.or { margin-top: 12px; padding-top: 18px; border-top: 1px solid var(--line); }
 form label { display: flex; flex-direction: column; gap: 6px; font-size: 15px; }
 
 .group { display: flex; flex-direction: column; gap: 6px; }
@@ -309,6 +310,39 @@ form label { display: flex; flex-direction: column; gap: 6px; font-size: 15px; }
 .switch::before { content: ''; display: block; width: 22px; height: 22px; border-radius: 50%; background: #fff; transition: transform .15s; }
 [aria-checked=true] .switch { background: var(--accent); }
 [aria-checked=true] .switch::before { transform: translateX(20px); }
+
+/* A new room, and a room's password (newroom.js). */
+#app .flips { padding: 0; }
+.flips .space { display: flex; flex-direction: column; text-align: left; }
+.secret { position: relative; display: block; }
+.secret input { width: 100%; padding-right: 48px; }
+.eye { position: absolute; right: 2px; top: 50%; transform: translateY(-50%); color: var(--muted); }
+.where { min-width: 0; margin: 0; padding: 0; border: 0; display: flex; flex-direction: column; gap: 6px; }
+.where legend { padding: 0 0 6px; font-size: 15px; }
+.servers { max-height: 300px; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 6px; scrollbar-width: thin; --above: 0px; --below: 0px; mask: linear-gradient(#0000, #000 var(--above), #000 calc(100% - var(--below)), #0000); }
+.servers.above { --above: 26px; }
+.servers.below { --below: 26px; }
+.servers h4 { flex: none; margin: 6px 0 0; font-size: 13px; font-weight: 600; color: var(--muted); }
+#app .server { flex: none; width: 100%; min-height: 48px; padding: 8px 12px; display: flex; flex-direction: row; align-items: center; gap: 12px; border: 1px solid var(--line); border-radius: 10px; text-align: left; font-size: 15px; }
+.server:has(:checked) { border-color: var(--accent); background: var(--input); }
+#app .server input { width: 18px; height: 18px; min-height: 0; flex: none; margin: 0; accent-color: var(--accent); }
+.server b { font-weight: 600; color: var(--bright); }
+.server small { display: block; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+#app .server.off { border-style: dashed; padding-left: 42px; cursor: help; }
+.off b { color: var(--muted); }
+.official { display: inline-flex; align-items: center; gap: 4px; margin-left: 8px; padding: 1px 8px; border-radius: 10px; background: var(--strong); color: var(--bright); font-size: 12px; font-style: normal; font-weight: 600; }
+#app .tip { flex: none; padding: 9px 12px; border-radius: 8px; background: var(--strong); font-size: 14px; }
+.deep summary { min-height: 32px; display: flex; align-items: center; color: var(--link); cursor: pointer; }
+.deep summary::before { content: '\25b8'; margin-right: 6px; }
+.deep[open] summary::before { content: '\25be'; }
+#app .fault { padding: 9px 12px; border-radius: 8px; background: rgb(255 80 80 / .16); color: var(--bright); font-size: 14px; }
+.new-room .ends { display: flex; justify-content: flex-end; gap: 8px; }
+.new-room .ends .plain { margin-right: auto; }
+.shut:empty { display: none; }
+#app .unlock p { padding: 0; }
+.unlock h2 { display: flex; align-items: center; gap: 8px; }
+.room > .shut { padding: 16px; }
+.community { display: inline-flex; vertical-align: -2px; color: var(--muted); }
 
 .toasts { position: absolute; left: 16px; right: 16px; bottom: calc(80px + env(safe-area-inset-bottom)); display: flex; justify-content: center; pointer-events: none; }
 .tabbed .toasts { bottom: calc(130px + env(safe-area-inset-bottom)); }

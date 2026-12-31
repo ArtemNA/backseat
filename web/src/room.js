@@ -2,20 +2,23 @@
 // takes the same place back when the connection breaks.
 
 import { dial } from './lines.js';
+import { SAID } from './make.js';
 
 const ALIVE_MS = 1000;
 /** After a good connection the first try is at once. */
 const RETRY_MS = [500, 1000, 2000, 5000, 10000];
 /** A connection that lasted so long was a good one: the next tries are quick again. */
 const GOOD_MS = 30_000;
+/** A room waiting for its maker to set the password is asked about so often. */
+const UNSET_MS = 60_000;
 
 /**
  * Events (`detail`): `welcome` {id, peers, title, resumed, relay}, `peer` (joined or changed),
  * `list` (only who is here changed, for someone we do not reach),
- * `relay` {rules, login} (crates/protocol, `relay`), `subscribe` {viewer, quality} and `unsubscribe` {viewer} (to our stream), `left` (an id), `signal` {from, kind, payload}, `error` (text), `down` (ms until the next try).
+ * `relay` {rules, login} (crates/protocol, `relay`), `subscribe` {viewer, quality} and `unsubscribe` {viewer} (to our stream), `left` (an id), `signal` {from, kind, payload}, `error` (text), `shut` (it has a password: 'locked', 'wrong' or 'unset', the words of make.js), `down` (ms until the next try).
  */
 export class Room extends EventTarget {
-  #url; #join; #pass; #ws; #alive; #retry; #resume = null; #tries = 0; #since = null; #closed = false; #quick = false; #away = false; #waits = false; #hide; #came = false;
+  #url; #join; #pass; #ws; #alive; #retry; #resume = null; #tries = 0; #since = null; #closed = false; #quick = false; #away = false; #waits = false; #hide; #came = false; #lock; #key; #setting = null;
 
   /** This member's id; null before the first `welcome`. */
   id = null;
@@ -26,9 +29,16 @@ export class Room extends EventTarget {
   canHide = false;
   hidden = false;
 
-  /** `pass`: for a room only the apps use, gives the codes of our rooms on this server. `hide`: come in hidden. */
-  constructor(url, { room, name, title, pass, hide = false }) {
+  /** Whether anyone may make a room on this server; null: not known (one before 0.7 does not say). */
+  canCreate = null;
+
+  /**
+   * `pass`: for a room only the apps use, gives the codes of our rooms on this server. `hide`: come in hidden.
+   * `lock`: what the server knows of the room's password (`lockOf`), `key`: who made the room has it.
+   */
+  constructor(url, { room, name, title, pass, hide = false, lock = null, key = null }) {
     super();
+    [this.#lock, this.#key] = [lock, key];
     this.#hide = hide;
     this.#pass = pass;
     this.#url = url;
@@ -62,6 +72,52 @@ export class Room extends EventTarget {
     // To an app that knows of no hidden members we have just left, or come.
     for (const p of [...this.peers.values()]) if (!p.meets_hidden) this.#emit(on ? 'left' : 'peer', on ? p.id : p);
     this.#emit('list');
+  }
+
+  /** Comes in with the password (`lockOf`). */
+  unlock(lock) {
+    this.#lock = lock;
+    if (this.#closed || this.id !== null && this.#since !== null) return;
+    this.#drop();
+    this.#connect();
+  }
+
+  /** Sets another password (`lockOf`) or none (null), by who made the room. Throws the server's word, or 'no-server'. */
+  setLock(lock) {
+    return new Promise((resolve, reject) => {
+      if (this.#setting || !this.send({ type: 'lock', room: this.#join.room, key: this.#key, ...lock && { lock } })) return reject(new Error('no-server'));
+      const over = error => {
+        this.#setting = null;
+        if (error) return reject(new Error(error));
+        this.#lock = lock;
+        resolve();
+      };
+      this.#setting = over;
+    });
+  }
+
+  /** The connection goes, with no word of it and no other try. */
+  #drop() {
+    clearTimeout(this.#retry);
+    this.#waits = false;
+    const ws = this.#ws;
+    this.#ws = null;
+    ws?.close();
+    this.#lost();
+  }
+
+  /** The room did not open: a wrong password is not tried again, the server counts them. */
+  #shut(why) {
+    const stay = () => {
+      this.#drop();
+      this.#emit('shut', why);
+      if (why !== 'unset' || this.#closed || this.#away) return;
+      this.#waits = true;
+      this.#retry = setTimeout(() => this.#connect(), UNSET_MS);
+    };
+    // The server has lost it; we made the room.
+    const lock = why === 'unset' && this.#key ? this.#lock : null;
+    if (lock) this.setLock(lock).then(() => this.unlock(lock), stay); else stay();
   }
 
   /** Leaves for good: the others are told at once. */
@@ -114,7 +170,7 @@ export class Room extends EventTarget {
     }
     ws.onopen = () => {
       this.#came = this.#hide;
-      this.send({ ...this.#join, hidden: this.#came, ...this.#resume && { resume: this.#resume }, ...this.#pass && { pass: this.#pass() } });
+      this.send({ ...this.#join, hidden: this.#came, ...this.#resume && { resume: this.#resume }, ...this.#pass && { pass: this.#pass() }, ...this.#lock && { lock: this.#lock } });
       this.#alive = setInterval(() => this.send({ type: 'alive' }), ALIVE_MS);
     };
     ws.onmessage = event => this.#take(event.data);
@@ -127,6 +183,7 @@ export class Room extends EventTarget {
 
   #lost() {
     clearInterval(this.#alive);
+    this.#setting?.('no-server');
     if (this.#since !== null && Date.now() - this.#since >= GOOD_MS) [this.#tries, this.#quick] = [0, true];
     this.#since = null;
   }
@@ -147,6 +204,7 @@ export class Room extends EventTarget {
       const resumed = m.id === this.id;
       const before = [...this.peers.keys()];
       this.canHide = m.can_hide === true;
+      this.canCreate = m.can_create ?? null;
       this.hidden = this.canHide && this.#came;
       this.id = m.id;
       this.#since = Date.now();
@@ -173,7 +231,14 @@ export class Room extends EventTarget {
       this.#emit('unsubscribe', { viewer: m.viewer });
     } else if (m.type === 'relay') {
       this.#emit('relay', { rules: m.rules, login: m.login ?? null });
+    } else if (m.type === 'locked') {
+      this.#setting?.();
     } else if (m.type === 'error') {
+      if (this.#setting) return this.#setting(m.message);
+      const why = this.#since === null && ['locked', 'wrong', 'unset'].find(w => SAID[w] === m.message);
+      if (why) return this.#shut(why);
+      // It comes up: the next try finds it.
+      if (m.message === SAID.starting) return;
       this.#emit('error', m.message);
     }
   }

@@ -5,14 +5,17 @@
 
 import { desktop, face as namedFace, startsGroup } from './desktop.js';
 import { face as keyFace, h, icon, iconButton, initials, linked, offMarks, part } from './dom.js';
-import { byOwner, maybeHere, persons } from './backseat.js';
+import { byOwner, maybeHere, persons, takesPassword } from './backseat.js';
 import { atHand, awaySince, Still } from './idle.js';
 import { minutes } from './times.js';
 import { Camera, Card } from './camera.js';
 import { Screen } from './screen.js';
 import { parseQuality } from './stream.js';
 import { isIos } from './install.js';
-import { inviteLink, isCode, newCode, newSecret, readInvite, takeInvite } from './invite.js';
+import { MIN_PASSWORD } from './make.js';
+import { askPassword, community, newRoom, passwordField, refusal } from './newroom.js';
+import { OFFICIAL, hostOf, official } from './servers.js';
+import { inviteLink, isCode, newSecret, readInvite, takeInvite } from './invite.js';
 import { BUILD, VERSION } from './build.js';
 import { keyOf } from './files.js';
 import * as kept from './kept.js';
@@ -467,6 +470,8 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
 
   /** How many are in voice in `place`, us too. */
   const inVoice = place => place ? place.voice.members.size + (app.speaking === place ? 1 : 0) : 0;
+  /** The server of the room, when it is not Backseat's own; else null. */
+  const from = place => official(place.saved.server) ? null : hostOf(place.saved.server);
   /** How long since `at` (ms), in words; null: not known. */
   const lasting = at => at === null ? null : text.lasts(minutes(at));
   const saidIn = m => m.text.trim() || m.embeds?.[0]?.title || text.file;
@@ -477,16 +482,16 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   const roomRow = place => {
     const live = app.members(place).filter(m => m.streaming).map(m => m.name);
     const last = app.history(place.conv, { limit: 1 })[0];
-    return { label: place.label, live, inVoice: inVoice(place), state: place.state, unread: app.unread[place.conv] ?? 0, here: at.place === place, last: last ? lastLine(last) : app.headcount(place) > 1 ? text.here(app.headcount(place)) : text.nobody };
+    return { label: place.label, from: from(place), live, inVoice: inVoice(place), state: place.state, unread: app.unread[place.conv] ?? 0, here: at.place === place, last: last ? lastLine(last) : app.headcount(place) > 1 ? text.here(app.headcount(place)) : text.nobody };
   };
   const row = (picture, name, said, { unread, here, act }) => h('button', { type: 'button', class: `row${here ? ' here' : ''}${unread ? ' new' : ''}`, onclick: act }, picture, h('span', { class: 'lines' }, h('span', { class: 'name' }, name), h('span', { class: 'said' }, said)), badge(unread));
   const roomSaid = r => r.live.length || r.inVoice ? [
     ...r.live.map(name => h('span', { class: 'live' }, text.live(name))),
     r.inVoice > 0 && h('span', { class: 'voiced' }, icon('head', 16), r.inVoice),
-  ].filter(Boolean) : { joining: text.joining, lost: text.lost, refused: text.refused }[r.state] ?? r.last;
+  ].filter(Boolean) : { joining: text.joining, lost: text.lost, refused: text.refused, shut: text.newRoom.locked }[r.state] ?? r.last;
   const rows = part('div', { class: 'rows' }, () => ({ rooms: app.places.map(roomRow), privates: app.privates().map(p => ({ ...p, last: p.last && p.last.author !== app.me ? saidIn(p.last) : lastLine(p.last), here: at.conv === p.conv })) }), ({ rooms, privates }) => [
     h('h2', {}, text.rooms),
-    ...rooms.map((r, i) => row(square(r.label), r.label, roomSaid(r), { ...r, act: () => goRoom(app.places[i], true) })),
+    ...rooms.map((r, i) => row(square(r.label), r.from ? [r.label, ' ', community(r.from, text.newRoom, 14)] : r.label, roomSaid(r), { ...r, act: () => goRoom(app.places[i], true) })),
     !rooms.length && h('p', { class: 'quiet' }, text.noRooms),
     privates.length > 0 && h('h2', {}, text.privates),
     ...privates.map(p => row(h('span', { class: `who${p.away !== null ? ' away' : p.online ? ' online' : ''}` }, face(p.name, p.key, 48)), p.name, p.last, { ...p, act: () => goPrivate(p.conv, true) })),
@@ -1184,7 +1189,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     placed.observe(hole);
     const timed = m => m.time && h('span', { class: 'time' }, m.time);
     const strip = part('div', { class: 'strip' }, () => ({ live: app.members(place).filter(m => m.streaming && m.id !== watched()?.streamer).map(m => ({ ...m, time: lasting(place.times.live(m.id)) })), inVoice: place.voice.members.size, here: app.speaking === place, elsewhere: app.speaking !== null, state: place.state, why: place.why, warnings: warnings(place).length, missed: app.members(place).filter(m => m.missed).map(m => m.name), waits: app.members(place).filter(m => m.waits).map(m => m.name) }), ({ live, inVoice, here, elsewhere, state, why, warnings: n, missed, waits }) => [
-      state !== 'in' && h('p', { class: 'quiet' }, { joining: text.joining, lost: text.lost, refused: text.refused }[state], state === 'refused' && why ? `: ${why}` : ''),
+      !['in', 'shut'].includes(state) && h('p', { class: 'quiet' }, { joining: text.joining, lost: text.lost, refused: text.refused }[state], state === 'refused' && why ? `: ${refusal(why, text.newRoom) ?? why}` : ''),
       n > 0 && h('button', { type: 'button', class: 'warn', onclick: () => go({ screen: 'people', place }) }, icon('people'), warnings(place)[0].trusted === false ? whyNot(warnings(place)[0]) : warnings(place)[0].between ? text.between : text.tooOld),
       missed.length > 0 && h('p', { class: 'quiet' }, icon('server', 20), h('span', {}, h('strong', {}, text.noWay(missed.join(', '))), ` ${text.noWayHint}`)),
       waits.length > 0 && h('p', { class: 'quiet' }, icon('unseen', 20), h('span', {}, text.hidden.waits(waits.join(', ')))),
@@ -1193,11 +1198,12 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       // Not in voice at all: the bar below asks to join.
       !here && elsewhere && h('div', { class: 'voices' }, inVoice ? voiceButton(inVoice, null, () => openVoice(place)) : h('span', { class: 'space' }, text.noVoice), h('button', { type: 'button', class: 'plain', 'aria-label': text.joinVoice, disabled: state !== 'in', onclick: () => joinVoice(place) }, icon('head', 20), inVoice ? text.join : text.joinVoice)),
     ]);
+    const shut = shutOut(place);
     const head = part('div', {}, () => ({ label: place.label, n: app.headcount(place), state: place.state, more: elsewhere() }), ({ label, n, state }) => top(label, state === 'in' ? text.here(n) : '', canStream && state === 'in' && iconButton('camera', text.camera, openOwn(place)), iconButton('invite', text.invite, () => invite(place)), iconButton('people', text.members, () => go({ screen: 'people', place }))));
     const [log, composer] = chat(place.conv, text.roomChat);
-    const node = h('section', { class: 'room' }, head, hole, strip, h('div', { class: 'chat' }, log, composer));
+    const node = h('section', { class: 'room' }, head, hole, strip, shut, h('div', { class: 'chat' }, log, composer));
     node.update = () => {
-      [head, strip, log].forEach(p => p.update());
+      [head, strip, shut, log].forEach(p => p.update());
       node.classList.toggle('watching', watched() !== null);
     };
     return node;
@@ -1415,7 +1421,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     // Who wrote here, by the keys in the history. One under the name of a member with no link yet is
     // most likely that member, and is not listed twice.
     const wrote = [...new Set(app.history(place.conv, { limit: 500 }).map(m => m.author))].filter(key => key !== app.me);
-    const people = part('div', { class: 'scroll' }, () => (({ ours, others }) => ({ ours, members: persons(others).map(m => ({ ...m, voice: place.voice.members.get(m.id) })), hides: app.hides(place.saved.room), hidden: place.room.hidden, hint: hiddenHint(place) }))(byOwner(app.members(place), app.myName)), ({ ours, members, hides, hidden, hint }) => [
+    const people = part('div', { class: 'scroll' }, () => (({ ours, others }) => ({ ours, members: persons(others).map(m => ({ ...m, voice: place.voice.members.get(m.id) })), hides: app.hides(place.saved.room), hidden: place.room.hidden, hint: hiddenHint(place), state: place.state }))(byOwner(app.members(place), app.myName)), ({ ours, members, hides, hidden, hint, state }) => [
       h('div', { class: 'member' }, h('div', { class: 'line' }, face(app.myName, app.me, 44), h('div', { class: 'titles' }, h('strong', {}, app.myName), h('div', { class: 'sub' }, text.thisIsYou, ours.some(m => m.streaming) ? ` · ${text.liveElsewhere}` : ours.some(m => m.speaking) && ` · ${text.voiceElsewhere}`, hidden && ` · ${text.hidden.mark}`)))),
       h('button', { type: 'button', class: 'set', 'aria-pressed': String(hides), onclick: () => app.setHides(place, !hides) }, icon('unseen', 20), h('span', { class: 'space' }, h('strong', {}, text.hidden.here), h('div', { class: 'sub' }, hint)), hides && h('span', { class: 'dot' })),
       ...members.map(m => h('div', { class: 'member' }, h('div', { class: 'line' }, h('span', { class: `who${m.away !== null ? ' away' : ''}` }, face(m.name, m.key, 44)), h('div', { class: 'titles' }, h('strong', {}, m.name), h('div', { class: 'sub' }, m.streaming ? text.live(m.name) : m.speaking ? text.speaking : m.away !== null ? text.away(m.away) : m.trusted !== null || m.old || m.waits ? text.online : text.connecting, (m.streaming || m.speaking) && m.trusted === null && !m.old && !m.between && !m.missed && ` · ${text.connecting}`, m.relayed && overServer())),
@@ -1426,11 +1432,25 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       !members.length && h('p', { class: 'quiet' }, text.nobody),
       ...(gone => gone.length ? [h('h2', {}, text.wroteHere), ...gone.map(key => h('div', { class: 'member' }, h('div', { class: 'line' }, face(app.name(key), key, 44), h('div', { class: 'titles' }, h('strong', {}, app.name(key))), iconButton('chat', text.write(app.name(key)), () => goPrivate(app.privateWith(key))))))] : [])(wrote.filter(key => !maybeHere(members, key, app.name(key), engine.sameName))),
       h('button', { type: 'button', class: 'main', onclick: () => invite(place) }, text.invite),
+      takesPassword(place.saved) && h('button', { type: 'button', class: 'plain', disabled: state !== 'in', onclick: () => changePassword(place) }, icon('lock', 20), text.newRoom.change),
       h('button', { type: 'button', class: 'plain red', onclick: () => ask(text.removeSure(place.label), () => removeRoom(place)) }, text.remove),
     ]);
     const node = h('section', { class: 'room' }, top(text.members, place.label), people);
     node.update = () => people.update();
     return node;
+  };
+
+  /** Asks for the room's password while it is shut. */
+  const shutOut = place => part('div', { class: 'shut' }, () => place.state === 'shut' && { why: place.why }, now => now && askPassword({ text: text.newRoom, why: now.why, enter: password => app.unlock(place, password) }));
+  /** Another password for a room made here, or none. */
+  const changePassword = place => {
+    const said = text.newRoom, password = passwordField(said, { minlength: MIN_PASSWORD, placeholder: said.passwordHint });
+    const set = (to, done) => app.setPassword(place, to).then(() => { sheet?.close(); toast(done); }, error => toast(refusal(error.message, said) ?? said.noServer));
+    openSheet(said.change, place.label, h('form', { class: 'unlock', onsubmit: e => {
+      e.preventDefault();
+      if ([...password.input.value.trim()].length < MIN_PASSWORD) return toast(said.passwordHint);
+      set(password.input.value, said.changed);
+    } }, h('p', { class: 'quiet' }, said.changeHow), password.node, h('button', { class: 'main' }, said.save), place.saved.lock && h('button', { type: 'button', class: 'plain', onclick: () => set(null, said.takenOff) }, said.takeOff)));
   };
 
   const invite = async place => {
@@ -1444,7 +1464,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     if (installing.installed) navigator.serviceWorker?.ready.then(offerPush).catch(() => {});
   };
   /** What an invite says of itself, under the field it is in. */
-  const saidBy = read => !read ? null : [read.title && `\u201c${read.title}\u201d`, read.server && new URL(read.server).host].filter(Boolean).join(', ') || null;
+  const saidBy = read => !read ? null : [read.title && `\u201c${read.title}\u201d`, read.server && !official(read.server) && hostOf(read.server)].filter(Boolean).join(', ') || null;
   const invitedTo = field => {
     const said = part('div', { class: 'sub', role: 'status' }, () => saidBy(readInvite(field.value)), to => to && text.invitedTo(to));
     field.addEventListener('input', () => said.update());
@@ -1479,13 +1499,14 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       toast(textsFor(lang, computer).failed.camera);
     });
   };
+  /** Makes a room and goes in: `newRoom` with this page's own. */
+  const roomForm = own => newRoom(app, { text: text.newRoom, titleMax: TITLE_MAX, solve: engine.solveTask, ...own, made: room => own.made({ ...room, secret: newSecret() }) });
   const labelled = (said, field) => h('label', {}, h('span', {}, said), field);
   const addScreen = () => {
     const name = h('input', { value: app.myName, required: computer || onlyHere !== false, maxlength: NAME_MAX, autocomplete: 'nickname' });
     const code = h('input', { value: at.invite ?? '', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false' });
     const to = invitedTo(code);
-    const title = h('input', { maxlength: TITLE_MAX, autocomplete: 'off' });
-    const known = app.places[0]?.saved.server ?? null;
+    const known = app.places[0]?.saved.server ?? OFFICIAL[0].url;
     const enter = room => enterRoom(room, name.value.trim());
     const scanned = said => {
       code.value = said;
@@ -1496,11 +1517,10 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
       e.preventDefault();
       const read = readInvite(code.value);
       if (!read) return toast(text.badCode);
-      if (!read.server && !known) return toast(text.noServer);
       enter({ ...read, server: read.server ?? known });
     } }, labelled(text.name, name), h('button', { type: 'button', class: 'plain', onclick: () => scanInvite(scanned) }, icon('qr'), text.scan), labelled(text.code, code), to, h('button', { class: 'main' }, text.join));
     const node = h('section', { class: 'room' }, top(text.add), h('div', { class: 'scroll' }, form,
-      known && h('form', { onsubmit: e => { e.preventDefault(); enter({ server: known, room: newCode(), secret: newSecret(), title: title.value.trim() || null }); } }, h('h2', {}, text.make), labelled(text.roomName, title), h('button', { class: 'plain' }, text.make))));
+      h('h2', { class: 'or' }, text.make), roomForm({ name: () => name.reportValidity() ? name.value.trim() || app.myName || 'phone' : null, made: enter })));
     node.update = () => {};
     return node;
   };
@@ -1636,7 +1656,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
   if (computer) {
     pc = desktop(root, app, {
       text, settings, clock, day, placed, nameMax: NAME_MAX, titleMax: TITLE_MAX, about, at: () => at, holding: () => holding, flowing: () => flowing, update: () => update(),
-      goRoom, goPrivate, goHome: () => go({ screen: 'home' }), goAdd: () => go({ screen: 'add' }), back, enter: enterRoom, make: (server, title, name) => enterRoom({ server, room: newCode(), secret: newSecret(), title }, name),
+      goRoom, goPrivate, goHome: () => go({ screen: 'home' }), goAdd: () => go({ screen: 'add' }), back, enter: enterRoom, make: own => roomForm({ ...own, made: room => enterRoom(room, own.name()) }), from, shutOut, changePassword,
       invitedTo, invite, copy, toast, warnings, warned, whyNot, openSecurity, linking, hiddenHint, overServer, remove: place => ask(text.removeSure(place.label), () => removeRoom(place)),
       chat, attachments, undo, lastLine, saidIn, lasting, watch, joinVoice, leave, openVoice, talkButton,
       openQuality, setFull, streamHeard: () => streamSound && settings.streamLoud > 0,

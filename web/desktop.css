@@ -49,6 +49,7 @@
 .pc .play { background: var(--accent); }
 .pc .live-mark { background: var(--live); }
 .pc .voice-mark { background: var(--green); }
+.pc .foreign { top: -4px; bottom: auto; background: var(--popup); color: var(--amber); }
 
 /* The open room, or the private chats. */
 .pc .side { grid-area: 2 / 2; min-height: 0; display: flex; flex-direction: column; background: var(--side); }
@@ -96,7 +97,7 @@
 .pc .middle { display: grid; grid-template: 48px auto auto minmax(0, 1fr) auto / minmax(0, 1fr) auto auto; }
 .pc .middle > * { grid-column: 1; min-width: 0; }
 .pc .middle > .head:first-child { grid-row: 1; }
-.pc .notes { grid-row: 2; }
+.pc .told { grid-row: 2; }
 .pc :is(.watch-bar, .only-bar) { grid-row: 3; }
 .pc .log { grid-row: 4; }
 .pc .write { grid-row: 5; display: flex; align-items: flex-end; gap: 8px; padding: 0 16px 16px; }
@@ -276,6 +277,9 @@
 .pc .card-of :is(.steps, form) { display: flex; flex-direction: column; gap: 12px; }
 .pc .field-of { display: flex; flex-direction: column; gap: 6px; }
 #app.pc .field-of input { min-height: 40px; background: var(--rail); }
+.pc .new-room .flips { min-height: 44px; }
+.pc .where, .pc .deep { font-size: 14px; }
+.pc .told .unlock { width: 440px; max-width: 100%; margin: 24px auto; padding: 0 16px; }
 .pc .ends { display: flex; justify-content: space-between; }
 .pc .card-of footer { display: flex; align-items: center; gap: 8px; padding-top: 16px; border-top: 1px solid var(--line); }
 #app.pc .way, body.pc #page .way { width: 100%; min-height: 0; margin: 0; padding: 14px; display: flex; align-items: center; gap: 14px; border: 1px solid var(--strong); border-radius: 8px; background: var(--soft); color: var(--text); font: inherit; text-align: left; cursor: pointer; }

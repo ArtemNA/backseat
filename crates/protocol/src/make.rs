@@ -23,7 +23,12 @@ pub fn solves(task: &str, bits: u32, answer: u64) -> bool {
 /// The answer, after about 2^bits tries: not for a thread that draws or answers pings. None: more
 /// than `MAX_BITS`.
 pub fn solve(task: &str, bits: u32) -> Option<u64> {
-    (bits <= MAX_BITS).then(|| (0..).find(|n| solves(task, bits, *n)).expect("endless"))
+    (bits <= MAX_BITS).then(|| solve_among(task, bits, 0..u64::MAX)).flatten()
+}
+
+/// The same among these only: a page tries a few at a time.
+pub fn solve_among(task: &str, bits: u32, mut tries: std::ops::Range<u64>) -> Option<u64> {
+    tries.find(|n| solves(task, bits, *n))
 }
 
 /// The shortest password of a room, in characters.
