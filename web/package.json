@@ -1,7 +1,7 @@
 {
   "name": "backseat-web",
   "private": true,
-  "license": "AGPL-3.0-only",
+  "license": "MIT",
   "type": "module",
   "scripts": { "test": "node --test" }
 }

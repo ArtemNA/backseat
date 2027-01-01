@@ -1,7 +1,6 @@
 # Third-party software
 
-Backseat itself is under the GNU AGPL v3 with an additional permission (`LICENSE` and
-`ADDITIONAL-PERMISSION.md`). What is below keeps its own licenses.
+Backseat itself is under the MIT License (`LICENSE`). What is below keeps its own licenses.
 
 Backseat for Windows ships the following third-party software next to `backseat.exe`.
 Their license texts are in the `licenses` folder of the installation.

@@ -8,7 +8,7 @@ fn main() {
         res.set_icon_with_id("icons/icon.ico", "1");
         res.set("ProductName", "Backseat");
         res.set("FileDescription", "Backseat");
-        res.set("LegalCopyright", "Copyright (C) ArtemNA and contributors. GNU AGPL v3.");
+        res.set("LegalCopyright", "Copyright (C) ArtemNA and contributors. MIT License.");
         res.compile().expect("Windows resources");
     }
 }
