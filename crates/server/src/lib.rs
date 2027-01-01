@@ -284,8 +284,8 @@ impl Server {
         Self::with_relay(cfg, temp, owner_only, None)
     }
 
-    /// The source code of a changed server, for the link on its pages: the AGPL asks whoever runs
-    /// one for others to offer them its code. Only the first call counts.
+    /// The source code of a changed server, for the link on its pages. Only the first call
+    /// counts.
     pub fn set_source(&self, url: &str) -> Result<(), &'static str> {
         if !url.starts_with("https://") && !url.starts_with("http://") {
             return Err("the source code's address does not begin with https:// or http://");

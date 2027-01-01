@@ -381,8 +381,8 @@ secret), and voice, streams and chat between them go on meanwhile.
 ### A changed server
 
 The invite pages link to the source code of the server, by default this repository. If you run a
-changed server for others, the license asks you to give them its code: set `STREAMER_SOURCE_URL`
-to the address where it is.
+changed server and its code is public, `STREAMER_SOURCE_URL` makes them link to the address where
+it is.
 
 ### A relay for people who cannot connect directly (optional)
 
@@ -577,12 +577,9 @@ points the copy on SourceForge, which the app uses when GitHub fails, at the new
 
 ## License
 
-Backseat is free software under the [GNU Affero General Public License, version 3](LICENSE)
-only, with an [additional permission](ADDITIONAL-PERMISSION.md) to ship it with the Microsoft
-Visual C++ runtime. In short: use it, change it and share it, also for money, but whoever
-shares a changed version, or lets people use one over a network (a server, for example),
-gives them its source code under the same license. Versions up to 0.6.0-beta.3 came out under
-the MIT License and stay under it. To send a change, see [CONTRIBUTING.md](CONTRIBUTING.md).
+Backseat is released under the [MIT License](LICENSE): use it, change it and share it, also for
+money, as long as the license text stays with it. To send a change, see
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 The Windows build ships third-party libraries next to `backseat.exe`, most notably
 GStreamer and GLib under the GNU LGPL 2.1 or later (unmodified, as separate DLLs that can
