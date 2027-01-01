@@ -12,12 +12,14 @@ use std::process::Command;
 
 const MIT: &str = include_str!("mit.txt");
 const APACHE: &str = include_str!("../../deep_filter/LICENSE-APACHE");
-/// Backseat's own license: its crates with it are not third-party.
-const OURS: &str = "AGPL-3.0-only";
+/// Backseat's own license.
+const OURS: &str = "MIT";
 
 struct Crate {
     name: String,
     license: String,
+    /// From this repository, not from a registry.
+    local: bool,
     authors: Vec<String>,
     repository: String,
     dir: PathBuf,
@@ -54,6 +56,7 @@ fn write(package: &str, target: &str) -> Result<(usize, String), String> {
         let one = Crate {
             name: format!("{} {}", text("name"), text("version")),
             license: text("license"),
+            local: p["source"].is_null(),
             authors: p["authors"].as_array().into_iter().flatten().filter_map(|a| a.as_str()).map(|a| a.split(" <").next().unwrap_or(a).to_string()).collect(),
             repository: text("repository"),
             dir: Path::new(&text("manifest_path")).parent().unwrap_or(Path::new("")).to_path_buf(),
@@ -73,7 +76,7 @@ fn write(package: &str, target: &str) -> Result<(usize, String), String> {
         let (Some(name), Some(version)) = (words.next(), words.next()) else { continue };
         let name = format!("{name} {}", version.trim_start_matches('v'));
         let one = crates.get(&name).ok_or(format!("{name} is not in cargo metadata"))?;
-        if one.license == OURS || !names.insert(name) {
+        if ours(one) || !names.insert(name) {
             continue;
         }
         for text in texts_of(one)? {
@@ -92,6 +95,12 @@ fn write(package: &str, target: &str) -> Result<(usize, String), String> {
         said += &format!("{}\n\n{}\n\n{}\n\n", "=".repeat(80), of.into_iter().collect::<Vec<_>>().join("\n"), text.replace("\r\n", "\n").trim_matches('\n'));
     }
     Ok((names.len(), said))
+}
+
+/// Backseat's own crate. By where it is too: many crates of others are under MIT as well, and
+/// `deep_filter` is here but is somebody else's, under a license of its own.
+fn ours(of: &Crate) -> bool {
+    of.local && of.license == OURS
 }
 
 fn mit(whose: &str) -> String {
@@ -188,7 +197,15 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         }
-        texts_of(&Crate { name: name.into(), license: license.into(), authors: vec!["Ann".into()], repository: String::new(), dir: dir.0.clone() })
+        texts_of(&Crate { name: name.into(), license: license.into(), local: false, authors: vec!["Ann".into()], repository: String::new(), dir: dir.0.clone() })
+    }
+
+    #[test]
+    fn only_backseats_own_crates_are_left_out() {
+        let of = |license: &str, local| Crate { name: "x 1.0.0".into(), license: license.into(), local, authors: Vec::new(), repository: String::new(), dir: PathBuf::new() };
+        assert!(ours(&of(env!("CARGO_PKG_LICENSE"), true)));
+        assert!(!ours(&of("MIT", false)), "a crate of others under the same license keeps its text");
+        assert!(!ours(&of("MIT OR Apache-2.0", true)), "deep_filter");
     }
 
     #[test]

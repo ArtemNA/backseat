@@ -78,7 +78,7 @@ export const THEMES = ['dusk', 'slate', 'graphite', 'mocha', 'discord'];
 export const DEFAULTS = { showAway: true, suppress: true, quality: AUTO, kbit: null, mobile: LIGHT, overServer: null, lockText: true, theme: 'dusk', hold: false, voiceLoud: 100, streamLoud: 100, pictures: {}, own: OWN_USUAL, screen: SCREEN_USUAL, facing: 'environment' };
 
 const FILES_MAX = 10;
-/** The source code: the license wants it to be easy to find. */
+/** The source code. */
 const SOURCE = 'https://github.com/ArtemNA/backseat';
 /**
  * The biggest file an iPhone saves: its share sheet, the only way out of an installed page,

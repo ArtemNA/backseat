@@ -270,7 +270,7 @@ async fn invite_page_for_phones() {
     }
 }
 
-/// The pages link to the code of the server that gave them, as its license asks.
+/// The pages link to the code of the server that gave them.
 #[tokio::test]
 async fn pages_link_to_the_source_code() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
