@@ -888,6 +888,11 @@ pub fn test_direct(window: &mut Window, cx: &mut Context<Shell>) {
             }};
         }
         let file = |n: &str| dir.join(n);
+        // Whole at once: the other app reads it the moment it is there, and once read it empty.
+        let hand_over = |n: &str, text: &str| {
+            let part = file(&format!("{n}.part"));
+            let _ = std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, file(n))); // disk: a test's own
+        };
         let _ = this.update_in(cx, |s, window, cx| {
             s.join.open = true;
             s.join.mode = Mode::Direct;
@@ -916,7 +921,7 @@ pub fn test_direct(window: &mut Window, cx: &mut Context<Shell>) {
             } else {
                 text.clone()
             };
-            let _ = std::fs::write(file("invite.txt"), &send); // disk: a test's own
+            hand_over("invite.txt", &send); // disk: a test's own
             report(format!("direct invite {} chars", send.len()));
             let Some(answer) = until!(60000, |_, _| std::fs::read_to_string(file("answer.txt")).ok()) else { return }; // disk: a test's own
             let _ = this.update_in(cx, |s, window, cx| {
@@ -940,7 +945,7 @@ pub fn test_direct(window: &mut Window, cx: &mut Context<Shell>) {
             } else {
                 text.clone()
             };
-            let _ = std::fs::write(file("answer.txt"), &send); // disk: a test's own
+            hand_over("answer.txt", &send); // disk: a test's own
             report(format!("direct answer {} chars", send.len()));
         }
         let _ = until!(30000, |s: &mut Shell, _| (s.snap.direct == Some("connected")).then_some(()));
