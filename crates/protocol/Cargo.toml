@@ -8,3 +8,6 @@ license.workspace = true
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# A new room's task and a room's password (`make`, in the lock already).
+hmac = "0.12"
+sha2 = "0.10"

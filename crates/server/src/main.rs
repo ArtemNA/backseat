@@ -74,6 +74,24 @@ async fn main() {
     let owner_only = std::env::var("STREAMER_OWNER_ROOMS").ok().filter(|v| matches!(v.trim(), "1" | "on" | "true")).map(|_| {
         std::env::var("STREAMER_ALLOWED_ROOMS").unwrap_or_default().split(',').map(|c| c.trim().replace('-', "").to_ascii_uppercase()).filter(|c| !c.is_empty()).collect::<std::collections::HashSet<String>>()
     });
+    // Beside those, rooms anyone makes in the app, by codes this server signs.
+    let open = std::env::var("STREAMER_OPEN_ROOMS").ok().filter(|v| matches!(v.trim(), "1" | "on" | "true")).and_then(|_| {
+        if temp.is_none() || owner_only.is_none() {
+            eprintln!("server: STREAMER_OPEN_ROOMS needs STREAMER_TEMP_SECRET and STREAMER_OWNER_ROOMS=1; it is off");
+            return None;
+        }
+        let header = std::env::var("STREAMER_ADDRESS_HEADER").ok().map(|h| h.trim().to_string()).filter(|h| !h.is_empty());
+        let sites = std::env::var("STREAMER_SITES").ok().filter(|s| !s.trim().is_empty());
+        let open = server::open::Open::new(header.as_deref()).map(|o| match &sites {
+            Some(s) => o.with_sites(s),
+            None => o,
+        });
+        match &open {
+            None => eprintln!("server: STREAMER_ADDRESS_HEADER is not a header's name; making rooms is off"),
+            Some(_) => println!("server: anyone may make rooms; who asks is known by {}", header.as_deref().unwrap_or("their address (behind a proxy set STREAMER_ADDRESS_HEADER, or nobody is limited)")),
+        }
+        open
+    });
     if let Some(allow) = &owner_only {
         println!("server: owner-only rooms: signed codes and {} listed room(s)", allow.len());
         if temp.is_none() {
@@ -93,13 +111,16 @@ async fn main() {
         None => println!("server: relay off"),
         Some(c) => println!("server: relay on: {:?}, {:?}, a month's limit {}", c.order, protocol::relay::Allow { phone_kbit: c.phone.kbit, ..c.allow }, c.budget.as_ref().map_or("none".into(), |b| format!("{} GB", b.bytes / server::turn::GB))),
     }
-    if relay.as_ref().is_some_and(|c| matches!(&c.rooms, server::turn::Rooms::Some { codes, signed: false } if codes.is_empty())) {
+    if relay.as_ref().is_some_and(|c| matches!(&c.rooms, server::turn::Rooms::Some { codes, signed: false, open: false } if codes.is_empty())) {
         eprintln!("server: relay on, but STREAMER_TURN_ROOMS names no room: none may use it");
     }
     let smooth = temp.is_some();
     let server = server::Server::with_relay(server::Config::default(), temp, owner_only, relay);
     if let Some(Err(e)) = std::env::var("STREAMER_SOURCE_URL").ok().filter(|u| !u.is_empty()).map(|u| server.set_source(u.trim())) {
         eprintln!("server: STREAMER_SOURCE_URL: {e}; the pages link to Backseat's own code");
+    }
+    if let Some(open) = open {
+        server.set_open(open);
     }
     // The owner's page, off without a password.
     match std::env::var("STREAMER_ADMIN_PASSWORD").ok().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()) {
@@ -143,8 +164,12 @@ async fn main() {
         _ = asked_to_stop() => {
             println!("server: asked to stop, {} peers", server.peer_count());
             if let Some(url) = handoff_url() {
-                server.hand_over(&url, HAND_OVER_WITHIN).await;
+                // The new server has them all now, and perhaps newer ones.
+                if server.hand_over(&url, HAND_OVER_WITHIN).await {
+                    std::process::exit(0);
+                }
             }
+            server.save_locks().await;
         }
     }
     // Not a return: that would wait for requests still running.

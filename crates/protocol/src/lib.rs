@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod make;
 pub mod many;
 pub mod push;
 
@@ -69,10 +70,31 @@ pub enum ClientMsg {
         /// members; None: an app from before them, which is told of none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hidden: Option<bool>,
+        /// For a room with a password: `make::lock` of it. Not needed to take a place back.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lock: Option<String>,
         /// Beside `resume`, after a break: what our place was like, for a server that has to make
         /// it anew (`Welcome::restored`). An older server passes it over.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         back: Option<Back>,
+    },
+    /// Before `Join`: asks for a new room's code. The server answers with a task (`ServerMsg::Task`),
+    /// and to the same with its `answer`, with `ServerMsg::Created`. A server before 0.7 answers with
+    /// an error ("bad message"); it opens any code, or only its owner's.
+    Create {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer: Option<u64>,
+        /// The room is for those with its password, and opens once that is set (`Lock`).
+        #[serde(default, skip_serializing_if = "is_false")]
+        locked: bool,
+    },
+    /// Sets the password of a room made `locked`, or takes it off (None), whether in the room or not.
+    /// `key`: from `ServerMsg::Created`. Answered with `ServerMsg::Locked`.
+    Lock {
+        room: String,
+        key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lock: Option<String>,
     },
     /// Leaving on purpose: the server drops us at once instead of keeping our place for a
     /// reconnect.
@@ -147,11 +169,25 @@ pub enum ServerMsg {
         /// The server takes `Join::hidden` and `SetHidden`. Without it everyone sees us.
         #[serde(default, skip_serializing_if = "is_false")]
         can_hide: bool,
+        /// Whether anyone may make a room here (`ClientMsg::Create`); None: a server before 0.7.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        can_create: Option<bool>,
         /// This server went down, or never had the room: it made our place anew from its token.
         /// Whoever is not in `peers` yet may be on the way back too (`GATHER`).
         #[serde(default, skip_serializing_if = "is_false")]
         restored: bool,
     },
+    /// To make a room, find the answer to this (`make::solve`): it is taken once, here.
+    Task { task: String, bits: u32 },
+    /// Answers `ClientMsg::Create`: nobody else has this code. The connection still waits for a `Join`.
+    Created {
+        room: String,
+        /// Shows who made the room (`ClientMsg::Lock`): kept by that app, given to nobody.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+    },
+    /// Answers `ClientMsg::Lock`.
+    Locked { room: String, locked: bool },
     PeerJoined { peer: PeerInfo },
     PeerUpdated { peer: PeerInfo },
     PeerLeft { id: PeerId },
@@ -371,6 +407,21 @@ pub mod temp {
     /// The server opens only rooms its owner made (signed codes, and the rooms it lists).
     pub const OWNER_ONLY: &str = "this server opens only rooms made by its owner";
 
+    /// Too much from one address (rooms made, wrong codes): it has to wait.
+    pub const WAIT: &str = "too many tries, wait a little";
+    /// Rooms are not made from this web page: only from the app and the sites the server names.
+    pub const NOT_FROM_HERE: &str = "rooms on this server are not made from this page";
+
+    /// The room asks for a password and got none. An app before 0.7 shows this text.
+    pub const LOCKED: &str = "this room has a password: Backseat 0.7 or newer asks for it";
+    pub const WRONG_PASSWORD: &str = "wrong password";
+    /// The server does not have the room's password (never set, or lost): who made it sets it again.
+    pub const NO_PASSWORD: &str = "this room waits for its maker to set the password";
+    /// It has just started and does not know the passwords yet: the same again in a few seconds.
+    pub const STARTING: &str = "the server is starting, try again";
+    /// `ClientMsg::Lock` with another room's key, or for a room made without a password.
+    pub const NOT_YOURS: &str = "only who made the room sets its password";
+
     /// A signed code's end that never comes (all its bits set: the year 3058): a lasting room
     /// made by the server's owner (`maketemp --forever`).
     pub const FOREVER: u64 = (1 << END_BITS) - 1;
@@ -385,6 +436,38 @@ pub mod temp {
         /// Unix seconds.
         pub ends: u64,
         pub mac: u64,
+    }
+
+    /// A room anyone may make (STREAMER_OPEN_ROOMS): to the apps a lasting signed code, the server
+    /// tells it from its owner's. The 65 bits a lasting code has beside its end are here 1 bit that
+    /// says it has a password, 44 random, 5 that name the server it was made on (its home, among those
+    /// that share a secret) and 15 of signature. All but the home have to be guessed to find
+    /// someone's room, and among 100,000 rooms two get one code with a chance of 1 in 3500.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Open {
+        pub locked: bool,
+        pub home: u8,
+        pub id: u64,
+        pub mac: u32,
+    }
+
+    pub const OPEN_ID_BITS: u32 = 44;
+    const HOME_BITS: u32 = 5;
+    pub const MAX_HOME: u8 = (1 << HOME_BITS) - 1;
+    pub const OPEN_MAC_BITS: u32 = 15;
+    /// The part of `Open::id` that is not in `Parts::nonce`.
+    const OPEN_LOW: u32 = MAC_BITS - HOME_BITS - OPEN_MAC_BITS;
+
+    pub fn encode_open(o: Open) -> String {
+        let id = (o.locked as u64) << OPEN_ID_BITS | o.id;
+        encode(Parts { nonce: (id >> OPEN_LOW) as u32, ends: FOREVER, mac: ((id & ((1 << OPEN_LOW) - 1)) << HOME_BITS | o.home as u64) << OPEN_MAC_BITS | o.mac as u64 })
+    }
+
+    /// The signature is not checked: an owner's lasting code reads as one of these too.
+    pub fn decode_open(room: &str) -> Option<Open> {
+        let p = decode(room).filter(|p| is_forever(p.ends))?;
+        let id = (p.nonce as u64) << OPEN_LOW | p.mac >> (HOME_BITS + OPEN_MAC_BITS);
+        Some(Open { locked: id >> OPEN_ID_BITS == 1, home: (p.mac >> OPEN_MAC_BITS) as u8 & MAX_HOME, id: id & ((1 << OPEN_ID_BITS) - 1), mac: (p.mac & ((1 << OPEN_MAC_BITS) - 1)) as u32 })
     }
 
     /// Shaped like a temporary room's code (the signature is not checked).
@@ -501,13 +584,13 @@ mod tests {
     #[test]
     fn a_place_on_the_way_back() {
         let back = Back { only: true, streaming: true, relay: false };
-        let join = |back| ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None, pass: vec![], hidden: None, back };
+        let join = |back| ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None, pass: vec![], hidden: None, lock: None, back };
         assert_eq!(join(None).to_json(), r#"{"type":"join","room":"r","name":"n"}"#);
         assert_eq!(join(Some(back.clone())).to_json(), r#"{"type":"join","room":"r","name":"n","back":{"only":true,"streaming":true}}"#);
         assert_eq!(parse_client(&join(Some(back.clone())).to_json()).unwrap(), join(Some(back)));
         // As the web app writes it, and with something newer in it.
         assert_eq!(parse_client(r#"{"type":"join","room":"r","name":"n","back":{"newer":1}}"#).unwrap(), join(Some(Back::default())));
-        let w = |restored| ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: None, token: None, relay: None, can_hide: false, restored };
+        let w = |restored| ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: None, token: None, relay: None, can_hide: false, can_create: None, restored };
         assert_eq!(w(false).to_json(), r#"{"type":"welcome","id":1,"room":"r","peers":[]}"#);
         assert_eq!(parse_server(&w(true).to_json()).unwrap(), w(true));
     }
@@ -516,7 +599,7 @@ mod tests {
     fn round_trip() {
         let m = ClientMsg::Signal { to: 3, kind: "offer".into(), payload: "v=0\r\n".into() };
         assert_eq!(parse_client(&m.to_json()).unwrap(), m);
-        let s = ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: Some("Friends".into()), token: Some("t".into()), relay: None, can_hide: false, restored: false };
+        let s = ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: Some("Friends".into()), token: Some("t".into()), relay: None, can_hide: false, can_create: None, restored: false };
         assert_eq!(parse_server(&s.to_json()).unwrap(), s);
     }
 
@@ -530,8 +613,9 @@ mod tests {
         assert_eq!(parse_client(r#"{"type":"subscribe","streamer":7}"#).unwrap(), m);
         assert_eq!(
             parse_client(r#"{"type":"join","room":"r","name":"n"}"#).unwrap(),
-            ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None, pass: vec![], hidden: None, back: None }
+            ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None, pass: vec![], hidden: None, lock: None, back: None }
         );
+        assert_eq!(parse_client(r#"{"type":"create"}"#).unwrap(), ClientMsg::Create { answer: None, locked: false });
         assert!(matches!(parse_server(r#"{"type":"welcome","id":1,"room":"r","peers":[]}"#).unwrap(), ServerMsg::Welcome { title: None, .. }));
     }
 
@@ -558,7 +642,7 @@ mod tests {
         let shown = format!("{m:?}");
         assert!(!shown.contains("s3cret") && !shown.contains("user-name"), "{shown}");
         // A server without a relay writes the Welcome older clients know.
-        let w = |relay| ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: None, token: None, relay, can_hide: false, restored: false };
+        let w = |relay| ServerMsg::Welcome { id: 1, room: "r".into(), peers: vec![], title: None, token: None, relay, can_hide: false, can_create: None, restored: false };
         assert_eq!(w(None).to_json(), r#"{"type":"welcome","id":1,"room":"r","peers":[]}"#);
         assert_eq!(parse_server(&w(Some(rules.clone())).to_json()).unwrap(), w(Some(rules)));
         // An app from before a new rule passes it over, and keeps to those it knows.

@@ -39,7 +39,8 @@ main{display:flex;flex-wrap:wrap;align-items:flex-start;gap:28px;padding-top:28p
 #top{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px}
 #said{min-height:24px;color:#8fdcb0;overflow-wrap:anywhere}
 #said.bad{color:#ff9a9c}
-#list,#gone{display:grid;gap:16px}
+#list,#gone,#open,#openList{display:grid;gap:16px}
+#openList{gap:8px}
 .about{flex:1 1 240px;min-width:0}
 .people{font-weight:600;color:#b5bac1;margin:0 12px}
 .people.some{color:#8fdcb0}
@@ -79,6 +80,13 @@ code{color:#f2f3f5}
 <div id="list"></div>
 <h2 id="goneTitle" data-t="gone" hidden></h2>
 <div id="gone"></div>
+<section id="open" hidden>
+<h2 data-t="openRooms"></h2>
+<p class="quiet" data-t="openNote"></p>
+<form class="row" id="bylink"><input id="link" autocomplete="off"><button class="red" value="close" data-t="close"></button><button value="unlock" data-t="unlock"></button></form>
+<div id="openList"></div>
+<p class="quiet" id="empty"></p>
+</section>
 </section>
 <aside class="card"><h2 data-t="settings"></h2><dl id="settings"></dl><p class="quiet" data-t="where"></p></aside>
 </main>
@@ -86,7 +94,8 @@ code{color:#f2f3f5}
 <script>
 "use strict";
 const L = {
-en: { manage: "Manage the server", password: "Password", enter: "Sign in", server: "Backseat server", leave: "Sign out", rooms: "Rooms", create: "New room", name: "Name", make: "Create and copy the invite", cancel: "Cancel", gone: "Deleted", settings: "Server settings", where: "They change in the hosting service's environment variables. Keys and passwords are not shown here.",
+en: { openRooms: "Rooms made by people", openNote: "You see how many are in a room, not its name, code or password. A room you close opens for nobody.", byLink: "Invite from a complaint", close: "Close the room", hasPassword: "Password", unlock: "Take the password off", closed: "Closed: ", unlocked: "Password taken off: ", notOpen: "This is not an invite to a room made by people here.", emptyLocked: "Empty rooms with a password: ", sBoth: "its owner's and people's", isClosed: "Closed", reopen: "Open again", sMake: "Made by people",
+  manage: "Manage the server", password: "Password", enter: "Sign in", server: "Backseat server", leave: "Sign out", rooms: "Rooms", create: "New room", name: "Name", make: "Create and copy the invite", cancel: "Cancel", gone: "Deleted", settings: "Server settings", where: "They change in the hosting service's environment variables. Keys and passwords are not shown here.",
   wrong: "Wrong password.", many: "Too many wrong passwords. Try again in a minute.", failed: "The server does not answer. Try again.", refused: "The server refused this. The list is up to date again.", full: "There are too many rooms on the list.",
   mode: "Only its owner's rooms open", openTitle: "Anyone can make a room here", openText: "So there is nothing to manage: any code opens a room. For only yours to open, set {} on the hosting service, and the list of rooms will be here.",
   h6: "6 hours", h24: "24 hours", h72: "3 days", h168: "7 days", forever: "No end", term: "How long it lasts",
@@ -98,7 +107,8 @@ en: { manage: "Manage the server", password: "Password", enter: "Sign in", serve
   noSecret: "To make rooms here, set STREAMER_TEMP_SECRET on the hosting service.",
   sRooms: "Rooms", sOwner: "only the owner's", sAny: "any", sListed: "From the settings", sSigned: "Signed invites", on: "on", off: "off", sStore: "List of rooms", stNone: "until a restart", stStored: "saved", stReading: "being read", stWriting: "saving", stFailed: "not saved", sPeople: "People now", sMax: "People in a room", upTo: "up to ", sGrace: "Place kept after a break", sec: " s", sConn: "Connections", sSmooth: "Updates without a break",
   tRooms: "TURN rooms", all: "all", none: "none", tSigned: "signed", tAllow: "Over TURN", chat: "chat", voice: "voice", stream: "streams", tPhone: "Streams to phones", kbit: " kbit/s", tFile: "File over TURN", mb: " MB", tUsed: "Month's traffic", of: " of ", gb: " GB" },
-uk: { manage: "Керування сервером", password: "Пароль", enter: "Увійти", server: "Backseat, сервер", leave: "Вийти", rooms: "Кімнати", create: "Створити кімнату", name: "Назва", make: "Створити й скопіювати запрошення", cancel: "Скасувати", gone: "Видалені", settings: "Налаштування сервера", where: "Змінюються у змінних середовища на хостингу. Ключі й паролі тут не показуються.",
+uk: { openRooms: "Кімнати, створені людьми", openNote: "Видно, скільки людей у кімнаті, але не її назву, код чи пароль. Закрита кімната не відкриється нікому.", byLink: "Запрошення зі скарги", close: "Закрити кімнату", hasPassword: "З паролем", unlock: "Зняти пароль", closed: "Закрито: ", unlocked: "Пароль знято: ", notOpen: "Це не запрошення до кімнати, яку тут створили люди.", emptyLocked: "Порожніх кімнат із паролем: ", sBoth: "власника й людей", isClosed: "Закрита", reopen: "Відкрити знову", sMake: "Люди створюють свої",
+  manage: "Керування сервером", password: "Пароль", enter: "Увійти", server: "Backseat, сервер", leave: "Вийти", rooms: "Кімнати", create: "Створити кімнату", name: "Назва", make: "Створити й скопіювати запрошення", cancel: "Скасувати", gone: "Видалені", settings: "Налаштування сервера", where: "Змінюються у змінних середовища на хостингу. Ключі й паролі тут не показуються.",
   wrong: "Пароль неправильний.", many: "Забагато неправильних паролів. Спробуй за хвилину.", failed: "Сервер не відповідає. Спробуй ще раз.", refused: "Сервер відмовив. Список уже оновлено.", full: "У списку забагато кімнат.",
   mode: "Відкриваються лише кімнати власника", openTitle: "Тут кожен може створити кімнату", openText: "Тому керувати нічим: будь-який код відкриває кімнату. Щоб відкривалися лише твої, задай на хостингу {}, і тут з’явиться список кімнат.",
   h6: "6 годин", h24: "24 години", h72: "3 дні", h168: "7 днів", forever: "Постійна", term: "Скільки діє",
@@ -110,7 +120,8 @@ uk: { manage: "Керування сервером", password: "Пароль", e
   noSecret: "Щоб створювати кімнати тут, задай на хостингу STREAMER_TEMP_SECRET.",
   sRooms: "Кімнати", sOwner: "лише власника", sAny: "будь-які", sListed: "Зі змінних сервера", sSigned: "Підписані запрошення", on: "увімкнено", off: "вимкнено", sStore: "Список кімнат", stNone: "до перезапуску", stStored: "збережено", stReading: "читається", stWriting: "зберігається", stFailed: "не збережено", sPeople: "Зараз людей", sMax: "Людей у кімнаті", upTo: "до ", sGrace: "Місце після обриву", sec: " с", sConn: "З’єднань разом", sSmooth: "Оновлення без обриву",
   tRooms: "Кімнати з TURN", all: "усі", none: "жодної", tSigned: "підписані", tAllow: "Через TURN", chat: "чат", voice: "голос", stream: "стріми", tPhone: "Стріми телефонам", kbit: " кбіт/с", tFile: "Файл через TURN", mb: " МБ", tUsed: "Трафік за місяць", of: " з ", gb: " ГБ" },
-ru: { manage: "Управление сервером", password: "Пароль", enter: "Войти", server: "Backseat, сервер", leave: "Выйти", rooms: "Комнаты", create: "Создать комнату", name: "Название", make: "Создать и скопировать приглашение", cancel: "Отмена", gone: "Удалённые", settings: "Настройки сервера", where: "Меняются в переменных среды на хостинге. Ключи и пароли здесь не показываются.",
+ru: { openRooms: "Комнаты, созданные людьми", openNote: "Видно, сколько людей в комнате, но не её название, код или пароль. Закрытая комната не откроется никому.", byLink: "Приглашение из жалобы", close: "Закрыть комнату", hasPassword: "С паролем", unlock: "Снять пароль", closed: "Закрыто: ", unlocked: "Пароль снят: ", notOpen: "Это не приглашение в комнату, которую здесь создали люди.", emptyLocked: "Пустых комнат с паролем: ", sBoth: "владельца и людей", isClosed: "Закрыта", reopen: "Открыть снова", sMake: "Люди создают свои",
+  manage: "Управление сервером", password: "Пароль", enter: "Войти", server: "Backseat, сервер", leave: "Выйти", rooms: "Комнаты", create: "Создать комнату", name: "Название", make: "Создать и скопировать приглашение", cancel: "Отмена", gone: "Удалённые", settings: "Настройки сервера", where: "Меняются в переменных среды на хостинге. Ключи и пароли здесь не показываются.",
   wrong: "Неверный пароль.", many: "Слишком много неверных паролей. Попробуй через минуту.", failed: "Сервер не отвечает. Попробуй ещё раз.", refused: "Сервер отказал. Список уже обновлён.", full: "В списке слишком много комнат.",
   mode: "Открываются только комнаты владельца", openTitle: "Здесь каждый может создать комнату", openText: "Поэтому управлять нечем: любой код открывает комнату. Чтобы открывались только твои, задай на хостинге {}, и здесь появится список комнат.",
   h6: "6 часов", h24: "24 часа", h72: "3 дня", h168: "7 дней", forever: "Постоянная", term: "Сколько действует",
@@ -126,6 +137,7 @@ ru: { manage: "Управление сервером", password: "Пароль",
 const lang = L[(navigator.language || "").slice(0, 2)] ? navigator.language.slice(0, 2) : "en", t = L[lang], $ = id => document.getElementById(id);
 document.documentElement.lang = lang;
 for (const e of document.querySelectorAll("[data-t]")) e.textContent = t[e.dataset.t];
+$("link").placeholder = $("link").ariaLabel = t.byLink;
 document.title = t.server;
 $("terms").setAttribute("aria-label", t.term);
 
@@ -246,8 +258,28 @@ function drawRoom(r) {
   return card;
 }
 
+function drawOpen(r) {
+  const name = r.begins + "-…";
+  return el("div", { className: "deleted" },
+    el("div", {}, el("div", { className: "code", textContent: name }), el("p", { className: "quiet", textContent: [r.closed ? t.isClosed : r.people ? t.people + r.people : t.nobody, r.locked && t.hasPassword].filter(x => x).join(" · ") })),
+    el("div", { className: "row" },
+      r.locked ? button(t.unlock, async () => { if (await change({ do: "unlock", alias: r.alias })) say(t.unlocked + name); }) : null,
+      r.closed ? button(t.reopen, async () => { if (await change({ do: "reopen", alias: r.alias })) say(t.restored + name); })
+        : button(t.close, async () => { if (await change({ do: "close", alias: r.alias })) say(t.closed + name); }, "red")));
+}
+$("bylink").onsubmit = async e => {
+  e.preventDefault();
+  // The code alone goes to the server, never the room's secret after the "#".
+  const code = ($("link").value.split("#")[0].match(/(?:\/j\/|room\/|^)([0-9A-Z-]{20,24})(?=[?&\s]|$)/i) || [])[1]?.replace(/-/g, "").toUpperCase();
+  if (code?.length !== 20) return say(t.notOpen, true);
+  const what = e.submitter?.value === "unlock" ? "unlock" : "close";
+  if (!await change({ do: what, alias: code })) return;
+  $("link").value = "";
+  say((what === "close" ? t.closed : t.unlocked) + code.slice(0, 4) + "-…");
+};
+
 function drawSettings(s) {
-  const yes = b => b ? t.on : t.off, rows = [[t.sRooms, s.owner_only ? t.sOwner : t.sAny]];
+  const yes = b => b ? t.on : t.off, rows = [[t.sRooms, !s.owner_only ? t.sAny : s.open ? t.sBoth : t.sOwner]];
   if (s.owner_only) rows.push([t.sListed, s.listed]);
   rows.push([t.sSigned, yes(s.signed)]);
   if (s.owner_only) rows.push([t.sStore, { none: t.stNone, stored: t.stStored, reading: t.stReading, writing: t.stWriting, failed: t.stFailed }[s.store]]);
@@ -273,7 +305,7 @@ function draw(again) {
   if (now === drawn && !again) return;
   if (!again && document.activeElement?.id === "renaming") return;
   drawn = now;
-  $("mode").textContent = s.owner_only ? t.mode : "";
+  $("mode").textContent = !s.owner_only ? "" : s.open ? t.sMake : t.mode;
   $("info").hidden = s.owner_only;
   $("manage").hidden = !s.owner_only;
   document.querySelector("main").classList.toggle("open", !s.owner_only);
@@ -292,6 +324,11 @@ function draw(again) {
   // Those with people first, then the newest.
   const rooms = [...s.rooms].sort((a, b) => (b.people > 0) - (a.people > 0) || b.at - a.at);
   $("list").replaceChildren(...rooms.filter(r => !r.deleted).map(drawRoom));
+  $("open").hidden = !s.open;
+  if (s.open) {
+    $("openList").replaceChildren(...s.open.rooms.sort((a, b) => a.closed - b.closed || b.people - a.people).map(drawOpen));
+    $("empty").textContent = s.open.empty_locked ? t.emptyLocked + s.open.empty_locked : "";
+  }
   const gone = rooms.filter(r => r.deleted);
   $("goneTitle").hidden = !gone.length;
   $("gone").replaceChildren(...gone.map(r => el("div", { className: "deleted" },

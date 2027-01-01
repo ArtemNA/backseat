@@ -36,31 +36,44 @@ pub struct Meter {
 /// Which rooms may use the relay.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Rooms {
-    All,
-    /// These codes, and with `signed` the rooms made with the owner's secret.
-    Some { codes: HashSet<String>, signed: bool },
+    /// All but those anyone made; with `open` those too.
+    All { open: bool },
+    /// These codes, with `signed` the rooms made with the owner's secret, and with `open` those
+    /// anyone made (`open`).
+    Some { codes: HashSet<String>, signed: bool, open: bool },
+}
+
+/// Who made a room, as its code says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    Owner,
+    /// Made by whoever asked, on a server with `open` rooms.
+    Anyone,
+    /// The code has no signature of ours.
+    Unknown,
 }
 
 impl Rooms {
-    /// "all", or a list of room codes and the word "signed".
+    /// "all", or a list of room codes and the word "signed"; "open" beside either.
     fn parse(s: &str) -> Self {
-        let (mut codes, mut signed) = (HashSet::new(), false);
+        let (mut codes, mut all, mut signed, mut open) = (HashSet::new(), false, false, false);
         for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
             match part.to_ascii_lowercase().as_str() {
-                "all" => return Self::All,
+                "all" => all = true,
                 "signed" => signed = true,
+                "open" => open = true,
                 _ => {
                     codes.insert(part.replace('-', "").to_ascii_uppercase());
                 }
             }
         }
-        Self::Some { codes, signed }
+        if all { Self::All { open } } else { Self::Some { codes, signed, open } }
     }
 
-    fn has(&self, room: &str, is_signed: bool) -> bool {
+    fn has(&self, room: &str, by: By) -> bool {
         match self {
-            Self::All => true,
-            Self::Some { codes, signed } => (*signed && is_signed) || codes.contains(room),
+            Self::All { open } => *open || by != By::Anyone,
+            Self::Some { codes, signed, open } => (*signed && by == By::Owner) || (*open && by == By::Anyone) || codes.contains(room),
         }
     }
 }
@@ -257,8 +270,8 @@ impl Relay {
         Self { cfg, used: Mutex::default(), given: Mutex::default() }
     }
 
-    pub fn room_may(&self, room: &str, signed: bool) -> bool {
-        self.cfg.rooms.has(room, signed)
+    pub fn room_may(&self, room: &str, by: By) -> bool {
+        self.cfg.rooms.has(room, by)
     }
 
     /// The rules now, for a room that has all of them.
@@ -267,9 +280,9 @@ impl Relay {
     }
 
     /// `rules` as they are in `room`, one of those that may use the relay.
-    pub fn rules_in(&self, rules: &Rules, room: &str, signed: bool) -> Rules {
+    pub fn rules_in(&self, rules: &Rules, room: &str, by: By) -> Rules {
         let mut r = rules.clone();
-        if self.cfg.phone.rooms.as_ref().is_some_and(|p| !p.has(room, signed)) {
+        if self.cfg.phone.rooms.as_ref().is_some_and(|p| !p.has(room, by)) {
             r.allow.phone_kbit = 0;
         }
         r
@@ -502,7 +515,7 @@ mod tests {
         assert_eq!(c.allow, Allow { chat: true, voice: true, stream: false, max_file: 50 * MB, phone_kbit: 0 });
         assert_eq!((c.order, c.retry), (Order::DirectFirst, (600, 3600)));
         // No room listed: none may use it.
-        assert!(!c.rooms.has("8TJB5QCWEATF", true));
+        assert!(!c.rooms.has("8TJB5QCWEATF", By::Owner));
         assert!(c.budget.is_none() && c.meter.is_none());
         let with = |more: &[(&str, &str)]| vars(&[&CF[..], more].concat());
         assert_eq!(with(&[("STREAMER_TURN_ALLOW", "voice")]).unwrap().unwrap().allow, Allow { voice: true, ..Allow::default() });
@@ -520,10 +533,14 @@ mod tests {
     #[test]
     fn rooms() {
         let r = Rooms::parse("8tjb-5qcw-eatf, signed");
-        assert!(r.has("8TJB5QCWEATF", false) && r.has("ANYTHING", true) && !r.has("ANYTHING", false));
-        assert!(!Rooms::parse("8TJB5QCWEATF").has("ANYTHING", true));
-        assert!(Rooms::parse("all").has("ANYTHING", false));
-        assert!(!Rooms::parse("").has("", false));
+        assert!(r.has("8TJB5QCWEATF", By::Unknown) && r.has("ANYTHING", By::Owner) && !r.has("ANYTHING", By::Unknown));
+        assert!(!Rooms::parse("8TJB5QCWEATF").has("ANYTHING", By::Owner));
+        assert!(Rooms::parse("all").has("ANYTHING", By::Unknown));
+        // What strangers make costs the owner nothing unless they say so.
+        assert!(!Rooms::parse("all").has("ANYTHING", By::Anyone) && !Rooms::parse("signed").has("ANYTHING", By::Anyone));
+        assert!(Rooms::parse("open, all").has("ANYTHING", By::Anyone) && Rooms::parse("open").has("ANYTHING", By::Anyone));
+        assert!(!Rooms::parse("open").has("ANYTHING", By::Owner));
+        assert!(!Rooms::parse("").has("", By::Unknown));
     }
 
     #[test]
@@ -603,13 +620,13 @@ mod tests {
         };
         let a = at(700 * GB - 1);
         assert_eq!((a.level, a.allow.phone_kbit, a.allow.stream, a.phone_idle_secs), (Level::Normal, 4000, false, 3600));
-        assert_eq!((r.rules_in(&a, "AAAA", false), r.rules_in(&a, "BBBB", false).allow), (a.clone(), r.cfg.allow));
+        assert_eq!((r.rules_in(&a, "AAAA", By::Unknown), r.rules_in(&a, "BBBB", By::Unknown).allow), (a.clone(), r.cfg.allow));
         assert_eq!((at(700 * GB).level, at(700 * GB).allow), (Level::Normal, r.cfg.allow));
         // Never turned off by itself: until the limited rules.
         let r = Relay::new(with(&[on, ("STREAMER_TURN_PHONE_STREAM_OFF_PCT", "0")]).unwrap().unwrap());
         for (gb, kbit) in [(899, 4000), (900, 0)] {
             r.used.lock().unwrap().read = Some((gb * GB, now, unix_of(2026, 12, 1)));
-            assert_eq!(r.rules_in(&r.rules_at(unix, now), "BBBB", false).allow.phone_kbit, kbit);
+            assert_eq!(r.rules_in(&r.rules_at(unix, now), "BBBB", By::Unknown).allow.phone_kbit, kbit);
         }
         // Every limit taken off: for phones alone, and for everyone (a phone's bitrate stays, if set).
         let off = [("STREAMER_TURN_PHONE_STREAM_KBIT", "50000"), ("STREAMER_TURN_PHONE_STREAM_OFF_PCT", "0"), ("STREAMER_TURN_PHONE_STREAM_IDLE_MINUTES", "0"), ("STREAMER_TURN_PHONE_STREAM_HIDDEN_MINUTES", "0"), ("STREAMER_TURN_LIMIT_PCT", "0"), ("STREAMER_TURN_OFF_PCT", "0")];

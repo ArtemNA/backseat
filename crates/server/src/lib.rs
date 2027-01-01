@@ -2,21 +2,24 @@
 //! It never carries media; it only forwards small JSON messages between peers in a room.
 
 use axum::extract::ws::{Message, WebSocketUpgrade};
-use axum::extract::{RawQuery, State};
+use axum::extract::{ConnectInfo, RawQuery, State};
 use axum::routing::get;
 use axum::Router;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use protocol::{service, Back, ClientMsg, PeerId, PeerInfo, Resume, ServerMsg, MAX_NAME_LEN, MAX_PAYLOAD_LEN, MAX_ROOM_LEN, MAX_TITLE_LEN};
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 pub mod admin;
 mod handoff;
 pub mod list;
+mod locks;
 mod many;
+pub mod open;
 mod push;
 pub mod temp;
 pub mod turn;
@@ -44,6 +47,8 @@ pub struct Config {
     /// How long a handover's room (`protocol::service`) is open: its code's two minutes, and
     /// the profile's way.
     pub handover: Duration,
+    /// How often at most the rooms' passwords are written to the store (`locks`).
+    pub write_locks: Duration,
 }
 
 /// More than this in `Rooms::unwatched` is no room's doing.
@@ -56,7 +61,7 @@ const ANEW_FOR: Duration = Duration::from_secs(60);
 impl Default for Config {
     fn default() -> Self {
         // Detects a vanished client in 4-6 s, inside the 10 s stage 2 target.
-        Self { ping_interval: Duration::from_secs(2), idle_timeout: Duration::from_secs(4), max_room_size: 16, max_connections: MAX_CONNECTIONS, max_lines: MAX_LINES_IN_ALL, resume_grace: Duration::from_secs(20), restore_for: Duration::from_secs(600), handover: Duration::from_secs(600) }
+        Self { ping_interval: Duration::from_secs(2), idle_timeout: Duration::from_secs(4), max_room_size: 16, max_connections: MAX_CONNECTIONS, max_lines: MAX_LINES_IN_ALL, resume_grace: Duration::from_secs(20), restore_for: Duration::from_secs(600), handover: Duration::from_secs(600), write_locks: Duration::from_secs(120) }
     }
 }
 
@@ -72,6 +77,10 @@ pub const MAX_LINES_IN_ALL: usize = 4 * MAX_CONNECTIONS;
 pub const MAX_MSGS_PER_SEC: u32 = 600;
 /// A connection must join a room within this.
 pub const JOIN_WITHIN: Duration = Duration::from_secs(10);
+
+/// One that got a task (`protocol::make`), within this: a slow phone needs a while for it, and its
+/// owner may be typing a name.
+pub const MAKE_WITHIN: Duration = Duration::from_secs(60);
 
 /// What the server writes to one connection: JSON text, counted in bytes while queued.
 #[derive(Clone)]
@@ -248,10 +257,14 @@ pub struct Server {
     /// Owner-only rooms (STREAMER_OWNER_ROOMS, for a public server): only signed codes and
     /// these rooms open; None: any room opens (the default, for one's own server).
     owner_only: Option<std::collections::HashSet<String>>,
+    /// Anyone may make a room here; None: only the owner, where `owner_only` is on.
+    open: std::sync::OnceLock<Arc<open::Open>>,
     /// The owner's page; None: there is none.
     admin: std::sync::OnceLock<admin::Admin>,
     /// What the owner made, named and deleted there.
     list: list::List,
+    /// Passwords of rooms anyone made.
+    locks: locks::Locks,
     rooms: Mutex<Rooms>,
     started: std::time::Instant,
     next_id: AtomicU64,
@@ -297,7 +310,13 @@ impl Server {
     /// traffic is watched only inside a tokio runtime (`watch_relay`, started by `serve`).
     pub fn with_relay(cfg: Config, temp: Option<TempKey>, owner_only: Option<std::collections::HashSet<String>>, relay: Option<turn::Config>) -> Arc<Self> {
         let relay = relay.map(|c| Arc::new(turn::Relay::new(c)));
-        Arc::new(Self { cfg, temp, owner_only, relay, admin: Default::default(), list: Default::default(), rooms: Mutex::default(), started: std::time::Instant::now(), next_id: AtomicU64::new(first_id()), next_conn: AtomicU64::new(1), me: Default::default(), source: Default::default(), connections: AtomicUsize::new(0), lines: AtomicUsize::new(0), bytes_in: AtomicU64::new(0) })
+        Arc::new(Self { cfg, temp, owner_only, relay, open: Default::default(), admin: Default::default(), list: Default::default(), locks: Default::default(), rooms: Mutex::default(), started: std::time::Instant::now(), next_id: AtomicU64::new(first_id()), next_conn: AtomicU64::new(1), me: Default::default(), source: Default::default(), connections: AtomicUsize::new(0), lines: AtomicUsize::new(0), bytes_in: AtomicU64::new(0) })
+    }
+
+    /// Lets anyone make a room, by codes signed with the owner's secret: it takes `temp`, and means
+    /// something only with `owner_only`. Only the first call counts.
+    pub fn set_open(&self, open: open::Open) {
+        let _ = self.open.set(Arc::new(open));
     }
 
     pub fn router(self: &Arc<Self>) -> Router {
@@ -326,7 +345,7 @@ impl Server {
     /// handover's may, and only when `lent`.
     fn relay_for(&self, room: &str, lent: bool) -> Option<&Arc<turn::Relay>> {
         self.relay.as_ref().filter(|r| match service::kind(room) {
-            None => r.room_may(room, self.signed(room)),
+            None => r.room_may(room, self.made_by(room)),
             Some(kind) => kind == service::Kind::Handover && lent,
         })
     }
@@ -335,7 +354,7 @@ impl Server {
     /// to it: one of those rooms may use it. So nobody gets a login here who could not have one there.
     fn lends(&self, room: &str, pass: &[String]) -> bool {
         service::kind(room) == Some(service::Kind::Handover)
-            && self.relay.as_ref().is_some_and(|r| pass.iter().take(service::MAX_PASS).any(|p| service::kind(p).is_none() && self.temp_ends(p).is_ok() && r.room_may(p, self.signed(p))))
+            && self.relay.as_ref().is_some_and(|r| pass.iter().take(service::MAX_PASS).any(|p| service::kind(p).is_none() && self.temp_ends(p).is_ok() && r.room_may(p, self.made_by(p))))
     }
 
     /// Made with the owner's secret.
@@ -343,10 +362,168 @@ impl Server {
         self.temp.as_ref().is_some_and(|k| k.check(room).is_some())
     }
 
+    /// Made here for someone who asked (`create`), while anyone may.
+    fn made_by_anyone(&self, room: &str) -> bool {
+        self.open.get().is_some() && self.temp.as_ref().is_some_and(|k| k.check_open(room))
+    }
+
+    fn made_by(&self, room: &str) -> turn::By {
+        if self.signed(room) {
+            turn::By::Owner
+        } else if self.made_by_anyone(room) {
+            turn::By::Anyone
+        } else {
+            turn::By::Unknown
+        }
+    }
+
+    /// Whether a room made by anyone has a password.
+    fn locked(&self, room: &str) -> bool {
+        protocol::temp::decode_open(room).is_some_and(|o| o.locked) && self.made_by_anyone(room)
+    }
+
+    fn can_create(&self) -> bool {
+        self.open.get().is_some() || self.owner_only.is_none()
+    }
+
+    /// Answers `ClientMsg::Create`. Nothing is kept: the room is there once someone joins it.
+    /// `task`: the one given on this connection, taken with whatever answer comes to it.
+    fn create(&self, place: &Place, task: &mut Option<(String, u32)>, answer: Option<u64>, locked: bool) -> Result<ServerMsg, String> {
+        let Some(open) = self.open.get() else {
+            if self.owner_only.is_some() {
+                return Err(protocol::temp::OWNER_ONLY.into());
+            }
+            if locked {
+                return Err(protocol::temp::OFF.into());
+            }
+            // Any code opens here; one as the apps make them themselves.
+            let mut b = [0u8; 12];
+            getrandom::getrandom(&mut b).map_err(|e| e.to_string())?;
+            return Ok(ServerMsg::Created { room: b.iter().map(|x| protocol::temp::ABC[(x & 31) as usize] as char).collect(), key: None });
+        };
+        let key = self.temp.as_ref().ok_or(protocol::temp::OFF)?;
+        if !place.ours {
+            return Err(protocol::temp::NOT_FROM_HERE.into());
+        }
+        let solved = task.take().is_some_and(|(t, bits)| answer.is_some_and(|a| protocol::make::solves(&t, bits, a)));
+        if !solved {
+            let bits = open.task(place.who, Instant::now()).ok_or(protocol::temp::WAIT)?;
+            let mut b = [0u8; 16];
+            getrandom::getrandom(&mut b).map_err(|e| e.to_string())?;
+            let t: String = b.iter().map(|x| format!("{x:02x}")).collect();
+            *task = Some((t.clone(), bits));
+            return Ok(ServerMsg::Task { task: t, bits });
+        }
+        if !open.make(place.who, Instant::now()) {
+            return Err(protocol::temp::WAIT.into());
+        }
+        let room = key.make_open(locked, open.home);
+        Ok(ServerMsg::Created { key: Some(key.maker_key(&room)), room })
+    }
+
+    /// Answers `ClientMsg::Lock`. Who is in the room stays; the next to come needs the new one.
+    fn lock(&self, who: Option<IpAddr>, room: String, maker: &str, lock: Option<String>) -> Result<ServerMsg, String> {
+        use protocol::temp::{INVALID, NOT_YOURS, WAIT};
+        let (Some(open), Some(key)) = (self.open.get(), self.temp.as_ref()) else { return Err(NOT_YOURS.into()) };
+        if !open.may_try(who, Instant::now()) {
+            return Err(WAIT.into());
+        }
+        if !self.locked(&room) || !key.is_maker(&room, maker) {
+            open.wrong(who, Instant::now(), open::WRONG_PASSWORD);
+            return Err(NOT_YOURS.into());
+        }
+        if lock.as_ref().is_some_and(|l| !protocol::make::is_lock(l)) {
+            return Err(INVALID.into());
+        }
+        let locked = lock.is_some();
+        if !self.locks.set(&room, lock.map(|l| key.seal(&room, &l))) {
+            return Err(WAIT.into());
+        }
+        Ok(ServerMsg::Locked { room, locked })
+    }
+
+    /// Where servers copy the passwords to each other: whether some of them have yet to come. Until
+    /// they all did, a room with none here says that the server is starting.
+    pub fn await_passwords(&self, on: bool) {
+        self.locks.awaited(on);
+    }
+
+    /// Whether `resume` is a place in `room` that this server has or may make anew (`join_checked`);
+    /// when it was given in the latter case (unix seconds).
+    fn place_of(&self, room: &str, resume: Option<&Resume>, back: bool) -> (bool, Option<u64>) {
+        let Some(r) = resume else { return (false, None) };
+        let rooms = self.rooms.lock().unwrap();
+        match rooms.peers.get(&r.id) {
+            Some(p) => (p.token == r.token && p.room == room, None),
+            None if back && self.restoring() && !rooms.let_go.contains(&r.id) => (false, self.temp.as_ref().and_then(|k| k.placed(room, r.id, &r.token))),
+            None => (false, None),
+        }
+    }
+
+    /// Why `lock` does not open `room`, if it does not; else whether only the place in `resume` does.
+    /// Who takes one back needs no password: a changed one throws nobody out, also when their
+    /// connection breaks. One from before the server went down does as long as it is the same password.
+    fn shut(&self, room: &str, lock: Option<&str>, resume: Option<&Resume>, back: bool) -> Result<bool, &'static str> {
+        use locks::Has;
+        use protocol::temp::{LOCKED, NO_PASSWORD, STARTING, WRONG_PASSWORD};
+        if !self.locked(room) {
+            return Ok(false);
+        }
+        let (here, given) = self.place_of(room, resume, back);
+        if here {
+            return Ok(true);
+        }
+        match self.locks.of(room, self.list.store().is_some()) {
+            Has::Off => Ok(false),
+            Has::Starting => Err(STARTING),
+            Has::Nothing => Err(NO_PASSWORD),
+            Has::Password { is, at } => match lock {
+                Some(l) if self.temp.as_ref().is_some_and(|k| k.sealed(room, l, &is)) => Ok(false),
+                // (`at` is in milliseconds: within the same second, who was first is not known.)
+                _ if given.is_some_and(|g| g.saturating_mul(1000) > at) => Ok(true),
+                Some(_) => Err(WRONG_PASSWORD),
+                None => Err(LOCKED),
+            },
+        }
+    }
+
+    /// `join` for someone at `who`: after too many wrong codes none is looked at for a while.
+    #[allow(clippy::too_many_arguments)]
+    fn join_from(self: &Arc<Self>, who: Option<IpAddr>, room: String, name: String, title: Option<String>, resume: Option<Resume>, pass: &[String], hidden: Option<bool>, lock: Option<&str>, back: Option<Back>, tx: Outbox) -> Result<(PeerId, u64), String> {
+        use protocol::temp::{INVALID, OWNER_ONLY, WAIT, WRONG_PASSWORD};
+        let Some(open) = self.open.get() else { return self.join(room, name, title, resume, pass, hidden, back, tx) };
+        if !open.may_try(who, Instant::now()) {
+            return Err(WAIT.into());
+        }
+        // (A deleted one says so below.)
+        let by_place = match self.shut(&room, lock, resume.as_ref(), back.is_some()) {
+            Err(why) if !self.deleted(&room) => {
+                if why == WRONG_PASSWORD {
+                    open.wrong(who, Instant::now(), open::WRONG_PASSWORD);
+                }
+                return Err(why.into());
+            }
+            opens => opens == Ok(true),
+        };
+        let only = back.as_ref().is_some_and(|b| b.only);
+        // No other place without the password, should this one go just now.
+        let mine = if by_place { Some(Back { only: true, ..back.clone().unwrap_or_default() }) } else { back.clone() };
+        let joined = self.join(room.clone(), name.clone(), title.clone(), resume, pass, hidden, mine, tx.clone());
+        if by_place && !only && joined.as_ref().is_err_and(|e| e == protocol::PLACE_GONE) {
+            return self.join_from(who, room, name, title, None, pass, hidden, lock, back, tx);
+        }
+        match &joined {
+            Ok(_) => self.locks.used(&room),
+            Err(e) if e == INVALID || e == OWNER_ONLY => open.wrong(who, Instant::now(), 1),
+            Err(_) => {}
+        }
+        joined
+    }
+
     /// `rules` of the relay as they are in `room`.
     fn relay_rules(&self, relay: &turn::Relay, rules: &protocol::relay::Rules, room: &str) -> protocol::relay::Rules {
         match service::kind(room) {
-            None => relay.rules_in(rules, room, self.signed(room)),
+            None => relay.rules_in(rules, room, self.made_by(room)),
             Some(_) => turn::Relay::rules_for_handover(rules),
         }
     }
@@ -465,7 +642,7 @@ impl Server {
             return Some("no streams in this room".into());
         }
         match msg {
-            ClientMsg::Join { .. } => Some("already joined".into()),
+            ClientMsg::Join { .. } | ClientMsg::Create { .. } | ClientMsg::Lock { .. } => Some("already joined".into()),
             ClientMsg::Alive | ClientMsg::Leave | ClientMsg::Relay => None,
             ClientMsg::SetStreaming { streaming } => {
                 let p = rooms.peers.get_mut(&id)?;
@@ -570,6 +747,9 @@ impl Server {
             return Ok(None);
         }
         let key = self.temp.as_ref().ok_or(protocol::temp::OFF)?;
+        if self.made_by_anyone(room) {
+            return Ok(None);
+        }
         let ends = key.check(room).ok_or(protocol::temp::INVALID)?;
         if protocol::temp::is_forever(ends) {
             return Ok(None);
@@ -658,7 +838,7 @@ impl Server {
                     rooms.tell_of(&room, &info, &ServerMsg::PeerUpdated { peer: info.clone() });
                 }
                 let peers = rooms.others(&room, &info);
-                tx.send(ServerMsg::Welcome { id: r.id, room, peers, title, token: Some(r.token), relay, can_hide: true, restored });
+                tx.send(ServerMsg::Welcome { id: r.id, room, peers, title, token: Some(r.token), relay, can_hide: true, can_create: Some(self.can_create()), restored });
                 rooms.tell_unwatched(r.id);
                 // Changed while the connection was broken.
                 if info.meets_hidden {
@@ -694,7 +874,7 @@ impl Server {
             rooms.titles.entry(room.clone()).or_insert(t);
         }
         let title = rooms.titles.get(&room).cloned();
-        tx.send(ServerMsg::Welcome { id, room: room.clone(), peers: rooms.others(&room, &info), title, token: Some(token.clone()), relay, can_hide: true, restored });
+        tx.send(ServerMsg::Welcome { id, room: room.clone(), peers: rooms.others(&room, &info), title, token: Some(token.clone()), relay, can_hide: true, can_create: Some(self.can_create()), restored });
         rooms.tell_of(&room, &info, &ServerMsg::PeerJoined { peer: info.clone() });
         rooms.peers.insert(id, Peer { info, room, tx, watching: HashSet::new(), token, conn, away: false, relay: None, lent, relay_told: restored && back.relay, relay_asked: false, anew: restored.then(std::time::Instant::now) });
         rooms.tell_unwatched(id);
@@ -741,8 +921,8 @@ async fn invite_page(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let clean = clean_code(&code);
-    // A room's 12 characters, or a lasting room made by the owner (signed, no end).
-    let lasting = server.temp.as_ref().and_then(|k| k.check(&clean)).is_some_and(protocol::temp::is_forever);
+    // A room's 12 characters, or a lasting room made by the owner (signed, no end) or by anyone.
+    let lasting = server.temp.as_ref().and_then(|k| k.check(&clean)).is_some_and(protocol::temp::is_forever) || server.made_by_anyone(&clean);
     // With owner-only rooms on, a room not on the list is no invite either: the page would
     // otherwise show for any code and the app be refused only on joining.
     let listed = || server.owner_only.as_ref().is_none_or(|allow| allow.contains(&clean));
@@ -938,23 +1118,48 @@ else if(win)setTimeout(function(){location.href=app},300);
 </body></html>
 "##;
 
-async fn upgrade(ws: WebSocketUpgrade, RawQuery(query): RawQuery, State(server): State<Arc<Server>>) -> axum::response::Response {
+async fn upgrade(ws: WebSocketUpgrade, RawQuery(query): RawQuery, socket: Option<axum::Extension<ConnectInfo<SocketAddr>>>, headers: axum::http::HeaderMap, State(server): State<Arc<Server>>) -> axum::response::Response {
     use axum::response::IntoResponse;
     if server.connections.load(Ordering::SeqCst) >= server.cfg.max_connections {
         return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "server is full").into_response();
     }
+    let who = server.open.get().and_then(|o| o.who(&headers, socket.map(|s| s.0 .0.ip())));
+    let ours = server.open.get().is_none_or(|o| o.from_ours(&headers));
+    let Some(place) = Place::new(&server, who, ours, false) else {
+        return (axum::http::StatusCode::TOO_MANY_REQUESTS, "too many connections from this address").into_response();
+    };
     // A frame's header names its length and the reader reserves that much at once: without
     // this limit (16 MiB by default) a 14-byte header made the server hold 16 MiB.
     let ws = ws.max_message_size(MAX_PAYLOAD_LEN * 2);
     let ws = ws.max_frame_size(MAX_PAYLOAD_LEN * 2);
     if query.is_some_and(|q| q.split('&').any(|p| p == protocol::many::ASK)) {
-        return ws.on_upgrade(move |socket| many::many(server, socket));
+        return ws.on_upgrade(move |socket| many::many(server, socket, place));
     }
     ws.on_upgrade(move |socket| async move {
         let _open = Open::new(&server, |s| &s.connections);
         let (sink, stream) = socket.split();
-        session(server, sink, stream).await
+        session(server, sink, stream, place).await
     })
+}
+
+/// Who is at the other end of a connection, for each line of it too.
+struct Place {
+    /// Whose it is, where that is asked (`open`).
+    who: Option<IpAddr>,
+    /// Not from another site's page (`open::Open::from_ours`).
+    ours: bool,
+    _held: Option<open::Held>,
+}
+
+impl Place {
+    /// None: that address holds as many connections, or lines, as it may.
+    fn new(server: &Server, who: Option<IpAddr>, ours: bool, line: bool) -> Option<Self> {
+        let _held = match server.open.get() {
+            Some(o) => Some(o.hold(who, line, Instant::now())?),
+            None => None,
+        };
+        Some(Self { who, ours, _held })
+    }
 }
 
 /// Counts an open connection, or a line of one, while it lives.
@@ -974,7 +1179,7 @@ impl Drop for Open {
 }
 
 /// One client connection, or one line of it (`many`): Join first, then messages until close or silence.
-async fn session<S, R, E>(server: Arc<Server>, mut sink: S, mut stream: R)
+async fn session<S, R, E>(server: Arc<Server>, mut sink: S, mut stream: R, place: Place)
 where
     S: Sink<Message> + Unpin + Send + 'static,
     R: Stream<Item = Result<Message, E>> + Unpin,
@@ -1023,6 +1228,8 @@ where
     let mut heartbeat = false;
     let mut last_text = tokio::time::Instant::now();
     let opened = tokio::time::Instant::now();
+    // For making a room (`create`), and whether one was ever given here.
+    let (mut task, mut making) = (None, false);
     // Messages in the current second.
     let (mut second, mut in_second) = (tokio::time::Instant::now(), 0u32);
     let overflow = tx.overflow.clone();
@@ -1043,7 +1250,7 @@ where
             break;
         }
         // Pings and pongs keep a connection open, but not one that never joins.
-        if id.is_none() && opened.elapsed() > JOIN_WITHIN {
+        if id.is_none() && opened.elapsed() > if making { MAKE_WITHIN } else { JOIN_WITHIN } {
             break;
         }
         if second.elapsed() >= Duration::from_secs(1) {
@@ -1078,7 +1285,13 @@ where
                 left = true;
                 break;
             }
-            (None, ClientMsg::Join { room, name, title, resume, pass, hidden, back }) => match server.join(room.clone(), name, title, resume, &pass, hidden, back, tx.clone()) {
+            (None, ClientMsg::Create { answer, locked }) => {
+                let made = server.create(&place, &mut task, answer, locked);
+                making |= task.is_some();
+                tx.send(made.unwrap_or_else(|message| ServerMsg::Error { message }));
+            }
+            (_, ClientMsg::Lock { room, key, lock }) => tx.send(server.lock(place.who, room, &key, lock).unwrap_or_else(|message| ServerMsg::Error { message })),
+            (None, ClientMsg::Join { room, name, title, resume, pass, hidden, lock, back }) => match server.join_from(place.who, room.clone(), name, title, resume, &pass, hidden, lock.as_deref(), back, tx.clone()) {
                 Ok((new_id, c)) => {
                     if service::kind(&room).is_some() {
                         max_msgs = service::MAX_MSGS_PER_SEC;
@@ -1115,8 +1328,9 @@ where
 /// Serves until the process ends.
 pub async fn serve(listener: tokio::net::TcpListener, server: Arc<Server>) -> std::io::Result<()> {
     tokio::spawn(Server::keep_list(Arc::downgrade(&server)));
+    tokio::spawn(Server::keep_locks(Arc::downgrade(&server)));
     if let Some(relay) = &server.relay {
         tokio::spawn(Server::watch_relay(Arc::downgrade(&server), relay.clone()));
     }
-    axum::serve(listener, server.router()).await
+    axum::serve(listener, server.router().into_make_service_with_connect_info::<SocketAddr>()).await
 }

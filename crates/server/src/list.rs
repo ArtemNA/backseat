@@ -22,6 +22,8 @@ const RETRY_MAX: Duration = Duration::from_secs(300);
 /// A read may be this old (Cloudflare says 60 s or more), so the list is read once more after it.
 const READ_AGAIN: Duration = Duration::from_secs(120);
 const KEY: &str = "backseat-rooms";
+/// As much as Workers KV keeps in one value.
+const MAX_VALUE: u64 = 25 * 1024 * 1024;
 
 /// What the owner said of one room.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -68,31 +70,39 @@ impl Store {
         Ok(Some(Self { account, namespace, token, api: "https://api.cloudflare.com".into() }))
     }
 
-    fn url(&self) -> String {
+    fn url(&self, key: &str) -> String {
         let e = crate::percent_encode;
-        format!("{}/client/v4/accounts/{}/storage/kv/namespaces/{}/values/{KEY}", self.api, e(&self.account), e(&self.namespace))
+        format!("{}/client/v4/accounts/{}/storage/kv/namespaces/{}/values/{key}", self.api, e(&self.account), e(&self.namespace))
     }
 
     fn agent() -> ureq::Agent {
         ureq::Agent::config_builder().timeout_global(Some(HTTP_TIMEOUT)).http_status_as_error(false).build().into()
     }
 
-    /// Errors name no address: it holds the account's id.
-    fn read(&self) -> Result<Records, String> {
-        let mut r = Self::agent().get(self.url()).header("Authorization", format!("Bearer {}", self.token)).call().map_err(|_| UNREACHED)?;
+    /// What is kept under `key`, None if nothing. Errors name no address: it holds the account's id.
+    pub(crate) fn get(&self, key: &str) -> Result<Option<String>, String> {
+        let mut r = Self::agent().get(self.url(key)).header("Authorization", format!("Bearer {}", self.token)).call().map_err(|_| UNREACHED)?;
         let status = r.status().as_u16();
-        let text = r.body_mut().read_to_string().map_err(|_| "the store's answer broke off")?;
+        let text = r.body_mut().with_config().limit(MAX_VALUE).read_to_string().map_err(|_| "the store's answer broke off")?;
         match status {
-            200 => serde_json::from_str(&text).map_err(|_| "the store holds something else than a list of rooms".into()),
+            200 => Ok(Some(text)),
             // Nothing written yet; a namespace that is not there says 404 too.
-            404 if !text.contains("namespace not found") => Ok(Records::new()),
+            404 if !text.contains("namespace not found") => Ok(None),
             s => Err(format!("the store answered {s}")),
         }
     }
 
+    fn read(&self) -> Result<Records, String> {
+        let Some(text) = self.get(KEY)? else { return Ok(Records::new()) };
+        serde_json::from_str(&text).map_err(|_| "the store holds something else than a list of rooms".into())
+    }
+
     fn write(&self, records: &Records) -> Result<(), String> {
-        let text = serde_json::to_string(records).map_err(|e| e.to_string())?;
-        let r = Self::agent().put(self.url()).header("Authorization", format!("Bearer {}", self.token)).header("Content-Type", "application/octet-stream").send(text).map_err(|_| UNREACHED)?;
+        self.put(KEY, serde_json::to_string(records).map_err(|e| e.to_string())?)
+    }
+
+    pub(crate) fn put(&self, key: &str, text: String) -> Result<(), String> {
+        let r = Self::agent().put(self.url(key)).header("Authorization", format!("Bearer {}", self.token)).header("Content-Type", "application/octet-stream").send(text).map_err(|_| UNREACHED)?;
         match r.status().as_u16() {
             200 => Ok(()),
             s => Err(format!("the store answered {s}")),
@@ -149,6 +159,10 @@ pub(crate) struct List {
 impl List {
     pub fn set_store(&self, store: Store) {
         let _ = self.store.set(store);
+    }
+
+    pub fn store(&self) -> Option<Store> {
+        self.store.get().cloned()
     }
 
     pub fn closed(&self, room: &str) -> bool {

@@ -1,7 +1,7 @@
 //! Many rooms over one connection (`protocol::many`): each line is a `session` of its own, as if it
 //! had come over its own connection.
 
-use crate::{session, Open, Server, JOIN_WITHIN, MAX_MSGS_PER_SEC};
+use crate::{session, Open, Place, Server, JOIN_WITHIN, MAX_MSGS_PER_SEC};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{sink, stream, SinkExt, StreamExt};
 use protocol::many::{read, write, HELLO, MAX_LINES};
@@ -20,7 +20,7 @@ const WAITING: usize = 64;
 /// Where what comes for each open line goes. A line is over once it is not here.
 type Lines = Arc<Mutex<HashMap<u32, mpsc::Sender<Message>>>>;
 
-pub(crate) async fn many(server: Arc<Server>, socket: WebSocket) {
+pub(crate) async fn many(server: Arc<Server>, socket: WebSocket, place: Place) {
     let _open = Open::new(&server, |s| &s.connections);
     let cfg = server.cfg;
     let (mut sink, mut stream) = socket.split();
@@ -86,13 +86,14 @@ pub(crate) async fn many(server: Arc<Server>, socket: WebSocket) {
         };
         if n >= next {
             next = n.saturating_add(1);
-            if lines.lock().unwrap().len() >= MAX_LINES || server.lines.load(Ordering::SeqCst) >= cfg.max_lines {
+            let full = lines.lock().unwrap().len() >= MAX_LINES || server.lines.load(Ordering::SeqCst) >= cfg.max_lines;
+            let Some(place) = (!full).then(|| Place::new(&server, place.who, place.ours, true)).flatten() else {
                 // Not waited for here: the writer may be held up by the client.
                 let out = out.clone();
                 tokio::spawn(async move { out.send(Message::Text(n.to_string().into())).await });
                 continue;
-            }
-            open(&server, &lines, n, out.clone());
+            };
+            open(&server, &lines, n, out.clone(), place);
         }
         // None: closed by us, and they do not know yet.
         let line = lines.lock().unwrap().get(&n).cloned();
@@ -109,7 +110,7 @@ pub(crate) async fn many(server: Arc<Server>, socket: WebSocket) {
     }
 }
 
-fn open(server: &Arc<Server>, lines: &Lines, n: u32, out: mpsc::Sender<Message>) {
+fn open(server: &Arc<Server>, lines: &Lines, n: u32, out: mpsc::Sender<Message>, place: Place) {
     let (tx, rx) = mpsc::channel(WAITING);
     lines.lock().unwrap().insert(n, tx);
     let from = stream::unfold(rx, |mut rx: mpsc::Receiver<Message>| async move { rx.recv().await.map(|m| (Ok::<_, ()>(m), rx)) });
@@ -134,7 +135,7 @@ fn open(server: &Arc<Server>, lines: &Lines, n: u32, out: mpsc::Sender<Message>)
     });
     let (server, counted) = (server.clone(), Open::new(server, |s| &s.lines));
     tokio::spawn(async move {
-        session(server, Box::pin(to), Box::pin(from)).await;
+        session(server, Box::pin(to), Box::pin(from), place).await;
         drop(counted);
     });
 }

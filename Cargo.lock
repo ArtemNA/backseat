@@ -6841,8 +6841,10 @@ dependencies = [
 name = "protocol"
 version = "0.6.1"
 dependencies = [
+ "hmac 0.12.1",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

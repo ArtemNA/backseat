@@ -92,7 +92,7 @@ impl Client {
 
     async fn join_hidden(port: u16, name: &str, title: Option<&str>, resume: Option<Resume>, hidden: Option<bool>) -> Self {
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws")).await.unwrap();
-        let join = ClientMsg::Join { room: ROOM.into(), name: name.into(), title: title.map(String::from), resume, pass: vec![], hidden, back: None };
+        let join = ClientMsg::Join { room: ROOM.into(), name: name.into(), title: title.map(String::from), resume, pass: vec![], hidden, lock: None, back: None };
         ws.send(Message::Text(join.to_json().into())).await.unwrap();
         match next(&mut ws).await {
             Some(ServerMsg::Welcome { id, token, peers, title, .. }) => Self { ws, id, token: token.unwrap(), peers, title },
@@ -220,7 +220,7 @@ async fn an_update_keeps_the_hidden_hidden() {
 /// The next message to `room` as one who lost its server: its place, made anew or refused.
 async fn restore(port: u16, room: &str, name: &str, place: &Resume, back: Back) -> (WebSocketStream<MaybeTlsStream<TcpStream>>, ServerMsg) {
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws")).await.unwrap();
-    let join = ClientMsg::Join { room: room.into(), name: name.into(), title: Some("Friends".into()), resume: Some(place.clone()), pass: vec![], hidden: None, back: Some(back) };
+    let join = ClientMsg::Join { room: room.into(), name: name.into(), title: Some("Friends".into()), resume: Some(place.clone()), pass: vec![], hidden: None, lock: None, back: Some(back) };
     ws.send(Message::Text(join.to_json().into())).await.unwrap();
     let said = next(&mut ws).await.unwrap();
     (ws, said)

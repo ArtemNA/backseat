@@ -131,7 +131,7 @@ impl Client {
     async fn join_or_back(url: &str, room: &str, pass: &[&str], resume: Option<Resume>) -> (Self, Option<protocol::relay::Rules>, Resume) {
         let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
         let mut c = Self(ws);
-        c.send(ClientMsg::Join { room: room.into(), name: "n".into(), title: None, resume, pass: pass.iter().map(|p| p.to_string()).collect(), hidden: None, back: None }).await;
+        c.send(ClientMsg::Join { room: room.into(), name: "n".into(), title: None, resume, pass: pass.iter().map(|p| p.to_string()).collect(), hidden: None, lock: None, back: None }).await;
         match c.next().await {
             ServerMsg::Welcome { relay, id, token, .. } => (c, relay, Resume { id, token: token.unwrap() }),
             m => panic!("{m:?}"),
@@ -266,8 +266,8 @@ async fn rules_tighten_as_the_month_runs_out() {
 async fn streams_to_phones_in_one_room() {
     let (api, f) = provider().await;
     let mut c = config(&api);
-    c.rooms = turn::Rooms::All;
-    c.phone = turn::PhoneStream { kbit: 4000, rooms: Some(turn::Rooms::Some { codes: ["AAAA".to_string()].into(), signed: false }), off: Some(70), idle_secs: 3600, hidden_secs: 60 };
+    c.rooms = turn::Rooms::All { open: false };
+    c.phone = turn::PhoneStream { kbit: 4000, rooms: Some(turn::Rooms::Some { codes: ["AAAA".to_string()].into(), signed: false, open: false }), off: Some(70), idle_secs: 3600, hidden_secs: 60 };
     let url = start(Some(c)).await;
     let (mut a, ra) = Client::join(&url, "AAAA").await;
     let (mut b, rb) = Client::join(&url, "BBBB").await;

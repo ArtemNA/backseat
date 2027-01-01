@@ -17,8 +17,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// A place takes under 1 KB, and a server has at most `MAX_CONNECTIONS` of them.
-const MAX_BODY: usize = 2 * 1024 * 1024;
+/// A place takes under 1 KB, and a server has at most `MAX_CONNECTIONS` and `MAX_LINES_IN_ALL` of them; the passwords 2 MB.
+const MAX_BODY: usize = 8 * 1024 * 1024;
 /// An older one is refused (both servers' clocks are the host's).
 const VALID_FOR: u64 = 60;
 /// How long a request's body may take.
@@ -51,6 +51,9 @@ struct Places {
     list: crate::list::Records,
     #[serde(default)]
     seen: HashSet<String>,
+    /// Rooms' passwords (`locks`), also those not written to the store yet.
+    #[serde(default)]
+    locks: crate::locks::Records,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -98,10 +101,10 @@ async fn take(State(server): State<Arc<Server>>, request: Request) -> (StatusCod
 }
 
 impl Rooms {
-    fn places(&self, from: &str, list: &crate::list::List) -> Places {
+    fn places(&self, from: &str, list: &crate::list::List, locks: &crate::locks::Locks) -> Places {
         let place = |p: &Peer| Place { info: p.info.clone(), room: p.room.clone(), token: p.token.clone(), watching: p.watching.clone(), relay_told: p.relay_told, lent: p.lent };
         let (list, seen) = list.all();
-        Places { from: from.into(), titles: self.titles.clone(), places: self.peers.values().map(place).collect(), list, seen }
+        Places { from: from.into(), titles: self.titles.clone(), places: self.peers.values().map(place).collect(), list, seen, locks: locks.all() }
     }
 }
 
@@ -110,6 +113,7 @@ impl Server {
     /// of them now.
     fn take_places(self: &Arc<Self>, given: Places) -> usize {
         self.list.take(given.list, given.seen);
+        self.locks.take(given.locks);
         let mut taken = vec![];
         {
             let mut rooms = self.rooms.lock().unwrap();
@@ -151,8 +155,8 @@ impl Server {
         let until = tokio::time::Instant::now() + within;
         let mut why = String::new();
         while tokio::time::Instant::now() < until {
-            let places = self.rooms.lock().unwrap().places(&self.me.name, &self.list);
-            if places.places.is_empty() && places.list.is_empty() {
+            let places = self.rooms.lock().unwrap().places(&self.me.name, &self.list, &self.locks);
+            if places.places.is_empty() && places.list.is_empty() && places.locks.is_empty() {
                 return true;
             }
             let (n, url, key) = (places.places.len(), url.clone(), key.clone());
@@ -198,7 +202,9 @@ mod tests {
         let url = format!("http://{}", l.local_addr().unwrap());
         tokio::spawn(crate::serve(l, new.clone()));
         assert!(old.list.change("K7Q29XMB4TQ1", |r| r.closed = true));
+        assert!(old.locks.set("LOCKED", Some("sealed".into())));
         assert!(old.hand_over(&url, Duration::from_secs(5)).await);
         assert!(new.deleted("K7Q29XMB4TQ1"), "with nobody in a room as well");
+        assert!(matches!(new.locks.of("LOCKED", true), crate::locks::Has::Password { is, .. } if is == "sealed"));
     }
 }

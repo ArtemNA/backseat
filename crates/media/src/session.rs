@@ -288,6 +288,9 @@ fn msg_kind(m: &ServerMsg) -> String {
         ServerMsg::UnsubscribeRequest { .. } => "unsubscribe".into(),
         ServerMsg::Welcome { .. } => "welcome".into(),
         ServerMsg::Relay { .. } => "relay".into(),
+        ServerMsg::Task { .. } => "task".into(),
+        ServerMsg::Created { .. } => "created".into(),
+        ServerMsg::Locked { .. } => "locked".into(),
         ServerMsg::Error { .. } => "error".into(),
     }
 }
@@ -1673,7 +1676,7 @@ impl Session {
                 }
             }
             // Taken before the queue (`run`).
-            ServerMsg::Relay { .. } => {}
+            ServerMsg::Relay { .. } | ServerMsg::Task { .. } | ServerMsg::Created { .. } | ServerMsg::Locked { .. } => {}
             ServerMsg::Error { message } => match protocol::is_no_peer(&message) {
                 // Something of ours was still on its way to someone who just left (a link being
                 // made anew to a phone whose app was closed, mostly): no news for the person. A
@@ -2289,7 +2292,7 @@ mod tests {
             byes.set(byes.get() + out.try_iter().filter(|m| matches!(m, ClientMsg::Signal { kind, .. } if kind == "c/bye")).count());
             byes.get() == 2 && s.voice_members() == [2, 4]
         });
-        let welcome = |peers, restored| ServerMsg::Welcome { id: 1, room: String::new(), peers, title: None, token: None, relay: None, can_hide: true, restored };
+        let welcome = |peers, restored| ServerMsg::Welcome { id: 1, room: String::new(), peers, title: None, token: None, relay: None, can_hide: true, can_create: None, restored };
         server.send(welcome(vec![], true)).unwrap();
         // Once more, before all are back: a server that keeps places knows no more than this.
         server.send(welcome(vec![peer(3, false)], false)).unwrap();

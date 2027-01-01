@@ -31,6 +31,8 @@ struct KvState {
     value: Option<String>,
     down: bool,
     writes: usize,
+    /// The rooms' passwords, kept under their own key.
+    locks: Option<String>,
 }
 
 impl Kv {
@@ -53,7 +55,19 @@ impl Kv {
         }
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = format!("http://{}", l.local_addr().unwrap());
-        let app = axum::Router::new().route("/client/v4/accounts/a/storage/kv/namespaces/n/values/backseat-rooms", axum::routing::get(read).put(write)).with_state(self.clone());
+        async fn read_locks(State(kv): State<Kv>) -> (StatusCode, String) {
+            let s = kv.0.lock().unwrap();
+            match &s.locks {
+                _ if s.down => (StatusCode::TOO_MANY_REQUESTS, "limit".into()),
+                Some(v) => (StatusCode::OK, v.clone()),
+                None => (StatusCode::NOT_FOUND, "key not found".into()),
+            }
+        }
+        async fn write_locks(State(kv): State<Kv>, body: String) {
+            kv.0.lock().unwrap().locks = Some(body);
+        }
+        let locks = axum::routing::get(read_locks).put(write_locks);
+        let app = axum::Router::new().route("/client/v4/accounts/a/storage/kv/namespaces/n/values/backseat-locks", locks).route("/client/v4/accounts/a/storage/kv/namespaces/n/values/backseat-rooms", axum::routing::get(read).put(write)).with_state(self.clone());
         tokio::spawn(async move { axum::serve(l, app).await });
         server::list::Store { account: "a".into(), namespace: "n".into(), token: "t".into(), api }
     }
@@ -99,6 +113,50 @@ impl Site {
         let host = l.local_addr().unwrap().to_string();
         tokio::spawn(server::serve(l, s));
         Self { host, cookie: Mutex::default() }
+    }
+
+    /// Where anyone makes rooms, and passwords are written at once.
+    async fn open(store: Option<server::list::Store>) -> Self {
+        let cfg = server::Config { write_locks: Duration::from_millis(100), ..server::Config::default() };
+        let s = server::Server::with_rooms(cfg, Some(key()), Some(HashSet::from([LISTED.to_string()])));
+        s.set_admin(server::admin::Admin::new(PASSWORD, true).unwrap());
+        s.set_open(server::open::Open::new(None).unwrap());
+        if let Some(store) = store {
+            s.set_store(store);
+        }
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = l.local_addr().unwrap().to_string();
+        tokio::spawn(server::serve(l, s));
+        Self { host, cookie: Mutex::default() }
+    }
+
+    async fn say(&self, m: ClientMsg) -> (Ws, ServerMsg) {
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", self.host)).await.unwrap();
+        ws.send(Message::Text(m.to_json().into())).await.unwrap();
+        let got = next(&mut ws).await.unwrap();
+        (ws, got)
+    }
+
+    /// A room with `password`: its code and its maker's key.
+    async fn locked(&self, password: &str) -> (String, String) {
+        let (mut ws, got) = self.say(ClientMsg::Create { answer: None, locked: true }).await;
+        let ServerMsg::Task { task, bits } = got else { panic!("{got:?}") };
+        ws.send(Message::Text(ClientMsg::Create { answer: protocol::make::solve(&task, bits), locked: true }.to_json().into())).await.unwrap();
+        let Some(ServerMsg::Created { room, key: Some(key) }) = next(&mut ws).await else { panic!("no room") };
+        let lock = Some(protocol::make::lock(&room, password));
+        assert!(matches!(self.say(ClientMsg::Lock { room: room.clone(), key: key.clone(), lock }).await.1, ServerMsg::Locked { locked: true, .. }));
+        (room, key)
+    }
+
+    async fn enter(&self, room: &str, password: Option<&str>) -> (Ws, Result<(), String>) {
+        let lock = password.map(|p| protocol::make::lock(room, p));
+        let (ws, got) = self.say(ClientMsg::Join { room: room.into(), name: "Ann".into(), title: Some("Our secret plans".into()), resume: None, pass: vec![], hidden: None, lock, back: None }).await;
+        let r = match got {
+            ServerMsg::Welcome { .. } => Ok(()),
+            ServerMsg::Error { message } => Err(message),
+            other => panic!("unexpected {other:?}"),
+        };
+        (ws, r)
     }
 
     /// One request; `ours`: with the page's header. The status, the Set-Cookie and the body.
@@ -149,7 +207,7 @@ impl Site {
 
     async fn join(&self, room: &str, hidden: Option<bool>) -> (Ws, Result<(), String>) {
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", self.host)).await.unwrap();
-        let m = ClientMsg::Join { room: room.into(), name: "Ann".into(), title: None, resume: None, pass: vec![], hidden, back: None };
+        let m = ClientMsg::Join { room: room.into(), name: "Ann".into(), title: None, resume: None, pass: vec![], hidden, lock: None, back: None };
         ws.send(Message::Text(m.to_json().into())).await.unwrap();
         let r = match next(&mut ws).await {
             Some(ServerMsg::Welcome { .. }) => Ok(()),
@@ -323,4 +381,67 @@ async fn told(ws: &mut Ws) -> Option<ServerMsg> {
             _ => return None,
         }
     }
+}
+
+#[tokio::test]
+async fn the_owner_takes_a_password_off_and_closes_a_room_without_learning_which() {
+    let s = Site::open(None).await;
+    s.login().await;
+    let (code, _) = s.locked("a password").await;
+    assert_eq!(s.state().await["open"], json!({ "rooms": [], "empty_locked": 1 }));
+    assert!(s.ask(&format!("/j/{code}"), None, false).await.0 == 200, "its invite has a page");
+    let (mut inside, r) = s.enter(&code, Some("a password")).await;
+    r.unwrap();
+    let state = s.state().await;
+    let r = &state["open"]["rooms"][0];
+    assert_eq!((&r["people"], &r["locked"], &r["closed"], r["begins"].as_str()), (&json!(1), &json!(true), &json!(false), Some(&code[..4])));
+    let all = state.to_string();
+    assert!(!all.contains(&code) && !all.contains("secret plans") && !all.contains(&protocol::make::lock(&code, "a password")), "{all}");
+
+    let alias = r["alias"].clone();
+    s.change(json!({ "do": "unlock", "alias": alias })).await;
+    assert_eq!(s.enter(&code, None).await.1, Ok(()));
+    let state = s.change(json!({ "do": "close", "alias": alias })).await;
+    assert_eq!(state["open"]["rooms"][0]["closed"], true);
+    assert!(!state.to_string().contains(&code));
+    while told(&mut inside).await.is_some_and(|m| m != ServerMsg::Error { message: temp::ENDED.into() }) {}
+    assert_eq!(s.enter(&code, None).await.1, Err(temp::ENDED.to_string()));
+    s.change(json!({ "do": "reopen", "alias": alias })).await;
+    // From an invite somebody complained of, with nobody in the room.
+    let (other, _) = s.locked("a password").await;
+    s.change(json!({ "do": "unlock", "alias": other })).await;
+    assert_eq!(s.enter(&other, None).await.1, Ok(()));
+    s.change(json!({ "do": "close", "alias": other })).await;
+    assert_eq!(s.enter(&other, None).await.1, Err(temp::ENDED.to_string()));
+    assert_eq!(s.ask("/admin/room", Some(json!({ "do": "close", "alias": "0".repeat(32) })), true).await.0, 409);
+}
+
+/// A password outlives a restart; while it is not known the room is shut, and the store has nothing to
+/// come in with.
+#[tokio::test]
+async fn a_password_outlives_a_restart() {
+    let kv = Kv::default();
+    let s = Site::open(Some(kv.start().await)).await;
+    let (code, key) = s.locked("a password").await;
+    within(10, || kv.0.lock().unwrap().locks.as_ref().is_some_and(|l| l.contains(&code))).await;
+    assert!(!kv.0.lock().unwrap().locks.as_ref().unwrap().contains(&protocol::make::lock(&code, "a password")));
+
+    kv.down(true);
+    let s = Site::open(Some(kv.start().await)).await;
+    assert_eq!(s.enter(&code, Some("a password")).await.1, Err(temp::STARTING.to_string()));
+    kv.down(false);
+    let until = tokio::time::Instant::now() + Duration::from_secs(12);
+    while s.enter(&code, Some("a password")).await.1 == Err(temp::STARTING.to_string()) {
+        assert!(tokio::time::Instant::now() < until);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(s.enter(&code, Some("a passwore")).await.1, Err(temp::WRONG_PASSWORD.to_string()));
+    assert_eq!(s.enter(&code, Some("a password")).await.1, Ok(()));
+
+    // Lost: shut until its maker, whose key is still good, sets one again.
+    let s = Site::open(None).await;
+    assert_eq!(s.enter(&code, Some("a password")).await.1, Err(temp::NO_PASSWORD.to_string()));
+    let lock = Some(protocol::make::lock(&code, "a new one"));
+    assert!(matches!(s.say(ClientMsg::Lock { room: code.clone(), key, lock }).await.1, ServerMsg::Locked { .. }));
+    assert_eq!(s.enter(&code, Some("a new one")).await.1, Ok(()));
 }
