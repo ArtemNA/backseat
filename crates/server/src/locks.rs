@@ -56,6 +56,8 @@ struct Kept {
     awaited: bool,
     changes: u64,
     stored: u64,
+    /// For the other servers (`group`).
+    marks: crate::group::Marks,
 }
 
 #[derive(Default)]
@@ -79,6 +81,7 @@ impl Kept {
         let mut changed = false;
         for (room, l) in from {
             if self.records.get(&room).is_none_or(|mine| l.at > mine.at) {
+                self.marks.mark(&room);
                 self.records.insert(room, l);
                 changed = true;
             }
@@ -122,6 +125,7 @@ impl Locks {
         }
         let at = millis().max(was.map_or(0, |l| l.at + 1));
         k.records.insert(room.into(), Lock { is, used: today, at });
+        k.marks.mark(room);
         k.changes += 1;
         drop(k);
         self.changed.notify_one();
@@ -149,6 +153,17 @@ impl Locks {
         self.kept.lock().unwrap().records.clone()
     }
 
+    /// What changed after `seen`, and up to where that is.
+    pub fn since(&self, seen: u64) -> (Records, u64) {
+        let k = self.kept.lock().unwrap();
+        (k.marks.since(&k.records, seen), k.marks.last)
+    }
+
+    /// From another server of the group, which writes them to the store itself.
+    pub fn take_from_group(&self, records: Records) {
+        self.kept.lock().unwrap().merge(records);
+    }
+
     /// From the server this one replaces.
     pub fn take(&self, records: Records) {
         let mut k = self.kept.lock().unwrap();
@@ -159,10 +174,15 @@ impl Locks {
         }
     }
 
-    async fn read(&self, store: &Store) -> Result<(), String> {
+    /// `keys`: as `Server::store_keys` gives them.
+    async fn read(&self, store: &Store, keys: Vec<String>) -> Result<(), String> {
         let s = store.clone();
-        let text = tokio::task::spawn_blocking(move || s.get(KEY)).await.map_err(|_| "the request broke")??;
-        let got = text.map_or(Ok(Records::new()), |t| serde_json::from_str(&t)).map_err(|_| "the store holds something else than passwords")?;
+        let texts = tokio::task::spawn_blocking(move || keys.iter().map(|k| s.get(k)).collect::<Result<Vec<_>, _>>()).await.map_err(|_| "the request broke")??;
+        let mut all = Kept::default();
+        for text in texts.into_iter().flatten() {
+            all.merge(serde_json::from_str(&text).map_err(|_| "the store holds something else than passwords")?);
+        }
+        let got = all.records;
         let mut k = self.kept.lock().unwrap();
         k.merge(got.clone());
         k.read = true;
@@ -174,7 +194,7 @@ impl Locks {
     }
 
     /// Writes what the store does not have. Before it was read nothing is, or that would be lost.
-    async fn write(&self, store: &Store) -> Result<(), String> {
+    async fn write(&self, store: &Store, key: String) -> Result<(), String> {
         let _one = self.writing.lock().await;
         let (records, changes) = {
             let k = self.kept.lock().unwrap();
@@ -185,7 +205,7 @@ impl Locks {
         };
         let s = store.clone();
         let text = serde_json::to_string(&records).map_err(|e| e.to_string())?;
-        tokio::task::spawn_blocking(move || s.put(KEY, text)).await.map_err(|_| "the request broke")??;
+        tokio::task::spawn_blocking(move || s.put(&key, text)).await.map_err(|_| "the request broke")??;
         self.kept.lock().unwrap().stored = changes;
         Ok(())
     }
@@ -202,12 +222,12 @@ impl Server {
             let Some(me) = server.upgrade() else { return };
             let again = read_again.is_some_and(|t| tokio::time::Instant::now() >= t);
             let unread = !me.locks.kept.lock().unwrap().read;
-            let mut done = if again || unread { me.locks.read(&store).await } else { Ok(()) };
+            let mut done = if again || unread { me.locks.read(&store, me.store_keys(KEY)).await } else { Ok(()) };
             if again && done.is_ok() {
                 read_again = None;
             }
             if done.is_ok() {
-                done = me.locks.write(&store).await;
+                done = me.locks.write(&store, me.store_keys(KEY).remove(0)).await;
             }
             drop(me);
             if let Err(e) = done {
@@ -231,7 +251,7 @@ impl Server {
     /// Before the process ends: what was not written yet.
     pub async fn save_locks(self: &Arc<Self>) {
         let Some(store) = self.list.store() else { return };
-        if let Err(e) = self.locks.write(&store).await {
+        if let Err(e) = self.locks.write(&store, self.store_keys(KEY).remove(0)).await {
             eprintln!("server: the rooms' passwords: {e}; the last ones are not saved");
         }
     }

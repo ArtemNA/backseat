@@ -73,7 +73,7 @@ fn join(room: &str) -> ClientMsg {
 }
 
 fn join_with(room: &str, lock: Option<String>, resume: Option<Resume>) -> ClientMsg {
-    ClientMsg::Join { room: room.into(), name: "Ann".into(), title: None, resume, pass: vec![], hidden: None, lock, back: None }
+    ClientMsg::Join { room: room.into(), name: "Ann".into(), title: None, resume, pass: vec![], hidden: None, lock, back: None, tried: None }
 }
 
 fn place(m: ServerMsg) -> Resume {
@@ -355,7 +355,7 @@ async fn a_place_outlives_the_server_but_not_a_changed_password() {
     let mut ann = connect(&first, "198.51.100.2").await.unwrap();
     let hers = place(ask(&mut ann, join_with(&room, Some(lock.clone()), None)).await);
     let back = |room: &str, place: &Resume, only| match join_with(room, None, Some(place.clone())) {
-        ClientMsg::Join { room, name, title, resume, pass, hidden, lock, .. } => ClientMsg::Join { room, name, title, resume, pass, hidden, lock, back: Some(protocol::Back { only, ..Default::default() }) },
+        ClientMsg::Join { room, name, title, resume, pass, hidden, lock, .. } => ClientMsg::Join { room, name, title, resume, pass, hidden, lock, back: Some(protocol::Back { only, ..Default::default() }), tried: None },
         _ => unreachable!(),
     };
 

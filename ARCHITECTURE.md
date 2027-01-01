@@ -15,6 +15,9 @@ it is being changed anyway, not in one big rewrite.
 - **Older versions keep working.** Backseat talks to 0.5 and newer, and 0.5.4 is the stable one
   people have. A new message or field must be one that an older app can ignore; try the change
   with 0.5.4 on the other side.
+- **A room is on one server at a time.** Servers may work as one group (`crates/server/src/group.rs`):
+  the home of a room is in its code, any server says where the room is now, and the app goes there
+  (`media::group`, `web/src/group.js`). Only the user's own server, or one they agreed to, may send them.
 - **What another person's app sends is checked** before it is used: its size, its form, and who it
   is from. The limit comes before the memory is taken: a small picture file can unpack into
   gigabytes. Limits live beside the types they protect (`MAX_...`).

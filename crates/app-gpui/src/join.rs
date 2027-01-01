@@ -67,6 +67,8 @@ pub struct Join {
     /// Our text to send, read only.
     pub outgoing: Entity<TextareaState>,
     pub error: Option<String>,
+    /// The room is on another server, as the one at this address said: joining there again is a yes to it.
+    pub there: Option<(String, core::group::Another)>,
     /// Said on the first page while there is no room (`Shell::say_state_lost`).
     pub note: Option<SharedString>,
     pub busy: bool,
@@ -317,6 +319,7 @@ impl Join {
             incoming: cx.new(|cx| TextareaState::new(window, cx).rows(4)),
             outgoing: cx.new(|cx| TextareaState::new(window, cx).rows(4)),
             error: None,
+            there: None,
             note: None,
             busy: false,
             step: Step::default(),
@@ -455,6 +458,9 @@ impl Shell {
     /// Joins from the form; on success the form closes and the room is saved.
     fn join_room(&mut self, r: Room, cx: &mut Context<Self>) {
         self.join.busy = true;
+        if let Some((_, a)) = self.join.there.take().filter(|(server, _)| *server == r.server) {
+            a.agree();
+        }
         let core = self.core.clone();
         let room = r.clone();
         let secret = self.secret_for(&r);
@@ -479,7 +485,10 @@ impl Shell {
                         s.clear_problem();
                         s.failed = None;
                     }
-                    Err(e) => s.join.error = Some(s.join_error(&r.room, &e)),
+                    Err(e) => {
+                        s.join.there = core::group::another(&e).map(|a| (r.server.clone(), a));
+                        s.join.error = Some(s.join_error(&r.room, &e));
+                    }
                 }
                 s.tick(cx);
             });

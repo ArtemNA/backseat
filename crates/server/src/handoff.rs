@@ -27,7 +27,7 @@ const TRY_EVERY: Duration = Duration::from_millis(500);
 
 /// What tells one server from another at the same address.
 pub(crate) struct Me {
-    name: String,
+    pub name: String,
     /// It gives its places away: it takes none.
     stopping: AtomicBool,
     /// One request's body is read at a time.
@@ -40,12 +40,15 @@ impl Default for Me {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct Places {
+#[derive(PartialEq, Serialize, Deserialize)]
+pub(crate) struct Places {
     /// `Me::name` of the server that gives them.
     from: String,
     titles: HashMap<String, String>,
-    places: Vec<Place>,
+    /// The rooms given, where it is not all of them: also those that everybody left meanwhile.
+    #[serde(default)]
+    rooms: HashSet<String>,
+    pub places: Vec<Place>,
     /// The owner's list of rooms (`list`): the store may give the new server an older one.
     #[serde(default)]
     list: crate::list::Records,
@@ -56,9 +59,9 @@ struct Places {
     locks: crate::locks::Records,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Place {
-    info: PeerInfo,
+#[derive(PartialEq, Serialize, Deserialize)]
+pub(crate) struct Place {
+    pub info: PeerInfo,
     room: String,
     token: String,
     watching: HashSet<PeerId>,
@@ -101,14 +104,36 @@ async fn take(State(server): State<Arc<Server>>, request: Request) -> (StatusCod
 }
 
 impl Rooms {
-    fn places(&self, from: &str, list: &crate::list::List, locks: &crate::locks::Locks) -> Places {
+    /// `rooms`: those of these alone.
+    pub(crate) fn places(&self, from: &str, rooms: Option<&HashSet<String>>) -> Places {
         let place = |p: &Peer| Place { info: p.info.clone(), room: p.room.clone(), token: p.token.clone(), watching: p.watching.clone(), relay_told: p.relay_told, lent: p.lent };
-        let (list, seen) = list.all();
-        Places { from: from.into(), titles: self.titles.clone(), places: self.peers.values().map(place).collect(), list, seen, locks: locks.all() }
+        let of = |room: &String| rooms.is_none_or(|r| r.contains(room));
+        let mut places: Vec<Place> = self.peers.values().filter(|p| of(&p.room)).map(place).collect();
+        places.sort_by_key(|p| p.info.id);
+        Places { from: from.into(), rooms: rooms.cloned().unwrap_or_default(), titles: self.titles.iter().filter(|(r, _)| of(r)).map(|(r, t)| (r.clone(), t.clone())).collect(), places, list: Default::default(), seen: Default::default(), locks: Default::default() }
+    }
+}
+
+impl Places {
+    pub fn by_room(self) -> HashMap<String, Vec<Place>> {
+        let mut all: HashMap<String, Vec<Place>> = HashMap::new();
+        for p in self.places {
+            all.entry(p.room.clone()).or_default().push(p);
+        }
+        all
     }
 }
 
 impl Server {
+    /// Nobody took the places over.
+    pub(crate) fn go_on(&self) {
+        self.me.stopping.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn stopping(&self) -> bool {
+        self.me.stopping.load(Ordering::SeqCst)
+    }
+
     /// Each place waits for its member as after a broken connection. Who joined here already hears
     /// of them now.
     fn take_places(self: &Arc<Self>, given: Places) -> usize {
@@ -117,10 +142,22 @@ impl Server {
         let mut taken = vec![];
         {
             let mut rooms = self.rooms.lock().unwrap();
+            // Who left there since it was given the first time.
+            let still: HashSet<_> = given.places.iter().map(|p| p.info.id).collect();
+            let left: Vec<_> = rooms.peers.iter().filter(|(id, p)| p.away && p.given.as_ref() == Some(&given.from) && given.rooms.contains(&p.room) && !still.contains(id)).map(|(id, _)| *id).collect();
+            left.into_iter().for_each(|id| rooms.remove(id));
             for p in given.places {
                 let id = p.info.id;
-                // Given twice (the first answer was lost), and perhaps taken back already.
-                if rooms.peers.contains_key(&id) {
+                // Given twice: the first answer was lost, or something changed meanwhile. Perhaps taken back already.
+                if let Some(mine) = rooms.peers.get_mut(&id) {
+                    if mine.away && mine.token == p.token {
+                        mine.watching = p.watching;
+                        (mine.relay_told, mine.lent) = (p.relay_told, p.lent);
+                        if mine.info != p.info {
+                            mine.info = p.info.clone();
+                            rooms.tell_of(&p.room, &p.info, &protocol::ServerMsg::PeerUpdated { peer: p.info.clone() });
+                        }
+                    }
                     continue;
                 }
                 let conn = self.next_conn.fetch_add(1, Ordering::Relaxed);
@@ -130,7 +167,7 @@ impl Server {
                 rooms.tell_of(&p.room, &p.info, &protocol::ServerMsg::PeerJoined { peer: p.info.clone() });
                 rooms.peers.insert(
                     id,
-                    Peer { info: p.info, room: p.room, tx: Outbox::nowhere(), watching: p.watching, token: p.token, conn, away: true, relay: None, lent: p.lent, relay_told: p.relay_told, relay_asked: false, anew: None },
+                    Peer { info: p.info, room: p.room, tx: Outbox::nowhere(), watching: p.watching, token: p.token, conn, away: true, relay: None, lent: p.lent, relay_told: p.relay_told, relay_asked: false, given: self.group.get().map(|_| given.from.clone()), anew: None },
                 );
                 taken.push((id, conn));
             }
@@ -155,7 +192,9 @@ impl Server {
         let until = tokio::time::Instant::now() + within;
         let mut why = String::new();
         while tokio::time::Instant::now() < until {
-            let places = self.rooms.lock().unwrap().places(&self.me.name, &self.list, &self.locks);
+            let mut places = self.rooms.lock().unwrap().places(&self.me.name, None);
+            (places.list, places.seen) = self.list.all();
+            places.locks = self.locks.all();
             if places.places.is_empty() && places.list.is_empty() && places.locks.is_empty() {
                 return true;
             }
@@ -175,7 +214,7 @@ impl Server {
     }
 }
 
-fn give(url: &str, key: &TempKey, places: &Places) -> Result<(), String> {
+pub(crate) fn give(url: &str, key: &TempKey, places: &Places) -> Result<(), String> {
     let body = serde_json::to_vec(places).map_err(|e| e.to_string())?;
     let at = protocol::temp::now().to_string();
     let auth = format!("{at} {} {}", key.sign(&[at.as_bytes()]), key.sign(&[at.as_bytes(), b":", &body]));
@@ -192,6 +231,20 @@ fn give(url: &str, key: &TempKey, places: &Places) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::Config;
+
+    #[tokio::test]
+    async fn who_leaves_while_a_room_moves_is_not_left_behind() {
+        let s = Server::with_temp(Config::default(), TempKey::new(b"test-secret-only-for-these-tests"));
+        s.set_group(0, "0=http://127.0.0.1:1", Default::default()).unwrap();
+        let place = |id, room: &str| Place { info: PeerInfo { id, name: "a".into(), streaming: false, hidden: false, meets_hidden: true, about: None }, room: room.into(), token: "t".into(), watching: HashSet::new(), relay_told: false, lent: false };
+        let give = |places| Places { from: "other".into(), titles: HashMap::new(), rooms: HashSet::from(["R".to_string()]), places, list: Default::default(), seen: Default::default(), locks: Default::default() };
+        s.take_places(give(vec![place(1, "R"), place(2, "R")]));
+        s.take_places(Places { rooms: HashSet::from(["Q".to_string()]), ..give(vec![place(3, "Q")]) });
+        s.take_places(give(vec![place(1, "R")]));
+        assert_eq!(s.peer_count(), 2);
+        s.take_places(give(vec![]));
+        assert_eq!(s.peer_count(), 1, "those of another room stay");
+    }
 
     /// The store may give the new server a list from before the last change.
     #[tokio::test]

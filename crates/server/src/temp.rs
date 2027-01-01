@@ -5,17 +5,28 @@
 use hmac::{Hmac, Mac};
 use protocol::temp::{self, Open, Parts};
 use sha2::Sha256;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
 /// The shortest secret accepted, in bytes.
 pub const MIN_SECRET: usize = 16;
 
 #[derive(Clone)]
-pub struct TempKey(Vec<u8>);
+pub struct TempKey {
+    secret: Vec<u8>,
+    /// The servers whose rooms are ours too, a bit for each number (`group`); alone only number 0.
+    homes: Arc<AtomicU32>,
+}
 
 impl TempKey {
     /// None for a secret too short to be one.
     pub fn new(secret: &[u8]) -> Option<Self> {
-        (secret.len() >= MIN_SECRET).then(|| Self(secret.to_vec()))
+        (secret.len() >= MIN_SECRET).then(|| Self { secret: secret.to_vec(), homes: Arc::new(AtomicU32::new(1)) })
+    }
+
+    /// Codes of these servers are ours too.
+    pub(crate) fn knows(&self, homes: impl Iterator<Item = u8>) {
+        self.homes.fetch_or(homes.fold(0, |all, n| all | 1 << n), Ordering::Relaxed);
     }
 
     /// From STREAMER_TEMP_SECRET; None when it is not set (temporary rooms are off).
@@ -27,15 +38,20 @@ impl TempKey {
         }
     }
 
-    fn mac(&self, nonce: u32, ends: u64) -> u64 {
-        let mut m = Hmac::<Sha256>::new_from_slice(&self.0).expect("any key length");
+    /// The server the room was made on (`home`) is in the signature alone: the code looks as before,
+    /// and those of server 0 are the same as ever.
+    fn mac(&self, nonce: u32, ends: u64, home: u8) -> u64 {
+        let mut m = Hmac::<Sha256>::new_from_slice(&self.secret).expect("any key length");
         m.update(&temp::signed_bytes(nonce, ends));
+        if home > 0 {
+            m.update(&[home]);
+        }
         let out = m.finalize().into_bytes();
         u64::from_be_bytes(out[..8].try_into().unwrap()) >> (64 - temp::MAC_BITS)
     }
 
     fn handoff_mac(&self, parts: &[&[u8]]) -> Hmac<Sha256> {
-        let mut m = Hmac::<Sha256>::new_from_slice(&self.0).expect("any key length");
+        let mut m = Hmac::<Sha256>::new_from_slice(&self.secret).expect("any key length");
         m.update(b"backseat-handoff-v1:");
         parts.iter().for_each(|p| m.update(p));
         m
@@ -66,12 +82,17 @@ impl TempKey {
 
     /// A new room's code that ends at `ends` (unix seconds).
     pub fn make(&self, ends: u64) -> String {
+        self.make_on(ends, 0)
+    }
+
+    /// The same for a room whose home is server `home` of the group.
+    pub fn make_on(&self, ends: u64, home: u8) -> String {
         let nonce = random_nonce();
-        temp::encode(Parts { nonce, ends, mac: self.mac(nonce, ends) })
+        temp::encode(Parts { nonce, ends, mac: self.mac(nonce, ends, home) })
     }
 
     fn open_mac(&self, locked: bool, home: u8, id: u64) -> u32 {
-        let mut m = Hmac::<Sha256>::new_from_slice(&self.0).expect("any key length");
+        let mut m = Hmac::<Sha256>::new_from_slice(&self.secret).expect("any key length");
         m.update(b"backseat-open-v1:");
         m.update(&[locked as u8, home]);
         m.update(&id.to_be_bytes());
@@ -100,7 +121,7 @@ impl TempKey {
     }
 
     fn open_room_mac(&self, what: &[u8], room: &str) -> Hmac<Sha256> {
-        Hmac::<Sha256>::new_from_slice(&self.0).expect("any key length").chain_update(what).chain_update(room)
+        Hmac::<Sha256>::new_from_slice(&self.secret).expect("any key length").chain_update(what).chain_update(room)
     }
 
     /// What only who made `room` gets, and shows to change its password. Nothing is kept of it.
@@ -128,10 +149,20 @@ impl TempKey {
 
     /// The room's end time (unix seconds) if `room` is a code signed with this key.
     pub fn check(&self, room: &str) -> Option<u64> {
+        self.signed_on(room).map(|(ends, _)| ends)
+    }
+
+    /// The number of the server such a room was made on.
+    pub(crate) fn home(&self, room: &str) -> Option<u8> {
+        self.signed_on(room).map(|(_, home)| home)
+    }
+
+    fn signed_on(&self, room: &str) -> Option<(u64, u8)> {
         let p = temp::decode(room)?;
+        let homes = self.homes.load(Ordering::Relaxed);
         // A forged code is refused the same way however close it came.
-        let diff = self.mac(p.nonce, p.ends) ^ p.mac;
-        (diff == 0).then_some(p.ends)
+        let home = (0..=temp::MAX_HOME).filter(|n| homes >> n & 1 == 1).find(|n| self.mac(p.nonce, p.ends, *n) ^ p.mac == 0)?;
+        Some((p.ends, home))
     }
 }
 
@@ -178,7 +209,7 @@ mod tests {
         let k = TempKey::new(b"0123456789abcdef-test").unwrap();
         let mut fit = 0;
         for nonce in 0..200_000 {
-            let c = temp::encode(Parts { nonce, ends: temp::FOREVER, mac: k.mac(nonce, temp::FOREVER) });
+            let c = temp::encode(Parts { nonce, ends: temp::FOREVER, mac: k.mac(nonce, temp::FOREVER, 0) });
             let o = temp::decode_open(&c).unwrap();
             if k.open_mac(o.locked, o.home, o.id) == o.mac {
                 fit += 1;
@@ -186,6 +217,19 @@ mod tests {
             }
         }
         assert!(fit > 0, "nothing was tried");
+    }
+
+    /// The first is a code as 0.6.0 makes it (counted with Python's hmac): those that people have stay what they are.
+    #[test]
+    fn a_code_says_whose_room_it_is_to_the_group_alone() {
+        let k = TempKey::new(b"0123456789abcdef-test").unwrap();
+        let old = temp::encode(Parts { nonce: 5, ends: temp::FOREVER, mac: k.mac(5, temp::FOREVER, 0) });
+        assert_eq!(old, "0005ZZZZZZZW657TAVB9");
+        let third = k.make_on(temp::FOREVER, 3);
+        assert_eq!((k.home(&old), k.check(&third)), (Some(0), None), "a server alone opens no room of another");
+        k.knows([1, 3].into_iter());
+        assert_eq!((k.home(&old), k.home(&third), k.check(&third)), (Some(0), Some(3), Some(temp::FOREVER)));
+        assert_eq!(k.home(&k.make_on(temp::FOREVER, 2)), None);
     }
 
     #[test]

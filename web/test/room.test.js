@@ -33,7 +33,7 @@ test('joins, says it is alive each second, and follows who is here', t => {
   const { room, events, socket } = setup(t);
   assert.equal(room.signal(2, 'm/v', '2'), false, 'nothing goes before the connection is up');
   socket().open();
-  assert.deepEqual(socket().sent, [{ type: 'join', room: 'R', name: 'phone', hidden: false }]);
+  assert.deepEqual(socket().sent, [{ type: 'join', room: 'R', name: 'phone', hidden: false, tried: [] }]);
   t.mock.timers.tick(2000);
   assert.deepEqual(socket().sent.slice(1), [{ type: 'alive' }, { type: 'alive' }]);
   socket().say({ type: 'welcome', id: 5, room: 'R', peers: [peer(2), peer(5)], token: 'x' });
@@ -87,13 +87,13 @@ test('a room only the apps use: our rooms of now are named each time', t => {
   const room = new Room('ws://server/ws', { room: 'devices-X', name: 'device', pass: () => ours });
   const socket = () => FakeSocket.made.at(-1);
   socket().open();
-  assert.deepEqual(socket().sent[0], { type: 'join', room: 'devices-X', name: 'device', hidden: false, pass: ['A'] });
+  assert.deepEqual(socket().sent[0], { type: 'join', room: 'devices-X', name: 'device', hidden: false, tried: [], pass: ['A'] });
   socket().say({ type: 'welcome', id: 5, room: 'devices-X', peers: [], token: 't' });
   ours = ['B'];
   socket().close();
   t.mock.timers.tick(500);
   socket().open();
-  assert.deepEqual(socket().sent[0], { type: 'join', room: 'devices-X', name: 'device', hidden: false, resume: { id: 5, token: 't' }, back: {}, pass: ['B'] });
+  assert.deepEqual(socket().sent[0], { type: 'join', room: 'devices-X', name: 'device', hidden: false, tried: [], resume: { id: 5, token: 't' }, back: {}, pass: ['B'] });
   room.leave();
 });
 
@@ -142,7 +142,7 @@ test('left with the page and come back to: in as someone new, once', t => {
   t.mock.timers.tick(500);
   assert.equal(FakeSocket.made.length, 2);
   socket().open();
-  assert.deepEqual(socket().sent, [{ type: 'join', room: 'R', name: 'phone', hidden: false }], 'not to the place it gave up');
+  assert.deepEqual(socket().sent, [{ type: 'join', room: 'R', name: 'phone', hidden: false, tried: [] }], 'not to the place it gave up');
   socket().say({ type: 'welcome', id: 9, room: 'R', peers: [peer(2)], token: 'new' });
   assert.deepEqual(events.slice(-2).map(e => e[0]), ['left', 'welcome']);
   t.mock.timers.tick(60_000);

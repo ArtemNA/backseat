@@ -1,6 +1,7 @@
 //! Media core shared by the host and viewer binaries: GStreamer pipelines, the direct
 //! signaling link, clock sync for latency measurement, and platform specifics.
 
+pub mod group;
 pub mod catchup;
 pub mod chat;
 pub mod clock;

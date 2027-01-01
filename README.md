@@ -404,6 +404,39 @@ A server that stops with no warning gives nobody away. With `STREAMER_TEMP_SECRE
 Backseat 0.6.1 or newer get their places back once it runs again (with the same
 secret), and voice, streams and chat between them go on meanwhile.
 
+### Several servers as one (optional)
+
+Two or more of your servers can work as one: when one goes down, its rooms open on another by themselves.
+Invites and codes stay as they are.
+On each of them set:
+
+| Variable | What it is |
+|---|---|
+| `STREAMER_GROUP` | all of the servers with their numbers, from 0 to 31, the same text everywhere: `0=https://a.example.com,1=https://b.example.com` |
+| `STREAMER_NUMBER` | which of them this one is |
+| `STREAMER_TEMP_SECRET` | the same on every server |
+
+- **Give number 0 to the server you have now.** The rooms you already have live on it.
+- **Each room has its own server**, so everyone in it meets there whichever server they come by. When it
+  does not answer, the room goes to the next one, and comes back once its server has worked for 5 minutes.
+- **Three servers are safer than two.** Of three or more, most have to agree that one is down. Of two each
+  decides alone, so a room can split while they do not see each other. It comes together again after.
+- **A room made on the [admin page](#the-admin-page-optional)** lives on the server whose page it is, or on a less busy one
+  when that is full. Rooms the app makes by itself, where anyone may make them, all live on number 0.
+- **The first time, Backseat asks** each person whether to go on at your other server: a server they do not
+  know well may not send them just anywhere.
+- **An invite opens while its server is down** only for those who were on that server before: a new person
+  knows no other address yet.
+- **A new server** needs its line in `STREAMER_GROUP` on itself; the others hear of it from it. Add it to
+  their settings too, before any of them starts anew.
+- **To take one out of use**, press *Take out of use* on the [admin page](#the-admin-page-optional) of any of them, or just stop it: it gives its rooms away first.
+- **To remove one for good**, take it out of use, stop it, and take its line out of the settings of the others.
+- Set everything else (who may make rooms, the relay, the storage) the same on all of them. They can share
+  one storage: each writes its own key there.
+
+This needs the version of Backseat after 0.6.1 or the web page. Older versions stay on the server they came by, and
+the others come to them there. When that server is down they wait for it.
+
 ### A changed server
 
 The invite pages link to the source code of the server, by default this repository. If you run a

@@ -39,6 +39,9 @@ fn keep_alive() {
 /// ends the process 30 s after asking it to stop.
 const HAND_OVER_WITHIN: Duration = Duration::from_secs(20);
 
+/// So long it gives its rooms to the others of its group, when no server took them over before that.
+const LEAVE_WITHIN: Duration = Duration::from_secs(7);
+
 /// Where the server that replaces this one answers: this server's own public address
 /// (`https://host`). Not set: off.
 fn handoff_url() -> Option<String> {
@@ -122,6 +125,15 @@ async fn main() {
     if let Some(open) = open {
         server.set_open(open);
     }
+    // Several servers of one owner as one: STREAMER_GROUP names all of them, `0=https://a.example,1=https://b.example`,
+    // STREAMER_NUMBER which of them this is.
+    if let Some(members) = std::env::var("STREAMER_GROUP").ok().filter(|v| !v.trim().is_empty()) {
+        let n = std::env::var("STREAMER_NUMBER").ok().and_then(|n| n.trim().parse().ok());
+        let done = n.ok_or("STREAMER_GROUP needs this server's number in STREAMER_NUMBER".into()).and_then(|n| server.set_group(n, &members, Default::default()));
+        if let Err(e) = done {
+            eprintln!("server: {e}; the group is off");
+        }
+    }
     // The owner's page, off without a password.
     match std::env::var("STREAMER_ADMIN_PASSWORD").ok().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()) {
         None => println!("server: admin page off (no STREAMER_ADMIN_PASSWORD)"),
@@ -168,6 +180,9 @@ async fn main() {
                 if server.hand_over(&url, HAND_OVER_WITHIN).await {
                     std::process::exit(0);
                 }
+            }
+            if server.leave_group(if handoff_url().is_some() { LEAVE_WITHIN } else { HAND_OVER_WITHIN }).await {
+                println!("server: every room is on another server");
             }
             server.save_locks().await;
         }

@@ -40,8 +40,8 @@ test('the server gets it as from a member, and its refusals are for later', asyn
   const asked = [];
   let answer = () => Response.json({ status: 201, retry_after: null });
   t.mock.method(globalThis, 'fetch', async (url, options) => { asked.push([String(url), options]); return answer(); });
-  const room = { place: null };
-  const send = sender('wss://example.com/ws', room);
+  const room = { place: null, url: 'wss://example.com/ws' };
+  const send = sender(room);
   const job = { to: TO, body: toText([1, 2, 3]), ttl: 60 };
   assert.deepEqual(await send(job), { status: 0 }, 'not in the room');
   room.place = { id: 7, token: 't' };
@@ -56,6 +56,9 @@ test('the server gets it as from a member, and its refusals are for later', asyn
   assert.deepEqual(await send(job), { status: 429, retryAfter: 40 });
   answer = () => new Response('{}', { status: 503 });
   assert.equal((await send(job)).status, 503);
+  room.url = 'wss://second.example/ws';
+  await send(job);
+  assert.equal(asked.at(-1)[0], 'https://second.example/push', 'the room is on another server now');
 });
 
 test('from the engine of one to the closed phone of another', { skip }, async () => {

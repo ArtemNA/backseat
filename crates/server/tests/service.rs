@@ -50,7 +50,7 @@ async fn say(ws: &mut Ws, m: ClientMsg) {
 async fn join(url: &str, room: &str, pass: &[&str]) -> (Ws, Result<u64, String>) {
     let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
     let pass = pass.iter().map(|p| p.to_string()).collect();
-    say(&mut ws, ClientMsg::Join { room: room.into(), name: "a".into(), title: Some("Mine".into()), resume: None, pass, hidden: None, lock: None, back: None }).await;
+    say(&mut ws, ClientMsg::Join { room: room.into(), name: "a".into(), title: Some("Mine".into()), resume: None, pass, hidden: None, lock: None, back: None, tried: None }).await;
     let r = match next(&mut ws).await {
         Some(ServerMsg::Welcome { id, title, .. }) => {
             assert_eq!(title, None, "no name to show for such a room");
@@ -128,7 +128,7 @@ async fn only_what_makes_a_link_goes_there() {
     let signal = |n: usize| ClientMsg::Signal { to: id, kind: "offer".into(), payload: "x".repeat(n) };
     say(&mut a, signal(service::MAX_PAYLOAD_LEN)).await;
     assert!(matches!(next(&mut b).await, Some(ServerMsg::Signal { .. })));
-    for m in [signal(service::MAX_PAYLOAD_LEN + 1), ClientMsg::SetStreaming { streaming: true }, ClientMsg::Subscribe { streamer: id, quality: None }] {
+    for m in [signal(service::MAX_PAYLOAD_LEN + 1), ClientMsg::SetStreaming { streaming: true, about: None }, ClientMsg::Subscribe { streamer: id, quality: None }] {
         say(&mut a, m).await;
         let answer = next(&mut a).await;
         assert!(matches!(&answer, Some(ServerMsg::Error { message }) if message == "payload too large" || message == "no streams in this room"), "{answer:?}");
@@ -152,6 +152,6 @@ async fn a_handover_ends_and_the_devices_room_does_not() {
     assert_eq!(join(&url, HANDOVER, &[]).await.1, refused());
     // Past the end it would have had.
     tokio::time::sleep(Duration::from_millis(1200)).await;
-    say(&mut device, ClientMsg::SetStreaming { streaming: true }).await;
+    say(&mut device, ClientMsg::SetStreaming { streaming: true, about: None }).await;
     assert_eq!(next(&mut device).await, Some(ServerMsg::Error { message: "no streams in this room".into() }), "still there");
 }

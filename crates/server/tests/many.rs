@@ -22,7 +22,7 @@ async fn start_with(cfg: server::Config) -> String {
 }
 
 fn join(room: &str, name: &str) -> ClientMsg {
-    ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume: None, pass: vec![], hidden: Some(false), lock: None, back: None }
+    ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume: None, pass: vec![], hidden: Some(false), lock: None, back: None, tried: None }
 }
 
 struct Client(WebSocketStream<MaybeTlsStream<TcpStream>>);
@@ -93,7 +93,7 @@ async fn rooms_share_a_connection_and_nothing_else() {
         }
     }
     assert_eq!(ids.len(), 5);
-    b.send(3, &ClientMsg::SetStreaming { streaming: true }).await;
+    b.send(3, &ClientMsg::SetStreaming { streaming: true, about: None }).await;
     // The order holds in a line, not between them.
     let mut heard = HashMap::new();
     let mut updated = None;
@@ -129,7 +129,7 @@ async fn a_line_closes_alone() {
     a.send(0, &join("R0", "a")).await;
     // Longer than the silence after which a client is dropped: the pongs keep the other line.
     tokio::join!(a.quiet(1500), b.quiet(1500));
-    a.send(1, &ClientMsg::SetStreaming { streaming: true }).await;
+    a.send(1, &ClientMsg::SetStreaming { streaming: true, about: None }).await;
     assert!(matches!(b.next().await, (1, Some(ServerMsg::PeerUpdated { .. }))));
 }
 
@@ -166,7 +166,7 @@ async fn every_place_is_taken_back() {
     let mut a = Client::open(&url).await;
     for (line, place) in places.iter().enumerate() {
         let ClientMsg::Join { room, name, title, pass, hidden, .. } = join(&format!("R{line}"), "a") else { unreachable!() };
-        a.send(line as u32 + 4, &ClientMsg::Join { room, name, title, resume: Some(place.clone()), pass, hidden, lock: None, back: None }).await;
+        a.send(line as u32 + 4, &ClientMsg::Join { room, name, title, resume: Some(place.clone()), pass, hidden, lock: None, back: None, tried: None }).await;
         assert_eq!(a.welcome().await.1, place.id);
     }
     other.quiet(600).await;
@@ -209,7 +209,7 @@ async fn lines_are_counted_apart_from_connections() {
     assert!(matches!(a.next().await, (0, Some(ServerMsg::PeerJoined { .. }))));
     b.send(1, &join("room 1", "Bob")).await;
     assert_eq!(b.next().await, (1, None), "one line too many");
-    b.send(0, &ClientMsg::SetStreaming { streaming: true }).await;
+    b.send(0, &ClientMsg::SetStreaming { streaming: true, about: None }).await;
     assert!(matches!(a.next().await, (0, Some(ServerMsg::PeerUpdated { .. }))), "the rest of the connection goes on");
     a.send(3, &ClientMsg::Leave).await;
     assert_eq!(a.next().await, (3, None));

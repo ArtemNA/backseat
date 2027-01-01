@@ -40,7 +40,7 @@ impl Client {
     /// `hidden` as in `ClientMsg::Join`: None joins as an app from before hidden members.
     async fn join_hidden(url: &str, room: &str, name: &str, resume: Option<protocol::Resume>, hidden: Option<bool>) -> (Self, Vec<protocol::PeerInfo>) {
         let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-        let join = ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume, pass: vec![], hidden, lock: None, back: None };
+        let join = ClientMsg::Join { room: room.into(), name: name.into(), title: None, resume, pass: vec![], hidden, lock: None, back: None, tried: None };
         ws.send(Message::Text(join.to_json().into())).await.unwrap();
         let mut c = Client { ws, id: 0, token: None };
         match c.next().await {
@@ -106,7 +106,7 @@ async fn eight_clients_see_each_other() {
         for j in (i + 1)..8 {
             let id = clients[j].id;
             let m = clients[i].until(|m| matches!(m, ServerMsg::PeerJoined { .. })).await;
-            assert_eq!(m, ServerMsg::PeerJoined { peer: protocol::PeerInfo { id, name: format!("p{j}"), streaming: false, hidden: false, meets_hidden: false } });
+            assert_eq!(m, ServerMsg::PeerJoined { peer: protocol::PeerInfo { id, name: format!("p{j}"), streaming: false, hidden: false, meets_hidden: false, about: None } });
         }
     }
 }
@@ -122,7 +122,7 @@ async fn subscribe_relay_and_unsubscribe() {
     viewer.send(ClientMsg::Subscribe { streamer: host.id, quality: None }).await;
     assert!(matches!(viewer.next().await, ServerMsg::Error { .. }));
 
-    host.send(ClientMsg::SetStreaming { streaming: true }).await;
+    host.send(ClientMsg::SetStreaming { streaming: true, about: None }).await;
     let m = viewer.until(|m| matches!(m, ServerMsg::PeerUpdated { .. })).await;
     assert!(matches!(m, ServerMsg::PeerUpdated { peer } if peer.streaming));
 
@@ -160,7 +160,7 @@ async fn leaving_viewer_releases_its_subscription() {
     let url = start(cfg()).await;
     let (mut host, _) = Client::join(&url, "r", "host").await;
     let (mut viewer, _) = Client::join(&url, "r", "viewer").await;
-    host.send(ClientMsg::SetStreaming { streaming: true }).await;
+    host.send(ClientMsg::SetStreaming { streaming: true, about: None }).await;
     viewer.until(|m| matches!(m, ServerMsg::PeerUpdated { .. })).await;
     viewer.send(ClientMsg::Subscribe { streamer: host.id, quality: None }).await;
     host.until(|m| matches!(m, ServerMsg::SubscribeRequest { .. })).await;
@@ -253,7 +253,7 @@ async fn room_title_is_kept_while_the_room_lives() {
         let (url, title) = (url.clone(), title.map(String::from));
         async move {
             let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
-            let m = ClientMsg::Join { room: "K7Q29XMB4TQ1".into(), name: "n".into(), title, resume: None, pass: vec![], hidden: None, lock: None, back: None };
+            let m = ClientMsg::Join { room: "K7Q29XMB4TQ1".into(), name: "n".into(), title, resume: None, pass: vec![], hidden: None, lock: None, back: None, tried: None };
             ws.send(Message::Text(m.to_json().into())).await.unwrap();
             let mut c = Client { ws, id: 0, token: None };
             match c.next().await {
@@ -336,14 +336,14 @@ async fn long_cyrillic_name_joins() {
 
     let too_long: String = "Олександр".chars().cycle().take(33).collect();
     let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
-    let join = ClientMsg::Join { room: "names".into(), name: too_long, title: None, resume: None, pass: vec![], hidden: None, lock: None, back: None };
+    let join = ClientMsg::Join { room: "names".into(), name: too_long, title: None, resume: None, pass: vec![], hidden: None, lock: None, back: None, tried: None };
     ws.send(Message::Text(join.to_json().into())).await.unwrap();
     let mut c = Client { ws, id: 0, token: None };
     assert!(matches!(c.next().await, ServerMsg::Error { .. }), "a 33-letter name must be refused");
 }
 
 fn member(c: &Client, name: &str, streaming: bool, hidden: bool, meets_hidden: bool) -> protocol::PeerInfo {
-    protocol::PeerInfo { id: c.id, name: name.into(), streaming, hidden, meets_hidden }
+    protocol::PeerInfo { id: c.id, name: name.into(), streaming, hidden, meets_hidden, about: None }
 }
 
 /// An app that knows of hidden members sees one marked, an older one hears nothing of them:
@@ -359,7 +359,7 @@ async fn a_hidden_member_is_not_there_for_older_apps() {
     assert!(sees.contains(&member(&old, "old", false, false, false)) && sees.contains(&member(&new, "new", false, false, true)), "{sees:?}");
     assert_eq!(new.next().await, ServerMsg::PeerJoined { peer: member(&hidden, "h", false, true, true) });
 
-    hidden.send(ClientMsg::SetStreaming { streaming: true }).await;
+    hidden.send(ClientMsg::SetStreaming { streaming: true, about: None }).await;
     assert_eq!(new.next().await, ServerMsg::PeerUpdated { peer: member(&hidden, "h", true, true, true) });
     new.send(ClientMsg::Signal { to: hidden.id, kind: "chat".into(), payload: "x".into() }).await;
     assert_eq!(hidden.next().await, ServerMsg::Signal { from: new.id, kind: "chat".into(), payload: "x".into() });
@@ -389,8 +389,8 @@ async fn hiding_is_leaving_for_older_apps() {
     let (mut me, _) = Client::join_hidden(&url, "r", "me", None, Some(false)).await;
     (old.next().await, old.next().await, new.next().await);
     // Both stream and watch each other.
-    me.send(ClientMsg::SetStreaming { streaming: true }).await;
-    old.send(ClientMsg::SetStreaming { streaming: true }).await;
+    me.send(ClientMsg::SetStreaming { streaming: true, about: None }).await;
+    old.send(ClientMsg::SetStreaming { streaming: true, about: None }).await;
     old.until(|m| matches!(m, ServerMsg::PeerUpdated { .. })).await;
     me.until(|m| matches!(m, ServerMsg::PeerUpdated { .. })).await;
     old.send(ClientMsg::Subscribe { streamer: me.id, quality: None }).await;
@@ -455,7 +455,7 @@ async fn a_place_let_go_is_not_made_anew() {
     assert_eq!(stays.next().await, ServerMsg::PeerLeft { id: place.id });
     let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
     let back = Some(protocol::Back { only: true, ..Default::default() });
-    let join = ClientMsg::Join { room: "r".into(), name: "me".into(), title: None, resume: Some(place), pass: vec![], hidden: None, lock: None, back };
+    let join = ClientMsg::Join { room: "r".into(), name: "me".into(), title: None, resume: Some(place), pass: vec![], hidden: None, lock: None, back, tried: None };
     ws.send(Message::Text(join.to_json().into())).await.unwrap();
     // The first ping may come before it.
     let said = loop {
@@ -466,4 +466,23 @@ async fn a_place_let_go_is_not_made_anew() {
         }
     };
     assert_eq!(said, ServerMsg::Error { message: protocol::PLACE_GONE.into() });
+}
+
+/// What a member says of its stream comes to the others as it is, and only with a stream.
+#[tokio::test]
+async fn the_streams_words_are_passed_on_unread() {
+    let url = start(server::Config::default()).await;
+    let (mut a, _) = Client::join(&url, "r", "a").await;
+    let (mut b, _) = Client::join(&url, "r", "b").await;
+    a.next().await;
+    let long = "я".repeat(protocol::MAX_ABOUT_LEN);
+    for (streaming, about, heard) in [(true, Some("for friends; \"new\""), true), (true, Some(long.as_str()), true), (true, Some(&*format!("{long}я")), false), (false, Some("nothing on"), false), (true, None, false)] {
+        a.send(ClientMsg::SetStreaming { streaming, about: about.map(String::from) }).await;
+        let ServerMsg::PeerUpdated { peer } = b.next().await else { panic!() };
+        assert_eq!((peer.streaming, peer.about.as_deref()), (streaming, about.filter(|_| heard)));
+    }
+    a.send(ClientMsg::SetStreaming { streaming: true, about: Some("for friends".into()) }).await;
+    b.next().await;
+    let (_c, peers) = Client::join(&url, "r", "c").await;
+    assert_eq!(peers.iter().find(|p| p.id == a.id).unwrap().about.as_deref(), Some("for friends"));
 }

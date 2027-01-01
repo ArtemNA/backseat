@@ -6,6 +6,7 @@
 import { desktop, face as namedFace, startsGroup } from './desktop.js';
 import { face as keyFace, h, icon, iconButton, initials, linked, offMarks, part } from './dom.js';
 import { byOwner, maybeHere, persons } from './backseat.js';
+import { another } from './group.js';
 import { atHand, awaySince, Still } from './idle.js';
 import { minutes } from './times.js';
 import { Camera, Card } from './camera.js';
@@ -1185,6 +1186,7 @@ export function showApp(root, app, { engine, settings, lang, updates, signIn, si
     const timed = m => m.time && h('span', { class: 'time' }, m.time);
     const strip = part('div', { class: 'strip' }, () => ({ live: app.members(place).filter(m => m.streaming && m.id !== watched()?.streamer).map(m => ({ ...m, time: lasting(place.times.live(m.id)) })), inVoice: place.voice.members.size, here: app.speaking === place, elsewhere: app.speaking !== null, state: place.state, why: place.why, warnings: warnings(place).length, missed: app.members(place).filter(m => m.missed).map(m => m.name), waits: app.members(place).filter(m => m.waits).map(m => m.name) }), ({ live, inVoice, here, elsewhere, state, why, warnings: n, missed, waits }) => [
       state !== 'in' && h('p', { class: 'quiet' }, outside(text, { state, why })),
+      another(why) && h('button', { type: 'button', class: 'plain', onclick: () => place.room.agree() }, text.goThere),
       n > 0 && h('button', { type: 'button', class: 'warn', onclick: () => go({ screen: 'people', place }) }, icon('people'), warnings(place)[0].trusted === false ? whyNot(warnings(place)[0]) : warnings(place)[0].between ? text.between : text.tooOld),
       missed.length > 0 && h('p', { class: 'quiet' }, icon('server', 20), h('span', {}, h('strong', {}, text.noWay(missed.join(', '))), ` ${text.noWayHint}`)),
       waits.length > 0 && h('p', { class: 'quiet' }, icon('unseen', 20), h('span', {}, text.hidden.waits(waits.join(', ')))),

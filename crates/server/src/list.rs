@@ -92,13 +92,13 @@ impl Store {
         }
     }
 
-    fn read(&self) -> Result<Records, String> {
-        let Some(text) = self.get(KEY)? else { return Ok(Records::new()) };
+    fn read(&self, key: &str) -> Result<Records, String> {
+        let Some(text) = self.get(key)? else { return Ok(Records::new()) };
         serde_json::from_str(&text).map_err(|_| "the store holds something else than a list of rooms".into())
     }
 
-    fn write(&self, records: &Records) -> Result<(), String> {
-        self.put(KEY, serde_json::to_string(records).map_err(|e| e.to_string())?)
+    fn write(&self, key: &str, records: &Records) -> Result<(), String> {
+        self.put(key, serde_json::to_string(records).map_err(|e| e.to_string())?)
     }
 
     pub(crate) fn put(&self, key: &str, text: String) -> Result<(), String> {
@@ -108,6 +108,12 @@ impl Store {
             s => Err(format!("the store answered {s}")),
         }
     }
+}
+
+/// Each server of a group writes under a key of its own, or they would wipe out each other's changes;
+/// number 0 under the one from before groups.
+pub(crate) fn key_of(key: &str, n: u8) -> String {
+    if n == 0 { key.into() } else { format!("{key}-{n}") }
 }
 
 const UNREACHED: &str = "the store cannot be reached";
@@ -123,6 +129,8 @@ struct Kept {
     changes: u64,
     stored: u64,
     failed: Option<String>,
+    /// For the other servers (`group`).
+    marks: crate::group::Marks,
 }
 
 impl Kept {
@@ -131,6 +139,7 @@ impl Kept {
         let mut changed = false;
         for (room, r) in from {
             if self.records.get(&room).is_none_or(|mine| r.at > mine.at) {
+                self.marks.mark(&room);
                 self.records.insert(room, r);
                 changed = true;
             }
@@ -206,9 +215,21 @@ impl List {
         f(r);
         r.at = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)).max(r.at + 1);
         k.changes += 1;
+        k.marks.mark(room);
         drop(k);
         self.changed.notify_one();
         true
+    }
+
+    /// What changed after `seen`, and up to where that is.
+    pub fn since(&self, seen: u64) -> (Records, u64) {
+        let k = self.kept.lock().unwrap();
+        (k.marks.since(&k.records, seen), k.marks.last)
+    }
+
+    /// From another server of the group, which writes them to the store itself.
+    pub fn take_from_group(&self, records: Records) {
+        self.kept.lock().unwrap().merge(records);
     }
 
     /// From the server this one replaces: perhaps newer than what the store gave.
@@ -264,11 +285,13 @@ impl Server {
     async fn sync_list(self: &Arc<Self>, store: &Store, again: bool) -> Result<(), String> {
         const BROKE: &str = "the request broke";
         if again || !self.list.kept.lock().unwrap().read {
-            let s = store.clone();
-            let got = tokio::task::spawn_blocking(move || s.read()).await.map_err(|_| BROKE)??;
+            let (s, keys) = (store.clone(), self.store_keys(KEY));
+            let got = tokio::task::spawn_blocking(move || keys.iter().map(|k| s.read(k)).collect::<Result<Vec<_>, _>>()).await.map_err(|_| BROKE)??;
             let first = {
                 let mut k = self.list.kept.lock().unwrap();
-                k.merge(got);
+                for records in got {
+                    k.merge(records);
+                }
                 !std::mem::replace(&mut k.read, true)
             };
             if first {
@@ -283,10 +306,16 @@ impl Server {
             }
             (k.records.clone(), k.changes)
         };
-        let s = store.clone();
-        tokio::task::spawn_blocking(move || s.write(&records)).await.map_err(|_| BROKE)??;
+        let (s, key) = (store.clone(), self.store_keys(KEY).remove(0));
+        tokio::task::spawn_blocking(move || s.write(&key, &records)).await.map_err(|_| BROKE)??;
         self.list.kept.lock().unwrap().stored = changes;
         Ok(())
+    }
+
+    /// The key this server writes under, then those of the others in the group.
+    pub(crate) fn store_keys(&self, key: &str) -> Vec<String> {
+        let Some(g) = self.group.get() else { return vec![key.into()] };
+        [g.number()].into_iter().chain(g.numbers()).map(|n| key_of(key, n)).collect()
     }
 
     /// Whether the owner deleted `room`. Where any room opens there is no list to hold to.

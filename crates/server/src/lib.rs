@@ -9,12 +9,14 @@ use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use protocol::{service, Back, ClientMsg, PeerId, PeerInfo, Resume, ServerMsg, MAX_NAME_LEN, MAX_PAYLOAD_LEN, MAX_ROOM_LEN, MAX_TITLE_LEN};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+pub mod sfu;
 pub mod admin;
+pub mod group;
 mod handoff;
 pub mod list;
 mod locks;
@@ -40,6 +42,8 @@ pub struct Config {
     /// A peer whose connection broke keeps its place this long, so it can come back with
     /// `Join::resume` while its direct streams go on; nobody is told it went.
     pub resume_grace: Duration,
+    /// The same for a place that another server of the group gave.
+    pub given_grace: Duration,
     /// For this long after the start, a place the server does not know is made anew from its signed
     /// token (`TempKey::place_token`): the server before went down without giving its places away.
     /// Later an unknown place is one that this server let go.
@@ -61,7 +65,7 @@ const ANEW_FOR: Duration = Duration::from_secs(60);
 impl Default for Config {
     fn default() -> Self {
         // Detects a vanished client in 4-6 s, inside the 10 s stage 2 target.
-        Self { ping_interval: Duration::from_secs(2), idle_timeout: Duration::from_secs(4), max_room_size: 16, max_connections: MAX_CONNECTIONS, max_lines: MAX_LINES_IN_ALL, resume_grace: Duration::from_secs(20), restore_for: Duration::from_secs(600), handover: Duration::from_secs(600), write_locks: Duration::from_secs(120) }
+        Self { ping_interval: Duration::from_secs(2), idle_timeout: Duration::from_secs(4), max_room_size: 16, max_connections: MAX_CONNECTIONS, max_lines: MAX_LINES_IN_ALL, resume_grace: Duration::from_secs(20), given_grace: Duration::from_secs(60), restore_for: Duration::from_secs(600), handover: Duration::from_secs(600), write_locks: Duration::from_secs(120) }
     }
 }
 
@@ -89,17 +93,22 @@ struct Outbox {
     queued: Arc<AtomicUsize>,
     /// Woken when the queue overflows: the connection is cut off.
     overflow: Arc<tokio::sync::Notify>,
+    /// Its app goes where the room goes (`ServerMsg::Moved`).
+    follows: Arc<AtomicBool>,
 }
 
 impl Outbox {
     /// For a member who is not connected: what it is sent is lost, as on a broken connection.
     fn nowhere() -> Self {
-        Self { tx: mpsc::unbounded_channel().0, queued: Arc::default(), overflow: Arc::default() }
+        Self { tx: mpsc::unbounded_channel().0, queued: Arc::default(), overflow: Arc::default(), follows: Arc::new(AtomicBool::new(true)) }
     }
 
     fn send(&self, msg: ServerMsg) {
-        // A temporary room ended (or was refused for it): nothing more comes after it.
-        let last = matches!(&msg, ServerMsg::Error { message } if message == protocol::temp::ENDED);
+        // A temporary room ended (or was refused for it), or is elsewhere: nothing more comes after it.
+        let last = match &msg {
+            ServerMsg::Error { message } => message == protocol::temp::ENDED || message == protocol::LEAVING,
+            m => matches!(m, ServerMsg::Moved { .. }),
+        };
         let text = msg.to_json();
         if self.queued.load(Ordering::SeqCst) + text.len() > MAX_QUEUED_BYTES {
             self.overflow.notify_one();
@@ -131,11 +140,18 @@ struct Peer {
     relay_told: bool,
     /// A login is being made for it.
     relay_asked: bool,
+    /// By which server this place was given (`handoff`), until its member comes.
+    given: Option<String>,
     /// When this place was made anew (`Config::restore_for`).
     anew: Option<std::time::Instant>,
 }
 
 /// A secret nobody else can guess: two hashes keyed from the OS's randomness.
+/// What a member says of its stream, if it has one and says no more than it may.
+fn about_of(streaming: bool, about: Option<String>) -> Option<String> {
+    about.filter(|a| streaming && !a.is_empty() && a.chars().count() <= protocol::MAX_ABOUT_LEN)
+}
+
 fn new_token(id: PeerId) -> String {
     use std::hash::BuildHasher;
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -161,7 +177,7 @@ struct Rooms {
     /// one who stopped watching them meanwhile. They hear it once they are back.
     unwatched: HashSet<(PeerId, PeerId)>,
     /// Places that this server let go meanwhile: not made anew.
-    let_go: HashSet<PeerId>,
+    let_go: HashMap<PeerId, Instant>,
 }
 
 impl Rooms {
@@ -234,7 +250,10 @@ impl Rooms {
 
     fn remove(&mut self, id: PeerId) {
         let Some(peer) = self.peers.remove(&id) else { return };
-        self.let_go.insert(id);
+        // (Who never came here may still: they are told where the room is when they ask for it.)
+        if peer.given.is_none() {
+            self.let_go.insert(id, Instant::now());
+        }
         self.unwatched.retain(|(_, viewer)| *viewer != id);
         // Streamers this peer watched stop sending to it.
         for streamer in &peer.watching {
@@ -270,6 +289,10 @@ pub struct Server {
     next_id: AtomicU64,
     next_conn: AtomicU64,
     me: handoff::Me,
+    /// The servers this one works with; None: it is alone.
+    group: std::sync::OnceLock<Arc<group::Group>>,
+    /// What gives one stream to many; None: there is none.
+    sfu: std::sync::OnceLock<Arc<dyn sfu::Sfu>>,
     /// The relay (TURN) for pairs with no direct path; None: there is none.
     relay: Option<Arc<turn::Relay>>,
     /// Where the source code of this server is, when not at SOURCE.
@@ -310,7 +333,7 @@ impl Server {
     /// traffic is watched only inside a tokio runtime (`watch_relay`, started by `serve`).
     pub fn with_relay(cfg: Config, temp: Option<TempKey>, owner_only: Option<std::collections::HashSet<String>>, relay: Option<turn::Config>) -> Arc<Self> {
         let relay = relay.map(|c| Arc::new(turn::Relay::new(c)));
-        Arc::new(Self { cfg, temp, owner_only, relay, open: Default::default(), admin: Default::default(), list: Default::default(), locks: Default::default(), rooms: Mutex::default(), started: std::time::Instant::now(), next_id: AtomicU64::new(first_id()), next_conn: AtomicU64::new(1), me: Default::default(), source: Default::default(), connections: AtomicUsize::new(0), lines: AtomicUsize::new(0), bytes_in: AtomicU64::new(0) })
+        Arc::new(Self { cfg, temp, owner_only, relay, open: Default::default(), admin: Default::default(), list: Default::default(), locks: Default::default(), rooms: Mutex::default(), started: std::time::Instant::now(), next_id: AtomicU64::new(first_id()), next_conn: AtomicU64::new(1), me: Default::default(), group: Default::default(), sfu: Default::default(), source: Default::default(), connections: AtomicUsize::new(0), lines: AtomicUsize::new(0), bytes_in: AtomicU64::new(0) })
     }
 
     /// Lets anyone make a room, by codes signed with the owner's secret: it takes `temp`, and means
@@ -321,8 +344,10 @@ impl Server {
 
     pub fn router(self: &Arc<Self>) -> Router {
         let admin = self.admin.get().map_or_else(Router::new, |_| admin::routes());
+        let group = self.group.get().map_or_else(Router::new, |_| group::routes(self));
         Router::new()
             .merge(admin)
+            .merge(group)
             .route("/ws", get(upgrade))
             // Health check for the host, and the target of the keep-alive request.
             .route("/live", get(|| async { "ok" }))
@@ -367,6 +392,11 @@ impl Server {
         self.open.get().is_some() && self.temp.as_ref().is_some_and(|k| k.check_open(room))
     }
 
+    /// `made_by_anyone`, also where any room opens (`create` in a group).
+    fn lasts_for_anyone(&self, room: &str) -> bool {
+        self.made_by_anyone(room) || self.owner_only.is_none() && self.temp.as_ref().is_some_and(|k| k.check_open(room))
+    }
+
     fn made_by(&self, room: &str) -> turn::By {
         if self.signed(room) {
             turn::By::Owner
@@ -396,6 +426,9 @@ impl Server {
             if locked {
                 return Err(protocol::temp::OFF.into());
             }
+            if let (Some(_), Some(key)) = (self.group.get(), &self.temp) {
+                return Ok(ServerMsg::Created { room: key.make_open(false, self.home_for_new()), key: None });
+            }
             // Any code opens here; one as the apps make them themselves.
             let mut b = [0u8; 12];
             getrandom::getrandom(&mut b).map_err(|e| e.to_string())?;
@@ -417,7 +450,7 @@ impl Server {
         if !open.make(place.who, Instant::now()) {
             return Err(protocol::temp::WAIT.into());
         }
-        let room = key.make_open(locked, open.home);
+        let room = key.make_open(locked, if self.group.get().is_some() { self.home_for_new() } else { open.home });
         Ok(ServerMsg::Created { key: Some(key.maker_key(&room)), room })
     }
 
@@ -439,6 +472,7 @@ impl Server {
         if !self.locks.set(&room, lock.map(|l| key.seal(&room, &l))) {
             return Err(WAIT.into());
         }
+        self.tell_group();
         Ok(ServerMsg::Locked { room, locked })
     }
 
@@ -455,7 +489,7 @@ impl Server {
         let rooms = self.rooms.lock().unwrap();
         match rooms.peers.get(&r.id) {
             Some(p) => (p.token == r.token && p.room == room, None),
-            None if back && self.restoring() && !rooms.let_go.contains(&r.id) => (false, self.temp.as_ref().and_then(|k| k.placed(room, r.id, &r.token))),
+            None if back && self.restoring(room) && !self.let_go(&rooms, room, r.id) => (false, self.temp.as_ref().and_then(|k| k.placed(room, r.id, &r.token))),
             None => (false, None),
         }
     }
@@ -485,6 +519,16 @@ impl Server {
                 None => Err(LOCKED),
             },
         }
+    }
+
+    /// `join_from`, for a room that is on this server; else where it is (`group`).
+    #[allow(clippy::too_many_arguments)]
+    fn enter(self: &Arc<Self>, tried: Option<&[String]>, who: Option<IpAddr>, room: String, name: String, title: Option<String>, resume: Option<Resume>, pass: &[String], hidden: Option<bool>, lock: Option<&str>, back: Option<Back>, tx: Outbox) -> Result<(PeerId, u64), ServerMsg> {
+        if let Some(there) = self.elsewhere(&room, tried) {
+            return Err(there);
+        }
+        tx.follows.store(tried.is_some(), Ordering::Relaxed);
+        self.join_from(who, room, name, title, resume, pass, hidden, lock, back, tx).map_err(|message| ServerMsg::Error { message })
     }
 
     /// `join` for someone at `who`: after too many wrong codes none is looked at for a while.
@@ -644,9 +688,10 @@ impl Server {
         match msg {
             ClientMsg::Join { .. } | ClientMsg::Create { .. } | ClientMsg::Lock { .. } => Some("already joined".into()),
             ClientMsg::Alive | ClientMsg::Leave | ClientMsg::Relay => None,
-            ClientMsg::SetStreaming { streaming } => {
+            ClientMsg::SetStreaming { streaming, about } => {
                 let p = rooms.peers.get_mut(&id)?;
                 p.info.streaming = streaming;
+                p.info.about = about_of(streaming, about);
                 let (room, info) = (p.room.clone(), p.info.clone());
                 let watchers: Vec<PeerId> = if streaming {
                     vec![]
@@ -683,7 +728,7 @@ impl Server {
             ClientMsg::Unsubscribe { streamer } => {
                 let watched = rooms.peers.get_mut(&id)?.watching.remove(&streamer);
                 // Watched before the server went down, maybe: the streamer still sends to them.
-                let before = !watched && self.restoring();
+                let before = !watched && rooms.room_of(id).is_some_and(|r| self.restoring(r));
                 if watched || before && rooms.same_room(id, streamer) {
                     rooms.send(streamer, ServerMsg::UnsubscribeRequest { viewer: id });
                 } else if before && rooms.unwatched.len() < MAX_UNWATCHED && rooms.unwatched.iter().filter(|(_, v)| *v == id).count() < self.cfg.max_room_size {
@@ -722,6 +767,7 @@ impl Server {
         if self.owner_only.is_some() && self.signed(&room) {
             self.list.see(&room);
         }
+        self.note_guest(&room);
         // Deleted since it was looked at above.
         if self.deleted(&room) {
             self.end_room(&room);
@@ -747,7 +793,7 @@ impl Server {
             return Ok(None);
         }
         let key = self.temp.as_ref().ok_or(protocol::temp::OFF)?;
-        if self.made_by_anyone(room) {
+        if self.lasts_for_anyone(room) {
             return Ok(None);
         }
         let ends = key.check(room).ok_or(protocol::temp::INVALID)?;
@@ -807,17 +853,34 @@ impl Server {
         println!("server: a room ended");
     }
 
-    /// Whether a place this server does not know may be one of the server before it.
-    fn restoring(&self) -> bool {
-        self.started.elapsed() < self.cfg.restore_for
+    /// Whether a place in `room` this server does not know may be one of the server before it.
+    fn restoring(&self, room: &str) -> bool {
+        self.started.elapsed() < self.cfg.restore_for || self.took_over(room)
+    }
+
+    /// Whether the place `id` in `room` was let go here, and not taken anew on another server after that.
+    fn let_go(&self, rooms: &Rooms, room: &str, id: PeerId) -> bool {
+        rooms.let_go.get(&id).is_some_and(|t| self.was_away(room).is_none_or(|a| a < *t))
+    }
+
+    /// The other servers hear of a change at once.
+    fn tell_group(&self) {
+        if let Some(g) = self.group.get() {
+            g.tell();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn join_checked(&self, room: String, name: String, title: Option<String>, resume: Option<Resume>, lends: bool, hidden: Option<bool>, back: Option<Back>, tx: Outbox) -> Result<(PeerId, u64), String> {
         let conn = self.next_conn.fetch_add(1, Ordering::Relaxed);
         let mut rooms = self.rooms.lock().unwrap();
-        if !self.restoring() {
-            (rooms.unwatched, rooms.let_go) = Default::default();
+        if self.started.elapsed() >= self.cfg.restore_for {
+            // (In a group a room of another server may come at any time, `Server::took_over`.)
+            if self.group.get().is_none() {
+                (rooms.unwatched, rooms.let_go) = Default::default();
+            } else if rooms.let_go.len() > 2 * self.cfg.max_connections {
+                rooms.let_go.retain(|_, t| t.elapsed() < self.cfg.restore_for);
+            }
         }
         // The phone names no room: the relay is here for it when the PC it comes to brought it.
         let lent = lends || rooms.peers.values().any(|p| p.room == room && p.lent);
@@ -829,6 +892,7 @@ impl Server {
                 p.tx = tx.clone();
                 p.conn = conn;
                 p.away = false;
+                p.given = None;
                 p.lent |= lent;
                 // The place may come from a server that did not know of this (`handoff`).
                 let learned = hidden.is_some() && !std::mem::replace(&mut p.info.meets_hidden, hidden.is_some());
@@ -838,7 +902,8 @@ impl Server {
                     rooms.tell_of(&room, &info, &ServerMsg::PeerUpdated { peer: info.clone() });
                 }
                 let peers = rooms.others(&room, &info);
-                tx.send(ServerMsg::Welcome { id: r.id, room, peers, title, token: Some(r.token), relay, can_hide: true, can_create: Some(self.can_create()), restored });
+                let others = self.others(&room);
+                tx.send(ServerMsg::Welcome { id: r.id, room, peers, title, token: Some(r.token), relay, can_hide: true, can_create: Some(self.can_create()), restored, others, sfu: self.sfu_rules() });
                 rooms.tell_unwatched(r.id);
                 // Changed while the connection was broken.
                 if info.meets_hidden {
@@ -848,7 +913,7 @@ impl Server {
             }
             // Signed by the server before this one, or by us for another member: made anew below, under
             // the same id. An app that does not say how the place was gets a new one, as ever.
-            if back.is_some() && self.restoring() && !rooms.peers.contains_key(&r.id) && !rooms.let_go.contains(&r.id) && self.temp.as_ref().is_some_and(|k| k.placed(&room, r.id, &r.token).is_some()) {
+            if back.is_some() && self.restoring(&room) && !rooms.peers.contains_key(&r.id) && !self.let_go(&rooms, &room, r.id) && self.temp.as_ref().is_some_and(|k| k.placed(&room, r.id, &r.token).is_some()) {
                 anew = Some(r);
             }
             // Too late or unknown: an ordinary join, with a new id.
@@ -864,19 +929,20 @@ impl Server {
         let (id, token) = match anew {
             Some(r) => (r.id, r.token),
             None => {
-                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                let id = self.next_id.fetch_add(if self.group.get().is_some() { group::IDS_APART } else { 1 }, Ordering::Relaxed);
                 (id, self.temp.as_ref().map_or_else(|| new_token(id), |k| k.place_token(&room, id)))
             }
         };
         let streams = service::kind(&room).is_none();
-        let info = PeerInfo { id, name, streaming: restored && streams && back.streaming, hidden: hidden == Some(true), meets_hidden: hidden.is_some() };
+        let streaming = restored && streams && back.streaming;
+        let info = PeerInfo { id, name, streaming, hidden: hidden == Some(true), meets_hidden: hidden.is_some(), about: about_of(streaming, back.about) };
         if let Some(t) = title.map(|t| t.trim().chars().take(MAX_TITLE_LEN).collect::<String>()).filter(|t| !t.is_empty()) {
             rooms.titles.entry(room.clone()).or_insert(t);
         }
         let title = rooms.titles.get(&room).cloned();
-        tx.send(ServerMsg::Welcome { id, room: room.clone(), peers: rooms.others(&room, &info), title, token: Some(token.clone()), relay, can_hide: true, can_create: Some(self.can_create()), restored });
+        tx.send(ServerMsg::Welcome { id, room: room.clone(), peers: rooms.others(&room, &info), title, token: Some(token.clone()), relay, can_hide: true, can_create: Some(self.can_create()), restored, others: self.others(&room), sfu: self.sfu_rules() });
         rooms.tell_of(&room, &info, &ServerMsg::PeerJoined { peer: info.clone() });
-        rooms.peers.insert(id, Peer { info, room, tx, watching: HashSet::new(), token, conn, away: false, relay: None, lent, relay_told: restored && back.relay, relay_asked: false, anew: restored.then(std::time::Instant::now) });
+        rooms.peers.insert(id, Peer { info, room, tx, watching: HashSet::new(), token, conn, away: false, relay: None, lent, relay_told: restored && back.relay, relay_asked: false, given: None, anew: restored.then(std::time::Instant::now) });
         rooms.tell_unwatched(id);
         Ok((id, conn))
     }
@@ -895,7 +961,9 @@ impl Server {
                 _ => return,
             }
         }
-        let (me, grace) = (self.clone(), self.cfg.resume_grace);
+        // Whoever is asked whether to go to another server (`media::group::Another`) needs longer.
+        let given = self.group.get().is_some() && self.rooms.lock().unwrap().peers.get(&id).is_some_and(|p| p.given.is_some());
+        let (me, grace) = (self.clone(), if given { self.cfg.resume_grace.max(self.cfg.given_grace) } else { self.cfg.resume_grace });
         tokio::spawn(async move {
             tokio::time::sleep(grace).await;
             let mut rooms = me.rooms.lock().unwrap();
@@ -922,7 +990,7 @@ async fn invite_page(
     use axum::response::IntoResponse;
     let clean = clean_code(&code);
     // A room's 12 characters, or a lasting room made by the owner (signed, no end) or by anyone.
-    let lasting = server.temp.as_ref().and_then(|k| k.check(&clean)).is_some_and(protocol::temp::is_forever) || server.made_by_anyone(&clean);
+    let lasting = server.temp.as_ref().and_then(|k| k.check(&clean)).is_some_and(protocol::temp::is_forever) || server.lasts_for_anyone(&clean);
     // With owner-only rooms on, a room not on the list is no invite either: the page would
     // otherwise show for any code and the app be refused only on joining.
     let listed = || server.owner_only.as_ref().is_none_or(|allow| allow.contains(&clean));
@@ -1186,7 +1254,7 @@ where
 {
     let server = &server;
     let (raw, mut rx) = mpsc::unbounded_channel::<(String, bool)>();
-    let tx = Outbox { tx: raw, queued: Arc::new(AtomicUsize::new(0)), overflow: Arc::new(tokio::sync::Notify::new()) };
+    let tx = Outbox { tx: raw, queued: Arc::new(AtomicUsize::new(0)), overflow: Arc::new(tokio::sync::Notify::new()), follows: Arc::default() };
     let cfg = server.cfg;
 
     // Writer task: queued server messages and periodic pings.
@@ -1290,8 +1358,14 @@ where
                 making |= task.is_some();
                 tx.send(made.unwrap_or_else(|message| ServerMsg::Error { message }));
             }
-            (_, ClientMsg::Lock { room, key, lock }) => tx.send(server.lock(place.who, room, &key, lock).unwrap_or_else(|message| ServerMsg::Error { message })),
-            (None, ClientMsg::Join { room, name, title, resume, pass, hidden, lock, back }) => match server.join_from(place.who, room.clone(), name, title, resume, &pass, hidden, lock.as_deref(), back, tx.clone()) {
+            (_, ClientMsg::Lock { room, key, lock }) => {
+                let done = server.lock(place.who, room, &key, lock);
+                if done.is_ok() {
+                    server.told().await;
+                }
+                tx.send(done.unwrap_or_else(|message| ServerMsg::Error { message }));
+            }
+            (None, ClientMsg::Join { room, name, title, resume, pass, hidden, lock, back, tried }) => match server.enter(tried.as_deref(), place.who, room.clone(), name, title, resume, &pass, hidden, lock.as_deref(), back, tx.clone()) {
                 Ok((new_id, c)) => {
                     if service::kind(&room).is_some() {
                         max_msgs = service::MAX_MSGS_PER_SEC;
@@ -1299,9 +1373,7 @@ where
                     id = Some(new_id);
                     conn = c;
                 }
-                Err(e) => {
-                    tx.send(ServerMsg::Error { message: e });
-                }
+                Err(why) => tx.send(why),
             },
             (None, _) => {
                 tx.send(ServerMsg::Error { message: "join first".into() });
@@ -1329,6 +1401,7 @@ where
 pub async fn serve(listener: tokio::net::TcpListener, server: Arc<Server>) -> std::io::Result<()> {
     tokio::spawn(Server::keep_list(Arc::downgrade(&server)));
     tokio::spawn(Server::keep_locks(Arc::downgrade(&server)));
+    tokio::spawn(Server::keep_group(Arc::downgrade(&server)));
     if let Some(relay) = &server.relay {
         tokio::spawn(Server::watch_relay(Arc::downgrade(&server), relay.clone()));
     }

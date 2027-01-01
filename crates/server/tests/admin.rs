@@ -150,7 +150,7 @@ impl Site {
 
     async fn enter(&self, room: &str, password: Option<&str>) -> (Ws, Result<(), String>) {
         let lock = password.map(|p| protocol::make::lock(room, p));
-        let (ws, got) = self.say(ClientMsg::Join { room: room.into(), name: "Ann".into(), title: Some("Our secret plans".into()), resume: None, pass: vec![], hidden: None, lock, back: None }).await;
+        let (ws, got) = self.say(ClientMsg::Join { room: room.into(), name: "Ann".into(), title: Some("Our secret plans".into()), resume: None, pass: vec![], hidden: None, lock, back: None, tried: None }).await;
         let r = match got {
             ServerMsg::Welcome { .. } => Ok(()),
             ServerMsg::Error { message } => Err(message),
@@ -207,7 +207,7 @@ impl Site {
 
     async fn join(&self, room: &str, hidden: Option<bool>) -> (Ws, Result<(), String>) {
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", self.host)).await.unwrap();
-        let m = ClientMsg::Join { room: room.into(), name: "Ann".into(), title: None, resume: None, pass: vec![], hidden, lock: None, back: None };
+        let m = ClientMsg::Join { room: room.into(), name: "Ann".into(), title: None, resume: None, pass: vec![], hidden, lock: None, back: None, tried: None };
         ws.send(Message::Text(m.to_json().into())).await.unwrap();
         let r = match next(&mut ws).await {
             Some(ServerMsg::Welcome { .. }) => Ok(()),
