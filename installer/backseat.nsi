@@ -24,7 +24,7 @@ VIAddVersionKey "ProductName" "${NAME}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "FileDescription" "${NAME} installer"
-VIAddVersionKey "LegalCopyright" "Copyright (C) ArtemNA and contributors. GNU AGPL v3."
+VIAddVersionKey "LegalCopyright" "Copyright (C) ArtemNA and contributors. MIT License."
 
 !define MUI_ICON "..\crates\app-gpui\icons\icon.ico"
 !define MUI_UNICON "..\crates\app-gpui\icons\icon.ico"
@@ -72,6 +72,8 @@ Section "Backseat" Main
   SetOutPath "$INSTDIR"
   ; A previous version's plugins must not linger next to the new ones.
   RMDir /r "$INSTDIR\gstreamer-1.0"
+  ; Nor its license texts: 0.6 was under another license.
+  RMDir /r "$INSTDIR\licenses"
   File /r "${SRC}\*"
 
   ; The plugin registry is a cache rebuilt on start; drop the old one.
