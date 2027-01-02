@@ -7,6 +7,7 @@
 //! invite may be the one that is down.
 
 use crate::lines::Conn;
+use crate::platform::wait::Bell;
 use crate::server_client::{connect, No, Welcomed};
 use protocol::ClientMsg;
 use std::collections::{BTreeMap, BTreeSet};
@@ -216,8 +217,8 @@ impl Way {
         Some(asks(&format!("{why}; "), &self.now, &to))
     }
 
-    /// Joins the room wherever it is now.
-    pub fn enter(&mut self, join: &ClientMsg) -> Result<(Conn, Welcomed), No> {
+    /// Joins the room wherever it is now. `bell`: see `lines::dial`.
+    pub fn enter(&mut self, join: &ClientMsg, bell: &Bell) -> Result<(Conn, Welcomed), No> {
         let mut join = join.clone();
         let (mut at, mut from) = (self.now.clone(), None::<String>);
         let (mut silent, mut first) = (vec![], None);
@@ -225,7 +226,7 @@ impl Way {
             if let ClientMsg::Join { tried, .. } = &mut join {
                 *tried = Some(silent.clone());
             }
-            match connect(&at, &join) {
+            match connect(&at, &join, bell) {
                 Ok((conn, w)) => {
                     self.arrived(at, &w.others);
                     return Ok((conn, w));
