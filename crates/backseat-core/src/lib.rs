@@ -481,8 +481,10 @@ pub struct GameNow {
     /// Its program ("game.exe"), to mark it a game.
     pub exe: String,
     /// May be shown to the others at all: in a game library or marked a game; a guess (a
-    /// window over its whole monitor) is not (`games::shown_to_others`).
+    /// window over its whole monitor) or one its user hid is not (`games::shown_to_others`).
     pub shown: bool,
+    /// Its user hid it from the others.
+    pub hidden: bool,
     /// Shown to the others in the open room.
     pub shared: bool,
     /// The settings' switch for all of it (`games::status_on`).
@@ -1452,7 +1454,32 @@ pub fn sources_now() -> Sources {
     Sources { monitors: monitor_sources(), windows }
 }
 
-fn current_game(marks: &games::Marks) -> Option<(u64, String, bool, String)> {
+/// The windows from the game-list thread's last list (`sources_now`), never listed here: none
+/// before the first one.
+pub fn windows_now() -> Vec<media::platform::WindowInfo> {
+    WINDOW_LIST.lock().unwrap().as_ref().map(|(_, w)| w.clone()).unwrap_or_default()
+}
+
+/// Keeps the games that started since the last list for the settings (`games::Seen`).
+fn remember_games(windows: &[media::platform::WindowInfo]) {
+    static RUNNING: Mutex<Vec<String>> = Mutex::new(vec![]);
+    let running: Vec<&media::platform::WindowInfo> = windows.iter().filter(|w| w.game && !w.exe.is_empty()).collect();
+    let started: Vec<games::Seen> = {
+        let mut before = RUNNING.lock().unwrap();
+        let started = running.iter().filter(|w| !before.contains(&w.exe)).map(|w| games::Seen::of(w)).collect();
+        *before = running.iter().map(|w| w.exe.clone()).collect();
+        started
+    };
+    if !started.is_empty() && games::remember(&games::Seen::load(&state_load()), &started).is_some() {
+        state_update(|s| {
+            if let Some(list) = games::remember(&games::Seen::load(s), &started) {
+                s.insert("games_seen".into(), games::Seen::value(&list));
+            }
+        });
+    }
+}
+
+fn current_game(marks: &games::Marks) -> Option<media::platform::WindowInfo> {
     static LIST: &Mutex<Option<(std::time::Instant, Vec<media::platform::WindowInfo>)>> = &WINDOW_LIST;
     static LISTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let list = || {
@@ -1479,8 +1506,10 @@ fn current_game(marks: &games::Marks) -> Option<(u64, String, bool, String)> {
     }
     let mut windows = LIST.lock().unwrap().as_ref().map(|(_, w)| w.clone()).unwrap_or_default();
     games::classify(&mut windows, marks);
-    games::main_game(&windows).map(|w| (w.hwnd, games::name_of(w), games::shown_to_others(w, marks), w.exe.clone()))
+    remember_games(&windows);
+    games::main_game(&windows).cloned()
 }
+
 /// Tells each room (the open one and those in the background) the game we play where we
 /// share it (`games::shared_in`) and it may be shown (`games::shown_to_others`), else none.
 /// Only changes are sent (`Session::set_game`).
@@ -1489,7 +1518,8 @@ fn mark_game(app: &App) -> Option<GameNow> {
         Some(serde_json::Value::Object(m)) => m,
         _ => Default::default(),
     };
-    let game = current_game(&games::Marks::from_settings(&settings));
+    let marks = games::Marks::from_settings(&settings);
+    let game = current_game(&marks);
     let open = app.session.lock().unwrap().clone();
     let mut all: Vec<Arc<Session>> = app.background.lock().unwrap().iter().map(|(_, s)| s.clone()).collect();
     all.extend(open.clone());
@@ -1497,9 +1527,9 @@ fn mark_game(app: &App) -> Option<GameNow> {
     let spoil = std::env::var_os("STREAMER_DEBUG_NO_GAME_SHARE").is_some();
     let status = games::status_on(&settings);
     for s in all {
-        s.set_game(game.as_ref().filter(|g| !spoil && status && g.2 && games::shared_in(&settings, &s.room)).map(|g| g.1.clone()));
+        s.set_game(game.as_ref().filter(|g| !spoil && status && g.shown && games::shared_in(&settings, &s.room)).map(games::name_of));
     }
-    game.map(|(hwnd, name, shown, exe)| GameNow { hwnd, name, exe, shown, status, shared: status && shown && open.as_ref().is_some_and(|s| games::shared_in(&settings, &s.room)) })
+    game.map(|w| GameNow { hwnd: w.hwnd, name: games::name_of(&w), shown: w.shown, hidden: marks.hidden.contains(&w.exe.to_lowercase()), status, shared: status && w.shown && open.as_ref().is_some_and(|s| games::shared_in(&settings, &s.room)), exe: w.exe })
 }
 
 /// Tells every room that we are away from the computer (`idle::now`), unless the settings say
