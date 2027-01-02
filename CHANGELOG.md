@@ -6,6 +6,8 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 **Back to the MIT License.** Backseat is under MIT again instead of the GNU AGPL v3: use it, change it and share it as you like, only keep the license text with it.
 
+- The local API says in words why a chat message did not go (it answered `NobodyOnline`), and [API.md](API.md) tells of `members[].idle` and lists `/game/share`.
+
 ## 0.6.1
 
 Voice, streams and chat go on when the server goes down, and the server has far less to do.

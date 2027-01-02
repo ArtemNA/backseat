@@ -124,7 +124,19 @@ fn send(r: &Request) -> Reply {
     }
     match chats::chat_send(&room, &conv, &text, previews).recv().unwrap_or_else(|_| Err("internal error".into())) {
         Ok(()) => Reply::ok(json!({ "sent": true })),
-        Err(e) => Reply::err(409, e),
+        Err(e) => Reply::err(409, not_sent(&e)),
+    }
+}
+
+/// Why a message did not go (`chats::chat_send`: a `chat::SendError`'s name, or words of its
+/// own), for whoever reads the answer.
+fn not_sent(e: &str) -> String {
+    match e {
+        "NobodyOnline" => "nobody this message is for is online now, and no phone of theirs takes notifications from you".into(),
+        "TooBig" => "the message is too long".into(),
+        "NotAllowed" => "not a chat of yours (GET /chats lists them)".into(),
+        "offline" => "this room is not connected now".into(),
+        e => e.into(),
     }
 }
 
@@ -191,6 +203,18 @@ fn search(r: &Request) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_that_did_not_go_says_why_in_words() {
+        use chat::SendError::*;
+        for e in [NobodyOnline, TooBig, NotAllowed] {
+            // As `chats::chat_send` gives it.
+            let name = format!("{e:?}");
+            let said = not_sent(&name);
+            assert!(said.contains(' ') && !said.contains(&name), "{name}: {said}");
+        }
+        assert_eq!(not_sent("no chat in this room"), "no chat in this room");
+    }
 
     #[test]
     fn a_private_message_goes_by_the_phone_of_who_is_away() {
