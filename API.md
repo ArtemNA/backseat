@@ -111,6 +111,7 @@ e.g. 4–5 times a second, while the screen that shows it is open.
 | POST | `/api/v1/voice/mute` | Microphone off/on. |
 | POST | `/api/v1/voice/members/{id}/volume` | How loud member `id` is for you. |
 | POST | `/api/v1/voice/deafen` | Sound off/on. While deafened the microphone sends nothing, as in Discord. |
+| POST | `/api/v1/game/share` | Show the game you play to a room's members, or not. |
 | GET | `/api/v1/sources` | Monitors and windows to stream, codecs, modes, bitrates. |
 | POST | `/api/v1/live/start` | Start streaming in the open room. |
 | POST | `/api/v1/live/update` | Change the running stream: source, resolution, frame rate, bitrate. Viewers stay. |
@@ -155,10 +156,10 @@ No token needed. Use it to check that the address is right.
     "members": [
       { "id": 12, "name": "Alex", "me": true, "streaming": true, "watching": false,
         "in_voice": true, "speaking": false, "mic_muted": false, "deafened": false,
-        "voice_secs": 2700, "live_secs": 754, "volume": null },
+        "voice_secs": 2700, "live_secs": 754, "volume": null, "idle": null },
       { "id": 15, "name": "Maria", "me": false, "streaming": false, "watching": false,
         "in_voice": true, "speaking": true, "mic_muted": false, "deafened": false,
-        "voice_secs": 6120, "live_secs": null, "volume": 100 }
+        "voice_secs": 6120, "live_secs": null, "volume": 100, "idle": null }
     ]
   },
   "background_rooms": [],
@@ -193,6 +194,7 @@ No token needed. Use it to check that the address is right.
 | `members[].watching` | You are watching them. |
 | `members[].game` | The game they play (0.4), `null` when none or when they do not share it in this room. For you: only while it is shared here. |
 | `members[].away` | Connected here with another room open (the app shows *In another room*). |
+| `members[].idle` | Away from the computer: for how many seconds already, `null` while here (the app shows *Away*). It starts after 10 min with no input (30 while watching a stream) or with the computer locked. Also `null` for those who do not share it (*Settings*, *That I am away from the computer*). |
 | `members[].hidden` | True for you while the others do not see you here (*Invisible here* in the room's menu, 0.6). Others who are hidden are not listed at all. |
 | `members[].in_voice`, `speaking`, `mic_muted`, `deafened` | Voice chat state. `speaking` is true while their sound is above the speaking threshold. |
 | `members[].voice_secs`, `live_secs` | For how many seconds they have been in voice and streaming (0.6), as they say themselves; `null` when they are not. Also `null` when it is not known: someone with a version before 0.6.0-beta.4 who began before you came. |
