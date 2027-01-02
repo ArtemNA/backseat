@@ -429,8 +429,14 @@ On each of them set:
   knows no other address yet.
 - **A new server** needs its line in `STREAMER_GROUP` on itself; the others hear of it from it. Add it to
   their settings too, before any of them starts anew.
+- **To move one room to another server**, press *Move* beside it on the [admin
+  page](#the-admin-page-optional). Its invite and code stay the same and talks go on. Who was never asked
+  about your other servers is asked now. If someone in it has 0.6.1 or older, it moves once they leave or
+  update, and back to them when they come. Keep the server it was made on running: old invites lead to it, and it
+  sends people on. Without a storage the move is forgotten when all servers start anew at once.
 - **To take one out of use**, press *Take out of use* on the [admin page](#the-admin-page-optional) of any of them, or just stop it: it gives its rooms away first.
 - **To remove one for good**, take it out of use, stop it, and take its line out of the settings of the others.
+  Rooms made on it stop opening then, moved ones too; those of number 0 do not.
 - Set everything else (who may make rooms, the relay, the storage) the same on all of them. They can share
   one storage: each writes its own key there.
 

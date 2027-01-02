@@ -36,6 +36,9 @@ pub(crate) struct Record {
     /// Made on the page, not only named or deleted there.
     #[serde(default)]
     pub made: bool,
+    /// The server of the group the owner moved it to: its home instead of the one in its code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<u8>,
     /// When it was changed (unix milliseconds): of two records of a room the later one holds.
     pub at: u64,
 }
@@ -178,6 +181,10 @@ impl List {
         self.kept.lock().unwrap().records.get(room).is_some_and(|r| r.closed)
     }
 
+    pub fn home(&self, room: &str) -> Option<u8> {
+        self.kept.lock().unwrap().records.get(room)?.home
+    }
+
     pub fn see(&self, room: &str) {
         let mut k = self.kept.lock().unwrap();
         if k.seen.len() < MAX_ROOMS && !k.seen.contains(room) {
@@ -211,7 +218,7 @@ impl List {
         if !k.records.contains_key(room) && k.records.len() >= MAX_ROOMS {
             return false;
         }
-        let r = k.records.entry(room.into()).or_insert(Record { name: String::new(), closed: false, made: false, at: 0 });
+        let r = k.records.entry(room.into()).or_insert(Record { name: String::new(), closed: false, made: false, home: None, at: 0 });
         f(r);
         r.at = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)).max(r.at + 1);
         k.changes += 1;
@@ -228,8 +235,12 @@ impl List {
     }
 
     /// From another server of the group, which writes them to the store itself.
-    pub fn take_from_group(&self, records: Records) {
-        self.kept.lock().unwrap().merge(records);
+    /// The rooms that got another home by it.
+    pub fn take_from_group(&self, records: Records) -> Vec<String> {
+        let mut k = self.kept.lock().unwrap();
+        let moved = records.iter().filter(|(room, r)| r.home.is_some() && k.records.get(*room).is_none_or(|mine| r.at > mine.at && r.home != mine.home)).map(|(room, _)| room.clone()).collect();
+        k.merge(records);
+        moved
     }
 
     /// From the server this one replaces: perhaps newer than what the store gave.
@@ -336,7 +347,7 @@ mod tests {
 
     #[test]
     fn the_later_record_holds() {
-        let r = |name: &str, at| Record { name: name.into(), closed: false, made: true, at };
+        let r = |name: &str, at| Record { name: name.into(), closed: false, made: true, home: None, at };
         let mut k = Kept::default();
         assert!(k.merge([("A".into(), r("one", 5))].into()));
         assert!(!k.merge([("A".into(), r("old", 4))].into()));
