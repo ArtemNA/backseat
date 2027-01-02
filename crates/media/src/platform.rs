@@ -3,6 +3,7 @@
 use crate::config::Codec;
 
 pub mod process;
+pub(crate) mod wait;
 
 /// Windows timers tick at ~15.6 ms by default; receive timers then fire late, which in
 /// stage 0 cost +4.5 ms of latency, 31 ms frame gaps and hundreds of false NACKs.
