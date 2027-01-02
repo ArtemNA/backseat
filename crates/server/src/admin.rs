@@ -188,6 +188,8 @@ enum Change {
     Unlock { alias: String },
     Close { alias: String },
     Reopen { alias: String },
+    /// The room, by its code or its alias, gets server `to` of the group as its home.
+    Move { room: String, to: u8 },
     /// Server `n` of the group is taken out of use (`on`), or back.
     Leave { n: u8, on: bool },
 }
@@ -258,6 +260,11 @@ impl Server {
                 let room = self.by_alias(&alias, far).ok_or("no such room")?;
                 (room.clone(), self.list.change(&room, |r| r.closed = false))
             }
+            Change::Move { room, to } => {
+                let room = if self.ours(&room) { room } else { self.by_alias(&room, far).ok_or("no such room")? };
+                let done = self.move_home(&room, to)?;
+                (room, done)
+            }
             Change::Create { name, hours } => {
                 let key = self.temp.as_ref().ok_or("no secret")?;
                 let ends = match hours {
@@ -312,18 +319,30 @@ impl Server {
         for p in rooms.peers.values().filter(|p| !p.info.hidden && protocol::service::kind(&p.room).is_none()) {
             *people.entry(p.room.clone()).or_default() += 1;
         }
-        Seen { people, titles: rooms.titles.clone(), seen }
+        let titles = rooms.titles.clone();
+        drop(rooms);
+        // (Rooms with only hidden people in them are not told of.)
+        let stay = self.occupied().into_iter().filter(|(room, stays)| *stays && people.contains_key(room)).map(|(room, _)| room).collect();
+        Seen { people, titles, seen, stay }
     }
 
     /// What the page shows, with the rooms of the whole group.
     fn admin_state(&self, far: &Far) -> Value {
-        let Seen { mut people, mut titles, seen: mut seen_all } = self.seen_here();
+        let Seen { mut people, mut titles, seen: mut seen_all, stay: mut staying } = self.seen_here();
+        let all = self.number().into_iter().flat_map(|me| people.keys().map(move |room| (room.clone(), me))).chain(far.iter().flat_map(|(n, s)| s.people.keys().map(|room| (room.clone(), *n))));
+        let at: HashMap<String, u8> = all.collect();
         let here = people.values().sum::<usize>();
         for s in far.values() {
             s.people.iter().for_each(|(room, n)| *people.entry(room.clone()).or_default() += n);
             titles.extend(s.titles.clone());
             seen_all.extend(s.seen.iter().cloned());
+            staying.extend(s.stay.iter().cloned());
         }
+        // Of a room in a group: its home, where its people are, and whether they can go there now.
+        let place = |code: &String| {
+            let home = self.home_of(code)?;
+            Some(json!({ "home": home, "at": at.get(code), "stays": staying.contains(code) }))
+        };
         let mut rooms = vec![];
         if let Some(listed) = &self.owner_only {
             let records = self.list.all().0;
@@ -334,7 +353,7 @@ impl Server {
                 let name = r.map(|r| r.name.clone()).filter(|n| !n.is_empty()).or_else(|| titles.get(code).cloned()).unwrap_or_default();
                 rooms.push(json!({
                     "room": code, "name": name, "from": from, "ends": protocol::temp::ends(code), "people": people.get(code).unwrap_or(&0),
-                    "deleted": r.is_some_and(|r| r.closed), "at": r.map_or(0, |r| r.at),
+                    "deleted": r.is_some_and(|r| r.closed), "at": r.map_or(0, |r| r.at), "place": place(code),
                 }));
             }
         }
@@ -348,7 +367,7 @@ impl Server {
                     continue;
                 }
                 let locked = matches!(self.locks.of(&code, false), crate::locks::Has::Password { .. });
-                open.push(json!({ "alias": key.alias(&code), "begins": code[..4], "people": n, "locked": locked, "closed": closed }));
+                open.push(json!({ "alias": key.alias(&code), "begins": code[..4], "people": n, "locked": locked, "closed": closed, "place": place(&code) }));
             }
         }
         let (store, why) = match self.list.state() {

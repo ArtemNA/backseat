@@ -98,7 +98,7 @@ code{color:#f2f3f5}
 <script>
 "use strict";
 const L = {
-en: { servers: "Servers", serversNote: "Together they are one: if one goes down, its rooms open on another.", thisOne: "this one", up: "Works", down: "Does not answer", leaving: "Out of use", busyNow: "busy, new rooms go to others", load: "load ", takeOut: "Take out of use", takeBack: "Back into use", tookOut: "No rooms stay on it: ", openRooms: "Rooms made by people", openNote: "You see how many are in a room, not its name, code or password. A room you close opens for nobody.", byLink: "Invite from a complaint", close: "Close the room", hasPassword: "Password", unlock: "Take the password off", closed: "Closed: ", unlocked: "Password taken off: ", notOpen: "This is not an invite to a room made by people here.", emptyLocked: "Empty rooms with a password: ", sBoth: "its owner's and people's", isClosed: "Closed", reopen: "Open again", sMake: "Made by people",
+en: { move: "Move", moveTo: "Move to", at: "Server: ", goes: "Server: {}, moving to {}", waits: "Server: {}. It moves to {} once nobody in it has a version that cannot move along (0.6.1 or older).", now: "Server: {}, for now on {}", moved: "Moving to {}. The invite stays the same.", servers: "Servers", serversNote: "Together they are one: if one goes down, its rooms open on another.", thisOne: "this one", up: "Works", down: "Does not answer", leaving: "Out of use", busyNow: "busy, new rooms go to others", load: "load ", takeOut: "Take out of use", takeBack: "Back into use", tookOut: "No rooms stay on it: ", openRooms: "Rooms made by people", openNote: "You see how many are in a room, not its name, code or password. A room you close opens for nobody.", byLink: "Invite from a complaint", close: "Close the room", hasPassword: "Password", unlock: "Take the password off", closed: "Closed: ", unlocked: "Password taken off: ", notOpen: "This is not an invite to a room made by people here.", emptyLocked: "Empty rooms with a password: ", sBoth: "its owner's and people's", isClosed: "Closed", reopen: "Open again", sMake: "Made by people",
   manage: "Manage the server", password: "Password", enter: "Sign in", server: "Backseat server", leave: "Sign out", rooms: "Rooms", create: "New room", name: "Name", make: "Create and copy the invite", cancel: "Cancel", gone: "Deleted", settings: "Server settings", where: "They change in the hosting service's environment variables. Keys and passwords are not shown here.",
   wrong: "Wrong password.", many: "Too many wrong passwords. Try again in a minute.", failed: "The server does not answer. Try again.", refused: "The server refused this. The list is up to date again.", full: "There are too many rooms on the list.",
   mode: "Only its owner's rooms open", openTitle: "Anyone can make a room here", openText: "So there is nothing to manage: any code opens a room. For only yours to open, set {} on the hosting service, and the list of rooms will be here.",
@@ -111,7 +111,7 @@ en: { servers: "Servers", serversNote: "Together they are one: if one goes down,
   noSecret: "To make rooms here, set STREAMER_TEMP_SECRET on the hosting service.",
   sRooms: "Rooms", sOwner: "only the owner's", sAny: "any", sListed: "From the settings", sSigned: "Signed invites", on: "on", off: "off", sStore: "List of rooms", stNone: "until a restart", stStored: "saved", stReading: "being read", stWriting: "saving", stFailed: "not saved", sPeople: "People now", sMax: "People in a room", upTo: "up to ", sGrace: "Place kept after a break", sec: " s", sConn: "Connections", sSmooth: "Updates without a break",
   tRooms: "TURN rooms", all: "all", none: "none", tSigned: "signed", tAllow: "Over TURN", chat: "chat", voice: "voice", stream: "streams", tPhone: "Streams to phones", kbit: " kbit/s", tFile: "File over TURN", mb: " MB", tUsed: "Month's traffic", of: " of ", gb: " GB" },
-uk: { servers: "Сервери", serversNote: "Разом вони як один: якщо якийсь упаде, його кімнати відкриються на іншому.", thisOne: "цей", up: "Працює", down: "Не відповідає", leaving: "Не використовується", busyNow: "зайнятий, нові кімнати йдуть на інші", load: "навантаження ", takeOut: "Вивести з роботи", takeBack: "Повернути в роботу", tookOut: "На ньому не лишиться кімнат: ", openRooms: "Кімнати, створені людьми", openNote: "Видно, скільки людей у кімнаті, але не її назву, код чи пароль. Закрита кімната не відкриється нікому.", byLink: "Запрошення зі скарги", close: "Закрити кімнату", hasPassword: "З паролем", unlock: "Зняти пароль", closed: "Закрито: ", unlocked: "Пароль знято: ", notOpen: "Це не запрошення до кімнати, яку тут створили люди.", emptyLocked: "Порожніх кімнат із паролем: ", sBoth: "власника й людей", isClosed: "Закрита", reopen: "Відкрити знову", sMake: "Люди створюють свої",
+uk: { move: "Перенести", moveTo: "Перенести на", at: "Сервер: ", goes: "Сервер: {}, переїжджає на {}", waits: "Сервер: {}. Переїде на {}, щойно в ній не буде нікого з версією, яка не вміє переходити (0.6.1 або старіша).", now: "Сервер: {}, поки що на {}", moved: "Переїжджає на {}. Запрошення лишається тим самим.", servers: "Сервери", serversNote: "Разом вони як один: якщо якийсь упаде, його кімнати відкриються на іншому.", thisOne: "цей", up: "Працює", down: "Не відповідає", leaving: "Не використовується", busyNow: "зайнятий, нові кімнати йдуть на інші", load: "навантаження ", takeOut: "Вивести з роботи", takeBack: "Повернути в роботу", tookOut: "На ньому не лишиться кімнат: ", openRooms: "Кімнати, створені людьми", openNote: "Видно, скільки людей у кімнаті, але не її назву, код чи пароль. Закрита кімната не відкриється нікому.", byLink: "Запрошення зі скарги", close: "Закрити кімнату", hasPassword: "З паролем", unlock: "Зняти пароль", closed: "Закрито: ", unlocked: "Пароль знято: ", notOpen: "Це не запрошення до кімнати, яку тут створили люди.", emptyLocked: "Порожніх кімнат із паролем: ", sBoth: "власника й людей", isClosed: "Закрита", reopen: "Відкрити знову", sMake: "Люди створюють свої",
   manage: "Керування сервером", password: "Пароль", enter: "Увійти", server: "Backseat, сервер", leave: "Вийти", rooms: "Кімнати", create: "Створити кімнату", name: "Назва", make: "Створити й скопіювати запрошення", cancel: "Скасувати", gone: "Видалені", settings: "Налаштування сервера", where: "Змінюються у змінних середовища на хостингу. Ключі й паролі тут не показуються.",
   wrong: "Пароль неправильний.", many: "Забагато неправильних паролів. Спробуй за хвилину.", failed: "Сервер не відповідає. Спробуй ще раз.", refused: "Сервер відмовив. Список уже оновлено.", full: "У списку забагато кімнат.",
   mode: "Відкриваються лише кімнати власника", openTitle: "Тут кожен може створити кімнату", openText: "Тому керувати нічим: будь-який код відкриває кімнату. Щоб відкривалися лише твої, задай на хостингу {}, і тут з’явиться список кімнат.",
@@ -124,7 +124,7 @@ uk: { servers: "Сервери", serversNote: "Разом вони як один
   noSecret: "Щоб створювати кімнати тут, задай на хостингу STREAMER_TEMP_SECRET.",
   sRooms: "Кімнати", sOwner: "лише власника", sAny: "будь-які", sListed: "Зі змінних сервера", sSigned: "Підписані запрошення", on: "увімкнено", off: "вимкнено", sStore: "Список кімнат", stNone: "до перезапуску", stStored: "збережено", stReading: "читається", stWriting: "зберігається", stFailed: "не збережено", sPeople: "Зараз людей", sMax: "Людей у кімнаті", upTo: "до ", sGrace: "Місце після обриву", sec: " с", sConn: "З’єднань разом", sSmooth: "Оновлення без обриву",
   tRooms: "Кімнати з TURN", all: "усі", none: "жодної", tSigned: "підписані", tAllow: "Через TURN", chat: "чат", voice: "голос", stream: "стріми", tPhone: "Стріми телефонам", kbit: " кбіт/с", tFile: "Файл через TURN", mb: " МБ", tUsed: "Трафік за місяць", of: " з ", gb: " ГБ" },
-ru: { servers: "Серверы", serversNote: "Вместе они как один: если какой-то упадёт, его комнаты откроются на другом.", thisOne: "этот", up: "Работает", down: "Не отвечает", leaving: "Не используется", busyNow: "занят, новые комнаты идут на другие", load: "нагрузка ", takeOut: "Вывести из работы", takeBack: "Вернуть в работу", tookOut: "На нём не останется комнат: ", openRooms: "Комнаты, созданные людьми", openNote: "Видно, сколько людей в комнате, но не её название, код или пароль. Закрытая комната не откроется никому.", byLink: "Приглашение из жалобы", close: "Закрыть комнату", hasPassword: "С паролем", unlock: "Снять пароль", closed: "Закрыто: ", unlocked: "Пароль снят: ", notOpen: "Это не приглашение в комнату, которую здесь создали люди.", emptyLocked: "Пустых комнат с паролем: ", sBoth: "владельца и людей", isClosed: "Закрыта", reopen: "Открыть снова", sMake: "Люди создают свои",
+ru: { move: "Перенести", moveTo: "Перенести на", at: "Сервер: ", goes: "Сервер: {}, переезжает на {}", waits: "Сервер: {}. Переедет на {}, как только в ней не будет никого с версией, которая не умеет переходить (0.6.1 или старее).", now: "Сервер: {}, пока на {}", moved: "Переезжает на {}. Приглашение остаётся тем же.", servers: "Серверы", serversNote: "Вместе они как один: если какой-то упадёт, его комнаты откроются на другом.", thisOne: "этот", up: "Работает", down: "Не отвечает", leaving: "Не используется", busyNow: "занят, новые комнаты идут на другие", load: "нагрузка ", takeOut: "Вывести из работы", takeBack: "Вернуть в работу", tookOut: "На нём не останется комнат: ", openRooms: "Комнаты, созданные людьми", openNote: "Видно, сколько людей в комнате, но не её название, код или пароль. Закрытая комната не откроется никому.", byLink: "Приглашение из жалобы", close: "Закрыть комнату", hasPassword: "С паролем", unlock: "Снять пароль", closed: "Закрыто: ", unlocked: "Пароль снят: ", notOpen: "Это не приглашение в комнату, которую здесь создали люди.", emptyLocked: "Пустых комнат с паролем: ", sBoth: "владельца и людей", isClosed: "Закрыта", reopen: "Открыть снова", sMake: "Люди создают свои",
   manage: "Управление сервером", password: "Пароль", enter: "Войти", server: "Backseat, сервер", leave: "Выйти", rooms: "Комнаты", create: "Создать комнату", name: "Название", make: "Создать и скопировать приглашение", cancel: "Отмена", gone: "Удалённые", settings: "Настройки сервера", where: "Меняются в переменных среды на хостинге. Ключи и пароли здесь не показываются.",
   wrong: "Неверный пароль.", many: "Слишком много неверных паролей. Попробуй через минуту.", failed: "Сервер не отвечает. Попробуй ещё раз.", refused: "Сервер отказал. Список уже обновлён.", full: "В списке слишком много комнат.",
   mode: "Открываются только комнаты владельца", openTitle: "Здесь каждый может создать комнату", openText: "Поэтому управлять нечем: любой код открывает комнату. Чтобы открывались только твои, задай на хостинге {}, и здесь появится список комнат.",
@@ -153,7 +153,7 @@ function el(tag, props, ...kids) {
 }
 const button = (text, onclick, className = "") => el("button", { type: "button", textContent: text, onclick, className });
 
-let state = null, drawn = "", asking = "", renaming = "", term = 24, busy = false;
+let state = null, drawn = "", asking = "", renaming = "", moving = "", term = 24, busy = false;
 
 /** The answer's body; null: it did not come. `status` is 0 then. */
 async function ask(path, body) {
@@ -240,16 +240,38 @@ $("making").onsubmit = async e => {
   copy(s.rooms.find(r => r.room === s.created), t.created);
 };
 
+const fill = (text, ...with_) => with_.reduce((a, b) => a.replace("{}", () => b), text);
+const hostOf = n => { const o = state.servers.find(o => o.n === n); return o ? o.url.replace(/^https?:\/\//, "") : String(n); };
+/** On which server of the group the room is, or goes to; null: there is no group. */
+function whereIs(r) {
+  if (!r.place || state.servers?.length < 2) return null;
+  const { home, at, stays } = r.place, up = state.servers.some(o => o.n === home && o.up && !o.leaving);
+  return el("p", { className: "quiet", textContent: at == null || at === home ? t.at + hostOf(home) : stays ? fill(t.waits, hostOf(at), hostOf(home)) : up ? fill(t.goes, hostOf(at), hostOf(home)) : fill(t.now, hostOf(home), hostOf(at)) });
+}
+/** `id`: the room's code or its alias. The button, and below it the servers to choose from. */
+function mover(r, id) {
+  const to = r.place ? (state.servers || []).filter(o => o.up && !o.leaving && o.n !== r.place.home) : [];
+  if (!to.length) return [null, null];
+  const open = button(t.move, () => { moving = moving === id ? "" : id; asking = renaming = ""; draw(true); $("moving")?.focus(); });
+  open.setAttribute("aria-expanded", moving === id);
+  if (moving !== id) return [open, null];
+  return [open, el("div", { className: "row" }, el("span", { textContent: t.moveTo }), ...to.map((o, i) =>
+    Object.assign(button(hostOf(o.n), async () => { if (busy) return; moving = ""; const s = await change({ do: "move", room: id, to: o.n }); if (!s) return draw(true); const now = [...s.rooms, ...s.open?.rooms ?? []].find(x => (x.alias ?? x.room) === id); say(now?.place.stays ? whereIs(now).textContent : fill(t.moved, hostOf(o.n))); }), { id: i ? "" : "moving" })))];
+}
+
 function drawRoom(r) {
   const name = r.name || t.unnamed;
   const term = r.ends ? t.until + new Date(r.ends * 1000).toLocaleString(navigator.language, { dateStyle: "medium", timeStyle: "short" }) : t.lasting;
+  const [move, targets] = mover(r, r.room);
   const card = el("article", { className: "card" },
     el("div", { className: "row" },
-      el("div", { className: "about" }, el("h3", { textContent: name }), el("p", { className: "quiet", textContent: term + " · " + { settings: t.settingsFrom, here: t.here, seen: t.seen }[r.from] }), el("p", { className: "code", textContent: shown(r.room) })),
+      el("div", { className: "about" }, el("h3", { textContent: name }), el("p", { className: "quiet", textContent: term + " · " + { settings: t.settingsFrom, here: t.here, seen: t.seen }[r.from] }), el("p", { className: "code", textContent: shown(r.room) }), whereIs(r)),
       el("span", { className: "people" + (r.people ? " some" : ""), textContent: r.people ? t.people + r.people : t.nobody }),
       button(t.invite, () => copy(r)),
-      button(t.rename, () => { renaming = r.room; asking = ""; draw(true); $("renaming")?.focus(); }),
-      button(t.del, () => { asking = r.room; renaming = ""; draw(true); $("asking")?.focus(); }, "red")));
+      button(t.rename, () => { renaming = r.room; asking = moving = ""; draw(true); $("renaming")?.focus(); }),
+      move,
+      button(t.del, () => { asking = r.room; renaming = moving = ""; draw(true); $("asking")?.focus(); }, "red")));
+  if (targets) card.append(targets);
   if (renaming === r.room) {
     const input = el("input", { id: "renaming", value: r.name, maxLength: 60, ariaLabel: t.newName, autocomplete: "off" });
     card.append(el("form", { className: "row", onsubmit: async e => { e.preventDefault(); const to = input.value; if (busy) return; renaming = ""; if (!await change({ do: "rename", room: r.room, name: to })) draw(true); } }, input, el("button", { className: "main", textContent: t.done })));
@@ -263,13 +285,13 @@ function drawRoom(r) {
 }
 
 function drawOpen(r) {
-  const name = r.begins + "-…";
+  const name = r.begins + "-…", [move, targets] = r.closed ? [null, null] : mover(r, r.alias);
   return el("div", { className: "deleted" },
-    el("div", {}, el("div", { className: "code", textContent: name }), el("p", { className: "quiet", textContent: [r.closed ? t.isClosed : r.people ? t.people + r.people : t.nobody, r.locked && t.hasPassword].filter(x => x).join(" · ") })),
-    el("div", { className: "row" },
+    el("div", {}, el("div", { className: "code", textContent: name }), el("p", { className: "quiet", textContent: [r.closed ? t.isClosed : r.people ? t.people + r.people : t.nobody, r.locked && t.hasPassword].filter(x => x).join(" · ") }), r.closed ? null : whereIs(r)),
+    el("div", { className: "row" }, move,
       r.locked ? button(t.unlock, async () => { if (await change({ do: "unlock", alias: r.alias })) say(t.unlocked + name); }) : null,
       r.closed ? button(t.reopen, async () => { if (await change({ do: "reopen", alias: r.alias })) say(t.restored + name); })
-        : button(t.close, async () => { if (await change({ do: "close", alias: r.alias })) say(t.closed + name); }, "red")));
+        : button(t.close, async () => { if (await change({ do: "close", alias: r.alias })) say(t.closed + name); }, "red")), targets);
 }
 $("bylink").onsubmit = async e => {
   e.preventDefault();

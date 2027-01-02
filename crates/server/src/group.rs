@@ -10,6 +10,9 @@
 //! each decides alone: with the way between them cut a room may be on both, until the way is back and
 //! one gives it to the other (`Hello::claims`). A room goes home after the home was up for a while
 //! (`Timing::stable`), the way places go to a new server at an update (`handoff`).
+//!
+//! The owner may give a room another home (`Server::move_home`). That is kept in the list of rooms,
+//! which all servers have; the code stays as it is.
 
 use crate::{Server, TempKey};
 use axum::body::Bytes;
@@ -178,6 +181,9 @@ struct Known {
     moving: HashSet<String>,
     /// Rooms another server claims.
     claimed: HashMap<String, u8>,
+    /// Rooms the owner gave another home, and when: they go there at once, not after `Timing::stable`.
+    /// Kept for a while without the room too, for it may be on its way here from elsewhere.
+    sent: HashMap<String, Instant>,
 }
 
 pub(crate) struct Group {
@@ -312,6 +318,9 @@ impl Server {
         if service::kind(room).is_some() {
             return k.order(g.n, room, u8::MAX)[0];
         }
+        if let Some(home) = self.list.home(room) {
+            return home;
+        }
         let mut homes = g.homes.lock().unwrap();
         if let Some(home) = homes.get(room) {
             return *home;
@@ -395,6 +404,14 @@ impl Server {
         k.away.get(room).is_some_and(lately) || k.guests.get(room).map_or_else(|| self.home(g, &k, room) != g.n, lately)
     }
 
+    /// Another server gives us `rooms`: until now it had them.
+    pub(crate) fn given(&self, rooms: &HashSet<String>) {
+        if let Some(g) = self.group.get() {
+            let now = Instant::now();
+            g.known.lock().unwrap().away.extend(rooms.iter().map(|r| (r.clone(), now)));
+        }
+    }
+
     /// When another server last had `room`, as far as we know: whom we let go before that may have
     /// had a place there since.
     pub(crate) fn was_away(&self, room: &str) -> Option<Instant> {
@@ -412,7 +429,7 @@ impl Server {
     }
 
     /// Rooms with someone in them, and whether one of these has an app that goes nowhere else.
-    fn occupied(&self) -> HashMap<String, bool> {
+    pub(crate) fn occupied(&self) -> HashMap<String, bool> {
         let rooms = self.rooms.lock().unwrap();
         let mut all = HashMap::new();
         for p in rooms.peers.values() {
@@ -503,7 +520,10 @@ impl Server {
             }
             k.kept_there(h.from);
         }
-        self.list.take_from_group(h.list);
+        let sent = self.list.take_from_group(h.list);
+        // (So that who joins by another server goes to where its people still are.)
+        news |= !sent.is_empty();
+        g.known.lock().unwrap().sent.extend(sent.into_iter().map(|room| (room, Instant::now())));
         self.locks.take_from_group(h.locks);
         self.end_closed();
         for n in new {
@@ -565,7 +585,12 @@ impl Server {
                     }
                 }
             }
-            (m.up, first, was != (m.up, m.misses >= MISSES))
+            let said = (m.up, first, was != (m.up, m.misses >= MISSES));
+            if !said.0 {
+                // What goes there from now on waits until it was up for a while (`settle`).
+                k.sent.retain(|room, _| self.list.home(room) != Some(n));
+            }
+            said
         };
         let news = got.is_ok_and(|h| self.take_hello(g, h, true));
         if moved || news {
@@ -631,11 +656,16 @@ impl Server {
             }
             k.away.retain(|_, t| t.elapsed() < self.cfg.restore_for);
             let claimed = std::mem::take(&mut k.claimed);
+            k.sent.retain(|room, t| here.contains_key(room) || t.elapsed() < self.cfg.restore_for);
             if !k.ready || self.stopping() {
                 return;
             }
             for (room, stays) in here {
                 let home = self.home(g, &k, &room);
+                if home == g.n || !k.members.get(&home).is_some_and(|m| m.up) {
+                    // It is there, or waits like any other.
+                    k.sent.remove(&room);
+                }
                 if home != g.n {
                     k.guests.entry(room.clone()).or_insert_with(Instant::now);
                 }
@@ -644,7 +674,7 @@ impl Server {
                     Some(n) if is_up(n) => Some(*n),
                     _ => k.keeper(g.n, &room, home).filter(|n| *n != g.n && is_up(n)).filter(|n| {
                         let rested = k.guests.get(&room).is_none_or(|t| t.elapsed() >= g.timing.stable);
-                        k.leaving || !stays && rested && k.members[n].since.elapsed() >= g.timing.stable
+                        k.leaving || !stays && *n == home && k.sent.contains_key(&room) || !stays && rested && k.members[n].since.elapsed() >= g.timing.stable
                     }),
                 };
                 if let Some(n) = next {
@@ -720,6 +750,8 @@ impl Server {
             m.keeps.extend(rooms.into_iter().map(|r| (r, false)));
             k.kept_there(n);
         }
+        // Else the other still sends people here for these.
+        g.tell();
     }
 
     /// Until the others have the changes made so far, or `TOLD_WITHIN` is over: whoever hears "done"
@@ -790,6 +822,37 @@ impl Server {
         Some(all.into_values().collect())
     }
 
+    /// The owner gives `room` another home, server `n`. It goes there with everyone in it, as soon
+    /// as nobody of it has an app that would stay behind. False: the list is full.
+    pub(crate) fn move_home(&self, room: &str, n: u8) -> Result<bool, &'static str> {
+        let g = self.group.get().ok_or("no group here")?;
+        let mut k = g.known.lock().unwrap();
+        let works = if n == g.n { !k.leaving } else { k.members.get(&n).is_some_and(|m| m.up && !m.leaving) };
+        if !works {
+            return Err("no such server");
+        }
+        if self.home(g, &k, room) == n {
+            return Ok(true);
+        }
+        let done = self.list.change(room, |r| r.home = Some(n));
+        if done {
+            k.sent.insert(room.into(), Instant::now());
+        }
+        Ok(done)
+    }
+
+    /// The home of `room` for the owner's page; None: no group here.
+    pub(crate) fn home_of(&self, room: &str) -> Option<u8> {
+        let g = self.group.get()?;
+        let k = g.known.lock().unwrap();
+        Some(self.home(g, &k, room))
+    }
+
+    /// This server's number in its group.
+    pub(crate) fn number(&self) -> Option<u8> {
+        self.group.get().map(|g| g.n)
+    }
+
     /// The owner takes server `n` out of use, or back.
     pub(crate) async fn set_leaving(self: &Arc<Self>, n: u8, on: bool) -> Result<(), &'static str> {
         let g = self.group.get().ok_or("no group here")?;
@@ -813,6 +876,9 @@ pub(crate) struct Seen {
     pub titles: HashMap<String, String>,
     /// Rooms made elsewhere (`list`).
     pub seen: HashSet<String>,
+    /// Rooms that stay there for now: someone's app goes nowhere else.
+    #[serde(default)]
+    pub stay: HashSet<String>,
 }
 
 impl Group {

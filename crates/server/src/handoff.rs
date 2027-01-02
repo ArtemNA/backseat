@@ -139,6 +139,7 @@ impl Server {
     fn take_places(self: &Arc<Self>, given: Places) -> usize {
         self.list.take(given.list, given.seen);
         self.locks.take(given.locks);
+        self.given(&given.rooms);
         let mut taken = vec![];
         {
             let mut rooms = self.rooms.lock().unwrap();
@@ -244,6 +245,16 @@ mod tests {
         assert_eq!(s.peer_count(), 2);
         s.take_places(give(vec![]));
         assert_eq!(s.peer_count(), 1, "those of another room stay");
+    }
+
+    /// Who follows only after the place here was given up gets it back (`Server::took_over`).
+    #[tokio::test]
+    async fn a_room_given_here_was_elsewhere_until_now() {
+        let s = Server::with_temp(Config::default(), TempKey::new(b"test-secret-only-for-these-tests"));
+        s.set_group(0, "0=http://127.0.0.1:1", Default::default()).unwrap();
+        assert!(!s.took_over("R"));
+        s.take_places(Places { from: "other".into(), titles: HashMap::new(), rooms: HashSet::from(["R".to_string()]), places: vec![], list: Default::default(), seen: Default::default(), locks: Default::default() });
+        assert!(s.took_over("R") && !s.took_over("Q"));
     }
 
     /// The store may give the new server a list from before the last change.

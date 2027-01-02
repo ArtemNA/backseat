@@ -583,6 +583,163 @@ async fn a_room_comes_to_an_old_app() {
     old.until(SOON, "with a", |o| o.sees(ia)).await;
 }
 
+/// The same code, the same places: whoever is in it notices nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_moves_a_room_to_another_server() {
+    let mut c = Cluster::new(4, LONG).await;
+    let (room, other) = (c.room(1), c.room(1));
+    let (old, new) = (c.ws(1), c.ws(2));
+    let (mut a, mut b) = (Person::come(&old, &room, "a").await, Person::come(&old, &room, "b").await);
+    let mut stays = Person::come(&old, &other, "c").await;
+    let (ia, ib) = (a.id(), b.id());
+    // Asked for on a page of neither.
+    let order = |to: u8| format!(r#"{{"do":"move","room":"{room}","to":{to}}}"#);
+    let said = c.admin(0, &order(2)).await;
+    assert!(said.contains(r#""home":2"#), "{said}");
+    let (x, y) = tokio::join!(a.until(SOON, "there", |a| a.url == new && a.sees(ib)), b.until(SOON, "there", |b| b.url == new && b.sees(ia)));
+    assert!(x.max(y) < Duration::from_secs(3), "{x:?} {y:?}");
+    // By any server one finds it there, also by the one in its code.
+    for i in 0..4 {
+        let n = Person::come(&c.ws(i), &room, "n").await;
+        assert!(n.url == new && n.sees(ia), "by {i}");
+    }
+    let still = Instant::now() + Duration::from_secs(2);
+    stays.until(SOON, "done", |_| Instant::now() > still).await;
+    assert_eq!(stays.url, old, "another room went too");
+
+    // Its first server starts anew, and does not call it back.
+    c.kill(1);
+    c.start(1, 4).await;
+    c.ready(1).await;
+    assert_eq!(Person::come(&old, &room, "m").await.url, new);
+    let still = Instant::now() + Duration::from_secs(2);
+    a.until(SOON, "done", |_| Instant::now() > still).await;
+    assert_eq!(a.url, new);
+
+    // No server of that number: nothing changes.
+    assert!(c.admin(0, &order(7)).await.contains("no such server"));
+    // And back, by the page of the server it is on.
+    c.admin(2, &order(1)).await;
+    a.until(SOON, "back", |a| a.url == old).await;
+    b.until(SOON, "back", |b| b.url == old).await;
+    assert!(a.left.iter().chain(&b.left).all(|id| ![ia, ib].contains(id)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_moved_room_goes_back_to_its_new_server_after_that_was_down() {
+    let mut c = Cluster::new(3, Duration::from_secs(3)).await;
+    let (room, new) = (c.room(1), c.ws(2));
+    let mut a = Person::come(&c.ws(1), &room, "a").await;
+    c.admin(0, &format!(r#"{{"do":"move","room":"{room}","to":2}}"#)).await;
+    a.until(SOON, "there", |a| a.url == new).await;
+    c.kill(2);
+    a.until(SOON, "elsewhere", |a| a.url != new).await;
+    let up = Instant::now();
+    c.start(2, 3).await;
+    a.until(SOON, "on the new one again", |a| a.url == new).await;
+    assert!(up.elapsed() > Duration::from_secs(2), "too soon");
+}
+
+/// The owner thinks again while the room is on its way: it does not stay at the first one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_moved_twice_goes_to_the_last_one() {
+    let c = Cluster::new(4, LONG).await;
+    let (room, last) = (c.room(1), c.ws(3));
+    let mut a = Person::come(&c.ws(1), &room, "a").await;
+    // (An old app holds it until both changes are known everywhere, and comes back to call it there again.)
+    let (mut before, _) = say(&c.ws(1), &join(&room, "old", None, None)).await.unwrap();
+    for to in [2, 3] {
+        c.admin(0, &format!(r#"{{"do":"move","room":"{room}","to":{to}}}"#)).await;
+    }
+    before.send(Message::Text(ClientMsg::Leave.to_json().into())).await.unwrap();
+    a.until(SOON, "on the last", |a| a.url == last).await;
+    let (mut before, _) = say(&c.ws(2), &join(&room, "old", None, None)).await.unwrap();
+    let second = c.ws(2);
+    a.until(SOON, "with the old app", |a| a.url == second).await;
+    before.send(Message::Text(ClientMsg::Leave.to_json().into())).await.unwrap();
+    a.until(SOON, "on the last again", |a| a.url == last).await;
+}
+
+/// Its new server was taken out of use meanwhile: it is not sent to just any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_moved_room_waits_where_it_is_when_its_new_server_is_taken_out() {
+    let c = Cluster::new(4, LONG).await;
+    let old = c.ws(1);
+    let mut all = vec![];
+    for i in 0..6 {
+        let room = c.room(1);
+        let a = Person::come(&old, &room, &format!("a{i}")).await;
+        let (before, _) = say(&old, &join(&room, "old", None, None)).await.unwrap();
+        c.admin(0, &format!(r#"{{"do":"move","room":"{room}","to":2}}"#)).await;
+        all.push((a, before));
+    }
+    c.admin(0, r#"{"do":"leave","n":2,"on":true}"#).await;
+    // (Where the rooms are, it is heard of a moment later.)
+    let heard = Instant::now();
+    while !c.admin(1, "").await.contains(r#""leaving":true"#) {
+        assert!(heard.elapsed() < SOON, "server 1 did not hear");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for (_, before) in &mut all {
+        before.send(Message::Text(ClientMsg::Leave.to_json().into())).await.unwrap();
+    }
+    let still = Instant::now() + Duration::from_secs(2);
+    for (a, _) in &mut all {
+        a.until(SOON, "done", |_| Instant::now() > still).await;
+        assert_eq!(a.url, old);
+    }
+    c.admin(0, r#"{"do":"leave","n":2,"on":false}"#).await;
+    let new = c.ws(2);
+    for (a, _) in &mut all {
+        a.until(SOON, "there", |a| a.url == new).await;
+    }
+}
+
+/// Whoever is asked first whether to go may take minutes to answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn who_follows_a_room_the_owner_moved_late_has_the_same_place() {
+    // (Servers that run for longer than `restore_for`, and do not tell each other much.)
+    let quick = server::Config { resume_grace: Duration::from_millis(300), given_grace: Duration::from_secs(1), restore_for: Duration::from_secs(9), ..Default::default() };
+    let c = Cluster::with(3, LONG, quick, Duration::from_secs(30)).await;
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    let (old, new) = (c.ws(1), c.ws(2));
+    let mut all = vec![];
+    for i in 0..24 {
+        let room = c.room(1);
+        all.push((Person::come(&old, &room, &format!("a{i}")).await, room));
+    }
+    // At all moments of its rounds: some go before the new server heard of them in any other way.
+    for (_, room) in &all {
+        c.admin(1, &format!(r#"{{"do":"move","room":"{room}","to":2}}"#)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert_eq!(c.people(2), 0, "the places are still kept");
+    // (`back`: under the same id.)
+    for (a, _) in &mut all {
+        a.until(SOON, "there", |a| a.url == new).await;
+    }
+}
+
+/// An app that goes nowhere else would lose the room, so the room waits for it to leave.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_with_an_old_app_moves_once_that_left() {
+    let c = Cluster::new(3, LONG).await;
+    let (room, old, new) = (c.room(1), c.ws(1), c.ws(2));
+    let mut a = Person::come(&old, &room, "a").await;
+    let (mut before, said) = say(&old, &join(&room, "old", None, None)).await.unwrap();
+    assert!(matches!(said, ServerMsg::Welcome { .. }), "{said:?}");
+    let said = c.admin(0, &format!(r#"{{"do":"move","room":"{room}","to":2}}"#)).await;
+    let state: serde_json::Value = serde_json::from_str(said.split("\r\n\r\n").last().unwrap()).unwrap();
+    let place = &state["rooms"].as_array().unwrap().iter().find(|r| r["room"] == *room).expect("not shown")["place"];
+    assert_eq!(*place, serde_json::json!({ "home": 2, "at": 1, "stays": true }));
+    let still = Instant::now() + Duration::from_secs(2);
+    a.until(SOON, "done", |_| Instant::now() > still).await;
+    assert_eq!(a.url, old, "without the old app");
+    before.send(Message::Text(ClientMsg::Leave.to_json().into())).await.unwrap();
+    a.until(SOON, "there", |a| a.url == new).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_room_is_closed_on_every_server() {
     let mut c = Cluster::new(3, LONG).await;
