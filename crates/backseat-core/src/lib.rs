@@ -1282,25 +1282,38 @@ fn set_voice_settings_now(app: &Arc<App>, new: VoiceSettings) {
     start_ptt(app);
 }
 
-/// Push-to-talk: polls the key every 10 ms while in voice with a key set (one thread).
+/// Push-to-talk: polls the key every 10 ms while in voice with a key set (one thread). Called
+/// after each join and each change of the settings: otherwise the thread sleeps, and is woken by that.
 fn start_ptt(app: &Arc<App>) {
-    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return;
+    static THREAD: std::sync::Mutex<Option<std::thread::Thread>> = std::sync::Mutex::new(None);
+    /// It goes on polling for so long with no voice or no key: a room being switched has no
+    /// voice for a moment, and a key let go then must still be seen at once.
+    const LINGER: std::time::Duration = std::time::Duration::from_secs(2);
+    let mut thread = THREAD.lock().unwrap();
+    if let Some(t) = &*thread {
+        return t.unpark();
     }
     let weak = Arc::downgrade(app);
-    std::thread::Builder::new()
+    let started = std::thread::Builder::new()
         .name("push-to-talk".into())
         .spawn(move || {
             let mut down = false;
-            let mut ticks = 0u32;
+            let (mut wanted, mut told) = (std::time::Instant::now(), std::time::Instant::now());
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                if wanted.elapsed() < LINGER {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                } else {
+                    let (at, longest) = (std::time::Instant::now(), std::time::Duration::from_secs(1));
+                    std::thread::park_timeout(longest);
+                    if at.elapsed() < longest {
+                        wanted = std::time::Instant::now();
+                    }
+                }
                 let Some(app) = weak.upgrade() else { return };
-                ticks += 1;
                 // Every 10 s in voice (was 2 s: half of a log's lines): how loud the microphone is at each step (numbers only,
                 // no sound kept), to tell a quiet device from a closed threshold or mute.
-                if ticks % 1000 == 0 {
+                if told.elapsed() >= std::time::Duration::from_secs(10) {
+                    told = std::time::Instant::now();
                     if let Some(v) = voice_session(&app).and_then(|s| s.voice()) {
                         let (raw, processed, sent) = v.level_report();
                         eprintln!("voice levels: device {raw:.0} dB, processed {processed:.0} dB, sent {sent:.0} dB, sending {}", v.transmitting());
@@ -1312,6 +1325,7 @@ fn start_ptt(app: &Arc<App>) {
                     down = false;
                     continue;
                 };
+                wanted = std::time::Instant::now();
                 // Tests only: STREAMER_APP_TEST_PTT holds the key from +6 s to +10 s of the app.
                 let now = match test_ptt() {
                     Some(held) => held,
@@ -1325,6 +1339,7 @@ fn start_ptt(app: &Arc<App>) {
             }
         })
         .unwrap();
+    *thread = Some(started.thread().clone());
 }
 
 fn test_ptt() -> Option<bool> {
