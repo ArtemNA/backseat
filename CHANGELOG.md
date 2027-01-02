@@ -4,12 +4,16 @@ Each `## X.Y.Z` section becomes the notes of the GitHub release for tag `vX.Y.Z`
 
 ## Unreleased
 
-**Back to the MIT License.** Backseat is under MIT again instead of the GNU AGPL v3: use it, change it and share it as you like, only keep the license text with it.
+- The local API says in words why a chat message did not go (it answered `NobodyOnline`), and [API.md](API.md) tells of `members[].idle` and lists `/game/share`.
+- With several servers as one, the owner can move a single room to another server on the admin page. Its invite stays the same and talks go on.
+
+## 0.6.2
+
+Backseat no longer wakes your processor thousands of times a second.
 
 - **Less work for the processor.** For every room you are in, also in the tray, Backseat looked a thousand times a second whether the server had sent something. Now it sleeps until something comes.
 - **A still window sleeps.** The window was looked at on every refresh of your monitor, also minimized or in the tray. Now it is drawn when something in it changes. Push-to-talk without voice and the local API without calls sleep too.
-- The local API says in words why a chat message did not go (it answered `NobodyOnline`), and [API.md](API.md) tells of `members[].idle` and lists `/game/share`.
-- With several servers as one, the owner can move a single room to another server on the admin page. Its invite stays the same and talks go on.
+- **Back to the MIT License.** Backseat is under MIT again instead of the GNU AGPL v3: use it, change it and share it as you like, only keep the license text with it.
 
 ## 0.6.1
 
