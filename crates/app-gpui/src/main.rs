@@ -4,6 +4,11 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+/// Only its tests: a crate of others is not in the workspace, so its own do not run.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../../third_party/gpui_platform_windows/src/frame_demand.rs"]
+mod frame_demand;
 mod chat_ui;
 mod folded;
 mod seek;

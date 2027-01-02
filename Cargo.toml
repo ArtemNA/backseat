@@ -1,9 +1,10 @@
 [workspace]
 resolver = "2"
 members = ["crates/protocol", "crates/server", "crates/media", "crates/chat", "crates/deep_filter", "crates/host", "crates/viewer", "crates/nat", "crates/backseat-core", "crates/app-gpui", "crates/chat-web", "crates/licenses"]
+exclude = ["third_party"]
 
 [workspace.package]
-version = "0.6.1"
+version = "0.6.2"
 edition = "2021"
 publish = false
 license = "MIT"
@@ -15,6 +16,11 @@ gst-webrtc = { package = "gstreamer-webrtc", version = "0.25", features = ["v1_1
 gst-sdp = { package = "gstreamer-sdp", version = "0.25" }
 gst-rtp = { package = "gstreamer-rtp", version = "0.25" }
 media = { path = "crates/media" }
+
+# GPUI's Windows side with one change of ours: a window where nothing changes wakes nobody
+# (third_party/gpui_platform_windows/BACKSEAT.md).
+[patch.crates-io]
+gpui_platform_windows = { path = "third_party/gpui_platform_windows" }
 
 # Line numbers in the PDB (the exe stays the same size): a crash record's "app.exe+0x..."
 # and a minidump then read as file and line, not only a function.

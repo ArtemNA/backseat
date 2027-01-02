@@ -428,17 +428,33 @@ async fn a_room_left_empty_elsewhere_opens_at_its_home() {
     // They ask each other only when there is something new.
     let c = Cluster::with(2, LONG, server::Config::default(), Duration::from_secs(60)).await;
     let room = c.room(1);
-    let (mut old, said) = say(&c.ws(0), &join(&room, "old", None, None)).await.unwrap();
+    let (old, said) = say(&c.ws(0), &join(&room, "old", None, None)).await.unwrap();
     assert!(matches!(said, ServerMsg::Welcome { .. }), "{said:?}");
+    // It answers the pings meanwhile: with no answer for 4 s its place would be kept, and not left.
+    let (go, mut told) = tokio::sync::oneshot::channel::<()>();
+    let old = tokio::spawn(async move {
+        let mut old = old;
+        loop {
+            tokio::select! {
+                _ = &mut told => break old,
+                _ = next(&mut old) => {}
+            }
+        }
+    });
     c.admin(0, &format!(r#"{{"do":"delete","room":"{}"}}"#, c.room(0))).await;
     tokio::time::sleep(Duration::from_millis(600)).await;
     let mut n = Person::come(&c.ws(1), &room, "n").await;
     assert_eq!(n.url, c.ws(0));
-    for ws in [&mut old, &mut n.ws] {
+    go.send(()).unwrap();
+    for ws in [&mut old.await.unwrap(), &mut n.ws] {
         ws.send(Message::Text(ClientMsg::Leave.to_json().into())).await.unwrap();
     }
+    let begun = Instant::now();
+    while c.people(0) > 0 {
+        assert!(begun.elapsed() < SOON, "they did not leave");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(c.people(0), 0);
     assert_eq!(find(&c.ws(0), &[], &room, "m", None).await.map(|f| f.1), Ok(c.ws(1)));
 }
 

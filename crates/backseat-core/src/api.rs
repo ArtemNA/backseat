@@ -113,8 +113,13 @@ pub fn run(cfg: Option<Config>, handler: Arc<Handler>) -> Result<Option<SocketAd
     }
     if let Some(r) = running.take() {
         r.stop.store(true, Ordering::SeqCst);
-        let _ = r.thread.join();
-        eprintln!("api: stopped");
+        if wake(r.addr) {
+            let _ = r.thread.join();
+            eprintln!("api: stopped");
+        } else {
+            // It ends with the next connection; waiting for that here would hold the window.
+            eprintln!("api: the old server could not be told to stop");
+        }
     }
     let Some(cfg) = cfg else { return Ok(None) };
     if cfg.token.len() < 16 {
@@ -122,7 +127,6 @@ pub fn run(cfg: Option<Config>, handler: Arc<Handler>) -> Result<Option<SocketAd
     }
     let ip = if cfg.lan { IpAddr::V4(Ipv4Addr::UNSPECIFIED) } else { IpAddr::V4(Ipv4Addr::LOCALHOST) };
     let listener = TcpListener::bind((ip, cfg.port)).map_err(|e| format!("port {}: {e}", cfg.port))?;
-    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let stop = Arc::new(AtomicBool::new(false));
     let (st, token) = (stop.clone(), cfg.token.clone());
@@ -130,6 +134,12 @@ pub fn run(cfg: Option<Config>, handler: Arc<Handler>) -> Result<Option<SocketAd
     eprintln!("api: listening on {addr} ({})", if cfg.lan { "local network" } else { "this computer only" });
     *running = Some(Running { cfg, addr, stop, thread });
     Ok(Some(addr))
+}
+
+/// Wakes the accepting thread, which sleeps until somebody connects: so it is connected to.
+fn wake(addr: SocketAddr) -> bool {
+    let here = SocketAddr::from((Ipv4Addr::LOCALHOST, addr.port()));
+    (0..3).any(|_| TcpStream::connect_timeout(&here, Duration::from_millis(500)).is_ok())
 }
 
 /// Where the server listens now, if it runs.
@@ -152,6 +162,8 @@ fn accept_loop(listener: TcpListener, stop: Arc<AtomicBool>, token: String, hand
     let log = Arc::new(Mutex::new(Refused::default()));
     while !stop.load(Ordering::SeqCst) {
         match listener.accept() {
+            // `wake`, or somebody too late.
+            Ok(_) if stop.load(Ordering::SeqCst) => break,
             Ok((stream, peer)) => {
                 if active.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
                     let _ = write_reply(&stream, &Reply::err(503, "too many connections"));
@@ -168,7 +180,6 @@ fn accept_loop(listener: TcpListener, stop: Arc<AtomicBool>, token: String, hand
                     eprintln!("api: cannot start a connection thread");
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(40)),
             Err(e) => {
                 eprintln!("api: accept: {e}");
                 std::thread::sleep(Duration::from_millis(200));

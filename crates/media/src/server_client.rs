@@ -9,6 +9,7 @@
 
 use crate::group::Way;
 use crate::lines::{dial, Conn, Got};
+use crate::platform::wait::{channel, Bell, Sender};
 use crate::signal::Outbox;
 use protocol::{Back, ClientMsg, PeerId, PeerInfo, Resume, ServerMsg};
 use std::collections::VecDeque;
@@ -139,8 +140,8 @@ pub(crate) fn open(url: &str) -> Result<Ws, String> {
     Err(last)
 }
 
-pub(crate) fn connect(url: &str, join: &ClientMsg) -> Result<(Conn, Welcomed), No> {
-    let mut conn = dial(url, &join.to_json())?;
+pub(crate) fn connect(url: &str, join: &ClientMsg, bell: &Bell) -> Result<(Conn, Welcomed), No> {
+    let mut conn = dial(url, &join.to_json(), bell)?;
     // A server that keeps talking but never welcomes us is no server either.
     let until = Instant::now() + HANDSHAKE_TIMEOUT;
     let w = loop {
@@ -155,10 +156,11 @@ pub(crate) fn connect(url: &str, join: &ClientMsg) -> Result<(Conn, Welcomed), N
                 ServerMsg::Error { message } => return Err(No::Refused(message)),
                 _ => continue,
             },
-            Got::Nothing => continue,
+            Got::Other => continue,
+            Got::Nothing => conn.wait(bell, until),
         }
     };
-    conn.no_waiting();
+    conn.no_waiting()?;
     Ok((conn, w))
 }
 
@@ -238,7 +240,7 @@ impl Out {
 /// the server freed our place after its 20 s and we learned of it only then.
 pub(crate) const SILENT_FOR: Duration = Duration::from_secs(6);
 
-fn pump(conn: &mut Conn, out: &mut Out, in_tx: &mpsc::Sender<ServerMsg>, break_at: &mut Option<Instant>, keep_place: &std::sync::atomic::AtomicBool, rtt_ms: &std::sync::atomic::AtomicU64) -> End {
+fn pump(conn: &mut Conn, bell: &Bell, out: &mut Out, in_tx: &mpsc::Sender<ServerMsg>, break_at: &mut Option<Instant>, keep_place: &std::sync::atomic::AtomicBool, rtt_ms: &std::sync::atomic::AtomicU64) -> End {
     let mut alive = Instant::now() - Duration::from_secs(1);
     loop {
         // A new connection: the last one's round trip says nothing about it.
@@ -263,9 +265,10 @@ fn pump(conn: &mut Conn, out: &mut Out, in_tx: &mpsc::Sender<ServerMsg>, break_a
         }
         // Proves to the server that we are here; see ClientMsg::Alive. The ping beside it is
         // answered by the server or the proxy before it: either way the link carries.
-        if alive.elapsed() >= Duration::from_secs(1) && std::env::var_os("STREAMER_DEBUG_NO_ALIVE").is_none() {
+        if alive.elapsed() >= Duration::from_secs(1) {
             alive = Instant::now();
-            if let Err(e) = conn.send(ClientMsg::Alive.to_json()).and_then(|()| conn.beat()) {
+            let quiet = std::env::var_os("STREAMER_DEBUG_NO_ALIVE").is_some();
+            if let Err(e) = if quiet { Ok(()) } else { conn.send(ClientMsg::Alive.to_json()).and_then(|()| conn.beat()) } {
                 eprintln!("signaling: send failed: {e}");
                 return End::Broken;
             }
@@ -314,7 +317,12 @@ fn pump(conn: &mut Conn, out: &mut Out, in_tx: &mpsc::Sender<ServerMsg>, break_a
                 }
                 Err(e) => eprintln!("signaling: bad server message: {e}"),
             },
-            Ok(Got::Nothing) => {}
+            Ok(Got::Other) => {}
+            // Until something comes, is to be sent, or the next Alive is due.
+            Ok(Got::Nothing) => {
+                let next = alive + Duration::from_secs(1);
+                conn.wait(bell, break_at.map_or(next, |t| t.min(next)));
+            }
             Err(e) => {
                 eprintln!("signaling: {e}");
                 return End::Broken;
@@ -324,7 +332,7 @@ fn pump(conn: &mut Conn, out: &mut Out, in_tx: &mpsc::Sender<ServerMsg>, break_a
 }
 
 pub struct ServerClient {
-    out: mpsc::Sender<ClientMsg>,
+    out: Sender<ClientMsg>,
     pub id: PeerId,
     pub peers: Vec<PeerInfo>,
     /// The room's display name from the server, if it has one.
@@ -380,10 +388,12 @@ impl ServerClient {
 
     /// `join`: a `ClientMsg::Join`.
     fn join_as(url: &str, mut join: ClientMsg) -> Result<(Arc<Self>, mpsc::Receiver<ServerMsg>), String> {
+        // Rung for what we are to send, for what comes, and for our end.
+        let bell = Bell::new();
         let mut way = Way::new(url).free(matches!(&join, ClientMsg::Join { room, .. } if protocol::service::kind(room).is_some()));
         let begun = Instant::now();
         let (mut conn, w) = loop {
-            match way.enter(&join) {
+            match way.enter(&join, &bell) {
                 // It has just started, or the servers are finding out who takes the room.
                 Err(No::Server(m)) if m == protocol::temp::STARTING && begun.elapsed() < STARTING_FOR => std::thread::sleep(Duration::from_millis(500)),
                 r => break r?,
@@ -398,7 +408,7 @@ impl ServerClient {
         let hidden = Arc::new(std::sync::atomic::AtomicBool::new(w.can_hide && matches!(join, ClientMsg::Join { hidden: Some(true), .. })));
         let (can, hide) = (can_hide.clone(), hidden.clone());
         let resumed = wanted == Some(id);
-        let (out_tx, out_rx) = mpsc::channel::<ClientMsg>();
+        let (out_tx, out_rx) = channel::<ClientMsg>(&bell);
         let (in_tx, in_rx) = mpsc::channel::<ServerMsg>();
         let reconnecting = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let again_flag = reconnecting.clone();
@@ -421,7 +431,7 @@ impl ServerClient {
             .spawn(move || loop {
                 // Sent to another server: there at once.
                 let mut at_once = false;
-                match pump(&mut conn, &mut out, &in_tx, &mut break_at, &keep, &rtt) {
+                match pump(&mut conn, &bell, &mut out, &in_tx, &mut break_at, &keep, &rtt) {
                     End::Left | End::Gone => {
                         conn.finish();
                         return;
@@ -462,7 +472,7 @@ impl ServerClient {
                     if let ClientMsg::Join { hidden: Some(h), .. } = &mut again {
                         *h = hide.load(std::sync::atomic::Ordering::SeqCst);
                     }
-                    let got = way.enter(&again);
+                    let got = way.enter(&again, &bell);
                     *ask.lock().unwrap() = match &got {
                         // (Not for a server that is back in a moment.)
                         Err(No::Asks(e)) if sent || broke.elapsed() >= ASKED_AFTER => crate::group::another(e),
@@ -518,7 +528,8 @@ impl ServerClient {
     /// A client with no server, for a direct session: what it is asked to send comes out of
     /// the returned receiver, for the direct link to carry.
     pub fn local(id: PeerId, peers: Vec<PeerInfo>) -> (Arc<Self>, mpsc::Receiver<ClientMsg>) {
-        let (out, rx) = mpsc::channel();
+        // (Its reader does not wait on a bell.)
+        let (out, rx) = channel(&Bell::new());
         (Arc::new(Self { out, id, peers, title: None, relay: None, resume: None, resumed: false, can_hide: Arc::default(), hidden: Arc::default(), reconnecting: Arc::default(), rtt_ms: Arc::default(), keep_place: Arc::default(), linked: Arc::default(), asks: Arc::default(), thread: std::sync::Mutex::new(None) }), rx)
     }
 
@@ -536,10 +547,16 @@ impl ServerClient {
     /// still show in the room meanwhile (a room switched away from, where we did nothing).
     pub fn close_keeping_place(&self) {
         self.keep_place.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.out.ring();
     }
 
     pub fn send(&self, m: ClientMsg) {
         let _ = self.out.send(m);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bell(&self) -> &Bell {
+        self.out.bell()
     }
 
     /// Hides us in the room or shows us again, now and when the connection is made again.
@@ -601,7 +618,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let join = protocol::ClientMsg::Join { room: "r".into(), name: "n".into(), title: None, resume: None, pass: vec![], hidden: None, lock: None, back: None, tried: None };
-            let _ = tx.send(super::connect(&format!("ws://{addr}/ws"), &join).map(|_| ()).map_err(String::from));
+            let _ = tx.send(super::connect(&format!("ws://{addr}/ws"), &join, &super::Bell::new()).map(|_| ()).map_err(String::from));
         });
         let r = rx.recv_timeout(std::time::Duration::from_secs(15)).expect("the join still hangs after 15 s");
         assert!(r.is_err());

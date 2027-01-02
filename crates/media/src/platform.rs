@@ -3,6 +3,7 @@
 use crate::config::Codec;
 
 pub mod process;
+pub(crate) mod wait;
 
 /// Windows timers tick at ~15.6 ms by default; receive timers then fire late, which in
 /// stage 0 cost +4.5 ms of latency, 31 ms frame gaps and hundreds of false NACKs.
@@ -1393,7 +1394,7 @@ mod encoder_tests {
 #[cfg(test)]
 mod calls_tests {
     /// The modules made for calls into Windows: asking it for things, and drawing the video.
-    const MADE_FOR_IT: [&str; 13] = ["platform.rs", "process.rs", "audio_apps.rs", "crash.rs", "instance.rs", "thumbs.rs", "present.rs", "overlay.rs", "badge.rs", "chatover.rs", "controls.rs", "loader.rs", "scaler.rs"];
+    const MADE_FOR_IT: [&str; 14] = ["platform.rs", "process.rs", "wait.rs", "audio_apps.rs", "crash.rs", "instance.rs", "thumbs.rs", "present.rs", "overlay.rs", "badge.rs", "chatover.rs", "controls.rs", "loader.rs", "scaler.rs"];
 
     /// What calls Windows in `text`, but comments and lines marked as a test's own.
     fn found(text: &str) -> Vec<&str> {

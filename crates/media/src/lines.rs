@@ -6,6 +6,7 @@
 //! A break ends every line, and each room takes its place back by itself (`server_client`): the first
 //! one to try opens the next connection for all.
 
+use crate::platform::wait::{channel, Bell, Sender, Watch};
 use crate::server_client::{open, queued, read_out, read_timeouts, tcp, Ws, HANDSHAKE_TIMEOUT, SILENT_FOR};
 use protocol::many::{read, write, ASK, HELLO, MAX_LINES};
 use std::collections::HashMap;
@@ -33,7 +34,9 @@ pub(crate) enum Conn {
 
 pub(crate) enum Got {
     Text(String),
-    /// Nothing to read now.
+    /// Something that is not for us; there may be more.
+    Other,
+    /// Nothing to read now: time to `wait`.
     Nothing,
 }
 
@@ -76,10 +79,21 @@ impl Conn {
         }
     }
 
-    /// Reads wait no more, from the Welcome on.
-    pub fn no_waiting(&mut self) {
+    /// Reads wait no more, from the Welcome on: `wait` does.
+    pub fn no_waiting(&mut self) -> Result<(), String> {
         if let Conn::Own(o) = self {
-            no_waiting(&mut o.ws);
+            o.watch = no_waiting(&mut o.ws)?;
+        }
+        Ok(())
+    }
+
+    /// Sleeps until there may be something to read, `bell` (the one it was dialed with) rings, or `until`.
+    pub fn wait(&self, bell: &Bell, until: Instant) {
+        match self {
+            // Its reads wait by themselves.
+            Conn::Own(Own { watch: None, .. }) => {}
+            Conn::Own(o) => bell.wait(o.watch.as_ref(), until.min(o.pulse.silent_at())),
+            Conn::Line(_) => bell.wait(None, until),
         }
     }
 
@@ -87,7 +101,10 @@ impl Conn {
     pub fn cut(&mut self) {
         match self {
             Conn::Own(o) => cut(&mut o.ws),
-            Conn::Line(l) => l.hub.cut.store(true, Ordering::SeqCst),
+            Conn::Line(l) => {
+                l.hub.cut.store(true, Ordering::SeqCst);
+                l.hub.to.ring();
+            }
         }
     }
 
@@ -105,7 +122,10 @@ impl Conn {
     /// Waits, for a second or so, until the server has what was sent.
     pub fn finish(mut self) {
         match &mut self {
-            Conn::Own(o) => finish(&mut o.ws),
+            Conn::Own(o) => {
+                o.watch = None;
+                finish(&mut o.ws);
+            }
             Conn::Line(l) => {
                 l.close();
                 let until = Instant::now() + HEARD_WITHIN;
@@ -145,12 +165,18 @@ impl Pulse {
     }
 
     fn silent(&self) -> bool {
-        self.heard.elapsed() >= SILENT_FOR
+        Instant::now() >= self.silent_at()
+    }
+
+    fn silent_at(&self) -> Instant {
+        self.heard + SILENT_FOR
     }
 }
 
 /// A connection for one room alone.
 pub(crate) struct Own {
+    /// From `no_waiting` on. (Before `ws`: it goes first.)
+    watch: Option<Watch>,
     ws: Ws,
     /// Read while it was not known yet whether the server knows lines.
     first: Option<String>,
@@ -162,57 +188,53 @@ impl Own {
         if let Some(t) = self.first.take() {
             return Ok(Got::Text(t));
         }
-        take(&mut self.ws, &mut self.pulse)
+        take(&mut self.ws, &mut self.watch, &mut self.pulse)
     }
 }
 
 /// The next frame, if one is there. Whatever comes proves that the connection carries.
-fn take(ws: &mut Ws, pulse: &mut Pulse) -> Result<Got, String> {
+fn take(ws: &mut Ws, watch: &mut Option<Watch>, pulse: &mut Pulse) -> Result<Got, String> {
     match ws.read() {
         Ok(Message::Close(f)) => Err(format!("server closed the connection: {f:?}")),
         Ok(m) => {
             pulse.heard(matches!(m, Message::Pong(_)));
             Ok(match m {
                 Message::Text(t) => Got::Text(t.to_string()),
-                _ => Got::Nothing,
+                _ => Got::Other,
             })
         }
         // On Windows a read that times out can also report ERROR_IO_PENDING (997);
         // treating it as a lost connection dropped a host after ~5 min of churn.
         Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) || e.raw_os_error() == Some(997) => {
             // Flushes a queued pong (or a send that waited), if any.
-            let _ = ws.flush();
-            rest();
+            let waits = matches!(ws.flush(), Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock);
+            if let Some(w) = watch {
+                w.sending(waits);
+            }
             Ok(Got::Nothing)
         }
         Err(e) => Err(format!("connection lost: {e}")),
     }
 }
 
-/// Between two looks at a connection with nothing to read.
-fn rest() {
-    if !read_timeouts() {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
-/// From here the socket does not block: a read with nothing to read says so at once
-/// (`rest` waits 1 ms then). It had a 1 ms read timeout instead, and on Windows a receive
+/// From here the socket does not block: a read with nothing to read says so at once, and the
+/// system wakes us when there is more, or something to send (`Bell::wait`). A wait that what we send
+/// does not end would delay our pings one way only, which skews the clock estimate (a 10 ms read
+/// timeout gave 0 ms "latency" in stage 2). Up to 0.6.1 the thread looked again every millisecond.
+/// Before that the socket had a 1 ms read timeout instead, and on Windows a receive
 /// cut short by its timeout leaves the connection "in an indeterminate state" (Microsoft,
 /// SO_RCVTIMEO): it also reported ERROR_IO_PENDING, and the TLS session broke with
 /// "The specified data could not be decrypted" every 10-40 minutes, for everyone
-/// (2026-11-28 logs). STREAMER_DEBUG_SIGNALING_READ_TIMEOUT: the old way.
-fn no_waiting(ws: &mut Ws) {
-    let Some(s) = tcp(ws.get_mut()) else { return };
+/// (2026-11-28 logs). STREAMER_DEBUG_SIGNALING_READ_TIMEOUT: that way, with no `Watch`.
+fn no_waiting(ws: &mut Ws) -> Result<Option<Watch>, String> {
+    let Some(s) = tcp(ws.get_mut()) else { return Err("a connection with no socket".into()) };
     if read_timeouts() {
-        // A long timeout delays our pings one way only, which skews the clock estimate
-        // (10 ms gave 0 ms "latency" in stage 2).
         s.set_read_timeout(Some(Duration::from_millis(1))).ok();
-    } else {
-        s.set_read_timeout(None).ok();
-        s.set_write_timeout(None).ok();
-        s.set_nonblocking(true).ok();
+        return Ok(None);
     }
+    s.set_read_timeout(None).ok();
+    s.set_write_timeout(None).ok();
+    Watch::new(s).map(Some).map_err(|e| format!("cannot wait for the connection: {e}"))
 }
 
 fn cut(ws: &mut Ws) {
@@ -222,7 +244,7 @@ fn cut(ws: &mut Ws) {
 }
 
 /// What is still queued (our Leave, the close) goes out before the socket does: it does not
-/// block, so the last sends may have waited.
+/// block, so the last sends may have waited. Its `Watch` is gone by now.
 fn finish(ws: &mut Ws) {
     if let Some(s) = tcp(ws.get_mut()) {
         let _ = s.set_nonblocking(false);
@@ -250,10 +272,7 @@ impl Line {
     fn read(&self) -> Result<Got, String> {
         match self.rx.try_recv() {
             Ok(t) => Ok(Got::Text(t)),
-            Err(mpsc::TryRecvError::Empty) => {
-                rest();
-                Ok(Got::Nothing)
-            }
+            Err(mpsc::TryRecvError::Empty) => Ok(Got::Nothing),
             Err(mpsc::TryRecvError::Disconnected) => Err("server closed the connection, or it broke".into()),
         }
     }
@@ -277,7 +296,7 @@ impl Drop for Line {
 
 /// The hub's side of a line.
 struct End {
-    tx: mpsc::Sender<String>,
+    tx: Sender<String>,
     /// Closed by us then; kept until the server says so too, for `Conn::finish`.
     closed: Option<Instant>,
 }
@@ -293,7 +312,7 @@ struct Lines {
 /// A shared connection. Its thread alone touches the socket.
 struct Hub {
     /// Frames for the server.
-    to: mpsc::Sender<String>,
+    to: Sender<String>,
     lines: Mutex<Lines>,
     rtt_ms: AtomicU64,
     /// Tests: the connection is to break (`Conn::cut`).
@@ -301,15 +320,16 @@ struct Hub {
 }
 
 impl Hub {
-    /// A new line, with its first message on the way (line 0's went before); None: there is no room for one here.
-    fn line(self: &Arc<Self>, first: &str) -> Option<Line> {
+    /// A new line for a room that waits on `bell`, with its first message on the way (line 0's
+    /// went before); None: there is no room for one here.
+    fn line(self: &Arc<Self>, first: &str, bell: &Bell) -> Option<Line> {
         let mut lines = self.lines.lock().unwrap();
         if lines.over || lines.open.len() >= MAX_LINES {
             return None;
         }
         let n = lines.next;
         lines.next += 1;
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = channel(bell);
         lines.open.insert(n, End { tx, closed: None });
         // Under the lock: the server takes the numbers only as they go up.
         if n > 0 {
@@ -319,7 +339,7 @@ impl Hub {
     }
 
     /// Moves frames both ways until the connection breaks or its last line is closed.
-    fn run(&self, mut ws: Ws, from: mpsc::Receiver<String>) {
+    fn run(&self, mut ws: Ws, mut watch: Option<Watch>, from: mpsc::Receiver<String>, bell: &Bell) {
         let mut pulse = Pulse::new();
         let mut beat = Instant::now() - Duration::from_secs(1);
         let (mut second, mut sent) = (Instant::now(), 0);
@@ -354,15 +374,26 @@ impl Hub {
                     lines.over = true;
                     drop(lines);
                     let _ = ws.close(None);
+                    drop(watch);
                     return finish(&mut ws);
                 }
             }
-            match take(&mut ws, &mut pulse) {
+            let got = take(&mut ws, &mut watch, &mut pulse);
+            self.rtt_ms.store(pulse.rtt_ms, Ordering::Relaxed);
+            match got {
                 Ok(Got::Text(t)) => self.deliver(&t),
-                Ok(Got::Nothing) => {}
+                Ok(Got::Other) => {}
+                // (With no `watch` the read has waited.)
+                Ok(Got::Nothing) if watch.is_none() => {}
+                Ok(Got::Nothing) => {
+                    let mut until = pulse.silent_at().min(beat + Duration::from_secs(1));
+                    if sent == PER_SECOND {
+                        until = until.min(second + Duration::from_secs(1));
+                    }
+                    bell.wait(watch.as_ref(), until);
+                }
                 Err(e) => break e,
             }
-            self.rtt_ms.store(pulse.rtt_ms, Ordering::Relaxed);
         };
         let mut lines = self.lines.lock().unwrap();
         lines.over = true;
@@ -433,14 +464,14 @@ enum Way {
     Open(Arc<Attempt>),
 }
 
-fn way(url: &str, first: &str) -> Way {
+fn way(url: &str, first: &str, bell: &Bell) -> Way {
     let mut all = SERVERS.lock().unwrap();
     let all = all.get_or_insert_default();
     match all.get(url) {
         Some(Known::Opening(a)) => return Way::Wait(a.clone()),
         Some(Known::Alone(since)) if since.elapsed() < ASK_AGAIN => return Way::Alone,
         Some(Known::Shared(hub)) => {
-            if let Some(line) = hub.line(first) {
+            if let Some(line) = hub.line(first, bell) {
                 return Way::Joined(line);
             }
         }
@@ -452,14 +483,15 @@ fn way(url: &str, first: &str) -> Way {
 }
 
 /// A connection to the server at `url` for one room, whose first message (its Join) is `first`.
-pub(crate) fn dial(url: &str, first: &str) -> Result<Conn, String> {
+/// What comes on it later rings `bell`, or ends a `Conn::wait` on it.
+pub(crate) fn dial(url: &str, first: &str, bell: &Bell) -> Result<Conn, String> {
     loop {
-        match way(url, first) {
+        match way(url, first, bell) {
             Way::Joined(line) => return Ok(Conn::Line(line)),
-            Way::Alone => return Ok(Conn::Own(Own { ws: ask(url, first)?, first: None, pulse: Pulse::new() })),
+            Way::Alone => return Ok(Conn::Own(Own { watch: None, ws: ask(url, first)?, first: None, pulse: Pulse::new() })),
             Way::Open(attempt) => {
                 let mut opening = Opening { url, attempt, result: Err("the connection was not made".into()) };
-                let made = begin(url, first);
+                let made = begin(url, first, bell);
                 return match made {
                     Ok((conn, known)) => {
                         opening.result = Ok(known);
@@ -498,7 +530,7 @@ fn ask(url: &str, first: &str) -> Result<Ws, String> {
 }
 
 /// The first connection to a server: what it says first tells whether it knows lines.
-fn begin(url: &str, first: &str) -> Result<(Conn, Known), String> {
+fn begin(url: &str, first: &str, bell: &Bell) -> Result<(Conn, Known), String> {
     // Tests only: STREAMER_DEBUG_SIGNALING_ONE_ROOM: a connection for each room, as before.
     let many = std::env::var_os("STREAMER_DEBUG_SIGNALING_ONE_ROOM").is_none();
     let asking = if many { format!("{url}{}{ASK}", if url.contains('?') { '&' } else { '?' }) } else { url.to_string() };
@@ -515,14 +547,15 @@ fn begin(url: &str, first: &str) -> Result<(Conn, Known), String> {
         }
     };
     if said != HELLO {
-        return Ok((Conn::Own(Own { ws, first: Some(said), pulse: Pulse::new() }), Known::Alone(Instant::now())));
+        return Ok((Conn::Own(Own { watch: None, ws, first: Some(said), pulse: Pulse::new() }), Known::Alone(Instant::now())));
     }
-    no_waiting(&mut ws);
-    let (to, from) = mpsc::channel();
+    let watch = no_waiting(&mut ws)?;
+    let ours = Bell::new();
+    let (to, from) = channel(&ours);
     let hub = Arc::new(Hub { to, lines: Mutex::default(), rtt_ms: AtomicU64::new(0), cut: AtomicBool::new(false) });
-    let line = hub.line(first).ok_or("no line on a new connection")?;
+    let line = hub.line(first, bell).ok_or("no line on a new connection")?;
     let h = hub.clone();
-    std::thread::Builder::new().name("signaling lines".into()).spawn(move || h.run(ws, from)).map_err(|e| e.to_string())?;
+    std::thread::Builder::new().name("signaling lines".into()).spawn(move || h.run(ws, watch, from, &ours)).map_err(|e| e.to_string())?;
     Ok((Conn::Line(line), Known::Shared(hub)))
 }
 
@@ -663,6 +696,45 @@ mod tests {
         while !ours.iter().all(|m| m.client.rtt_ms.load(std::sync::atomic::Ordering::Relaxed) > 0) {
             assert!(Instant::now() < end, "no round trip");
             std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Up to 0.6.1 each of these threads woke about 1000 times a second.
+    #[test]
+    fn rooms_where_nothing_happens_let_the_processor_sleep() {
+        for old in [false, true] {
+            let p = Proxied::new(old);
+            let ours = p.join_all(4);
+            std::thread::sleep(Duration::from_secs(1));
+            let mut bells: Vec<_> = ours.iter().map(|m| m.client.bell().clone()).collect();
+            if let Some(super::Known::Shared(hub)) = super::SERVERS.lock().unwrap().as_ref().unwrap().get(&p.url) {
+                bells.push(hub.to.bell().clone());
+            }
+            assert_eq!(bells.len(), if old { 4 } else { 5 });
+            let before: Vec<_> = bells.iter().map(|b| b.waits()).collect();
+            std::thread::sleep(Duration::from_secs(4));
+            let waits: Vec<_> = bells.iter().zip(before).map(|(b, n)| b.waits() - n).collect();
+            // Once a second for the Alive, and for the few words that come of it.
+            assert!(waits.iter().all(|n| (2..=60).contains(n)), "in 4 s: {waits:?}");
+        }
+    }
+
+    /// A wake that got lost would show as a second here: the next Alive makes up for it.
+    #[test]
+    fn a_message_wakes_whom_it_is_for() {
+        for old in [false, true] {
+            let p = Proxied::new(old);
+            let ann = p.join("room", "Ann");
+            let bob = Member::of(ServerClient::join(&elsewhere(&p.url), "room", "Bob").unwrap());
+            let t = Instant::now();
+            for i in 0..100 {
+                ann.say(bob.client.id, &format!("ping {i}"));
+                bob.hears(ann.client.id, &format!("ping {i}"));
+                bob.say(ann.client.id, &format!("pong {i}"));
+                ann.hears(bob.client.id, &format!("pong {i}"));
+            }
+            eprintln!("100 there and back: {:?}", t.elapsed());
+            assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
         }
     }
 
