@@ -83,7 +83,7 @@ jobs:
           PROBE_SECS: '2400'
         run: |
           $c = New-SelfSignedCertificate -DnsName localhost -CertStoreLocation Cert:\LocalMachine\My -KeyExportPolicy Exportable -KeyAlgorithm RSA -KeyLength 2048
-          Export-Certificate $c -FilePath C:\probe.cer | Out-Null
+          Export-Certificate -Cert $c -FilePath C:\probe.cer | Out-Null
           Import-Certificate C:\probe.cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
           [IO.File]::WriteAllText('C:\probe-cert.pem', $c.ExportCertificatePem())
           [IO.File]::WriteAllText('C:\probe-key.pem', [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($c).ExportPkcs8PrivateKeyPem())
