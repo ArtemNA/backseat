@@ -25,6 +25,12 @@ use gpui::*;
 pub(crate) const WM_GPUI_CURSOR_STYLE_CHANGED: u32 = WM_USER + 1;
 pub(crate) const WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD: u32 = WM_GPUI_CURSOR_STYLE_CHANGED + 1;
 pub(crate) const WM_GPUI_DOCK_MENU_ACTION: u32 = WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD + 1;
+/// A window just shown or resized gets every vsync this long: it is not visible yet while it is
+/// told so.
+const SHOWN: std::time::Duration = std::time::Duration::from_millis(250);
+/// As does one with fingers put on the touchpad: when they start to move, only `update` tells.
+const TOUCHED: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub(crate) const WM_GPUI_FORCE_UPDATE_WINDOW: u32 = WM_GPUI_DOCK_MENU_ACTION + 1;
 pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_GPUI_FORCE_UPDATE_WINDOW + 1;
 pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_GPUI_KEYBOARD_LAYOUT_CHANGED + 1;
@@ -227,6 +233,9 @@ impl WindowsWindowInner {
         // Minimizing and restoring both arrive as `WM_SIZE`; the deferred report
         // reads `IsIconic` at delivery, so one call covers both directions.
         self.report_visibility();
+        if wparam.0 != SIZE_MINIMIZED as usize {
+            self.hold_frames(SHOWN);
+        }
 
         // Don't resize the renderer when the window is minimized, but record that it was minimized so
         // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
@@ -1287,6 +1296,7 @@ impl WindowsWindowInner {
     ) -> Option<isize> {
         self.report_visibility();
         if wparam.0 == 1 {
+            self.hold_frames(SHOWN);
             self.draw_window(handle, false);
         }
         None
@@ -1366,7 +1376,9 @@ impl WindowsWindowInner {
     }
 
     fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
-        self.state.direct_manipulation.on_pointer_hit_test(wparam);
+        if self.state.direct_manipulation.on_pointer_hit_test(wparam) {
+            self.hold_frames(TOUCHED);
+        }
         None
     }
 
@@ -1380,15 +1392,20 @@ impl WindowsWindowInner {
             // Validate the region so a nested message pump doesn't keep
             // re-dispatching WM_PAINT for the still-invalid region in a busy
             // loop until the in-progress draw unwinds. The vsync thread
-            // re-invalidates every window on each vsync (see
-            // `begin_vsync_thread`), so the deferred frame still gets drawn,
-            // at most one vsync late.
+            // re-invalidates a window that wants a frame on each vsync until
+            // it is drawn (see `begin_vsync_thread`), so the deferred frame
+            // still gets drawn, at most one vsync late.
+            self.want_frame();
             unsafe { ValidateRect(Some(handle), None).ok().log_err() };
             return Some(0);
         };
         let mut request_frame = self.state.callbacks.request_frame.take()?;
+        self.state.frame_demand.drawing(std::time::Instant::now());
 
         self.state.direct_manipulation.update();
+        if self.state.direct_manipulation.is_moving() {
+            self.want_frame();
+        }
 
         let events = self.state.direct_manipulation.drain_events();
         if !events.is_empty() {

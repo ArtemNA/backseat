@@ -94,14 +94,26 @@ impl DirectManipulationHandler {
         self.scale_factor.set(scale_factor);
     }
 
-    pub fn on_pointer_hit_test(&self, wparam: WPARAM) {
+    /// Whether a touchpad gesture may begin.
+    pub fn on_pointer_hit_test(&self, wparam: WPARAM) -> bool {
         unsafe {
             let pointer_id = wparam.loword() as u32;
             let mut pointer_type = POINTER_INPUT_TYPE::default();
             if GetPointerType(pointer_id, &mut pointer_type).is_ok() && pointer_type == PT_TOUCHPAD
             {
                 self.viewport.SetContact(pointer_id).log_err();
+                return true;
             }
+        }
+        false
+    }
+
+    /// Whether a gesture or its inertia goes on: it moves only with `update`.
+    pub fn is_moving(&self) -> bool {
+        unsafe {
+            self.viewport.GetStatus().is_ok_and(|status| {
+                status == DIRECTMANIPULATION_RUNNING || status == DIRECTMANIPULATION_INERTIA
+            })
         }
     }
 

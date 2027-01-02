@@ -14,6 +14,7 @@ mod platform;
 mod system_notifications;
 mod system_settings;
 mod util;
+mod frame_demand;
 mod vsync;
 mod window;
 mod wrapper;
