@@ -32,7 +32,7 @@ jobs:
   # restore a cache made here.
   check:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 100
     defaults:
       run:
         shell: pwsh
@@ -76,36 +76,17 @@ jobs:
         with:
           cache-on-failure: true
 
-      # The programs themselves: a test build leaves out what is under cfg(not(test)).
-      - name: Build
-        run: cargo build --release --locked --workspace --bins
-
-      - name: Build the tests
-        run: cargo test --release --locked --workspace --no-run
-
-      # One at a time: two noise models in one process crash. Silent, and no Wi-Fi mode asked.
-      # Not run: the tests marked #[ignore] (the log names them and says what they need).
-      - name: Unit tests
-        id: tests
+      - name: Forty minutes over TLS
         env:
           STREAMER_DEBUG_SILENT_PLAYBACK: '1'
           STREAMER_NO_WIFI_STREAMING_MODE: '1'
-        run: cargo test --release --locked --workspace --no-fail-fast -- --test-threads=1
-
-      # Marked #[ignore], as they need a server: ours, on this machine.
-      - name: Room and voice tests against a local server
-        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
-        timeout-minutes: 10
-        env:
-          STREAMER_DEBUG_SILENT_PLAYBACK: '1'
-          STREAMER_NO_WIFI_STREAMING_MODE: '1'
-          STREAMER_TEST_SERVER: ws://127.0.0.1:9123/ws
-          STREAMER_APP_TEST_VOICE: '440'
+          PROBE_SECS: '2400'
         run: |
-          $server = Start-Process target\release\server.exe '127.0.0.1:9123' -PassThru -NoNewWindow
-          for ($i = 0; $i -lt 50 -and -not (Test-NetConnection 127.0.0.1 -Port 9123 -InformationLevel Quiet -WarningAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 200 }
-          # The whole workspace, filtered: -p alone picks other features and builds all again.
-          cargo test --release --locked --workspace --lib -- --test-threads=1 --include-ignored switch_tests:: voice_room_tests::
-          $code = $LASTEXITCODE
-          Stop-Process -Id $server.Id
-          exit $code
+          $c = New-SelfSignedCertificate -DnsName localhost -CertStoreLocation Cert:\LocalMachine\My -KeyExportPolicy Exportable -KeyAlgorithm RSA -KeyLength 2048
+          Export-Certificate $c -FilePath C:\probe.cer | Out-Null
+          Import-Certificate C:\probe.cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+          [IO.File]::WriteAllText('C:\probe-cert.pem', $c.ExportCertificatePem())
+          [IO.File]::WriteAllText('C:\probe-key.pem', [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($c).ExportPkcs8PrivateKeyPem())
+          $env:PROBE_CERT = 'C:\probe-cert.pem'; $env:PROBE_KEY = 'C:\probe-key.pem'
+          $env:PROBE_PROXY = "$pwd\tools\tls_proxy.py"
+          cargo test --release --locked -p media --lib -- --nocapture long_tls

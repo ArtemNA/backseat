@@ -1025,4 +1025,49 @@ mod tests {
         });
         assert!(t.elapsed() < Duration::from_secs(25), "{:?}: one waited after another", t.elapsed());
     }
+
+    /// Probe: a connection over TLS for PROBE_SECS, with traffic and silence by turns, never breaks.
+    fn long_tls(old: bool) {
+        use std::io::BufRead;
+        let secs: u64 = std::env::var("PROBE_SECS").unwrap().parse().unwrap();
+        let p = Proxied::new(old);
+        let port = p.url.split(':').nth(2).unwrap().split('/').next().unwrap().to_string();
+        let mut c = std::process::Command::new("python").args([&std::env::var("PROBE_PROXY").unwrap(), &port, &std::env::var("PROBE_CERT").unwrap(), &std::env::var("PROBE_KEY").unwrap()]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let mut l = String::new();
+        std::io::BufReader::new(c.stdout.take().unwrap()).read_line(&mut l).unwrap();
+        let url = format!("wss://localhost:{}/ws", l.trim());
+        let ours: Vec<_> = (0..5).map(|i| Member::of(ServerClient::join(&url, &format!("r{i}"), "Ann").unwrap())).collect();
+        let theirs: Vec<_> = (0..5).map(|i| Member::of(ServerClient::join(&elsewhere(&url), &format!("r{i}"), "Bob").unwrap())).collect();
+        let made = p.made();
+        let (begun, mut n, mut worst, mut x) = (Instant::now(), 0u64, Duration::ZERO, 12345u64);
+        while begun.elapsed() < Duration::from_secs(secs) {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let r = (x >> 33) as usize;
+            let (a, b) = (&ours[r % 5], &theirs[r % 5]);
+            let text = format!("{n} {}", "x".repeat(r / 5 % 9000));
+            let t = Instant::now();
+            a.say(b.client.id, &text);
+            b.hears(a.client.id, &text);
+            b.say(a.client.id, &text);
+            a.hears(b.client.id, &text);
+            worst = worst.max(t.elapsed());
+            n += 1;
+            assert_eq!(p.made(), made, "a connection was made anew after {:?}", begun.elapsed());
+            // Now and then nothing for seconds, else close together.
+            std::thread::sleep(Duration::from_millis(if n % 500 == 0 { 8000 } else { (r / 7 % 60) as u64 }));
+        }
+        let waits: Vec<_> = ours.iter().map(|m| m.client.bell().waits() as u64 / secs).collect();
+        println!("PROBE old={old}: {n} there and back in {secs} s, worst {worst:?}, connections {made}, waits/s {waits:?}");
+        let _ = c.kill();
+    }
+
+    #[test]
+    fn long_tls_shared() {
+        long_tls(false);
+    }
+
+    #[test]
+    fn long_tls_own() {
+        long_tls(true);
+    }
 }
