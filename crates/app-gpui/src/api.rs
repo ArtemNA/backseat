@@ -12,7 +12,8 @@ use backseat_core::{self as core, App as Core, GoLive};
 use gpui_kit::*;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration, Instant};
 
 /// A body field read with `Request::opt_*`; a wrong type answers 400.
@@ -60,7 +61,58 @@ static LAST_TRY: Mutex<Option<Instant>> = Mutex::new(None);
 const RETRY_EVERY: Duration = Duration::from_secs(2);
 static CORE: Mutex<Option<Arc<Core>>> = Mutex::new(None);
 
+/// Wakes the UI's side of the calls: it sleeps while nobody calls.
+static BELL: Bell = Bell::new();
+/// How long a call waits for a fresh `Mirror`; a busy window leaves it the last one.
+const FRESH: Duration = Duration::from_millis(300);
+
+/// Counts what was asked of the UI thread and what it has done.
+struct Bell {
+    state: Mutex<(u64, u64, Option<Waker>)>,
+    done: Condvar,
+}
+
+impl Bell {
+    const fn new() -> Bell {
+        Bell { state: Mutex::new((0, 0, None)), done: Condvar::new() }
+    }
+
+    /// Wakes the UI's side; the number to wait for with `wait`.
+    fn ring(&self) -> u64 {
+        let (n, waker) = {
+            let mut s = self.state.lock().unwrap();
+            s.0 += 1;
+            (s.0, s.2.take())
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+        n
+    }
+
+    /// Ready once something was asked that is not done, with its number.
+    fn poll(&self, cx: &mut TaskContext<'_>) -> Poll<u64> {
+        let mut s = self.state.lock().unwrap();
+        if s.0 > s.1 {
+            return Poll::Ready(s.0);
+        }
+        s.2 = Some(cx.waker().clone());
+        Poll::Pending
+    }
+
+    fn finished(&self, n: u64) {
+        self.state.lock().unwrap().1 = n;
+        self.done.notify_all();
+    }
+
+    fn wait(&self, n: u64, longest: Duration) -> bool {
+        let s = self.state.lock().unwrap();
+        !self.done.wait_timeout_while(s, longest, |s| s.1 < n).unwrap().1.timed_out()
+    }
+}
+
 fn mirror() -> Mirror {
+    BELL.wait(BELL.ring(), FRESH);
     MIRROR.lock().unwrap().clone().unwrap_or_default()
 }
 
@@ -149,13 +201,21 @@ pub fn shown_address() -> Option<String> {
     Some(format!("http://{ip}:{}", addr.port()))
 }
 
-/// At start: the server as the settings say, and the UI's side of the calls (every 50 ms).
+/// At start: the server as the settings say, and the UI's side of the calls.
 pub fn start(core: &Arc<Core>, window: &mut Window, cx: &mut Context<Shell>) {
     *CORE.lock().unwrap() = Some(core.clone());
     apply();
     cx.spawn_in(window, async move |this: WeakEntity<Shell>, cx: &mut AsyncWindowContext| loop {
-        cx.background_executor().timer(Duration::from_millis(50)).await;
+        let n = std::future::poll_fn(|cx| BELL.poll(cx)).await;
         if this.update_in(cx, |s, window, cx| pump(s, window, cx)).is_err() {
+            break;
+        }
+        BELL.finished(n);
+    })
+    .detach();
+    cx.spawn(async move |this: WeakEntity<Shell>, cx: &mut AsyncApp| loop {
+        cx.background_executor().timer(RETRY_EVERY).await;
+        if this.update(cx, |_, _| retry()).is_err() {
             break;
         }
     })
@@ -163,11 +223,6 @@ pub fn start(core: &Arc<Core>, window: &mut Window, cx: &mut Context<Shell>) {
 }
 
 fn pump(s: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
-    retry();
-    // Nothing to do while the API is off (the usual case).
-    if api::address().is_none() && QUEUE.lock().unwrap().is_empty() {
-        return;
-    }
     *MIRROR.lock().unwrap() = Some(Mirror { rooms: s.rooms.clone(), current: s.current.clone(), joining: s.joining });
     let todo: Vec<(Cmd, Done, Arc<AtomicBool>)> = std::mem::take(&mut *QUEUE.lock().unwrap());
     for (cmd, done, gave_up) in todo {
@@ -216,6 +271,7 @@ fn pump(s: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
 /// Runs a call on the UI thread without waiting for it.
 fn post(cmd: Cmd) {
     QUEUE.lock().unwrap().push((cmd, Box::new(|_| {}), Arc::new(AtomicBool::new(false))));
+    BELL.ring();
 }
 
 /// Runs a call on the UI thread and waits for it.
@@ -235,6 +291,7 @@ fn ui(cmd: Cmd, wait: Duration) -> Result<(), String> {
         gave_up.clone(),
     ));
     drop(q);
+    BELL.ring();
     let r = rx.recv_timeout(wait);
     if r.is_err() {
         // Not started yet: it never will. Started: it finishes, but nobody waits.
@@ -823,4 +880,42 @@ fn status(core: &Arc<Core>) -> Value {
         }),
         "watching": watching,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    // Not all of it: GPUI's has a `test` of its own.
+    use super::{Bell, TaskContext, Waker};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::task::Poll;
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct Woken(AtomicUsize);
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn the_window_is_woken_by_calls_only() {
+        let bell = Bell::new();
+        let woken = Arc::new(Woken::default());
+        let waker = Waker::from(woken.clone());
+        let mut cx = TaskContext::from_waker(&waker);
+        assert!(bell.poll(&mut cx).is_pending());
+        assert_eq!(woken.0.load(Ordering::SeqCst), 0);
+        let first = bell.ring();
+        assert_eq!(woken.0.load(Ordering::SeqCst), 1);
+        assert_eq!(bell.poll(&mut cx), Poll::Ready(first));
+        // Asked while the window was at work: not lost, and not taken for done.
+        let second = bell.ring();
+        bell.finished(first);
+        assert!(bell.wait(first, Duration::ZERO) && !bell.wait(second, Duration::ZERO));
+        assert_eq!(bell.poll(&mut cx), Poll::Ready(second));
+        bell.finished(second);
+        assert!(bell.poll(&mut cx).is_pending());
+    }
 }
