@@ -34,6 +34,7 @@ use windows::{
     core::*,
 };
 
+use crate::frame_demand::{BELL, FrameDemand, IDLE};
 use crate::graphics::{GraphicsSession, WINDOWING_REQUIRES_D3D11};
 use crate::*;
 use gpui::*;
@@ -42,6 +43,7 @@ use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow};
 struct TrackedWindow {
     handle: SafeHwnd,
     frame_signal: Arc<PlatformFrameSignal>,
+    frame_demand: Arc<FrameDemand>,
     /// Whether the window was presentable at the last vsync. Only the vsync
     /// thread uses it.
     presentable: AtomicBool,
@@ -459,6 +461,7 @@ impl WindowsPlatform {
             // Not joined: the thread can be sending this thread a message. It exits after its
             // next vsync, and drops its reference to the devices then.
             stop.store(true, Ordering::Release);
+            BELL.ring();
         }
         self.inner.state.graphics.borrow_mut().take();
     }
@@ -474,7 +477,20 @@ impl WindowsPlatform {
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
                 loop {
-                    let signal_source = vsync_provider.wait_for_vsync();
+                    // No window wants a frame: no vsync is waited for, and nobody is woken.
+                    let rung = BELL.rung();
+                    let now = std::time::Instant::now();
+                    let wanted = all_windows.upgrade().is_some_and(|windows| {
+                        windows.read().iter().any(|window| {
+                            window.frame_demand.wants(now) && is_window_drawable(window.as_raw())
+                        })
+                    });
+                    let idle = !wanted && !BELL.wait(rung, IDLE);
+                    let signal_source = if idle {
+                        FrameRequestSource::LocalSchedule
+                    } else {
+                        vsync_provider.wait_for_vsync()
+                    };
                     let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
                     if stop.load(Ordering::Acquire) {
                         break;
@@ -485,6 +501,7 @@ impl WindowsPlatform {
                     let Some(all_windows) = all_windows.upgrade() else {
                         break;
                     };
+                    let now = std::time::Instant::now();
                     for hwnd in all_windows.read().iter() {
                         let presentable = is_window_presentable(hwnd.as_raw());
                         if hwnd.presentable.swap(presentable, Ordering::Relaxed) != presentable {
@@ -498,14 +515,19 @@ impl WindowsPlatform {
                             }
                             .log_err();
                         }
+                        let draw = (idle || hwnd.frame_demand.wants(now))
+                            && is_window_drawable(hwnd.as_raw());
                         if let Some(signal_at) = signal_at {
-                            if presentable {
+                            if presentable && draw {
                                 hwnd.frame_signal.record(signal_at, signal_source);
                             } else {
                                 // Hidden, minimized or cloaked windows may not
                                 // paint until shown, so don't latch a signal.
                                 hwnd.frame_signal.take();
                             }
+                        }
+                        if !draw {
+                            continue;
                         }
                         unsafe {
                             RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
@@ -782,6 +804,7 @@ impl Platform for WindowsPlatform {
         self.raw_window_handles.write().push(TrackedWindow {
             handle: handle.into(),
             frame_signal: window.state.frame_signal.clone(),
+            frame_demand: window.state.frame_demand.clone(),
             presentable: AtomicBool::new(false),
         });
 
@@ -1513,6 +1536,7 @@ impl Drop for WindowsPlatform {
     fn drop(&mut self) {
         if let Some(stop) = self.vsync_stop.borrow_mut().take() {
             stop.store(true, Ordering::Release);
+            BELL.ring();
         }
         unsafe {
             if let Some(notification) = self.suspend_resume_notification.borrow_mut().take() {

@@ -37,6 +37,13 @@ The microphone's denoiser is DeepFilterNet3 by Hendrik Schröter
 `licenses/DeepFilterNet`). Its `libDF` code, trimmed to real-time inference, and its
 DeepFilterNet3 model are built into `backseat.exe` (`crates/deep_filter` in this repository).
 
+## GPUI on Windows
+
+`gpui_platform_windows` 0.3.0 by Zed Industries (<https://crates.io/crates/gpui_platform_windows>),
+Apache 2.0, is built into `backseat.exe` with one change of ours, described in
+`third_party/gpui_platform_windows/BACKSEAT.md`: a window where nothing changes does not wake the
+processor.
+
 ## Other native libraries
 
 | Library | DLL | License |

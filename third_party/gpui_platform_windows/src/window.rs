@@ -29,6 +29,7 @@ use windows::{
 };
 
 use crate::direct_manipulation::DirectManipulationHandler;
+use crate::frame_demand::{BELL, FrameDemand};
 use crate::graphics::{GraphicsRenderer, GraphicsSession};
 use crate::*;
 use gpui::*;
@@ -58,6 +59,7 @@ pub struct WindowsWindowState {
 
     pub callbacks: Callbacks,
     pub frame_signal: Arc<PlatformFrameSignal>,
+    pub(crate) frame_demand: Arc<FrameDemand>,
     pub input_handler: Cell<Option<PlatformInputHandler>>,
     pub ime_enabled: Cell<bool>,
     pub pending_surrogate: Cell<Option<u16>>,
@@ -174,6 +176,7 @@ impl WindowsWindowState {
             min_size,
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
+            frame_demand: Arc::new(FrameDemand::default()),
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
             pending_surrogate: Cell::new(pending_surrogate),
@@ -262,6 +265,20 @@ impl WindowsWindowInner {
         if let Some(platform) = self.platform.upgrade() {
             platform.unregister_window(self.hwnd);
         }
+    }
+
+    /// A frame at the next vsync; a hidden or minimized window gets it when it is shown.
+    pub(crate) fn want_frame(&self) {
+        self.state.frame_demand.want();
+        if is_window_drawable(self.hwnd) {
+            BELL.ring();
+        }
+    }
+
+    /// Every vsync for this long.
+    pub(crate) fn hold_frames(&self, long: std::time::Duration) {
+        self.state.frame_demand.hold(std::time::Instant::now(), long);
+        BELL.ring();
     }
 
     /// Whether the window is being presented: shown and not minimized. Windows
@@ -987,6 +1004,19 @@ impl PlatformWindow for WindowsWindow {
 
     fn is_fullscreen(&self) -> bool {
         self.state.is_fullscreen()
+    }
+
+    fn schedule_frame(&self) {
+        self.inner.want_frame();
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let inner = Rc::downgrade(&self.inner);
+        Some(Rc::new(move || {
+            if let Some(inner) = inner.upgrade() {
+                inner.want_frame();
+            }
+        }))
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
@@ -1735,6 +1765,12 @@ fn set_non_rude_hwnd(hwnd: HWND, non_rude: bool) {
 /// desktops without changing their visible state.
 pub(crate) fn is_window_presentable(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && !is_cloaked(hwnd) }
+}
+
+/// Whether drawing the window makes sense: shown and not minimized. A cloaked one is drawn too,
+/// so that it is up to date when its virtual desktop comes back, which nothing tells at once.
+pub(crate) fn is_window_drawable(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
 }
 
 fn is_cloaked(hwnd: HWND) -> bool {
