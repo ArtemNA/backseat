@@ -730,7 +730,9 @@ async fn a_room_with_an_old_app_moves_once_that_left() {
     let (mut before, said) = say(&old, &join(&room, "old", None, None)).await.unwrap();
     assert!(matches!(said, ServerMsg::Welcome { .. }), "{said:?}");
     let said = c.admin(0, &format!(r#"{{"do":"move","room":"{room}","to":2}}"#)).await;
-    assert!(said.contains(r#""at":1,"home":2,"stays":true"#), "{said}");
+    let state: serde_json::Value = serde_json::from_str(said.split("\r\n\r\n").last().unwrap()).unwrap();
+    let place = &state["rooms"].as_array().unwrap().iter().find(|r| r["room"] == *room).expect("not shown")["place"];
+    assert_eq!(*place, serde_json::json!({ "home": 2, "at": 1, "stays": true }));
     let still = Instant::now() + Duration::from_secs(2);
     a.until(SOON, "done", |_| Instant::now() > still).await;
     assert_eq!(a.url, old, "without the old app");
